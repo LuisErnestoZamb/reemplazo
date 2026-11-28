@@ -271,7 +271,7 @@ fn logtest(root: &Path) -> bool {
     // SAFETY: xtask is single-threaded here; no other thread reads this
     // variable while the demo ISO is being staged.
     unsafe { std::env::set_var("REEMPLAZO_DEMO_MODULE", "logger") };
-    if !iso_inner(root, false, true, true) {
+    if !iso_inner(root, false, true, true, false) {
         return false;
     }
     let iso_root = root.join("target/iso-root");
@@ -403,6 +403,7 @@ fn main() {
         "user" => build_user(&root),
         "smoke-user" => smoke_user(&root),
         "demo" => demo_qemu(&root),
+        "shelltest" => shelltest(&root),
         "iso" => iso(&root),
         "smoke" => smoke(&root),
         "smoke-install" => smoke_install(&root),
@@ -415,7 +416,7 @@ fn main() {
         "logtest" => logtest(&root),
         _ => {
             eprintln!(
-                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|provisionlog|readlog|logtest>"
+                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|provisionlog|readlog|logtest>"
             );
             false
         }
@@ -797,7 +798,7 @@ ls -l /work/boot/boot.img /work/boot/core.img /work/boot/grubpayload.bin
 ";
 
 fn iso(root: &Path) -> bool {
-    iso_inner(root, false, false, false)
+    iso_inner(root, false, false, false, false)
 }
 
 /// Hard cap on the `hello` module: the kernel's capture buffer is 4 MiB
@@ -882,7 +883,8 @@ fn stage_hello_module(root: &Path, iso_root: &Path, cfg_path: &Path) {
 /// authorized client's raw public key) and the GRUB config loads it
 /// as the multiboot2 module `sshd`, which switches the kernel into
 /// `crate::hwtest` (static address, sshd, no smoke chain).
-fn iso_inner(root: &Path, hwtest: bool, user_mode: bool, demo: bool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn iso_inner(root: &Path, hwtest: bool, user_mode: bool, demo: bool, shell: bool) -> bool {
     if !build_kernel(root) {
         return false;
     }
@@ -1033,6 +1035,22 @@ fn iso_inner(root: &Path, hwtest: bool, user_mode: bool, demo: bool) -> bool {
             let cfg = cfg.replacen(
                 "    boot\n",
                 "    module2 /boot/demo.flag demo\n    boot\n",
+                1,
+            );
+            let _ = std::fs::write(&cfg_path, cfg);
+        }
+    }
+    if shell {
+        // Interactive bring-up entry (`reemplazo-shell` on the real
+        // hardware): the kernel stays at a prompt — no user-ELF handoff,
+        // no sshd module, a 10-minute self-reset. Staged as the `shell`
+        // module flag the kernel matches by command line.
+        let _ = std::fs::write(iso_root.join("boot/shell.flag"), b"shell");
+        let cfg_path = boot_dir.join("grub.cfg");
+        if let Ok(cfg) = std::fs::read_to_string(&cfg_path) {
+            let cfg = cfg.replacen(
+                "    boot\n",
+                "    module2 /boot/shell.flag shell\n    boot\n",
                 1,
             );
             let _ = std::fs::write(&cfg_path, cfg);
@@ -2141,7 +2159,7 @@ fn smoke_netinstall_real(_root: &Path) -> bool {
 /// server's serial (with every drop/auth reason — the exact
 /// diagnosis the real MacBook needs) is printed live as `hwtest| …`.
 fn hwtest(root: &Path) -> bool {
-    if !iso_inner(root, true, false, false) {
+    if !iso_inner(root, true, false, false, false) {
         return false;
     }
     let iso_dir = root.join("target/iso-root");
@@ -2404,7 +2422,7 @@ fn netlog_probe(container: &str) -> Result<usize, String> {
 /// QEMU repro of the MacBook `reemplazo-user` GRUB entry (hello+demo,
 /// no sshd): prints the full serial so a triple fault / hang is visible.
 fn demo_qemu(root: &Path) -> bool {
-    if !iso_inner(root, false, true, true) {
+    if !iso_inner(root, false, true, true, false) {
         return false;
     }
     let container = vm_container(root, "demo");
@@ -2457,6 +2475,143 @@ fn demo_qemu(root: &Path) -> bool {
     ok
 }
 
+/// Map one ASCII char to QEMU's `QKeyCode` name (`sendkey <key>`):
+/// letters and digits as-is, `spc` space, `minus`/`dot`/`slash`,
+/// `shift-<key>` for uppercase and `_`. Unknown characters fail the
+/// caller instead of silently typing the wrong line.
+fn key_names(line: &str) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    for ch in line.chars() {
+        keys.push(match ch {
+            'a'..='z' | '0'..='9' => ch.to_string(),
+            'A'..='Z' => format!("shift-{}", ch.to_ascii_lowercase()),
+            ' ' => "spc".into(),
+            '-' => "minus".into(),
+            '_' => "shift-minus".into(),
+            '.' => "dot".into(),
+            '/' => "slash".into(),
+            _ => return None,
+        });
+    }
+    keys.push("ret".into()); // Enter executes the line
+    Some(keys)
+}
+
+/// Type an arbitrary line into the guest through the HMP monitor
+/// (bounded connect — the monitor may not be listening yet). Unlike
+/// [`type_echo_command`] this is not hardcoded to one command.
+fn type_line(root: &Path, line: &str, deadline: Instant) -> bool {
+    let Some(keys) = key_names(line) else {
+        eprintln!("shelltest: no QKeyCode for a character in {line:?}");
+        return false;
+    };
+    let addr = ("127.0.0.1", monitor_port(root));
+    let mut stream = loop {
+        match TcpStream::connect(addr) {
+            Ok(s) => break s,
+            Err(_e) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                eprintln!("shelltest: monitor unreachable: {e}");
+                return false;
+            }
+        }
+    };
+    for key in keys {
+        if let Err(e) = writeln!(stream, "sendkey {key}") {
+            eprintln!("shelltest: monitor write failed: {e}");
+            return false;
+        }
+    }
+    true
+}
+
+/// QEMU repro of the hardware `reemplazo-shell` GRUB entry: boots the
+/// shell-mode ISO (a `shell` module flag — no sshd, no user ELF, no
+/// network chain), waits for the prompt, types `echo SHELLTEST_OK`
+/// through the HMP monitor and requires the echo builtin's **exact
+/// output line** — the same rule as `KEYBOARD_OK`, so the keystroke
+/// echo alone cannot satisfy it. Proves boot → shell-mode entry →
+/// prompt → line discipline → builtin dispatch end to end.
+fn shelltest(root: &Path) -> bool {
+    if !iso_inner(root, false, false, false, true) {
+        return false;
+    }
+    let iso_root = root.join("target/iso-root");
+    let container = vm_container(root, "shelltest");
+    rm_container(&container);
+    // Docker backend: publish the monitor to the host loopback exactly
+    // like `qemu_invocation` — QEMU binds the container's 0.0.0.0 and
+    // `-p` forwards it, so `type_line` can reach it from the host.
+    let port = monitor_port(root);
+    let monitor = format!("tcp:0.0.0.0:{port},server,nowait");
+    let mut args = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "-i".to_string(),
+        "--name".to_string(),
+        container.clone(),
+        "-v".to_string(),
+        format!("{}:/iso", iso_root.display()),
+        "-p".to_string(),
+        format!("127.0.0.1:{port}:{port}"),
+        TOOLS_IMAGE.to_string(),
+        "qemu-system-x86_64".to_string(),
+    ];
+    args.extend(qemu_std_args_ex("/iso/os.iso", &monitor, "stdio", None));
+    let mut child = match Command::new("docker")
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("shelltest: docker: {e}");
+            return false;
+        }
+    };
+    let rx = spawn_line_reader(&mut child);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut entered = false;
+    let mut typed = false;
+    let mut ok = false;
+    while let Ok(line) = rx.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1)),
+    ) {
+        println!("shelltest| {line}");
+        if !entered && line.contains("hw: interactive shell") {
+            entered = true;
+            // Let the prompt settle, then type through the monitor.
+            std::thread::sleep(Duration::from_millis(1500));
+            typed = type_line(
+                root,
+                "echo SHELLTEST_OK",
+                Instant::now() + Duration::from_secs(10),
+            );
+        }
+        if typed && line.trim_end() == "SHELLTEST_OK" {
+            ok = true;
+            break;
+        }
+        if line.contains("FATAL") || line.contains("EXC:") || line.contains("PANIC") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    rm_container(&container);
+    if !entered {
+        eprintln!("shelltest: the interactive-shell marker never appeared");
+    } else if !typed {
+        eprintln!("shelltest: could not type into the QEMU monitor");
+    }
+    ok
+}
+
 fn smoke_user(root: &Path) -> bool {
     let markers: Vec<&str> = vec![
         "BOOT_OK",
@@ -2501,7 +2656,7 @@ fn smoke_user(root: &Path) -> bool {
         "USER_YIELD_OK",
         "USER_FAULT_OK",
     ];
-    if !iso_inner(root, false, true, false) {
+    if !iso_inner(root, false, true, false, false) {
         return false;
     }
     boot_assert(root, "smoke-user", &markers, SMOKE_TIMEOUT, &[], &[], true)
