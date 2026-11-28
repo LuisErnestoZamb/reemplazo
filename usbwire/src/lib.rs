@@ -527,6 +527,120 @@ fn parse_hid(desc: &[u8]) -> Result<HidDescriptor, Error> {
 }
 
 // ---------------------------------------------------------------------------
+// HID pointer detection (mouse / trackpad interfaces)
+// ---------------------------------------------------------------------------
+
+/// One HID interface detected in a configuration — the detection record
+/// for pointer devices (mouse/trackpad). Detection only: this crate
+/// still drives no pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidPointer {
+    /// bInterfaceNumber.
+    pub interface_number: u8,
+    /// bInterfaceProtocol (HID 1.11 §4.3): 1 keyboard, 2 mouse,
+    /// 0 none/vendor-specific.
+    pub protocol: u8,
+    /// The interface's HID descriptor's declared report-descriptor
+    /// length (never trusted beyond [`MAX_REPORT_DESCRIPTOR_LEN`]).
+    pub report_descriptor_length: u16,
+}
+
+/// Walk a configuration buffer and collect every HID interface, up to
+/// `out.len()`; returns how many entries were written (later ones are
+/// dropped — 4 covers any composite input device). The framing rules
+/// are [`find_boot_keyboard`]'s: descriptors are bounds-checked, a
+/// `bLength` < 2 or one running past `wTotalLength` is refused.
+///
+/// Unlike [`find_boot_keyboard`] this walk is *tolerant*: any interface
+/// class other than HID (3) is skipped, endpoints are not validated,
+/// and a HID descriptor whose declared length is absurd keeps the
+/// interface with a zero length rather than failing the walk.
+pub fn find_hid_interfaces(buf: &[u8], out: &mut [HidPointer]) -> Result<usize, Error> {
+    if buf.len() < 9 || buf[0] != 9 || buf[1] != DT_CONFIG {
+        return Err(Error::Malformed);
+    }
+    let total = u16::from_le_bytes([buf[2], buf[3]]) as usize;
+    if !(9..=MAX_CONFIG_TOTAL).contains(&total) || total > buf.len() {
+        return Err(Error::Malformed);
+    }
+    let data = &buf[..total];
+
+    // The HID descriptor belongs to the most recent interface
+    // descriptor (HID 1.11 §6.2.1) — the same association rule the
+    // keyboard walk uses, without its semantic validation.
+    let mut written = 0usize;
+    let mut iface: Option<(u8, u8)> = None; // (number, protocol) of the last DT_INTERFACE
+    let mut off = 0usize;
+    while off < data.len() {
+        if off + 2 > data.len() {
+            return Err(Error::Truncated);
+        }
+        let b_length = data[off] as usize;
+        let b_type = data[off + 1];
+        if b_length < 2 {
+            return Err(Error::Malformed);
+        }
+        let end = match off.checked_add(b_length) {
+            Some(e) if e <= data.len() => e,
+            _ => return Err(Error::Truncated),
+        };
+        let desc = &data[off..end];
+        match b_type {
+            DT_INTERFACE if b_length == 9 && desc[5] == 0x03 => {
+                iface = Some((desc[2], desc[7]));
+            }
+            DT_INTERFACE => iface = None,
+            DT_HID if b_length >= 6 => {
+                if let Some((number, protocol)) = iface {
+                    let declared = u16::from_le_bytes([desc[4], desc[5]]);
+                    let declared = if declared <= MAX_REPORT_DESCRIPTOR_LEN {
+                        declared
+                    } else {
+                        0
+                    };
+                    if written < out.len() {
+                        out[written] = HidPointer {
+                            interface_number: number,
+                            protocol,
+                            report_descriptor_length: declared,
+                        };
+                        written += 1;
+                    }
+                    iface = None; // one HID descriptor per interface
+                }
+            }
+            _ => {}
+        }
+        off = end;
+    }
+    Ok(written)
+}
+
+/// True when a HID **report descriptor** declares a Generic Desktop /
+/// Mouse (or Pointer) usage — the byte pattern real parsers decode:
+/// `05 01` (Usage Page (Generic Desktop)) followed by `09 02` (Usage
+/// (Mouse)) or `09 01` (Usage (Pointer)). A cheap detection heuristic,
+/// not a report-descriptor parser; vendor-only devices (Apple
+/// trackpads often use one) classify via bInterfaceProtocol instead.
+pub fn report_declares_mouse(desc: &[u8]) -> bool {
+    // `05 01` anywhere, then `09 01`/`09 02` after it, both inside the
+    // descriptor; item codes are 1 byte + argument, so a 2-byte window
+    // cannot straddle a misaligned pair that a real parser would also
+    // misread. Bounded: a linear scan of ≤ 256 bytes.
+    let mut page_desktop = false;
+    let mut i = 0usize;
+    while i + 1 < desc.len() {
+        if !page_desktop && desc[i] == 0x05 && desc[i + 1] == 0x01 {
+            page_desktop = true;
+        } else if page_desktop && desc[i] == 0x09 && matches!(desc[i + 1], 0x01 | 0x02) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
 // Boot-protocol report (HID 1.11 §7.1)
 // ---------------------------------------------------------------------------
 
