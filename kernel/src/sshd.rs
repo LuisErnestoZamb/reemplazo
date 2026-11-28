@@ -1023,7 +1023,7 @@ fn run_command(
     stack: &mut Stack,
     command: &[u8],
 ) -> ([u8; ssh_wire::EXEC_COMMAND_MAX], usize, u32) {
-    const UNKNOWN: &[u8] = b"sshd: unknown command (echo|reboot|showcase|logstatus)\n";
+    const UNKNOWN: &[u8] = b"sshd: unknown command (echo|sh|logstatus|showcase|reboot)\n";
     let mut out = [0u8; ssh_wire::EXEC_COMMAND_MAX];
     let rest = command.trim_ascii();
     if let Some(args) = rest.strip_prefix(b"echo")
@@ -1103,6 +1103,43 @@ fn run_command(
         let msg = b"showcase ok: tui + editor + browser drawn on VGA\n";
         let len = msg.len().min(out.len());
         out[..len].copy_from_slice(&msg[..len]);
+        return (out, len, 0);
+    }
+    if rest == b"sh" || rest == b"sh " {
+        let msg = b"sh: usage: sh <command>  (try: sh help, sh meminfo, sh disks)\n";
+        let len = msg.len().min(out.len());
+        out[..len].copy_from_slice(&msg[..len]);
+        return (out, len, 2);
+    }
+    if let Some(line_bytes) = rest.strip_prefix(b"sh ") {
+        // The remote console: run one *self-terminating* shell builtin
+        // and return exactly what the VGA would have shown (console.rs
+        // captures every mirrored print). Interactive apps (apps, tui,
+        // edit, browse, ai) read the physical keyboard and would wedge
+        // the single exec channel — refused, not attempted.
+        const SSH_EXECUTABLE: [&str; 9] = [
+            "help", "echo", "about", "uptime", "meminfo", "netinfo", "ping", "resolve", "disks",
+        ];
+        let line = core::str::from_utf8(line_bytes.trim_ascii()).unwrap_or("");
+        let cmd = line.split_whitespace().next().unwrap_or("");
+        if !SSH_EXECUTABLE.contains(&cmd) {
+            let msg = alloc::format!(
+                "sh: {cmd}: not runnable over ssh (keyboard-bound); try {}\n",
+                SSH_EXECUTABLE.join(" ")
+            );
+            let len = msg.len().min(out.len());
+            out[..len].copy_from_slice(&msg.as_bytes()[..len]);
+            return (out, len, 2);
+        }
+        crate::console::begin();
+        crate::shell::execute(stack, crate::install::captured(), line);
+        let captured = crate::console::end();
+        let len = captured.len().min(out.len());
+        out[..len].copy_from_slice(&captured[..len]);
+        if crate::console::truncated() && len + 12 <= out.len() {
+            out[len..len + 12].copy_from_slice(b"[truncated]\n");
+            return (out, len + 12, 0);
+        }
         return (out, len, 0);
     }
     if rest == b"reboot" {

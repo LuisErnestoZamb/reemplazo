@@ -2291,6 +2291,11 @@ fn hwtest(root: &Path) -> bool {
             during
         });
         ok = run_openssh_interop(&container, "2223");
+        // Remote console: only meaningful once the interop proved the
+        // auth/exec path; two extra exec sessions on the same server.
+        if ok {
+            ok = run_openssh_sh(&container, "2223");
+        }
         if let Ok(extra) = collector.join() {
             eprintln!("hwtest-diag: collector delivered {} lines", extra.len());
             collected.extend(extra);
@@ -3472,6 +3477,66 @@ fn run_openssh_interop(container: &str, port: &str) -> bool {
         }
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+/// The remote console (`sh <builtin>`) through the container's real
+/// OpenSSH client: the exec output must contain the builtin's own
+/// console text, proving the `console.rs` capture round-trip
+/// (ssh exec → shell builtin → mirrored print → captured → channel).
+/// One attempt per probe; a failure is a FAIL, not a retry loop.
+fn run_openssh_sh(container: &str, port: &str) -> bool {
+    const PROBES: [(&str, &str); 2] = [("sh help", "commands:"), ("sh meminfo", "frames free")];
+    for (command, expect) in PROBES {
+        let out = Command::new("docker")
+            .args([
+                "exec",
+                container,
+                "ssh",
+                "-i",
+                INTEROP_KEY_CONTAINER,
+                "-p",
+                port,
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "GlobalKnownHostsFile=/dev/null",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "PreferredAuthentications=publickey",
+                "-o",
+                "ConnectTimeout=5",
+                "reemplazo@127.0.0.1",
+                command,
+            ])
+            .output();
+        match out {
+            Ok(o) => {
+                let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&o.stderr));
+                for line in text.lines() {
+                    println!("hwtest|sh| {line}");
+                }
+                if o.status.success() && text.contains(expect) {
+                    println!("hwtest: sh PASS — {command} returned its console output");
+                } else {
+                    eprintln!(
+                        "hwtest: sh FAIL — {command} did not return {expect:?} (output above)"
+                    );
+                    return false;
+                }
+            }
+            Err(e) => {
+                eprintln!("hwtest: sh FAIL — cannot run ssh in {container}: {e}");
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The A3/A5 chat mock without the `exec` tail: the two-VM script needs
