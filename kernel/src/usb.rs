@@ -101,6 +101,7 @@
 
 use crate::pci::{Scan, read32, write32};
 use crate::port::inw;
+use alloc::format;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 use pci::Device;
@@ -772,7 +773,91 @@ fn enumerate(kbd: &mut UsbKbd) -> Result<(u16, u16, BootKeyboard), EnumErr> {
 
     kbd.endpoint = boot.endpoint;
     kbd.int_toggle = false; // DATA0 at endpoint enable (USB 2.0 §5.6.3)
+
+    // 6. Pointer detection (mouse/trackpad): record every other HID
+    // interface in the same configuration and classify it from its
+    // report descriptor. Detection only — no pointer driver, no
+    // scheduling changes, and a failure here logs and moves on (the
+    // keyboard path above is already fully configured).
+    detect_pointers(kbd, &cfg[..total], dd.vendor_id, dd.product_id);
+
     Ok((dd.vendor_id, dd.product_id, boot))
+}
+
+/// Fetch one HID report descriptor (bounded to the caller's 256-byte
+/// staging window) and return the bytes actually received.
+fn fetch_report_descriptor(kbd: &mut UsbKbd, iface: u8) -> Option<(usize, [u8; 256])> {
+    let mut desc = [0u8; 256];
+    // bmRequestType 0x81: device-to-host, standard, interface target
+    // (USB 2.0 §9.4.3 GET_DESCRIPTOR, HID 1.11 §7.1.1 wValue 0x2200).
+    let got = kbd
+        .control_in(&setup(0x81, 0x06, 0x2200, u16::from(iface), 256), &mut desc)
+        .ok()?;
+    Some((got, desc))
+}
+
+/// Walk the configuration for HID interfaces, fetch each one's report
+/// descriptor, and record the classification in the persistent log.
+/// The boot keyboard's interface shows up here too (protocol 1, no
+/// pointer count), which proves the walk sees the whole device. All
+/// failures are bounded and logged, never fatal.
+fn detect_pointers(kbd: &mut UsbKbd, cfg: &[u8], vid: u16, pid: u16) {
+    let mut ifaces = [usbwire::HidPointer {
+        interface_number: 0,
+        protocol: 0,
+        report_descriptor_length: 0,
+    }; 4];
+    let n = match usbwire::find_hid_interfaces(cfg, &mut ifaces) {
+        Ok(n) => n,
+        Err(e) => {
+            serial_println!("usb: hid interface walk refused: {e:?}");
+            crate::logdisk::log(0xF2, b"usb: hid interface walk refused");
+            return;
+        }
+    };
+    let mut pointers = 0usize;
+    for iface in &ifaces[..n] {
+        let (got, desc) = match fetch_report_descriptor(kbd, iface.interface_number) {
+            Some(pair) => pair,
+            None => {
+                serial_println!(
+                    "usb: iface {}: report descriptor unreadable",
+                    iface.interface_number
+                );
+                crate::logdisk::log(
+                    0xF2,
+                    format!(
+                        "usb: iface {}: report descriptor unreadable",
+                        iface.interface_number
+                    )
+                    .as_bytes(),
+                );
+                continue;
+            }
+        };
+        let is_mouse = iface.protocol == 2 || usbwire::report_declares_mouse(&desc[..got]);
+        let kind = if is_mouse { "pointer" } else { "hid" };
+        serial_println!(
+            "usb: iface {}: {kind} (protocol {}, report {} B)",
+            iface.interface_number,
+            iface.protocol,
+            got
+        );
+        if is_mouse {
+            pointers += 1;
+            crate::logdisk::log(
+                0xEF,
+                format!(
+                    "usb: iface {}: pointer (protocol {}, report {got} B)",
+                    iface.interface_number, iface.protocol
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    let line = alloc::format!("usb: {vid:04x}:{pid:04x} hid ifaces={n} pointers={pointers}");
+    serial_println!("usb: hid ifaces={n} pointers={pointers} ({vid:04x}:{pid:04x})");
+    crate::logdisk::log(0xF0, line.as_bytes());
 }
 
 impl UsbKbd {
