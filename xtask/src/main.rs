@@ -2430,23 +2430,38 @@ fn demo_qemu(root: &Path) -> bool {
     if !iso_inner(root, false, true, true, false) {
         return false;
     }
+    let iso_root = root.join("target/iso-root");
+    // The editor needs a volume to open /NOTES.TXT on: the same FAT16
+    // image the FS milestones use (its installer magic also exercises
+    // the boot proofs that run before the demo branch).
+    let disk = iso_root.join("disk.img");
+    if let Err(e) = write_disk_image(&disk) {
+        eprintln!("demo: cannot create the disk image: {e}");
+        return false;
+    }
     let container = vm_container(root, "demo");
     rm_container(&container);
-    let iso_root = root.join("target/iso-root");
-    let monitor = format!("tcp:127.0.0.1:{},server,nowait", monitor_port(root));
-    let args = qemu_std_args_ex("/iso/os.iso", &monitor, "stdio", None);
+    let port = monitor_port(root);
+    let monitor = format!("tcp:0.0.0.0:{port},server,nowait");
+    let mut args = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "-i".to_string(),
+        "--name".to_string(),
+        container.clone(),
+        "-v".to_string(),
+        format!("{}:/iso", iso_root.display()),
+        // Publish the monitor so the typing phase can reach it (the
+        // same pattern as `qemu_invocation` / `shelltest`).
+        "-p".to_string(),
+        format!("127.0.0.1:{port}:{port}"),
+        TOOLS_IMAGE.to_string(),
+        "qemu-system-x86_64".to_string(),
+    ];
+    args.extend(qemu_std_args_ex("/iso/os.iso", &monitor, "stdio", None));
+    args.push("-drive".to_string());
+    args.push("file=/iso/disk.img,if=ide,format=raw".to_string());
     let mut child = match Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "-i",
-            "--name",
-            &container,
-            "-v",
-            &format!("{}:/iso", iso_root.display()),
-            "reemplazo-tools",
-            "qemu-system-x86_64",
-        ])
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2459,8 +2474,10 @@ fn demo_qemu(root: &Path) -> bool {
         }
     };
     let rx = spawn_line_reader(&mut child);
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut ok = false;
+    let mut typed = false;
+    let mut saved_seen = false;
     while let Ok(line) = rx.recv_timeout(
         deadline
             .saturating_duration_since(Instant::now())
@@ -2470,6 +2487,21 @@ fn demo_qemu(root: &Path) -> bool {
         if line.contains("demo mode") || line.contains("USER_RUN_OK") {
             ok = true;
         }
+        // Editor end-to-end: once the user process has finished its
+        // proofs and entered the interactive editor, type "hi" into it
+        // and press Esc (save & exit). The saved-bytes line proves
+        // NR_KEY_READ -> editor -> gap insert -> FS write-back.
+        if ok && !typed && line.contains("USER_EDITOR_OK") {
+            std::thread::sleep(Duration::from_millis(2500));
+            if type_line(root, "hi", Instant::now() + Duration::from_secs(10)) {
+                std::thread::sleep(Duration::from_millis(800));
+                typed = type_escape(root, Instant::now() + Duration::from_secs(10));
+            }
+        }
+        if line.contains("uedit: saved") {
+            saved_seen = true;
+            break;
+        }
         if line.contains("FATAL") || line.contains("EXC:") || line.contains("PANIC") {
             break;
         }
@@ -2477,7 +2509,29 @@ fn demo_qemu(root: &Path) -> bool {
     let _ = child.kill();
     let _ = child.wait();
     rm_container(&container);
-    ok
+    if !saved_seen {
+        eprintln!("demo: the editor never reported a save (typed={typed})");
+    }
+    ok && saved_seen
+}
+
+/// Press Esc in the guest through the HMP monitor (the editor's
+/// save-and-exit key).
+fn type_escape(root: &Path, deadline: Instant) -> bool {
+    let addr = ("127.0.0.1", monitor_port(root));
+    let mut stream = loop {
+        match TcpStream::connect(addr) {
+            Ok(s) => break s,
+            Err(_e) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                eprintln!("demo: monitor unreachable for esc: {e}");
+                return false;
+            }
+        }
+    };
+    writeln!(stream, "sendkey esc").is_ok()
 }
 
 /// Map one ASCII char to QEMU's `QKeyCode` name (`sendkey <key>`):

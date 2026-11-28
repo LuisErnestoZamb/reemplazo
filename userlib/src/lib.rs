@@ -25,6 +25,8 @@ pub const NR_YIELD: u64 = 2;
 pub const NR_TIME: u64 = 3;
 // Hito 3 — console + VGA service (mirrors kernel/src/userland/console.rs).
 pub const NR_READ: u64 = 4;
+/// `key_read() -> i64` — one raw key event (see [`key_read`]).
+pub const NR_KEY_READ: u64 = 25;
 pub const NR_VGA_DIMS: u64 = 5;
 pub const NR_VGA_PUT_CELL: u64 = 6;
 pub const NR_VGA_CLEAR: u64 = 7;
@@ -132,6 +134,37 @@ pub fn time() -> i64 {
 #[inline]
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     arch::syscall3(NR_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+// --- Raw key events (full-screen editor input) ----------------------------
+
+/// `key_read()` returns `0` when no key is waiting.
+pub const KEY_NONE: i64 = 0;
+/// ASCII control codes carried as themselves.
+pub const KEY_ENTER: i64 = 0x0D;
+pub const KEY_BACKSPACE: i64 = 0x08;
+pub const KEY_TAB: i64 = 0x09;
+pub const KEY_ESC: i64 = 0x1B;
+pub const KEY_DELETE: i64 = 0x7F;
+/// Extended keys start at `0x80` (Up) and follow the kernel's
+/// `keyboard::Key` order: Up, Down, Left, Right, Home, End, PageUp,
+/// PageDown.
+pub const KEY_UP: i64 = 0x80;
+pub const KEY_DOWN: i64 = 0x81;
+pub const KEY_LEFT: i64 = 0x82;
+pub const KEY_RIGHT: i64 = 0x83;
+pub const KEY_HOME: i64 = 0x84;
+pub const KEY_END: i64 = 0x85;
+pub const KEY_PGUP: i64 = 0x86;
+pub const KEY_PGDN: i64 = 0x87;
+
+/// Poll one raw key event: `1..=0x7F` the ASCII byte, `0x80..=0x87` an
+/// extended key, `KEY_NONE` (0) when nothing is waiting — call
+/// [`yield_now`] and retry. No echo, no line discipline: the caller
+/// owns the screen (an exclusive console owner by the VGA claim).
+#[inline]
+pub fn key_read() -> i64 {
+    arch::syscall0(NR_KEY_READ)
 }
 
 /// Geometry of the kernel's VGA text console. `None` when the mirror is

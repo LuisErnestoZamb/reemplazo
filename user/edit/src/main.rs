@@ -25,10 +25,8 @@ use userlib as sys;
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
 const DOC_CAP: usize = 2048;
-const LINE_CAP: usize = 256;
 const STAT_CAP: usize = sys::STAT_LEN;
 const DIR_CAP: usize = 8 * sys::DIRENT_LEN;
-const MAX_POLLS: u32 = 1_000_000;
 
 const DOC_PATH: &[u8] = b"/NOTES.TXT";
 const DIR_PATH: &[u8] = b"/DOC";
@@ -44,7 +42,6 @@ static mut EXPECTED: [u8; DOC_CAP] = [b' '; DOC_CAP];
 static mut BACK: [u8; DOC_CAP] = [b' '; DOC_CAP];
 static mut STAT_BUF: [u8; STAT_CAP] = [b' '; STAT_CAP];
 static mut DIR_BUF: [u8; DIR_CAP] = [b' '; DIR_CAP];
-static mut LINE: [u8; LINE_CAP] = [b' '; LINE_CAP];
 
 /// Pure, fixed-capacity gap buffer: `front ++ gap ++ back`, with every
 /// offset checked and no allocation. `copy_within` does the movement, so
@@ -118,6 +115,26 @@ mod gapbuf {
             true
         }
 
+        /// Remove `n` bytes at logical offset `pos`. Refuses (leaving
+        /// the buffer byte-identical) on an out-of-range range; `n == 0`
+        /// succeeds as a no-op.
+        pub fn remove(&mut self, pos: usize, n: usize) -> bool {
+            if pos + n > self.len() {
+                return false;
+            }
+            if n == 0 {
+                return true;
+            }
+            // Move the gap to just past the removed range, then extend
+            // it backwards over the removed bytes: the bytes between
+            // the new gap_start and the old one become the gap.
+            if !self.move_gap(pos + n) {
+                return false;
+            }
+            self.gap_start -= n;
+            true
+        }
+
         /// Copy the logical bytes out (gap skipped). Returns `0` when
         /// `out` is too small — never a truncated document.
         pub fn copy_out(&self, out: &mut [u8]) -> usize {
@@ -163,12 +180,6 @@ fn dir_buf() -> &'static mut [u8; DIR_CAP] {
     unsafe { &mut *core::ptr::addr_of_mut!(DIR_BUF) }
 }
 
-fn line() -> &'static mut [u8; LINE_CAP] {
-    // SAFETY: see `expected()`; the kernel's Read returns and drops its
-    // borrow before this accessor is used again.
-    unsafe { &mut *core::ptr::addr_of_mut!(LINE) }
-}
-
 fn die(what: &[u8]) -> ! {
     sys::write_str("FATAL: uedit: ");
     let _ = sys::write(2, what);
@@ -180,52 +191,6 @@ fn expect(ok: bool, what: &[u8]) {
     if !ok {
         die(what);
     }
-}
-
-#[unsafe(no_mangle)]
-/// Paint a real editor frame on the user's VGA console through the
-/// Vga* syscalls (hito 3): title bar, line-number gutter, a few lines of
-/// the document, an inverse cursor and a status bar. Unlike the internal
-/// gap-buffer proofs, this is what a human at the MacBook actually sees.
-fn draw_editor_frame(cols: u16, rows: u16) {
-    let _ = sys::vga_clear();
-    let put = |x: u16, y: u16, ch: u8, attr: u8| {
-        let _ = sys::vga_put_cell(x, y, ch, attr);
-    };
-    let text = b"reemplazo/editor  /NOTES.TXT  [user process, ring 3]";
-    for (i, &c) in text.iter().enumerate() {
-        if i < cols as usize { put(i as u16, 0, c, 0x1F); }
-    }
-    let lines: [&[u8]; 5] = [
-        b"// reemplazo - from-scratch OS",
-        b"fn main() {",
-        b"    println!(\"hello from userland\");",
-        b"}",
-        b"",
-    ];
-    let gutter = 5u16;
-    for (row, line) in lines.iter().enumerate() {
-        let y = 2 + row as u16;
-        if y >= rows.saturating_sub(2) { break; }
-        // gutter: line number
-        let num = [b'0' + (row + 1) as u8];
-        put(1, y, b'0' + (row + 1) as u8, 0x0E);
-        put(2, y, b' ', 0x07);
-        let _ = num;
-        for (i, &c) in line.iter().enumerate() {
-            let x = gutter + i as u16;
-            if x >= cols { break; }
-            put(x, y, c, 0x07);
-        }
-    }
-    // inverse cursor at start of line 3
-    put(gutter, 4, b' ', 0x70);
-    let status = b"-- INSERT --  utf8[bytes]  Ln 3, Col 1  |  Esc: exit  Ctrl-S: save";
-    let sy = rows.saturating_sub(1);
-    for (i, &c) in status.iter().enumerate() {
-        if i < cols as usize { put(i as u16, sy, c, 0x70); }
-    }
-    let _ = sys::vga_flush();
 }
 
 #[unsafe(no_mangle)]
@@ -250,45 +215,12 @@ pub extern "C" fn main() -> ! {
     fs_proof();
     editor_proof();
 
-    // Paint the editor for a human watching the MacBook's VGA. The
-    // interactive REPL below still runs afterwards for automated tests.
-    if let Some((cols, rows)) = sys::console_dims() {
-        draw_editor_frame(cols, rows);
-        // 25 s of yields: long enough to notice on real hardware even
-        // if the operator is not looking at the exact moment it starts.
-        for _ in 0..250 { let _ = sys::yield_now(); }
-    }
-
-    // One-line REPL for the smoke's keyboard phase (unchanged contract).
-    sys::write_str("uedit> ");
-    let mut polls: u32 = 0;
-    // The smoke-user harness injects no keystrokes: leave the REPL after
-    // a bounded wall-clock window so the hito-1/2 markers (Exit, RR,
-    // fault) still run. Interactive use has a human typing within it.
-    let repl_yields: u32 = 100;
-    loop {
-        if polls >= repl_yields {
-            sys::exit(0);
-        }
-        let n = sys::read(0, line());
-        if n > 0 {
-            let end = if (n as usize) <= LINE_CAP {
-                n as usize
-            } else {
-                LINE_CAP
-            };
-            execute(&line()[..end]);
-            sys::exit(0);
-        } else if n < 0 {
-            die(b"console Read");
-        } else {
-            polls = polls.saturating_add(1);
-            if polls > MAX_POLLS {
-                sys::exit(0);
-            }
-            let _ = sys::yield_now();
-        }
-    }
+    // The real editor: an interactive, keyboard-driven loop on the
+    // user's own console. Bounded exits keep the automated boots honest
+    // (Esc saves; a wall-clock cap and a keystroke cap cover an
+    // unattended boot — no path strands the machine).
+    interactive_editor();
+    sys::exit(0);
 }
 
 /// Full FS syscall proof, including deliberate fail-closed violations.
@@ -418,37 +350,331 @@ fn write_u64(mut value: u64) {
     let _ = sys::write(1, &digits[at..]);
 }
 
-fn execute(raw: &[u8]) {
-    let mut split = 0;
-    while split < raw.len() && raw[split] != b' ' && raw[split] != b'\t' {
-        split += 1;
-    }
-    let cmd = &raw[..split];
-    let mut rest = &raw[split..];
-    while let Some((first, tail)) = rest.split_first()
-        && (*first == b' ' || *first == b'\t')
-    {
-        rest = tail;
-    }
-    if eq(cmd, b"help") {
-        sys::write_str("builtins: help echo uptime edit exit\n");
-    } else if eq(cmd, b"echo") {
-        let _ = sys::write(1, rest);
-        sys::write_str("\n");
-    } else if eq(cmd, b"uptime") {
-        let now = sys::time();
-        if now < 0 {
-            sys::write_str("uptime: unavailable\n");
-        } else {
-            sys::write_str("uptime: ");
-            write_u64(now as u64);
-            sys::write_str(" ms\n");
+// --- Interactive editor (NR_KEY_READ + Vga* syscalls) --------------------
+
+/// Line-index cap: documents longer than this stop accepting new lines
+/// (the status bar says so) — a bring-up editor, not a book.
+const MAX_LINES: usize = 64;
+/// Keystrokes before a bounded exit: an unattended boot must never be
+/// stranded in a loop it cannot leave (the machine reboots into the
+/// kernel's idle resume either way — saving first).
+const KEY_BUDGET: u32 = 4000;
+/// Wall-clock cap for the whole session (ms), same reason.
+const SESSION_MS: i64 = 240_000;
+/// First text row (row 0 title, row 1 blank) and the gutter width
+/// (two-digit line number + space).
+const VIEW_TOP: u16 = 2;
+const GUTTER: u16 = 4;
+
+/// Starts of the document's lines. The `usize::MAX` seed keeps the
+/// static out of `.bss` (an all-zero static would emit a second R|W
+/// PT_LOAD the U1 loader refuses — see the buffers above).
+static mut LINE_IDX: [usize; MAX_LINES + 1] = [usize::MAX; MAX_LINES + 1];
+
+fn line_idx() -> &'static mut [usize; MAX_LINES + 1] {
+    // SAFETY: single-threaded user process, one live borrow at a time,
+    // no IRQ in CPL3 touches this process's statics.
+    unsafe { &mut *core::ptr::addr_of_mut!(LINE_IDX) }
+}
+
+/// Recompute the line starts of `doc`; returns the line count (line `i`
+/// spans [`line_span`] for `i < count`).
+fn scan_lines(doc: &[u8]) -> usize {
+    let idx = line_idx();
+    idx[0] = 0;
+    let mut n = 1usize;
+    for (i, &b) in doc.iter().enumerate() {
+        if b == b'\n' && n <= MAX_LINES {
+            idx[n] = i + 1;
+            n += 1;
         }
-    } else if eq(cmd, b"edit") {
-        sys::write_str("editor: document saved (USER_EDITOR_OK)\n");
-    } else if !cmd.is_empty() {
-        sys::write_str("uedit: unknown command (try help)\n");
     }
+    n
+}
+
+/// `(start, end)` of line `i` in `doc`, excluding its newline.
+fn line_span(doc: &[u8], count: usize, i: usize) -> (usize, usize) {
+    let idx = line_idx();
+    let s = idx[i];
+    let e = if i + 1 < count {
+        idx[i + 1].saturating_sub(1)
+    } else {
+        doc.len()
+    };
+    (s, e)
+}
+
+/// Write `v` right-aligned nowhere: returns how many digits were
+/// written at `at`.
+fn put_num(buf: &mut [u8], at: usize, mut v: usize) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    }
+    while v > 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+    }
+    for k in 0..n {
+        buf[at + k] = tmp[n - 1 - k];
+    }
+    n
+}
+
+/// One full repaint: title, gutter + visible lines, inverse cursor,
+/// status bar. A full repaint per keypress is deliberate — a bounded
+/// number of `Vga*` syscalls per keystroke keeps the code simple and
+/// the screen always coherent (no partial-line redraw bugs).
+fn editor_render(
+    cols: u16,
+    rows: u16,
+    doc: &[u8],
+    count: usize,
+    row: usize,
+    col: usize,
+    note: &[u8],
+) {
+    let _ = sys::vga_clear();
+    let put = |x: u16, y: u16, ch: u8, attr: u8| {
+        let _ = sys::vga_put_cell(x, y, ch, attr);
+    };
+    let title = b"reemplazo/uedit  /NOTES.TXT  [user process, ring 3]";
+    for (i, &c) in title.iter().enumerate() {
+        if (i as u16) < cols {
+            put(i as u16, 0, c, 0x1F);
+        }
+    }
+
+    let view_rows = (rows as usize).saturating_sub(3).max(1);
+    let top = row.saturating_sub(view_rows - 1);
+    for v in 0..view_rows {
+        let i = top + v;
+        if i >= count {
+            break;
+        }
+        let y = VIEW_TOP + v as u16;
+        put(1, y, b'0' + ((i + 1) / 10) as u8, 0x0E);
+        put(2, y, b'0' + ((i + 1) % 10) as u8, 0x0E);
+        put(3, y, b' ', 0x07);
+        let (s, e) = line_span(doc, count, i);
+        for (j, &c) in doc[s..e].iter().enumerate() {
+            let x = GUTTER + j as u16;
+            if x >= cols {
+                break;
+            }
+            put(x, y, c, 0x07);
+        }
+    }
+    // Cursor: an inverse space at the logical position (may sit one
+    // past the line's last glyph — the classic insert caret).
+    let cy = (VIEW_TOP as usize + (row - top)) as u16;
+    let cx = GUTTER + col as u16;
+    if cy < rows.saturating_sub(1) && cx < cols {
+        put(cx, cy, b' ', 0x70);
+    }
+    // Status bar: position + note + the exit hint.
+    let mut status = [b' '; 80];
+    let mut at = 0usize;
+    for &c in b"Ln ".iter() {
+        status[at] = c;
+        at += 1;
+    }
+    at += put_num(&mut status, at, row + 1);
+    status[at] = b',';
+    at += 1;
+    status[at] = b' ';
+    at += 1;
+    for &c in b"Col ".iter() {
+        status[at] = c;
+        at += 1;
+    }
+    at += put_num(&mut status, at, col + 1);
+    for &c in b"  |  ".iter() {
+        status[at] = c;
+        at += 1;
+    }
+    for &c in note.iter() {
+        if at < status.len() {
+            status[at] = c;
+            at += 1;
+        }
+    }
+    for &c in b"  |  Esc: save+exit".iter() {
+        if at < status.len() {
+            status[at] = c;
+            at += 1;
+        }
+    }
+    let sy = rows.saturating_sub(1);
+    for (i, &c) in status.iter().enumerate() {
+        if (i as u16) < cols {
+            put(i as u16, sy, c, 0x70);
+        }
+    }
+    let _ = sys::vga_flush();
+}
+
+/// The editor session: load /NOTES.TXT into the gap buffer, loop on
+/// raw key events, save on Esc (or on either bounded exit). Every key
+/// is one `key_read` syscall; every repaint is `Vga*` syscalls — the
+/// user process drives the whole screen through the ABI.
+fn interactive_editor() {
+    let (cols, rows) = match sys::console_dims() {
+        Some(g) if g.0 > 0 && g.1 > 0 => g,
+        _ => die(b"no VGA console"),
+    };
+    // Reload from the volume: exact regardless of what the proofs did.
+    // A missing file is created (O_CREAT) — the editor always opens.
+    let mut fd = sys::fs_open(DOC_PATH, sys::O_RDWR);
+    if fd <= 0 {
+        fd = sys::fs_open(DOC_PATH, sys::O_RDWR | sys::O_CREAT);
+    }
+    expect(fd > 0, b"editor: open /NOTES.TXT");
+    let n = sys::fs_read(fd, back());
+    expect(n >= 0 && (n as usize) <= DOC_CAP, b"editor read");
+    expect(sys::fs_close(fd) == 0, b"editor close");
+    let doc_len = n as usize;
+    // An empty (new) document is legal: one empty line to type into.
+    expect(doc_len <= DOC_CAP, b"doc over cap");
+    expect(gap().load(&back()[..doc_len]), b"gap load");
+
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let mut keys = 0u32;
+    let mut note: &[u8] = b"-- INSERT --";
+    let start = sys::time().max(0);
+    let mut done = false;
+
+    while !done {
+        // `copy_out` returning 0 here can only mean an empty document
+        // (`out` is DOC_CAP-sized; the loader checked the load fits).
+        let len = gap().copy_out(expected());
+        let count = scan_lines(&expected()[..len]);
+        if row >= count {
+            row = count - 1;
+        }
+        let (s, e) = line_span(&expected()[..len], count, row);
+        if col > e - s {
+            col = e - s;
+        }
+        editor_render(cols, rows, &expected()[..len], count, row, col, note);
+
+        // Wait for one key, pumping yields, with the wall-clock cap.
+        let key = loop {
+            let k = sys::key_read();
+            if k != sys::KEY_NONE {
+                break k;
+            }
+            if sys::time().max(0) - start > SESSION_MS {
+                note = b"session cap --";
+                done = true;
+                break sys::KEY_ESC;
+            }
+            let _ = sys::yield_now();
+        };
+        if done {
+            break;
+        }
+        keys = keys.saturating_add(1);
+        if keys > KEY_BUDGET {
+            note = b"key budget --";
+            break;
+        }
+
+        let pos = s + col;
+        match key {
+            sys::KEY_ESC => done = true, // save & exit below
+            sys::KEY_ENTER => {
+                if count < MAX_LINES && gap().insert(pos, b"\n") {
+                    row += 1;
+                    col = 0;
+                } else {
+                    note = b"doc full --";
+                }
+            }
+            sys::KEY_BACKSPACE => {
+                if col > 0 {
+                    if gap().remove(pos - 1, 1) {
+                        col -= 1;
+                    }
+                } else if row > 0 {
+                    // Join with the previous line: delete the newline.
+                    let (ps, pe) = line_span(&expected()[..len], count, row - 1);
+                    let prev_len = pe - ps;
+                    if gap().remove(pos.saturating_sub(1), 1) {
+                        row -= 1;
+                        col = prev_len;
+                    }
+                }
+            }
+            sys::KEY_LEFT => {
+                if col > 0 {
+                    col -= 1;
+                } else if row > 0 {
+                    row -= 1;
+                    let (ps, pe) = line_span(&expected()[..len], count, row);
+                    col = pe - ps;
+                }
+            }
+            sys::KEY_RIGHT => {
+                if col < e - s {
+                    col += 1;
+                } else if row + 1 < count {
+                    row += 1;
+                    col = 0;
+                }
+            }
+            sys::KEY_UP => row = row.saturating_sub(1),
+            sys::KEY_DOWN => {
+                if row + 1 < count {
+                    row += 1;
+                }
+            }
+            sys::KEY_HOME => col = 0,
+            sys::KEY_END => col = e - s,
+            0x20..=0x7E => {
+                let byte = [key as u8];
+                if gap().insert(pos, &byte) {
+                    col += 1;
+                } else {
+                    note = b"doc full --";
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Final frame: the saved document plus the reason we left.
+    let flen = gap().copy_out(expected());
+    let fcount = scan_lines(&expected()[..flen]);
+    let frow = row.min(fcount - 1);
+    let (fs_, fe_) = line_span(&expected()[..flen], fcount, frow);
+    editor_render(
+        cols,
+        rows,
+        &expected()[..flen],
+        fcount,
+        frow,
+        col.min(fe_ - fs_),
+        note,
+    );
+
+    // Save (Esc, or either bounded exit) and report.
+    let saved = gap().copy_out(back());
+    let out = sys::fs_open(DOC_PATH, sys::O_WRONLY | sys::O_TRUNC);
+    expect(out > 0, b"save open");
+    expect(
+        sys::fs_write(out, &back()[..saved]) == saved as i64,
+        b"save write",
+    );
+    expect(sys::fs_close(out) == 0, b"save close");
+    let _ = sys::log_write(b"uedit: saved document");
+    sys::write_str("uedit: saved ");
+    write_u64(saved as u64);
+    sys::write_str(" bytes\n");
 }
 
 #[panic_handler]
