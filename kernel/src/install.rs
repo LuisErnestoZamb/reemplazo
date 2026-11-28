@@ -268,6 +268,14 @@ pub(crate) struct Payloads {
 }
 
 impl Payloads {
+    /// The empty payload set: no installer modules captured (a boot
+    /// without them). Returned by [`captured`] so shell-builtin callers
+    /// outside the normal flow always have a value.
+    pub(crate) const EMPTY: Payloads = Payloads {
+        grub_len: 0,
+        kernel_len: 0,
+    };
+
     /// `(boot.img, core.img)` slices of the captured GRUB module —
     /// `None` when the ISO did not carry it.
     fn grub(&self) -> Option<(&'static [u8], &'static [u8])> {
@@ -369,8 +377,33 @@ pub(crate) fn capture_modules(info: &BootInformation) -> Payloads {
             payloads.kernel_len
         );
     }
+    // Publish for `captured()`: written once here (interrupts still
+    // off, before `memory::init`), read-only afterwards.
+    // SAFETY: single core, no concurrent reader exists yet.
+    unsafe {
+        addr_of_mut!(CAPTURED_PAYLOADS).write(payloads);
+    }
+    PAYLOADS_READY.store(true, core::sync::atomic::Ordering::Release);
     payloads
 }
+
+/// The captured payload set for callers that run shell builtins
+/// outside the normal boot flow (the sshd exec channel). Empty (never
+/// the real capture) until [`capture_modules`] ran.
+pub(crate) fn captured() -> &'static Payloads {
+    if PAYLOADS_READY.load(core::sync::atomic::Ordering::Acquire) {
+        // SAFETY: written once by `capture_modules` (single core,
+        // interrupts off) before any reader; read-only afterwards.
+        unsafe { &*addr_of!(CAPTURED_PAYLOADS) }
+    } else {
+        &Payloads::EMPTY
+    }
+}
+
+/// [`captured`]'s backing static (see the capture-safety comment in
+/// `capture_modules`).
+static mut CAPTURED_PAYLOADS: Payloads = Payloads::EMPTY;
+static PAYLOADS_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 // --- I2: the payload download -------------------------------------------
 

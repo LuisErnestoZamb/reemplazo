@@ -341,6 +341,9 @@ fn last_attr_offset(cols: usize, rows: usize) -> Option<usize> {
 /// One formatted write to the text buffer, if present. Called by
 /// `serial_print!` next to the UART write; never fails.
 pub fn mirror(args: fmt::Arguments<'_>) {
+    // SSH console capture: forward before the VGA sink so a captured
+    // builtin's output is byte-identical to what the screen shows.
+    crate::console::push(args);
     // SAFETY: CONSOLE is written once by `init` during early boot,
     // before any mirrored print; single core (IRQ0 handlers never
     // print — see serial.rs).
