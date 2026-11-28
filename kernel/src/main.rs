@@ -116,6 +116,14 @@ fn demo_mode(info: &BootInformation) -> bool {
     info.module_tags().any(|tag| tag.cmdline() == Ok("demo"))
 }
 
+/// True when GRUB passed a `shell` module: an unattended interactive
+/// bring-up mode. Unlike `demo`, it does **not** hand the CPU to a user
+/// ELF, so the prompt stays usable and the built-in keyboard can be
+/// exercised on real hardware.
+fn shell_mode(info: &BootInformation) -> bool {
+    info.module_tags().any(|tag| tag.cmdline() == Ok("shell"))
+}
+
 /// Called from `entry.S` with System V AMD64 args.
 ///
 /// # Safety
@@ -144,7 +152,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         halt();
     }
 
-    let (payloads, sshd_len, demo) = match read_mbi(mbi_addr) {
+    let (payloads, sshd_len, demo, shell) = match read_mbi(mbi_addr) {
         Ok(info) => {
             report_boot_info(&info);
             sync_vga(&info);
@@ -162,6 +170,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             // the installer payloads.
             let sshd_len = capture_sshd_module(&info);
             let demo = demo_mode(&info);
+            let shell = shell_mode(&info);
             // U1: capture the userland ELF module before the frame
             // allocator exists — GRUB module frames are not in the MBI
             // memory map (same reason as the sshd/payload modules).
@@ -170,7 +179,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             memory::selftest(&info, mbi_addr); // MEM_OK
             heap::init(); // carve a contiguous run, init the global heap
             heap::prove_alloc(); // ALLOC_OK — before the network chain
-            (payloads, sshd_len, demo)
+            (payloads, sshd_len, demo, shell)
         }
         Err(e) => {
             serial_println!("FATAL: bad multiboot2 info: {:?}", e);
@@ -364,6 +373,26 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             None => {
                 serial_println!("FATAL: hw: sshd module is malformed (want 64 bytes)");
                 halt();
+            }
+        }
+    }
+
+    if shell {
+        // Interactive hardware bring-up: a real prompt on the VGA, fed
+        // by the UHCI keyboard, with the 10-minute self-reset so an
+        // unanswered prompt cannot strand the machine.
+        if let Some(stack) = stack.as_mut() {
+            stack.set_static_ipv4_at(hwtest::ADDR, hwtest::PREFIX, hwtest::GW);
+        }
+        serial_println!("hw: interactive shell — type help, apps or edit");
+        crate::logdisk::log(0xA8, b"shell mode entered");
+        shell::arm_watchdog(600_000);
+        match stack.as_mut() {
+            Some(stack) => shell::run_bare(stack, &payloads),
+            None => {
+                serial_println!("FATAL: shell mode needs a NIC for its stack");
+                crate::power::wait_ms(5_000);
+                crate::power::reboot();
             }
         }
     }

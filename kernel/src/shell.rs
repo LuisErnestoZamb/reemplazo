@@ -31,9 +31,22 @@
 //! always (see [`guided_cmd`]; `crate::install` holds the flow both
 //! share with the boot proofs).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::install::{self, Payloads};
 use crate::netstack::{LinkState, Stack};
 use crate::{ata, keyboard, memory, pit, serial};
+
+/// Absolute reset deadline for the unattended hardware shell, in
+/// `clock::now_ms()`. Zero disables it (QEMU and every boot proof).
+static WATCHDOG_DEADLINE: AtomicU64 = AtomicU64::new(0);
+
+/// Arm the hardware shell's self-healing reset. Called only by the
+/// dedicated GRUB entry; a machine left at a prompt returns to Debian
+/// through the one-shot instead of needing the power button.
+pub fn arm_watchdog(ms: u64) {
+    WATCHDOG_DEADLINE.store(crate::clock::now_ms().saturating_add(ms), Ordering::Relaxed);
+}
 use alloc::string::String;
 use alloc::vec::Vec;
 use smoltcp::wire::Ipv4Address;
@@ -153,12 +166,27 @@ impl<'a> LineDiscipline<'a> {
 /// kernel image from them, and the shell is their only consumer after
 /// boot (see `install::capture_modules`).
 pub fn run(stack: &mut Stack, payloads: &Payloads) -> ! {
+    run_inner(stack, payloads, true)
+}
+
+/// Interactive shell for the hardware bring-up entry: same prompt,
+/// builtins and VGA mirror, but **without** handing the CPU to the
+/// staged user ELF. `boot_proof()` calls `enter_user`, which never
+/// returns (the process exits into `idle_resume` and reboots), so a
+/// boot with a `hello.elf` module could not otherwise stay at a prompt.
+pub fn run_bare(stack: &mut Stack, payloads: &Payloads) -> ! {
+    run_inner(stack, payloads, false)
+}
+
+fn run_inner(stack: &mut Stack, payloads: &Payloads, launch_user: bool) -> ! {
     keyboard::init();
     serial_println!("SHELL_OK"); // machine-checked by `cargo xtask smoke`
-    // U1: prove the staged user ELF parses and maps into a user page
-    // table. Prints ELF_OK only when the module is present, so the
-    // diskless/single-purpose smokes keep their original marker chains.
-    crate::userland::boot_proof();
+    if launch_user {
+        // U1: prove the staged user ELF parses and maps into a user page
+        // table. Prints ELF_OK only when the module is present, so the
+        // diskless/single-purpose smokes keep their original marker chains.
+        crate::userland::boot_proof();
+    }
     serial_print!("{PROMPT}");
 
     let mut disc = LineDiscipline::new(payloads);
@@ -208,6 +236,12 @@ pub fn run(stack: &mut Stack, payloads: &Payloads) -> ! {
 /// than 3840 B/s either way. Interrupt-driven RX is the documented
 /// serial milestone that removes the window completely.
 fn idle() {
+    // Unattended hardware mode: a prompt with no reply must still return
+    // to the loader's one-shot instead of stranding the machine.
+    let deadline = WATCHDOG_DEADLINE.load(Ordering::Relaxed);
+    if deadline != 0 && crate::clock::now_ms() >= deadline {
+        crate::power::reboot();
+    }
     let rflags: u64;
     // SAFETY: `pushfq`/`pop` is the documented way to read RFLAGS; the
     // output register is written by the `pop` alone, and flags are
@@ -265,9 +299,14 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
              \x20 ai config         show the chat config (key never shown)\n\
              \x20 ssh-auth <hex|path>  ssh publickey auth to github.com (S3)\n\
              \x20 browse <url>      text browser (Tab links, Enter follow, Esc quits)\n\
+             \x20 reboot            restart (back to the loader's next entry)\n\
              \x20 halt              park the CPU"
         ),
         "echo" => serial_println!("{rest}"),
+        // Remote-free recovery: at an unattended prompt the operator can
+        // always leave for the loader's next entry (the one-shot cycle
+        // returns to Debian) without waiting out the watchdog.
+        "reboot" => crate::power::reboot(),
         "clear" => serial_print!("\x1b[2J\x1b[H"),
         "about" => serial_println!(
             "reemplazo — from-scratch Rust OS for the 2007 MacBook2,1 (see README.md)"
