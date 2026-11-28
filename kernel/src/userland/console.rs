@@ -41,6 +41,23 @@ pub const NR_VGA_CLEAR: u64 = 7;
 pub const NR_VGA_FLUSH: u64 = 8;
 /// `vga_peek(x, y) -> i64` — `(glyph | attr << 8)` from the hardware.
 pub const NR_VGA_PEEK: u64 = 9;
+/// `key_read() -> i64` — one raw key event, or `0` when none is
+/// waiting (poll again + Yield). Encoding: `1..=0x7F` the ASCII byte
+/// (`0x0D` Enter, `0x08` Backspace, `0x09` Tab, `0x1B` Esc, `0x7F`
+/// Delete), `0x80..=0x87` the extended keys (Up, Down, Left, Right,
+/// Home, End, PageUp, PageDown). Mirrored in `userlib`.
+///
+/// Deliberately **outside** `Read`'s line discipline: a full-screen
+/// editor needs raw keystrokes — no echo, no line assembly — and it
+/// owns the console exclusively while it runs (the single-consumer
+/// rule of [`crate::keyboard`]: the shell is not polling during a user
+/// process, so `next_event` is uncontended).
+pub const NR_KEY_READ: u64 = 25;
+
+/// The extended-key base (`0x80 | n`): Up, Down, Left, Right, Home,
+/// End, PageUp, PageDown — the order of [`crate::keyboard::Key`]'s
+/// non-character variants.
+pub const KEY_EXT_BASE: i64 = 0x80;
 
 /// Nobody owns the console yet. Kept out of the `u32` pid space (pids start
 /// at 0 in the scheduler's identity mapping).
@@ -222,6 +239,48 @@ fn pump() {
 
 // --- Syscall implementations ---------------------------------------------
 
+/// One raw key event, `0` when none is waiting. Serial first (the QEMU
+/// smoke path types through COM1), then the decoded keyboard — the same
+/// precedence and single-poll-per-syscall shape as [`pump`]. Bounded:
+/// both wires are polled registers, one read each, never a spin.
+fn sys_key_read() -> i64 {
+    if let Some(byte) = crate::serial::SerialPort::COM1.read_byte() {
+        return match byte {
+            b'\r' | b'\n' => 0x0D,
+            0x08 | 0x7f => 0x08,
+            0x1b => 0x1B,
+            b if b.is_ascii_graphic() || b == b' ' => b as i64,
+            _ => 0,
+        };
+    }
+    match crate::keyboard::next_event() {
+        Some(event) => encode_key(event),
+        None => 0,
+    }
+}
+
+/// [`crate::keyboard::Key`] → the [`NR_KEY_READ`] wire encoding.
+fn encode_key(key: crate::keyboard::Key) -> i64 {
+    use crate::keyboard::Key;
+    match key {
+        Key::Char(c) if c.is_ascii() => c as u8 as i64,
+        Key::Char(_) => 0, // non-ASCII input is dropped, never mangled
+        Key::Enter => 0x0D,
+        Key::Backspace => 0x08,
+        Key::Tab => 0x09,
+        Key::Esc => 0x1B,
+        Key::Delete => 0x7F,
+        Key::Up => KEY_EXT_BASE,
+        Key::Down => KEY_EXT_BASE + 1,
+        Key::Left => KEY_EXT_BASE + 2,
+        Key::Right => KEY_EXT_BASE + 3,
+        Key::Home => KEY_EXT_BASE + 4,
+        Key::End => KEY_EXT_BASE + 5,
+        Key::PageUp => KEY_EXT_BASE + 6,
+        Key::PageDown => KEY_EXT_BASE + 7,
+    }
+}
+
 fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     if fd != 0 {
         return EINVAL;
@@ -326,6 +385,7 @@ pub fn dispatch_extra(nr: u64, args: [u64; 6]) -> Option<i64> {
     ensure_user_vm();
     let ret = match nr {
         NR_READ => sys_read(args[0], args[1], args[2]),
+        NR_KEY_READ => sys_key_read(),
         NR_VGA_DIMS => sys_vga_dims(),
         NR_VGA_PUT_CELL => sys_vga_put(args[0], args[1], args[2], args[3]),
         NR_VGA_CLEAR => sys_vga_clear(),
