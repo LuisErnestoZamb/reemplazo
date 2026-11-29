@@ -194,6 +194,8 @@ pub(crate) fn load(raw: &[u8]) -> Result<LoadedProcess, LoadError> {
 /// every page mapped user-accessible and the two stacks were allocated.
 /// `FATAL: elf:` + halt for a present but malformed module.
 pub(crate) fn boot_proof() {
+    // M1: the user process is about to be watched on the panel.
+    crate::fb::enable_mirror();
     let Some(raw) = module::hello_bytes() else {
         crate::logdisk::log(0xE1, b"no user module");
         return;

@@ -63,6 +63,7 @@ mod clock;
 mod console;
 mod drivers;
 mod ehci;
+mod fb;
 mod netlog;
 mod netstack;
 
@@ -688,15 +689,30 @@ enum MbiError {
 fn sync_vga(info: &BootInformation) {
     let text = match info.framebuffer_tag() {
         Some(Ok(fb)) => {
-            let text = matches!(fb.buffer_type(), Ok(FramebufferType::Text));
-            vga::sync(
-                fb.address() as usize,
-                fb.width() as usize,
-                fb.height() as usize,
-                fb.pitch() as usize,
-                text,
-            );
-            text
+            if matches!(fb.buffer_type(), Ok(FramebufferType::Text)) {
+                vga::sync(
+                    fb.address() as usize,
+                    fb.width() as usize,
+                    fb.height() as usize,
+                    fb.pitch() as usize,
+                    true,
+                );
+            } else {
+                // Graphics framebuffer (entry.S now asks for one):
+                // 0xb8000 does not retain text under VBE, so the cell
+                // buffer moves to kernel RAM (every smoke still reads
+                // it back byte-for-byte) and fb.rs mirrors the cells
+                // as pixels. Indexed/unsupported modes keep text.
+                vga::init_ram();
+                // The early banner was written to 0xb8000 before the
+                // tag was read (dead memory under VBE): restate it as
+                // the FIRST line of the RAM console so VGA_OK proves
+                // the same pipeline (emit -> cell buffer -> read-back)
+                // as in text mode — holds() checks row 0.
+                serial_println!("reemplazo kernel: long mode");
+                fb::init(fb);
+            }
+            true
         }
         // A tag we cannot parse: refuse to write (fail-safe).
         Some(Err(_)) => {
@@ -715,6 +731,7 @@ fn sync_vga(info: &BootInformation) {
         halt();
     }
     serial_println!("VGA_OK"); // machine-checked by `cargo xtask smoke`
+    fb::status_marker(); // FB_OK — always printed, chain-stable
 }
 
 /// Read and validate the Multiboot2 information structure.

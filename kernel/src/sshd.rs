@@ -1070,6 +1070,7 @@ fn run_command(
         // monitor can see them. Launched over SSH from the dev machine
         // — no reboot, no GRUB, no disk changes.
         serial_println!("ssh: showcase — TUI, editor, browser on VGA");
+        crate::fb::enable_mirror();
         crate::apps::tui::boot_proof();
         crate::power::wait_ms(12_000);
         serial_println!("ssh: showcase — editor");

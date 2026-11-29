@@ -179,6 +179,8 @@ pub fn run_bare(stack: &mut Stack, payloads: &Payloads) -> ! {
 }
 
 fn run_inner(stack: &mut Stack, payloads: &Payloads, launch_user: bool) -> ! {
+    // M1: a human is watching now — mirror the console to pixels.
+    crate::fb::enable_mirror();
     keyboard::init();
     serial_println!("SHELL_OK"); // machine-checked by `cargo xtask smoke`
     if launch_user {
@@ -242,6 +244,8 @@ fn idle() {
     if deadline != 0 && crate::clock::now_ms() >= deadline {
         crate::power::reboot();
     }
+    // M1: leave the mirror exact before halting the CPU for a spin.
+    crate::vga::idle_flush();
     let rflags: u64;
     // SAFETY: `pushfq`/`pop` is the documented way to read RFLAGS; the
     // output register is written by the `pop` alone, and flags are
