@@ -242,6 +242,9 @@ fn idle() {
     // to the loader's one-shot instead of stranding the machine.
     let deadline = WATCHDOG_DEADLINE.load(Ordering::Relaxed);
     if deadline != 0 && crate::clock::now_ms() >= deadline {
+        // Prove the watchdog actually fired (vs. the machine hanging
+        // before it could): a record on the persistent log.
+        crate::logdisk::log(0xA9, b"watchdog fired");
         crate::power::reboot();
     }
     // M1: leave the mirror exact before halting the CPU for a spin.

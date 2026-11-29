@@ -1143,6 +1143,31 @@ fn run_command(
         }
         return (out, len, 0);
     }
+    if rest == b"usbdebug" {
+        // Why the USB keyboard did not enumerate (controllers tried,
+        // availability, the exact bring-up failure).
+        let (count, avail, err) = crate::usb::debug_info();
+        let (sc, outcome) = crate::usb::port_debug();
+        let (vid, pid, iface, ep, bint) = crate::usb::keyboard_identity();
+        let text = alloc::format!(
+            "usb: controllers={count} available={avail} last_error={err:?} kbd={vid:04x}:{pid:04x} iface={iface} ep={ep:#04x} bInterval={bint} ports={sc:04x?} outcome={outcome:?}\n"
+        );
+        let len = text.len().min(out.len());
+        out[..len].copy_from_slice(text.as_bytes());
+        return (out, len, 0);
+    }
+    if rest == b"kbdtest" {
+        // Hardware bring-up diagnostic: poll the USB keyboard while the
+        // operator presses keys, and report what the interrupt pipe did.
+        let (avail, dead, nak, complete, err, byte, st) = crate::usb::poll_debug(60);
+        let (mp, mp0, ls, addr) = crate::usb::poll_params();
+        let text = alloc::format!(
+            "usb: avail={avail} dead={dead} nak={nak} complete={complete} err={err:?} first_byte={byte:?} first_status={st:#010x} maxpkt={mp} maxpkt0={mp0} low_speed={ls} addr={addr}\n"
+        );
+        let len = text.len().min(out.len());
+        out[..len].copy_from_slice(text.as_bytes());
+        return (out, len, 0);
+    }
     if rest == b"reboot" {
         // Remote recovery: the operator can always return the machine
         // to the loader's next entry (the one-shot GRUB cycle).
