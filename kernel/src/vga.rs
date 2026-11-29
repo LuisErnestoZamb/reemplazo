@@ -88,7 +88,19 @@ impl TextConsole {
         // `core::ptr::copy` handles the overlap.
         unsafe {
             core::ptr::copy(self.base.add(line), self.base, (self.rows - 1) * line);
-            core::ptr::write_bytes(self.base.add((self.rows - 1) * line), b' ', line);
+        }
+        // Clear the new last line with proper (space, ATTR) cells. A raw
+        // write_bytes would leave 0x20 in the *attribute* bytes — a green
+        // background, which the framebuffer mirror makes visible (and
+        // which was wrong in text mode too).
+        let last = (self.rows - 1) * line;
+        for cell in 0..self.cols {
+            // SAFETY: `last + cell*CELL + 1` stays inside the buffer
+            // (cell < cols, last = (rows-1)*cols*CELL).
+            unsafe {
+                core::ptr::write_volatile(self.base.add(last + cell * CELL), b' ');
+                core::ptr::write_volatile(self.base.add(last + cell * CELL + 1), ATTR);
+            }
         }
         self.cursor = (self.rows - 1) * self.cols;
         // M1: the whole buffer moved — coalesce the mirror's repair
