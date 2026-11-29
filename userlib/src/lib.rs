@@ -26,7 +26,7 @@ pub const NR_TIME: u64 = 3;
 // Hito 3 — console + VGA service (mirrors kernel/src/userland/console.rs).
 pub const NR_READ: u64 = 4;
 /// `key_read() -> i64` — one raw key event (see [`key_read`]).
-pub const NR_KEY_READ: u64 = 25;
+pub const NR_KEY_READ: u64 = 30;
 pub const NR_VGA_DIMS: u64 = 5;
 pub const NR_VGA_PUT_CELL: u64 = 6;
 pub const NR_VGA_CLEAR: u64 = 7;
