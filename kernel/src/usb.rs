@@ -238,6 +238,12 @@ const DATA_BUF_LEN: usize = 256;
 const POLL_LIMIT: u32 = 5_000_000;
 /// Tick deadline (PIT `HZ = 100` → 10 ticks = 100 ms) for one transfer.
 const TRANSFER_TICKS: u64 = 20;
+/// How long an interrupt-IN TD may NAK before we call it idle: 4 ticks
+/// = 40 ms, ~5 bInterval(8 ms) windows for the device to deliver a
+/// report. Aborting on the *first* NAK is what left the real keyboard
+/// silent: the controller retries on the next frame, so we must wait
+/// for the TD to complete instead of unlinking it immediately.
+const NAK_TICKS: u64 = 4;
 /// Frame-counter wait bound: one frame is 1 ms; 5 ticks = 50 ms.
 const FRAME_TICKS: u64 = 5;
 /// HCRESET self-clear and post-reset/start waits: 50 ms each (the USB
@@ -463,6 +469,78 @@ struct UsbKbd {
     /// The device answered on a low-speed port (PORTSC LSDA): every
     /// TD this keyboard schedules carries [`TD_LOW_SPEED`].
     low_speed: bool,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
+    /// Raw TD status of the last interrupt poll (diagnostics).
+    last_status: u32,
     /// The keyboard's interrupt-IN endpoint (validated by `usbwire`).
     endpoint: usbwire::EndpointDescriptor,
     /// Interrupt pipe data toggle (DATA0 at endpoint enable, USB 2.0
@@ -566,6 +644,42 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
 
     let mut kbd = UsbKbd {
         low_speed: false, // set by the port scan below, before enumeration
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
+        last_status: 0,
         io,
         _fl_frame: fl_frame,
         _arena_frame: arena_frame,
@@ -625,6 +739,7 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
         // not device data).
         serial_println!("usb: port {port} status {sc:#06x}");
         if sc & PORT_CCS == 0 {
+            record_port(sc, 0);
             continue; // nothing connected
         }
         let low_speed = sc & PORT_LSDA != 0;
@@ -644,11 +759,38 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
         // it addressed, enumeration below starts clean.
         reg_write(io, PORTSC1 + 2 * port, PORT_PR | PORT_CSC | PORT_PEC);
         wait_ticks(PORT_RESET_TICKS);
-        reg_write(io, PORTSC1 + 2 * port, PORT_PE | PORT_CSC | PORT_PEC);
+        // Clear the reset **without** writing PE: on the real UHCI the
+        // controller enables the port itself after the reset-recovery
+        // interval (QEMU accepts a manual PE write, the MacBook's does
+        // not — the first hardware run left PE=0 on every occupied
+        // port). Poll for PE with a bounded deadline instead.
+        reg_write(io, PORTSC1 + 2 * port, PORT_CSC | PORT_PEC);
+        // Reset-recovery interval first: on the real UHCI the port must
+        // not be enabled at the instant PR clears (the MacBook's first
+        // run left PE=0 on every occupied port).
         wait_ticks(PORT_SETTLE_TICKS);
-        let sc = reg_read(io, PORTSC1 + 2 * port);
+        let mut spins = 0u32;
+        let deadline = crate::pit::ticks().saturating_add(PORT_SETTLE_TICKS * 4);
+        let mut sc = reg_read(io, PORTSC1 + 2 * port);
+        // The real controller enables the port itself after recovery;
+        // poll for that first, then fall back to the explicit enable
+        // write QEMU's model needs.
+        while sc & PORT_PE == 0 && sc & PORT_CCS != 0 {
+            if spins > POLL_LIMIT || crate::pit::ticks() >= deadline {
+                break;
+            }
+            spins += 1;
+            core::hint::spin_loop();
+            sc = reg_read(io, PORTSC1 + 2 * port);
+        }
+        if sc & PORT_PE == 0 && sc & PORT_CCS != 0 {
+            reg_write(io, PORTSC1 + 2 * port, PORT_PE | PORT_CSC | PORT_PEC);
+            wait_ticks(PORT_SETTLE_TICKS);
+            sc = reg_read(io, PORTSC1 + 2 * port);
+        }
         if sc & PORT_CCS == 0 || sc & PORT_PE == 0 {
             serial_println!("usb: port {port} did not enable after reset ({sc:#06x})");
+            record_port(sc, 4);
             continue; // no device survived — try next port
         }
 
@@ -659,13 +801,29 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
                     boot.interface_number,
                     boot.endpoint.address
                 );
+                // SAFETY: boot-path record, single core.
+                unsafe {
+                    KBD_VID = vid;
+                    KBD_PID = pid;
+                    KBD_IFACE = boot.interface_number;
+                    KBD_EP = boot.endpoint.address;
+                    KBD_BINTERVAL = boot.endpoint.interval;
+                    KBD_MAXPKT = boot.endpoint.max_packet_size;
+                    KBD_MAXPKT0 = kbd.maxpkt0;
+                    KBD_LOWSPEED = kbd.low_speed;
+                    KBD_ADDR = kbd.addr;
+                }
                 return Ok(Some(kbd));
             }
             Err(EnumErr::NotKeyboard) => {
                 serial_println!("usb: port {port} device is not a boot keyboard");
+                record_port(sc, 1);
                 continue;
             }
-            Err(EnumErr::Broken(why)) => return Err(why),
+            Err(EnumErr::Broken(why)) => {
+                record_port(sc, 2);
+                return Err(why);
+            }
         }
     }
 
@@ -984,6 +1142,7 @@ impl UsbKbd {
     /// chain, so later TDs would never run), or NAK when allowed.
     fn wait_td(&self, n: usize, allow_nak: bool) -> Result<Done, &'static str> {
         let deadline = crate::pit::ticks().saturating_add(TRANSFER_TICKS);
+        let nak_deadline = crate::pit::ticks().saturating_add(NAK_TICKS);
         let mut spins = 0u32;
         loop {
             // SAFETY: our TD ring; `status` is device-owned DMA output
@@ -996,7 +1155,12 @@ impl UsbKbd {
                 return Ok(Done::Complete);
             }
             if allow_nak && st & TD_NAK != 0 {
-                return Ok(Done::Nak);
+                // NAK with ACTIVE still set = the device is not ready
+                // *yet*; the controller retries on the next frame. Only
+                // give up after NAK_TICKS, never on the first NAK.
+                if crate::pit::ticks() >= nak_deadline {
+                    return Ok(Done::Nak);
+                }
             }
             if spins > POLL_LIMIT || crate::pit::ticks() >= deadline {
                 // Diagnose the real culprit: a mid-chain error leaves
@@ -1130,7 +1294,10 @@ impl UsbKbd {
             len: usize::from(self.endpoint.max_packet_size),
             buffer: self.data_phys(),
         };
-        match self.run_specs(core::slice::from_ref(&spec), true)? {
+        let outcome = self.run_specs(core::slice::from_ref(&spec), true)?;
+        // SAFETY: our TD ring, post-completion read (diagnostics).
+        self.last_status = unsafe { read_volatile(self.td_ptr(0)) }.status;
+        match outcome {
             Done::Nak => Ok(None),
             Done::Complete => {
                 // SAFETY: our TD ring, post-completion read.
@@ -1206,6 +1373,71 @@ fn setup(bm: u8, request: u8, value: u16, index: u16, length: u16) -> [u8; 8] {
     ]
 }
 
+/// Last enumeration failure (hardware bring-up diagnostics): the
+/// reason string plus how many UHCI controllers were tried. Read by
+/// the ssh `usbdebug` command on machines with no serial port.
+static mut LAST_ERROR: Option<&'static str> = None;
+static mut UHCI_COUNT: u32 = 0;
+/// The enumerated keyboard's identity (vid/pid/interface/endpoint) —
+/// proves which device and which interrupt endpoint the poll uses.
+static mut KBD_VID: u16 = 0;
+static mut KBD_PID: u16 = 0;
+static mut KBD_IFACE: u8 = 0;
+static mut KBD_EP: u8 = 0;
+static mut KBD_BINTERVAL: u8 = 0;
+static mut KBD_MAXPKT: u16 = 0;
+static mut KBD_MAXPKT0: u8 = 0;
+static mut KBD_LOWSPEED: bool = false;
+static mut KBD_ADDR: u8 = 0;
+
+/// `(max_packet_size, maxpkt0, low_speed, addr)` of the enumerated
+/// keyboard, for the hardware diagnostic.
+pub fn poll_params() -> (u16, u8, bool, u8) {
+    // SAFETY: written once by `enumerate` on success, read-only after.
+    unsafe { (KBD_MAXPKT, KBD_MAXPKT0, KBD_LOWSPEED, KBD_ADDR) }
+}
+
+/// `(vid, pid, interface_number, endpoint_address)` of the enumerated
+/// keyboard, all zero when none was found.
+pub fn keyboard_identity() -> (u16, u16, u8, u8, u8) {
+    // SAFETY: written once by `enumerate` on success, read-only after.
+    unsafe { (KBD_VID, KBD_PID, KBD_IFACE, KBD_EP, KBD_BINTERVAL) }
+}
+/// Raw PORTSC per probed port (max 8) plus the outcome:
+/// 0 = nothing connected, 1 = not a boot keyboard, 2 = broken,
+/// 3 = found, 4 = did not enable after reset. The values that tell a
+/// serial-less machine why its keyboard never appears.
+static mut PORT_SC: [u16; 8] = [0; 8];
+static mut PORT_OUTCOME: [u8; 8] = [0; 8];
+static mut PORT_N: usize = 0;
+
+fn record_port(sc: u16, outcome: u8) {
+    // SAFETY: boot-path record, single core, bounded by the array.
+    unsafe {
+        if PORT_N < 8 {
+            PORT_SC[PORT_N] = sc;
+            PORT_OUTCOME[PORT_N] = outcome;
+            PORT_N += 1;
+        }
+    }
+}
+
+/// `(raw_status, outcome)` per probed port, for `usbdebug`.
+pub fn port_debug() -> ([u16; 8], [u8; 8]) {
+    // SAFETY: written once by `init` during boot, read-only afterwards.
+    unsafe { (PORT_SC, PORT_OUTCOME) }
+}
+
+/// `(controllers_tried, keyboard_available, last_error)`.
+pub fn debug_info() -> (u32, bool, Option<&'static str>) {
+    // SAFETY: written once by `init` during boot, read-only afterwards.
+    (
+        unsafe { UHCI_COUNT },
+        AVAILABLE.load(Ordering::Relaxed),
+        unsafe { LAST_ERROR },
+    )
+}
+
 /// Entry point (called from `kernel_main` right after `PCI_OK`).
 ///
 /// - **No UHCI in the scan** → returns silently, printing nothing:
@@ -1223,6 +1455,8 @@ pub fn init(scan: &Scan) {
             continue;
         }
         found_uhci = true;
+        // SAFETY: boot-path counter, single core.
+        unsafe { UHCI_COUNT += 1 };
         serial_println!(
             "usb: UHCI at {} ({:04x}:{:04x})",
             dev.location,
@@ -1262,6 +1496,8 @@ pub fn init(scan: &Scan) {
                 // machine: without a serial port the only way out is
                 // the power button, so USB problems degrade to a
                 // warning (the keyboard simply stays unavailable).
+                // SAFETY: boot-path record, single core.
+                unsafe { LAST_ERROR = Some(why) };
                 serial_println!("usb: enumeration failed (continuing without a keyboard): {why}");
             }
         }
@@ -1303,6 +1539,65 @@ pub fn poll() {
         crate::logdisk::log(0xF4, format!("usb: kbd dead: {why}").as_bytes());
         kbd.dead = true;
     }
+}
+
+/// One-shot hardware diagnostic: poll the keyboard's interrupt pipe
+/// `iters` times and report `(available, dead, nak, complete, first_error,
+/// first_scancode)`. Distinguishes the three hardware realities — no
+/// device (not available), a dead pipe (error latched), and a live pipe
+/// that only ever NAKs (no reports even on keypress) — from a working
+/// one (reports complete). Bounded by `iters`, no allocation.
+pub fn poll_debug(iters: u32) -> (bool, bool, u32, u32, Option<&'static str>, Option<u8>, u32) {
+    if !AVAILABLE.load(Ordering::Relaxed) {
+        return (false, true, 0, 0, None, None, 0);
+    }
+    // SAFETY: as `poll` — single consumer, polled, no IRQ handler.
+    let kbd = unsafe { (*core::ptr::addr_of_mut!(KBD)).as_mut() };
+    let Some(kbd) = kbd else {
+        return (true, true, 0, 0, None, None, 0);
+    };
+    let mut nak = 0u32;
+    let mut complete = 0u32;
+    let mut first_error = None;
+    let mut first_byte = None;
+    let mut first_status = 0u32;
+    for i in 0..iters {
+        match kbd.poll_interrupt() {
+            Ok(_) if i == 0 => first_status = kbd.last_status,
+            Ok(None) => {
+                if i == 0 {
+                    first_status = kbd.last_status;
+                }
+                nak += 1;
+            }
+            Ok(Some(_report)) => {
+                if i == 0 {
+                    first_status = kbd.last_status;
+                }
+                complete += 1;
+                let _ = kbd.enqueue(&_report);
+                if first_byte.is_none() {
+                    first_byte = next_scancode();
+                }
+                break; // a report arrived: the pipe works, stop here
+            }
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+                break;
+            }
+        }
+    }
+    (
+        true,
+        kbd.dead,
+        nak,
+        complete,
+        first_error,
+        first_byte,
+        first_status,
+    )
 }
 
 /// Pop one translated set-1 scancode byte for `keyboard.rs`'s
