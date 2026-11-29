@@ -23,6 +23,19 @@ mb2_header_start:
     .long 0                                    /* architecture: i386 protected mode */
     .long mb2_header_end - mb2_header_start    /* header_length, incl. tags */
     .long -(0xe85250d6 + (mb2_header_end - mb2_header_start)) /* checksum */
+    /* framebuffer request (spec §3.1.6): type=5, flags=0 (preferred,
+     * not required — GRUB may fall back to text mode if the firmware
+     * has no such mode), width=1024, height=768, depth=32.
+     * GRUB sets a VBE graphics mode before jumping to the kernel and
+     * reports it in the MB2 framebuffer tag (kind=RGB), which fb.rs
+     * drives. Text-mode firmware (or a refusal) keeps the classic
+     * 0xb8000 path — the boot chain works either way. */
+    .short 5
+    .short 0
+    .long 1024
+    .long 768
+    .long 32
+    .long 0                                  /* pad to the 8-byte tag alignment */
     /* terminating tag: type=0, flags=0, size=8 */
     .short 0
     .short 0

@@ -42,7 +42,10 @@ const TOOLS_IMAGE: &str = "reemplazo-tools";
 /// proved too tight the day the kernel crossed 2 MiB; 60 s keeps the
 /// failure mode honest (the guest is still *working*, not hung — every
 /// poll/socket wait has its own bound).
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Budget for the installer chain. Dominated by real network fetches
+/// (GitHub ls-remote/fetch/push), which vary well past 60 s on a slow
+/// link — the text-mode baseline needs the same headroom as graphics.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(90);
 /// ([`KEYBOARD_PHASE_TIMEOUT`]) because it starts only once the shell
 /// is up.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -85,8 +88,8 @@ const DISK_BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 /// `ata::probe` correctly finds no installer source magic and the
 /// installer stays silent — the neutrality rule, observed here from the
 /// other side.
-const DISK_BOOT_MARKERS: [&str; 8] = [
-    "BOOT_OK", "VGA_OK", "MEM_OK", "ALLOC_OK", "RTC_OK", "PCI_OK", "E1000_OK", "SHELL_OK",
+const DISK_BOOT_MARKERS: [&str; 9] = [
+    "BOOT_OK", "VGA_OK", "FB_OK", "MEM_OK", "ALLOC_OK", "RTC_OK", "PCI_OK", "E1000_OK", "SHELL_OK",
 ];
 
 /// Hash of the checkout path — the stable per-checkout discriminator.
@@ -2675,6 +2678,7 @@ fn smoke_user(root: &Path) -> bool {
     let markers: Vec<&str> = vec![
         "BOOT_OK",
         "VGA_OK",
+        "FB_OK",
         "MEM_OK",
         "ALLOC_OK",
         "RTC_OK",
@@ -2722,9 +2726,10 @@ fn smoke_user(root: &Path) -> bool {
 }
 
 fn smoke(root: &Path) -> bool {
-    const BASE_MARKERS: [&str; 30] = [
+    const BASE_MARKERS: [&str; 31] = [
         "BOOT_OK",
         "VGA_OK",
+        "FB_OK",
         "MEM_OK",
         "ALLOC_OK",
         "RTC_OK",

@@ -6,6 +6,10 @@ publish.workspace = true
 
 [dependencies]
 mbi = { path = "../mbi" }
+# 8x8 bitmap glyphs for the framebuffer text mirror (M1 of the desktop
+# plan): MIT, `no_std` with default features off (basic latin only — the
+# console is ASCII). No runtime allocation.
+font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
 # pkt-line codec + upload-pack advertisement parser (G1 of
 # docs/git-ssh-deps.md): from-scratch under dependency-policy
 # exception (a) — `gix-packetline` is std-only; rationale and the

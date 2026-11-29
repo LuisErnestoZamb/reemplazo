@@ -65,6 +65,9 @@ impl TextConsole {
                     core::ptr::write_volatile(self.base.add(cell), byte);
                     core::ptr::write_volatile(self.base.add(cell + 1), ATTR);
                 }
+                // M1: mirror the same cell as pixels on a graphics
+                // framebuffer (no-op when the machine is in text mode).
+                crate::fb::cell(self.cursor % self.cols, self.cursor / self.cols, byte, ATTR);
                 self.cursor += 1;
             }
         }
@@ -88,6 +91,9 @@ impl TextConsole {
             core::ptr::write_bytes(self.base.add((self.rows - 1) * line), b' ', line);
         }
         self.cursor = (self.rows - 1) * self.cols;
+        // M1: the whole buffer moved — coalesce the mirror's repair
+        // (time-throttled in `mirror`, forced from the idle loop).
+        crate::fb::note_scroll();
     }
 
     fn emit(&mut self, s: &str) {
@@ -175,6 +181,23 @@ pub fn init(addr: usize, cols: usize, rows: usize, pitch: usize) {
             esc: 0,
         });
     }
+}
+
+/// M1: a RAM-backed text buffer for graphics mode. Under VBE the
+/// legacy 0xb8000 window does not retain text (reads come back
+/// empty), but every smoke reads the console back byte-for-byte — so
+/// in graphics mode the cell buffer must be ordinary kernel RAM. The
+/// framebuffer driver mirrors these cells as pixels.
+static mut TEXT_RAM: [u8; 80 * 25 * CELL] = [0; 80 * 25 * CELL];
+
+/// Bind the console to the RAM text buffer (graphics mode only).
+pub fn init_ram() {
+    // SAFETY: the static is kernel-owned, exactly 80*25 cells, and
+    // lives for the whole kernel; single writer during early boot.
+    let base = core::ptr::addr_of_mut!(TEXT_RAM) as *mut u8;
+    // Zero it so the first verify does not see stale bytes.
+    unsafe { core::ptr::write_bytes(base, 0, 80 * 25 * CELL) };
+    init(base as usize, 80, 25, 160);
 }
 
 /// Reconcile with the bootloader's real framebuffer tag: keep the
@@ -351,6 +374,19 @@ pub fn mirror(args: fmt::Arguments<'_>) {
     if let Some(console) = console {
         use fmt::Write as _;
         let _ = console.write_fmt(args);
+        // M1: repair the mirror after any scroll this print caused.
+        crate::fb::maybe_repaint(console.base, console.cols, console.rows);
+    }
+}
+
+/// Force the mirror's repair from the shell's idle loop (final screens
+/// must be exact even inside the throttle window).
+pub fn idle_flush() {
+    // SAFETY: single core; the console is only mutated here and in
+    // init/sync/disable during early boot.
+    let console = unsafe { &mut *core::ptr::addr_of_mut!(CONSOLE) };
+    if let Some(console) = console {
+        crate::fb::idle_repaint(console.base, console.cols, console.rows);
     }
 }
 
