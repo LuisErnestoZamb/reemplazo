@@ -471,76 +471,6 @@ struct UsbKbd {
     low_speed: bool,
     /// Raw TD status of the last interrupt poll (diagnostics).
     last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
-    /// Raw TD status of the last interrupt poll (diagnostics).
-    last_status: u32,
     /// The keyboard's interrupt-IN endpoint (validated by `usbwire`).
     endpoint: usbwire::EndpointDescriptor,
     /// Interrupt pipe data toggle (DATA0 at endpoint enable, USB 2.0
@@ -644,41 +574,6 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
 
     let mut kbd = UsbKbd {
         low_speed: false, // set by the port scan below, before enumeration
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
-        last_status: 0,
         last_status: 0,
         io,
         _fl_frame: fl_frame,

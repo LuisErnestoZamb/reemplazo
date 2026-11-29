@@ -81,6 +81,14 @@ impl SerialPort {
     /// polled like the TX side; interrupt-driven RX arrives with the
     /// keyboard/IRQ milestone.
     pub fn read_byte(self) -> Option<u8> {
+        // A missing UART reads 0xFF on every register (bus float): the
+        // data-ready bit then looks permanently set and the shell would
+        // eat phantom serial bytes and never reach the keyboard (the
+        // MacBook has no COM1). Treat an all-ones LSR as "no device".
+        // SAFETY: read-only probe of the documented COM1 status port.
+        if unsafe { crate::port::inb(COM1_BASE + 5) } == 0xFF {
+            return None;
+        }
         self.uart().try_receive_byte().ok()
     }
 }
