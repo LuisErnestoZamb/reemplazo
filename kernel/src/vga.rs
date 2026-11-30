@@ -296,6 +296,11 @@ pub fn put_cell(x: usize, y: usize, glyph: u8, attr: u8) -> bool {
         core::ptr::write_volatile(console.base.add(offset), glyph);
         core::ptr::write_volatile(console.base.add(attr_at), attr);
     }
+    // M1: app frames go through this path (apps::screen::flush_diff),
+    // not through TextConsole::put — mirror them to pixels too, or the
+    // editor/TUI/browser are invisible on the MacBook's panel (they run
+    // and read keys but their frame never appears — the "frozen" edit).
+    crate::fb::cell(x, y, glyph, attr);
     true
 }
 
@@ -350,6 +355,9 @@ pub fn clear_screen() {
     }
     console.cursor = 0; // next mirrored print starts top-left
     console.esc = 0; // no half-consumed escape sequence survives
+    // M1: clear the mirrored pixels too, or the app frame stays on the
+    // panel after the buffer is already blank.
+    crate::fb::clear(0x000000);
 }
 
 /// Byte offset of cell `(x, y)` — `None` when out of range or on

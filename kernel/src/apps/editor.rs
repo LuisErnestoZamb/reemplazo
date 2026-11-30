@@ -1049,6 +1049,14 @@ fn next_key() -> EdKey {
         {
             return key;
         }
+        // A dead keyboard must not spin forever on a serial-less
+        // machine: bail out to the shell with an error instead.
+        if crate::usb::is_dead() {
+            return EdKey::Key(Key::Esc);
+        }
+        // Keep polling with the CPU's spin hint; the dead-keyboard guard
+        // above guarantees that a machine without input cannot spin here
+        // forever.
         core::hint::spin_loop();
     }
 }
