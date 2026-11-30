@@ -495,6 +495,12 @@ fn parse_endpoint(desc: &[u8]) -> Result<EndpointDescriptor, Error> {
 /// exist, and one of them must be the report descriptor (type 0x22)
 /// with a non-zero length within [`MAX_REPORT_DESCRIPTOR_LEN`].
 fn parse_hid(desc: &[u8]) -> Result<HidDescriptor, Error> {
+    // A HID descriptor is at least 6 bytes (bLength + type + bcdHID +
+    // bCountryCode + bNumDescriptors). Checking before any indexing:
+    // a 2-5 byte HID descriptor must not panic enumeration.
+    if desc.len() < 6 {
+        return Err(Error::Truncated);
+    }
     if desc[1] != DT_HID {
         return Err(Error::Malformed);
     }

@@ -81,6 +81,9 @@ const IP_CAP: usize = 4;
 const RECV_STAGE: usize = 2048;
 /// Per-operation deadline (wall clock ms), bounded even if the mock dies.
 const OP_MS: u64 = 5_000;
+/// Hardware-independent iteration budget for the network loops: with
+/// IF masked the PIT deadline never expires, so this is the real stop.
+const MAX_NET_ITERS: u32 = 2_000_000;
 /// Local ports for the user sockets begin above every boot-chain port
 /// (49152..=49167), so a lingering TIME-WAIT never collides.
 const LOCAL_PORT_BASE: u16 = 49_200;
@@ -353,12 +356,18 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
             return false;
         }
         let deadline = clock::now_ms() + OP_MS;
+        // A PIT-based deadline never expires with IF masked (the int 0x80
+        // gate and the new frames' rflags keep IF clear): an unreachable
+        // peer would hang ring 0 forever. Add a hardware-independent
+        // iteration budget as the actual stop condition.
+        let mut iters = 0u32;
         loop {
             stack.poll();
             if stack.sockets.get::<tcp::Socket>(handle).state() == tcp::State::Established {
                 return true;
             }
-            if clock::now_ms() > deadline {
+            iters += 1;
+            if iters > MAX_NET_ITERS || clock::now_ms() > deadline {
                 return false;
             }
         }
@@ -419,6 +428,7 @@ fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
     with_stack(|stack| {
         let deadline = clock::now_ms() + OP_MS;
         let mut sent = 0usize;
+        let mut iters = 0u32;
         while sent < bytes.len() {
             stack.poll();
             match stack
@@ -432,7 +442,8 @@ fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
                     {
                         return sent as i64;
                     }
-                    if clock::now_ms() > deadline {
+                    iters += 1;
+                    if iters > MAX_NET_ITERS || clock::now_ms() > deadline {
                         return if sent == 0 { EAGAIN } else { sent as i64 };
                     }
                 }
@@ -568,18 +579,24 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
     let raw = ip_packed.to_be_bytes();
     let ip = Ipv4Address::new(raw[0], raw[1], raw[2], raw[3]);
     let local_port = LOCAL_PORT_BASE.saturating_add(POOL_PLAIN as u16);
-    // The plain connection is dropped: `tls_open` connects its own socket
-    // to :443 against the same IP. The old handle is no longer usable.
+    // The plain connection is dropped: `tls_open_soft` connects its own
+    // socket to :443 against the same IP. The old handle is no longer usable.
     let _ = with_stack(|stack| {
         stack.sockets.get_mut::<tcp::Socket>(handle_plain).abort();
     });
     let connected = with_stack(|stack| {
-        // SAFETY: `tls_open` borrows this stack for the lifetime of the
-        // session. The borrow is transmuted to 'static below so it can be
-        // stored in `SESSION`; `tls_busy()` then forbids every other
-        // stack-touching syscall until `SockClose` drops the session.
-        let session = crate::tls::tls_open(stack, handle_tls, ip, host, local_port);
-        // SAFETY: the stack address is stable (`register`), single core,
+        // Only a successful handshake produces a session. Transmuting the
+        // outer Result would reinterpret its error representation as a live
+        // TlsConnection and cause undefined behavior on a later send/close.
+        let session = match crate::tls::tls_open_soft(stack, handle_tls, ip, host, local_port) {
+            Ok(session) => session,
+            Err(_) => return false,
+        };
+        // SAFETY: `tls_open_soft` borrows this stack for the lifetime of the
+        // session. The successful inner connection's borrow is transmuted to
+        // 'static below so it can be stored in `SESSION`; `tls_busy()` then
+        // forbids every other stack-touching syscall until `SockClose` drops
+        // the session. The stack address is stable (`register`), single core,
         // IF=0, and no other borrow is created while the session is live.
         let session: Session = unsafe { core::mem::transmute(session) };
         // SAFETY: `SESSION` is single-core, IF=0, and `tls_busy()` was

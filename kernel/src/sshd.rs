@@ -1135,9 +1135,17 @@ fn run_command(
         crate::console::begin();
         crate::shell::execute(stack, crate::install::captured(), line);
         let captured = crate::console::end();
-        let len = captured.len().min(out.len());
+        // Two distinct truncation conditions: the console's 8 KiB cap
+        // (console::truncated) AND the exec output buffer being smaller
+        // than the captured text. Reserve space for the marker in both.
+        let truncated = captured.len() > out.len() || crate::console::truncated();
+        let len = if truncated {
+            captured.len().min(out.len().saturating_sub(12))
+        } else {
+            captured.len().min(out.len())
+        };
         out[..len].copy_from_slice(&captured[..len]);
-        if crate::console::truncated() && len + 12 <= out.len() {
+        if truncated {
             out[len..len + 12].copy_from_slice(b"[truncated]\n");
             return (out, len + 12, 0);
         }

@@ -52,7 +52,7 @@ pub const NR_VGA_PEEK: u64 = 9;
 /// owns the console exclusively while it runs (the single-consumer
 /// rule of [`crate::keyboard`]: the shell is not polling during a user
 /// process, so `next_event` is uncontended).
-pub const NR_KEY_READ: u64 = 25;
+pub const NR_KEY_READ: u64 = 30;
 
 /// The extended-key base (`0x80 | n`): Up, Down, Left, Right, Home,
 /// End, PageUp, PageDown — the order of [`crate::keyboard::Key`]'s
@@ -244,6 +244,12 @@ fn pump() {
 /// precedence and single-poll-per-syscall shape as [`pump`]. Bounded:
 /// both wires are polled registers, one read each, never a spin.
 fn sys_key_read() -> i64 {
+    // Console input is owned too (L8): a background process must not
+    // steal the foreground editor's raw key events.
+    let perm = claim_or_check();
+    if perm != 0 {
+        return perm;
+    }
     if let Some(byte) = crate::serial::SerialPort::COM1.read_byte() {
         return match byte {
             b'\r' | b'\n' => 0x0D,
@@ -282,6 +288,12 @@ fn encode_key(key: crate::keyboard::Key) -> i64 {
 }
 
 fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
+    // Console input is owned too (L8): a background process must not
+    // steal the foreground editor's keyboard/serial stream.
+    let perm = claim_or_check();
+    if perm != 0 {
+        return perm;
+    }
     if fd != 0 {
         return EINVAL;
     }

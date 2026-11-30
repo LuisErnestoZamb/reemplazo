@@ -85,6 +85,12 @@ pub fn init(tag: &FramebufferTag) {
         serial_println!("fb: implausible geometry — text path kept");
         return;
     }
+    // Volatile u32 pixel access requires aligned base and pitch: a
+    // malformed firmware tag must not make the round-trip store invalid.
+    if tag.address() & 3 != 0 || pitch & 3 != 0 {
+        serial_println!("fb: unaligned base/pitch — text path kept");
+        return;
+    }
     // The `entry.S` identity map covers only the first 4 GiB: a
     // framebuffer above it would fault on the very first store. Check
     // the *whole* range (address + height*pitch), not just the base.

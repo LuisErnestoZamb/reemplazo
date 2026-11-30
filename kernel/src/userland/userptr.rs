@@ -151,10 +151,15 @@ pub fn validate(ptr: u64, len: usize) -> Result<(), i64> {
 /// handles by killing the process.
 pub fn validated_slice<'a>(ptr: u64, len: usize) -> Result<&'a [u8], i64> {
     validate(ptr, len)?;
+    if len == 0 {
+        // A zero-length slice must not be built from an arbitrary (possibly
+        // null) pointer: Rust requires non-null even for empty slices.
+        return Ok(&[]);
+    }
     // SAFETY: `validate` proved `ptr..ptr+len` lies inside one registered
     // user VMA and inside the user window, `len <= 64 KiB`, and the address
     // arithmetic did not overflow. `&[u8]` needs alignment 1 and a non-null
-    // (len > 0 here) pointer, both satisfied. No mutable reference to user
-    // memory is ever created.
+    // pointer, both satisfied. No mutable reference to user memory is ever
+    // created.
     Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) })
 }
