@@ -143,6 +143,12 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
         if entry.used.load(Ordering::Relaxed) != 0 {
             continue;
         }
+        // Truncate only after a free fd is secured, and before computing an
+        // append offset: O_TRUNC|O_APPEND must append at the new (zero) EOF,
+        // never preserve the old tail or the old length.
+        if flags & O_TRUNC != 0 {
+            vfs::truncate(slot);
+        }
         let off = if flags & O_APPEND != 0 {
             vfs::size(slot)
         } else {
