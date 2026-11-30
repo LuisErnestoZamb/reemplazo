@@ -408,13 +408,13 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     Some(pid)
 }
 
-/// Mark a process `Exited`. Its slot stays as a tombstone and is skipped
-/// by the picker. Returns false for an unknown/already-unused pid.
+/// Mark a live process `Exited`. Its slot stays as a tombstone and is skipped
+/// by the picker. Returns false for an unknown, unused, or already-exited pid.
 pub fn exit(pid: u32) -> bool {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
     match s.proc_mut(pid) {
-        Some(p) if p.is_allocated() => {
+        Some(p) if p.is_allocated() && p.state != State::Exited => {
             p.state = State::Exited;
             true
         }
