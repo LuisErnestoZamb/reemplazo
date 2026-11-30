@@ -93,7 +93,10 @@ pub struct Process {
     /// Top of the initial user stack, used when synthesizing the first
     /// CPL3 `iretq` frame.
     pub user_stack_top: u64,
-    /// Program break (reserved for the `brk` syscall).
+    /// First PT_LOAD page mapped by the loader. The coarse heap/data VMA is
+    /// `user_map_base..brk_end`; page-table validation rejects sparse holes.
+    pub user_map_base: u64,
+    /// Program break, initialized to the loader's highest PT_LOAD page end.
     pub brk_end: u64,
 
     /// Negative means free. Filled in by the syscall milestone.
@@ -124,6 +127,7 @@ impl Process {
             saved_context: core::ptr::null_mut(),
             user_entry: 0,
             user_stack_top: 0,
+            user_map_base: 0,
             brk_end: 0,
             fds: [-1; MAX_FDS],
             owns_console: false,
@@ -152,6 +156,7 @@ impl Process {
             saved_context: core::ptr::null_mut(),
             user_entry,
             user_stack_top,
+            user_map_base: 0,
             brk_end: 0,
             fds: [-1; MAX_FDS],
             owns_console: false,

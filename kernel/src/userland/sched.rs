@@ -35,7 +35,7 @@
 #![allow(dead_code)]
 
 use crate::idt::Frame as InterruptFrame;
-use crate::memory::{USER_BASE, USER_STACK_SIZE};
+use crate::memory::USER_STACK_SIZE;
 use crate::userland::process::{KERNEL_STACK_SIZE, MAX_FREE_FRAMES, MAX_PROCS, Process, State};
 use crate::userland::userptr::{Vm, set_vm};
 use core::ffi::c_void;
@@ -242,6 +242,26 @@ fn tss_rsp0_addr() -> Option<u64> {
     Some(base + TSS_RSP0_OFFSET)
 }
 
+/// Publish only the loader-derived mapping envelope and the real stack.
+/// Sparse PT_LOAD holes remain inside the coarse envelope by ABI necessity;
+/// `userptr` rejects them through the current page tables before dereference.
+fn publish_vm(p: &Process) {
+    if p.pid == 0 {
+        set_vm(Vm::NONE);
+        return;
+    }
+    let Some(stack_lo) = p.user_stack_top.checked_sub(USER_STACK_SIZE) else {
+        set_vm(Vm::NONE);
+        return;
+    };
+    set_vm(Vm {
+        brk_base: p.user_map_base,
+        brk_end: p.brk_end,
+        stack_base: stack_lo,
+        stack_end: p.user_stack_top,
+    });
+}
+
 /// Install `pid`'s kernel stack / page table as the current hardware
 /// context. Called inside `schedule` with IF=0.
 fn install_context(s: &Scheduler, pid: u32) {
@@ -256,20 +276,7 @@ fn install_context(s: &Scheduler, pid: u32) {
     // SAFETY: loading CR3 in ring 0 is always legal. The value comes from
     // a PCB captured from our own page table (or the ELF loader).
     unsafe { core::arch::asm!("mov cr3, {}", in(reg) p.cr3_phys, options(nostack)) };
-    // Publish the incoming process's VMAs before any of its syscalls can
-    // touch a user pointer (hito 2 debt): with Vm::NONE every Write is
-    // EFAULT. The ELF's PT_LOAD occupies the low user region, the stack
-    // the top of USER_END (both bounded by userptr's own caps).
-    if pid == 0 {
-        set_vm(Vm::NONE);
-    } else if let Some(stack_lo) = p.user_stack_top.checked_sub(USER_STACK_SIZE) {
-        set_vm(Vm {
-            brk_base: USER_BASE,
-            brk_end: p.brk_end,
-            stack_base: stack_lo,
-            stack_end: p.user_stack_top,
-        });
-    }
+    publish_vm(p);
 }
 
 /// Build the first CPL3 interrupt frame at the top of a fresh process's
@@ -378,12 +385,14 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     // inside this process's own kernel stack.
     unsafe { build_user_frame(frame, entry, user_stack_top) };
     let mut p = Process::new(pid, cr3_phys, top, entry, user_stack_top);
-    // U2b: publish the ELF's data region as the initial `brk` VMA,
-    // otherwise install_context() would overwrite it with 0 on each
-    // switch and every user Write after a Yield would be EFAULT.
-    // The loader maps the PT_LOAD at USER_BASE..USER_BASE+1 MiB; the
-    // userptr caps bound it, so a coarse but honest end is fine here.
-    p.brk_end = crate::memory::USER_BASE + (1 << 20);
+    // Derive the initial brk and the coarse mapping envelope from the pages
+    // the ELF loader actually mapped. Synthetic scheduler-proof processes
+    // have no user stack or mappings and therefore retain the fail-closed
+    // zero bounds; real boot/spawn processes use the same loader walk.
+    if let Some((map_base, brk_end)) = crate::memory::user_load_bounds(cr3_phys, user_stack_top) {
+        p.user_map_base = map_base;
+        p.brk_end = brk_end;
+    }
     p.saved_context = frame;
     p.quantum_left = QUANTUM_TICKS;
     // Give the fresh PCB a valid FPU image (the outgoing kernel state) so
@@ -552,6 +561,11 @@ pub fn first_frame(pid: u32) -> Option<*mut InterruptFrame> {
     if let Some(p) = s.proc_mut(pid) {
         p.state = State::Running;
         p.quantum_left = QUANTUM_TICKS;
+    }
+    if let Some(p) = s.proc(pid) {
+        // `enter_user` loads CR3 directly rather than going through
+        // `install_context`, so the first syscall needs this publication too.
+        publish_vm(p);
     }
     Some(frame.cast::<InterruptFrame>())
 }

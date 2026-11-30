@@ -384,7 +384,12 @@ mod user_space {
     const PT_PRESENT: u64 = 1 << 0;
     const PT_RW: u64 = 1 << 1;
     const PT_USER: u64 = 1 << 2;
+    const PT_HUGE: u64 = 1 << 7;
     const PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+    /// Effective R/W bit returned by [`current_user_page_flags`]. It is set
+    /// only when every level of the mapping permits writes.
+    pub const USER_PAGE_RW: u64 = PT_RW;
 
     /// Why a user mapping was refused.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,9 +433,11 @@ mod user_space {
     /// Read a 64-bit page-table entry through the identity map.
     fn read_entry(table: Frame, index: usize) -> u64 {
         let ptr = (table.start_phys() as usize + index * 8) as *const u64;
-        // SAFETY: `table` is an owned, allocated, identity-mapped frame and
-        // `index < 512` (all callers mask the virtual address with 0x1ff), so
-        // this 8-byte read stays inside it. No concurrent writer here.
+        // SAFETY: `table` is an allocated, identity-mapped frame and every
+        // caller supplies `index < 512` (masked or bounded), so this 8-byte
+        // read stays inside it. Writers exclusively own unpublished tables;
+        // live-table readers run on the single core with IF=0, preventing a
+        // context switch, teardown, or concurrent mutation during the walk.
         unsafe { core::ptr::read_volatile(ptr) }
     }
 
@@ -442,8 +449,8 @@ mod user_space {
         unsafe { core::ptr::write_volatile(ptr, value) };
     }
 
-    /// CR3's physical base — the live kernel PML4. Reading CR3 avoids depending
-    /// on an assembler symbol (`pml4`) that another milestone owns.
+    /// CR3's physical base — the live PML4. Reading CR3 avoids depending on
+    /// an assembler symbol (`pml4`) that another milestone owns.
     fn current_pml4() -> Option<Frame> {
         let cr3: u64;
         // SAFETY: `mov %cr3, reg` is a privileged read, and we are in ring 0
@@ -556,28 +563,117 @@ mod user_space {
         space.record_page(frame)
     }
 
-    /// Walk the hierarchy for `virt` without switching CR3. Returns the backing
-    /// frame and the leaf flags; `None` when any level is absent or non-user.
-    /// The boot proof uses this to assert that every segment/stack page really
-    /// is present and U/S=1 before printing `ELF_OK`.
-    pub fn user_page_frame(space: &UserPageTable, virt: u64) -> Option<(Frame, u64)> {
+    /// Walk one 4 KiB user mapping from `root` through the identity map.
+    /// Returns the backing frame, the leaf flags, and the flags effective
+    /// across all four levels. Large pages are deliberately outside the user
+    /// loader's mapping model and fail closed.
+    fn walk_user_page(root: Frame, virt: u64) -> Option<(Frame, u64, u64)> {
         if !(USER_BASE..USER_END).contains(&virt) || !virt.is_multiple_of(FRAME_SIZE) {
             return None;
         }
-        let mut table = space.root;
+        let mut table = root;
+        let mut effective = 0xfff;
         for shift in [39, 30, 21] {
             let index = ((virt >> shift) & 0x1ff) as usize;
             let entry = read_entry(table, index);
-            if entry & (PT_PRESENT | PT_USER) != (PT_PRESENT | PT_USER) {
+            if entry & (PT_PRESENT | PT_USER) != (PT_PRESENT | PT_USER) || entry & PT_HUGE != 0 {
                 return None;
             }
+            effective &= entry;
             table = Frame::from_phys(entry & PHYS_MASK)?;
         }
         let entry = read_entry(table, ((virt >> 12) & 0x1ff) as usize);
         if entry & (PT_PRESENT | PT_USER) != (PT_PRESENT | PT_USER) {
             return None;
         }
-        Some((Frame::from_phys(entry & PHYS_MASK)?, entry & 0xfff))
+        effective &= entry;
+        Some((
+            Frame::from_phys(entry & PHYS_MASK)?,
+            entry & 0xfff,
+            effective & 0xfff,
+        ))
+    }
+
+    /// Walk the hierarchy for `virt` without switching CR3. Returns the backing
+    /// frame and the leaf flags; `None` when any level is absent or non-user.
+    /// The boot proof uses this to assert that every segment/stack page really
+    /// is present and U/S=1 before printing `ELF_OK`.
+    pub fn user_page_frame(space: &UserPageTable, virt: u64) -> Option<(Frame, u64)> {
+        walk_user_page(space.root, virt).map(|(frame, leaf, _)| (frame, leaf))
+    }
+
+    /// Inspect one page in the **currently loaded** address space. The
+    /// returned low flags are the intersection of all levels: in particular,
+    /// [`USER_PAGE_RW`] is clear if any level is read-only.
+    ///
+    /// No page-table pointer is retained. The caller runs at CPL0 on the
+    /// single core with IF=0 (the syscall gate), so CR3 and the live tables
+    /// cannot change during the walk. Every table frame is allocator-owned,
+    /// below 4 GiB, and reachable through the current map's supervisor
+    /// identity half.
+    pub fn current_user_page_flags(virt: u64) -> Option<u64> {
+        let root = current_pml4()?;
+        walk_user_page(root, virt).map(|(_, _, effective)| effective)
+    }
+
+    /// Derive the loader's PT_LOAD mapping envelope from a not-yet-running
+    /// process's tables, excluding its stack. Sparse segments retain one
+    /// coarse envelope for the legacy two-VMA ABI; per-page validation still
+    /// rejects every hole inside it.
+    ///
+    /// The scheduler calls this with IF=0 before publishing the PCB. The new
+    /// tables therefore cannot be mutated or freed during the walk, and no
+    /// reference to them escapes this function.
+    pub fn user_load_bounds(root_phys: u64, user_stack_top: u64) -> Option<(u64, u64)> {
+        let stack_base = user_stack_top.checked_sub(USER_STACK_SIZE)?;
+        if stack_base < USER_BASE || user_stack_top > USER_END {
+            return None;
+        }
+        let root = Frame::from_phys(root_phys & PHYS_MASK)?;
+        let pml4_entry = read_entry(root, ((USER_BASE >> 39) & 0x1ff) as usize);
+        if pml4_entry & (PT_PRESENT | PT_USER) != (PT_PRESENT | PT_USER)
+            || pml4_entry & PT_HUGE != 0
+        {
+            return None;
+        }
+        let pdpt = Frame::from_phys(pml4_entry & PHYS_MASK)?;
+        let pdpt_entry = read_entry(pdpt, ((USER_BASE >> 30) & 0x1ff) as usize);
+        if pdpt_entry & (PT_PRESENT | PT_USER) != (PT_PRESENT | PT_USER)
+            || pdpt_entry & PT_HUGE != 0
+        {
+            return None;
+        }
+        let pd = Frame::from_phys(pdpt_entry & PHYS_MASK)?;
+
+        let mut base = u64::MAX;
+        let mut end = 0;
+        for pd_index in 0..512 {
+            let pd_entry = read_entry(pd, pd_index);
+            if pd_entry & PT_PRESENT == 0 {
+                continue;
+            }
+            if pd_entry & PT_USER == 0 || pd_entry & PT_HUGE != 0 {
+                return None;
+            }
+            let pt = Frame::from_phys(pd_entry & PHYS_MASK)?;
+            for pt_index in 0..512 {
+                let entry = read_entry(pt, pt_index);
+                if entry & PT_PRESENT == 0 {
+                    continue;
+                }
+                if entry & PT_USER == 0 {
+                    return None;
+                }
+                Frame::from_phys(entry & PHYS_MASK)?;
+                let virt = USER_BASE + ((pd_index * 512 + pt_index) as u64) * FRAME_SIZE;
+                if virt >= stack_base {
+                    continue;
+                }
+                base = base.min(virt);
+                end = end.max(virt + FRAME_SIZE);
+            }
+        }
+        (end > base).then_some((base, end))
     }
 
     /// Return every frame this table owns (including its root). Never call on
