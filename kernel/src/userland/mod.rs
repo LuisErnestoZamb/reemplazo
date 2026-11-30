@@ -50,6 +50,7 @@ fn syscall_hook(frame: *mut crate::idt::Frame) -> *mut crate::idt::Frame {
             serial_println!("USER_RETURN_OK"); // `smoke-user` marker: the
             // user process reached Exit through int 0x80 and the dispatch
             // handed control to the scheduler (hito 1, cooperative).
+            let _ = spawn::terminate(sched::current_pid(), code);
             return sched::exit_current(frame);
         }
         // Hito 2: Yield/Exit may switch tasks inside the dispatch;
@@ -70,6 +71,9 @@ fn tick_hook(frame: *mut crate::idt::Frame) -> *mut crate::idt::Frame {
 /// A fault in CPL3 kills that process and returns to the scheduler; in
 /// CPL0 the IDT keeps its `FATAL:`+halt behaviour (see `idt.rs`).
 fn fault_hook(frame: *mut crate::idt::Frame, kind: &str) -> *mut crate::idt::Frame {
+    // A fault has no user-supplied exit code; use the ABI's plain nonzero
+    // failure status while keeping explicit Kill termination at status 0.
+    let _ = spawn::terminate(sched::current_pid(), 1);
     sched::on_user_fault(frame, kind)
 }
 

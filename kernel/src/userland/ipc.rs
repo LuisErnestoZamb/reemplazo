@@ -194,6 +194,21 @@ pub fn dispatch_ipc(nr: u64, args: [u64; 6]) -> Option<i64> {
     Some(ret)
 }
 
+/// Close and drain a terminated process's inbox. Receives are non-blocking,
+/// so no blocked receiver needs to be woken. PID0 never owns an inbox.
+pub fn release_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let Ok(slot) = usize::try_from(pid) else {
+        return;
+    };
+    if let Some(box_) = INBOXES.get(slot) {
+        box_.len.store(0, Ordering::Release);
+        box_.open.store(0, Ordering::Release);
+    }
+}
+
 /// The single piece of unsafe in this file: a validated write into user
 /// memory. Kept in its own scope so `forbid(unsafe_code)` still covers the
 /// channel logic above.

@@ -76,6 +76,13 @@ pub fn release_owner() {
     OWNER.store(NO_OWNER, Ordering::Relaxed);
 }
 
+/// Release `pid`'s first-use claim, without disturbing another process's
+/// ownership. A spawned child does not inherit its parent's token; if it
+/// claimed an unowned console, termination makes that console claimable again.
+pub fn release_pid(pid: u32) {
+    let _ = OWNER.compare_exchange(pid, NO_OWNER, Ordering::Relaxed, Ordering::Relaxed);
+}
+
 /// Current owner, if one has been published or has claimed by first use.
 pub fn owner() -> Option<u32> {
     match OWNER.load(Ordering::Relaxed) {
@@ -84,8 +91,8 @@ pub fn owner() -> Option<u32> {
     }
 }
 
-/// First-use claim: the first process to touch a `Vga*` call owns the
-/// console until the scheduler calls [`set_owner`] / [`release_owner`].
+/// First-use claim: the first process to touch a console call owns it until
+/// an explicit [`set_owner`] transfer or that same process's [`release_pid`].
 /// Hito 1's `enter_user` leaves `current_pid` at the idle PID0, so this is
 /// the bridge that makes the proof self-contained; a real multi-process
 /// tree should publish ownership from the PCB instead.
@@ -253,6 +260,7 @@ fn sys_key_read() -> i64 {
     if let Some(byte) = crate::serial::SerialPort::COM1.read_byte() {
         return match byte {
             b'\r' | b'\n' => 0x0D,
+            b'\t' => 0x09,
             0x08 | 0x7f => 0x08,
             0x1b => 0x1B,
             b if b.is_ascii_graphic() || b == b' ' => b as i64,

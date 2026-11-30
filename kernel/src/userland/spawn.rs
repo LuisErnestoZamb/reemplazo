@@ -10,10 +10,12 @@
 //!
 //! `Waitpid(pid, opts)` is a bounded poll: it returns `EAGAIN` while the child
 //! is alive, and the `user/git` wrapper loops with `Yield` until the child
-//! terminates. `Kill(0)` marks the caller `Exited` **without** taking the
-//! boot-proof exit path (`sched::exit_current`), so a short-lived child can
-//! hand control back to its parent with one `Yield` instead of triggering the
-//! hito-2 proof chain that ends the smoke.
+//! terminates. Each exited child can be reaped only once. `Kill(0)` terminates
+//! the caller **without** taking the boot-proof exit path
+//! (`sched::exit_current`), so a short-lived child can hand control back to its
+//! parent with one `Yield` instead of triggering the hito-2 proof chain that
+//! ends the smoke. Every termination releases the process's owned resources
+//! before publishing its waitable status.
 //!
 //! The integrator only has to chain one call into `syscall.rs`'s default arm:
 //!
@@ -93,6 +95,7 @@ impl Child {
 
 const CHILD_ALIVE: u8 = 1;
 const CHILD_EXITED: u8 = 2;
+const CHILD_REAPED: u8 = 3;
 
 static CHILDREN: [Child; MAX_PROCS] = [const { Child::new() }; MAX_PROCS];
 
@@ -119,6 +122,60 @@ fn find_by_pid(pid: u32) -> Option<&'static Child> {
     CHILDREN
         .iter()
         .find(|c| c.pid.load(Ordering::Relaxed) == pid)
+}
+
+/// Transition one child record to its terminal state without overwriting an
+/// earlier status. The code is published before the state, matching the
+/// acquire load in `waitpid`.
+fn publish_exit(pid: u32, code: i64) {
+    let Some(child) = find_by_pid(pid) else {
+        return;
+    };
+    if child.state.load(Ordering::Acquire) != CHILD_ALIVE {
+        return;
+    }
+    child.code.store(code, Ordering::Relaxed);
+    child.state.store(CHILD_EXITED, Ordering::Release);
+}
+
+/// Consume an exited record exactly once. `CHILD_REAPED` also keeps the
+/// wait-any scan from finding a slot again after its pid has been cleared.
+fn reap(child: &Child) -> Option<i64> {
+    if child.pid.load(Ordering::Relaxed) == 0
+        || child
+            .state
+            .compare_exchange(
+                CHILD_EXITED,
+                CHILD_REAPED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+    {
+        return None;
+    }
+    let code = child.code.load(Ordering::Relaxed);
+    child.parent.store(u32::MAX, Ordering::Relaxed);
+    child.pid.store(0, Ordering::Release);
+    Some(code)
+}
+
+/// Terminate a real scheduler process, release everything it owns, and only
+/// then make its child record waitable. PCB and address-space tombstones stay
+/// allocated under the scheduler's existing retention policy.
+pub(crate) fn terminate(pid: u32, code: i64) -> bool {
+    if pid == 0 || !sched::exit(pid) {
+        return false;
+    }
+
+    // `net::release_pid` owns the required TLS-before-plain-socket ordering:
+    // dropping the session ends its exclusive `Stack` borrow before aborts.
+    super::net::release_pid(pid);
+    super::fs::release_pid(pid);
+    super::ipc::release_pid(pid);
+    super::console::release_pid(pid);
+    publish_exit(pid, code);
+    true
 }
 
 /// Write `argc`, the first two argv pointers, the parent pid and the flat
@@ -247,6 +304,8 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
     // `LoadedProcess`/`UserPageTable` have no `Drop` implementation, so the
     // handle falling out of scope here deliberately leaves the child's frames
     // allocated: no milestone has a safe teardown point while its CR3 is live.
+    // Console ownership is deliberately not inherited: the foreground parent
+    // keeps its token, while a child may only claim a currently unowned one.
 
     let child = &CHILDREN[slot];
     child.pid.store(pid, Ordering::Relaxed);
@@ -262,10 +321,8 @@ fn sys_waitpid(pid: u32, opts: u64) -> i64 {
         // Wait for any child of this process (lowest live pid wins).
         for child in CHILDREN.iter() {
             if child.parent.load(Ordering::Relaxed) == parent
-                && child.state.load(Ordering::Acquire) == CHILD_EXITED
+                && let Some(code) = reap(child)
             {
-                let code = child.code.load(Ordering::Relaxed);
-                child.pid.store(0, Ordering::Release);
                 return code;
             }
         }
@@ -278,11 +335,7 @@ fn sys_waitpid(pid: u32, opts: u64) -> i64 {
         return EINVAL;
     };
     match child.state.load(Ordering::Acquire) {
-        CHILD_EXITED => {
-            let code = child.code.load(Ordering::Relaxed);
-            child.pid.store(0, Ordering::Release);
-            code
-        }
+        CHILD_EXITED => reap(child).unwrap_or(EINVAL),
         _ if opts & WNOHANG != 0 => 0,
         _ => EAGAIN,
     }
@@ -294,16 +347,15 @@ fn sys_kill(pid: u32) -> i64 {
         if me == 0 {
             return EPERM; // PID0 is the ring-0 idle context, never killable
         }
-        if let Some(child) = find_by_pid(me) {
-            child.state.store(CHILD_EXITED, Ordering::Release);
-        }
-        let _ = sched::exit(me);
-        return 0;
+        return if terminate(me, 0) { 0 } else { EPERM };
     }
     match find_child(me, pid) {
         Some(child) if child.state.load(Ordering::Acquire) == CHILD_ALIVE => {
-            child.state.store(CHILD_EXITED, Ordering::Release);
-            0
+            if terminate(pid, 0) {
+                0
+            } else {
+                EPERM
+            }
         }
         _ => EPERM,
     }
