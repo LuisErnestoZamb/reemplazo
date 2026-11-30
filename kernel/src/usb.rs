@@ -317,6 +317,24 @@ fn reg_write(io: u16, off: u16, val: u16) {
     unsafe { outw(io.wrapping_add(off), val) };
 }
 
+/// Clear Run/Stop and prove the controller reached its halt point before
+/// any DMA memory can be reclaimed. RS=0 alone is only a request: until
+/// USBSTS.HCH is set, the controller may still fetch QH/TDs and DMA into
+/// their buffers (UHCI Design Guide §2.1.1/§2.1.2).
+fn stop_controller(io: u16) -> Result<(), &'static str> {
+    reg_write(io, USBCMD, USBCMD_MAXP | USBCMD_CF); // RS = 0
+    let mut spins = 0u32;
+    let deadline = crate::pit::ticks().saturating_add(RESET_TICKS);
+    while reg_read(io, USBSTS) & USBSTS_HCH == 0 {
+        if spins > POLL_LIMIT || crate::pit::ticks() >= deadline {
+            return Err("controller did not halt after Run/Stop cleared");
+        }
+        spins += 1;
+        core::hint::spin_loop();
+    }
+    Ok(())
+}
+
 /// Decode BAR4 as an I/O base: bit0 set (I/O-space BAR, PCI Local Bus
 /// Spec §6.2.1), non-zero, and the full 32-byte register window
 /// (`0x00..=0x18` reaches PORTSC2) must fit in 16-bit port space.
@@ -726,10 +744,13 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
         }
     }
 
-    // Healthy controller, no keyboard: stop the schedule before the
-    // DMA frames go back to the pool (a running controller must never
-    // point at freed memory), then release them.
-    reg_write(io, USBCMD, USBCMD_MAXP | USBCMD_CF); // RS = 0
+    // Healthy controller, no keyboard: reclaim the DMA frames only after
+    // the controller proves it halted. On timeout, deliberately leak the
+    // two frames (`Frame` has no Drop): hardware may still reference them.
+    if let Err(why) = stop_controller(io) {
+        serial_println!("usb: {why}; retaining two DMA frames against in-flight DMA");
+        return Err(why);
+    }
     crate::memory::free(kbd._fl_frame);
     crate::memory::free(kbd._arena_frame);
     Ok(None)
