@@ -238,7 +238,7 @@ fn response_complete(bytes: &[u8], response: &Response) -> bool {
 }
 
 /// Perform one exchange. Process Location before decoding the body in place.
-pub fn exchange(
+fn exchange_once(
     url: &[u8],
     parts: &UrlParts,
     request: &[u8],
@@ -258,7 +258,19 @@ pub fn exchange(
     if dns < 0 {
         return Err(Error::Dns(dns));
     }
-    let mut handle = sys::sock_connect(&ip, parts.port);
+    // A one-shot development server may still be respawning after the
+    // previous page closed its connection. Retry the real connect a bounded
+    // number of times instead of rendering a spurious immediate failure.
+    let mut handle = sys::EAGAIN;
+    for attempt in 0..3 {
+        handle = sys::sock_connect(&ip, parts.port);
+        if handle > 0 {
+            break;
+        }
+        if attempt < 2 {
+            let _ = sys::yield_now();
+        }
+    }
     if handle <= 0 {
         return Err(Error::Connect(handle));
     }
@@ -304,6 +316,12 @@ pub fn exchange(
         }
     }
     let _ = sys::sock_close(handle);
+    if total == 0 {
+        // A listener may accept and close while its next one-shot instance is
+        // still starting. This is a transport failure, never an HTTP parse
+        // success; the bounded outer exchange retries it.
+        return Err(Error::Timeout);
+    }
     let mut parsed = parse_response(&response_buf[..total])?;
     if total == response_buf.len() {
         parsed.truncated = true;
@@ -315,6 +333,30 @@ pub fn exchange(
         parsed.truncated = true;
     }
     Ok(parsed)
+}
+
+/// Retry only transport-level failures, with the same three-attempt bound as
+/// the connect path. HTTP responses and malformed headers are returned as-is.
+pub fn exchange(
+    url: &[u8],
+    parts: &UrlParts,
+    request: &[u8],
+    response_buf: &mut [u8],
+) -> Result<Response, Error> {
+    let mut last = Error::Timeout;
+    for attempt in 0..3 {
+        match exchange_once(url, parts, request, response_buf) {
+            Ok(response) => return Ok(response),
+            Err(error @ (Error::Connect(_) | Error::Send(_) | Error::Recv(_) | Error::Timeout)) => {
+                last = error;
+                if attempt < 2 {
+                    let _ = sys::yield_now();
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
 }
 
 /// Decode a regular or chunked body at byte zero. Complete chunks remain

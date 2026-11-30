@@ -79,7 +79,22 @@ pub(crate) fn write_chat_mock(iso_dir: &Path) -> std::io::Result<()> {
     std::fs::write(
         iso_dir.join("chat-mock-sse-response.txt"),
         chat_mock_sse_response(),
-    )
+    )?;
+    let [one, two] = desktop_fixture_responses();
+    std::fs::write(iso_dir.join("desktop-one.http"), one)?;
+    std::fs::write(iso_dir.join("desktop-two.http"), two)
+}
+
+/// Two real, path-distinct HTML pages for the ring-3 desktop browser. The
+/// responder alternates them in request order on the dedicated :8097 origin;
+/// no desktop code contains either page or a canned success result.
+fn desktop_fixture_responses() -> [Vec<u8>; 2] {
+    const ONE: &[u8] = br#"<!doctype html><html><head><title>DESKTOP FIXTURE ONE</title></head><body><h1>DESKTOP FIXTURE ONE</h1><p>ONE_BODY_ROUNDTRIP</p><a href="/two">GO TO TWO</a></body></html>"#;
+    const TWO: &[u8] = br#"<!doctype html><html><head><title>DESKTOP FIXTURE TWO</title></head><body><h1>DESKTOP FIXTURE TWO</h1><p>TWO_BODY_ROUNDTRIP</p><a href="/one">BACK TO ONE</a></body></html>"#;
+    [
+        canned_http("text/html; charset=us-ascii", ONE),
+        canned_http("text/html; charset=us-ascii", TWO),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -241,7 +256,11 @@ pub(crate) fn push_mock_loop() -> String {
 /// bytes can never pollute the serial log the markers are read from.
 pub(crate) fn mock_loop() -> String {
     format!(
-        "{}for i in 1 2 3 4 5 6 7 8 9 10 11 12; do \
+        "{}for i in 1 2 3 4; do \
+         nc -l -s 127.0.0.1 -p 8097 < /iso/desktop-one.http >> /iso/desktop-requests.log 2>/dev/null || true; \
+         nc -l -s 127.0.0.1 -p 8097 < /iso/desktop-two.http >> /iso/desktop-requests.log 2>/dev/null || true; \
+         done & \
+         for i in 1 2 3 4 5 6 7 8 9 10 11 12; do \
          nc -l -s 127.0.0.1 -p 8099 < /iso/chat-mock-response.txt > /dev/null 2>&1 || true; \
          done & \
          for i in 1 2 3 4 5; do \
@@ -304,8 +323,22 @@ pub(crate) fn serve_chat_mock(root: &Path) {
             exit(1);
         }
     };
+    let desktop_one = match std::fs::read(iso_dir.join("desktop-one.http")) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("xtask chat-mock: cannot read desktop-one.http: {e}");
+            exit(1);
+        }
+    };
+    let desktop_two = match std::fs::read(iso_dir.join("desktop-two.http")) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("xtask chat-mock: cannot read desktop-two.http: {e}");
+            exit(1);
+        }
+    };
     let mut listeners = Vec::new();
-    for port in [8099u16, 8098, 8080, 8090, 8091] {
+    for port in [8099u16, 8098, 8080, 8090, 8091, 8097] {
         match std::net::TcpListener::bind(("127.0.0.1", port)) {
             Ok(listener) => {
                 if listener.set_nonblocking(true).is_err() {
@@ -321,7 +354,8 @@ pub(crate) fn serve_chat_mock(root: &Path) {
     }
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut served = 0usize;
-    while served < 16 && Instant::now() < deadline {
+    let mut desktop_requests = 0usize;
+    while served < 24 && Instant::now() < deadline {
         let mut connected = false;
         for (port, listener) in &listeners {
             let (mut stream, _) = match listener.accept() {
@@ -349,6 +383,17 @@ pub(crate) fn serve_chat_mock(root: &Path) {
                 }
                 8090 => {
                     let _ = stream.write_all(&push_adv);
+                    drain_briefly(&mut stream);
+                }
+                8097 => {
+                    capture_http_head(&mut stream, &iso_dir.join("desktop-requests.log"));
+                    let response = if desktop_requests.is_multiple_of(2) {
+                        &desktop_one
+                    } else {
+                        &desktop_two
+                    };
+                    let _ = stream.write_all(response);
+                    desktop_requests = desktop_requests.saturating_add(1);
                     drain_briefly(&mut stream);
                 }
                 _ => {
@@ -439,6 +484,31 @@ fn append_capture(path: &Path, bytes: &[u8]) {
         .open(path)
     {
         let _ = file.write_all(bytes);
+    }
+}
+
+/// Capture a GET head before answering it. Unlike the push body reader this
+/// stops at the head terminator: a browser correctly waits for the response
+/// instead of closing its side first.
+fn capture_http_head(stream: &mut TcpStream, path: &Path) {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bytes.len() <= 16 * 1024 && Instant::now() < deadline {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    append_capture(path, &bytes);
+                    return;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
     }
 }
 
