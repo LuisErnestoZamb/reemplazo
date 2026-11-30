@@ -14,8 +14,9 @@
 //! process supplies only bounded byte buffers, checked by
 //! [`userptr`](super::userptr) before any dereference, and receives an
 //! **opaque** handle: neither a socket index nor a `SocketHandle` nor a
-//! resolver object ever crosses the boundary. Handles are tagged and
-//! indexed by the current PCB's PID, exactly like hito 4's fds.
+//! resolver object ever crosses the boundary. Handles are tagged,
+//! generation-checked and indexed by the current PCB's PID, exactly like
+//! hito 4's fds.
 //!
 //! # Integrator surface (two lines outside this file)
 //!
@@ -29,9 +30,11 @@
 //! interrupt masking mean no second `&mut Stack` can be live while a
 //! syscall runs. The five pool sockets are the boot-chain sockets that are
 //! already in `Closed`/`TimeWait` by the time a user process runs (AI,
-//! browser, git and ssh phases all precede it). A TLS session owns its
-//! socket until `SockClose`; while one is open, plain-socket calls are
-//! refused so no aliasing `&mut Stack` is created.
+//! browser, git and ssh phases all precede it). Each plain pool socket has
+//! one exclusive live handle owner; a process cannot recycle another
+//! process's connection. A TLS session owns its socket until `SockClose`;
+//! while one is open, plain-socket calls are refused so no aliasing
+//! `&mut Stack` is created.
 //!
 //! Errnos reuse the ABI set plus `EAGAIN` (`-11`) for a non-blocking
 //! `SockRecv`: the caller yields and retries, as requested by the hito-5
@@ -169,6 +172,8 @@ fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
 struct Socket {
     used: AtomicU8,
     pid: AtomicU32,
+    /// Changes whenever this table slot retires a live connection.
+    generation: AtomicU32,
     /// Index into `POOL`, not a smoltcp handle.
     pool: AtomicU8,
     /// Remote address, retained so `TlsUpgrade` can reconnect to the same
@@ -183,6 +188,7 @@ impl Socket {
         Self {
             used: AtomicU8::new(0),
             pid: AtomicU32::new(u32::MAX),
+            generation: AtomicU32::new(0),
             pool: AtomicU8::new(0),
             ip: AtomicU32::new(0),
             tls: AtomicU8::new(0),
@@ -192,36 +198,79 @@ impl Socket {
 
 static SOCKS: [Socket; MAX_SOCKS] = [const { Socket::new() }; MAX_SOCKS];
 
-fn encode(index: usize) -> i64 {
-    (SOCK_TAG | index as u64) as i64
+/// Exclusive plain-pool ownership, expressed as an index into `SOCKS`.
+/// `u32::MAX` means free. This fixed table is what prevents the former
+/// `index % POOL_PLAIN` aliasing between different PIDs.
+static POOL_OWNERS: [AtomicU32; POOL_PLAIN] = [const { AtomicU32::new(u32::MAX) }; POOL_PLAIN];
+
+fn pool_owned_by(pool: usize, index: usize) -> bool {
+    POOL_OWNERS
+        .get(pool)
+        .is_some_and(|owner| owner.load(Ordering::Relaxed) == index as u32)
+}
+
+fn release_pool(pool: usize, index: usize) {
+    if pool_owned_by(pool, index) {
+        POOL_OWNERS[pool].store(u32::MAX, Ordering::Relaxed);
+    }
+}
+
+fn retire_handle(pool: usize, index: usize) {
+    let entry = &SOCKS[index];
+    entry.used.store(0, Ordering::Relaxed);
+    entry.tls.store(0, Ordering::Relaxed);
+    entry.generation.fetch_add(1, Ordering::Relaxed);
+    release_pool(pool, index);
+}
+
+/// Keep the existing tag and low index bits; the upper 32 bits carry the
+/// generation, so a closed numeric handle cannot name its replacement.
+fn encode(index: usize, generation: u32) -> i64 {
+    (SOCK_TAG | ((generation as u64) << 32) | index as u64) as i64
 }
 
 fn find(handle: i64, pid: u32) -> Option<usize> {
     let h = handle as u64;
-    if h < SOCK_TAG {
+    if h & SOCK_TAG == 0 {
         return None;
     }
-    let index = (h - SOCK_TAG) as usize;
+    let index = (h & (SOCK_TAG - 1)) as usize;
+    let generation = (h >> 32) as u32;
     let entry = SOCKS.get(index)?;
-    if entry.used.load(Ordering::Relaxed) == 0 || entry.pid.load(Ordering::Relaxed) != pid {
+    if entry.used.load(Ordering::Relaxed) == 0
+        || entry.pid.load(Ordering::Relaxed) != pid
+        || entry.generation.load(Ordering::Relaxed) != generation
+        || !pool_owned_by(entry.pool.load(Ordering::Relaxed) as usize, index)
+    {
         return None;
     }
     Some(index)
 }
 
-fn claim(pid: u32) -> Option<usize> {
+/// Reserve both a per-PID handle slot and a globally exclusive plain pool
+/// socket. Single-core, IF=0 syscall dispatch makes the check/store sequence
+/// indivisible; failed connects release the pool reservation again.
+fn claim(pid: u32) -> Result<(usize, usize), i64> {
     let base = (pid as usize).saturating_mul(POOL_PLAIN);
     for local in 0..POOL_PLAIN {
         let index = base + local;
         if index >= SOCKS.len() {
-            return None;
+            return Err(EPERM);
         }
         let entry = &SOCKS[index];
-        if entry.used.load(Ordering::Relaxed) == 0 {
-            return Some(index);
+        if entry.used.load(Ordering::Relaxed) != 0 {
+            continue;
         }
+        for (pool, owner) in POOL_OWNERS.iter().enumerate() {
+            if owner.load(Ordering::Relaxed) == u32::MAX {
+                owner.store(index as u32, Ordering::Relaxed);
+                entry.pool.store(pool as u8, Ordering::Relaxed);
+                return Ok((index, pool));
+            }
+        }
+        return Err(EAGAIN); // every backing socket has a live owner
     }
-    None
+    Err(EPERM) // per-process socket table full
 }
 
 // --- TLS session ----------------------------------------------------------
@@ -332,10 +381,12 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     octets.copy_from_slice(bytes);
     let ip = Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);
     let pid = current_pid();
-    let Some(index) = claim(pid) else {
-        return EPERM; // per-process socket table full
+    let (index, pool) = match claim(pid) {
+        Ok(claimed) => claimed,
+        Err(e) => return e,
     };
-    let Some(handle) = pool_handle(index % POOL_PLAIN) else {
+    let Some(handle) = pool_handle(pool) else {
+        release_pool(pool, index);
         return EPERM; // integrator did not register the stack
     };
     let local_port = LOCAL_PORT_BASE.saturating_add(index as u16);
@@ -343,7 +394,9 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
         {
             let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
             if sock.is_open() {
-                sock.abort(); // a previous user handle left it mid-flight
+                // Exclusive ownership proves this cannot be another live
+                // process's connection; only an abandoned attempt is reset.
+                sock.abort();
             }
         }
         stack.poll();
@@ -374,19 +427,22 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     })
     .unwrap_or(false);
     if !connected {
+        let _ = with_stack(|stack| {
+            stack.sockets.get_mut::<tcp::Socket>(handle).abort();
+        });
+        release_pool(pool, index);
         return EAGAIN;
     }
     let entry = &SOCKS[index];
+    let generation = entry.generation.load(Ordering::Relaxed);
     entry
         .ip
         .store(u32::from_be_bytes(octets), Ordering::Relaxed);
-    entry
-        .pool
-        .store((index % POOL_PLAIN) as u8, Ordering::Relaxed);
+    entry.pool.store(pool as u8, Ordering::Relaxed);
     entry.pid.store(pid, Ordering::Relaxed);
     entry.tls.store(0, Ordering::Relaxed);
     entry.used.store(1, Ordering::Relaxed);
-    encode(index)
+    encode(index, generation)
 }
 
 fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
@@ -530,17 +586,18 @@ fn sys_close(handle: i64) -> i64 {
         return EINVAL;
     };
     let entry = &SOCKS[index];
+    let pool = entry.pool.load(Ordering::Relaxed) as usize;
     if entry.tls.load(Ordering::Relaxed) != 0 {
         drop_session();
     } else if !tls_busy()
-        && let Some(socket_handle) = pool_handle(entry.pool.load(Ordering::Relaxed) as usize)
+        && pool_owned_by(pool, index)
+        && let Some(socket_handle) = pool_handle(pool)
     {
         let _ = with_stack(|stack| {
             stack.sockets.get_mut::<tcp::Socket>(socket_handle).abort();
         });
     }
-    entry.used.store(0, Ordering::Relaxed);
-    entry.tls.store(0, Ordering::Relaxed);
+    retire_handle(pool, index);
     0
 }
 
@@ -611,7 +668,7 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
     // Reuse the same opaque handle, but flag it as TLS so send/recv route
     // through the session and a later close drops it.
     entry.tls.store(1, Ordering::Relaxed);
-    encode(index)
+    encode(index, entry.generation.load(Ordering::Relaxed))
 }
 
 /// Dispatch one hito-5 syscall. `None` means "not mine", so the caller's
@@ -656,15 +713,30 @@ pub fn take_block_request() -> bool {
 
 /// Release every socket a terminated process still owns. Optional
 /// integrator line in the `Exit` path (without it the table keeps a
-/// tombstoned PID's entries, which no other PID can use).
+/// tombstoned PID's entries, which no other PID can use). Only a pool
+/// socket whose owner token names that process's live handle is aborted.
 pub fn release_pid(pid: u32) {
-    for entry in SOCKS.iter() {
-        if entry.pid.load(Ordering::Relaxed) == pid && entry.used.load(Ordering::Relaxed) != 0 {
-            if entry.tls.load(Ordering::Relaxed) != 0 {
-                drop_session();
-            }
-            entry.used.store(0, Ordering::Relaxed);
-            entry.tls.store(0, Ordering::Relaxed);
+    for (index, entry) in SOCKS.iter().enumerate() {
+        if entry.pid.load(Ordering::Relaxed) != pid || entry.used.load(Ordering::Relaxed) == 0 {
+            continue;
         }
+        let pool = entry.pool.load(Ordering::Relaxed) as usize;
+        let is_tls = entry.tls.load(Ordering::Relaxed) != 0;
+        if is_tls {
+            // `find` gives every TLS handle one PID, so this cannot drop a
+            // different process's session. Dropping first releases its
+            // exclusive stack borrow before any later plain-socket abort.
+            drop_session();
+        } else if !tls_busy()
+            && pool_owned_by(pool, index)
+            && let Some(socket_handle) = pool_handle(pool)
+        {
+            // Never reset a merely-open socket: both the per-PID entry and
+            // the exclusive owner token must name this exact handle slot.
+            let _ = with_stack(|stack| {
+                stack.sockets.get_mut::<tcp::Socket>(socket_handle).abort();
+            });
+        }
+        retire_handle(pool, index);
     }
 }
