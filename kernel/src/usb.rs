@@ -244,6 +244,10 @@ const TRANSFER_TICKS: u64 = 20;
 /// silent: the controller retries on the next frame, so we must wait
 /// for the TD to complete instead of unlinking it immediately.
 const NAK_TICKS: u64 = 4;
+/// The same 40 ms measured in UHCI frames. Ring-3 syscalls run with IF=0,
+/// so the PIT cannot advance there; the running controller's frame counter
+/// still can, and distinguishes an idle NAK from a stopped schedule.
+const NAK_FRAMES: u16 = 40;
 /// Frame-counter wait bound: one frame is 1 ms; 5 ticks = 50 ms.
 const FRAME_TICKS: u64 = 5;
 /// HCRESET self-clear and post-reset/start waits: 50 ms each (the USB
@@ -1038,6 +1042,7 @@ impl UsbKbd {
     fn wait_td(&self, n: usize, allow_nak: bool) -> Result<Done, &'static str> {
         let deadline = crate::pit::ticks().saturating_add(TRANSFER_TICKS);
         let nak_deadline = crate::pit::ticks().saturating_add(NAK_TICKS);
+        let nak_frame = reg_read(self.io, FRNUM) & 0x7FF;
         let mut spins = 0u32;
         loop {
             // SAFETY: our TD ring; `status` is device-owned DMA output
@@ -1052,8 +1057,11 @@ impl UsbKbd {
             if allow_nak && st & TD_NAK != 0 {
                 // NAK with ACTIVE still set = the device is not ready
                 // *yet*; the controller retries on the next frame. Only
-                // give up after NAK_TICKS, never on the first NAK.
-                if crate::pit::ticks() >= nak_deadline {
+                // give up after NAK_TICKS, never on the first NAK. The
+                // frame-counter alternative is required with IF=0 (ring-3
+                // key_read): PIT ticks stop, but UHCI frames do not.
+                let frames = (reg_read(self.io, FRNUM) & 0x7FF).wrapping_sub(nak_frame) & 0x7FF;
+                if crate::pit::ticks() >= nak_deadline || frames >= NAK_FRAMES {
                     return Ok(Done::Nak);
                 }
             }
@@ -1493,6 +1501,17 @@ pub fn poll_debug(iters: u32) -> (bool, bool, u32, u32, Option<&'static str>, Op
         first_byte,
         first_status,
     )
+}
+
+/// Is the keyboard's interrupt pipe unavailable or latched dead?
+/// Interactive apps use this to bail out of their input loop instead of
+/// spinning forever on a machine with no other input path.
+pub fn is_dead() -> bool {
+    if !AVAILABLE.load(Ordering::Relaxed) {
+        return true;
+    }
+    // SAFETY: as `poll` — single consumer, read-only.
+    unsafe { (*core::ptr::addr_of!(KBD)).as_ref().is_none_or(|k| k.dead) }
 }
 
 /// Pop one translated set-1 scancode byte for `keyboard.rs`'s
