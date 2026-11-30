@@ -118,7 +118,7 @@ impl Chat {
             b"opencode-like ring-3 chat. Enter sends; Esc exits; 1-4/Tab navigate.",
         );
         let fd = sys::fs_open(b"/AI.CFG", sys::O_RDONLY);
-        if fd < 0 {
+        if fd <= 0 {
             self.message(b"chat: ", b"sin endpoint - crea /AI.CFG");
             return;
         }
@@ -595,6 +595,7 @@ pub fn render(screen: &Screen) {
     let height = (screen.rows as usize).saturating_sub(3).max(1);
     let total =
         crate::util::wrapped_count(&this.scrollback[..this.scroll_len], screen.cols as usize);
+    this.scroll = this.scroll.min(total.saturating_sub(height));
     let first = total
         .saturating_sub(height)
         .saturating_sub(this.scroll)

@@ -222,13 +222,19 @@ fn chunked_complete(mut bytes: &[u8]) -> Option<bool> {
 
 fn response_complete(bytes: &[u8], response: &Response) -> bool {
     let body = &bytes[response.body.start..];
+    // SSE's terminator ends the completion even when a keep-alive server
+    // leaves the chunked stream open. decode_body accepts the complete data
+    // chunks received so far, without waiting for a zero chunk or peer FIN.
+    if response.sse && (contains(body, b"data: [DONE]") || contains(body, b"data:[DONE]")) {
+        return true;
+    }
     if response.chunked {
         return chunked_complete(body).unwrap_or(false);
     }
     if let Some(length) = response.content_length {
         return body.len() >= length;
     }
-    response.sse && contains(body, b"data: [DONE]")
+    false
 }
 
 /// Perform one exchange. Process Location before decoding the body in place.
@@ -253,12 +259,12 @@ pub fn exchange(
         return Err(Error::Dns(dns));
     }
     let mut handle = sys::sock_connect(&ip, parts.port);
-    if handle < 0 {
+    if handle <= 0 {
         return Err(Error::Connect(handle));
     }
     if parts.tls() {
         match sys::tls_upgrade(handle, host) {
-            upgraded if upgraded >= 0 => handle = upgraded,
+            upgraded if upgraded > 0 => handle = upgraded,
             e => {
                 let _ = sys::sock_close(handle);
                 return Err(Error::Tls(e));
@@ -352,6 +358,12 @@ pub fn decode_body(bytes: &mut [u8], response: &Response) -> Result<usize, Error
             bytes.copy_within(read..read + take, write);
             write += take;
             read += take;
+        }
+        if response.sse
+            && (contains(&bytes[..write], b"data: [DONE]")
+                || contains(&bytes[..write], b"data:[DONE]"))
+        {
+            return Ok(write);
         }
         if take < size {
             return Ok(write);
