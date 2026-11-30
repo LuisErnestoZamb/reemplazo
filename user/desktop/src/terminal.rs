@@ -94,7 +94,7 @@ impl Terminal {
         let started = sys::time().max(0);
         let handle = sys::sock_connect(&ip, 80);
         let elapsed = sys::time().max(0).saturating_sub(started);
-        if handle >= 0 {
+        if handle > 0 {
             let _ = sys::sock_close(handle);
             self.output_bytes(b"reachable, connect=");
             self.output_number(elapsed);
@@ -279,6 +279,7 @@ pub fn render(screen: &Screen) {
     );
     let height = (screen.rows as usize).saturating_sub(3).max(1);
     let total = crate::util::wrapped_count(&this.output[..this.output_len], screen.cols as usize);
+    this.scroll = this.scroll.min(total.saturating_sub(height));
     let first = total
         .saturating_sub(height)
         .saturating_sub(this.scroll)
