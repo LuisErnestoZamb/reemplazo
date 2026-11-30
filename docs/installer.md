@@ -22,7 +22,7 @@ network on 2026-11-21; everything else carries a source URL.
 
 ### 1.1 ISO pipeline
 
-`cargo xtask iso` (`xtask/src/main.rs`, `iso()`):
+`cargo xtask iso` (`xtask/src/build.rs`, `iso()`):
 
 1. cross-compiles `kernel` → `target/x86_64-unknown-none/release/kernel`
    (≈700 KB, *verified* by `ls`),
@@ -1110,8 +1110,9 @@ are untouched; this code is never called by the boot chain today.
 
 ## 10. Sources
 
-Local (verified in this checkout): `xtask/src/main.rs` (`iso()`, `smoke()`,
-`qemu_std_args()`), `tools/Dockerfile`, `iso/boot/grub/grub.cfg`,
+Local (verified in this checkout): `xtask/src/main.rs` (workflows),
+`xtask/src/build.rs` (`iso()`), `xtask/src/qemu.rs` (`qemu_std_args()`),
+`tools/Dockerfile`, `iso/boot/grub/grub.cfg`,
 `kernel/src/{main,tcp,tls,shell}.rs`, `net/src/http.rs` (`ResponseParser`),
 `mbi/src/lib.rs` + `mbi/tests/hostile.rs`, `kernel/Cargo.toml`
 (pinned `embedded-tls` rev `63c59a1`), container inspection via `dpkg -L`, `grub-mkimage`
