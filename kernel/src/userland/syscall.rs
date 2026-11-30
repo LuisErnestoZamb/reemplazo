@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::idt::Frame;
 
-use super::userptr::{self, Vm};
+use super::userptr;
 
 // --- Stable syscall numbers (mirrored in `userlib`) ----------------------
 /// `write(fd: u64, buf: *const u8, len: u64) -> i64`
@@ -219,32 +219,11 @@ pub fn selftest() {
 }
 
 fn run_selftest() {
-    const TEXT: &[u8] = b"syscall selftest\n";
-    let ptr = TEXT.as_ptr() as u64;
-
-    // Save the kernel's real user-window state before borrowing it for the
-    // proof. Single-core, no user process is running at this point.
-    let (old_lo, old_hi) = userptr::bounds();
-    let old_vm = userptr::vm();
-
-    // Temporarily register the static test string as a one-VMA "process":
-    // this proves the byte-count return through the *real* dispatch and
-    // `copy_from_user` validation without needing a mapped user page yet.
-    userptr::set_bounds(0, u64::MAX);
-    userptr::set_vm(Vm {
-        brk_base: ptr,
-        brk_end: ptr + TEXT.len() as u64,
-        stack_base: 0,
-        stack_end: 0,
-    });
-
-    let mut good: Frame = new_frame();
-    good.rax = NR_WRITE;
-    good.rdi = 1; // stdout
-    good.rsi = ptr;
-    good.rdx = TEXT.len() as u64;
-    let got = dispatch(&mut good);
-
+    // A successful Write must read a genuine user mapping: user-net's
+    // USER_CONSOLE_OK performs that proof immediately after this selftest.
+    // The old proof temporarily widened the bounds to 0..u64::MAX and named
+    // kernel .rodata as a user VMA; real page-table validation must (and does)
+    // reject that fabrication. Keep only checks valid in the live process.
     let mut bad_ptr: Frame = new_frame();
     bad_ptr.rax = NR_WRITE;
     bad_ptr.rdi = 1;
@@ -256,15 +235,6 @@ fn run_selftest() {
     unknown.rax = u64::MAX;
     let missing = dispatch(&mut unknown);
 
-    // Restore before reporting, so a later real process never inherits the
-    // self-test's artificial VMA.
-    userptr::set_bounds(old_lo, old_hi);
-    userptr::set_vm(old_vm);
-
-    if got != TEXT.len() as i64 || good.rax != got as u64 {
-        serial_println!("FATAL: syscall: write returned {got}, want {}", TEXT.len());
-        crate::halt();
-    }
     if refused != EFAULT || bad_ptr.rax != EFAULT as u64 {
         serial_println!("FATAL: syscall: bad user pointer was not refused ({refused})");
         crate::halt();
