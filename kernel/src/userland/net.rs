@@ -90,6 +90,10 @@ const MAX_NET_ITERS: u32 = 2_000_000;
 /// Local ports for the user sockets begin above every boot-chain port
 /// (49152..=49167), so a lingering TIME-WAIT never collides.
 const LOCAL_PORT_BASE: u16 = 49_200;
+/// Each range stays below u16::MAX while leaving thousands of distinct
+/// tuples for sequential connections from the same handle slot.
+const LOCAL_PORT_SPAN: u16 = 8_000;
+const TLS_LOCAL_PORT_BASE: u16 = LOCAL_PORT_BASE + LOCAL_PORT_SPAN;
 /// Four plain sockets per process is plenty for this milestone and keeps
 /// the static table tiny. The fifth pool socket is reserved for TLS.
 const POOL_PLAIN: usize = 4;
@@ -227,6 +231,16 @@ fn retire_handle(pool: usize, index: usize) {
 /// generation, so a closed numeric handle cannot name its replacement.
 fn encode(index: usize, generation: u32) -> i64 {
     (SOCK_TAG | ((generation as u64) << 32) | index as u64) as i64
+}
+
+/// Reusing one local port for every generation can make a quick page-to-page
+/// navigation inherit the previous tuple's closing state. Rotate within a
+/// bounded ephemeral range; different handle slots remain distinct and a
+/// retired generation cannot collide with its immediate successor.
+fn connection_port(base: u16, index: usize, generation: u32) -> u16 {
+    let offset = (index as u32).wrapping_add(generation.wrapping_mul(MAX_SOCKS as u32))
+        % u32::from(LOCAL_PORT_SPAN);
+    base + offset as u16
 }
 
 fn find(handle: i64, pid: u32) -> Option<usize> {
@@ -389,7 +403,9 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
         release_pool(pool, index);
         return EPERM; // integrator did not register the stack
     };
-    let local_port = LOCAL_PORT_BASE.saturating_add(index as u16);
+    let entry = &SOCKS[index];
+    let generation = entry.generation.load(Ordering::Relaxed);
+    let local_port = connection_port(LOCAL_PORT_BASE, index, generation);
     let connected = with_stack(|stack| {
         {
             let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
@@ -433,8 +449,6 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
         release_pool(pool, index);
         return EAGAIN;
     }
-    let entry = &SOCKS[index];
-    let generation = entry.generation.load(Ordering::Relaxed);
     entry
         .ip
         .store(u32::from_be_bytes(octets), Ordering::Relaxed);
@@ -635,7 +649,11 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
     };
     let raw = ip_packed.to_be_bytes();
     let ip = Ipv4Address::new(raw[0], raw[1], raw[2], raw[3]);
-    let local_port = LOCAL_PORT_BASE.saturating_add(POOL_PLAIN as u16);
+    let local_port = connection_port(
+        TLS_LOCAL_PORT_BASE,
+        index,
+        entry.generation.load(Ordering::Relaxed),
+    );
     // The plain connection is dropped: `tls_open_soft` connects its own
     // socket to :443 against the same IP. The old handle is no longer usable.
     let _ = with_stack(|stack| {
