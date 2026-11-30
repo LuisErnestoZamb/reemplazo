@@ -272,6 +272,12 @@ fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
         Ok(n) => n,
         Err(e) => return e,
     };
+    if n == 0 {
+        // An empty result must not build a slice from an arbitrary
+        // (possibly null) output pointer: Rust requires non-null even
+        // for empty slices (L9).
+        return 0;
+    }
     // SAFETY: same single-core, IF=0, one-registered-VMA contract as
     // `sys_stat`; `n <= cap <= len`, so the destination is in range.
     let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u8, n) };
