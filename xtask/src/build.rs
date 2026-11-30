@@ -251,6 +251,62 @@ fn build_user_net(root: &Path) -> bool {
     true
 }
 
+/// Build the committed four-tab desktop in its own workspace. Its target dir
+/// is deliberately crate-local (the demo staging rule), and its ELF is
+/// validated before it can become a boot module.
+fn build_user_desktop(root: &Path) -> Option<PathBuf> {
+    let manifest = root.join("user/desktop/Cargo.toml");
+    let target_dir = root.join("user/desktop/target");
+    let status = Command::new("cargo")
+        .args([
+            "build",
+            "--manifest-path",
+            &manifest.to_string_lossy(),
+            "--release",
+            "--target",
+            "x86_64-unknown-none",
+        ])
+        .env(
+            "RUSTFLAGS",
+            "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
+        )
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .current_dir(root)
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!("xtask desktop: cargo build failed with {status}");
+            return None;
+        }
+        Err(e) => {
+            eprintln!("xtask desktop: cannot run cargo: {e}");
+            return None;
+        }
+    }
+    let elf = target_dir.join("x86_64-unknown-none/release/user-desktop");
+    let bytes = match std::fs::read(&elf) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("xtask desktop: cannot read {}: {e}", elf.display());
+            return None;
+        }
+    };
+    if let Err(e) = super::desktop::validate_user_elf(&bytes) {
+        eprintln!("xtask desktop: invalid user ELF {}: {e}", elf.display());
+        return None;
+    }
+    if bytes.len() as u64 > HELLO_MODULE_CAP {
+        eprintln!(
+            "xtask desktop: ELF is {} B, above the {HELLO_MODULE_CAP} B module cap",
+            bytes.len()
+        );
+        return None;
+    }
+    println!("xtask desktop: built and validated {}", elf.display());
+    Some(elf)
+}
+
 /// Hito 5 counterpart of [`stage_hello_module`]: stage the `user-net` ELF
 /// as the `hello` multiboot module for the dedicated `smoke-user` ISO.
 /// Reuses the existing capture path in `kernel/src/userland/module.rs`, so
@@ -352,6 +408,12 @@ pub(crate) fn iso(root: &Path) -> bool {
     iso_inner(root, false, false, false, false)
 }
 
+/// Dedicated ISO whose one GRUB entry is `reemplazo-desktop` and whose
+/// `hello` module is the actual standalone `user-desktop` ELF.
+pub(crate) fn iso_desktop(root: &Path) -> bool {
+    iso_inner_ex(root, false, false, false, false, true)
+}
+
 /// Hard cap on the `hello` module: the kernel's capture buffer is 4 MiB
 /// (`kernel/src/userland/module.rs::HELLO_MODULE_CAP`). Keep both in sync.
 const HELLO_MODULE_CAP: u64 = 4 * 1024 * 1024;
@@ -434,13 +496,24 @@ fn stage_hello_module(root: &Path, iso_root: &Path, cfg_path: &Path) {
 /// authorized client's raw public key) and the GRUB config loads it
 /// as the multiboot2 module `sshd`, which switches the kernel into
 /// `crate::hwtest` (static address, sshd, no smoke chain).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn iso_inner(
     root: &Path,
     hwtest: bool,
     user_mode: bool,
     demo: bool,
     shell: bool,
+) -> bool {
+    iso_inner_ex(root, hwtest, user_mode, demo, shell, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn iso_inner_ex(
+    root: &Path,
+    hwtest: bool,
+    user_mode: bool,
+    demo: bool,
+    shell: bool,
+    desktop: bool,
 ) -> bool {
     if !build_kernel(root) {
         return false;
@@ -455,6 +528,14 @@ pub(crate) fn iso_inner(
     if user_mode && !build_user_net(root) {
         return false;
     }
+    let desktop_elf = if desktop {
+        match build_user_desktop(root) {
+            Some(elf) => Some(elf),
+            None => return false,
+        }
+    } else {
+        None
+    };
     let kernel = root.join("target/x86_64-unknown-none/release/kernel");
     let iso_root = root.join("target/iso-root");
     let _ = std::fs::remove_dir_all(&iso_root);
@@ -540,6 +621,35 @@ pub(crate) fn iso_inner(
     // SHELL_OK (the module is captured before `memory::init`).
     if user_mode {
         stage_net_module(root, &iso_root, &boot_dir.join("grub.cfg"));
+    }
+    if let Some(elf) = desktop_elf {
+        if let Err(e) = std::fs::copy(&elf, iso_root.join("boot/desktop.elf")) {
+            eprintln!("xtask desktop: cannot stage {}: {e}", elf.display());
+            return false;
+        }
+        if let Err(e) = std::fs::write(iso_root.join("boot/desktop.flag"), b"desktop") {
+            eprintln!("xtask desktop: cannot write desktop.flag: {e}");
+            return false;
+        }
+        let cfg_path = boot_dir.join("grub.cfg");
+        let cfg = match std::fs::read_to_string(&cfg_path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("xtask desktop: cannot read {}: {e}", cfg_path.display());
+                return false;
+            }
+        };
+        let cfg = match super::desktop::desktop_grub_config(&cfg) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("xtask desktop: {e}");
+                return false;
+            }
+        };
+        if let Err(e) = std::fs::write(&cfg_path, cfg) {
+            eprintln!("xtask desktop: cannot write {}: {e}", cfg_path.display());
+            return false;
+        }
     }
     if demo {
         // The demo boots a *real* user process (hito 7): either the

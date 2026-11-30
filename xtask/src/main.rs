@@ -17,6 +17,9 @@
 //!           QEMU's hostfwd (SSHD_OK + SSHD_EXEC_OK)
 //!   run     build + iso + boot interactively (serial on stdio; keys
 //!           can also be injected via the printed monitor address)
+//!   desktoptest  boot the real ring-3 desktop; drive all four tabs with
+//!           HMP sendkey and assert VGA cells, saved-file readback and two
+//!           HTTP fixture pages (bounded VM/mock lifetime)
 //!
 //! Backends: grub-mkrescue always runs in the `reemplazo-tools` container
 //! (no native macOS build). QEMU prefers a host `qemu-system-x86_64` and
@@ -31,6 +34,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 mod build;
+mod desktop;
 mod log;
 mod mocks;
 mod qemu;
@@ -159,6 +163,7 @@ fn main() {
         "smoke-user" => smoke_user(&root),
         "demo" => demo_qemu(&root),
         "shelltest" => shelltest(&root),
+        "desktoptest" => desktop::desktoptest(&root),
         "iso" => iso(&root),
         "smoke" => smoke(&root),
         "smoke-install" => smoke_install(&root),
@@ -171,7 +176,7 @@ fn main() {
         "logtest" => logtest(&root),
         _ => {
             eprintln!(
-                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|provisionlog|readlog|logtest>"
+                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|provisionlog|readlog|logtest>"
             );
             false
         }
@@ -793,8 +798,8 @@ fn type_escape(root: &Path, deadline: Instant) -> bool {
 }
 
 /// Map one ASCII char to QEMU's `QKeyCode` name (`sendkey <key>`):
-/// letters and digits as-is, `spc` space, `minus`/`dot`/`slash`,
-/// `shift-<key>` for uppercase and `_`. Unknown characters fail the
+/// letters and digits as-is, `spc` space, `minus`/`dot`/`slash`, `:`
+/// as `shift-semicolon`, and `shift-<key>` for uppercase and `_`. Unknown characters fail the
 /// caller instead of silently typing the wrong line.
 fn key_names(line: &str) -> Option<Vec<String>> {
     let mut keys = Vec::new();
@@ -807,6 +812,7 @@ fn key_names(line: &str) -> Option<Vec<String>> {
             '_' => "shift-minus".into(),
             '.' => "dot".into(),
             '/' => "slash".into(),
+            ':' => "shift-semicolon".into(),
             _ => return None,
         });
     }

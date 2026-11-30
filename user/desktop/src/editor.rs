@@ -181,6 +181,41 @@ impl Editor {
         }
     }
 
+    fn readback_matches(&self, expected: &[u8]) -> bool {
+        let fd = sys::fs_open(PATH, sys::O_RDONLY);
+        if fd <= 0 {
+            return false;
+        }
+        let mut offset = 0usize;
+        let mut chunk = [0u8; 512];
+        let mut ok = true;
+        while offset < expected.len() {
+            let take = chunk.len().min(expected.len() - offset);
+            match sys::fs_read(fd, &mut chunk[..take]) {
+                n if n > 0 && n as usize <= take => {
+                    let count = n as usize;
+                    if chunk[..count] != expected[offset..offset + count] {
+                        ok = false;
+                        break;
+                    }
+                    offset += count;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let mut extra = [0u8; 1];
+            ok = sys::fs_read(fd, &mut extra) == 0;
+        }
+        if sys::fs_close(fd) != 0 {
+            ok = false;
+        }
+        ok && offset == expected.len()
+    }
+
     fn save(&mut self) {
         if !self.loaded || self.read_only || !self.dirty {
             return;
@@ -210,10 +245,16 @@ impl Editor {
             ok = false;
         }
         if ok {
+            ok = self.readback_matches(&out[..len]);
+        }
+        if ok {
             self.dirty = false;
-            self.note = b"guardado en /NOTES.TXT";
+            self.note = b"guardado y releido /NOTES.TXT";
+            // Emitted only after a fresh open and byte-exact readback. The
+            // next tab render repairs the serial mirror's VGA writes.
+            sys::write_str("desktop: saved /NOTES.TXT readback=ok\n");
         } else {
-            self.note = b"error al guardar /NOTES.TXT";
+            self.note = b"error al guardar o releer /NOTES.TXT";
         }
     }
 

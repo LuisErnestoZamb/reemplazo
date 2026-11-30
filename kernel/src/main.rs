@@ -118,6 +118,12 @@ fn demo_mode(info: &BootInformation) -> bool {
     info.module_tags().any(|tag| tag.cmdline() == Ok("demo"))
 }
 
+/// True when GRUB passed a `desktop` module: enter the staged ring-3
+/// four-tab desktop directly, with the slirp network ABI registered first.
+fn desktop_mode(info: &BootInformation) -> bool {
+    info.module_tags().any(|tag| tag.cmdline() == Ok("desktop"))
+}
+
 /// True when GRUB passed a `shell` module: an unattended interactive
 /// bring-up mode. Unlike `demo`, it does **not** hand the CPU to a user
 /// ELF, so the prompt stays usable and the built-in keyboard can be
@@ -154,7 +160,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         halt();
     }
 
-    let (payloads, sshd_len, demo, shell) = match read_mbi(mbi_addr) {
+    let (payloads, sshd_len, demo, desktop, shell) = match read_mbi(mbi_addr) {
         Ok(info) => {
             report_boot_info(&info);
             sync_vga(&info);
@@ -172,6 +178,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             // the installer payloads.
             let sshd_len = capture_sshd_module(&info);
             let demo = demo_mode(&info);
+            let desktop = desktop_mode(&info);
             let shell = shell_mode(&info);
             // U1: capture the userland ELF module before the frame
             // allocator exists — GRUB module frames are not in the MBI
@@ -181,7 +188,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             memory::selftest(&info, mbi_addr); // MEM_OK
             heap::init(); // carve a contiguous run, init the global heap
             heap::prove_alloc(); // ALLOC_OK — before the network chain
-            (payloads, sshd_len, demo, shell)
+            (payloads, sshd_len, demo, desktop, shell)
         }
         Err(e) => {
             serial_println!("FATAL: bad multiboot2 info: {:?}", e);
@@ -397,6 +404,31 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
                 crate::power::reboot();
             }
         }
+    }
+
+    if desktop {
+        // Dedicated desktop ISO: skip the internet-only boot proofs and hand
+        // the live slirp stack to the real user-desktop ELF. The browser uses
+        // IP-literal fixtures, so no DNS/TLS whitelist changes are needed.
+        serial_println!("hw: desktop mode — entering ring-3 user-desktop");
+        let Some(stack) = stack.as_mut() else {
+            serial_println!("FATAL: desktop mode needs a NIC for its stack");
+            halt();
+        };
+        crate::userland::net::register(stack);
+        if stack.dev.kind() == "e1000" {
+            stack.set_static_ipv4();
+        } else {
+            // The same desktop ISO also boots on the MacBook: use the existing
+            // wired-LAN bring-up address there rather than slirp's QEMU subnet.
+            stack.set_static_ipv4_at(hwtest::ADDR, hwtest::PREFIX, hwtest::GW);
+        }
+        keyboard::init();
+        // `load::boot_proof` enables the framebuffer mirror before entering
+        // ring 3. With the required module present this never returns here.
+        crate::userland::boot_proof();
+        serial_println!("FATAL: desktop: user-desktop module missing");
+        halt();
     }
 
     if demo {
