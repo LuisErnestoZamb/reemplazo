@@ -12,7 +12,7 @@ Estado: **hito 1 completado** (`e53295e`).kernel+apps separados por una frontera
 | Loader ELF | `kernel/src/userland/elf.rs` | parser `no_std`, sin `unsafe`, sin `unwrap`, `checked_*` en todo: `ET_EXEC`, `EM_X86_64`, `e_phentsize=56`, `e_phnum≤16`, PT_LOAD con `p_filesz≤p_memsz`, `[USER_BASE,USER_END)`, `p_align` potencia de 2 ≥4 KiB, sin `PF_W|PF_X`, sin solapes. 8 tests host adversariales. |
 | Page tables | `kernel/src/memory.rs` | `USER_BASE=0x0000_0080_0000_0000` (PML4[1]), `USER_END=+1 GiB`. PML4 nuevo por proceso: entrada 0 copiada del kernel con U/S=0, PML4[1]→PDPT/PD/PT con U/S=1. Páginas de 4 KiB, stacks de usuario 16 KiB y kernel 4 KiB. Sin PCID: flush TLB completo por switch. Sin NXE (Merom no lo necesita para el hito 1). |
 | PCB/scheduler | `kernel/src/userland/{process,sched}.rs` | 8 PCBs estáticos, estados `Unused/Ready/Running/Blocked/Exited`, RR cooperativo en el hito 1, `save_idle_frame` para volver a PID0 tras `Exit`. |
-| Syscalls | `kernel/src/userland/{syscall,userptr}.rs` | `int 0x80`, args SysV (`rdi,rsi,rdx,r10,r8,r9`), número en `rax`. `Write=0`, `Exit=1`, `Yield=2`, `Time=3`, resto `ENOSYS(-38)`. `copy_from_user` valida rango dentro de un VMA del PCB, `len≤64 KiB`, nunca `&mut` directo. Errnos: `EINVAL(-1)`, `EFAULT(-2)`, `EPERM(-13)`, `ENOSYS(-38)`. |
+| Syscalls | `kernel/src/userland/{syscall,userptr}.rs` | `int 0x80`, args SysV (`rdi,rsi,rdx,r10,r8,r9`), número en `rax`. `Write=0`, `Exit=1`, `Yield=2`, `Time=3`, resto `ENOSYS(-38)`. `copy_from_user` valida el VMA del PCB y **cada página cubierta** en el CR3 actual (`PRESENT+USER`; salidas también `R/W` efectivo en todos los niveles), `len≤64 KiB`, nunca `&mut` directo. Errnos: `EINVAL(-1)`, `EFAULT(-2)`, `EPERM(-13)`, `ENOSYS(-38)`. |
 | ABI de usuario | `userlib/` + `user/hello/` | `no_std`, sin libc/heap. `hello` enlazado en `USER_BASE+0x1000`, PT_LOAD `R|X` (el loader rechaza `W|X`), llama `Write(1,…)` y `Exit(0)`. `code-model=large` **solo** en la invocación cargo de `user-hello` (global rompía el kernel: 2.4→3.6 MiB, boot muerto). |
 
 ## Verificación
@@ -22,7 +22,7 @@ Estado: **hito 1 completado** (`e53295e`).kernel+apps separados por una frontera
 | `cargo xtask smoke` | 30 markers originales, byte-idénticos — el ISO no lleva módulo `hello` |
 | `cargo xtask smoke-user` | 34 marcadores: `… SHELL_OK, ELF_OK, USER_RUN_OK, SYSCALL_OK, USER_CONSOLE_OK, USER_SHELL_OK, USER_FS_OK, USER_EDITOR_OK, USER_RETURN_OK, SCHED_RR_OK, USER_YIELD_OK, USER_FAULT_OK` |
 | `cargo xtask smoke-ssh` | PASS (interop OpenSSH real, intento 1) |
-| `cargo xtask smoke-install` | temporalmente limitado por el presupuesto de 60 s con carga de host >7 (documentado; no es regresión) |
+| `cargo xtask smoke-install` | PASS: cadena completa hasta `NETINST_OK` (90 s) + verificación host del pack/GPT/FAT/kernel + arranque standalone del target (45 s) |
 
 ## Hoja de ruta
 
@@ -32,9 +32,9 @@ Estado: **hito 1 completado** (`e53295e`).kernel+apps separados por una frontera
 | 2 · RR preventivo por PIT | ✅ (mergeado) | quantum 10 ticks, `Yield` real, #PF→kill con #PF real desde CPL3, `fxsave`/`fxrstor` por PCB; `userptr::set_vm` publicado en cada switch (hito 2b) |
 | 3 · consola de usuario | ✅ (mergeado) | syscalls 4–9 (`Read`, `VgaDims/PutCell/Clear/Flush/Peek`), `vgaservice.rs` con diff contra `0xb8000`, proceso `user/shell` con REPL; deuda: publicar `owns_console` desde el PCB |
 | 4 · FS | ✅ (mergeado) | syscalls 10–15, fds opacos por PID, volumen RAM acotado, `user/edit` con readback byte-exacto; deuda: volumen FAT-backed real, `Seek`, persistencia |
-| 5 · red/TLS | ✅ (mergeado) | syscalls 16–21, handles opacos por PID, whitelist de hosts, `USER_NET_OK`; deuda: race Yield/PIT mitigada con polls internos, `tls_open` fail-closed con `FATAL`, migrar AI/browser |
-| 6 · git/ssh/instalador | ✅ código (slot compartido) | syscalls 22–27 (`Spawn/Waitpid/Kill/IpcSend/Recv/Close`), `user/git` con hijo real + readback byte-exacto; deuda: `/GIT.ELF` usa el slot único del módulo `hello`, falta segundo módulo/p2 FAT-backed; migrar ABI a `userlib` |
-| 7 · corte total | 📋 | migrar apps interactivas a userland; **conservar los boot proofs** (`apps::{tui,editor,ai,browse}::boot_proof` en `main.rs`, productores de la cadena de 30) o convertirlos en módulos `#[cfg]`; `shell::run` solo fallback; `USER_ONLY_OK` |
+| 5 · red/TLS | ✅ (mergeado) | syscalls 16–21, handles opacos por PID con generación, pool backing exclusivo, puertos efímeros rotados por generación, whitelist de hosts, waits TLS/plain acotados, `USER_NET_OK`; deuda: prueba específica de contención entre dos PIDs, `tls_open` fail-closed con `FATAL` en boot proofs, migrar AI/browser |
+| 6 · git/ssh/instalador | ✅ código (slot compartido) | syscalls 22–27 (`Spawn/Waitpid/Kill/IpcSend/Recv/Close`), `user/git` con hijo real + readback byte-exacto; `Kill` termina el PCB, exit/fault liberan sockets/TLS/fds/IPC/consola y cada child se reaper una vez; deuda: `/GIT.ELF` usa el slot único del módulo `hello`, `USER_GIT_OK` aún no está en `smoke-user`, falta segundo módulo/p2 FAT-backed; migrar ABI a `userlib` |
+| 7 · corte total | 🚧 desktop ring 3 | `reemplazo-desktop` + `desktoptest`: tabs chat/editor/terminal/browser, save/readback + truncado, navegación real offline; falta migrar el shell completo, init/multi-ELF y `USER_ONLY_OK`; **conservar los boot proofs** de la cadena de 30 o convertirlos en módulos `#[cfg]` |
 
 ## Deuda y decisiones
 
@@ -45,7 +45,7 @@ Estado: **hito 1 completado** (`e53295e`).kernel+apps separados por una frontera
 
 - **Qué se queda en ring 0 al final**: ATA/AHCI/e1000/sky2, PCI/PIC/PIT/IDT, memory/heap, `netstack` (smoltcp), `tls` + raíces, `fs/` + `install.rs`, VGA/serial, y el propio loader/scheduler/dispatch. Razones: sin IOMMU el DMA de usuario es inseguro; el NIC es polled y el stack necesita el PIT en ring 0; FAT16 `write` ya es no-atómico; el installer debe poder formatear antes de que exista un proceso.
 - **Latencia**: sky2 y AHCI sin IRQ (INTx/NCQ pendiente) → I/O se sondea en el tick a 100 Hz (≤10 ms añadidos). No bloquea los markers (deadlines ≥1 s).
-- **Seguridad**: Merom no tiene SMAP/SMEP/NX; la única barrera al dereferenciar punteros de usuario es `userptr::validated_slice` + los bits U/S. Todo `unsafe` nuevo lleva `// SAFETY:`.
+- **Seguridad**: Merom no tiene SMAP/SMEP/NX; la barrera al dereferenciar punteros de usuario es `userptr::validated_slice` + VMA + walk de cada página (`PRESENT/U-S` y, para salidas, `R/W` efectivo). Una página ausente o de solo lectura devuelve `EFAULT` antes de cualquier copia. Todo `unsafe` nuevo lleva `// SAFETY:`.
 
 ## Superficie de red del kernel (netlog)
 
