@@ -296,13 +296,12 @@ pub struct Storage {
     /// same TIME-WAIT reason — each sequential connection needs its own.
     pub tcp5_rx: [u8; 4096],
     pub tcp5_tx: [u8; 4096],
-    /// Sixth connection (browser fetch, milestone B1): the plain-HTTP
-    /// redirect hop (local port 49164) — intermediate hops `abort()`
-    /// (RST, no TIME-WAIT) so this socket recycles across plain hops.
+    /// Sixth connection (plain HTTP, local port 49164): intermediate
+    /// redirects abort (RST, no TIME-WAIT) so this socket recycles.
     pub tcp6_rx: [u8; 4096],
     pub tcp6_tx: [u8; 4096],
-    /// Seventh connection (browser fetch, milestone B1): the TLS hop
-    /// (local port 49165), recycled the same way between redirect hops.
+    /// Seventh connection (TLS, local port 49165), recycled the same way
+    /// between sequential exchanges.
     pub tcp7_rx: [u8; 4096],
     pub tcp7_tx: [u8; 4096],
     /// Eighth connection (git fetch, milestone G3): the smart-HTTP
@@ -318,7 +317,7 @@ pub struct Storage {
     pub tcp9_tx: [u8; 4096],
     /// The sshd listener (S5): created closed, `listen(2222)` is called
     /// only when a disk carries a server key — a diskless boot never
-    /// touches a port, so the 29-marker `smoke` chain is neutral.
+    /// touches a port, so the 27-marker `smoke` chain is neutral.
     pub tcp10_rx: [u8; 4096],
     pub tcp10_tx: [u8; 4096],
     /// The netlog listener (serial over TCP, port 2224): created

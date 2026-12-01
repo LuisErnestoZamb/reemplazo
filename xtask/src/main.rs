@@ -101,9 +101,9 @@ const DISK_BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 /// - `E1000_OK` — the NIC the chain needs (this is the marker missing
 ///   if the disk-boot QEMU's device set ever drifts);
 /// - `SHELL_OK` — the kernel reached its idle shell *after* the full
-///   fail-closed boot chain (DHCP/DNS/TLS/git/SSH, TUI/editor/AI/
-///   browser). The markers not listed (`NET_OK`… `BROWSER_NAV_OK`) are
-///   still asserted implicitly: `SHELL_OK` cannot print unless every
+///   fail-closed boot chain (DHCP/DNS/TLS/git/SSH, TUI/editor/AI).
+///   The markers not listed (`NET_OK`… `AI_EDIT_OK`) are still asserted
+///   implicitly: `SHELL_OK` cannot print unless every
 ///   earlier phase passed (each one halts on failure), and the dump on
 ///   failure shows exactly where it stopped.
 ///
@@ -332,87 +332,17 @@ fn smoke_netinstall_real(_root: &Path) -> bool {
 }
 
 /// Machine-checked boot test: boot the ISO headless and require each
-/// milestone's serial marker in order — `BOOT_OK` (Multiboot2 parse),
-/// `MEM_OK` (frame-allocator selftest), `ALLOC_OK` (kernel heap: `Vec`
-/// push/check/drop round-trip), `PCI_OK` (config scan),
-/// `USB_KBD_OK` (UHCI probe + HID boot-keyboard enumeration,
-/// configuration and one live interrupt-IN poll),
-/// `E1000_OK` (NIC probe + MMIO + MAC), `NET_OK` (TX/RX rings + ARP
-/// roundtrip through slirp), `PING_OK` (IPv4/ICMP echo with validated
-/// checksums), `DHCP_OK` (full DISCOVER/OFFER/REQUEST/ACK lease),
-/// `DNS_OK` (RFC 1035 A lookup for github.com through the leased
-/// server), `TCP_OK` (RFC 9293 connect + HTTP GET + FIN close against
-/// github.com:80), `INT_OK` (IDT + PIC remap + PIT ticks + int3
-/// resume), `TUI_OK` (A1 screen layer: the demo frame rendered into
-/// the VGA text buffer and read back from `0xb8000`), `EDITOR_OK` (A2
-/// editor: scripted insert/newline/delete/undo/redo edits rendered
-/// with the line-number gutter and status bar, read back from
-/// `0xb8000`), `AI_CHAT_OK` (A3 chat client: OpenAI-style POST against
-/// the in-container mock, serde_json reply parsed, the conversation
-/// pane read back from `0xb8000`), `BROWSER_FETCH_OK` (B1 browser
-/// fetch: URL parsed with `url`, `http://github.com/…` fetched through
-/// a real 301 redirect over plain + TLS, bounded body counted),
-/// `AI_EDIT_OK` (A5 editor ↔ AI: the mock completion applied into the
-/// retained editor buffer through the `ai apply` path, undo/redo
-/// round-trip asserted on the buffer, the editor frame read back from
-/// `0xb8000`), `BROWSER_RENDER_OK` (B2 browser render: `example.com`
-/// fetched through the parameterized B1 fetch, the `dom` arena tree
-/// built over our tokenizer, the text layout — title bar, word-wrapped
-/// paragraph, status URL — rendered in the TUI viewport and read back
-/// from `0xb8000`, plus a fixture frame asserting headings, list
-/// markers, `<pre>` whitespace, dim code, inverse link cells and the
-/// `display:none` skip), `BROWSER_CSS_OK` (B3 CSS subset: the
-/// kernel-owned styled fixture parsed by `csscore`, cascaded with
-/// specificity/source-order/inline precedence, rendered and read back
-/// from `0xb8000` — exact VGA attribute bytes for `color`,
-/// `background-color` and `font-weight`, the margin/padding cell shift,
-/// `display:none` absence — then the same body without its sheet,
-/// proving the defaults return; the real page's own sheet is applied
-/// as a robustness pass), `BROWSER_NAV_OK` (B4 navigation: the
-/// interactive browser's own state driven through the keyboard path —
-/// two kernel-owned fixture pages followed/back/forward with history
-/// depths asserted, and an unreachable endpoint rendering the error
-/// page instead of halting; offline, no internet needed), `SHELL_OK`
-/// (the shell's prompt loop) and — only when `user/hello/` produced the
-/// module staged by [`stage_hello_module`] — `ELF_OK` (U1: the `hello`
-/// multiboot2 module parsed as ET_EXEC with all `PT_LOAD` pages mapped
-/// user-accessible in a private PML4, plus user/kernel stacks) — within
-/// [`SMOKE_TIMEOUT`]. Then the keyboard milestone:
-/// once `SHELL_OK` matches, connect to QEMU's HMP monitor
-/// ([`monitor_port`]) and type `echo KEYBOARD_OK` key by key with
-/// `sendkey`, requiring the `KEYBOARD_OK` line the **shell's echo
-/// builtin printed** within [`KEYBOARD_PHASE_TIMEOUT`] — an exact-line
-/// match, so the echoed keystrokes alone (the same characters appear
-/// in the input echo) cannot satisfy it. That proves i8042 → set-1
-/// decode → line discipline → builtin end to end.
+/// milestone's serial marker in order: Multiboot2/framebuffer/memory/heap,
+/// RTC/PCI/UHCI keyboard, e1000/ARP/IPv4/ICMP/DHCP/DNS/TCP/TLS/HTTP,
+/// git fetch/push, SSH KEX/auth, interrupts, the A1 screen layer, the A2
+/// editor, the A3/A5 AI chat+editor integration, the serial shell and the
+/// HMP-injected keyboard echo. The four former browser markers were removed
+/// by explicit user request; all other assertions remain fail-closed.
 ///
-/// This is the test that fails on a broken boot path (header, trampoline,
-/// GDT, paging, mbi parse), the VGA text mirror, memory path, heap path
-/// (carve + global allocator), PCI scan, UHCI enumeration (HID boot
-/// keyboard via `usbwire` + `kernel/src/usb.rs`), e1000 driver, network path,
-/// DHCP/DNS/TCP clients, TLS and HTTP clients, git ls-remote and git
-/// fetch (smart-HTTP want/deepen/done POST, `git-pack` decode, tree
-/// walk), interrupt path (IDT,
-/// stubs, EOI, timer), the A1 screen layer (cell diff flush into the
-/// text buffer, ratatui backend, full-screen frame readback), the A2
-/// editor (gap buffer + line index edits with undo/redo, viewport frame
-/// readback), the A3 chat client (serde_json request/response over
-/// `net::http` POST against the mock + chat-pane readback), the B1
-/// browser fetch (URL parse/resolve + redirect-following HTTP(S) GET
-/// against github.com), the A5 editor ↔ AI integration (retained
-/// document, completion apply + undo round-trip, editor-frame
-/// readback), the B2 browser render (HTML tree builder over the
-/// tokenizer, text layout — wrap/heads/lists/pre/links — and the
-/// viewport frame read back from `0xb8000`), the B3 CSS subset (sheet
-/// parsing, specificity/source-order/inline cascade, VGA attribute
-/// mapping and the styled-vs-unstyled fixture pair read back from
-/// `0xb8000`), the B4 navigation state (fixture link follow through
-/// `Url::join`, the bounded history's back/forward depths and the
-/// forward-tail rule, the error page rendered for an unreachable
-/// endpoint — all read back from `0xb8000`; offline), the serial
-/// shell coming up, or the keyboard path (i8042 bring-up, scancode
-/// decode, input multiplexing) — so it gates every milestone in the
-/// chain.
+/// `KEYBOARD_OK` must be the shell's exact echo output, not the input echo.
+/// The QEMU/slirp constants, network requirements, and local AI mock policy
+/// are documented in AGENTS.md. This test also fails on broken boot, VGA,
+/// paging, MBI parsing, DMA, driver, parser, renderer, or keyboard paths.
 ///
 /// It runs **without a disk**, so the `ata::probe` that sits between
 /// `PCI_OK` and `E1000_OK` stays silent here.
@@ -994,7 +924,7 @@ fn smoke_user(root: &Path) -> bool {
 }
 
 fn smoke(root: &Path) -> bool {
-    const BASE_MARKERS: [&str; 31] = [
+    const BASE_MARKERS: [&str; 27] = [
         "BOOT_OK",
         "VGA_OK",
         "FB_OK",
@@ -1019,19 +949,15 @@ fn smoke(root: &Path) -> bool {
         "TUI_OK",
         "EDITOR_OK",
         "AI_CHAT_OK",
-        "BROWSER_FETCH_OK",
         "AI_EDIT_OK",
-        "BROWSER_RENDER_OK",
-        "BROWSER_CSS_OK",
-        "BROWSER_NAV_OK",
         "SHELL_OK",
         "KEYBOARD_OK",
     ];
     // The U1 marker is only meaningful when the ISO actually carries the
     // `hello` module. Before `user/hello/` lands (or on a boot without it)
-    // the chain stays exactly the original 30 markers.
+    // the chain stays exactly the original 27 markers.
     // The normal smoke never stages the hello module, so its marker
-    // chain is the original 30 — byte-identical, no ELF_OK.
+    // chain is the original 27 — byte-identical, no ELF_OK.
     let markers: Vec<&str> = BASE_MARKERS.to_vec();
     if !iso(root) {
         return false;

@@ -886,7 +886,7 @@ that makes "install" mean "bootable".
   e1000/USB devices and the chat mock. Asserted markers:
   `BOOT_OK → VGA_OK → MEM_OK → ALLOC_OK → RTC_OK → PCI_OK → E1000_OK → SHELL_OK`
   within **45 s**. `SHELL_OK` is the last line of the whole fail-closed boot chain, so it
-  implies the network/AI/browser phases passed too; the asserted prefix names the
+  implies the network/AI phases passed too; the asserted prefix names the
   disk-relevant ones (MBI handoff, VGA mirror, allocators, PCI, NIC). The disk markers
   (`BLK_OK`/`FAT_OK`/`INST_OK`/…) are correctly **absent** — LBA0 is now `boot.img`, so
   `ata::probe` finds no installer source magic and the installer stays silent; that is the

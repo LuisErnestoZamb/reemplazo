@@ -305,7 +305,6 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
              \x20 ai key <token>    API key (RAM only, never printed)\n\
              \x20 ai config         show the chat config (key never shown)\n\
              \x20 ssh-auth <hex|path>  ssh publickey auth to github.com (S3)\n\
-             \x20 browse <url>      text browser (Tab links, Enter follow, Esc quits)\n\
              \x20 reboot            restart (back to the loader's next entry)\n\
              \x20 halt              park the CPU"
         ),
@@ -408,9 +407,6 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
         "apps" => crate::apps::launcher::run(stack, payloads),
         "tui" => crate::apps::tui::run(),
         "edit" => crate::apps::editor::run(),
-        // B4: the interactive browser. Its navigation errors are pages,
-        // never `FATAL` (the fail-closed fetch is only the boot proofs').
-        "browse" => crate::apps::browse::run(stack, rest),
         // A5: `ai apply` is the editor-integration builtin (quote the
         // retained document → mock exchange → insert at its cursor);
         // anything else after `ai` is a chat message, exactly as before.

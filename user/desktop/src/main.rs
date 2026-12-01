@@ -10,7 +10,6 @@ use userlib as sys;
 
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
-mod browser;
 mod chat;
 mod editor;
 mod http;
@@ -27,7 +26,6 @@ enum Tab {
     Chat,
     Editor,
     Terminal,
-    Browser,
 }
 
 impl Tab {
@@ -36,7 +34,6 @@ impl Tab {
             Self::Chat => 0,
             Self::Editor => 1,
             Self::Terminal => 2,
-            Self::Browser => 3,
         }
     }
 
@@ -44,8 +41,7 @@ impl Tab {
         match self {
             Self::Chat => Self::Editor,
             Self::Editor => Self::Terminal,
-            Self::Terminal => Self::Browser,
-            Self::Browser => Self::Chat,
+            Self::Terminal => Self::Chat,
         }
     }
 
@@ -54,7 +50,6 @@ impl Tab {
             k if k == b'1' as i64 => Some(Self::Chat),
             k if k == b'2' as i64 => Some(Self::Editor),
             k if k == b'3' as i64 => Some(Self::Terminal),
-            k if k == b'4' as i64 => Some(Self::Browser),
             _ => None,
         }
     }
@@ -63,7 +58,7 @@ impl Tab {
 fn chrome(screen: &Screen, active: Tab) {
     screen.clear();
     screen.row(0, ATTR_TITLE);
-    let names = [b"chat".as_slice(), b"editor", b"terminal", b"browser"];
+    let names = [b"chat".as_slice(), b"editor", b"terminal"];
     let mut x = 0u16;
     for (index, name) in names.iter().enumerate() {
         let attr = if index == active.index() {
@@ -92,7 +87,6 @@ fn render(screen: &Screen, active: Tab) {
         Tab::Chat => chat::render(screen),
         Tab::Editor => editor::render(screen),
         Tab::Terminal => terminal::render(screen),
-        Tab::Browser => browser::render(screen),
     }
     screen.flush();
 }
@@ -117,8 +111,6 @@ fn summary(reason: &[u8], started: i64) -> ! {
     let _ = util::append_u64(&mut line, &mut len, chat::sent());
     let _ = util::append(&mut line, &mut len, b" commands=");
     let _ = util::append_u64(&mut line, &mut len, terminal::commands() as u64);
-    let _ = util::append(&mut line, &mut len, b" pages=");
-    let _ = util::append_u64(&mut line, &mut len, browser::pages() as u64);
     let _ = util::append(&mut line, &mut len, b" notes=");
     let _ = util::append_u64(&mut line, &mut len, editor::document_len() as u64);
     let _ = sys::log_write(&line[..len.min(line.len())]);
@@ -140,7 +132,6 @@ pub extern "C" fn main() -> ! {
     chat::init();
     editor::init();
     terminal::init();
-    browser::init();
 
     let started = sys::time().max(0);
     let mut last_activity = started;
@@ -178,19 +169,14 @@ pub extern "C" fn main() -> ! {
             Tab::Chat => !chat::has_input(),
             Tab::Editor => editor::tab_digits(),
             Tab::Terminal => !terminal::has_input(),
-            Tab::Browser => browser::tab_digits(),
         };
         if digit_tabs && let Some(next) = Tab::from_digit(key) {
             switch(&mut active, next);
             continue;
         }
         if key == sys::KEY_TAB {
-            if active == Tab::Browser && browser::tab_links() {
-                browser::next_link();
-            } else {
-                let next = active.next();
-                switch(&mut active, next);
-            }
+            let next = active.next();
+            switch(&mut active, next);
             continue;
         }
         if key == sys::KEY_ESC {
@@ -201,11 +187,6 @@ pub extern "C" fn main() -> ! {
                     switch(&mut active, Tab::Chat);
                 }
                 Tab::Terminal => switch(&mut active, Tab::Chat),
-                Tab::Browser => {
-                    if !browser::back() {
-                        switch(&mut active, Tab::Chat);
-                    }
-                }
             }
             continue;
         }
@@ -213,7 +194,6 @@ pub extern "C" fn main() -> ! {
             Tab::Chat => chat::key(key),
             Tab::Editor => editor::handle_key(key),
             Tab::Terminal => terminal::key(key),
-            Tab::Browser => browser::key(key),
         }
     }
 }

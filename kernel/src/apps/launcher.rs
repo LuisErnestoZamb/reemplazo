@@ -35,7 +35,7 @@ struct Entry {
     command: &'static str,
 }
 
-const ENTRIES: [Entry; 7] = [
+const ENTRIES: [Entry; 6] = [
     Entry {
         label: "1:TUI",
         command: "tui",
@@ -49,19 +49,15 @@ const ENTRIES: [Entry; 7] = [
         command: "ai",
     },
     Entry {
-        label: "4:Browse",
-        command: "browse",
-    },
-    Entry {
-        label: "5:Mem",
+        label: "4:Mem",
         command: "meminfo",
     },
     Entry {
-        label: "6:Net",
+        label: "5:Net",
         command: "netinfo",
     },
     Entry {
-        label: "7:Shell",
+        label: "6:Shell",
         command: "", // empty: just close the bar and re-prompt
     },
 ];

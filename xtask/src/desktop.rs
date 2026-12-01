@@ -296,11 +296,10 @@ const BOOT_MARKERS: [&str; 11] = [
 const SESSION_TIMEOUT: Duration = Duration::from_secs(110);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(40);
 const KEY_STEP_TIMEOUT: Duration = Duration::from_secs(15);
-const NETWORK_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const MONITOR_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const TAB_ATTR: u8 = 0x70;
 const INACTIVE_TAB_ATTR: u8 = 0x1f;
-const TAB_STARTS: [usize; 4] = [0, 9, 20, 33];
+const TAB_STARTS: [usize; 3] = [0, 9, 20];
 
 struct Hmp {
     stream: TcpStream,
@@ -686,50 +685,7 @@ fn interactions(
         KEY_STEP_TIMEOUT,
     )?;
 
-    serial_key(serial, b'\t').map_err(|e| format!("send Tab/terminal→browser: {e}"))?;
-    wait!(
-        "browser-initial",
-        3,
-        &["Browser real HTTP(S)"],
-        None,
-        KEY_STEP_TIMEOUT,
-    )?;
-    serial_line(serial, "http://10.0.2.2:8097/one")
-        .map_err(|e| format!("type fixture URL: {e}"))?;
-    wait!(
-        "browser-one",
-        3,
-        &[
-            "DESKTOP FIXTURE ONE",
-            "ONE_BODY_ROUNDTRIP",
-            "http://10.0.2.2:8097/one",
-            "http://10.0.2.2:8097/two",
-        ],
-        None,
-        NETWORK_STEP_TIMEOUT,
-    )?;
-    serial_key(serial, b'\t').map_err(|e| format!("send Tab/select link: {e}"))?;
-    serial_key(serial, b'\n').map_err(|e| format!("send Enter/follow link: {e}"))?;
-    wait!(
-        "browser-two",
-        3,
-        &[
-            "DESKTOP FIXTURE TWO",
-            "TWO_BODY_ROUNDTRIP",
-            "http://10.0.2.2:8097/two",
-        ],
-        None,
-        NETWORK_STEP_TIMEOUT,
-    )?;
-    serial_key(serial, 0x1b).map_err(|e| format!("send Esc/history back: {e}"))?;
-    wait!(
-        "browser-back-one",
-        3,
-        &["DESKTOP FIXTURE ONE", "ONE_BODY_ROUNDTRIP"],
-        None,
-        NETWORK_STEP_TIMEOUT,
-    )?;
-    serial_key(serial, 0x1b).map_err(|e| format!("send Esc/browser→chat: {e}"))?;
+    serial_key(serial, 0x1b).map_err(|e| format!("send Esc/terminal→chat: {e}"))?;
     wait!(
         "final-chat",
         0,
@@ -818,35 +774,6 @@ fn drive_desktop(
     verdict
 }
 
-fn verify_fixture_requests(iso_dir: &Path) -> Result<(), String> {
-    let path = iso_dir.join("desktop-requests.log");
-    let bytes = std::fs::read(&path).map_err(|e| {
-        format!(
-            "cannot read browser request evidence {}: {e}",
-            path.display()
-        )
-    })?;
-    let text = String::from_utf8(bytes)
-        .map_err(|e| format!("browser request evidence is not ASCII/UTF-8: {e}"))?;
-    let requests: Vec<&str> = text
-        .lines()
-        .map(|line| line.trim_end_matches('\r'))
-        .filter(|line| line.starts_with("GET "))
-        .collect();
-    let expected = [
-        "GET /one HTTP/1.1",
-        "GET /two HTTP/1.1",
-        "GET /one HTTP/1.1",
-    ];
-    if requests != expected {
-        return Err(format!(
-            "browser request sequence was {requests:?}, want {expected:?}"
-        ));
-    }
-    println!("desktoptest: HTTP request evidence /one → /two → /one passed");
-    Ok(())
-}
-
 /// Boot the actual desktop and assert rendered cells after every input phase.
 /// No AI endpoint is configured or faked: the initial screen must explicitly
 /// report the missing `/AI.CFG` instead.
@@ -884,15 +811,10 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
     ) else {
         return false;
     };
-    // The per-run request log is host-side proof that the rendered pages came
-    // from the intended paths, not merely from the responder's sequence.
-    let _ = std::fs::remove_file(iso_dir.join("desktop-requests.log"));
-    match drive_desktop(root, &iso_dir, dump_monitor, text_address, invocation)
-        .and_then(|()| verify_fixture_requests(&iso_dir))
-    {
+    match drive_desktop(root, &iso_dir, dump_monitor, text_address, invocation) {
         Ok(()) => {
             println!(
-                "desktoptest: PASS — chat/editor/terminal/browser rendered; NOTES.TXT saved and read back; /one → /two → /one fetched"
+                "desktoptest: PASS — chat/editor/terminal rendered; NOTES.TXT saved, shortened, and read back"
             );
             true
         }

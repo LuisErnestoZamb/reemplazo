@@ -69,7 +69,7 @@ use git_pktline::{Pkt, Step, decode, encode_data, encode_flush};
 use smoltcp::wire::Ipv4Address;
 
 /// Local port of the fetch connection (plain HTTP 49152, robots TLS
-/// 49160, git TLS 49161, ssh 49162, AI 49163, browser 49164/49165,
+/// 49160, git TLS 49161, ssh 49162, AI 49163, other HTTP 49164/49165,
 /// **fetch 49166**): TIME-WAIT forbids reusing a socket for 10 s.
 const LOCAL_PORT: u16 = 49166;
 /// SNI + certificate hostname (the pinned root and the G2 single host).
