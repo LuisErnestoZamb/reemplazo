@@ -23,7 +23,6 @@ mod ahci;
 mod apps;
 mod ata;
 mod ata_pci;
-mod browser;
 mod e1000;
 mod entropy;
 mod fs;
@@ -495,8 +494,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
 
     if desktop {
         // Dedicated desktop ISO: skip the internet-only boot proofs and hand
-        // the live slirp stack to the real user-desktop ELF. The browser uses
-        // IP-literal fixtures, so no DNS/TLS whitelist changes are needed.
+        // the live slirp stack to the real user-desktop ELF. Local test
+        // fixtures use IP literals, so no DNS/TLS whitelist changes are needed.
         serial_println!("hw: desktop mode — entering ring-3 user-desktop");
         let Some(stack) = stack.as_mut() else {
             serial_println!("FATAL: desktop mode needs a NIC for its stack");
@@ -624,23 +623,13 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // smoke, which always has a NIC, fails on the missing marker).
     if let Some(stack) = stack.as_mut() {
         apps::ai::boot_proof(stack);
-        // B1 browser fetch (docs/browser.md §7): parse the start URL,
-        // plain GET → 301 → resolve `Location` → TLS GET → 200, body
-        // bounded, up to 5 redirects — BROWSER_FETCH_OK lands between
-        // AI_CHAT_OK and AI_EDIT_OK (the smoke asserts markers in
-        // order). Like the TLS/git/SSH/AI phases it needs the network
-        // stack; without one this block is skipped and the smoke fails
-        // on the missing marker. Its serial lines mirror to the text
-        // buffer, so fetch_smoke clears the screen at the end — the
-        // shell still starts clean.
-        browser::fetch_smoke(stack); // BROWSER_FETCH_OK
     }
 
     // A5 editor ↔ AI (the "opencode-like" moment): seed the retained
     // editor document, quote its cursor line into one mock exchange
     // (10.0.2.2:8099 via slirp, like A3), apply the sanitized reply at
     // the cursor, prove the undo/redo round-trip and the rendered frame
-    // read back from 0xb8000 (AI_EDIT_OK — between BROWSER_FETCH_OK
+    // read back from 0xb8000 (AI_EDIT_OK — between AI_CHAT_OK
     // and SHELL_OK), then another clean text screen for the shell. The
     // retained document stays resident with the completion applied,
     // which the shell's `edit` / `ai apply` open afterwards. Like the
@@ -649,36 +638,6 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // marker).
     if let Some(stack) = stack.as_mut() {
         apps::editor::ai_edit_boot_proof(stack);
-        // B2 browser render (docs/browser.md §4/§6): fetch a small
-        // real page with B1's parameterized fetch, build the `dom`
-        // tree over our tokenizer, lay it out for the text viewport,
-        // render it through A1's screen layer and read the frame back
-        // from 0xb8000 — BROWSER_RENDER_OK lands between AI_EDIT_OK
-        // and SHELL_OK (the smoke asserts markers in order). Like the
-        // other network phases it needs the stack; without one it is
-        // skipped (and the smoke, which always has a NIC, fails on
-        // the missing marker). Its proofs clear the screen at the
-        // end, so the shell still starts clean.
-        browser::render_smoke(stack); // BROWSER_RENDER_OK
-        // B3 CSS subset (docs/browser.md §5): the kernel-owned styled
-        // fixture rendered with and without its sheet, VGA attribute
-        // bytes read back from 0xb8000, plus the real page's own sheet
-        // applied as a robustness pass — BROWSER_CSS_OK lands between
-        // BROWSER_RENDER_OK and SHELL_OK (the smoke asserts markers in
-        // order). It reuses the body sample render_smoke retained, so
-        // it costs no network and can sit inside the same `Some(stack)`
-        // branch; the screen is cleared after the proof.
-        browser::css_smoke(); // BROWSER_CSS_OK
-        // B4 navigation (docs/browser.md §8 row B4): the interactive
-        // browser's own state driven through the keyboard path — two
-        // kernel-owned fixture pages (no network) rendered/followed/back/
-        // forward with the history depths asserted, then an unreachable
-        // endpoint that must render the error page within the bounded
-        // connect deadline (BROWSER_NAV_OK lands between BROWSER_CSS_OK
-        // and SHELL_OK). It needs the stack only for that last,
-        // deliberately-failing connect; the fixtures are offline. The
-        // proof clears the screen afterwards, so the shell starts clean.
-        apps::browse::boot_proof(stack); // BROWSER_NAV_OK
     }
 
     // I2 network installer (docs/installer.md §8.4): fetch

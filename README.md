@@ -14,8 +14,8 @@ hardware from power-on to a usable, network-connected developer machine.
   is perfectly capable of terminal work, browsing, and version control — but every
   modern OS has dropped it. Rather than fight a shrinking Debian package set, we
   build exactly what the hardware needs and nothing more.
-- **Everything in one language.** Kernel, shell, git, ssh, browser, and an
-  AI-assisted editor are all implemented in Rust in this single workspace. No
+- **Everything in one language.** Kernel, shell, git, ssh, and an AI-assisted
+  editor are all implemented in Rust in this single workspace. No
   C toolchain, no out-of-tree modules, one set of conventions to learn.
 - **Small by construction.** The hard limits of the target (no SSE4+, 2.9 GB RAM,
   5400 rpm disk) force lean data structures, zero-copy networking, and honest
@@ -53,7 +53,6 @@ All in Rust, all in this workspace:
   (GitHub rejects legacy sha1 `ssh-rsa`).
 - **Shell** — minimal builtins only; grows on demand (not BusyBox/GNU parity).
 - **opencode-like AI client** with a VSCode-like editor.
-- **Browser.**
 - **git** — clone/commit/fetch/push against GitHub over ssh or https.
 - **ssh** — both client and server.
 - **Installer** — bootable ISO **plus** a network installer that fetches the
@@ -90,7 +89,7 @@ The smoke test asserts each milestone's serial marker in order — boot
 markers within 30 s, then the keyboard phase within a further 15 s:
 
 ```
-BOOT_OK → VGA_OK → MEM_OK → ALLOC_OK → RTC_OK → PCI_OK → USB_KBD_OK → E1000_OK → NET_OK → PING_OK → DHCP_OK → DNS_OK → TCP_OK → TLS_OK → HTTP_OK → GIT_LSREMOTE_OK → GIT_FETCH_OK → SSH_KEXINIT_OK → SSH_KEX_OK → INT_OK → TUI_OK → EDITOR_OK → AI_CHAT_OK → BROWSER_FETCH_OK → AI_EDIT_OK → BROWSER_RENDER_OK → BROWSER_CSS_OK → BROWSER_NAV_OK → SHELL_OK → KEYBOARD_OK
+BOOT_OK → VGA_OK → MEM_OK → ALLOC_OK → RTC_OK → PCI_OK → USB_KBD_OK → E1000_OK → NET_OK → PING_OK → DHCP_OK → DNS_OK → TCP_OK → TLS_OK → HTTP_OK → GIT_LSREMOTE_OK → GIT_FETCH_OK → SSH_KEXINIT_OK → SSH_KEX_OK → INT_OK → TUI_OK → EDITOR_OK → AI_CHAT_OK → AI_EDIT_OK → SHELL_OK → KEYBOARD_OK
 ```
 
 `KEYBOARD_OK` is the keyboard milestone's end-to-end proof: after
@@ -156,8 +155,7 @@ compares LBA0/p1 against the ISO's GRUB artifact byte-for-byte),
 `smoke-install` starts a **second QEMU with `target.img` alone** (no
 ISO) and asserts the installed system's chain — `BOOT_OK → VGA_OK →
 MEM_OK → ALLOC_OK → RTC_OK → PCI_OK → E1000_OK → SHELL_OK` within 45 s
-(`SHELL_OK` implies every earlier fail-closed network/AI/browser phase
-passed).
+(`SHELL_OK` implies every earlier fail-closed network/AI phase passed).
 
 
 `cargo xtask smoke-ssh` is the **ssh server**'s end-to-end proof. It
@@ -253,7 +251,7 @@ Milestones landed so far (see `git log` for details):
 - [x] Keyboard — polled i8042 + set-1 decode feeding the shell's line discipline (QEMU `sendkey` → `KEYBOARD_OK`; MacBook needs UHCI/HID)
 - [x] SSH server (S5) — ed25519 host key + `authorized_keys` read from a FAT16 volume, listener on `:2222`, KEX as responder, encrypted `publickey` auth, one `session` channel with `exec`; `cargo xtask smoke-ssh` proves our client → our server across two QEMUs (`SSHD_OK` + `SSHD_EXEC_OK`) **and a real Debian OpenSSH client → our server** (`INTEROP_OK` + `SSHD_INTEROP_OK`), which caught and now guards the RFC4252 §7 session-id `string`-framing fix. Up to two sequential connections per boot (VM2's client, then the interop client); TOFU only for the harness peer. S4 (git-over-ssh's `git-upload-pack`) and a concurrent accept loop are still open.
 - [ ] sky2 driver (real hardware only)
-- [ ] git, ssh, browser, AI client + editor
+- [ ] git, ssh, AI client + editor
 - [ ] ISO installer + network installer
   - [x] Block layer: ATA PIO driver on the legacy IDE primary channel (`cargo xtask smoke-install` asserts `BLK_OK`) and an **AHCI (SATA) driver** — PCI class 01h/06h/01h, BAR5 ABAR MMIO, port bring-up with bounded ST/FRE handshakes, `IDENTIFY DEVICE`, LBA48 `READ/WRITE DMA EXT` with a scatter/gather PRDT over 4 KiB frames, one command in flight (`ahci-wire` + `kernel/src/ahci.rs`; `smoke-install` asserts `AHCI_OK` on a QEMU `ich9-ahci` disk, and AHCI is the automatic source when no IDE disk answers). Real-ICH7 validation, IRQ completion and NCQ remain
   - [x] Filesystem: FAT16 reader + writer + directories + LFN writes, `no_std` + `forbid(unsafe_code)` + zero deps (`smoke-install` asserts `FAT_OK`, `FS_WRITE_OK` — write + re-mount read-back — and `FS_TREE_OK` — nested mkdir + long-name write + re-mount read-back; `fat/` crate, 102 adversarial host tests incl. randomized write/tree oracles)

@@ -298,7 +298,7 @@ pub fn put_cell(x: usize, y: usize, glyph: u8, attr: u8) -> bool {
     }
     // M1: app frames go through this path (apps::screen::flush_diff),
     // not through TextConsole::put — mirror them to pixels too, or the
-    // editor/TUI/browser are invisible on the MacBook's panel (they run
+    // editor/TUI are invisible on the MacBook's panel (they run
     // and read keys but their frame never appears — the "frozen" edit).
     crate::fb::cell(x, y, glyph, attr);
     true

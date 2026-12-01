@@ -16,8 +16,8 @@ subsystem documents; this file owns sequencing, portability debt, and acceptance
 3. **Add portability in small vertical slices.** First another PC fixture, then UEFI
    x86-64, then AArch64. Do not rewrite the kernel around hypothetical hardware.
 4. **Reuse portable protocol and application code.** The `no_std` wire/format crates,
-   network protocols, editor, DOM/CSS, git, ssh, and syscall service semantics are assets,
-   not part of the boot/architecture rewrite.
+   network protocols, editor, git, ssh, and syscall service semantics are assets, not part
+   of the boot/architecture rewrite.
 5. **Defer SMP.** Single-bootstrap-CPU operation on each supported machine is the
    portability goal. Starting secondary CPUs is a separate correctness project.
 

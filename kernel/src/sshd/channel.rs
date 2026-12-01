@@ -270,26 +270,23 @@ fn run_command(
         return (out, len, 0);
     }
     if rest == b"showcase" {
-        // Remote visual demo: run the three full-screen apps on the
+        // Remote visual demo: run the two full-screen apps on the
         // MacBook's VGA with a pause between each so a human at the
         // monitor can see them. Launched over SSH from the dev machine
         // — no reboot, no GRUB, no disk changes.
-        serial_println!("ssh: showcase — TUI, editor, browser on VGA");
+        serial_println!("ssh: showcase — TUI, editor on VGA");
         crate::fb::enable_mirror();
         crate::apps::tui::boot_proof();
         crate::power::wait_ms(12_000);
         serial_println!("ssh: showcase — editor");
         crate::apps::editor::boot_proof();
         crate::power::wait_ms(12_000);
-        serial_println!("ssh: showcase — browser");
-        crate::apps::browse::boot_proof(stack);
-        crate::power::wait_ms(12_000);
         // Leave a visible banner written DIRECTLY to the text buffer:
         // the boot_proof calls above clear the real VGA at exit, and
         // vga::mirror only stages into the console buffer, so a mirrored
         // banner would be invisible here. put_cell writes hardware cells.
         crate::vga::clear_screen();
-        static BANNER: &[u8] = b"=== reemplazo: TUI + editor + browser on VGA ===";
+        static BANNER: &[u8] = b"=== reemplazo: TUI + editor on VGA ===";
         let (cols, _rows) = crate::vga::dims().unwrap_or((80, 25));
         let start = cols.saturating_sub(BANNER.len()) / 2;
         for (i, &ch) in BANNER.iter().enumerate() {
@@ -306,7 +303,7 @@ fn run_command(
                 crate::vga::put_cell(x, 12, ch, 0x0F);
             }
         }
-        let msg = b"showcase ok: tui + editor + browser drawn on VGA\n";
+        let msg = b"showcase ok: tui + editor drawn on VGA\n";
         let len = msg.len().min(out.len());
         out[..len].copy_from_slice(&msg[..len]);
         return (out, len, 0);
@@ -321,8 +318,8 @@ fn run_command(
         // The remote console: run one *self-terminating* shell builtin
         // and return exactly what the VGA would have shown (console.rs
         // captures every mirrored print). Interactive apps (apps, tui,
-        // edit, browse, ai) read the physical keyboard and would wedge
-        // the single exec channel — refused, not attempted.
+        // edit, ai) read the physical keyboard and would wedge the
+        // single exec channel — refused, not attempted.
         const SSH_EXECUTABLE: [&str; 9] = [
             "help", "echo", "about", "uptime", "meminfo", "netinfo", "ping", "resolve", "disks",
         ];

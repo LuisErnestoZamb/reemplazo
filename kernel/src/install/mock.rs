@@ -18,7 +18,7 @@ const PAYLOAD_PATH: &str = "/payload.tar";
 const PAYLOAD_HANDLE_LOCAL_PORT: u16 = 49163;
 /// Byte bound on the whole download — the `payload.tar` the builder
 /// emits is kernel + a README; the kernel has grown past 2 MiB with
-/// the browser/AI/TUI milestones (≈2.06 MB at the time of writing), so
+/// the AI/TUI milestones (≈2.06 MB at the time of writing), so
 /// the cap is 4 MiB: still a refusal (never a truncation) for a
 /// hostile or misbehaving server, with headroom for further growth
 /// before this needs revisiting.

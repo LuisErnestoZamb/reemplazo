@@ -1,4 +1,4 @@
-//! Bounded HTTP/1.1 client shared by chat and browser. The caller owns all
+//! Bounded HTTP/1.1 client used by the chat application. The caller owns all
 //! storage; every wait has a wall-clock deadline and a poll cap.
 
 use crate::util::{

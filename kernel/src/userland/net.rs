@@ -30,7 +30,7 @@
 //! interrupt masking mean no second `&mut Stack` can be live while a
 //! syscall runs. The five pool sockets are the boot-chain sockets that are
 //! already in `Closed`/`TimeWait` by the time a user process runs (AI,
-//! browser, git and ssh phases all precede it). Each plain pool socket has
+//! AI, git and ssh phases all precede it). Each plain pool socket has
 //! one exclusive live handle owner; a process cannot recycle another
 //! process's connection. A TLS session owns its socket until `SockClose`;
 //! while one is open, plain-socket calls are refused so no aliasing

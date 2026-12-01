@@ -87,7 +87,7 @@ fn fatal(msg: &str) -> ! {
 }
 
 /// [`fatal`] with the caller's prefix: the legacy paths pass `"tls"`
-/// (byte-identical messages), B1's browser fetch passes `"browser"`.
+/// (byte-identical messages).
 fn fatal_as(who: &str, msg: &str) -> ! {
     serial_println!("FATAL: {who}: {msg}");
     crate::halt()
@@ -262,9 +262,8 @@ pub(crate) fn tls_open<'a>(
 
 /// Validation policy for one exchange through [`exchange`] — the
 /// legacy strict mode ([`tls_fetch`]: status must be 200 at head-parse
-/// time, optional `Content-Type` assertion, [`READ_CAP`] bound) vs the
-/// browser's redirect mode ([`tls_fetch_any`]: the status goes back to
-/// the caller, which follows 3xx or asserts 200 itself).
+/// time, optional `Content-Type` assertion, [`READ_CAP`] bound), or a
+/// caller-handled status when redirects are implemented by that caller.
 struct Policy<'a> {
     /// Refuse any status ≠ 200 as soon as the head parses.
     require_200: bool,
@@ -273,20 +272,8 @@ struct Policy<'a> {
     /// Total-body bound: bytes past it are fatal, never truncated.
     cap: usize,
     /// `FATAL: {who}: …` prefix for failures inside the exchange
-    /// (the legacy paths pass `"tls"`, the browser passes `"browser"`).
+    /// (the legacy paths pass `"tls"`).
     who: &'a str,
-}
-
-/// Caller bounds for [`tls_fetch_any`] (the B1 redirect fetch): a
-/// total-body cap and the `FATAL:` prefix its failures carry. The
-/// buffers stay with the caller so the browser's plain and TLS hops
-/// share one set of statics.
-pub(crate) struct FetchCfg<'a> {
-    /// Total-body bound for the hop (a hostile server cannot exhaust
-    /// the heap — bytes past the caller's head sample are counted).
-    pub cap: usize,
-    /// `FATAL: {who}: …` — the browser passes `"browser"`.
-    pub who: &'a str,
 }
 
 /// One full HTTPS exchange over an open connection: send the GET
@@ -638,8 +625,7 @@ where
 /// Best-effort close for the fallible path: `close_notify`, then an RST.
 /// The response is already fully framed when this is called on success
 /// (or deliberately abandoned on an error); the RST skips TIME-WAIT so
-/// the next user-driven connection is immediate — the same reasoning as
-/// the browser's intermediate-hop close.
+/// the next user-driven connection is immediate.
 fn soft_shutdown(tls: TlsConnection<'_, Stream<'_>, Aes128GcmSha256>) {
     let mut stream = match tls.close() {
         Ok(stream) => stream,
@@ -648,41 +634,6 @@ fn soft_shutdown(tls: TlsConnection<'_, Stream<'_>, Aes128GcmSha256>) {
     stream.tcp().abort();
     stream.pump();
     serial_println!("tls: soft connection closed (RST, no TIME-WAIT)");
-}
-
-/// B1's redirect-aware exchange (docs/browser.md §7): like
-/// [`tls_fetch`] but the **status is returned, not asserted** — the
-/// caller follows a 3xx or accepts the 200 — the raw `Location`
-/// header value is copied into `loc` (the returned `usize` is the
-/// value's full length: `0` = absent, and a value longer than `loc`
-/// is the caller's to refuse before using it), the body bound and the
-/// `FATAL:` prefix come from `cfg`, and the close is
-/// redirect-aware: a **3xx aborts** (close_notify best-effort, then
-/// RST — no TIME-WAIT, so the socket and its local port recycle for
-/// the next hop immediately), everything else closes gracefully
-/// (close_notify + FIN + wait for TimeWait/Closed, the historical
-/// clean close of the final hop). Returns
-/// `(status, total_body_bytes, location_len)`.
-pub(crate) fn tls_fetch_any(
-    tls: TlsConnection<'_, Stream<'_>, Aes128GcmSha256>,
-    host: &str,
-    path: &str,
-    headers: &[&str],
-    body: &mut [u8],
-    loc: &mut [u8],
-    cfg: FetchCfg<'_>,
-) -> (u16, usize, usize) {
-    let policy = Policy {
-        require_200: false,
-        expect_ct: None,
-        cap: cfg.cap,
-        who: cfg.who,
-    };
-    let mut req = [0u8; 512];
-    let Some(req_len) = http::build_request(&mut req, host, path, headers) else {
-        fatal_as(policy.who, "GET request does not fit the buffer");
-    };
-    exchange(tls, &req[..req_len], policy, body, loc)
 }
 
 /// The exchange all entry points share: send `request` (a complete

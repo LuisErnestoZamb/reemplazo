@@ -89,20 +89,6 @@ multiboot2 = { version = "0.28", default-features = false }
 # (its `core_io` backend's build script rejects modern rustc); the
 # recorded evaluation is `docs/installer.md` §5/§9.1 plus the FS1 commit.
 fat = { path = "../fat" }
-# HTML tree construction (B2 of docs/browser.md §4): from-scratch under
-# dependency-policy exception (a) — no maintained no_std tree builder
-# exists (html5ever/markup5ever std, html5gum cannot build no_std: the
-# in-tree spike evidence is `html/src/lib.rs`). Arena of nodes over our
-# own `html` tokenizer, iterative (depth/node caps, fail-closed),
-# `no_std` + `forbid(unsafe_code)`, zero deps beyond `html`;
-# adversarially host-tested in `dom/tests/`.
-dom = { path = "../dom" }
-# CSS subset (B3 of docs/browser.md §5): from-scratch under
-# dependency-policy exception (a) — the standalone servo pieces are
-# std-leaning and carry no cascade; selector matching, specificity and
-# computed values are ours. `no_std` + `forbid(unsafe_code)`, zero deps,
-# adversarially host-tested in `csscore/tests/`.
-csscore = { path = "../csscore" }
 # GPT reader/writer (installer I1 — docs/installer.md §2(3)/§3.2):
 # from-scratch under dependency-policy exception (a) — "the OS
 # partitions itself … it is the only option" (no sfdisk anywhere, and
