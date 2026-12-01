@@ -1,0 +1,702 @@
+//! Fixed-capacity kernel window compositor.
+//!
+//! The compositor owns both the RAM surface and the bounded framebuffer view.
+//! Every frame is rebuilt in RAM in back-to-front window order, then the mouse
+//! cursor is drawn last. Only after that complete image exists is it copied to
+//! the hardware, so an old cursor can never survive as a ghost.
+
+use crate::fb::{Framebuffer, PixelFormat};
+use crate::keyboard::Key;
+use crate::mouse::{MouseButtons, MouseEvent};
+
+use super::font::{BitmapFont, Scale, TextStyle, psf_probe_font};
+use super::input::Event;
+use super::surface::{Color, Rect, Surface};
+
+pub const MAX_WINDOWS: usize = 8;
+pub const BACK_BUFFER_WIDTH: usize = 1280;
+const BORDER: u32 = 2;
+const TITLE_HEIGHT: u32 = 22;
+const TERMINAL_COLS: usize = 56;
+const TERMINAL_ROWS: usize = 14;
+const TITLE_CAP: usize = 24;
+
+const DESKTOP: Color = 0x17324A;
+const DESKTOP_RUN: Color = 0x21445F;
+const BORDER_COLOR: Color = 0x9CB2C5;
+const TITLE_ACTIVE: Color = 0x2266AA;
+const TITLE_INACTIVE: Color = 0x465565;
+const TITLE_TEXT: Color = 0xF4F7FA;
+const TERMINAL_BG: Color = 0x080D12;
+const TERMINAL_FG: Color = 0xB7E3C0;
+const INFO_BG: Color = 0xE7E2D5;
+const INFO_FG: Color = 0x252A30;
+const CURSOR_BLACK: Color = 0x000000;
+const CURSOR_WHITE: Color = 0xFFFFFF;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompositorError {
+    UnsupportedFormat,
+    SurfaceMismatch,
+    TooManyWindows,
+    DuplicateWindowId,
+    InvalidWindowGeometry,
+    FlushShortWrite,
+}
+
+/// A small real terminal-like client. It accepts only decoded keyboard input;
+/// there is no script injecting characters or pointer motion into it.
+#[derive(Clone, Copy)]
+pub struct Terminal {
+    lines: [[u8; TERMINAL_COLS]; TERMINAL_ROWS],
+    lengths: [u8; TERMINAL_ROWS],
+    row: usize,
+    col: usize,
+}
+
+impl Terminal {
+    pub const fn new() -> Self {
+        Self {
+            lines: [[b' '; TERMINAL_COLS]; TERMINAL_ROWS],
+            lengths: [0; TERMINAL_ROWS],
+            row: 0,
+            col: 0,
+        }
+    }
+
+    pub fn write_str(&mut self, text: &str) {
+        // Initial content is bounded like interactive input. `write_str` is
+        // also useful to future kernel clients without introducing the heap.
+        for &byte in text.as_bytes().iter().take(TERMINAL_COLS * TERMINAL_ROWS) {
+            match byte {
+                b'\n' => self.newline(),
+                0x20..=0x7E => self.put(byte),
+                _ => self.put(b'?'),
+            }
+        }
+    }
+
+    fn put(&mut self, byte: u8) {
+        if self.col == TERMINAL_COLS {
+            self.newline();
+        }
+        self.lines[self.row][self.col] = byte;
+        self.col += 1;
+        self.lengths[self.row] = self.col as u8;
+    }
+
+    fn newline(&mut self) {
+        if self.row + 1 < TERMINAL_ROWS {
+            self.row += 1;
+        } else {
+            for row in 1..TERMINAL_ROWS {
+                self.lines[row - 1] = self.lines[row];
+                self.lengths[row - 1] = self.lengths[row];
+            }
+            self.lines[TERMINAL_ROWS - 1] = [b' '; TERMINAL_COLS];
+            self.lengths[TERMINAL_ROWS - 1] = 0;
+        }
+        self.col = 0;
+        self.lengths[self.row] = 0;
+    }
+
+    fn backspace(&mut self) {
+        if self.col > 0 {
+            self.col -= 1;
+        } else if self.row > 0 {
+            self.row -= 1;
+            self.col = usize::from(self.lengths[self.row]).min(TERMINAL_COLS);
+        } else {
+            return;
+        }
+        // Moving back to a completely full wrapped row still deletes its last
+        // cell; do not require a second Backspace just to enter the row.
+        if self.col == TERMINAL_COLS {
+            self.col -= 1;
+        }
+        self.lines[self.row][self.col] = b' ';
+        self.lengths[self.row] = self.col as u8;
+    }
+
+    /// Apply one real decoded key. Returns whether visible state changed.
+    pub fn handle_key(&mut self, key: Key) -> bool {
+        match key {
+            Key::Char(c) if c.is_ascii() && !c.is_ascii_control() => {
+                self.put(c as u8);
+                true
+            }
+            Key::Enter => {
+                self.newline();
+                true
+            }
+            Key::Backspace => {
+                self.backspace();
+                true
+            }
+            Key::Tab => {
+                for _ in 0..4 {
+                    self.put(b' ');
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// Deliberately inline: fixed-capacity window storage must not allocate. The
+// enum is large because the terminal owns its complete bounded scrollback.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy)]
+pub enum Client {
+    Terminal(Terminal),
+    Info,
+}
+
+/// One owned window. Its title and all client storage are inline and bounded.
+#[derive(Clone, Copy)]
+pub struct Window {
+    pub id: u8,
+    /// Outer frame, including title bar and border, in desktop coordinates.
+    pub frame: Rect,
+    pub client: Client,
+    title: [u8; TITLE_CAP],
+    title_len: usize,
+}
+
+impl Window {
+    pub fn new(id: u8, frame: Rect, title: &str, client: Client) -> Self {
+        let mut stored_title = [b' '; TITLE_CAP];
+        let mut title_len = 0;
+        for &byte in title.as_bytes().iter().take(TITLE_CAP) {
+            stored_title[title_len] = if byte.is_ascii() && !byte.is_ascii_control() {
+                byte
+            } else {
+                b'?'
+            };
+            title_len += 1;
+        }
+        Self {
+            id,
+            frame,
+            client,
+            title: stored_title,
+            title_len,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        // Construction accepts ASCII bytes only and substitutes every other
+        // byte, so this cannot fail. Avoid a panic even if that changes later.
+        core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("window")
+    }
+
+    pub fn title_rect(&self) -> Rect {
+        let inner = self.frame.inset(BORDER);
+        Rect::new(inner.x, inner.y, inner.w, TITLE_HEIGHT.min(inner.h))
+    }
+
+    pub fn client_rect(&self) -> Rect {
+        let inner = self.frame.inset(BORDER);
+        let title = TITLE_HEIGHT.min(inner.h);
+        Rect::new(
+            inner.x,
+            inner.y.saturating_add(title as i32),
+            inner.w,
+            inner.h - title,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    window: usize,
+    grab_x: i32,
+    grab_y: i32,
+}
+
+/// The complete WM state. Window slots never move, so focus/drag indices stay
+/// valid while the separate bottom-to-top `order` array is rearranged.
+pub struct Compositor {
+    framebuffer: Framebuffer,
+    surface: Surface<'static>,
+    windows: [Option<Window>; MAX_WINDOWS],
+    order: [u8; MAX_WINDOWS],
+    order_len: usize,
+    focused: Option<usize>,
+    dragging: Option<Drag>,
+    cursor_x: i32,
+    cursor_y: i32,
+    buttons: MouseButtons,
+    dirty: bool,
+}
+
+impl Compositor {
+    pub fn new(
+        framebuffer: Framebuffer,
+        surface: Surface<'static>,
+    ) -> Result<Self, CompositorError> {
+        let info = framebuffer.info();
+        if info.format != PixelFormat::DirectRgb32 {
+            return Err(CompositorError::UnsupportedFormat);
+        }
+        if info.width != surface.width() || info.height != surface.height() {
+            return Err(CompositorError::SurfaceMismatch);
+        }
+        let cursor_x = (info.width / 2) as i32;
+        let cursor_y = (info.height / 2) as i32;
+        Ok(Self {
+            framebuffer,
+            surface,
+            windows: [None; MAX_WINDOWS],
+            order: [u8::MAX; MAX_WINDOWS],
+            order_len: 0,
+            focused: None,
+            dragging: None,
+            cursor_x,
+            cursor_y,
+            buttons: MouseButtons::empty(),
+            dirty: true,
+        })
+    }
+
+    /// Install the two real, overlapping proof clients. No synthetic input is
+    /// generated: the initial cursor position and initial z-order are just the
+    /// WM's initial state, not mouse events.
+    pub fn seed_proof_windows(&mut self) -> Result<(), CompositorError> {
+        let notes = Window::new(
+            1,
+            Rect::new(360, 250, 420, 240),
+            "Window stack / input",
+            Client::Info,
+        );
+        let mut terminal = Terminal::new();
+        terminal.write_str("reemplazo kernel WM\n");
+        terminal.write_str("Real keyboard: type here\n");
+        terminal.write_str("Mouse: click raises; drag titles\n");
+        terminal.write_str("Esc returns to the console\n");
+        terminal.write_str("> ");
+        let terminal = Window::new(
+            2,
+            Rect::new(70, 70, 540, 320),
+            "kernel terminal",
+            Client::Terminal(terminal),
+        );
+        self.add_window(notes)?;
+        self.add_window(terminal)?; // top + focused: overlap is visible proof
+        Ok(())
+    }
+
+    pub fn add_window(&mut self, window: Window) -> Result<usize, CompositorError> {
+        if self.order_len == MAX_WINDOWS {
+            return Err(CompositorError::TooManyWindows);
+        }
+        if self
+            .windows
+            .iter()
+            .flatten()
+            .any(|existing| existing.id == window.id)
+        {
+            return Err(CompositorError::DuplicateWindowId);
+        }
+        if window.frame.w < 80
+            || window.frame.h < 60
+            || window.frame.w as usize > self.surface.width()
+            || window.frame.h as usize > self.surface.height()
+        {
+            return Err(CompositorError::InvalidWindowGeometry);
+        }
+        let slot = self
+            .windows
+            .iter()
+            .position(Option::is_none)
+            .ok_or(CompositorError::TooManyWindows)?;
+        self.windows[slot] = Some(window);
+        self.order[self.order_len] = slot as u8;
+        self.order_len += 1;
+        self.focused = Some(slot);
+        self.dirty = true;
+        Ok(slot)
+    }
+
+    pub fn window(&self, slot: usize) -> Option<&Window> {
+        self.windows.get(slot)?.as_ref()
+    }
+
+    pub fn focused_window(&self) -> Option<usize> {
+        self.focused
+    }
+
+    pub fn cursor(&self) -> (i32, i32) {
+        (self.cursor_x, self.cursor_y)
+    }
+
+    fn raise_and_focus(&mut self, slot: usize) {
+        let Some(position) = self.order[..self.order_len]
+            .iter()
+            .position(|&entry| usize::from(entry) == slot)
+        else {
+            return;
+        };
+        for index in position..self.order_len - 1 {
+            self.order[index] = self.order[index + 1];
+        }
+        self.order[self.order_len - 1] = slot as u8;
+        self.focused = Some(slot);
+        self.dirty = true;
+    }
+
+    fn topmost_at(&self, x: i32, y: i32) -> Option<usize> {
+        for index in (0..self.order_len).rev() {
+            let slot = usize::from(self.order[index]);
+            if self
+                .window(slot)
+                .is_some_and(|window| window.frame.contains(x, y))
+            {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn clamp_frame(frame: Rect, x: i32, y: i32, width: usize, height: usize) -> Rect {
+        let max_x = (width as i32 - frame.w as i32).max(0);
+        let max_y = (height as i32 - frame.h as i32).max(0);
+        Rect::new(x.clamp(0, max_x), y.clamp(0, max_y), frame.w, frame.h)
+    }
+
+    fn handle_mouse(&mut self, event: MouseEvent) {
+        let old_cursor = (self.cursor_x, self.cursor_y);
+        let old_buttons = self.buttons;
+        if !event.overflow {
+            self.cursor_x = self
+                .cursor_x
+                .saturating_add(i32::from(event.dx))
+                .clamp(0, self.surface.width() as i32 - 1);
+            self.cursor_y = self
+                .cursor_y
+                .saturating_add(i32::from(event.dy))
+                .clamp(0, self.surface.height() as i32 - 1);
+        }
+        self.buttons = event.buttons;
+
+        let left_pressed = self.buttons.left() && !old_buttons.left();
+        let pressed = left_pressed
+            || (self.buttons.right() && !old_buttons.right())
+            || (self.buttons.middle() && !old_buttons.middle());
+        if pressed {
+            if let Some(slot) = self.topmost_at(self.cursor_x, self.cursor_y) {
+                self.raise_and_focus(slot);
+                if left_pressed
+                    && let Some(window) = self.windows[slot]
+                    && window.title_rect().contains(self.cursor_x, self.cursor_y)
+                {
+                    self.dragging = Some(Drag {
+                        window: slot,
+                        grab_x: self.cursor_x - window.frame.x,
+                        grab_y: self.cursor_y - window.frame.y,
+                    });
+                }
+            } else {
+                self.focused = None;
+                self.dragging = None;
+            }
+            self.dirty = true;
+        }
+
+        if self.buttons.left()
+            && let Some(drag) = self.dragging
+            && let Some(window) = self.windows[drag.window].as_mut()
+        {
+            let x = self.cursor_x.saturating_sub(drag.grab_x);
+            let y = self.cursor_y.saturating_sub(drag.grab_y);
+            window.frame = Self::clamp_frame(
+                window.frame,
+                x,
+                y,
+                self.surface.width(),
+                self.surface.height(),
+            );
+            self.dirty = true;
+        }
+        if !self.buttons.left() {
+            self.dragging = None;
+        }
+        if old_cursor != (self.cursor_x, self.cursor_y) || old_buttons != self.buttons {
+            self.dirty = true;
+        }
+    }
+
+    pub fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Key(key) => {
+                let Some(slot) = self.focused else {
+                    return;
+                };
+                if let Some(Window {
+                    client: Client::Terminal(terminal),
+                    ..
+                }) = self.windows[slot].as_mut()
+                    && terminal.handle_key(key)
+                {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    pub fn needs_redraw(&self) -> bool {
+        self.dirty
+    }
+
+    /// Full-scene redraw. Cursor pixels are intentionally the final writes.
+    pub fn render(&mut self) {
+        self.surface.clear(DESKTOP);
+        for y in (0..self.surface.height()).step_by(32) {
+            self.surface
+                .hline(0, y as i32, self.surface.width() as u32, DESKTOP_RUN);
+        }
+        // Exercise the validated PSF v2 path and 2x glyph scaling in the same
+        // real frame that is read back for WM_OK (the question-mark glyph is
+        // non-blank in the built-in PSF probe image).
+        if let Some(font) = psf_probe_font() {
+            let probe_y = self.surface.height() as i32 - 24;
+            font.draw_char(
+                &mut self.surface,
+                12,
+                probe_y,
+                '?',
+                TextStyle {
+                    fg: CURSOR_WHITE,
+                    bg: DESKTOP,
+                    scale: Scale::X2,
+                },
+            );
+        }
+        for index in 0..self.order_len {
+            let slot = usize::from(self.order[index]);
+            if let Some(window) = self.windows[slot] {
+                self.draw_window(&window, self.focused == Some(slot));
+            }
+        }
+        self.draw_cursor();
+        self.dirty = false;
+    }
+
+    fn draw_window(&mut self, window: &Window, focused: bool) {
+        self.surface.fill_rect(window.frame, BORDER_COLOR);
+        let title = window.title_rect();
+        self.surface.fill_rect(
+            title,
+            if focused {
+                TITLE_ACTIVE
+            } else {
+                TITLE_INACTIVE
+            },
+        );
+        BitmapFont::Builtin8x8.draw_text(
+            &mut self.surface,
+            title.x.saturating_add(7),
+            title.y.saturating_add(7),
+            window.title(),
+            TextStyle {
+                fg: TITLE_TEXT,
+                bg: if focused {
+                    TITLE_ACTIVE
+                } else {
+                    TITLE_INACTIVE
+                },
+                scale: Scale::X1,
+            },
+        );
+        let client = window.client_rect();
+        match window.client {
+            Client::Terminal(terminal) => {
+                self.surface.fill_rect(client, TERMINAL_BG);
+                for (row, line) in terminal.lines.iter().enumerate() {
+                    let len = usize::from(terminal.lengths[row]).min(TERMINAL_COLS);
+                    // Every line is ASCII by construction; lossy conversion is
+                    // only a defensive fallback and cannot allocate/panic.
+                    let text = core::str::from_utf8(&line[..len]).unwrap_or("");
+                    BitmapFont::Builtin8x8.draw_text(
+                        &mut self.surface,
+                        client.x.saturating_add(8),
+                        client.y.saturating_add(8).saturating_add((row * 12) as i32),
+                        text,
+                        TextStyle {
+                            fg: TERMINAL_FG,
+                            bg: TERMINAL_BG,
+                            scale: Scale::X1,
+                        },
+                    );
+                }
+            }
+            Client::Info => {
+                self.surface.fill_rect(client, INFO_BG);
+                for (row, text) in [
+                    "Fixed-capacity kernel compositor",
+                    "Two overlapping real windows",
+                    "Click a window to focus + raise",
+                    "Drag its title bar to move it",
+                    "PS/2 packets are relative",
+                    "USB HID pointer: later task",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    BitmapFont::Builtin8x8.draw_text(
+                        &mut self.surface,
+                        client.x.saturating_add(14),
+                        client
+                            .y
+                            .saturating_add(16)
+                            .saturating_add((row * 22) as i32),
+                        text,
+                        TextStyle {
+                            fg: INFO_FG,
+                            bg: INFO_BG,
+                            scale: Scale::X1,
+                        },
+                    );
+                }
+            }
+        }
+        self.surface.rect_outline(window.frame, BORDER_COLOR);
+    }
+
+    fn draw_cursor(&mut self) {
+        // Twelve columns by eighteen rows. The black outline and white fill
+        // are separate masks; bit 11 is the leftmost column.
+        const OUTLINE: [u16; 18] = [
+            0b1000_0000_0000,
+            0b1100_0000_0000,
+            0b1110_0000_0000,
+            0b1111_0000_0000,
+            0b1111_1000_0000,
+            0b1111_1100_0000,
+            0b1111_1110_0000,
+            0b1111_1111_0000,
+            0b1111_1111_1000,
+            0b1111_1111_1100,
+            0b1111_1111_1110,
+            0b1111_1100_0000,
+            0b1110_1110_0000,
+            0b1100_1110_0000,
+            0b1000_0111_0000,
+            0b0000_0111_0000,
+            0b0000_0011_0000,
+            0,
+        ];
+        const FILL: [u16; 18] = [
+            0,
+            0b1000_0000_0000,
+            0b1100_0000_0000,
+            0b1110_0000_0000,
+            0b1111_0000_0000,
+            0b1111_1000_0000,
+            0b1111_1100_0000,
+            0b1111_1110_0000,
+            0b1111_1111_0000,
+            0b1111_1111_1000,
+            0b1111_1100_0000,
+            0b1111_1000_0000,
+            0b1100_1100_0000,
+            0b1000_0110_0000,
+            0b0000_0110_0000,
+            0b0000_0010_0000,
+            0,
+            0,
+        ];
+        for (row, (&outline, &fill)) in OUTLINE.iter().zip(FILL.iter()).enumerate() {
+            for col in 0..12u32 {
+                let mask = 0x800 >> col;
+                let x = self.cursor_x.saturating_add(col as i32);
+                let y = self.cursor_y.saturating_add(row as i32);
+                if outline & mask != 0 {
+                    self.surface.put_pixel(x, y, CURSOR_BLACK);
+                }
+                if fill & mask != 0 {
+                    self.surface.put_pixel(x, y, CURSOR_WHITE);
+                }
+            }
+        }
+    }
+
+    /// Independent content checks for the initial proof scene. These expected
+    /// colors come from the two seeded window geometries, not from a second
+    /// copy of the framebuffer: a blank frame or reversed Z order fails here.
+    pub fn verify_proof_scene(&self) -> Result<(), (usize, usize)> {
+        let probe_y = self.surface.height() - 24;
+        let checks = [
+            (0, 0, DESKTOP_RUN),
+            (72, 72, TITLE_ACTIVE),
+            (650, 252, TITLE_INACTIVE),
+            (400, 260, TERMINAL_BG), // overlap: terminal must be above notes
+            (650, 300, INFO_BG),
+            (16, probe_y, CURSOR_WHITE), // non-blank PSF '?' at 2x
+            (
+                self.cursor_x as usize,
+                self.cursor_y as usize,
+                CURSOR_BLACK, // cursor was drawn last
+            ),
+        ];
+        for (x, y, expected) in checks {
+            if self.surface.pixel(x, y) != Some(expected) {
+                return Err((x, y));
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy each visible row, never stride padding, through the framebuffer's
+    /// own byte-pitch-aware API. This is a bounded full-frame flush.
+    pub fn flush_full(&mut self) -> Result<(), CompositorError> {
+        for y in 0..self.surface.height() {
+            let row = self
+                .surface
+                .row(y)
+                .ok_or(CompositorError::FlushShortWrite)?;
+            if row.len() != self.surface.width()
+                || row.len() > self.surface.stride()
+                || self.framebuffer.write_row(0, y, row) != row.len()
+            {
+                return Err(CompositorError::FlushShortWrite);
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare every visible hardware pixel with the just-rendered RAM frame.
+    /// Returns the first mismatch; success is the only path to `WM_OK`.
+    pub fn verify_full_frame(&self) -> Result<(), (usize, usize)> {
+        let mut readback = [0u32; BACK_BUFFER_WIDTH];
+        for y in 0..self.surface.height() {
+            let expected = self.surface.row(y).ok_or((0, y))?;
+            if self
+                .framebuffer
+                .read_row(0, y, &mut readback[..expected.len()])
+                != expected.len()
+            {
+                return Err((0, y));
+            }
+            for (x, (&actual, &expected)) in readback
+                .iter()
+                .zip(expected.iter())
+                .enumerate()
+                .take(expected.len())
+            {
+                if actual != expected {
+                    return Err((x, y));
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -133,12 +133,17 @@ pub(crate) fn capture_modules(info: &BootInformation) -> Payloads {
         } else {
             addr_of_mut!(KERNEL_COPY) as *mut u8
         };
+        if let Err(e) = mbi::check_copy(u64::from(tag.start_address()), dst as u64, len as u64) {
+            serial_println!("FATAL: mbi: module copy refused: {:?}", e);
+            crate::halt();
+        }
         // SAFETY: `check_module` proved `start != 0`, `end > start`, and
-        // `len <= cap` (the destination static's length). Both halves
-        // are the multiboot2 ABI's 32-bit physical addresses, inside
-        // `entry.S`'s identity map. The destination is this function's
-        // single-use static and no other writer exists; interrupts are
-        // still off and the machine is single-core during boot.
+        // `len <= cap` (the destination static's length). `check_copy`
+        // checked both range ends and proved source/destination disjoint.
+        // Both halves are the multiboot2 ABI's 32-bit physical addresses,
+        // inside `entry.S`'s identity map. The destination is this
+        // function's single-use static and no other writer exists;
+        // interrupts are still off and the machine is single-core.
         unsafe { core::ptr::copy_nonoverlapping(tag.start_address() as *const u8, dst, len) };
         if name == GRUB_MODULE_NAME {
             payloads.grub_len = len;

@@ -45,18 +45,18 @@ pub(crate) fn capture_hello(info: &BootInformation) -> Option<usize> {
             serial_println!("FATAL: mbi: hello module range refused");
             crate::halt();
         };
+        let dst = HELLO.0.get().cast::<u8>();
+        if let Err(e) = mbi::check_copy(u64::from(tag.start_address()), dst as u64, len as u64) {
+            serial_println!("FATAL: mbi: hello module copy refused: {:?}", e);
+            crate::halt();
+        }
         // SAFETY: `check_module` proved start != 0, end > start and
-        // len <= the destination's length; both module addresses are
+        // len <= the destination's length; `check_copy` checked both range
+        // ends and proved the ranges disjoint. Both module addresses are
         // inside the first 4 GiB (identity-mapped by entry.S); the
         // destination is this module's single-use static, and we are
         // single-core with interrupts off during capture.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                tag.start_address() as *const u8,
-                (*HELLO.0.get()).as_mut_ptr(),
-                len,
-            )
-        };
+        unsafe { core::ptr::copy_nonoverlapping(tag.start_address() as *const u8, dst, len) };
         HELLO_LEN.store(len, Ordering::Relaxed);
         return Some(len);
     }

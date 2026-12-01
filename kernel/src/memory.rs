@@ -240,7 +240,8 @@ pub fn carve_contiguous(target: u64) -> Option<(u64, u64)> {
 }
 
 /// (start, end) of the kernel image, from symbols defined in `linker.ld`.
-fn kernel_range() -> (u64, u64) {
+/// Also used to keep a bootloader-reported framebuffer out of this image.
+pub(crate) fn kernel_range() -> (u64, u64) {
     unsafe extern "C" {
         static kernel_start: u8;
         static kernel_end: u8;
@@ -371,8 +372,6 @@ mod user_space {
     pub const USER_END: u64 = USER_BASE + (1 << 30);
     /// 16 KiB of zeroed, writable user stack at the top of that region.
     pub const USER_STACK_SIZE: u64 = 16 * 1024;
-    /// Kernel stack for the ring 0 ↔ ring 3 transition (identity-mapped).
-    pub const KERNEL_STACK_SIZE: u64 = FRAME_SIZE;
 
     /// Root + PDPT + PD + PT frames per process. 64 is far above the handful
     /// the first user binaries need; hitting the cap is a loud OOM, never a

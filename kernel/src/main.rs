@@ -27,6 +27,7 @@ mod browser;
 mod e1000;
 mod entropy;
 mod fs;
+mod gfx;
 mod git;
 mod git_fetch;
 mod git_push;
@@ -40,6 +41,7 @@ mod keyboard;
 mod keyfile;
 mod logdisk;
 mod memory;
+mod mouse;
 mod pci;
 mod pic;
 mod pit;
@@ -132,6 +134,13 @@ fn shell_mode(info: &BootInformation) -> bool {
     info.module_tags().any(|tag| tag.cmdline() == Ok("shell"))
 }
 
+/// True when GRUB passed a `wm` module: run the kernel-owned pixel/window
+/// proof before any internet-dependent proofs. The module's bytes are unused;
+/// its exact command line is the opt-in flag, like `desktop` and `shell`.
+fn wm_mode(info: &BootInformation) -> bool {
+    info.module_tags().any(|tag| tag.cmdline() == Ok("wm"))
+}
+
 /// Called from `entry.S` with System V AMD64 args.
 ///
 /// # Safety
@@ -160,10 +169,10 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         halt();
     }
 
-    let (payloads, sshd_len, demo, desktop, shell) = match read_mbi(mbi_addr) {
+    let (payloads, sshd_len, demo, desktop, shell, wm) = match read_mbi(mbi_addr) {
         Ok(info) => {
             report_boot_info(&info);
-            sync_vga(&info);
+            sync_vga(&info, mbi_addr);
             // I1b: copy the installer's multiboot2 modules (GRUB's
             // boot.img+core.img and the kernel payload) out of GRUB's
             // memory **before** the frame allocator exists — module
@@ -180,6 +189,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             let demo = demo_mode(&info);
             let desktop = desktop_mode(&info);
             let shell = shell_mode(&info);
+            let wm = wm_mode(&info);
             // U1: capture the userland ELF module before the frame
             // allocator exists — GRUB module frames are not in the MBI
             // memory map (same reason as the sshd/payload modules).
@@ -188,7 +198,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             memory::selftest(&info, mbi_addr); // MEM_OK
             heap::init(); // carve a contiguous run, init the global heap
             heap::prove_alloc(); // ALLOC_OK — before the network chain
-            (payloads, sshd_len, demo, desktop, shell)
+            (payloads, sshd_len, demo, desktop, shell, wm)
         }
         Err(e) => {
             serial_println!("FATAL: bad multiboot2 info: {:?}", e);
@@ -383,6 +393,35 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
                 serial_println!("FATAL: hw: sshd module is malformed (want 64 bytes)");
                 halt();
             }
+        }
+    }
+
+    if wm {
+        // Dedicated kernel-owned pixel/window proof. This is deliberately
+        // before the internet chain: WM_OK needs only the already validated
+        // Multiboot2 framebuffer, real polled input and full-frame readback.
+        // With no `wm` module this entire path (including mouse init) is absent.
+        serial_println!("hw: wm mode — kernel framebuffer + compositor proof");
+        keyboard::init();
+        mouse::init();
+        match gfx::wm::boot_proof() {
+            Ok(stats) => serial_println!(
+                "wm: returned ({:?}), queued drops={}, packet drops={}",
+                stats.reason,
+                stats.queued_drops,
+                stats.mouse_packet_drops
+            ),
+            Err(error) => serial_println!("wm: proof refused/failed: {:?}", error),
+        }
+        // A bounded proof returns to the ordinary interactive idle state.
+        // Use run_bare so a coincidentally staged user ELF cannot replace the
+        // just-tested kernel path. The normal shell re-enables the text mirror.
+        match stack.as_mut() {
+            Some(stack) => {
+                stack.set_static_ipv4();
+                shell::run_bare(stack, &payloads)
+            }
+            None => halt(),
         }
     }
 
@@ -718,7 +757,7 @@ enum MbiError {
 /// Reconcile the early VGA mirror with the bootloader's real framebuffer
 /// tag and prove the pipeline: the boot banner must be readable back in
 /// the text buffer — the smoke's `VGA_OK`.
-fn sync_vga(info: &BootInformation) {
+fn sync_vga(info: &BootInformation, mbi_addr: u64) {
     let text = match info.framebuffer_tag() {
         Some(Ok(fb)) => {
             if matches!(fb.buffer_type(), Ok(FramebufferType::Text)) {
@@ -742,7 +781,7 @@ fn sync_vga(info: &BootInformation) {
                 // the same pipeline (emit -> cell buffer -> read-back)
                 // as in text mode — holds() checks row 0.
                 serial_println!("reemplazo kernel: long mode");
-                fb::init(fb);
+                fb::init(info, mbi_addr, fb);
             }
             true
         }

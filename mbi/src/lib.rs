@@ -97,8 +97,9 @@ pub enum ModuleError {
 /// return its byte length.
 ///
 /// The tag holds two 32-bit physical addresses; the kernel dereferences
-/// the range as a byte slice, so this is the whole safety contract, in
-/// the same spirit as [`check_range`] for the MBI itself:
+/// the range as a byte slice, so this is the source-range safety contract,
+/// in the same spirit as [`check_range`] for the MBI itself. [`check_copy`]
+/// adds the destination and non-overlap checks before an early copy:
 ///
 /// - `start != 0`, because zero is never a module and a zero start is a
 ///   corrupt tag;
@@ -125,6 +126,59 @@ pub fn check_module(start: u32, end: u32, cap: usize) -> Result<usize, ModuleErr
         return Err(ModuleError::TooLarge { len, cap });
     }
     Ok(len)
+}
+
+/// Whether two half-open byte ranges `[start, end)` share any bytes.
+/// Empty and reversed ranges contain no bytes and therefore never overlap.
+pub fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
+}
+
+/// Why a boot-module copy was rejected before `copy_nonoverlapping`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyError {
+    /// `source_start + len` cannot be represented without wrapping.
+    SourceOverflow { start: u64, len: u64 },
+    /// `destination_start + len` cannot be represented without wrapping.
+    DestinationOverflow { start: u64, len: u64 },
+    /// The checked source and destination ranges share at least one byte.
+    Overlap {
+        source_start: u64,
+        source_end: u64,
+        destination_start: u64,
+        destination_end: u64,
+    },
+}
+
+/// Check the complete source and destination ranges of a module copy.
+///
+/// [`check_module`] bounds the source and its length; this adds the other
+/// half of `copy_nonoverlapping`'s safety contract: checked end arithmetic
+/// for both buffers and no byte in common. The caller still owns the
+/// destination's validity and capacity (a kernel static for early capture).
+pub fn check_copy(source_start: u64, destination_start: u64, len: u64) -> Result<(), CopyError> {
+    let source_end = source_start
+        .checked_add(len)
+        .ok_or(CopyError::SourceOverflow {
+            start: source_start,
+            len,
+        })?;
+    let destination_end =
+        destination_start
+            .checked_add(len)
+            .ok_or(CopyError::DestinationOverflow {
+                start: destination_start,
+                len,
+            })?;
+    if ranges_overlap(source_start, source_end, destination_start, destination_end) {
+        return Err(CopyError::Overlap {
+            source_start,
+            source_end,
+            destination_start,
+            destination_end,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -272,5 +326,74 @@ mod tests {
                 cap: 0xFFFF_FFFD
             })
         );
+    }
+
+    // --- copy destinations (copy_nonoverlapping's aliasing contract) ---
+
+    #[test]
+    fn copy_ranges_allow_disjoint_and_adjacent_buffers() {
+        for (source, destination) in [
+            (0x1000, 0x2000),
+            (0x2000, 0x1000),
+            (0x1000, 0x1100),
+            (0x1100, 0x1000),
+        ] {
+            assert_eq!(
+                check_copy(source, destination, 0x100),
+                Ok(()),
+                "source={source:#x} destination={destination:#x}"
+            );
+        }
+        // A zero-length copy has two empty ranges, even at one address.
+        assert_eq!(check_copy(0x1000, 0x1000, 0), Ok(()));
+    }
+
+    #[test]
+    fn copy_ranges_reject_identical_and_partial_overlaps() {
+        for (source, destination) in [
+            (0x1000, 0x1000),
+            (0x1000, 0x1080),
+            (0x1080, 0x1000),
+            (0x1000, 0x10FF),
+            (0x10FF, 0x1000),
+        ] {
+            assert!(
+                matches!(
+                    check_copy(source, destination, 0x100),
+                    Err(CopyError::Overlap { .. })
+                ),
+                "source={source:#x} destination={destination:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_range_overlap_handles_empty_and_reversed_ranges() {
+        assert!(ranges_overlap(0x1000, 0x1100, 0x1080, 0x1200));
+        assert!(ranges_overlap(0x1080, 0x1200, 0x1000, 0x1100));
+        assert!(!ranges_overlap(0x1000, 0x1100, 0x1100, 0x1200));
+        assert!(!ranges_overlap(0x1005, 0x1005, 0x1000, 0x1100));
+        assert!(!ranges_overlap(0x1100, 0x1000, 0, 0x2000));
+    }
+
+    #[test]
+    fn copy_range_end_arithmetic_cannot_wrap() {
+        assert_eq!(
+            check_copy(u64::MAX - 3, 0, 4),
+            Err(CopyError::SourceOverflow {
+                start: u64::MAX - 3,
+                len: 4
+            })
+        );
+        assert_eq!(
+            check_copy(0, u64::MAX - 3, 4),
+            Err(CopyError::DestinationOverflow {
+                start: u64::MAX - 3,
+                len: 4
+            })
+        );
+        // An end exactly at u64::MAX is representable and does not wrap.
+        assert_eq!(check_copy(u64::MAX - 4, 0, 4), Ok(()));
+        assert_eq!(check_copy(u64::MAX, u64::MAX, 0), Ok(()));
     }
 }

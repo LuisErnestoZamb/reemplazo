@@ -14,7 +14,16 @@
 //! on the mode: 1024x768 → 1x (640x400 pixels of text), 1280x800 →
 //! 2x (1280x800 exactly — the MacBook's panel).
 
-use multiboot2::{FramebufferTag, FramebufferType};
+use multiboot2::{BootInformation, FramebufferTag, FramebufferType, MemoryAreaType};
+
+/// Geometry limits for modes this mirror actually supports. They cover the
+/// 1024x768 QEMU mode, the GMA950's 1280x800 panel, and modes through
+/// 2048x2048, while bounding the clear to four million pixels and the address
+/// range to 32 MiB even when firmware reports a maximally padded pitch.
+const MAX_WIDTH: usize = 2048;
+const MAX_HEIGHT: usize = 2048;
+const MAX_PITCH: usize = 16 * 1024;
+const MAX_PIXELS: usize = 4 * 1024 * 1024;
 
 /// The 16-colour EGA palette (attribute low nibble = fg, high = bg).
 const PALETTE: [u32; 16] = [
@@ -32,6 +41,115 @@ struct Fb {
     scale: usize,
 }
 
+/// Pixel encoding exposed to the kernel-owned 2D stack. This is the existing
+/// direct-RGB convention (`0x00RRGGBB` stored in a little-endian u32), not a
+/// second framebuffer driver or a channel-remapping abstraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    DirectRgb32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramebufferInfo {
+    pub width: usize,
+    pub height: usize,
+    /// Distance between row starts in **bytes** (not pixels).
+    pub pitch: usize,
+    pub format: PixelFormat,
+}
+
+/// A bounded volatile-pixel view of the already validated Multiboot2 window.
+/// It hands out no references or pointers to MMIO. The WM owns one value for
+/// its flush/readback pass; the text mirror continues to use the private `Fb`.
+pub struct Framebuffer {
+    inner: &'static Fb,
+}
+
+impl Framebuffer {
+    pub fn info(&self) -> FramebufferInfo {
+        FramebufferInfo {
+            width: self.inner.width,
+            height: self.inner.height,
+            pitch: self.inner.pitch,
+            format: PixelFormat::DirectRgb32,
+        }
+    }
+
+    /// Checked singleton write retained for small clients; the WM uses rows.
+    #[allow(dead_code)]
+    pub fn write_pixel(&mut self, x: usize, y: usize, rgb: u32) -> bool {
+        if x >= self.inner.width || y >= self.inner.height {
+            return false;
+        }
+        row_run(self.inner, y, x, 1, rgb);
+        true
+    }
+
+    /// Checked singleton read counterpart to the row readback API.
+    #[allow(dead_code)]
+    pub fn read_pixel(&self, x: usize, y: usize) -> Option<u32> {
+        if x >= self.inner.width || y >= self.inner.height {
+            return None;
+        }
+        // SAFETY: init validated the direct-RGB window, base/pitch alignment,
+        // identity-map range and geometry; x/y were checked just above.
+        Some(unsafe {
+            core::ptr::read_volatile(
+                self.inner
+                    .base
+                    .add(y * self.inner.pitch + x * 4)
+                    .cast::<u32>(),
+            )
+        })
+    }
+
+    /// Write at most one visible row, clipped at the right edge. Returns the
+    /// number of source pixels consumed. Padding bytes are never touched.
+    pub fn write_row(&mut self, x: usize, y: usize, pixels: &[u32]) -> usize {
+        if y >= self.inner.height || x >= self.inner.width {
+            return 0;
+        }
+        let count = pixels.len().min(self.inner.width - x);
+        // SAFETY: same validated window as read_pixel; the loop is clipped to
+        // this row and uses volatile u32 stores, never Rust MMIO references.
+        unsafe {
+            let mut destination = self
+                .inner
+                .base
+                .add(y * self.inner.pitch + x * 4)
+                .cast::<u32>();
+            for &pixel in &pixels[..count] {
+                core::ptr::write_volatile(destination, pixel);
+                destination = destination.add(1);
+            }
+        }
+        count
+    }
+
+    /// Read at most one visible row into caller-owned storage. Used for the
+    /// WM's real MMIO readback proof rather than a startup-only marker.
+    pub fn read_row(&self, x: usize, y: usize, out: &mut [u32]) -> usize {
+        if y >= self.inner.height || x >= self.inner.width {
+            return 0;
+        }
+        let count = out.len().min(self.inner.width - x);
+        // SAFETY: source is the validated framebuffer row and `out` is a real
+        // Rust slice of at least `count` elements; all accesses are bounded.
+        unsafe {
+            let mut source = self
+                .inner
+                .base
+                .add(y * self.inner.pitch + x * 4)
+                .cast::<u32>();
+            for pixel in &mut out[..count] {
+                *pixel = core::ptr::read_volatile(source);
+                source = source.add(1);
+            }
+        }
+        count
+    }
+}
+
 static mut FB: Option<Fb> = None;
 
 /// Whether cells are mirrored to pixels. Off during automated boot
@@ -47,6 +165,13 @@ pub fn enable_mirror() {
     MIRROR.store(true, core::sync::atomic::Ordering::Relaxed);
     // Paint what was printed before the handoff on the next flush.
     NEED_REPAINT.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stop text-cell pixel writes while the WM owns the visible frame. The RAM
+/// text console and its readback path remain live; returning to the shell calls
+/// `enable_mirror` and repaints that console normally.
+pub fn disable_mirror() {
+    MIRROR.store(false, core::sync::atomic::Ordering::Relaxed);
 }
 
 fn mirroring() -> bool {
@@ -67,11 +192,54 @@ fn fb() -> Option<&'static Fb> {
     unsafe { (*core::ptr::addr_of!(FB)).as_ref() }
 }
 
-/// Bind a direct-RGB framebuffer: validate geometry, clear to black,
-/// and prove one pixel round-trips (a dead MMIO window must not
-/// silently claim success). On any refusal `FB` stays `None` and the
-/// text path continues — fail-closed, never a hang.
-pub fn init(tag: &FramebufferTag) {
+/// Acquire the bounded pixel view after `init` succeeded. There is no second
+/// probe and no new VBE mode set: geometry and provenance come from the same
+/// validated `Fb` used by the text mirror.
+pub fn framebuffer() -> Option<Framebuffer> {
+    fb().map(|inner| Framebuffer { inner })
+}
+
+/// Whether the candidate window aliases memory the boot flow owns. A memory
+/// map cannot positively identify MMIO, but it can rule out usable RAM; the
+/// explicit kernel/MBI/module checks cover boot allocations that Multiboot2
+/// permits the map to describe as available. No address-range heuristic is
+/// applied: QEMU's 0xfd000000 window and the GMA950's assigned MMIO both stay
+/// eligible when they do not overlap any of these ranges.
+fn overlaps_boot_memory(info: &BootInformation, mbi_addr: u64, fb_start: u64, fb_end: u64) -> bool {
+    if let Some(map) = info.memory_map_tag() {
+        for area in map.memory_areas() {
+            if area.typ() == MemoryAreaType::Available {
+                let area_start = area.start_address();
+                let area_end = area_start.saturating_add(area.size());
+                if mbi::ranges_overlap(fb_start, fb_end, area_start, area_end) {
+                    return true;
+                }
+            }
+        }
+    }
+    let (kernel_start, kernel_end) = crate::memory::kernel_range();
+    if mbi::ranges_overlap(fb_start, fb_end, kernel_start, kernel_end) {
+        return true;
+    }
+    let mbi_end = mbi_addr.saturating_add(info.total_size() as u64);
+    if mbi::ranges_overlap(fb_start, fb_end, mbi_addr, mbi_end) {
+        return true;
+    }
+    info.module_tags().any(|module| {
+        mbi::ranges_overlap(
+            fb_start,
+            fb_end,
+            u64::from(module.start_address()),
+            u64::from(module.end_address()),
+        )
+    })
+}
+
+/// Bind a direct-RGB framebuffer: validate geometry and boot-memory
+/// provenance, clear to black, and prove one pixel round-trips (a dead MMIO
+/// window must not silently claim success). On any refusal `FB` stays `None`
+/// and the text path continues — fail-closed, never a hang.
+pub fn init(info: &BootInformation, mbi_addr: u64, tag: &FramebufferTag) {
     if !matches!(tag.buffer_type(), Ok(FramebufferType::RGB { .. })) || tag.bpp() != 32 {
         serial_println!("fb: no direct-RGB 32bpp mode — text path kept");
         return;
@@ -81,8 +249,25 @@ pub fn init(tag: &FramebufferTag) {
         tag.height() as usize,
         tag.pitch() as usize,
     );
-    if width == 0 || height == 0 || pitch < width * 4 || tag.address() == 0 {
+    if width == 0 || height == 0 || tag.address() == 0 {
         serial_println!("fb: implausible geometry — text path kept");
+        return;
+    }
+    let Some(row_bytes) = width.checked_mul(4) else {
+        serial_println!("fb: geometry overflow — text path kept");
+        return;
+    };
+    let Some(pixels) = width.checked_mul(height) else {
+        serial_println!("fb: geometry overflow — text path kept");
+        return;
+    };
+    if width > MAX_WIDTH
+        || height > MAX_HEIGHT
+        || pitch > MAX_PITCH
+        || pixels > MAX_PIXELS
+        || pitch < row_bytes
+    {
+        serial_println!("fb: unsupported geometry — text path kept");
         return;
     }
     // Volatile u32 pixel access requires aligned base and pitch: a
@@ -94,13 +279,20 @@ pub fn init(tag: &FramebufferTag) {
     // The `entry.S` identity map covers only the first 4 GiB: a
     // framebuffer above it would fault on the very first store. Check
     // the *whole* range (address + height*pitch), not just the base.
-    let bytes = (height as u64).saturating_mul(pitch as u64);
+    let Some(bytes) = (height as u64).checked_mul(pitch as u64) else {
+        serial_println!("fb: range overflow — text path kept");
+        return;
+    };
     let Some(end) = tag.address().checked_add(bytes) else {
         serial_println!("fb: range overflow — text path kept");
         return;
     };
     if end > (1u64 << 32) {
         serial_println!("fb: framebuffer outside the identity map — text path kept");
+        return;
+    }
+    if overlaps_boot_memory(info, mbi_addr, tag.address(), end) {
+        serial_println!("fb: range overlaps boot RAM/metadata — text path kept");
         return;
     }
     let scale = (width / 640).min(height / 400).clamp(1, 2);

@@ -45,8 +45,9 @@
 //!   protocol is deterministic **scan code set 1** regardless of what
 //!   SeaBIOS/GRUB left behind (§2.2), set **bit 0 (IRQ1)** so the later
 //!   handler has a configured source, clear **bit 1 (IRQ12)** and keep
-//!   the interfaces enabled. Aux (mouse) bytes are discarded while
-//!   polling; IRQ12 never fires because the PIC masks it.
+//!   the interfaces enabled. Aux (mouse) bytes are forwarded to
+//!   `crate::mouse` (which discards them until its opt-in WM mode initializes
+//!   AUX); IRQ12 never fires because the PIC masks it.
 //! - Command **`0xFE` is never sent** — QEMU treats it as a VM reset
 //!   request (§2.3).
 //! - Decoding — make/break, sticky `E0` prefixes, Shift (both keys) and
@@ -127,8 +128,8 @@ pub fn init() {
 }
 
 /// Poll one decoded character, if a keystroke is waiting. `None` means
-/// "nothing this iteration" — no controller, output buffer empty, a
-/// mouse byte (discarded), an `E0`/`E1` prefix byte, a modifier-only
+/// "nothing this iteration" — no controller, output buffer empty, an
+/// AUX byte (forwarded to the mouse decoder), an `E0`/`E1` prefix byte, a modifier-only
 /// event, or a key with no ASCII mapping. Called from the shell loop.
 ///
 /// Semantics are frozen: the shell's line discipline is built on this
@@ -237,15 +238,18 @@ fn poll_decoded() -> Option<DecodedKey> {
     decoder.process_keyevent(event)
 }
 
-/// One PS/2 byte → decoded key: controller check, aux byte drop, one
-/// scancode byte from port `0x60` (reading it also clears OBF, §2.2).
+/// One PS/2 byte → decoded key: controller check, AUX forwarding, or one
+/// keyboard scancode from port `0x60` (reading it also clears OBF, §2.2).
 fn poll_ps2() -> Option<DecodedKey> {
     let st = status();
     if st & OBF == 0 {
         return None;
     }
     if st & AUX_OBF != 0 {
-        let _ = read_data(); // mouse byte: drop it (IRQ12 stays masked)
+        // Preserve keyboard ownership of the shared output buffer: only the
+        // byte positively tagged AUX goes to the mouse packet decoder. Before
+        // mouse::init this retains the historical discard behavior.
+        crate::mouse::on_aux_byte(read_data());
         return None;
     }
     let byte = read_data();
@@ -310,7 +314,7 @@ fn configure() -> Result<(), &'static str> {
 }
 
 #[inline]
-fn status() -> u8 {
+pub(crate) fn status() -> u8 {
     // SAFETY: 0x64 is the standard i8042 status port; reading an
     // absent controller returns 0xFF, which `configure` treats as
     // "no device". Polled port I/O cannot violate memory safety.
@@ -329,7 +333,7 @@ fn wait_ibf_clear() -> bool {
 }
 
 /// Wait (bounded) for a reply byte to arrive at 0x60.
-fn wait_obf() -> bool {
+pub(crate) fn wait_obf() -> bool {
     for _ in 0..POLL_LIMIT {
         if status() & OBF != 0 {
             return true;
@@ -339,7 +343,7 @@ fn wait_obf() -> bool {
     false
 }
 
-fn read_data() -> u8 {
+pub(crate) fn read_data() -> u8 {
     // SAFETY: standard i8042 data port; polled, single reader (the
     // shell loop) — no concurrent reader can race us.
     unsafe { inb(DATA_PORT) }
@@ -347,7 +351,7 @@ fn read_data() -> u8 {
 
 /// Send a controller command to 0x64, waiting for IBF to clear first
 /// (§2.3 step 1 — a write while IBF is set is dropped by the chip).
-fn send_cmd(cmd: u8) -> bool {
+pub(crate) fn send_cmd(cmd: u8) -> bool {
     if !wait_ibf_clear() {
         return false;
     }
@@ -359,7 +363,7 @@ fn send_cmd(cmd: u8) -> bool {
 }
 
 /// Write a data byte to 0x60, waiting for IBF to clear first.
-fn write_data(val: u8) -> bool {
+pub(crate) fn write_data(val: u8) -> bool {
     if !wait_ibf_clear() {
         return false;
     }
@@ -369,7 +373,8 @@ fn write_data(val: u8) -> bool {
 }
 
 /// Drain whatever sits in the output buffer (§2.3 step 2), bounded.
-/// Aux (mouse) bytes are dropped too — we never read the mouse.
+/// This runs before mouse initialization, so stale AUX bytes are discarded;
+/// after initialization the normal poll above forwards them instead.
 fn flush() {
     for _ in 0..FLUSH_LIMIT {
         if status() & OBF == 0 {
