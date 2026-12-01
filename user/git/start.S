@@ -1,4 +1,4 @@
-/* Ring-3 entry for the hito-4 user editor (same prologue as user/shell). */
+/* Ring-3 entry for the hito-6 user process (same prologue as user/shell). */
     .section .text.entry, "ax"
     .globl _start
     .type _start, @function

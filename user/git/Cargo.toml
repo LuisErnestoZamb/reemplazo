@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 # Standalone workspace root, exactly like `user/edit` and `user/shell`:
-# `xtask smoke-user` builds it with its own CARGO_TARGET_DIR so the root
+# `xtask smoke-git` builds it with its own CARGO_TARGET_DIR so the root
 # workspace member list (owned by the integrator) never has to change.
 [workspace]
 

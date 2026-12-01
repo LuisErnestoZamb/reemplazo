@@ -44,12 +44,12 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// PIT is 100 Hz ([`crate::pit::HZ`]); 10 ticks = 100 ms quantum.
 const QUANTUM_TICKS: u32 = 10;
 
-/// 64-bit TSS descriptor in the GDT. m-privilege installs GDT6; before that
-/// lands, `tss_rsp0_addr` returns `None` and the RSP0 write is skipped
-/// (documented deviation, no effect on the milestone-1 proof).
-const TSS_GDT_INDEX: usize = 5; // 0x28 / 8 = 5 (GDT6+TSS has 7 slots)
-/// `RSP0` sits at byte offset 4 in the 64-bit TSS.
-const TSS_RSP0_OFFSET: u64 = 4;
+/// Reserved bytes at the top of a kernel stack for its initial/idle frame.
+/// The reserve is 16-byte aligned and covers the complete 176-byte CPL3
+/// `InterruptFrame`, including `user_rsp`/`user_ss`.
+const FRAME_SLOT_SIZE: u64 = 192;
+const _: () = assert!(core::mem::size_of::<InterruptFrame>() <= FRAME_SLOT_SIZE as usize);
+const _: () = assert!(FRAME_SLOT_SIZE < KERNEL_STACK_SIZE as u64);
 
 /// Conventional flat 64-bit user selectors. **m-privilege owns the GDT** —
 /// if its user selectors differ, change these two constants there or here;
@@ -73,12 +73,26 @@ static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static mut SAVED_IDLE_FRAME: [u8; core::mem::size_of::<InterruptFrame>()] =
     [0; core::mem::size_of::<InterruptFrame>()];
 
+const STACK_GUARD_WORDS: usize = 8;
+const STACK_GUARD_MAGIC: u64 = 0x4b53_5441_434b_4755; // "KSTACKGU"
+
 /// 16-byte aligned backing store: `iretq` and SysV both want alignment.
 #[repr(align(16))]
-struct KernelStack([u8; KERNEL_STACK_SIZE]);
+struct KernelStack {
+    guard: [u64; STACK_GUARD_WORDS],
+    bytes: [u8; KERNEL_STACK_SIZE],
+}
 
-static mut KERNEL_STACKS: [KernelStack; MAX_PROCS] =
-    [const { KernelStack([0; KERNEL_STACK_SIZE]) }; MAX_PROCS];
+impl KernelStack {
+    const fn new() -> Self {
+        Self {
+            guard: [STACK_GUARD_MAGIC; STACK_GUARD_WORDS],
+            bytes: [0; KERNEL_STACK_SIZE],
+        }
+    }
+}
+
+static mut KERNEL_STACKS: [KernelStack; MAX_PROCS] = [const { KernelStack::new() }; MAX_PROCS];
 
 /// All scheduler state. PID0 is slot 0 and is `Running` after [`reset`].
 struct Scheduler {
@@ -179,12 +193,48 @@ fn sched_mut() -> &'static mut Scheduler {
     unsafe { &mut *core::ptr::addr_of_mut!(SCHED) }
 }
 
-/// Top (one-past-end) of a process's 4 KiB kernel stack.
-fn kernel_stack_top(slot: usize) -> u64 {
+/// First usable byte of a process's kernel stack. The 64-byte low-water
+/// canary immediately below it detects downward overflow before it can
+/// silently scribble over the preceding process's stack.
+fn kernel_stack_base(slot: usize) -> u64 {
     // SAFETY: `slot` is always a pid from our own bounded table; reading the
     // address of a static array element creates no reference to its bytes.
-    let base = unsafe { core::ptr::addr_of!(KERNEL_STACKS[slot].0) } as u64;
-    base + KERNEL_STACK_SIZE as u64
+    unsafe { core::ptr::addr_of!(KERNEL_STACKS[slot].bytes) as u64 }
+}
+
+/// Top (one-past-end) of a process's 16 KiB kernel stack.
+fn kernel_stack_top(slot: usize) -> u64 {
+    kernel_stack_base(slot) + KERNEL_STACK_SIZE as u64
+}
+
+/// The stack top the loader must use for a freshly spawned PID's first
+/// `RSP0`. No second physical-frame stack allocation exists: the synthetic
+/// frame, later syscall frames and every context switch share this address.
+pub fn stack_top_for_pid(pid: u32) -> Option<u64> {
+    let slot = usize::try_from(pid).ok()?;
+    (slot < MAX_PROCS).then(|| kernel_stack_top(slot))
+}
+
+/// Every stack's low-water canary must survive each interrupt. This is a
+/// software guard, not a substitute for adequate sizing: the boot page tables
+/// use 2 MiB identity mappings, so a per-4-KiB unmapped guard page is not yet
+/// available below these statically reserved stacks.
+pub fn check_stack_guards() {
+    // SAFETY: interrupt dispatch holds IF=0 on the single core, so no
+    // scheduler writer can race these reads. The volatile loads still see
+    // corruption caused by an overflowing stack, never an optimized-away copy.
+    let stacks = unsafe { &*core::ptr::addr_of!(KERNEL_STACKS) };
+    for (slot, stack) in stacks.iter().enumerate() {
+        for (word, canary) in stack.guard.iter().enumerate() {
+            // SAFETY: each pointer names a live canary inside the static stack
+            // array, within its compile-time bounds.
+            let got = unsafe { core::ptr::read_volatile(canary) };
+            if got != STACK_GUARD_MAGIC {
+                serial_println!("FATAL: sched: kernel stack canary pid={slot} word={word}");
+                crate::halt();
+            }
+        }
+    }
 }
 
 /// Read current CR3 (PID0's page table) with `mov reg, cr3`.
@@ -195,51 +245,6 @@ fn read_cr3() -> u64 {
         core::arch::asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags));
     }
     value
-}
-
-/// Address of `TSS.RSP0`, derived from GDT6 rather than from a static owned
-/// by m-privilege — this keeps the module independent while still doing the
-/// real TSS write once their GDT lands. `None` before then, or if index 6
-/// is not a present 64-bit TSS (type 9).
-fn tss_rsp0_addr() -> Option<u64> {
-    let mut gdtr = [0u8; 10];
-    // SAFETY: `sgdt` writes exactly 10 bytes into this local buffer; no
-    // stack change. Not `readonly`: the instruction writes memory.
-    unsafe {
-        core::arch::asm!("sgdt [{}]", in(reg) gdtr.as_mut_ptr(), options(nostack));
-    }
-    // sgdt layout: limit u16 at 0..2, base u64 at 2..10.
-    let gdt_base = u64::from_le_bytes([
-        gdtr[2], gdtr[3], gdtr[4], gdtr[5], gdtr[6], gdtr[7], gdtr[8], gdtr[9],
-    ]);
-    if gdt_base == 0 {
-        return None;
-    }
-    let desc_addr = gdt_base + (TSS_GDT_INDEX * 8) as u64;
-    // SAFETY: the GDT is in the kernel's identity map for the whole boot;
-    // a 16-byte system descriptor is aligned there and readable.
-    let raw = unsafe { core::ptr::read_unaligned(desc_addr as *const [u8; 16]) };
-    // Byte 5 of the 16-byte TSS descriptor is its access byte (0x8b
-    // after `ltr`: present + busy); byte 6 is the limit/flags nibble
-    // (0x00). With raw[6] the mask yields 0, tss_rsp0_addr returns
-    // None and TSS.RSP0 is never updated on a switch — a child's
-    // int 0x80 then overwrites the parent's saved resume frame.
-    let access = raw[5];
-    if !matches!(access & 0x0f, 0x09 | 0x0b) || access & 0x80 == 0 {
-        return None;
-    }
-    let base = u64::from(raw[2])
-        | (u64::from(raw[3]) << 8)
-        | (u64::from(raw[4]) << 16)
-        | (u64::from(raw[7]) << 24)
-        | (u64::from(raw[8]) << 32)
-        | (u64::from(raw[9]) << 40)
-        | (u64::from(raw[10]) << 48)
-        | (u64::from(raw[11]) << 56);
-    if base == 0 {
-        return None;
-    }
-    Some(base + TSS_RSP0_OFFSET)
 }
 
 /// Publish only the loader-derived mapping envelope and the real stack.
@@ -268,11 +273,10 @@ fn install_context(s: &Scheduler, pid: u32) {
     let Some(p) = s.proc(pid) else {
         return;
     };
-    if let Some(rsp0) = tss_rsp0_addr() {
-        // SAFETY: `rsp0` came from a validated GDT6 TSS base in the
-        // identity map; the write is 8 aligned bytes, IF=0, single-core.
-        unsafe { core::ptr::write_volatile(rsp0 as *mut u64, p.kernel_stack_top) };
-    }
+    // Use the TSS owner's direct writer on every switch. Skipping this update
+    // based on a second, independently parsed GDT description left `RSP0`
+    // pointing at another PID's stack and required the old parking workaround.
+    crate::idt::set_tss_rsp0(p.kernel_stack_top);
     // SAFETY: loading CR3 in ring 0 is always legal. The value comes from
     // a PCB captured from our own page table (or the ELF loader).
     unsafe { core::arch::asm!("mov cr3, {}", in(reg) p.cr3_phys, options(nostack)) };
@@ -373,16 +377,13 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
         return None;
     }
     let top = kernel_stack_top(slot);
-    // The frame needs room for all 15 saved GPRs (120 B) + vector/error
-    // (16 B) + RIP/CS/RFLAGS/RSP/SS (40 B) = 176 B, rounded up to 192 for
-    // alignment. Placing it only 16 B below the stack top made the last
-    // fields (`user_rsp`/`user_ss`) land ABOVE the 4 KiB stack — iretq
-    // then read garbage and #GP'd. Keep the entire frame inside it.
-    const FRAME_BYTES: u64 = 192;
-    let frame = (top - FRAME_BYTES) as *mut c_void;
-    // SAFETY: `top` is a 16-byte-aligned 4 KiB stack top and FRAME_BYTES
-    // (192) exceeds the frame size (176), so every written field stays
-    // inside this process's own kernel stack.
+    // Keep the whole initial frame inside the reserved slot. Placing it only
+    // 16 B below the stack top once left `user_rsp`/`user_ss` above the old
+    // allocation, so `iretq` read garbage and #GP'd.
+    let frame = (top - FRAME_SLOT_SIZE) as *mut c_void;
+    // SAFETY: `top` is the 16-byte-aligned end of this PID's 16 KiB static
+    // stack and FRAME_SLOT_SIZE covers the complete InterruptFrame, so every
+    // written field stays inside this process's own usable stack bytes.
     unsafe { build_user_frame(frame, entry, user_stack_top) };
     let mut p = Process::new(pid, cr3_phys, top, entry, user_stack_top);
     // Derive the initial brk and the coarse mapping envelope from the pages
@@ -984,12 +985,12 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
 pub fn save_idle_frame(rip: u64) {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
-    let frame = s.procs[0].kernel_stack_top.saturating_sub(192) as *mut InterruptFrame;
-    // SAFETY: the frame lies inside PID0's 4 KiB kernel stack; all fields
-    // are written within its 176-byte layout. Slots beyond `rip`/`cs` are
+    let frame = s.procs[0].kernel_stack_top.saturating_sub(FRAME_SLOT_SIZE) as *mut InterruptFrame;
+    // SAFETY: the frame lies inside PID0's 16 KiB kernel stack; all fields
+    // are written within its actual layout. Slots beyond `rip`/`cs` are
     // zeroed so iretq ignores them (CS RPL=0 -> no RSP/SS pop).
     unsafe {
-        core::ptr::write_bytes(frame as *mut u8, 0, 176);
+        core::ptr::write_bytes(frame as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
         let base = frame as *mut u8;
         core::ptr::write_unaligned(
             base.add(core::mem::offset_of!(InterruptFrame, rip)) as *mut u64,
