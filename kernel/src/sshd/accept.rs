@@ -1,0 +1,224 @@
+//! Bounded listener, sequential accept windows, and boot-proof coordination.
+
+use super::*;
+
+/// Serve up to [`SESSIONS_PER_CALL`] clients, each inside its own
+/// bounded accept window, or give up after [`ACCEPT_DEADLINE_MS`].
+/// Returns `true` when at least one session ran to completion — the
+/// hardware bring-up loop counts `false` as an idle window
+/// (`hwtest::run`). Called from the boot chain only when a disk
+/// carried a server key.
+/// Last session-failure reason, replayed as an `SSH_MSG_USERAUTH_BANNER`
+/// on the *next* connection. A keyboard-less, serial-less machine has
+/// no other way to tell a remote operator why a session died — the
+/// banner is the one channel OpenSSH prints verbatim on stderr.
+/// Single core; written from the serve path, IRQ0 never touches it.
+const LAST_FAIL_CAP: usize = 160;
+static mut LAST_FAIL: [u8; LAST_FAIL_CAP] = [0; LAST_FAIL_CAP];
+static mut LAST_FAIL_LEN: usize = 0;
+
+/// Store a failure reason (truncated to the buffer) for the next
+/// connection's banner.
+fn remember_fail(reason: &str) {
+    let bytes = reason.as_bytes();
+    let n = bytes.len().min(LAST_FAIL_CAP);
+    // SAFETY: single-core serve path, the only writer/reader; the
+    // length never exceeds the buffer it indexes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            core::ptr::addr_of_mut!(LAST_FAIL) as *mut u8,
+            n,
+        );
+        LAST_FAIL_LEN = n;
+    }
+}
+
+/// Coarsen an internal failure reason for the pre-auth banner (audit F8).
+///
+/// The banner is the only remote diagnostic channel on the MacBook (no
+/// serial port), so it must stay *before* auth — but leaking the exact
+/// parser check that fired lets an unauthenticated peer fingerprint
+/// our implementation and consume the one-shot reason meant for the
+/// operator. Map to a fixed, small vocabulary; the full reason still
+/// goes to the serial/VGA log via `remember_fail`'s caller.
+pub(super) fn banner_reason(reason: &[u8]) -> &'static [u8] {
+    let text = core::str::from_utf8(reason).unwrap_or("");
+    if text.contains("timeout") || text.contains("deadline") {
+        b"previous session: timeout\n"
+    } else if text.contains("auth") || text.contains("key") || text.contains("signature") {
+        b"previous session: authentication failed\n"
+    } else {
+        // Covers malformed KEX/banner/packets/channels: no parser detail.
+        b"previous session: protocol error\n"
+    }
+}
+
+/// Take the stored reason (one-shot: the banner is sent once).
+pub(super) fn take_fail() -> Option<&'static [u8]> {
+    // SAFETY: as `remember_fail`; cleared immediately after the read,
+    // so no aliasing outlives this call.
+    unsafe {
+        let n = LAST_FAIL_LEN;
+        LAST_FAIL_LEN = 0;
+        if n == 0 || n > LAST_FAIL_CAP {
+            None
+        } else {
+            Some(core::slice::from_raw_parts(
+                core::ptr::addr_of!(LAST_FAIL) as *const u8,
+                n,
+            ))
+        }
+    }
+}
+
+pub(crate) fn serve_once(stack: &mut Stack, cfg: &ServerConfig) -> bool {
+    // The fingerprint is public material: it is what an operator
+    // compares out of band. The seed behind it is never printed.
+    let mut host_seed = cfg.host_seed;
+    let signing = SigningKey::from_bytes(&host_seed);
+    host_seed.fill(0);
+    let mut blob = [0u8; ssh_wire::ED25519_KEY_BLOB_LEN];
+    let blob_len = match ssh_wire::ed25519_key_blob(&signing.verifying_key().to_bytes(), &mut blob)
+    {
+        Some(n) => n,
+        None => {
+            serial_println!("sshd: host key blob does not fit");
+            return false;
+        }
+    };
+    ssh::print_public_key("sshd: host key (ssh-ed25519)", &blob[..blob_len]);
+
+    if !stack.listen_ssh(LISTEN_PORT) {
+        serial_println!("sshd: cannot listen on :{LISTEN_PORT}; not serving");
+        return false;
+    }
+    serial_println!(
+        "sshd: listening on :{LISTEN_PORT} (up to {SESSIONS_PER_CALL} connections, {} s per window)",
+        ACCEPT_DEADLINE_MS / 1000
+    );
+    // machine-checked by `cargo xtask smoke-ssh` (server VM)
+    serial_println!("SSHD_LISTEN_OK");
+
+    let handle = stack.listen_handle;
+    let mut served = false;
+    for window in 0..SESSIONS_PER_CALL {
+        // Window ≥ 1 starts from the previous session's socket, which
+        // may still be closing (or dead mid-close): `listen_ssh`
+        // aborts whatever is open before listening again.
+        if window > 0 && !stack.listen_ssh(LISTEN_PORT) {
+            serial_println!("sshd: cannot re-listen on :{LISTEN_PORT}");
+            break;
+        }
+        let deadline = clock::now_ms() + ACCEPT_DEADLINE_MS;
+        let mut connected = false;
+        loop {
+            stack.poll();
+            let state = stack.sockets.get::<tcp::Socket>(handle).state();
+            if state == tcp::State::Established {
+                connected = true;
+                break;
+            }
+            // A SYN that immediately resets leaves the socket closed;
+            // put it back into Listen (bounded by the window deadline).
+            if matches!(state, tcp::State::Closed | tcp::State::TimeWait)
+                && !stack.listen_ssh(LISTEN_PORT)
+            {
+                serial_println!("sshd: cannot re-listen on :{LISTEN_PORT}");
+                return served;
+            }
+            if clock::now_ms() > deadline {
+                break;
+            }
+            // Nothing to accept and no reset to re-arm this pass: sleep
+            // a tick instead of spinning the Core2 at 100%. `hlt` with
+            // IF=1 (armed by `arm_interrupts` long before the serve
+            // path) wakes on IRQ0 within one tick, so `clock::now_ms`
+            // keeps the window deadline exact — SAFETY as in
+            // `main::test_interrupts`. The NIC is polled (IRQ0 is the
+            // only unmasked line), so a packet arriving mid-sleep is
+            // noticed on the next poll: ≤10 ms added latency per idle
+            // pass, the accepted price of a quiet machine for SSH.
+            idle();
+        }
+        if !connected {
+            if window == 0 {
+                serial_println!(
+                    "sshd: no client within {} s; not serving",
+                    ACCEPT_DEADLINE_MS / 1000
+                );
+                return false;
+            }
+            serial_println!(
+                "sshd: no second client within {} s; interop window expired",
+                ACCEPT_DEADLINE_MS / 1000
+            );
+            break;
+        }
+
+        if let Some(remote) = stack.sockets.get::<tcp::Socket>(handle).remote_endpoint() {
+            serial_println!("sshd: client connected from {remote}");
+        } else {
+            serial_println!("sshd: client connected");
+        }
+
+        match session(stack, handle, &signing, &blob[..blob_len], cfg) {
+            Ok(()) => {
+                served = true;
+                serial_println!("sshd: session complete");
+                // machine-checked by `cargo xtask smoke-ssh` (server VM)
+                serial_println!("SSHD_SESSION_OK");
+                if window == 1 {
+                    // Window 1 of the smoke path is `cargo xtask
+                    // smoke-ssh`'s OpenSSH interop phase (VM2's own
+                    // client had window 0): a real `ssh` authenticated
+                    // and ran its exec to completion.
+                    serial_println!("SSHD_INTEROP_OK");
+                }
+            }
+            Err(reason) => {
+                serial_println!("sshd: connection dropped: {reason}");
+                remember_fail(reason);
+                // Close before returning (audit F2): a failed session
+                // must not leave the socket `Established` — the peer
+                // sees the death immediately (RST instead of a silent
+                // hang) and the next accept window cannot mistake the
+                // stale half-dead connection for a fresh client.
+                // `abort` (not `close`): the session died on an error,
+                // there is no data to drain and no orderly FIN worth
+                // waiting for.
+                {
+                    let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+                    if sock.is_open() {
+                        sock.abort();
+                    }
+                }
+                return served;
+            }
+        }
+
+        // Orderly close: FIN if the peer is still there; a dead
+        // connection is simply released.
+        {
+            let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+            if sock.is_open() {
+                sock.close();
+            }
+        }
+        let deadline = clock::now_ms() + STEP_DEADLINE_MS;
+        loop {
+            stack.poll();
+            let state = stack.sockets.get::<tcp::Socket>(handle).state();
+            if matches!(state, tcp::State::Closed | tcp::State::TimeWait) {
+                break;
+            }
+            if clock::now_ms() > deadline {
+                break; // release anyway: one session, then the next window
+            }
+            // FIN not acknowledged yet: sleep a tick (as in the accept
+            // loop above) rather than spin until the close completes.
+            idle();
+        }
+    }
+    served
+}
