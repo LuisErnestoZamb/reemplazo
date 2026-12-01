@@ -105,7 +105,8 @@ pub fn exit(code: i32) -> ! {
     }
 }
 
-/// Cooperative yield (milestone 1: returns 0 immediately).
+/// Cooperative yield, returning `0`. If no peer is runnable, the kernel may
+/// idle until the next PIT tick (≤10 ms) instead of returning immediately.
 ///
 /// `yield` is a Rust keyword, so the canonical name is the raw identifier
 /// `r#yield`; `yield_now` is a convenience alias.

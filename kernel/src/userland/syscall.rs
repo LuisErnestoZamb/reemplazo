@@ -193,7 +193,18 @@ fn sys_exit(code: i64) -> i64 {
 /// returned frame is the one the `int 0x80` hook must resume; `dispatch`
 /// (used by the current adapter) still returns only the `0` result.
 fn sys_yield(frame: *mut Frame) -> *mut Frame {
-    super::sched::yield_current(frame)
+    let next = super::sched::yield_current(frame);
+    if next == frame {
+        // No peer was runnable: the scheduler resumed this same saved frame.
+        // Sleep until IRQ0 instead of letting a sole polling process burn a
+        // core. A real handoff returns another PCB's frame and never sleeps.
+        // SAFETY: this is the int 0x80 path, entered with IF=0 after the IDT,
+        // PIC and PIT were armed. `yield_current` has returned, so its guard
+        // and scheduler borrows are gone. IRQ0 sees a ring-0 nested frame and
+        // cannot preempt or mutate the outer user syscall frame.
+        unsafe { crate::power::idle_syscall() };
+    }
+    next
 }
 
 /// `time`: whole milliseconds since boot, from the PIT-driven monotonic

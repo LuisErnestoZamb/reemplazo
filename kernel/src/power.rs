@@ -55,6 +55,25 @@ pub(crate) fn idle() {
     }
 }
 
+/// Sleep until the next interrupt from the `int 0x80` syscall path, then
+/// restore the gate's IF=0 invariant. With the PIT at 100 Hz this is one
+/// bounded idle step of at most roughly 10 ms, not a polling loop.
+///
+/// # Safety
+/// The caller must be running in ring 0 on an `int 0x80` kernel stack after
+/// the IDT/PIC/PIT have been armed, with IF=0 and no live scheduler borrow or
+/// IRQ-shared lock. Only IRQ0 is unmasked; its handler does not reschedule a
+/// ring-0 frame. The outer syscall frame stays above the nested IRQ frames on
+/// the same kernel stack and is never exposed to the IRQ handler.
+pub(crate) unsafe fn idle_syscall() {
+    // SAFETY: `sti` has a one-instruction interrupt shadow, so `sti; hlt`
+    // cannot lose an interrupt between enabling IRQs and sleeping. IRQ entry
+    // clears IF and uses the current (lower) kernel RSP, leaving the outer
+    // syscall frame untouched; IRQ0's `iretq` restores IF=1 only briefly
+    // before `cli` re-establishes the syscall gate's return state.
+    unsafe { core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)) }
+}
+
 /// RFLAGS.IF: is the CPU accepting maskable interrupts right now?
 fn interrupts_enabled() -> bool {
     let flags: u64;
