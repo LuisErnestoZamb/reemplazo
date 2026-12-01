@@ -45,6 +45,7 @@ mod mouse;
 mod pci;
 mod pic;
 mod pit;
+mod platform;
 mod port;
 mod power;
 mod rtc;
@@ -141,6 +142,14 @@ fn wm_mode(info: &BootInformation) -> bool {
     info.module_tags().any(|tag| tag.cmdline() == Ok("wm"))
 }
 
+/// True when GRUB passed a `production` module: boot the existing local shell
+/// without the QEMU-only installer, outbound-network, or application proofs.
+/// The module's bytes are unused; its exact command line is the opt-in flag.
+fn production_mode(info: &BootInformation) -> bool {
+    info.module_tags()
+        .any(|tag| tag.cmdline() == Ok("production"))
+}
+
 /// Called from `entry.S` with System V AMD64 args.
 ///
 /// # Safety
@@ -169,7 +178,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         halt();
     }
 
-    let (payloads, sshd_len, demo, desktop, shell, wm) = match read_mbi(mbi_addr) {
+    let (payloads, sshd_len, demo, desktop, shell, wm, production) = match read_mbi(mbi_addr) {
         Ok(info) => {
             report_boot_info(&info);
             sync_vga(&info, mbi_addr);
@@ -190,6 +199,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             let desktop = desktop_mode(&info);
             let shell = shell_mode(&info);
             let wm = wm_mode(&info);
+            let production = production_mode(&info);
             // U1: capture the userland ELF module before the frame
             // allocator exists — GRUB module frames are not in the MBI
             // memory map (same reason as the sshd/payload modules).
@@ -198,7 +208,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             memory::selftest(&info, mbi_addr); // MEM_OK
             heap::init(); // carve a contiguous run, init the global heap
             heap::prove_alloc(); // ALLOC_OK — before the network chain
-            (payloads, sshd_len, demo, desktop, shell, wm)
+            (payloads, sshd_len, demo, desktop, shell, wm, production)
         }
         Err(e) => {
             serial_println!("FATAL: bad multiboot2 info: {:?}", e);
@@ -236,13 +246,24 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // The source disk (FS1/FS2's `disk.img`): probed once per transport,
     // kept for the offline proof *and* the network installer at the end
     // of the boot chain (I2 needs the NIC, which is not up yet here).
-    let ide_drive = crate::ata::probe(); // BLK_OK — legacy primary channel
+    // Production has no installer-source fixture requirement: do not even
+    // probe for the smoke-only source/target markers. Every pre-existing
+    // branch keeps the original fail-closed probe and marker behavior.
+    let ide_drive = if production {
+        None
+    } else {
+        crate::ata::probe() // BLK_OK — legacy primary channel
+    };
     // AHCI milestone: the same probe on the SATA controller (PCI class
     // 01h/06h/01h). Prints `AHCI_OK` only when an AHCI-attached disk
     // carries the installer magic; silent with no controller (the main
     // smoke) or no marked disk. On the real MacBook this is the *only*
     // disk path, so it also serves as the fallback source below.
-    let ahci_drive = crate::ahci::probe(&scan); // AHCI_OK — SATA/AHCI port
+    let ahci_drive = if production {
+        None
+    } else {
+        crate::ahci::probe(&scan) // AHCI_OK — SATA/AHCI port
+    };
     // The block layer both drivers sit behind (`ata::Disk`): IDE first,
     // byte-identical to the pre-AHCI history; AHCI only when the legacy
     // channel found nothing (the smoke-install VM has both, so its
@@ -373,6 +394,33 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             | u64::from(crate::entropy::boot_entropy());
         netstack::Stack::new(dev, seed)
     });
+
+    if production {
+        // PORT-0's local-only lane: the supported NIC is still required by
+        // the existing shell API, but no IP address is assigned and no DHCP
+        // request, DNS query, or outbound connection is issued. Skip every SSH/
+        // user/application proof and reuse the bare shell rather than cloning it.
+        let profile = platform::BootProfile::LocalProduction.definition();
+        serial_println!(
+            "platform: {} — {}, {}, {}",
+            profile.name,
+            profile.machine.as_str(),
+            profile.firmware.as_str(),
+            profile.architecture.as_str()
+        );
+        serial_println!(
+            "platform: optional boot services skipped: outbound network, application mocks, installer fixtures"
+        );
+        shell::arm_watchdog(600_000);
+        match stack.as_mut() {
+            Some(stack) => shell::run_bare(stack, &payloads),
+            None => {
+                serial_println!("FATAL: production mode needs a NIC for its local shell stack");
+                crate::power::wait_ms(5_000);
+                crate::power::reboot();
+            }
+        }
+    }
 
     // Hardware bring-up mode: an `sshd` module means "serve sshd on
     // the real LAN instead of running the smoke chain" — the only
