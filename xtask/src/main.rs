@@ -15,6 +15,8 @@
 //!   smoke-ssh  boot TWO VMs in one container: the first runs the sshd
 //!           from its disk, the second authenticates and execs through
 //!           QEMU's hostfwd (SSHD_OK + SSHD_EXEC_OK)
+//!   smoke-git  boot the real user-git ELF; assert spawn/wait/IPC plus
+//!           foreign-PID socket denial and stale generations
 //!   run     build + iso + boot interactively (serial on stdio; keys
 //!           can also be injected via the printed monitor address)
 //!   desktoptest  boot the real ring-3 desktop; drive all four tabs with
@@ -35,6 +37,7 @@ use std::time::{Duration, Instant};
 mod build;
 mod desktop;
 mod disk;
+mod git;
 mod log;
 mod mocks;
 mod qemu;
@@ -162,6 +165,7 @@ fn main() {
         "build" => build_kernel(&root),
         "user" => build_user(&root),
         "smoke-user" => smoke_user(&root),
+        "smoke-git" => git::smoke_git(&root),
         "demo" => demo_qemu(&root),
         "shelltest" => shelltest(&root),
         "desktoptest" => desktop::desktoptest(&root),
@@ -177,7 +181,7 @@ fn main() {
         "logtest" => logtest(&root),
         _ => {
             eprintln!(
-                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|provisionlog|readlog|logtest>"
+                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|provisionlog|readlog|logtest>"
             );
             false
         }

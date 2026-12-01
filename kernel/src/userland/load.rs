@@ -33,9 +33,6 @@ pub(crate) struct LoadedProcess {
     pub entry: u64,
     /// Top of the 16 KiB user stack (initial RSP for ring 3).
     pub user_stack_top: u64,
-    /// Identity-mapped 4 KiB kernel stack (RSP0 for the privilege switch).
-    pub kernel_stack_top: u64,
-    kernel_stack: Frame,
 }
 
 impl LoadedProcess {
@@ -43,7 +40,6 @@ impl LoadedProcess {
     /// loaded in CR3; switch back to the kernel map first.
     pub(crate) fn destroy(self) {
         memory::free_user_page_table(&self.space);
-        memory::free(self.kernel_stack);
     }
 }
 
@@ -123,9 +119,11 @@ fn map_segment(
     Ok(())
 }
 
-/// Map the user stack (top-down, `USER_STACK_SIZE` bytes of zeroed RW pages)
-/// and the separate kernel stack frame.
-fn map_stacks(space: &mut UserPageTable) -> Result<(u64, Frame), LoadError> {
+/// Map the user stack (top-down, `USER_STACK_SIZE` bytes of zeroed RW pages).
+/// Kernel stacks are not physical-frame allocations owned by the loader: the
+/// scheduler reserves one static 16 KiB stack per PID and publishes its top
+/// when the PCB is spawned.
+fn map_user_stack(space: &mut UserPageTable) -> Result<u64, LoadError> {
     let top = USER_END;
     let bottom = top
         .checked_sub(USER_STACK_SIZE)
@@ -148,10 +146,7 @@ fn map_stacks(space: &mut UserPageTable) -> Result<(u64, Frame), LoadError> {
             .checked_add(memory::FRAME_SIZE)
             .ok_or(LoadError::Overflow)?;
     }
-    // Supervisor-only by construction: the identity map in PML4[0] has no
-    // U/S bit, which the new PML4 copied from CR3.
-    let kernel_stack = memory::alloc_zeroed().ok_or(LoadError::NoFrames)?;
-    Ok((top, kernel_stack))
+    Ok(top)
 }
 
 /// Parse + map the captured `hello` ELF. The returned process owns its
@@ -165,33 +160,24 @@ pub(crate) fn load(raw: &[u8]) -> Result<LoadedProcess, LoadError> {
             return Err(e);
         }
     }
-    let (user_stack_top, kernel_stack) = match map_stacks(&mut space) {
+    let user_stack_top = match map_user_stack(&mut space) {
         Ok(v) => v,
         Err(e) => {
             memory::free_user_page_table(&space);
             return Err(e);
         }
     };
-    let kernel_stack_top = match kernel_stack.start_phys().checked_add(memory::FRAME_SIZE) {
-        Some(top) => top,
-        None => {
-            memory::free_user_page_table(&space);
-            memory::free(kernel_stack);
-            return Err(LoadError::Overflow);
-        }
-    };
     Ok(LoadedProcess {
         space,
         entry: image.entry,
         user_stack_top,
-        kernel_stack_top,
-        kernel_stack,
     })
 }
 
 /// Boot proof: silent without a `hello` module (diskless/installed boots
-/// keep their marker chains), prints `ELF_OK` only when the image parsed,
-/// every page mapped user-accessible and the two stacks were allocated.
+/// keep their marker chains), prints `ELF_OK` only when the image parsed and
+/// every user page/stack mapping was verified. The PCB's static kernel stack
+/// is reserved by the scheduler rather than allocated from physical frames.
 /// `FATAL: elf:` + halt for a present but malformed module.
 pub(crate) fn boot_proof() {
     // M1: the user process is about to be watched on the panel.
@@ -203,10 +189,9 @@ pub(crate) fn boot_proof() {
     match load(raw) {
         Ok(process) => {
             serial_println!(
-                "elf: entry={:#x} user_stack={:#x} kernel_stack={:#x} bytes={}",
+                "elf: entry={:#x} user_stack={:#x} bytes={}",
                 process.entry,
                 process.user_stack_top,
-                process.kernel_stack_top,
                 raw.len()
             );
             serial_println!("ELF_OK"); // machine-checked by `cargo xtask smoke`
@@ -215,7 +200,6 @@ pub(crate) fn boot_proof() {
             let cr3 = process.space.root.start_phys();
             let entry = process.entry;
             let ustack = process.user_stack_top;
-            let kstack = process.kernel_stack_top;
             let pid = match crate::userland::sched::spawn_with_stack(entry, cr3, ustack) {
                 Some(pid) => pid,
                 None => {
@@ -223,9 +207,16 @@ pub(crate) fn boot_proof() {
                     crate::halt();
                 }
             };
-            // SAFETY: the frame was synthesized by spawn_with_stack on the
-            // process's own kernel stack; cr3/kstack come from the page
-            // table we just built. Interrupts are masked on the boot path.
+            let kstack = match crate::userland::sched::stack_top_for_pid(pid) {
+                Some(top) => top,
+                None => {
+                    serial_println!("FATAL: elf: no kernel stack for pid {pid}");
+                    crate::halt();
+                }
+            };
+            // SAFETY: the frame and RSP0 name the same scheduler-owned stack;
+            // cr3 comes from the page table we just built. Interrupts are
+            // masked on the boot path.
             serial_println!("USER_RUN_OK pid={pid} entry={entry:#x}");
             crate::logdisk::log(0xA6, b"PCB spawned");
             let frame = match crate::userland::sched::first_frame(pid) {

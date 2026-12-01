@@ -1,4 +1,4 @@
-/* User ELF layout for the hito-4 editor — byte-for-byte the hito-3 shell
+/* User ELF layout for the hito-6 process — byte-for-byte the hito-3 shell
  * contract (see user/shell/user.ld for the two rust-lld gotchas). */
 OUTPUT_FORMAT("elf64-x86-64")
 OUTPUT_ARCH(i386:x86-64)

@@ -429,6 +429,7 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
         }
     };
 
+    crate::userland::sched::check_stack_guards();
     CURRENT_FRAME.store(previous, Ordering::Relaxed);
     next.unwrap_or(frame)
 }

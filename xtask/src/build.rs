@@ -307,6 +307,63 @@ fn build_user_desktop(root: &Path) -> Option<PathBuf> {
     Some(elf)
 }
 
+/// Build the hito-6 parent/child executable in its own workspace and target
+/// directory. Reusing the desktop's strict ELF validator enforces the same
+/// seeded-static contract: exactly one writable, fully file-backed PT_LOAD
+/// and no non-empty NOBITS/.bss section for the U1 loader to trip over.
+fn build_user_git(root: &Path) -> Option<PathBuf> {
+    let manifest = root.join("user/git/Cargo.toml");
+    let target_dir = root.join("user/git/target");
+    let status = Command::new("cargo")
+        .args([
+            "build",
+            "--manifest-path",
+            &manifest.to_string_lossy(),
+            "--release",
+            "--target",
+            "x86_64-unknown-none",
+        ])
+        .env(
+            "RUSTFLAGS",
+            "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
+        )
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .current_dir(root)
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!("xtask user-git: cargo build failed with {status}");
+            return None;
+        }
+        Err(e) => {
+            eprintln!("xtask user-git: cannot run cargo: {e}");
+            return None;
+        }
+    }
+    let elf = target_dir.join("x86_64-unknown-none/release/user-git");
+    let bytes = match std::fs::read(&elf) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("xtask user-git: cannot read {}: {e}", elf.display());
+            return None;
+        }
+    };
+    if let Err(e) = super::desktop::validate_user_elf(&bytes) {
+        eprintln!("xtask user-git: invalid user ELF {}: {e}", elf.display());
+        return None;
+    }
+    if bytes.len() as u64 > HELLO_MODULE_CAP {
+        eprintln!(
+            "xtask user-git: ELF is {} B, above the {HELLO_MODULE_CAP} B module cap",
+            bytes.len()
+        );
+        return None;
+    }
+    println!("xtask user-git: built and validated {}", elf.display());
+    Some(elf)
+}
+
 /// Hito 5 counterpart of [`stage_hello_module`]: stage the `user-net` ELF
 /// as the `hello` multiboot module for the dedicated `smoke-user` ISO.
 /// Reuses the existing capture path in `kernel/src/userland/module.rs`, so
@@ -411,7 +468,17 @@ pub(crate) fn iso(root: &Path) -> bool {
 /// Dedicated ISO whose one GRUB entry is `reemplazo-desktop` and whose
 /// `hello` module is the actual standalone `user-desktop` ELF.
 pub(crate) fn iso_desktop(root: &Path) -> bool {
-    iso_inner_ex(root, false, false, false, false, true)
+    iso_inner_ex(root, false, false, false, false, true, false)
+}
+
+/// Hito 6: stage the actual `user-git` ELF in the loader's one `hello`
+/// slot. `Spawn("/GIT.ELF")` then reloads this same captured image into a
+/// second address space; no VFS launcher redesign or second module is needed.
+/// The existing direct ring-3 (`desktop` flag) lane registers the user network
+/// stack without running unrelated internet proofs; the staged image is still
+/// exclusively user-git, not user-desktop.
+pub(crate) fn iso_git(root: &Path) -> bool {
+    iso_inner_ex(root, false, false, false, false, false, true)
 }
 
 /// Hard cap on the `hello` module: the kernel's capture buffer is 4 MiB
@@ -503,7 +570,7 @@ pub(crate) fn iso_inner(
     demo: bool,
     shell: bool,
 ) -> bool {
-    iso_inner_ex(root, hwtest, user_mode, demo, shell, false)
+    iso_inner_ex(root, hwtest, user_mode, demo, shell, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,6 +581,7 @@ fn iso_inner_ex(
     demo: bool,
     shell: bool,
     desktop: bool,
+    git: bool,
 ) -> bool {
     if !build_kernel(root) {
         return false;
@@ -530,6 +598,14 @@ fn iso_inner_ex(
     }
     let desktop_elf = if desktop {
         match build_user_desktop(root) {
+            Some(elf) => Some(elf),
+            None => return false,
+        }
+    } else {
+        None
+    };
+    let git_elf = if git {
+        match build_user_git(root) {
             Some(elf) => Some(elf),
             None => return false,
         }
@@ -621,6 +697,39 @@ fn iso_inner_ex(
     // SHELL_OK (the module is captured before `memory::init`).
     if user_mode {
         stage_net_module(root, &iso_root, &boot_dir.join("grub.cfg"));
+    }
+    if let Some(elf) = git_elf {
+        if let Err(e) = std::fs::copy(&elf, iso_root.join("boot/hello.elf")) {
+            eprintln!("xtask user-git: cannot stage {}: {e}", elf.display());
+            return false;
+        }
+        let cfg_path = boot_dir.join("grub.cfg");
+        let cfg = match std::fs::read_to_string(&cfg_path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("xtask user-git: cannot read {}: {e}", cfg_path.display());
+                return false;
+            }
+        };
+        if let Err(e) = std::fs::write(iso_root.join("boot/desktop.flag"), b"desktop") {
+            eprintln!("xtask user-git: cannot write direct-user boot flag: {e}");
+            return false;
+        }
+        let cfg = cfg.replacen(
+            "    boot\n",
+            "    module2 /boot/hello.elf hello\n    module2 /boot/desktop.flag desktop\n    boot\n",
+            1,
+        );
+        if !cfg.contains("module2 /boot/hello.elf hello")
+            || !cfg.contains("module2 /boot/desktop.flag desktop")
+        {
+            eprintln!("xtask user-git: base grub.cfg has no boot insertion point");
+            return false;
+        }
+        if let Err(e) = std::fs::write(&cfg_path, cfg) {
+            eprintln!("xtask user-git: cannot write {}: {e}", cfg_path.display());
+            return false;
+        }
     }
     if let Some(elf) = desktop_elf {
         if let Err(e) = std::fs::copy(&elf, iso_root.join("boot/desktop.elf")) {

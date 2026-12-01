@@ -20,8 +20,9 @@
 
 use core::ffi::c_void;
 
-/// Hard cap on concurrent processes. Eight 4 KiB kernel stacks = 32 KiB of
-/// static RAM — deliberate on a 2.9 GB DDR2 target with a 5400 rpm disk.
+/// Hard cap on concurrent processes. Eight 16 KiB kernel stacks = 128 KiB of
+/// static RAM (plus 64 canary bytes each) — bounded deliberately for the
+/// 2.9 GB DDR2 target while leaving room for nested network/syscall frames.
 pub const MAX_PROCS: usize = 8;
 
 /// 16-byte-aligned `fxsave`/`fxrstor` image, stored per PCB.
@@ -35,9 +36,14 @@ pub const MAX_PROCS: usize = 8;
 #[derive(Clone, Copy)]
 pub struct FpuState(pub [u8; crate::idt::FXSAVE_SIZE]);
 
-/// Per-process kernel stack, used as `TSS.RSP0` on switch-in. 16-byte
-/// aligned by `sched::KernelStack`.
-pub const KERNEL_STACK_SIZE: usize = 4096;
+/// Usable bytes in each per-process kernel stack, used as `TSS.RSP0` on
+/// switch-in. This is the single sizing authority for the backing store,
+/// initial frames and every later scheduler/loader transition.
+///
+/// A 4 KiB allocation was measurably overrun by the ordinary syscall path;
+/// 16 KiB leaves headroom for the nested smoltcp plus 2 KiB receive-staging
+/// path without introducing an unbounded per-process allocation.
+pub const KERNEL_STACK_SIZE: usize = 16 * 1024;
 
 /// Open-file table size (reserved for the syscall milestone).
 pub const MAX_FDS: usize = 16;
