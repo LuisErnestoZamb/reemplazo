@@ -223,6 +223,14 @@ detection is pending with the filesystem milestone.
   documented exceptions — see `.opencode/skills/rust-os-dev/SKILL.md` and the
   evaluations in `docs/`.
 
+## Roadmap
+
+The living cross-system plan is [`docs/roadmap.md`](docs/roadmap.md). Completing the
+MacBook2,1 reference system remains the priority; q35, UEFI x86-64, and AArch64 are
+additive portability milestones, with SMP tracked as a separate later project. The
+roadmap records each port's boot/memory contracts, regression gates, and planned
+acceptance commands.
+
 ## Status
 
 Milestones landed so far (see `git log` for details):

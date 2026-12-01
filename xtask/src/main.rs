@@ -40,6 +40,7 @@ mod disk;
 mod git;
 mod log;
 mod mocks;
+mod production;
 mod qemu;
 
 use build::{build_kernel, build_user, check, iso, iso_inner};
@@ -166,6 +167,7 @@ fn main() {
         "user" => build_user(&root),
         "smoke-user" => smoke_user(&root),
         "smoke-git" => git::smoke_git(&root),
+        "smoke-production" => production::smoke_production(&root),
         "demo" => demo_qemu(&root),
         "shelltest" => shelltest(&root),
         "desktoptest" => desktop::desktoptest(&root),
@@ -181,7 +183,7 @@ fn main() {
         "logtest" => logtest(&root),
         _ => {
             eprintln!(
-                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|provisionlog|readlog|logtest>"
+                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-production|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|provisionlog|readlog|logtest>"
             );
             false
         }
