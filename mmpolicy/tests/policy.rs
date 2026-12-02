@@ -713,6 +713,25 @@ fn fixed_vmas_share_the_existing_vma_and_live_page_budgets() {
 }
 
 #[test]
+fn fixed_vma_insert_rejects_excess_live_pages_without_mutating_state() {
+    let mut vmas = set(64);
+    vmas.insert_fixed(
+        USER_BASE - MAX_MAPPING_BYTES,
+        MAX_MAPPING_BYTES,
+        RegionKind::Loader,
+    )
+    .expect("a full fixed mapping inserted");
+    assert_eq!(vmas.live_pages(), MAX_LIVE_PAGES);
+    let before = vmas;
+
+    assert_eq!(
+        vmas.insert_fixed(USER_END, PAGE_SIZE, RegionKind::Stack),
+        Err(Errno::NoMemory)
+    );
+    assert_eq!(vmas, before, "a refused fixed VMA must not mutate the set");
+}
+
+#[test]
 fn teardown_drains_only_anonymous_vmas_and_retains_fixed_ownership() {
     let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     let loader = USER_BASE;

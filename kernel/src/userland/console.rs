@@ -108,11 +108,11 @@ fn claim_or_check() -> i64 {
     }
 }
 
-/// Hito-1 bridge: publish the two VMAs the ELF loader actually maps when
-/// no scheduler has done `userptr::set_vm` yet. Without it the first user
-/// process cannot pass a buffer to *any* syscall (including `Write`). The
-/// real scheduler overwrites this on its first switch; the check is a
-/// single relaxed load, so the bridge disappears by itself then.
+/// Hito-1 compatibility bridge: `userptr::set_vm` no longer accepts this
+/// coarse envelope; it clears the validation state, so this call cannot grant
+/// access to anything. The scheduler publishes the real VMA list on every
+/// context switch, and `mmap`/`munmap` republish it after each commit. This
+/// bridge is therefore a fail-closed no-op, kept only for hito-1 compatibility.
 fn ensure_user_vm() {
     if userptr::vm() != userptr::Vm::NONE {
         return;
@@ -400,8 +400,10 @@ fn sys_vga_peek(x: u64, y: u64) -> i64 {
 /// Returns `None` for an unknown number so the caller can fall through to
 /// its own `ENOSYS` arm; `Some(result)` for every number owned here.
 pub fn dispatch_extra(nr: u64, args: [u64; 6]) -> Option<i64> {
-    // The hito-1 loader does not publish the process VMAs yet; do it here
-    // so a user buffer is usable from the very first syscall.
+    // The scheduler already publishes the process's real VMA list on every
+    // context switch, and `mmap`/`munmap` republish it after each commit, so
+    // a user buffer is usable from the very first syscall. This call is kept
+    // only as the hito-1 compatibility bridge; it can no longer grant access.
     ensure_user_vm();
     let ret = match nr {
         NR_READ => sys_read(args[0], args[1], args[2]),
