@@ -363,6 +363,43 @@ The per-mapping cap is the same 256 KiB (`mmpolicy/src/lib.rs:70`), so a single
 mapping can already consume the entire process budget, and the allocation
 window is only 1 MiB wide (`mmpolicy/src/lib.rs:75`).
 
+#### 6.2a The loader charge, measured
+
+The arithmetic above is not a projection; the baseline is measured on this
+repository's own artifact and the `std` side is measured on a host binary as a
+**proxy** (the authoritative ELF number belongs to stage S0, which is the first
+stage that can build one).
+
+**Baseline — the current core-only ring-3 binary.** `user/stdhello`'s ELF
+(`user/stdhello/target/x86_64-unknown-none/release/user-stdhello`, 26 712 B)
+has three `PT_LOAD` segments whose `p_memsz` values are `0x2baf`, `0x66e` and
+`0x138` — 13 141 B in total. The loader does **not** charge `p_memsz`: it
+charges the page-rounded extent of each segment
+(`kernel/src/userland/mm.rs:171-177`: `first = vaddr` rounded down to the page
+boundary, `last = segment_end` rounded up), so the charge is 3 pages
+(`0x8000001000..0x8000004000`) + 1 page (`0x8000004000..0x8000005000`) + 1 page
+(`0x8000005000..0x8000006000`) = **5 pages of 4 KiB**. The 16 KiB user stack
+charges 4 more (`kernel/src/userland/mm.rs:204-209`, `USER_STACK_SIZE` at
+`kernel/src/memory.rs:387`): **9 of the 64 live pages are spent before the heap
+receives anything**, leaving 55 pages (220 KiB) of headroom for the allocator.
+
+**Proxy — a trivial `std` program.** `rustc -O -C panic=abort` of
+`fn main(){ println!("hello"); }` on this host produces a binary whose
+`__TEXT` segment has `vmsize = 0x48000` (294 912 B = **72 pages**) and whose
+`__DATA` segment has `vmsize = 0x4000` (16 384 B = **4 pages**): **76 loaded
+pages of text plus data for a program that prints one line.** The stack adds 4
+more, so the loader and stack alone would charge 80 of the 64 permitted pages —
+the program cannot even be *loaded*, let alone allocate.
+
+This is a Mach-O host binary, not the ELF the port will produce, so it is a
+proxy and not the authoritative number; the Linux-shaped ELF will differ in
+detail and will be larger or smaller by a constant factor, not by an order of
+magnitude. The direction is what matters: **the loader charge grows from 5
+pages to roughly 76–80 pages, a ~15× increase that crosses the 64-page cap
+before a single heap byte is requested.** That is why §6.3's ordering
+constraint — raise the caps first, then land the allocator — is not a
+preference but a precondition.
+
 This is a policy change, not a syscall change, and it must land before the
 allocator does. The groundwork already flags the same ordering constraint:
 "UAL-2 must precede any workload that maps more than a few pages (256 KiB
