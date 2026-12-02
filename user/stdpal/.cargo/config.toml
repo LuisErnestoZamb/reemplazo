@@ -1,0 +1,20 @@
+[build]
+target = "targets/x86_64-reemplazo-user.json"
+
+[unstable]
+# Required by nightly-2026-11-20. Config (rather than only the CLI flag) also
+# reaches Cargo's build-std unit graph for the JSON target.
+json-target-spec = true
+
+# Repeat the target CPU and relocation choices at the rustc invocation level.
+# These flags also reach build-std's core/alloc; host feature detection is never
+# permitted for the Merom target.
+[target.x86_64-reemplazo-user]
+rustflags = [
+    "-C",
+    "target-cpu=x86-64",
+    "-C",
+    "relocation-model=static",
+    "-C",
+    "code-model=large",
+]
