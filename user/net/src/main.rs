@@ -14,8 +14,8 @@
 //!      loops, exactly like the hito-4 editor.
 //!
 //! The hito-3 console and hito-4 FS/editor proofs run first (see `legacy`)
-//! because the U1 loader has a single capture slot; the marker order in
-//! `smoke-user` is unchanged except for the new `USER_NET_OK`.
+//! because the U1 loader has a single capture slot. UAL-4b's shared-surface
+//! proof then emits `USER_SURFACE_OK` before this process's `USER_NET_OK`.
 
 #![no_std]
 #![no_main]
@@ -25,6 +25,7 @@ use userlib as sys;
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
 mod legacy;
+mod surface;
 
 const RESP_CAP: usize = 1024;
 const MAX_POLLS: u32 = 500_000;
@@ -91,6 +92,7 @@ fn write_u64(mut value: u64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
     legacy::prove();
+    surface::prove();
     net_proof();
     sys::exit(0)
 }

@@ -22,6 +22,10 @@
 //!   `mprotect` do not exist here.
 //! - The allocation window is bounded by [`MAX_WINDOW_SPAN`] above the
 //!   loader's highest mapping, and never reaches into the stack.
+//! - Shared surfaces are the deliberate exception to the anonymous size and
+//!   page caps: their VMAs share the slot list, but a separate surface-page
+//!   counter enforces [`MAX_SURFACE_PAGES_PER_PROCESS`] without changing
+//!   `live_pages` or the anonymous high-water mark.
 //!
 //! # Design notes
 //!
@@ -63,11 +67,27 @@ pub const MAX_LIVE_VMAS: usize = 16;
 /// Maximum number of pages in one mapping.
 pub const MAX_PAGES_PER_MAPPING: usize = 64;
 
-/// Maximum number of live pages across all of a process's mappings.
+/// Maximum number of live pages across all of a process's non-surface mappings.
+/// Surface frames use the independent budget below and never change this count.
 pub const MAX_LIVE_PAGES: usize = 64;
 
-/// Maximum number of *requested* bytes in one mapping.
+/// Maximum number of *requested* bytes in one anonymous mapping.
 pub const MAX_MAPPING_BYTES: u64 = MAX_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
+
+/// Maximum number of live surfaces owned by one process. The kernel registry
+/// enforces this at creation, including a surface that has not been mapped yet.
+pub const MAX_LIVE_SURFACES: usize = 2;
+
+/// Maximum pages in one surface. This is exactly 1280 × 800 × 4 bytes, the
+/// largest accepted pixel surface, rounded to whole frames.
+pub const MAX_SURFACE_PAGES_PER_MAPPING: usize = 1000;
+
+/// Maximum surface pages mapped by one process. Unlike [`MAX_LIVE_PAGES`],
+/// this budget is charged only by [`VmaSet::insert_surface`].
+pub const MAX_SURFACE_PAGES_PER_PROCESS: usize = 1024;
+
+/// Maximum mapped bytes in one surface.
+pub const MAX_SURFACE_MAPPING_BYTES: u64 = MAX_SURFACE_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
 
 /// Upper bound on the distance between the loader's highest mapping and the
 /// end of the allocation window. Addresses are never reused, so the window is
@@ -318,11 +338,14 @@ pub const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) 
 ///
 /// Loader and stack VMAs describe mappings owned by the ELF loader's address
 /// space teardown. Only anonymous VMAs belong to ALLOC_P0's frame drain.
+/// Surface VMAs are views of registry-owned frames: teardown clears their PTEs
+/// but never returns those frames to the anonymous allocator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionKind {
     Loader,
     Stack,
     Anonymous,
+    Surface,
 }
 
 /// One live mapping.
@@ -371,6 +394,11 @@ impl Region {
     /// Does this slot hold an ALLOC_P0 mapping that `munmap`/teardown may free?
     pub const fn is_anonymous(&self) -> bool {
         self.is_live() && matches!(self.kind, RegionKind::Anonymous)
+    }
+
+    /// Is this slot a view of a registry-owned shared surface?
+    pub const fn is_surface(&self) -> bool {
+        self.is_live() && matches!(self.kind, RegionKind::Surface)
     }
 }
 
@@ -511,6 +539,7 @@ pub struct VmaSet {
     next: u64,
     limit: u64,
     live_pages: usize,
+    surface_pages: usize,
     regions: [Region; MAX_LIVE_VMAS],
 }
 
@@ -523,6 +552,7 @@ impl VmaSet {
             next: window_start,
             limit,
             live_pages: 0,
+            surface_pages: 0,
             regions: [Region::EMPTY; MAX_LIVE_VMAS],
         }
     }
@@ -545,6 +575,13 @@ impl VmaSet {
     /// The number of live pages across all mappings.
     pub const fn live_pages(&self) -> usize {
         self.live_pages
+    }
+
+    /// The number of mapped surface pages, accounted separately from
+    /// [`Self::live_pages`]. Created-but-unmapped surfaces live only in the
+    /// kernel registry and therefore are not included here.
+    pub const fn surface_pages(&self) -> usize {
+        self.surface_pages
     }
 
     /// The live-page budget per process.
@@ -589,7 +626,7 @@ impl VmaSet {
         mapped_len: u64,
         kind: RegionKind,
     ) -> Result<Region, Errno> {
-        if matches!(kind, RegionKind::Anonymous)
+        if matches!(kind, RegionKind::Anonymous | RegionKind::Surface)
             || mapped_len == 0
             || mapped_len > MAX_MAPPING_BYTES
             || !base.is_multiple_of(PAGE_SIZE)
@@ -626,6 +663,84 @@ impl VmaSet {
         };
         *slot = region;
         self.live_pages = new_live_pages;
+        Ok(region)
+    }
+
+    /// Insert one shared-surface view into the unified list.
+    ///
+    /// Surface extents are page-aligned, bounded by
+    /// [`MAX_SURFACE_PAGES_PER_MAPPING`], and may not overlap either a live VMA
+    /// or the anonymous allocation window. They consume one of the shared VMA
+    /// slots but charge only the independent per-process surface-page budget:
+    /// [`Self::live_pages`] and the anonymous high-water mark do not move.
+    /// Failure is atomic, including overlap and budget failures.
+    pub fn insert_surface(&mut self, base: u64, mapped_len: u64) -> Result<Region, Errno> {
+        if mapped_len == 0
+            || mapped_len > MAX_SURFACE_MAPPING_BYTES
+            || !base.is_multiple_of(PAGE_SIZE)
+            || !mapped_len.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(Errno::Fault);
+        }
+        let pages = usize::try_from(mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
+        let end = base.checked_add(mapped_len).ok_or(Errno::Fault)?;
+        if ranges_overlap(base, end, self.window_start, self.limit) {
+            return Err(Errno::Fault);
+        }
+        for existing in self.regions.iter().filter(|region| region.is_live()) {
+            let existing_end = existing
+                .base
+                .checked_add(existing.mapped_len)
+                .ok_or(Errno::Fault)?;
+            if ranges_overlap(base, end, existing.base, existing_end) {
+                return Err(Errno::Fault);
+            }
+        }
+        let new_surface_pages = self
+            .surface_pages
+            .checked_add(pages)
+            .ok_or(Errno::NoMemory)?;
+        if new_surface_pages > MAX_SURFACE_PAGES_PER_PROCESS {
+            return Err(Errno::NoMemory);
+        }
+        let Some(slot) = self.regions.iter_mut().find(|region| !region.is_live()) else {
+            return Err(Errno::NoMemory);
+        };
+        let region = Region {
+            base,
+            requested_len: mapped_len,
+            mapped_len,
+            kind: RegionKind::Surface,
+        };
+        *slot = region;
+        self.surface_pages = new_surface_pages;
+        Ok(region)
+    }
+
+    /// Release exactly one mapped surface view by base and mapped length.
+    ///
+    /// This removes only the VMA and its surface-page charge. The caller owns
+    /// the backing frames and must clear the captured PTEs before freeing them.
+    /// A wrong base/length is [`Errno::Invalid`]; corrupt bookkeeping is
+    /// [`Errno::Fault`]. Every refusal leaves the set unchanged.
+    pub fn release_surface(&mut self, base: u64, mapped_len: u64) -> Result<Region, Errno> {
+        let Some(index) = self.regions.iter().position(|region| {
+            region.is_surface() && region.base == base && region.mapped_len == mapped_len
+        }) else {
+            return Err(Errno::Invalid);
+        };
+        let region = self.regions[index];
+        if !region.mapped_len.is_multiple_of(PAGE_SIZE) {
+            return Err(Errno::Fault);
+        }
+        let pages = usize::try_from(region.mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
+        region
+            .base
+            .checked_add(region.mapped_len)
+            .ok_or(Errno::Fault)?;
+        let new_surface_pages = self.surface_pages.checked_sub(pages).ok_or(Errno::Fault)?;
+        self.regions[index] = Region::EMPTY;
+        self.surface_pages = new_surface_pages;
         Ok(region)
     }
 
@@ -805,13 +920,15 @@ impl VmaSet {
     /// Pop the next anonymous mapping for a whole-set teardown (process exit).
     ///
     /// Anonymous mappings come out in slot order, one per call, and each is
-    /// removed from the bookkeeping as it is returned. Loader and stack VMAs
-    /// are skipped: their frames belong to the loader teardown, not ALLOC_P0.
-    /// Once `Ok(None)` is seen no anonymous mapping remains; fixed VMAs and
-    /// their pages stay accounted until the kernel discards the dead set. A
-    /// mapping that was popped is never returned twice, and a drain that stops
-    /// early can resume later. Like [`Self::release`], the high-water mark does
-    /// not move.
+    /// removed from the bookkeeping as it is returned. Loader, stack, and
+    /// surface VMAs are skipped: loader frames belong to the loader teardown,
+    /// while surface frames belong to their registry, not ALLOC_P0. The kernel
+    /// releases surface views separately so it can clear PTEs without freeing
+    /// registry-owned frames. Once `Ok(None)` is seen no anonymous mapping
+    /// remains; fixed and surface VMAs stay accounted until the kernel discards
+    /// the dead set. A mapping that was popped is never returned twice, and a
+    /// drain that stops early can resume later. Like [`Self::release`], the
+    /// high-water mark does not move.
     ///
     /// Bookkeeping that does not add up — a live mapping whose size is not a
     /// whole number of pages, an address that overflows, or a live mapping

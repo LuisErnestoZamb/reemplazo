@@ -18,6 +18,7 @@
 pub mod console;
 pub mod elf;
 pub mod fs;
+pub mod gfx_surface;
 pub mod ipc;
 pub mod load;
 pub mod log;

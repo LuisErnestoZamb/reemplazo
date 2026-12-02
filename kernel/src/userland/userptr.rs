@@ -8,8 +8,8 @@
 //!    blueprint's `0x0000_0080_0000_0000` split — *not* the older `0x40…`
 //!    value),
 //! 2. the current process's real VMA list (every loader `PT_LOAD` extent, the
-//!    stack, and every live `mmap`) published by the allocator on every
-//!    scheduler context switch and after every mapping commit,
+//!    stack, every live `mmap`, and every mapped shared surface) published by
+//!    the allocator on every scheduler context switch and after every commit,
 //! 3. a hard 64 KiB per-call cap (bounded work, no unbounded copy loops),
 //! 4. **every covered page** in the current CR3 hierarchy: PRESENT+USER for
 //!    reads, and PRESENT+USER+R/W at every level for writes.
@@ -194,6 +194,9 @@ pub fn vm() -> Vm {
                 };
                 summary.stack_end = summary.stack_end.max(end);
             }
+            // A surface is a separate VA band, not part of the legacy brk or
+            // stack summary. Validation still sees it in the real VMA list.
+            RegionKind::Surface => {}
         }
     }
     summary
@@ -226,8 +229,10 @@ fn validate_access(ptr: u64, len: usize, access: Access) -> Result<(), i64> {
     // The VMA check, page walk, and subsequent dereference are one IF=0 span:
     // syscall vector 128 uses an interrupt gate (`USER_INTERRUPT_GATE = 0xEE`),
     // and userland is launched with interrupts disabled, so no preemption can
-    // invalidate the containment result. Revisit this ordering if the gate ever
-    // becomes a trap gate (0xFF), which would allow an interrupt before use.
+    // invalidate the containment result. Revisit this ordering if userland is
+    // ever launched with interrupts enabled (RFLAGS.IF=1): the interrupt gate
+    // masks IF on entry, but a trap gate would not, and an interrupt landing
+    // between the containment check and the dereference could unmap the range.
     if !published_contains(ptr, end) {
         return Err(EFAULT);
     }

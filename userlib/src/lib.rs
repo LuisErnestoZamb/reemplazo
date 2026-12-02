@@ -54,6 +54,12 @@ pub const NR_LOG_READ: u64 = 29;
 // Linux mmap: the kernel chooses the address and mappings are always RW.
 pub const NR_MMAP: u64 = 31;
 pub const NR_MUNMAP: u64 = 32;
+// UAL-4b — kernel-owned shared pixel surfaces (mirrors
+// kernel/src/userland/gfx_surface.rs).
+pub const NR_GFX_SURFACE_CREATE: u64 = 33;
+pub const NR_GFX_SURFACE_MAP: u64 = 34;
+pub const NR_GFX_SURFACE_READ: u64 = 35;
+pub const NR_GFX_SURFACE_UNMAP: u64 = 36;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -117,7 +123,16 @@ pub fn write_str(s: &str) -> i64 {
 /// or a negative errno. The kernel refuses non-UTF-8 payloads today.
 #[inline]
 pub fn write(fd: u64, bytes: &[u8]) -> i64 {
-    arch::syscall3(NR_WRITE, fd, bytes.as_ptr() as u64, bytes.len() as u64)
+    write_raw(fd, bytes.as_ptr(), bytes.len())
+}
+
+/// Raw-address form of [`write`]. The pointer is passed as an integer and is
+/// never dereferenced by userlib; the kernel validates the complete range and
+/// returns an errno for a stale or unmapped address. This is useful for proving
+/// fail-closed pointer handling without constructing an invalid Rust slice.
+#[inline]
+pub fn write_raw(fd: u64, buf: *const u8, len: usize) -> i64 {
+    arch::syscall3(NR_WRITE, fd, buf as u64, len as u64)
 }
 
 /// Terminate the current process. The kernel hook never returns; if no
@@ -453,6 +468,45 @@ pub fn munmap(ptr: core::ptr::NonNull<u8>, len: usize) -> i64 {
     arch::syscall2(NR_MUNMAP, ptr.as_ptr() as u64, len as u64)
 }
 
+// --- UAL-4b: shared pixel surfaces ----------------------------------------
+
+/// Create a kernel-owned, zero-filled 32-bpp surface. The handle is opaque and
+/// generation-checked; a negative result is [`EINVAL`] (bad dimensions),
+/// [`ENOMEM`] (surface budget or frames exhausted), or [`EPERM`] (PID0).
+#[inline]
+pub fn gfx_surface_create(width: u64, height: u64) -> i64 {
+    arch::syscall2(NR_GFX_SURFACE_CREATE, width, height)
+}
+
+/// Map a created surface into a kernel-chosen, page-aligned user VA. Ring 3
+/// writes pixels at that address with ordinary stores. A negative result is an
+/// errno; a stale handle or an already mapped surface is [`EINVAL`].
+#[inline]
+pub fn gfx_surface_map(handle: i64) -> i64 {
+    arch::syscall1(NR_GFX_SURFACE_MAP, handle as u64)
+}
+
+/// Sample up to 64 KiB from a surface's physical frames into `buf`. `offset`
+/// is relative to the first pixel, not the page-rounded mapping. Returns the
+/// byte count or a negative errno.
+#[inline]
+pub fn gfx_surface_read(handle: i64, offset: u64, buf: &mut [u8]) -> i64 {
+    arch::syscall4(
+        NR_GFX_SURFACE_READ,
+        handle as u64,
+        offset,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
+}
+
+/// Unmap and destroy a mapped surface. Its handle and VA are both retired;
+/// later use is [`EINVAL`]. Returns `0` on success or a negative errno.
+#[inline]
+pub fn gfx_surface_unmap(handle: i64) -> i64 {
+    arch::syscall1(NR_GFX_SURFACE_UNMAP, handle as u64)
+}
+
 // --- Hito 6: processes and IPC (kernel spawn.rs / ipc.rs) -----------------
 
 /// `WNOHANG` flag for [`waitpid`]: answer `0` instead of [`EBUSY`] while
@@ -611,11 +665,12 @@ mod arch {
         unsafe { raw(nr, a1, a2, a3, 0, 0, 0) }
     }
 
-    /// Invoke a syscall with four arguments (hito 3: `vga_put_cell`).
+    /// Invoke a syscall with four arguments (VGA cells, DNS, spawn, surface read).
     #[inline(always)]
     pub fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
-        // SAFETY: all four are bounded integers; the kernel checks the
-        // coordinates and the cell bytes before any hardware write.
+        // SAFETY: arguments are integers or raw user-buffer addresses; the
+        // selected kernel handler validates their meaning and every pointer.
+        // The fourth argument is r10, never rcx (which int 0x80 clobbers).
         unsafe { raw(nr, a1, a2, a3, a4, 0, 0) }
     }
 

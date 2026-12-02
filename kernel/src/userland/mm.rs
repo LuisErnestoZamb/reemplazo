@@ -17,16 +17,19 @@
 //!
 //! On termination (`sched::exit`, `exit_current`, `on_user_fault`) the
 //! scheduler drains a dying process's live mappings through `teardown_pid`,
-//! freeing every mmap data frame exactly once. The empty parent page-table
-//! frames are deliberately left allocated: they are shared with the loader's
-//! mapping hierarchy. Every parent created here is nevertheless recorded in
+//! freeing every mmap data frame exactly once. Surface views receive the same
+//! PTE clear/invalidation, but their registry-owned frames are not freed here;
+//! the registry releases them after the owner is visibly dead. The empty parent
+//! page-table frames are deliberately left allocated: they are shared with the
+//! loader's mapping hierarchy. Every parent created here is nevertheless recorded in
 //! a bounded per-PID inventory, retained in the tombstone so a future full
 //! address-space teardown can reclaim it without guessing ownership.
 
 use core::cell::UnsafeCell;
 
 use mmpolicy::{
-    Errno, MAX_PAGES_PER_MAPPING, MappingRequest, PAGE_SIZE, RegionKind, UnmapRequest, VmaSet,
+    Errno, MAX_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_MAPPING, MappingRequest, PAGE_SIZE,
+    RegionKind, UnmapRequest, VmaSet,
 };
 
 use crate::memory::{self, FRAME_SIZE, Frame, USER_BASE, USER_END, USER_PAGE_RW};
@@ -94,6 +97,9 @@ struct ProcessMm {
     /// The pure allocation policy: high-water address, live-page count, and
     /// the VMA array live in `mmpolicy` so the rules are host-testable.
     vmas: VmaSet,
+    /// First unused VA in the dedicated surface band. This is independent of
+    /// the anonymous high-water mark and also never moves backwards.
+    surface_next: u64,
 }
 
 impl ProcessMm {
@@ -104,6 +110,7 @@ impl ProcessMm {
         table_frames: [0; MAX_TABLE_FRAMES_PER_PROCESS],
         table_count: 0,
         vmas: VmaSet::new(0, 0),
+        surface_next: 0,
     };
 
     /// Allocate and record a parent before it can be linked into the live
@@ -215,6 +222,7 @@ impl ProcessMm {
             table_frames: self.table_frames,
             table_count: self.table_count,
             vmas,
+            surface_next: window.limit(),
         };
         Ok(())
     }
@@ -229,6 +237,19 @@ struct MmState(UnsafeCell<[ProcessMm; MAX_PROCS]>);
 unsafe impl Sync for MmState {}
 
 static STATE: MmState = MmState(UnsafeCell::new([ProcessMm::EMPTY; MAX_PROCS]));
+
+/// PTE capture storage for one surface operation. A full 1280×800 surface has
+/// 1000 pages, far beyond ALLOC_P0's 64-page arrays and too large for the
+/// 16 KiB kernel stack. Keeping it static makes capture-then-commit possible
+/// without changing the anonymous mapping's bounded arrays.
+struct SurfacePtes(UnsafeCell<[u64; MAX_SURFACE_PAGES_PER_MAPPING]>);
+
+// SAFETY: SurfacePtes is accessed only inside an mm::IrqGuard critical section,
+// on the single boot core. Map, unmap, and teardown never overlap while IF=0,
+// and no reference to the array escapes that section.
+unsafe impl Sync for SurfacePtes {}
+
+static SURFACE_PTES: SurfacePtes = SurfacePtes(UnsafeCell::new([0; MAX_SURFACE_PAGES_PER_MAPPING]));
 
 /// Save IF and mask interrupts, restoring the previous state on drop.
 struct IrqGuard {
@@ -399,6 +420,21 @@ fn rollback_committed(
         }
     }
     free_frames(frames);
+}
+
+/// Roll back surface PTEs without touching their frames. The registry retains
+/// frame ownership on every mapping failure, exactly as it does after unmap.
+fn rollback_surface_committed(start: u64, committed: usize, ptes: &[u64]) {
+    for (index, pte) in ptes.iter().copied().take(committed).enumerate() {
+        if pte != 0 {
+            write_entry_phys(pte, 0);
+        }
+        if let Some(delta) = (index as u64).checked_mul(FRAME_SIZE)
+            && let Some(page) = start.checked_add(delta)
+        {
+            invalidate(page);
+        }
+    }
 }
 
 /// Publish `pid`'s one real VMA list for pointer validation.
@@ -670,6 +706,238 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
     })
 }
 
+/// Map registry-owned surface frames into `pid`'s dedicated, no-reuse VA band.
+///
+/// The caller retains frame ownership throughout. Every PTE is prepared before
+/// the first one is committed, every committed leaf is read back against the
+/// exact physical frame, and every failure clears only the PTEs committed by
+/// this call. No surface frame is ever freed here.
+pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, i64> {
+    if pid == 0 {
+        return Err(super::EPERM);
+    }
+    if frames.is_empty() || frames.len() > MAX_SURFACE_PAGES_PER_MAPPING {
+        return Err(super::EINVAL);
+    }
+    let pages = frames.len();
+    let mapped_len = (pages as u64)
+        .checked_mul(FRAME_SIZE)
+        .ok_or(super::EINVAL)?;
+    // Validate every registry frame before touching a page table. Frame handles
+    // also prove the physical address is below the 4 GiB identity-map ceiling.
+    for phys in frames {
+        if *phys == 0 || Frame::from_phys(*phys).is_none() {
+            return Err(super::EINVAL);
+        }
+    }
+
+    let irq = IrqGuard::new();
+    let Some(root) = current_root() else {
+        return Err(EFAULT);
+    };
+    let Some(layout) = sched::current_bounds() else {
+        return Err(EFAULT);
+    };
+    irq.with_state(|state| {
+        let Some(mm) = usize::try_from(pid)
+            .ok()
+            .and_then(|index| state.get_mut(index))
+        else {
+            return Err(super::EPERM);
+        };
+        mm.initialize(root, layout)?;
+
+        let start = mm.surface_next;
+        let band_end = layout.stack_base.min(USER_END);
+        if start < mm.vmas.limit()
+            || band_end < mm.vmas.limit()
+            || !start.is_multiple_of(FRAME_SIZE)
+        {
+            return Err(EFAULT);
+        }
+        let end = start.checked_add(mapped_len).ok_or(ENOMEM)?;
+        if start > band_end || end > band_end {
+            return Err(ENOMEM);
+        }
+
+        // Run the pure policy against a snapshot first. The real set cannot
+        // change under this IF=0 span, so the later insertion must succeed;
+        // should that invariant ever break, the PTE rollback below is exact.
+        let mut policy_check = mm.vmas;
+        policy_check
+            .insert_surface(start, mapped_len)
+            .map_err(|errno| errno.code())?;
+
+        // Never replace a loader, stack, anonymous, or earlier surface leaf.
+        let mut page = start;
+        while page < end {
+            if walk_current_leaf(root, page, false).is_some() {
+                return Err(EFAULT);
+            }
+            page = page.checked_add(FRAME_SIZE).ok_or(EFAULT)?;
+        }
+
+        // SAFETY: this closure runs under IrqGuard on the single boot core, so
+        // no other map/unmap/teardown can borrow SURFACE_PTES. The reference
+        // stays inside this closure and frames.len() is at most the array cap.
+        let ptes = unsafe { &mut *SURFACE_PTES.0.get() };
+        ptes.fill(0);
+
+        // Prepare all 1..=1000 leaf addresses before committing any of them.
+        // New empty parents remain inventoried on failure; no data frame is
+        // allocated or freed by this surface mapping path.
+        for (index, slot) in ptes.iter_mut().take(pages).enumerate() {
+            let page = (index as u64)
+                .checked_mul(FRAME_SIZE)
+                .and_then(|delta| start.checked_add(delta))
+                .ok_or(EFAULT)?;
+            match mm.prepare_current_leaf(root, page) {
+                Ok(address) if address != 0 => *slot = address,
+                Ok(_) | Err(PrepareError::InvalidTables | PrepareError::AlreadyMapped) => {
+                    return Err(EFAULT);
+                }
+                Err(PrepareError::NoFrames | PrepareError::TableLimit) => {
+                    return Err(ENOMEM);
+                }
+            }
+        }
+
+        // Commit and invalidate each new translation. All arithmetic and frame
+        // handles were validated above; the rollback is defensive fail-closed
+        // handling for a violated internal invariant, never a user-triggered
+        // partial mapping.
+        for (index, slot) in ptes.iter().copied().take(pages).enumerate() {
+            let Some(frame) = frames.get(index).and_then(|phys| Frame::from_phys(*phys)) else {
+                rollback_surface_committed(start, index, ptes);
+                return Err(EFAULT);
+            };
+            if slot == 0 {
+                rollback_surface_committed(start, index, ptes);
+                return Err(EFAULT);
+            }
+            write_entry_phys(slot, frame.start_phys() | LEAF_FLAGS);
+            let Some(page) = (index as u64)
+                .checked_mul(FRAME_SIZE)
+                .and_then(|delta| start.checked_add(delta))
+            else {
+                rollback_surface_committed(start, index + 1, ptes);
+                return Err(EFAULT);
+            };
+            invalidate(page);
+        }
+
+        // Prove every effective mapping names the exact registry frame and is
+        // writable by ring 3 before publishing its VMA.
+        for (index, expected) in frames.iter().copied().enumerate() {
+            let Some(page) = (index as u64)
+                .checked_mul(FRAME_SIZE)
+                .and_then(|delta| start.checked_add(delta))
+            else {
+                rollback_surface_committed(start, pages, ptes);
+                return Err(EFAULT);
+            };
+            let valid = Frame::from_phys(expected).is_some_and(|expected| {
+                walk_current_leaf(root, page, true).is_some_and(|(actual, _)| actual == expected)
+            }) && memory::current_user_page_flags(page)
+                .is_some_and(|flags| flags & USER_PAGE_RW != 0);
+            if !valid {
+                rollback_surface_committed(start, pages, ptes);
+                return Err(EFAULT);
+            }
+        }
+
+        if let Err(errno) = mm.vmas.insert_surface(start, mapped_len) {
+            rollback_surface_committed(start, pages, ptes);
+            return Err(errno.code());
+        }
+        mm.surface_next = end;
+        mm.publish();
+        Ok(start)
+    })
+}
+
+/// Remove one surface view after proving every PTE still names the exact
+/// registry frame. The captured PTEs are cleared and invalidated, but the
+/// frames are deliberately not freed: `gfx_surface` frees them after this
+/// success, while the lazy dead-owner prune frees them after process teardown.
+pub(in crate::userland) fn unmap_surface(pid: u32, base: u64, frames: &[u64]) -> Result<(), i64> {
+    if pid == 0 {
+        return Err(super::EPERM);
+    }
+    if frames.is_empty() || frames.len() > MAX_SURFACE_PAGES_PER_MAPPING {
+        return Err(super::EINVAL);
+    }
+    let pages = frames.len();
+    let mapped_len = (pages as u64)
+        .checked_mul(FRAME_SIZE)
+        .ok_or(super::EINVAL)?;
+    let irq = IrqGuard::new();
+    let Some(root) = current_root() else {
+        return Err(super::EINVAL);
+    };
+    irq.with_state(|state| {
+        let Some(mm) = usize::try_from(pid)
+            .ok()
+            .and_then(|index| state.get_mut(index))
+        else {
+            return Err(super::EPERM);
+        };
+        if !mm.initialized || mm.root_phys != root.start_phys() {
+            return Err(super::EINVAL);
+        }
+        if !mm.vmas.regions().iter().any(|region| {
+            region.is_surface() && region.base() == base && region.mapped_len() == mapped_len
+        }) {
+            return Err(super::EINVAL);
+        }
+
+        // SAFETY: the same single-core IF=0 exclusion as map_surface applies;
+        // this mutable capture cannot alias another surface operation.
+        let ptes = unsafe { &mut *SURFACE_PTES.0.get() };
+        ptes.fill(0);
+        for (index, slot) in ptes.iter_mut().take(pages).enumerate() {
+            let Some(page) = (index as u64)
+                .checked_mul(FRAME_SIZE)
+                .and_then(|delta| base.checked_add(delta))
+            else {
+                return Err(super::EINVAL);
+            };
+            let Some(expected) = frames
+                .get(index)
+                .filter(|phys| **phys != 0)
+                .and_then(|phys| Frame::from_phys(*phys))
+            else {
+                return Err(super::EINVAL);
+            };
+            let Some((actual, pte)) = walk_current_leaf(root, page, true) else {
+                return Err(super::EINVAL);
+            };
+            if actual != expected {
+                return Err(super::EINVAL);
+            }
+            *slot = pte;
+        }
+
+        // Nothing below can discover a new error: all pages and exact frames
+        // were captured above. Remove the validator's VMA first, then clear
+        // only the captured PTEs. Frame release belongs to the registry.
+        mm.vmas
+            .release_surface(base, mapped_len)
+            .map_err(|_| super::EINVAL)?;
+        for (index, pte) in ptes.iter().copied().take(pages).enumerate() {
+            write_entry_phys(pte, 0);
+            if let Some(page) = (index as u64)
+                .checked_mul(FRAME_SIZE)
+                .and_then(|delta| base.checked_add(delta))
+            {
+                invalidate(page);
+            }
+        }
+        mm.publish();
+        Ok(())
+    })
+}
+
 /// Release every live mmap frame owned by `pid` and reset its live mm state.
 /// The separate parent-table inventory is retained in the PID's tombstone.
 ///
@@ -807,6 +1075,63 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
                 }
                 memory::free(*frame);
                 freed += 1;
+            }
+            if !popped {
+                break;
+            }
+        }
+
+        // Surface views need the same capture/pop/clear discipline, but their
+        // frames are registry-owned. In particular, this loop must never call
+        // memory::free: the dead-owner lazy prune in gfx_surface does that once
+        // after the process is visibly Exited. Clearing these PTEs first is what
+        // makes that later frame release safe under an arbitrary future CR3.
+        while let Some(region) = mm
+            .vmas
+            .regions()
+            .iter()
+            .copied()
+            .find(|region| region.is_surface())
+        {
+            let pages = usize::try_from(region.mapped_len() / FRAME_SIZE).unwrap_or(0);
+            if pages == 0 || pages > MAX_SURFACE_PAGES_PER_MAPPING {
+                break;
+            }
+            // SAFETY: teardown holds this module's IrqGuard, excluding every
+            // other borrower of SURFACE_PTES on the single boot core. The
+            // reference remains scoped to this surface iteration.
+            let ptes = unsafe { &mut *SURFACE_PTES.0.get() };
+            let mut captured = 0usize;
+            let mut page = region.base();
+            while captured < pages {
+                let Some((_, pte)) = walk_current_leaf(root, page, true) else {
+                    break;
+                };
+                let Some(slot) = ptes.get_mut(captured) else {
+                    break;
+                };
+                *slot = pte;
+                captured += 1;
+                let Some(next) = page.checked_add(FRAME_SIZE) else {
+                    break;
+                };
+                page = next;
+            }
+
+            let popped = matches!(
+                mm.vmas.release_surface(region.base(), region.mapped_len()),
+                Ok(released) if released.base() == region.base()
+            );
+            for (index, pte) in ptes.iter().copied().take(captured).enumerate() {
+                write_entry_phys(pte, 0);
+                if cr3_is_current
+                    && let Some(page) = (index as u64)
+                        .checked_mul(FRAME_SIZE)
+                        .and_then(|delta| region.base().checked_add(delta))
+                {
+                    invalidate(page);
+                }
+                // No memory::free here: only the registry owns surface frames.
             }
             if !popped {
                 break;
