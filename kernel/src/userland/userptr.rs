@@ -223,6 +223,11 @@ fn validate_access(ptr: u64, len: usize, access: Access) -> Result<(), i64> {
     if ptr < lo || end > hi {
         return Err(EFAULT);
     }
+    // The VMA check, page walk, and subsequent dereference are one IF=0 span:
+    // syscall vector 128 uses an interrupt gate (`USER_INTERRUPT_GATE = 0xEE`),
+    // and userland is launched with interrupts disabled, so no preemption can
+    // invalidate the containment result. Revisit this ordering if the gate ever
+    // becomes a trap gate (0xFF), which would allow an interrupt before use.
     if !published_contains(ptr, end) {
         return Err(EFAULT);
     }
