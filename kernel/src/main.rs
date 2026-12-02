@@ -1,12 +1,14 @@
 //! Kernel entry point after the 32→64-bit trampoline in `entry.S`.
 //!
 //! Flow: init COM1 → validate Multiboot2 magic → range-check + load the
-//! boot information → carve/init the kernel heap and prove it (`ALLOC_OK`) →
-//! arm interrupts (IDT, PIC remap, PIT) → prove exception and timer
-//! paths → park the CPU. All user/hardware-provided data is
-//! treated as untrusted: range-checked against the identity map
-//! (the `mbi` crate), parsed by the `multiboot2` crate,
-//! `Result`-propagated, no `unwrap`.
+//! boot information through the neutral [`bootinfo`] boundary → reserve every
+//! boot-owned range and init the frame allocator (`MEM_OK`) → carve/init the
+//! kernel heap and prove it (`ALLOC_OK`) → arm interrupts (IDT, PIC remap,
+//! PIT) → prove exception and timer paths → park the CPU. All
+//! user/hardware-provided data is treated as untrusted: range-checked against
+//! the identity map (the `mbi` crate), parsed by the `multiboot2` crate in
+//! **one** adapter (`bootinfo::multiboot2`), `Result`-propagated, no `unwrap`.
+//! Everything below that adapter consumes the neutral `BootInfo`.
 
 #![no_std]
 #![no_main]
@@ -23,6 +25,7 @@ mod ahci;
 mod apps;
 mod ata;
 mod ata_pci;
+mod bootinfo;
 mod e1000;
 mod entropy;
 mod fs;
@@ -69,10 +72,8 @@ mod fb;
 mod netlog;
 mod netstack;
 
+use bootinfo::{BootInfo, FramebufferKind, ModuleKind};
 use core::panic::PanicInfo;
-use multiboot2::{
-    BootInformation, BootInformationHeader, FramebufferType, LoadError, MemoryAreaType,
-};
 
 core::arch::global_asm!(include_str!("entry.S"), options(att_syntax));
 
@@ -83,70 +84,64 @@ core::arch::global_asm!(include_str!("entry.S"), options(att_syntax));
 const SSHD_MODULE_CAP: usize = 128;
 static mut SSHD_MODULE: [u8; SSHD_MODULE_CAP] = [0; SSHD_MODULE_CAP];
 
-fn capture_sshd_module(info: &BootInformation) -> Option<usize> {
-    for tag in info.module_tags() {
-        let Ok(name) = tag.cmdline() else {
-            continue;
-        };
-        if name != "sshd" {
-            continue;
-        }
-        let Ok(len) = mbi::check_module(tag.start_address(), tag.end_address(), SSHD_MODULE_CAP)
-        else {
-            serial_println!("FATAL: mbi: sshd module range refused");
-            halt();
-        };
-        // SAFETY: `check_module` proved start != 0, end > start and
-        // len <= the destination's length; both addresses are inside
-        // the identity map; the destination is this module's
-        // single-use static and interrupts are off here.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                tag.start_address() as *const u8,
-                core::ptr::addr_of_mut!(SSHD_MODULE) as *mut u8,
-                len,
-            )
-        };
-        return Some(len);
+fn capture_sshd_module(info: &BootInfo) -> Option<usize> {
+    let module = info.modules.find(ModuleKind::Sshd)?;
+    let Some((start, end)) = module.loader_bounds() else {
+        serial_println!("FATAL: mbi: sshd module range outside the 32-bit loader ABI");
+        halt();
+    };
+    let Ok(len) = mbi::check_module(start, end, SSHD_MODULE_CAP) else {
+        serial_println!("FATAL: mbi: sshd module range refused");
+        halt();
+    };
+    let dst = core::ptr::addr_of_mut!(SSHD_MODULE) as *mut u8;
+    if let Err(e) = mbi::check_copy(u64::from(start), dst as u64, len as u64) {
+        serial_println!("FATAL: mbi: sshd module copy refused: {:?}", e);
+        halt();
     }
-    None
+    // SAFETY: `check_module` proved start != 0, end > start and
+    // len <= the destination's length; both addresses are inside
+    // the identity map. `check_copy` proved the source and destination
+    // ranges disjoint and overflow-free. The destination is this module's
+    // single-use static and interrupts are off here.
+    unsafe { core::ptr::copy_nonoverlapping(start as *const u8, dst, len) };
+    Some(len)
 }
 
 /// True when GRUB passed a `demo` module: a hardware demo mode that
 /// skips the slirp-only network proofs (their mocks live at 10.0.2.2
 /// and do not exist on the real LAN) and runs the userland + shell
 /// directly. Intended for Option/C / GRUB demos, never for CI.
-fn demo_mode(info: &BootInformation) -> bool {
-    info.module_tags().any(|tag| tag.cmdline() == Ok("demo"))
+fn demo_mode(info: &BootInfo) -> bool {
+    info.modules.contains(ModuleKind::Demo)
 }
 
 /// True when GRUB passed a `desktop` module: enter the staged ring-3
 /// four-tab desktop directly, with the slirp network ABI registered first.
-fn desktop_mode(info: &BootInformation) -> bool {
-    info.module_tags().any(|tag| tag.cmdline() == Ok("desktop"))
+fn desktop_mode(info: &BootInfo) -> bool {
+    info.modules.contains(ModuleKind::Desktop)
 }
 
 /// True when GRUB passed a `shell` module: an unattended interactive
 /// bring-up mode. Unlike `demo`, it does **not** hand the CPU to a user
 /// ELF, so the prompt stays usable and the built-in keyboard can be
 /// exercised on real hardware.
-fn shell_mode(info: &BootInformation) -> bool {
-    info.module_tags().any(|tag| tag.cmdline() == Ok("shell"))
+fn shell_mode(info: &BootInfo) -> bool {
+    info.modules.contains(ModuleKind::Shell)
 }
 
 /// True when GRUB passed a `wm` module: run the kernel-owned pixel/window
 /// proof before any internet-dependent proofs. The module's bytes are unused;
 /// its exact command line is the opt-in flag, like `desktop` and `shell`.
-fn wm_mode(info: &BootInformation) -> bool {
-    info.module_tags().any(|tag| tag.cmdline() == Ok("wm"))
+fn wm_mode(info: &BootInfo) -> bool {
+    info.modules.contains(ModuleKind::Wm)
 }
 
 /// True when GRUB passed a `production` module: boot the existing local shell
 /// without the QEMU-only installer, outbound-network, or application proofs.
 /// The module's bytes are unused; its exact command line is the opt-in flag.
-fn production_mode(info: &BootInformation) -> bool {
-    info.module_tags()
-        .any(|tag| tag.cmdline() == Ok("production"))
+fn production_mode(info: &BootInfo) -> bool {
+    info.modules.contains(ModuleKind::Production)
 }
 
 /// Called from `entry.S` with System V AMD64 args.
@@ -177,43 +172,46 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         halt();
     }
 
-    let (payloads, sshd_len, demo, desktop, shell, wm, production) = match read_mbi(mbi_addr) {
-        Ok(info) => {
-            report_boot_info(&info);
-            sync_vga(&info, mbi_addr);
-            // I1b: copy the installer's multiboot2 modules (GRUB's
-            // boot.img+core.img and the kernel payload) out of GRUB's
-            // memory **before** the frame allocator exists — module
-            // frames are not reserved in the multiboot2 memory map, so
-            // they would otherwise be reused by the heap (see
-            // `install::capture_modules`). Silent when a boot carries no
-            // modules (the installed system's own boot).
-            let payloads = crate::install::capture_modules(&info);
-            // Hardware bring-up: an `sshd` module turns this boot into
-            // the network-only service mode (see `crate::hwtest`).
-            // Copied before the frame allocator for the same reason as
-            // the installer payloads.
-            let sshd_len = capture_sshd_module(&info);
-            let demo = demo_mode(&info);
-            let desktop = desktop_mode(&info);
-            let shell = shell_mode(&info);
-            let wm = wm_mode(&info);
-            let production = production_mode(&info);
-            // U1: capture the userland ELF module before the frame
-            // allocator exists — GRUB module frames are not in the MBI
-            // memory map (same reason as the sshd/payload modules).
-            crate::userland::module::capture_hello(&info);
-            memory::init(&info, mbi_addr);
-            memory::selftest(&info, mbi_addr); // MEM_OK
-            heap::init(); // carve a contiguous run, init the global heap
-            heap::prove_alloc(); // ALLOC_OK — before the network chain
-            (payloads, sshd_len, demo, desktop, shell, wm, production)
-        }
+    // PORT-1: the Multiboot2 adapter is the only place that sees loader tags.
+    // It validates the handoff and every boot-owned range; everything below
+    // consumes the neutral `BootInfo`.
+    let boot = match bootinfo::multiboot2::load(mbi_addr) {
+        Ok(info) => info,
         Err(e) => {
             serial_println!("FATAL: bad multiboot2 info: {:?}", e);
             halt();
         }
     };
+    report_boot_info(&boot);
+    sync_vga(&boot);
+    // I1b: copy the installer's multiboot2 modules (GRUB's
+    // boot.img+core.img and the kernel payload) out of GRUB's
+    // memory **before** the frame allocator exists — module
+    // frames are not reserved in the multiboot2 memory map, so
+    // they would otherwise be reused by the heap (see
+    // `install::capture_modules`). Silent when a boot carries no
+    // modules (the installed system's own boot).
+    let payloads = crate::install::capture_modules(&boot);
+    // Hardware bring-up: an `sshd` module turns this boot into
+    // the network-only service mode (see `crate::hwtest`).
+    // Copied before the frame allocator for the same reason as
+    // the installer payloads.
+    let sshd_len = capture_sshd_module(&boot);
+    let demo = demo_mode(&boot);
+    let desktop = desktop_mode(&boot);
+    let shell = shell_mode(&boot);
+    let wm = wm_mode(&boot);
+    let production = production_mode(&boot);
+    // U1: capture the userland ELF module before the frame
+    // allocator exists — GRUB module frames are not in the MBI
+    // memory map (same reason as the sshd/payload modules).
+    crate::userland::module::capture_hello(&boot);
+    // Every boot-owned range (loader data, kernel image, modules) is reserved
+    // here, before the first frame can be handed out.
+    memory::init(&boot);
+    memory::selftest(&boot); // MEM_OK
+    heap::init(); // carve a contiguous run, init the global heap
+    heap::prove_alloc(); // ALLOC_OK — before the network chain
 
     crate::rtc::trace(0x02); // MBI + memory + heap OK, about to arm IDT
     crate::logdisk::early(0x12); // MBI + memory + heap OK
@@ -749,33 +747,28 @@ mod guard {
     }
 }
 
-/// Why [`read_mbi`] refused the bootloader's handoff — printed with `{:?}`
-/// on the `FATAL: bad multiboot2 info` line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MbiError {
-    /// Our range pre-check rejected the address/size (GRUB data is
-    /// untrusted; see [`mbi::RangeError`]).
-    Range(mbi::RangeError),
-    /// The `multiboot2` crate rejected the structure itself (null,
-    /// alignment, malformed tag walk, missing end tag).
-    Load(LoadError),
-}
-
 /// Reconcile the early VGA mirror with the bootloader's real framebuffer
 /// tag and prove the pipeline: the boot banner must be readable back in
 /// the text buffer — the smoke's `VGA_OK`.
-fn sync_vga(info: &BootInformation, mbi_addr: u64) {
-    let text = match info.framebuffer_tag() {
-        Some(Ok(fb)) => {
-            if matches!(fb.buffer_type(), Ok(FramebufferType::Text)) {
+fn sync_vga(info: &BootInfo) {
+    let text = match info.framebuffer {
+        Some(desc) => match desc.kind {
+            FramebufferKind::Text => {
                 vga::sync(
-                    fb.address() as usize,
-                    fb.width() as usize,
-                    fb.height() as usize,
-                    fb.pitch() as usize,
+                    desc.base.get() as usize,
+                    desc.width as usize,
+                    desc.height as usize,
+                    desc.pitch as usize,
                     true,
                 );
-            } else {
+                true
+            }
+            // A tag we cannot parse: refuse to write (fail-safe).
+            FramebufferKind::Unparsable => {
+                vga::disable();
+                false
+            }
+            FramebufferKind::DirectRgb | FramebufferKind::Indexed | FramebufferKind::Unknown => {
                 // Graphics framebuffer (entry.S now asks for one):
                 // 0xb8000 does not retain text under VBE, so the cell
                 // buffer moves to kernel RAM (every smoke still reads
@@ -788,18 +781,13 @@ fn sync_vga(info: &BootInformation, mbi_addr: u64) {
                 // the same pipeline (emit -> cell buffer -> read-back)
                 // as in text mode — holds() checks row 0.
                 serial_println!("reemplazo kernel: long mode");
-                fb::init(info, mbi_addr, fb);
+                fb::init(info, &desc);
+                true
             }
-            true
-        }
-        // A tag we cannot parse: refuse to write (fail-safe).
-        Some(Err(_)) => {
-            vga::disable();
-            false
-        }
+        },
         // No tag at all: keep the documented GRUB text-mode defaults
         // and verify them below.
-        None => true,
+        None => info.console.vga_text,
     };
     if !text {
         return; // no text console to prove — never on our chain
@@ -812,125 +800,63 @@ fn sync_vga(info: &BootInformation, mbi_addr: u64) {
     fb::status_marker(); // FB_OK — always printed, chain-stable
 }
 
-/// Read and validate the Multiboot2 information structure.
-///
-/// # Safety
-/// See [`kernel_main`]: `addr` is the bootloader-provided physical address,
-/// identity-mapped, not aliased mutably (single-core boot, interrupts off).
-fn read_mbi(addr: u64) -> Result<BootInformation<'static>, MbiError> {
-    // The spec places the structure below 4 GiB (EBX is 32-bit); reject
-    // anything the identity map or sanity bound wouldn't cover. Runs
-    // *before* the first read at `addr` — untrusted pointer first.
-    // Audit H2: `check_addr` only bounds the address itself; the first
-    // read below covers `addr..addr+4`, so require the full 4 bytes to
-    // stay inside the identity map (addr == 0xFFFF_FFFF would reach
-    // 0x1_0000_0002 — PML4[1] is absent → #PF before `check_range`).
-    if addr > 0xFFFF_FFFF - 4 {
-        return Err(MbiError::Range(mbi::RangeError::CrossesMap {
-            addr,
-            total: 4,
-        }));
-    }
-    mbi::check_addr(addr).map_err(MbiError::Range)?;
-
-    // SAFETY: the guards above proved `addr..addr+4` lies inside the
-    // identity map built in entry.S (≤ 0xFFFF_FFFF); no one mutates it
-    // concurrently (single-core boot, interrupts off).
-    let total = unsafe { core::ptr::read_unaligned((addr as *const u8).cast::<u32>()) } as usize;
-
-    // `total_size` sanity (8..= mbi::MBI_MAX_BYTES) plus the whole
-    // structure inside the map — again before any pointer over it is
-    // built (this is the SAFETY contract below, in two steps because the
-    // 4-byte read needs the address check first).
-    mbi::check_range(addr, total).map_err(MbiError::Range)?;
-
-    // SAFETY — the contract with the crate's pointer API: `load` takes a
-    // pointer, not a slice, so it cannot know the real buffer length and
-    // trusts us that `addr..addr+total` is valid readable memory. The
-    // range pre-checks above are exactly that: `total` ≤
-    // `mbi::MBI_MAX_BYTES`, `addr+total` ≤ 4 GiB, identity-mapped,
-    // single-core, no concurrent mutation. The crate re-reads
-    // `total_size` and validates the tag walk within it.
-    // Documented trade-off vs the old slice-based parser: a corrupt
-    // `total_size` that is still ≤ 1 MiB and holds a valid tag sequence
-    // is now *accepted* where `total > buffer len` used to be rejected —
-    // reads stay inside the pre-validated in-map range (no safety issue);
-    // `total_size()` may then over-reserve ≤ 1 MiB of frames (bounded,
-    // acceptable). That case has no pointer-API test equivalent (the
-    // crate cannot know the buffer length): it lives on as this contract
-    // comment plus `mbi::check_range`'s unit tests.
-    unsafe { BootInformation::load(addr as *const BootInformationHeader) }.map_err(MbiError::Load)
-}
-
 /// Serial report of what the bootloader told us — the boot milestone's
 /// human-readable proof (line formats kept human-equivalent to the old
 /// `bootinfo` report; the smoke asserts the flow, not the text).
-fn report_boot_info(info: &BootInformation) {
-    match info.boot_loader_name_tag().and_then(|t| t.name().ok()) {
+fn report_boot_info(info: &BootInfo) {
+    match info.loader.name() {
         Some(name) => serial_println!("mbi: bootloader '{}'", name),
         None => serial_println!("mbi: bootloader name missing"),
     }
-    if let Some(mem) = info.basic_memory_info_tag() {
+    if let Some(mem) = info.loader.basic_memory {
         serial_println!(
             "mbi: memory lower={}K upper={}K",
-            mem.memory_lower(),
-            mem.memory_upper()
+            mem.lower_kb,
+            mem.upper_kb
         );
     }
-    match info.memory_map_tag() {
-        Some(map) => {
-            let mut regions = 0usize;
-            let mut available_bytes = 0u64;
-            for area in map.memory_areas() {
-                regions += 1;
-                if area.typ() == MemoryAreaType::Available {
-                    available_bytes = available_bytes.saturating_add(area.size());
-                }
-            }
-            serial_println!(
-                "mbi: {} mmap regions, {} MiB available RAM",
-                regions,
-                available_bytes / (1024 * 1024)
-            );
-        }
-        None => serial_println!("mbi: no memory map provided"),
+    if info.memory.len() == 0 {
+        serial_println!("mbi: no memory map provided");
+    } else {
+        serial_println!(
+            "mbi: {} mmap regions, {} MiB available RAM",
+            info.memory.len(),
+            info.memory.available_bytes() / (1024 * 1024)
+        );
     }
     // Kind as the old raw byte carried it: 0 indexed, 1 direct RGB,
-    // 2 EGA text (§3.6.12). `framebuffer_tag()` only yields `Ok` for
-    // known types, so the `Err` arm below is unreachable — printed via
-    // `{:?}` rather than inventing a number the crate no longer exposes.
-    match info.framebuffer_tag() {
-        Some(Ok(fb)) => match fb.buffer_type() {
-            Ok(kind) => {
+    // 2 EGA text (§3.6.12); a parsed tag with an unknown type is reported
+    // as kind 3, an unparsable tag as "unknown type".
+    if let Some(desc) = info.framebuffer {
+        match desc.kind {
+            FramebufferKind::Unparsable => serial_println!("mbi: framebuffer unknown type"),
+            kind => {
                 let kind = match kind {
-                    FramebufferType::Indexed { .. } => 0,
-                    FramebufferType::RGB { .. } => 1,
-                    FramebufferType::Text => 2,
+                    FramebufferKind::Indexed => 0,
+                    FramebufferKind::DirectRgb => 1,
+                    FramebufferKind::Text => 2,
+                    FramebufferKind::Unknown => 3,
+                    FramebufferKind::Unparsable => 4, // handled above
                 };
                 serial_println!(
                     "mbi: framebuffer {:#x} {}x{}x{} pitch={} kind={}",
-                    fb.address(),
-                    fb.width(),
-                    fb.height(),
-                    fb.bpp(),
-                    fb.pitch(),
+                    desc.base.get(),
+                    desc.width,
+                    desc.height,
+                    desc.bpp,
+                    desc.pitch,
                     kind
                 );
             }
-            Err(e) => serial_println!(
-                "mbi: framebuffer {:#x} {}x{}x{} pitch={} kind={:?}",
-                fb.address(),
-                fb.width(),
-                fb.height(),
-                fb.bpp(),
-                fb.pitch(),
-                e
-            ),
-        },
-        Some(Err(e)) => serial_println!("mbi: framebuffer unknown type ({e:?})"),
-        None => {}
+        }
     }
-    serial_println!("mbi: total_size={} bytes", info.total_size());
+    serial_println!(
+        "mbi: console serial={} vga_text={} pixel_mirror={}",
+        info.console.serial,
+        info.console.vga_text,
+        info.console.pixel_mirror
+    );
+    serial_println!("mbi: total_size={} bytes", info.loader.structure_size());
     serial_println!("BOOT_OK"); // machine-checked by `cargo xtask smoke`
 }
 

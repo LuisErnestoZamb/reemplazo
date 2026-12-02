@@ -1,6 +1,11 @@
 //! Multiboot2 installer-module ownership and capture.
+//!
+//! The modules arrive through the neutral `BootInfo`: the adapter already
+//! validated their ranges, and this module copies the two it owns into
+//! kernel-owned statics before `memory::init` exists.
 
 use super::*;
+use crate::bootinfo::{BootInfo, ModuleKind};
 
 // --- I1b: GRUB boot code on the target (docs/installer.md §4, §8.6) -----
 
@@ -21,11 +26,11 @@ const GRUB_MODULE_CAP: usize = GRUB_BOOT_BYTES + GRUB_CORE_CAP;
 /// well above the ~2.1 MiB kernel, so build drift fails loudly.
 const KERNEL_MODULE_CAP: usize = DOWNLOAD_CAP;
 
-/// The two multiboot2 module command lines the installer ISO's GRUB
-/// config attaches (`module2 … grubpayload`, `module2 … payload`), and
-/// the only names [`capture_modules`] recognizes.
-const GRUB_MODULE_NAME: &str = "grubpayload";
-const KERNEL_MODULE_NAME: &str = "payload";
+/// The two module command lines the installer ISO's GRUB config attaches
+/// (`module2 … grubpayload`, `module2 … payload`). The adapter classifies
+/// them; this module owns the byte caps.
+const GRUB_MODULE_NAME: ModuleKind = ModuleKind::GrubPayload;
+const KERNEL_MODULE_NAME: ModuleKind = ModuleKind::KernelPayload;
 
 /// Captured `grubpayload` module: `boot.img` then `core.img` (the split
 /// is the first [`GRUB_BOOT_BYTES`], §8.6 documents the layout).
@@ -83,43 +88,47 @@ impl Payloads {
     }
 }
 
-/// Copy the installer's multiboot2 modules into kernel-owned statics.
+/// Copy the installer's boot modules into kernel-owned statics.
 ///
 /// Called from `kernel_main` **before `memory::init`**: GRUB's module
 /// memory is not listed as reserved in the multiboot2 memory map, so
-/// once frames are handed out the module bytes are fair game for the
+/// once frames are handed out the module bytes could be reused by the
 /// heap/allocator. Copying first (interrupts still off, single core)
-/// makes the installer independent of that.
+/// makes the installer independent of that. Since PORT-1 the neutral
+/// `BootInfo` also *reserves* every module range, so the capture is the
+/// first of two guarantees, not the only one.
 ///
 /// Bounds: [`mbi::check_module`] validates every range (non-zero start,
 /// `end > start`, length ≤ the module's consumer cap) before anything
 /// is dereferenced. A module that is *present but malformed or too
 /// large* is `FATAL` + `halt()` — it can only be a broken ISO build,
-/// never boot noise. Unknown module names are ignored (GRUB may pass
-/// other files); duplicates of a recognized name are refused so the
+/// never boot noise. Unknown module kinds are ignored (GRUB may pass
+/// other files); duplicates of a recognized kind are refused so the
 /// installer can never pick one of two.
-pub(crate) fn capture_modules(info: &BootInformation) -> Payloads {
+pub(crate) fn capture_modules(info: &BootInfo) -> Payloads {
     let mut payloads = Payloads {
         grub_len: 0,
         kernel_len: 0,
     };
-    for tag in info.module_tags() {
-        let Ok(name) = tag.cmdline() else {
-            continue; // no command line → not one of ours
-        };
-        let cap = match name {
+    for module in info.modules.iter() {
+        let cap = match module.kind {
             GRUB_MODULE_NAME => GRUB_MODULE_CAP,
             KERNEL_MODULE_NAME => KERNEL_MODULE_CAP,
             _ => continue,
         };
-        let len = match mbi::check_module(tag.start_address(), tag.end_address(), cap) {
+        let Some((start, end)) = module.loader_bounds() else {
+            serial_println!("FATAL: mbi: module range outside the 32-bit loader ABI");
+            crate::halt();
+        };
+        let len = match mbi::check_module(start, end, cap) {
             Ok(len) => len,
             Err(e) => {
                 serial_println!("FATAL: mbi: module range refused: {:?}", e);
                 crate::halt();
             }
         };
-        let already = if name == GRUB_MODULE_NAME {
+        let is_grub = module.kind == GRUB_MODULE_NAME;
+        let already = if is_grub {
             payloads.grub_len != 0
         } else {
             payloads.kernel_len != 0
@@ -128,24 +137,24 @@ pub(crate) fn capture_modules(info: &BootInformation) -> Payloads {
             serial_println!("FATAL: mbi: duplicate module (same command line twice)");
             crate::halt();
         }
-        let dst = if name == GRUB_MODULE_NAME {
+        let dst = if is_grub {
             addr_of_mut!(GRUB_COPY) as *mut u8
         } else {
             addr_of_mut!(KERNEL_COPY) as *mut u8
         };
-        if let Err(e) = mbi::check_copy(u64::from(tag.start_address()), dst as u64, len as u64) {
+        if let Err(e) = mbi::check_copy(u64::from(start), dst as u64, len as u64) {
             serial_println!("FATAL: mbi: module copy refused: {:?}", e);
             crate::halt();
         }
         // SAFETY: `check_module` proved `start != 0`, `end > start`, and
         // `len <= cap` (the destination static's length). `check_copy`
         // checked both range ends and proved source/destination disjoint.
-        // Both halves are the multiboot2 ABI's 32-bit physical addresses,
+        // Both halves are the loader ABI's 32-bit physical addresses,
         // inside `entry.S`'s identity map. The destination is this
         // function's single-use static and no other writer exists;
         // interrupts are still off and the machine is single-core.
-        unsafe { core::ptr::copy_nonoverlapping(tag.start_address() as *const u8, dst, len) };
-        if name == GRUB_MODULE_NAME {
+        unsafe { core::ptr::copy_nonoverlapping(start as *const u8, dst, len) };
+        if is_grub {
             payloads.grub_len = len;
         } else {
             payloads.kernel_len = len;

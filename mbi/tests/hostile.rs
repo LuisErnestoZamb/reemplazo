@@ -13,7 +13,8 @@
 //! tested there.
 
 use multiboot2::{
-    BootInformation, BootInformationHeader, FramebufferType, LoadError, MemoryAreaType,
+    BootInformation, BootInformationHeader, FramebufferTag, FramebufferType, LoadError,
+    MemoryAreaType,
 };
 
 /// 8-aligned, `N`-byte buffer for the pointer API.
@@ -132,6 +133,28 @@ fn framebuffer_accessors_match_the_old_struct() {
     );
     // kind as the old raw byte carried it: 1 = direct RGB (§3.6.12)
     assert!(matches!(fb.buffer_type(), Ok(FramebufferType::RGB { .. })));
+}
+
+#[test]
+fn unknown_framebuffer_type_still_has_a_parsed_tag() {
+    let bytes = blob(&FB);
+    bytes[37] = 0x40; // framebuffer_type: neither indexed, RGB, nor text
+    let info = load(&*bytes).unwrap();
+
+    // The convenience accessor erases the parsed tag when the type is
+    // unknown. The kernel adapter must therefore use `get_tag` instead:
+    // unknown type and an unavailable/unparsable description are different
+    // console outcomes (RAM text + VGA_OK versus VGA disabled).
+    assert!(info.framebuffer_tag().expect("tag present").is_err());
+    let tag = info
+        .get_tag::<FramebufferTag>()
+        .expect("unknown type must not erase the parsed tag");
+    assert_eq!(tag.address(), 0xfd00_0000);
+    assert_eq!(
+        (tag.pitch(), tag.width(), tag.height(), tag.bpp()),
+        (5120, 1280, 800, 32)
+    );
+    assert!(tag.buffer_type().is_err());
 }
 
 #[test]
