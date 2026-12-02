@@ -247,24 +247,40 @@ fn read_cr3() -> u64 {
     value
 }
 
-/// Publish only the loader-derived mapping envelope and the real stack.
+/// Build the loader-derived mapping envelope and the real stack from a PCB.
 /// Sparse PT_LOAD holes remain inside the coarse envelope by ABI necessity;
 /// `userptr` rejects them through the current page tables before dereference.
-fn publish_vm(p: &Process) {
+fn loader_vm(p: &Process) -> Option<Vm> {
     if p.pid == 0 {
-        set_vm(Vm::NONE);
-        return;
+        return None;
     }
-    let Some(stack_lo) = p.user_stack_top.checked_sub(USER_STACK_SIZE) else {
-        set_vm(Vm::NONE);
-        return;
-    };
-    set_vm(Vm {
+    let stack_lo = p.user_stack_top.checked_sub(USER_STACK_SIZE)?;
+    Some(Vm {
         brk_base: p.user_map_base,
         brk_end: p.brk_end,
         stack_base: stack_lo,
         stack_end: p.user_stack_top,
-    });
+    })
+}
+
+/// Publish only the current PCB's loader-derived bounds to the legacy ABI.
+fn publish_vm(p: &Process) {
+    set_vm(loader_vm(p).unwrap_or(Vm::NONE));
+}
+
+/// Snapshot the current process's loader bounds directly from its PCB.
+///
+/// The returned `Vm` contains `user_map_base`, the loader-initialized
+/// `brk_end`, and `user_stack_top` (with `stack_base` derived using the same
+/// `USER_STACK_SIZE` rule as `publish_vm`). Unlike `userptr::vm()`, this is
+/// not a mutable, high-water-extended envelope and cannot be replaced by the
+/// console's legacy fallback. The PCB values do not change across context
+/// switches, so consumers derive the same initial bounds after every switch.
+pub(super) fn current_bounds() -> Option<Vm> {
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    let pid = s.current_pid;
+    loader_vm(s.proc(pid)?)
 }
 
 /// Install `pid`'s kernel stack / page table as the current hardware
@@ -416,6 +432,13 @@ pub fn exit(pid: u32) -> bool {
     let s = sched_mut();
     match s.proc_mut(pid) {
         Some(p) if p.is_allocated() && p.state != State::Exited => {
+            // Drain the process's mmap frames before the tombstone is
+            // published. This is the only termination site a `Kill` target
+            // ever reaches (it never traps again, so neither `exit_current`
+            // nor `on_user_fault` would run for it); for the self-termination
+            // paths the later drain there is a no-op. The drain runs under
+            // mm's own nested IrqGuard and touches only mm state, not SCHED.
+            crate::userland::syscall::mm::teardown_pid(pid);
             p.state = State::Exited;
             true
         }
@@ -589,6 +612,11 @@ pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         let _guard = IrqGuard::lock();
         let s = sched_mut();
         let pid = s.current_pid;
+        // Drain the exiting process's mmap frames (F1) before the tombstone
+        // is published. Its CR3 is still the loaded one here, so the drain's
+        // `invlpg` path is live and the cleared mappings cannot leave stale
+        // translations behind.
+        crate::userland::syscall::mm::teardown_pid(pid);
         if let Some(p) = s.proc_mut(pid) {
             p.state = State::Exited;
         }
@@ -958,6 +986,11 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
             p.frames = [0; MAX_FREE_FRAMES];
             p.frame_count = 0;
             p.saved_context = core::ptr::null_mut();
+            // Drain the faulting process's mmap frames (F1) before the
+            // tombstone: its CR3 is still loaded, so the cleared mappings are
+            // invalidated here. The loader frames freed above are disjoint
+            // from the mmap frames (different allocation paths).
+            crate::userland::syscall::mm::teardown_pid(pid);
             p.state = State::Exited;
         }
         pid

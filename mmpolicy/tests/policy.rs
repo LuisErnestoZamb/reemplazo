@@ -1,0 +1,620 @@
+//! Host tests for the ALLOC_P0 mapping policy.
+//!
+//! Every test here is deterministic and kernel-free: the crate under test is
+//! pure policy, so these assertions are exactly the rules the kernel's
+//! `sys_mmap`/`sys_munmap` implement.
+
+use mmpolicy::{
+    Errno, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
+    MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, Region, UnmapRequest, VmaSet, checked_mapping_end,
+    mapping_len, mapping_window, ranges_overlap,
+};
+
+const USER_BASE: u64 = 0x0000_0080_0000_0000;
+const USER_END: u64 = USER_BASE + (1 << 30);
+
+/// A VMA set whose window is `limit_pages` pages wide.
+fn set(limit_pages: u64) -> VmaSet {
+    VmaSet::new(USER_BASE, USER_BASE + limit_pages * PAGE_SIZE)
+}
+
+/// Reserve one mapping of `pages` pages and return its base address.
+fn reserve(set: &mut VmaSet, pages: u64) -> u64 {
+    let request = MappingRequest::new(pages * PAGE_SIZE).expect("valid request");
+    let plan = set.plan(request).expect("mapping planned");
+    let base = plan.base();
+    set.reserve(plan).expect("mapping reserved");
+    base
+}
+
+// --- mapping_len: rounding, caps, overflow ---------------------------------
+
+#[test]
+fn mapping_len_rounds_requests_up_to_whole_pages() {
+    assert_eq!(mapping_len(1), Ok((PAGE_SIZE, 1)));
+    assert_eq!(mapping_len(PAGE_SIZE - 1), Ok((PAGE_SIZE, 1)));
+    assert_eq!(mapping_len(PAGE_SIZE + 1), Ok((2 * PAGE_SIZE, 2)));
+    assert_eq!(mapping_len(3 * PAGE_SIZE + 17), Ok((4 * PAGE_SIZE, 4)));
+}
+
+#[test]
+fn mapping_len_keeps_exact_page_multiples() {
+    assert_eq!(mapping_len(PAGE_SIZE), Ok((PAGE_SIZE, 1)));
+    assert_eq!(mapping_len(2 * PAGE_SIZE), Ok((2 * PAGE_SIZE, 2)));
+    assert_eq!(mapping_len(MAX_MAPPING_BYTES), Ok((MAX_MAPPING_BYTES, 64)));
+}
+
+#[test]
+fn mapping_len_rejects_zero_length() {
+    assert_eq!(mapping_len(0), Err(Errno::Invalid));
+}
+
+#[test]
+fn mapping_len_rejects_requests_above_the_mapping_cap() {
+    assert_eq!(mapping_len(MAX_MAPPING_BYTES + 1), Err(Errno::Invalid));
+    assert_eq!(
+        mapping_len(MAX_MAPPING_BYTES + PAGE_SIZE),
+        Err(Errno::Invalid)
+    );
+}
+
+#[test]
+fn mapping_len_accepts_the_exact_mapping_cap() {
+    let (mapped_len, pages) = mapping_len(MAX_MAPPING_BYTES).expect("cap is accepted");
+    assert_eq!(mapped_len, MAX_MAPPING_BYTES);
+    assert_eq!(pages, MAX_PAGES_PER_MAPPING);
+}
+
+#[test]
+fn mapping_len_rejects_u64_max() {
+    assert_eq!(mapping_len(u64::MAX), Err(Errno::Invalid));
+}
+
+#[test]
+fn mapping_len_rejects_lengths_that_would_overflow_when_rounded() {
+    // The cap is checked before the rounding, so these near-overflow lengths
+    // are refused instead of wrapping.
+    assert_eq!(mapping_len(u64::MAX - PAGE_SIZE + 1), Err(Errno::Invalid));
+    assert_eq!(mapping_len(u64::MAX - 1), Err(Errno::Invalid));
+    assert_eq!(mapping_len(u64::MAX - PAGE_SIZE), Err(Errno::Invalid));
+}
+
+#[test]
+fn mapping_request_carries_rounded_size_and_page_count() {
+    let request = MappingRequest::new(PAGE_SIZE + 1).expect("valid request");
+    assert_eq!(request.requested_len(), PAGE_SIZE + 1);
+    assert_eq!(request.mapped_len(), PAGE_SIZE * 2);
+    assert_eq!(request.pages(), 2);
+    assert_eq!(MappingRequest::new(0), Err(Errno::Invalid));
+}
+
+#[test]
+fn per_mapping_page_cap_refuses_more_than_sixty_four_pages() {
+    assert_eq!(
+        MappingRequest::new((MAX_PAGES_PER_MAPPING as u64 + 1) * PAGE_SIZE),
+        Err(Errno::Invalid)
+    );
+    let request = MappingRequest::new(MAX_MAPPING_BYTES).expect("cap is accepted");
+    assert_eq!(request.pages(), MAX_PAGES_PER_MAPPING);
+}
+
+// --- unmap request validation ----------------------------------------------
+
+#[test]
+fn unmap_request_requires_a_page_aligned_address() {
+    assert_eq!(
+        UnmapRequest::new(USER_BASE + 1, PAGE_SIZE),
+        Err(Errno::Invalid)
+    );
+    assert_eq!(
+        UnmapRequest::new(USER_BASE + PAGE_SIZE - 1, PAGE_SIZE),
+        Err(Errno::Invalid)
+    );
+    assert!(UnmapRequest::new(USER_BASE, PAGE_SIZE).is_ok());
+}
+
+#[test]
+fn unmap_request_rejects_a_bad_length() {
+    assert_eq!(UnmapRequest::new(USER_BASE, 0), Err(Errno::Invalid));
+    assert_eq!(
+        UnmapRequest::new(USER_BASE, MAX_MAPPING_BYTES + 1),
+        Err(Errno::Invalid)
+    );
+}
+
+// --- VMA and page budgets ---------------------------------------------------
+
+#[test]
+fn vma_cap_refuses_the_seventeenth_live_mapping() {
+    let mut vmas = set(64);
+    for _ in 0..MAX_LIVE_VMAS {
+        reserve(&mut vmas, 1);
+    }
+    assert_eq!(vmas.live_pages(), MAX_LIVE_VMAS);
+    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
+    assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
+}
+
+#[test]
+fn live_page_cap_refuses_a_mapping_beyond_the_process_budget() {
+    let mut vmas = set(64);
+    reserve(&mut vmas, 32);
+    reserve(&mut vmas, 32);
+    assert_eq!(vmas.live_pages(), MAX_LIVE_PAGES);
+    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
+    assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
+}
+
+#[test]
+fn live_page_cap_refuses_a_single_mapping_larger_than_the_budget() {
+    let mut vmas = set(64);
+    let request = MappingRequest::new(MAX_MAPPING_BYTES).expect("valid request");
+    assert_eq!(request.pages(), MAX_LIVE_PAGES);
+    // The per-mapping cap equals the live-page cap, so this one mapping fits
+    // exactly and leaves no room for a second one.
+    reserve(&mut vmas, MAX_LIVE_PAGES as u64);
+    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
+    assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
+}
+
+// --- VMA bookkeeping --------------------------------------------------------
+
+#[test]
+fn region_slots_are_reused_after_release() {
+    let mut vmas = set(16);
+    let first = reserve(&mut vmas, 1);
+    let second = reserve(&mut vmas, 1);
+    let request = UnmapRequest::new(first, PAGE_SIZE).expect("valid request");
+    let plan = vmas.find_release(request).expect("mapping found");
+    assert_eq!(plan.region_index(), 0);
+    let released = vmas.release(plan).expect("mapping released");
+    assert_eq!(released.base(), first);
+    assert_eq!(vmas.regions()[0], Region::EMPTY);
+    assert!(vmas.regions()[1].is_live());
+
+    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
+    let plan = vmas.plan(request).expect("mapping planned");
+    assert_eq!(plan.region_index(), 0, "the freed slot is reused");
+    // The slot is reused, but its address is not: the freed range is never
+    // handed out again.
+    assert_eq!(plan.base(), second + PAGE_SIZE);
+    vmas.reserve(plan).expect("mapping reserved");
+    assert_eq!(vmas.regions()[0].base(), second + PAGE_SIZE);
+    assert_eq!(vmas.regions()[1].base(), second);
+}
+
+#[test]
+fn duplicate_munmap_is_rejected() {
+    let mut vmas = set(16);
+    let base = reserve(&mut vmas, 1);
+    let request = UnmapRequest::new(base, PAGE_SIZE).expect("valid request");
+    let plan = vmas.find_release(request).expect("mapping found");
+    vmas.release(plan).expect("mapping released");
+    // The second munmap names a mapping that is no longer live.
+    assert_eq!(vmas.find_release(request), Err(Errno::Invalid));
+}
+
+#[test]
+fn partial_unmap_is_rejected() {
+    let mut vmas = set(16);
+    let base = reserve(&mut vmas, 2);
+    // A partial unmap names a different base than the mapping's own.
+    let partial = UnmapRequest::new(base + PAGE_SIZE, 2 * PAGE_SIZE).expect("valid request");
+    assert_eq!(vmas.find_release(partial), Err(Errno::Invalid));
+    // A partial unmap of the same base but a shorter length is rejected too.
+    let shorter = UnmapRequest::new(base, PAGE_SIZE).expect("valid request");
+    assert_eq!(vmas.find_release(shorter), Err(Errno::Invalid));
+}
+
+#[test]
+fn wrong_length_munmap_is_rejected() {
+    let mut vmas = set(16);
+    let base = reserve(&mut vmas, 1);
+    let too_long = UnmapRequest::new(base, 2 * PAGE_SIZE).expect("valid request");
+    assert_eq!(vmas.find_release(too_long), Err(Errno::Invalid));
+    let too_short = UnmapRequest::new(base, 1).expect("valid request");
+    assert_eq!(vmas.find_release(too_short), Err(Errno::Invalid));
+}
+
+#[test]
+fn find_returns_only_the_exact_base_and_requested_length() {
+    let mut vmas = set(16);
+    let base = reserve(&mut vmas, 1);
+    assert_eq!(vmas.find(base, PAGE_SIZE), Some((0, vmas.regions()[0])));
+    assert_eq!(vmas.find(base + PAGE_SIZE, PAGE_SIZE), None);
+    assert_eq!(vmas.find(base, 2 * PAGE_SIZE), None);
+}
+
+#[test]
+fn live_page_count_tracks_reserves_and_releases() {
+    let mut vmas = set(16);
+    let base = reserve(&mut vmas, 3);
+    assert_eq!(vmas.live_pages(), 3);
+    let request = UnmapRequest::new(base, 3 * PAGE_SIZE).expect("valid request");
+    let plan = vmas.find_release(request).expect("mapping found");
+    assert_eq!(plan.new_live_pages(), 0);
+    vmas.release(plan).expect("mapping released");
+    assert_eq!(vmas.live_pages(), 0);
+}
+
+#[test]
+fn adjacent_mappings_do_not_overlap() {
+    let mut vmas = set(16);
+    let first = reserve(&mut vmas, 1);
+    let second = reserve(&mut vmas, 1);
+    assert_eq!(second, first + PAGE_SIZE);
+    assert!(!ranges_overlap(
+        first,
+        first + PAGE_SIZE,
+        second,
+        second + PAGE_SIZE
+    ));
+    assert!(!ranges_overlap(
+        second,
+        second + PAGE_SIZE,
+        first,
+        first + PAGE_SIZE
+    ));
+}
+
+#[test]
+fn released_addresses_are_never_reused() {
+    let mut vmas = set(16);
+    let first = reserve(&mut vmas, 1);
+    let second = reserve(&mut vmas, 1);
+    let request = UnmapRequest::new(first, PAGE_SIZE).expect("valid request");
+    let plan = vmas.find_release(request).expect("mapping found");
+    vmas.release(plan).expect("mapping released");
+
+    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
+    let plan = vmas.plan(request).expect("mapping planned");
+    assert_eq!(
+        plan.base(),
+        second + PAGE_SIZE,
+        "the high-water mark keeps growing; freed addresses are not reused"
+    );
+    assert_ne!(plan.base(), first);
+    vmas.reserve(plan).expect("mapping reserved");
+    assert_eq!(vmas.next(), second + 2 * PAGE_SIZE);
+}
+
+// --- window arithmetic ------------------------------------------------------
+
+#[test]
+fn window_accepts_a_mapping_that_ends_exactly_at_the_limit() {
+    let limit = USER_BASE + 4 * PAGE_SIZE;
+    assert_eq!(
+        checked_mapping_end(USER_BASE, 4 * PAGE_SIZE, USER_BASE, limit),
+        Ok(limit)
+    );
+}
+
+#[test]
+fn window_rejects_a_mapping_that_ends_past_the_limit() {
+    let limit = USER_BASE + 4 * PAGE_SIZE;
+    assert_eq!(
+        checked_mapping_end(USER_BASE, 4 * PAGE_SIZE + 1, USER_BASE, limit),
+        Err(Errno::NoMemory)
+    );
+}
+
+#[test]
+fn checked_mapping_end_rejects_an_overflowing_end() {
+    assert_eq!(
+        checked_mapping_end(u64::MAX - 8, 64, 0, u64::MAX),
+        Err(Errno::NoMemory)
+    );
+    assert_eq!(
+        checked_mapping_end(u64::MAX, 1, 0, u64::MAX),
+        Err(Errno::NoMemory)
+    );
+}
+
+#[test]
+fn checked_mapping_end_rejects_a_start_below_the_window() {
+    assert_eq!(
+        checked_mapping_end(USER_BASE - PAGE_SIZE, PAGE_SIZE, USER_BASE, USER_END),
+        Err(Errno::NoMemory)
+    );
+}
+
+#[test]
+fn mapping_window_bounds_the_span_to_the_stack_and_the_user_window() {
+    let brk_base = USER_BASE;
+    let brk_end = USER_BASE + PAGE_SIZE;
+
+    // The stack is close: it bounds the window.
+    let window = mapping_window(
+        USER_BASE,
+        USER_END,
+        brk_base,
+        brk_end,
+        brk_end + PAGE_SIZE,
+        brk_end + 2 * PAGE_SIZE,
+    )
+    .expect("valid envelope");
+    assert_eq!(window.start(), brk_end);
+    assert_eq!(window.limit(), brk_end + PAGE_SIZE);
+
+    // The stack is far: the bounded span bounds the window.
+    let stack_base = brk_end + 4 * MAX_WINDOW_SPAN;
+    let window = mapping_window(
+        USER_BASE,
+        USER_END,
+        brk_base,
+        brk_end,
+        stack_base,
+        stack_base + PAGE_SIZE,
+    )
+    .expect("valid envelope");
+    assert_eq!(window.limit(), brk_end + MAX_WINDOW_SPAN);
+}
+
+#[test]
+fn mapping_window_rejects_a_malformed_loader_envelope() {
+    let brk_base = USER_BASE;
+    let brk_end = USER_BASE + PAGE_SIZE;
+    let stack_base = brk_end + PAGE_SIZE;
+    let stack_end = stack_base + PAGE_SIZE;
+
+    // Unaligned brk base.
+    assert_eq!(
+        mapping_window(
+            USER_BASE,
+            USER_END,
+            brk_base + 1,
+            brk_end,
+            stack_base,
+            stack_end
+        ),
+        Err(Errno::Fault)
+    );
+    // Unaligned brk end.
+    assert_eq!(
+        mapping_window(
+            USER_BASE,
+            USER_END,
+            brk_base,
+            brk_end + 1,
+            stack_base,
+            stack_end
+        ),
+        Err(Errno::Fault)
+    );
+    // Empty brk range.
+    assert_eq!(
+        mapping_window(
+            USER_BASE, USER_END, brk_base, brk_base, stack_base, stack_end
+        ),
+        Err(Errno::Fault)
+    );
+    // Stack below the brk range.
+    assert_eq!(
+        mapping_window(
+            USER_BASE,
+            USER_END,
+            brk_base,
+            brk_end,
+            brk_end - PAGE_SIZE,
+            stack_end
+        ),
+        Err(Errno::Fault)
+    );
+    // Stack outside the user window.
+    assert_eq!(
+        mapping_window(
+            USER_BASE,
+            USER_END,
+            brk_base,
+            brk_end,
+            stack_base,
+            USER_END + PAGE_SIZE
+        ),
+        Err(Errno::Fault)
+    );
+    // Brk range below the user window.
+    assert_eq!(
+        mapping_window(
+            USER_BASE,
+            USER_END,
+            USER_BASE - PAGE_SIZE,
+            brk_end,
+            stack_base,
+            stack_end
+        ),
+        Err(Errno::Fault)
+    );
+}
+
+// --- overlap predicate and cross-set plan safety ----------------------------
+
+#[test]
+fn ranges_overlap_detects_overlap_and_ignores_adjacency() {
+    assert!(ranges_overlap(0, 10, 5, 15));
+    assert!(ranges_overlap(5, 15, 0, 10));
+    assert!(ranges_overlap(0, 20, 5, 15));
+    assert!(!ranges_overlap(0, 10, 10, 20));
+    assert!(!ranges_overlap(10, 20, 0, 10));
+    assert!(!ranges_overlap(0, 10, 20, 30));
+}
+
+#[test]
+fn reserve_rejects_a_plan_made_for_another_window() {
+    let first = set(16);
+    // A different window: the plan's address does not belong to this set.
+    let mut second = VmaSet::new(
+        USER_BASE + 0x1000 * PAGE_SIZE,
+        USER_BASE + 0x2000 * PAGE_SIZE,
+    );
+    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
+    let plan = first.plan(request).expect("mapping planned");
+    assert_eq!(second.reserve(plan), Err(Errno::Fault));
+    assert_eq!(second.live_pages(), 0);
+}
+
+#[test]
+fn reserve_rejects_a_stale_plan() {
+    let mut vmas = set(16);
+    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
+    let plan = vmas.plan(request).expect("mapping planned");
+    // The set changes after the plan was made: the live-page count no
+    // longer matches the plan, so the stale plan is refused.
+    let other = reserve(&mut vmas, 1);
+    let request = UnmapRequest::new(other, PAGE_SIZE).expect("valid request");
+    let release = vmas.find_release(request).expect("mapping found");
+    vmas.release(release).expect("mapping released");
+    assert_eq!(vmas.reserve(plan), Err(Errno::Fault));
+}
+
+#[test]
+fn release_rejects_a_plan_made_for_another_set() {
+    let mut first = set(16);
+    let mut second = set(16);
+    let base = reserve(&mut first, 1);
+    let request = UnmapRequest::new(base, PAGE_SIZE).expect("valid request");
+    let plan = first.find_release(request).expect("mapping found");
+    assert_eq!(second.release(plan), Err(Errno::Fault));
+    assert_eq!(second.live_pages(), 0);
+    assert!(!second.regions()[0].is_live());
+}
+
+// --- window exhaustion at the exact limit (hostile gap) ----------------------
+
+#[test]
+fn plan_refuses_a_request_when_next_equals_the_window_limit() {
+    // The window holds exactly one page and it is consumed exactly: the
+    // high-water mark now sits on the limit itself.
+    let mut vmas = set(1);
+    let base = reserve(&mut vmas, 1);
+    assert_eq!(base, USER_BASE);
+    assert_eq!(vmas.next(), vmas.limit());
+    // A further one-page request would end a whole page past the limit —
+    // refused even though the rounded length is no larger than before.
+    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
+    assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
+    assert_eq!(vmas.live_pages(), 1, "the refusal changed nothing");
+}
+
+// --- stale plan whose live-page count still matches (hostile gap) -----------
+
+#[test]
+fn reserve_rejects_a_stale_plan_when_only_next_moved() {
+    let mut vmas = set(16);
+    let first = reserve(&mut vmas, 1);
+    // Plan while one mapping is live: the plan pins live_pages == 1 and the
+    // then-current high-water base.
+    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
+    let plan = vmas.plan(request).expect("mapping planned");
+    assert_eq!(plan.base(), first + PAGE_SIZE);
+    assert_eq!(plan.previous_live_pages(), 1);
+
+    // Between plan and reserve: release the first mapping, then reserve a
+    // different one-page mapping. The high-water mark moved past the planned
+    // base (released addresses are never reused), but the live-page count is
+    // back to the planned value — only the `next != plan.base` guard can
+    // refuse this plan now.
+    let release = vmas
+        .find_release(UnmapRequest::new(first, PAGE_SIZE).expect("valid request"))
+        .expect("mapping found");
+    vmas.release(release).expect("mapping released");
+    let second = reserve(&mut vmas, 1);
+    assert_eq!(
+        second,
+        first + PAGE_SIZE,
+        "next moved past the planned base"
+    );
+    assert_eq!(vmas.live_pages(), plan.previous_live_pages());
+
+    assert_eq!(vmas.reserve(plan), Err(Errno::Fault));
+    assert_eq!(vmas.live_pages(), 1, "the refusal changed nothing");
+}
+
+// --- whole-set drain (process-exit teardown) --------------------------------
+
+#[test]
+fn drain_of_an_empty_set_is_immediately_done() {
+    let mut vmas = set(16);
+    assert_eq!(vmas.drain_next(), Ok(None));
+    assert_eq!(vmas.drain_next(), Ok(None), "draining stays done");
+    assert_eq!(vmas.live_pages(), 0);
+}
+
+#[test]
+fn drain_pops_every_live_mapping_exactly_once_in_slot_order() {
+    let mut vmas = set(64);
+    let first = reserve(&mut vmas, 2);
+    let second = reserve(&mut vmas, 1);
+    let third = reserve(&mut vmas, 3);
+    assert_eq!(vmas.live_pages(), 6);
+
+    // Release the middle mapping the ordinary way first: the drain must not
+    // return it, and only its pages leave the live count.
+    let release = vmas
+        .find_release(UnmapRequest::new(second, PAGE_SIZE).expect("valid request"))
+        .expect("mapping found");
+    vmas.release(release).expect("mapping released");
+    assert_eq!(vmas.live_pages(), 5);
+
+    // The popped steps follow slot order: slot 0 (first), then slot 2
+    // (third) — slot 1 was already released. Each step names exactly the
+    // range its mapping occupied.
+    let step = vmas
+        .drain_next()
+        .expect("bookkeeping adds up")
+        .expect("a live mapping");
+    assert_eq!(step.base(), first);
+    assert_eq!(step.end(), first + 2 * PAGE_SIZE);
+    assert_eq!(step.pages(), 2);
+
+    let step = vmas
+        .drain_next()
+        .expect("bookkeeping adds up")
+        .expect("a live mapping");
+    assert_eq!(step.base(), third);
+    assert_eq!(step.end(), third + 3 * PAGE_SIZE);
+    assert_eq!(step.pages(), 3);
+
+    // Every live mapping was popped exactly once: two further drains pop
+    // nothing, the live-page count is zero, and no slot is live. The
+    // high-water mark did not move.
+    assert_eq!(vmas.drain_next(), Ok(None));
+    assert_eq!(vmas.drain_next(), Ok(None), "a second pass pops nothing");
+    assert_eq!(vmas.live_pages(), 0);
+    assert!(vmas.regions().iter().all(|region| !region.is_live()));
+    assert_eq!(vmas.next(), third + 3 * PAGE_SIZE);
+}
+
+#[test]
+fn drain_pages_total_matches_the_live_page_count() {
+    // The "free exactly once per live page" rule in its pure form: the pages
+    // named by the popped steps are exactly the pages that were live, with
+    // no step repeating a base (bases are unique among live mappings).
+    let mut vmas = set(64);
+    let mut live_before = 0usize;
+    for pages in [1u64, 32, 2, 29] {
+        reserve(&mut vmas, pages);
+        live_before += pages as usize;
+    }
+    assert_eq!(vmas.live_pages(), live_before);
+
+    let mut seen_bases = [0u64; MAX_LIVE_VMAS];
+    let mut drained_pages = 0usize;
+    let mut steps = 0usize;
+    while let Some(step) = vmas.drain_next().expect("bookkeeping adds up") {
+        assert!(steps < MAX_LIVE_VMAS, "at most one step per VMA slot");
+        seen_bases[steps] = step.base();
+        drained_pages += step.pages();
+        steps += 1;
+    }
+    assert_eq!(drained_pages, live_before);
+    for (i, base) in seen_bases[..steps].iter().enumerate() {
+        assert!(
+            !seen_bases[..steps]
+                .iter()
+                .enumerate()
+                .any(|(j, other)| i != j && other == base),
+            "no base is popped twice"
+        );
+    }
+    assert_eq!(vmas.live_pages(), 0);
+}

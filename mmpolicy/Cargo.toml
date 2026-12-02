@@ -1,0 +1,11 @@
+[package]
+name = "mmpolicy"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# None on purpose: the ALLOC_P0 mapping policy is pure integer/array logic
+# (`no_std`, `forbid(unsafe_code)`, zero dependencies), so every allocation
+# rule is host-testable with `cargo test -p mmpolicy` without building the
+# kernel (which is only ever built for x86_64-unknown-none).
