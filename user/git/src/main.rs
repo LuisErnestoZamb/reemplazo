@@ -16,9 +16,11 @@
 //! window, exactly like the hito-4 editor, so the hito-2 (`USER_RETURN_OK`,
 //! `SCHED_RR_OK`, `USER_YIELD_OK`, `USER_FAULT_OK`) tail still runs.
 //!
-//! Syscalls 22..=27 are mirrored privately here instead of in `userlib` so no
-//! file outside this new crate has to change. The raw `int 0x80` wrapper is
-//! the only unsafe in `gitsys`; each use carries a SAFETY comment.
+//! Syscalls 22..=27 go through the shared `userlib` wrappers (`spawn`,
+//! `waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`), which mirror
+//! `kernel/src/userland/spawn.rs` and `kernel/src/userland/ipc.rs`; the
+//! private `gitsys` mirror that used to live here is gone, so this file has
+//! no raw `int 0x80` wrapper of its own.
 
 #![no_std]
 #![no_main]
@@ -214,142 +216,25 @@ mod gapbuf {
     }
 }
 
-// --- Hito 6 user-side ABI (private mirror of kernel syscalls 22..=27) -----
-mod gitsys {
-    #![allow(unsafe_code)]
+// --- Bounded wait helper (user-side policy over the shared wrappers) ------
 
-    pub const NR_SPAWN: u64 = 22;
-    pub const NR_WAITPID: u64 = 23;
-    pub const NR_KILL: u64 = 24;
-    pub const NR_IPC_SEND: u64 = 25;
-    pub const NR_IPC_RECV: u64 = 26;
-    pub const NR_IPC_CLOSE: u64 = 27;
-    pub const EAGAIN: i64 = -16;
-    /// Opaque IPC handle tag (same constant as `kernel/src/userland/ipc.rs`).
-    pub const IPC_TAG: u64 = 0x5000_0000;
-
-    #[inline]
-    pub fn handle(pid: u32) -> u64 {
-        IPC_TAG | u64::from(pid)
-    }
-
-    #[inline]
-    pub fn spawn(path: &[u8], argv: &[u8]) -> i64 {
-        // `raw4` owns the single unsafe asm block; the kernel validates both
-        // user buffers with `userptr` before dereferencing them.
-        raw4(
-            NR_SPAWN,
-            path.as_ptr() as u64,
-            path.len() as u64,
-            argv.as_ptr() as u64,
-            argv.len() as u64,
-        )
-    }
-
-    #[inline]
-    pub fn waitpid(pid: u32, opts: u64) -> i64 {
-        // Integer arguments only; no user pointer is passed.
-        raw2(NR_WAITPID, u64::from(pid), opts)
-    }
-
-    /// Blocking form: bounded `Yield` loop around the non-blocking syscall.
-    /// The child is `Ready` only after the first Yield, which is what makes
-    /// this a real hand-off rather than a spin.
-    pub fn wait_blocking(pid: u32) -> i64 {
-        let mut spins: u32 = 0;
-        loop {
-            let ret = waitpid(pid, 0);
-            if ret != EAGAIN {
-                return ret;
-            }
-            if spins >= super::MAX_WAITS {
-                return EAGAIN;
-            }
-            spins = spins.saturating_add(1);
-            let _ = super::sys::yield_now();
+/// Blocking form: bounded `Yield` loop around the non-blocking
+/// `sys::waitpid`. The child is `Ready` only after the first Yield, which
+/// is what makes this a real hand-off rather than a spin. Returns
+/// `sys::EBUSY` when the budget is exhausted (the child is still alive — a
+/// lost child fails, never spins forever).
+fn wait_blocking(pid: u32) -> i64 {
+    let mut spins: u32 = 0;
+    loop {
+        let ret = sys::waitpid(pid, 0);
+        if ret != sys::EBUSY {
+            return ret;
         }
-    }
-
-    #[inline]
-    pub fn kill(pid: u32) -> i64 {
-        // Integer argument only.
-        raw1(NR_KILL, u64::from(pid))
-    }
-
-    #[inline]
-    pub fn ipc_send(target: u64, bytes: &[u8]) -> i64 {
-        // The kernel validates the buffer with `userptr` first.
-        raw3(
-            NR_IPC_SEND,
-            target,
-            bytes.as_ptr() as u64,
-            bytes.len() as u64,
-        )
-    }
-
-    #[inline]
-    pub fn ipc_recv(buf: &mut [u8]) -> i64 {
-        // The kernel validates the buffer with `userptr` first.
-        raw2(NR_IPC_RECV, buf.as_mut_ptr() as u64, buf.len() as u64)
-    }
-
-    #[inline]
-    pub fn ipc_close() -> i64 {
-        // No arguments, no memory touched by this wrapper.
-        raw0(NR_IPC_CLOSE)
-    }
-
-    #[inline(always)]
-    fn raw0(nr: u64) -> i64 {
-        // SAFETY: `int 0x80` is the DPL3 gate; no user memory is passed.
-        unsafe { raw(nr, 0, 0, 0, 0, 0, 0) }
-    }
-
-    #[inline(always)]
-    fn raw1(nr: u64, a1: u64) -> i64 {
-        // SAFETY: scalar argument only.
-        unsafe { raw(nr, a1, 0, 0, 0, 0, 0) }
-    }
-
-    #[inline(always)]
-    fn raw2(nr: u64, a1: u64, a2: u64) -> i64 {
-        // SAFETY: scalar/pointer pair; the kernel validates any pointer.
-        unsafe { raw(nr, a1, a2, 0, 0, 0, 0) }
-    }
-
-    #[inline(always)]
-    fn raw3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
-        // SAFETY: `(handle, ptr, len)`; the kernel validates ptr/len.
-        unsafe { raw(nr, a1, a2, a3, 0, 0, 0) }
-    }
-
-    #[inline(always)]
-    fn raw4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
-        // SAFETY: `(path_ptr, path_len, argv_ptr, argv_len)`; both user
-        // buffers are validated by the kernel before any dereference.
-        unsafe { raw(nr, a1, a2, a3, a4, 0, 0) }
-    }
-
-    #[inline(always)]
-    unsafe fn raw(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
-        let ret: i64;
-        // SAFETY: the ABI's entry gate and argument registers; `nostack`
-        // because the CPU switches to the kernel stack on CPL3 entry. The
-        // kernel never trusts the values carried in these registers.
-        unsafe {
-            core::arch::asm!(
-                "int 0x80",
-                inlateout("rax") nr as i64 => ret,
-                in("rdi") a1,
-                in("rsi") a2,
-                in("rdx") a3,
-                in("r10") a4,
-                in("r8") a5,
-                in("r9") a6,
-                options(nostack),
-            );
+        if spins >= MAX_WAITS {
+            return sys::EBUSY;
         }
-        ret
+        spins = spins.saturating_add(1);
+        let _ = sys::yield_now();
     }
 }
 
@@ -537,11 +422,11 @@ fn child_echo_proof() -> ! {
     expect(sys::fs_close(verify) == 0, b"child close after verify");
 
     expect(
-        gitsys::ipc_send(gitsys::handle(parent), ECHO) == ECHO.len() as i64,
+        sys::ipc_send(sys::ipc_handle(parent), ECHO) == ECHO.len() as i64,
         b"child IpcSend",
     );
-    expect(gitsys::ipc_close() == 0, b"child IpcClose");
-    expect(gitsys::kill(0) == 0, b"child Kill(0)");
+    expect(sys::ipc_close() == 0, b"child IpcClose");
+    expect(sys::kill(0) == 0, b"child Kill(0)");
     let _ = sys::yield_now();
     loop {
         core::hint::spin_loop();
@@ -601,16 +486,16 @@ fn child_net_proof() -> ! {
     );
 
     expect(
-        gitsys::ipc_send(gitsys::handle(parent), CHILD_NET_DONE) == CHILD_NET_DONE.len() as i64,
+        sys::ipc_send(sys::ipc_handle(parent), CHILD_NET_DONE) == CHILD_NET_DONE.len() as i64,
         b"child simultaneous socket report",
     );
     expect(
-        gitsys::ipc_send(gitsys::handle(parent), ECHO) == ECHO.len() as i64,
+        sys::ipc_send(sys::ipc_handle(parent), ECHO) == ECHO.len() as i64,
         b"child IpcSend echo",
     );
     handle_buf().copy_from_slice(&child_socket.to_le_bytes());
     expect(
-        gitsys::ipc_send(gitsys::handle(parent), handle_buf()) == 8,
+        sys::ipc_send(sys::ipc_handle(parent), handle_buf()) == 8,
         b"child IpcSend its socket handle",
     );
 
@@ -627,13 +512,13 @@ fn child_net_proof() -> ! {
     expect(sys::sock_close(child_socket) == 0, b"child close its socket");
     deny_socket(child_socket, b"closed child socket remained usable");
     expect(
-        gitsys::ipc_send(gitsys::handle(parent), CHILD_NET_CLOSED)
+        sys::ipc_send(sys::ipc_handle(parent), CHILD_NET_CLOSED)
             == CHILD_NET_CLOSED.len() as i64,
         b"child closed socket report",
     );
-    expect(gitsys::ipc_close() == 0, b"child IpcClose");
+    expect(sys::ipc_close() == 0, b"child IpcClose");
     sys::write_str("ugit: child done\n");
-    expect(gitsys::kill(0) == 0, b"child Kill(0)");
+    expect(sys::kill(0) == 0, b"child Kill(0)");
     let _ = sys::yield_now();
     loop {
         core::hint::spin_loop();
@@ -643,29 +528,29 @@ fn child_net_proof() -> ! {
 /// First spawn: the original fail-closed Spawn, Waitpid, IPC and FS proof.
 fn git_proof() {
     expect(
-        gitsys::spawn(b"/NO-SUCH.ELF", ARGV) == sys::EINVAL,
+        sys::spawn(b"/NO-SUCH.ELF", ARGV) == sys::EINVAL,
         b"unknown image spawned",
     );
     expect(
-        gitsys::ipc_send(0x1234, ECHO) == sys::EPERM,
+        sys::ipc_send(0x1234, ECHO) == sys::EPERM,
         b"forged IPC handle accepted",
     );
 
-    let pid = gitsys::spawn(IMAGE_PATH, ARGV);
+    let pid = sys::spawn(IMAGE_PATH, ARGV);
     expect(pid > 0, b"Spawn /GIT.ELF");
     expect(
-        gitsys::wait_blocking(pid as u32) == 0,
+        wait_blocking(pid as u32) == 0,
         b"Waitpid child status",
     );
     expect(
-        gitsys::wait_blocking(pid as u32) == sys::EINVAL,
+        wait_blocking(pid as u32) == sys::EINVAL,
         b"reaped child still waitable",
     );
 
-    let n = gitsys::ipc_recv(back());
+    let n = sys::ipc_recv(back());
     expect(n == ECHO.len() as i64, b"IpcRecv length");
     expect(eq(&back()[..ECHO.len()], ECHO), b"IpcRecv bytes differ");
-    expect(gitsys::ipc_recv(back()) == 0, b"IpcRecv did not drain");
+    expect(sys::ipc_recv(back()) == 0, b"IpcRecv did not drain");
 
     let fd = sys::fs_open(ECHO_PATH, sys::O_RDONLY);
     expect(fd > 0, b"open child's /GIT.ECHO");
@@ -683,11 +568,11 @@ fn git_proof() {
 fn git_net_proof() {
     let first = connect_mock(PARENT_PORT);
     send_request(first, PARENT_REQUEST);
-    let pid = gitsys::spawn(IMAGE_PATH, ARGV_NET);
+    let pid = sys::spawn(IMAGE_PATH, ARGV_NET);
     expect(pid > 0, b"Spawn /GIT.ELF");
     handle_buf().copy_from_slice(&first.to_le_bytes());
     expect(
-        gitsys::ipc_send(gitsys::handle(pid as u32), handle_buf()) == 8,
+        sys::ipc_send(sys::ipc_handle(pid as u32), handle_buf()) == 8,
         b"parent IpcSend socket handle",
     );
     expect(
@@ -716,7 +601,7 @@ fn git_net_proof() {
         (child_socket as u64) & 0xffff_ffff != (first as u64) & 0xffff_ffff,
         b"parent and child handle slots alias",
     );
-    expect(gitsys::ipc_recv(back()) == 0, b"IpcRecv did not drain");
+    expect(sys::ipc_recv(back()) == 0, b"IpcRecv did not drain");
 
     // The child is alive and holding child_socket open here. Neither PID may
     // write, consume, or abort the other's connection; the pinned parent reply
@@ -728,18 +613,18 @@ fn git_net_proof() {
         b"simultaneous responses are byte-identical",
     );
     expect(
-        gitsys::ipc_send(gitsys::handle(pid as u32), PARENT_NET_READ)
+        sys::ipc_send(sys::ipc_handle(pid as u32), PARENT_NET_READ)
             == PARENT_NET_READ.len() as i64,
         b"parent IpcSend simultaneous acknowledgement",
     );
 
-    let status = gitsys::wait_blocking(pid as u32);
+    let status = wait_blocking(pid as u32);
     sys::write_str("ugit: wait status=");
     write_u64(status as u64);
     sys::write_str("\n");
     expect(status == 0, b"Waitpid child status");
     expect(
-        gitsys::wait_blocking(pid as u32) == sys::EINVAL,
+        wait_blocking(pid as u32) == sys::EINVAL,
         b"reaped child still waitable",
     );
     expect(
@@ -750,7 +635,7 @@ fn git_net_proof() {
         eq(&back()[..CHILD_NET_CLOSED.len()], CHILD_NET_CLOSED),
         b"child closed report bytes",
     );
-    expect(gitsys::ipc_recv(back()) == 0, b"IpcRecv did not drain");
+    expect(sys::ipc_recv(back()) == 0, b"IpcRecv did not drain");
 
     // Child close + release_pid ran during the wait. The parent handle must
     // still be owned and closable; it must not have been retired collaterally.
@@ -831,7 +716,7 @@ fn ipc_recv_exact(buf: &mut [u8]) -> i64 {
     let mut polls = 0u32;
     let deadline = sys::time() + OP_MS;
     while total < buf.len() {
-        let n = gitsys::ipc_recv(&mut buf[total..]);
+        let n = sys::ipc_recv(&mut buf[total..]);
         if n > 0 {
             let count = n as usize;
             expect(count <= buf.len() - total, b"IpcRecv overflow");

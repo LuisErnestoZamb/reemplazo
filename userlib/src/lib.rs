@@ -49,6 +49,25 @@ pub const NR_TLS_UPGRADE: u64 = 21;
 // Persistent bring-up log (mirrors kernel/src/userland/log.rs).
 pub const NR_LOG_WRITE: u64 = 28;
 pub const NR_LOG_READ: u64 = 29;
+// ALLOC_P0 — anonymous, page-backed user allocations (mirrors
+// kernel/src/userland/mm.rs). These deliberately small interfaces are not
+// Linux mmap: the kernel chooses the address and mappings are always RW.
+pub const NR_MMAP: u64 = 31;
+pub const NR_MUNMAP: u64 = 32;
+// Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
+// and kernel/src/userland/ipc.rs).
+/// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
+pub const NR_SPAWN: u64 = 22;
+/// `Waitpid(pid: u32, opts: u64) -> exit_code`
+pub const NR_WAITPID: u64 = 23;
+/// `Kill(pid: u32) -> i64` (`pid == 0` means self)
+pub const NR_KILL: u64 = 24;
+/// `IpcSend(handle: u64, buf: *const u8, len: u64) -> i64`
+pub const NR_IPC_SEND: u64 = 25;
+/// `IpcRecv(buf: *mut u8, len: u64) -> i64`
+pub const NR_IPC_RECV: u64 = 26;
+/// `IpcClose() -> i64`
+pub const NR_IPC_CLOSE: u64 = 27;
 
 // --- Hito 4: open flags and wire layouts ---------------------------------
 /// Read-only access (the default).
@@ -75,10 +94,18 @@ pub const DIRENT_NAME: usize = DIRENT_LEN - 2;
 // --- Errnos (mirror kernel/src/userland/syscall.rs) ----------------------
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
+pub const ENOMEM: i64 = -12;
 pub const EPERM: i64 = -13;
 pub const ENOSYS: i64 = -38;
 /// `SockRecv` had no data ready: call `yield_now` and retry (hito 5).
 pub const EAGAIN: i64 = -11;
+/// `Waitpid` found the named child still alive: poll again later — the
+/// kernel never blocks, so call [`yield_now`] and retry. The value is
+/// Linux's `EBUSY`, deliberately *not* the unified `EAGAIN` (`-11`, the
+/// network's "no data ready"): the number is frozen because changing it
+/// would silently change every live `Waitpid` caller (see
+/// `kernel/src/userland/spawn.rs`, the only producer).
+pub const EBUSY: i64 = -16;
 
 /// Write `s` to stdout (fd 1). Returns the byte count, or a negative errno.
 #[inline]
@@ -401,6 +428,152 @@ pub fn tls_upgrade(handle: i64, host: &[u8]) -> i64 {
     )
 }
 
+// --- ALLOC_P0: anonymous user pages ---------------------------------------
+
+/// Map `len` bytes of zeroed, anonymous, user-RW memory. The kernel rounds
+/// the length up to whole pages and chooses a page-aligned address in the
+/// current process's bounded allocation window. `len == 0` is invalid.
+///
+/// This is intentionally not a Linux-compatible `mmap`: there are no hints,
+/// protection flags, file descriptors, or shared mappings yet.
+#[inline]
+pub fn mmap(len: usize) -> Result<core::ptr::NonNull<u8>, i64> {
+    let ret = arch::syscall1(NR_MMAP, len as u64);
+    if ret < 0 {
+        return Err(ret);
+    }
+    core::ptr::NonNull::new(ret as *mut u8).ok_or(EFAULT)
+}
+
+/// Unmap one complete mapping returned by [`mmap`]. `len` must be the exact
+/// requested length; partial unmapping, splitting, and arbitrary addresses
+/// are rejected. Returns `0` on success or a negative errno.
+#[inline]
+pub fn munmap(ptr: core::ptr::NonNull<u8>, len: usize) -> i64 {
+    arch::syscall2(NR_MUNMAP, ptr.as_ptr() as u64, len as u64)
+}
+
+// --- Hito 6: processes and IPC (kernel spawn.rs / ipc.rs) -----------------
+
+/// `WNOHANG` flag for [`waitpid`]: answer `0` instead of [`EBUSY`] while
+/// nothing is reapable yet.
+pub const WNOHANG: u64 = 1;
+
+/// Hard cap per IPC inbox, in bytes (kernel `ipc::IPC_CAP`; four KiB are
+/// statically allocated per live process). `ipc_send`/`ipc_recv` lengths
+/// above this are refused with [`EINVAL`].
+pub const IPC_CAP: usize = 4 * 1024;
+
+/// Tag that makes an IPC target unmistakably an IPC handle (console fds
+/// start at 0, volume fds at `0x4000_0000`; same constant as kernel
+/// `ipc::IPC_TAG`).
+pub const IPC_TAG: u64 = 0x5000_0000;
+
+/// Opaque IPC handle for `pid` (kernel `ipc::handle`). The user only ever
+/// passes this value back; it is not a table index, and no user code can
+/// construct an inbox address from it.
+#[inline]
+pub fn ipc_handle(pid: u32) -> u64 {
+    IPC_TAG | u64::from(pid)
+}
+
+/// Spawn a child process from the kernel's one registered user executable.
+///
+/// The kernel only accepts the image staged for this boot (the smoke volume
+/// carries `/GIT.ELF`, kernel `spawn::GIT_IMAGE`); any other path is a
+/// lookup failure, never a silent fallback. `argv` is a flat, NUL-separated
+/// and NUL-terminated blob: at most 160 bytes and at most four arguments
+/// (kernel `MAX_ARGC`) are representable. The kernel writes `argc`, the
+/// first two argv pointers, the spawning pid and the strings into the
+/// child's own bottom stack page (`spawn::ARGV_BASE`); a process that was
+/// loaded but never spawned reads `argc == 0` there.
+///
+/// The child starts `Ready` but nothing runs until this process calls
+/// [`yield_now`] — there is no implicit context switch inside a syscall.
+///
+/// Returns the child pid, or a negative errno: [`EINVAL`] (empty/over-long
+/// path, unknown image, malformed argv blob, no staged executable, malformed
+/// ELF), [`EPERM`] (the bounded child table is full — a live child is never
+/// overwritten — or the scheduler refused the spawn), [`EFAULT`] (unmapped
+/// pointer, or the argv block could not be written).
+#[inline]
+pub fn spawn(path: &[u8], argv: &[u8]) -> i64 {
+    arch::syscall4(
+        NR_SPAWN,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        argv.as_ptr() as u64,
+        argv.len() as u64,
+    )
+}
+
+/// Poll one child's waitable status — a bounded poll, never a block.
+///
+/// `pid == 0` reaps any terminated child of this process (lowest live pid
+/// wins); a specific `pid` must name a child of this process. The table is
+/// indexed by slot, so a stale pid can never alias another parent's child.
+/// Returns the child's exit code on the one successful reap (each exited
+/// child can be reaped exactly once), [`EBUSY`] while the child is still
+/// alive (call [`yield_now`] and retry), `0` when [`WNOHANG`] is set and
+/// nothing is reapable, and [`EINVAL`] for an unknown or already-reaped
+/// pid.
+///
+/// Note the kernel's actual contract: `WNOHANG`'s "nothing to reap" answer
+/// is also `0`, indistinguishable from a genuine exit code `0` — a caller
+/// that must tell the two apart cannot use [`WNOHANG`].
+#[inline]
+pub fn waitpid(pid: u32, opts: u64) -> i64 {
+    arch::syscall2(NR_WAITPID, u64::from(pid), opts)
+}
+
+/// Terminate a live child (`pid`), or the caller itself (`pid == 0`, or any
+/// `pid` equal to the caller's own). `Kill(0)` deliberately does **not**
+/// take the boot-proof exit path: a short-lived child hands control back to
+/// its parent with one [`yield_now`] instead of ending the smoke. Returns
+/// `0` on success, [`EPERM`] otherwise — PID0 (the ring-0 idle context) is
+/// never killable, and a process that is not a live child of the caller is
+/// refused. Every termination releases the victim's owned resources before
+/// publishing its waitable status.
+#[inline]
+pub fn kill(pid: u32) -> i64 {
+    arch::syscall1(NR_KILL, u64::from(pid))
+}
+
+/// Send up to [`IPC_CAP`] bytes into the target's inbox. Returns the byte
+/// count on success; a full inbox is refused with [`EPERM`], never
+/// truncated, and a forged/invalid handle (anything below [`IPC_TAG`]) is
+/// also [`EPERM`]. A length above [`IPC_CAP`] is [`EINVAL`]; an unmapped
+/// buffer is [`EFAULT`]. The first message opens the target's inbox, so a
+/// child can report before its parent has ever called [`ipc_recv`].
+#[inline]
+pub fn ipc_send(target: u64, bytes: &[u8]) -> i64 {
+    arch::syscall3(
+        NR_IPC_SEND,
+        target,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+    )
+}
+
+/// Drain up to `buf.len()` bytes from the caller's own inbox into `buf`.
+/// Returns the byte count, `0` when the inbox is empty (poll — the kernel
+/// never blocks a receiver; unread bytes stay queued), or a negative
+/// errno: [`EINVAL`] when `buf.len()` exceeds [`IPC_CAP`], [`EFAULT`] for
+/// an unmapped buffer, and [`EPERM`] for PID0, which never owns an inbox.
+#[inline]
+pub fn ipc_recv(buf: &mut [u8]) -> i64 {
+    arch::syscall2(NR_IPC_RECV, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+/// Close and drain the caller's own inbox (`0` on success). The kernel owns
+/// the channel's open flag: a later [`ipc_send`] to this process's handle
+/// opens it again as a fresh, empty inbox, and termination drains it in any
+/// case ([`EPERM`] for PID0, which never owns one).
+#[inline]
+pub fn ipc_close() -> i64 {
+    arch::syscall0(NR_IPC_CLOSE)
+}
+
 /// The one piece of unsafe in this crate: the raw `int 0x80` wrappers.
 mod arch {
     #![allow(unsafe_code)]
@@ -420,11 +593,12 @@ mod arch {
         unsafe { raw(nr, a1, 0, 0, 0, 0, 0) }
     }
 
-    /// Invoke a syscall with two arguments (hito 3: `vga_peek`).
+    /// Invoke a syscall with two integer arguments.
     #[inline(always)]
     pub fn syscall2(nr: u64, a1: u64, a2: u64) -> i64 {
-        // SAFETY: a1/a2 are bounded integer coordinates; the kernel
-        // validates them before touching hardware.
+        // SAFETY: both arguments are integers, not Rust references. Each
+        // kernel handler validates their meaning (VGA coordinates, or a
+        // previously registered mapping address and length) before use.
         unsafe { raw(nr, a1, a2, 0, 0, 0, 0) }
     }
 

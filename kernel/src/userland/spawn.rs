@@ -8,9 +8,9 @@
 //! child starts `Ready`, so the caller decides when it runs by yielding —
 //! there is no implicit context switch inside a syscall.
 //!
-//! `Waitpid(pid, opts)` is a bounded poll: it returns `EAGAIN` while the child
-//! is alive, and the `user/git` wrapper loops with `Yield` until the child
-//! terminates. Each exited child can be reaped only once. `Kill(0)` terminates
+//! `Waitpid(pid, opts)` is a bounded poll: it returns [`EBUSY`] (`-16`) while
+//! the child is alive, and the `user/git` wrapper loops with `Yield` until the
+//! child terminates. Each exited child can be reaped only once. `Kill(0)` terminates
 //! the caller **without** taking the boot-proof exit path
 //! (`sched::exit_current`), so a short-lived child can hand control back to its
 //! parent with one `Yield` instead of triggering the hito-2 proof chain that
@@ -46,11 +46,17 @@ pub const NR_WAITPID: u64 = 23;
 /// `Kill(pid: u32) -> i64` (`pid == 0` means self)
 pub const NR_KILL: u64 = 24;
 
-/// Poll again later. Deliberately outside the milestone-1 errno set so a
-/// caller cannot mistake it for success; the `userlib`-style wrapper turns it
-/// into a blocking loop with a hard yield budget.
-pub const EAGAIN: i64 = -16;
-/// Non-blocking `Waitpid`: return `0` instead of [`EAGAIN`].
+/// Poll again later: the named child is still alive.
+///
+/// The **value** predates the unified errno table and is deliberately *not*
+/// the unified `EAGAIN` (`-11`, owned by `net.rs` for "no data ready").
+/// `-16` is Linux's `EBUSY`, so the name says what the number is on Linux
+/// while this doc says what it means here — the two markers can never be
+/// confused by a caller. The number is frozen: changing it would silently
+/// change every live `Waitpid` caller, so it stays `-16` until a migration
+/// can update the producers and the consumers in one change.
+pub const EBUSY: i64 = -16;
+/// Non-blocking `Waitpid`: return `0` instead of [`EBUSY`].
 pub const WNOHANG: u64 = 1;
 
 /// The only executable the smoke's user volume carries. The ISO stages the
@@ -292,7 +298,7 @@ fn sys_waitpid(pid: u32, opts: u64) -> i64 {
         if opts & WNOHANG != 0 {
             return 0;
         }
-        return EAGAIN;
+        return EBUSY;
     }
     let Some(child) = find_child(parent, pid) else {
         return EINVAL;
@@ -300,7 +306,7 @@ fn sys_waitpid(pid: u32, opts: u64) -> i64 {
     match child.state.load(Ordering::Acquire) {
         CHILD_EXITED => reap(child).unwrap_or(EINVAL),
         _ if opts & WNOHANG != 0 => 0,
-        _ => EAGAIN,
+        _ => EBUSY,
     }
 }
 
