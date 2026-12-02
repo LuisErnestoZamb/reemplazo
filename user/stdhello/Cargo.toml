@@ -1,0 +1,17 @@
+[package]
+name = "user-stdhello"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace: building ALLOC_P0 does not require root manifest or
+# xtask edits. The actual P0 build uses the installed x86_64-unknown-none
+# core; targets/ contains the future custom-target/build-std specification.
+[workspace]
+
+[dependencies]
+userlib = { path = "../../userlib" }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
