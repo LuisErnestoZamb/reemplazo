@@ -919,6 +919,9 @@ fn smoke_user(root: &Path) -> bool {
         // read-back before handing control back to PID0.
         "USER_FS_OK",
         "USER_EDITOR_OK",
+        // UAL-4b: ordinary CPL3 pixel stores are sampled through the surface's
+        // physical frames; stale handles/VAs and both memory budgets fail closed.
+        "USER_SURFACE_OK",
         // Hito 5: the same CPL3 process resolves the mock's DNS address,
         // posts to the chat mock over syscalls 16-19 and compares the reply
         // before calling exit(0).

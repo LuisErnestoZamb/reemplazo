@@ -6,6 +6,7 @@
 
 use mmpolicy::{
     Errno, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
+    MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_PROCESS,
     MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, Region, RegionKind, UnmapRequest, VmaSet,
     checked_mapping_end, mapping_len, mapping_window, ranges_overlap,
 };
@@ -677,6 +678,12 @@ fn fixed_vma_insert_rejects_overlap_and_malformed_extents_atomically() {
         Err(Errno::Fault)
     );
     assert_eq!(
+        vmas.insert_fixed(USER_BASE + 2 * PAGE_SIZE, PAGE_SIZE, RegionKind::Surface),
+        Err(Errno::Fault),
+        "a surface cannot enter through the fixed/anonymous accounting path"
+    );
+    assert_eq!(vmas, before);
+    assert_eq!(
         vmas.insert_fixed(USER_BASE + 5 * PAGE_SIZE, PAGE_SIZE, RegionKind::Stack),
         Err(Errno::Fault),
         "a fixed VMA may not collide with the anonymous allocation window"
@@ -784,4 +791,183 @@ fn drain_rejects_live_pages_underflow_without_wrapping() {
     assert_eq!(vmas.drain_next(), Err(Errno::Fault));
     assert_eq!(vmas.live_pages(), 0, "no usize underflow wrap");
     assert_eq!(vmas, before, "the live VMA is not popped on error");
+}
+
+// --- shared surfaces: independent pages, unified VMA slots (UAL-4b) ---------
+
+#[test]
+fn surface_insert_release_round_trip_preserves_anonymous_accounting() {
+    let mut vmas = set(16);
+    let base = USER_END;
+    let region = vmas
+        .insert_surface(base, 4 * PAGE_SIZE)
+        .expect("surface inserted");
+    assert_eq!(region.kind(), RegionKind::Surface);
+    assert!(region.is_surface());
+    assert!(!region.is_anonymous());
+    assert!(vmas.contains(base + 1, base + 4 * PAGE_SIZE));
+    assert_eq!(vmas.surface_pages(), 4);
+    assert_eq!(vmas.live_pages(), 0);
+    assert_eq!(vmas.next(), USER_BASE);
+
+    let before = vmas;
+    assert_eq!(
+        vmas.release_surface(base, PAGE_SIZE),
+        Err(Errno::Invalid),
+        "partial surface release is refused"
+    );
+    assert_eq!(vmas, before);
+    assert_eq!(
+        vmas.release_surface(base, 4 * PAGE_SIZE),
+        Ok(region),
+        "the exact view is released"
+    );
+    assert_eq!(vmas.surface_pages(), 0);
+    assert_eq!(vmas.live_pages(), 0);
+    assert!(!vmas.contains(base, base + PAGE_SIZE));
+}
+
+#[test]
+fn full_screen_surface_exceeds_anonymous_cap_but_fits_surface_cap() {
+    let mut vmas = set(64);
+    const { assert!(MAX_SURFACE_PAGES_PER_MAPPING > MAX_LIVE_PAGES) };
+    vmas.insert_surface(USER_END, MAX_SURFACE_MAPPING_BYTES)
+        .expect("1280x800x4 surface accepted");
+    assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_MAPPING);
+    assert_eq!(vmas.live_pages(), 0);
+
+    vmas.insert_surface(
+        USER_END + MAX_SURFACE_MAPPING_BYTES,
+        (MAX_SURFACE_PAGES_PER_PROCESS - MAX_SURFACE_PAGES_PER_MAPPING) as u64 * PAGE_SIZE,
+    )
+    .expect("the remaining per-process surface pages are usable");
+    assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_PROCESS);
+    let before = vmas;
+    assert_eq!(
+        vmas.insert_surface(USER_END + 2 * MAX_SURFACE_MAPPING_BYTES, PAGE_SIZE),
+        Err(Errno::NoMemory),
+        "the independent per-process surface budget is enforced"
+    );
+    assert_eq!(vmas, before);
+}
+
+#[test]
+fn inserting_a_surface_does_not_change_live_pages() {
+    let mut vmas = set(64);
+    reserve(&mut vmas, 3);
+    let before_pages = vmas.live_pages();
+    vmas.insert_surface(USER_END, 65 * PAGE_SIZE)
+        .expect("65 surface pages do not use the 64-page anonymous budget");
+    assert_eq!(vmas.live_pages(), before_pages);
+    assert_eq!(vmas.surface_pages(), 65);
+}
+
+#[test]
+fn anonymous_cap_still_applies_after_a_large_surface_is_inserted() {
+    let mut vmas = set(64);
+    vmas.insert_surface(USER_END, MAX_SURFACE_MAPPING_BYTES)
+        .expect("large surface inserted");
+    reserve(&mut vmas, MAX_LIVE_PAGES as u64);
+    assert_eq!(vmas.live_pages(), MAX_LIVE_PAGES);
+    assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_MAPPING);
+    let before = vmas;
+    assert_eq!(
+        vmas.plan(MappingRequest::new(PAGE_SIZE).expect("valid request")),
+        Err(Errno::NoMemory),
+        "surface pages cannot enlarge the anonymous budget"
+    );
+    assert_eq!(vmas, before);
+}
+
+#[test]
+fn surface_insert_requires_a_shared_vma_slot() {
+    let mut vmas = set(64);
+    for index in 0..MAX_LIVE_VMAS {
+        vmas.insert_fixed(
+            USER_END + index as u64 * PAGE_SIZE,
+            PAGE_SIZE,
+            RegionKind::Stack,
+        )
+        .expect("fixed VMA inserted");
+    }
+    let before = vmas;
+    assert_eq!(
+        vmas.insert_surface(USER_END + MAX_LIVE_VMAS as u64 * PAGE_SIZE, PAGE_SIZE,),
+        Err(Errno::NoMemory)
+    );
+    assert_eq!(vmas, before, "slot exhaustion cannot change a counter");
+}
+
+#[test]
+fn surface_insert_rejects_overlap_with_a_live_vma() {
+    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
+    vmas.insert_fixed(USER_BASE, 2 * PAGE_SIZE, RegionKind::Loader)
+        .expect("loader inserted");
+    let before = vmas;
+    assert_eq!(
+        vmas.insert_surface(USER_BASE + PAGE_SIZE, 2 * PAGE_SIZE),
+        Err(Errno::Fault)
+    );
+    assert_eq!(vmas, before);
+}
+
+#[test]
+fn surface_insert_rejects_the_anonymous_window() {
+    let mut vmas = set(16);
+    let before = vmas;
+    assert_eq!(
+        vmas.insert_surface(USER_BASE + 4 * PAGE_SIZE, 2 * PAGE_SIZE),
+        Err(Errno::Fault)
+    );
+    assert_eq!(vmas, before);
+}
+
+#[test]
+fn surface_may_be_adjacent_to_the_anonymous_window() {
+    let mut vmas = set(16);
+    let base = vmas.limit();
+    vmas.insert_surface(base, PAGE_SIZE)
+        .expect("half-open ranges permit adjacency");
+    assert_eq!(vmas.regions()[0].base(), base);
+    assert_eq!(vmas.next(), USER_BASE);
+}
+
+#[test]
+fn every_failed_surface_insert_leaves_the_set_identical() {
+    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
+    vmas.insert_fixed(USER_BASE, PAGE_SIZE, RegionKind::Loader)
+        .expect("loader inserted");
+    let before = vmas;
+
+    for result in [
+        vmas.insert_surface(USER_END + 1, PAGE_SIZE),
+        vmas.insert_surface(USER_END, PAGE_SIZE + 1),
+        vmas.insert_surface(USER_END, 0),
+        vmas.insert_surface(USER_END, MAX_SURFACE_MAPPING_BYTES + PAGE_SIZE),
+        vmas.insert_surface(USER_BASE, PAGE_SIZE),
+        vmas.insert_surface(USER_BASE + 4 * PAGE_SIZE, PAGE_SIZE),
+    ] {
+        assert_eq!(result, Err(Errno::Fault));
+        assert_eq!(vmas, before, "a refusal mutated the VMA set");
+    }
+}
+
+#[test]
+fn anonymous_drain_skips_surface_vmas() {
+    let mut vmas = set(16);
+    let anonymous = reserve(&mut vmas, 1);
+    let surface = USER_END;
+    vmas.insert_surface(surface, 2 * PAGE_SIZE)
+        .expect("surface inserted");
+
+    let step = vmas
+        .drain_next()
+        .expect("valid anonymous mapping")
+        .expect("one anonymous VMA");
+    assert_eq!(step.base(), anonymous);
+    assert_eq!(vmas.drain_next(), Ok(None));
+    assert_eq!(vmas.live_pages(), 0);
+    assert_eq!(vmas.surface_pages(), 2);
+    assert!(vmas.contains(surface, surface + 2 * PAGE_SIZE));
+    assert!(vmas.regions().iter().any(|region| region.is_surface()));
 }

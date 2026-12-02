@@ -901,6 +901,16 @@ pub fn current_pid() -> u32 {
     sched_mut().current_pid
 }
 
+/// Does `pid` still name a live process? Every termination path that can own
+/// mappings drains them before publishing `Exited`, so the surface registry can
+/// use this predicate for its lazy dead-owner prune without racing that drain.
+pub(in crate::userland) fn process_is_live(pid: u32) -> bool {
+    let _guard = IrqGuard::lock();
+    sched_mut()
+        .proc(pid)
+        .is_some_and(|process| process.is_allocated() && process.state != State::Exited)
+}
+
 pub fn switch_count() -> u64 {
     SWITCHES.load(Ordering::Relaxed)
 }

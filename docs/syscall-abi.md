@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–32)
+# Userland syscall ABI (live, numbers 0–36)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 33 numbers `0..=32`.
+whole live surface is the 37 numbers `0..=36`.
 
 ## 1. Mechanism
 
@@ -63,6 +63,7 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → spawn::dispatch_spawn      (22, 23, 24 — and 25 … 27 delegated to ipc)
           → net::dispatch_net          (16 … 21)
           → log::dispatch_log          (28, 29)
+          → gfx_surface::dispatch_gfx_surface (33 … 36)
           → ENOSYS (-38)
 ```
 
@@ -72,7 +73,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-Every number from `0` to `32` is listed; there are no gaps and no unlisted
+Every number from `0` to `36` is listed; there are no gaps and no unlisted
 numbers. "Failure" lists the errno values the handler can actually return.
 
 | # | Name | Args (SysV order) | Success | Failure |
@@ -110,6 +111,10 @@ numbers. "Failure" lists the errno values the handler can actually return.
 | 30 | `key_read` | — | one key event, `0` when none is waiting | `-13` `EPERM` |
 | 31 | `mmap` | `len: u64` | the mapping's base address | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 32 | `munmap` | `address: u64, len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 33 | `gfx_surface_create` | `width: u64, height: u64` | opaque surface handle | `-1` `EINVAL`, `-12` `ENOMEM`, `-13` `EPERM` |
+| 34 | `gfx_surface_map` | `handle: i64` | page-aligned user VA of the first pixel | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
+| 35 | `gfx_surface_read` | `handle: i64, offset: u64, buf: *mut u8, len: u64` | bytes copied | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 36 | `gfx_surface_unmap` | `handle: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
 
 ### Notes on individual rows
 
@@ -161,10 +166,31 @@ numbers. "Failure" lists the errno values the handler can actually return.
   when no key event is waiting and a non-negative event code otherwise.
 - **31 `mmap`** is deliberately smaller than POSIX `mmap`: one bounded anonymous
   private, zero-filled, user-RW mapping per call, at a monotonically increasing
-  address above the process's highest loader page. `mmap`/`munmap` are the only
-  calls that touch the page tables, and both validate the result by reading every
-  committed mapping back before publishing it
+  address above the process's highest loader page. `mmap` validates the result
+  by reading every committed mapping back before publishing it
   (`kernel/src/userland/mm.rs`).
+- **33–36 `gfx_surface_*`** manage kernel-owned, zero-filled pixel frames. Pixels are
+  packed row-major, four bytes per pixel with no row padding, using the native
+  `0x00RRGGBB` little-endian representation. Dimensions are nonzero and capped at
+  1280×800 (1000 pages). A process may own two surfaces and at most 1024
+  surface pages (created but unmapped frames included); globally the registry
+  holds at most four surfaces and 4096
+  frames. These caps are independent of ALLOC_P0's 64-page anonymous budget,
+  although every mapped surface consumes one of the same 16 VMA slots.
+  Handles are tagged `0xC000_0000 | (generation << 32) | index`, disjoint from
+  volume and socket handles, and a live handle owned by another pid is `EPERM`.
+  `gfx_surface_map` chooses a monotonically advancing VA above the anonymous
+  window and below the stack; an unmapped VA is never re-issued. Ring 3 writes
+  pixels with ordinary stores. `gfx_surface_read` samples the backing physical
+  frames through the 4 GiB supervisor identity map, so no user VA is retained by
+  the kernel and the same mechanism can run under a foreign CR3. Its fourth
+  argument (`len`) is in **r10**, like every other fourth syscall argument.
+  `gfx_surface_unmap` clears the PTEs and VMA before retiring the handle and
+  freeing the frames exactly once; a second unmap or any stale-handle use is
+  `EINVAL`. Process teardown likewise clears surface PTEs without freeing their
+  frames, and the registry lazily prunes the dead owner's frames on the next
+  surface call (`kernel/src/userland/gfx_surface.rs`,
+  `kernel/src/userland/mm.rs`).
 
 ## 5. Errno values
 
@@ -223,8 +249,9 @@ user address into a pointer. The contract every syscall obeys:
 
 The **region model behind rule 3 is a real per-process VMA list** (landed in UAL-4a,
 commit `64b15f3`) — the allocator owns one `mmpolicy::VmaSet` per process (every loader
-`PT_LOAD` extent, the stack, and every live `mmap`), the scheduler republishes it
-on every context switch, and `mmap`/`munmap` republish it after each commit.
+`PT_LOAD` extent, the stack, every live `mmap`, and every mapped shared surface),
+the scheduler republishes it on every context switch, and the mapping/unmapping
+calls republish it after each commit.
 `kernel/src/userland/userptr.rs` is the authority for that contract and for the
 validation itself; the legacy coarse two-envelope entry point
 (`userptr::set_vm`) is deliberately refused so a fabricated envelope can never
@@ -240,12 +267,13 @@ fit inside one live VMA — and no live path depended on the looser rule (the
 
 `userlib/` is a `no_std`, zero-dependency crate that links into user ELFs. It
 mirrors **every** number and errno in §4 and §5 (`userlib/src/lib.rs`) and exposes
-typed wrappers: `write_str`, `write`, `exit`, `yield_now`/`r#yield`, `time`,
+typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`, `time`,
 `read`, `key_read`, `console_dims`, `vga_put_cell`, `vga_clear`, `vga_flush`,
 `vga_peek`, `log_write`, `log_read`, `fs_open`, `fs_close`, `fs_read`, `fs_write`,
 `fs_stat`, `fs_readdir`, `dns_resolve`, `sock_connect`, `sock_send`, `sock_recv`,
-`sock_close`, `tls_upgrade`, `mmap`, `munmap`, `spawn`, `waitpid`, `kill`,
-`ipc_send`, `ipc_recv`, `ipc_close`. Three decoding helpers sit beside them and
+`sock_close`, `tls_upgrade`, `mmap`, `munmap`, `gfx_surface_create`,
+`gfx_surface_map`, `gfx_surface_read`, `gfx_surface_unmap`, `spawn`, `waitpid`,
+`kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Three decoding helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name) and `ipc_handle` (the opaque inbox
 handle for a pid).
@@ -288,7 +316,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=32` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=36` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |
