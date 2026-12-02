@@ -558,6 +558,13 @@ the comparison is like-for-like. The window is 60 s of host CPU sampled from QEM
 The baseline's root cause was the UHCI busy-wait, which spun the whole 40 ms NAK window on
 every shell pump. The fix cuts the guest's idle cost by ~4.3×.
 
+**Only the two figures above are claimed.** A third number (89.17 %) circulated in an earlier
+revision of this document with no measurement record behind it: a search of the repository
+history and of the local session store found the string only inside compiled artifacts and
+inside the transcript that had asserted it, never in a measurement output. It was removed on
+2026-12-02 rather than kept as an unsourced figure. Any future number added to this table
+must come with the command output that produced it.
+
 **Attribution — why the residual is emulation overhead and not a busy-wait in our kernel.**
 Each of the following is a measurement.
 
