@@ -1,0 +1,106 @@
+# S0 patched `rust-src` substrate
+
+This workspace patches a disposable copy of the pinned nightly's `rust-src`.
+The installed toolchain is never edited. The only upstream change in S0 is the
+`target_os = "reemplazo"` allocator dispatch arm and its compile-only,
+always-allocation-failing module in
+`patches/0001-std-alloc-reemplazo-s0.patch`.
+
+The generated tree is `target/stdpal/rust-src/library/`; `target/` is ignored.
+Re-running the preparer replaces that whole generated tree, so local edits under
+it are intentionally discarded.
+
+## Prepare and build
+
+From this directory:
+
+```sh
+RUST_SRC=$(./prepare-sysroot.sh)
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  cargo +nightly-2026-11-20 -Zjson-target-spec build --release \
+  -Z build-std=std,panic_abort \
+  -Z build-std-features=compiler-builtins-mem \
+  --target targets/x86_64-reemplazo-user.json
+```
+
+The preparer prints the absolute patched `library/` path. It checks the full
+rustc commit (`6905905bb7727fd0f9223f5fdc9ad4e62236d5a2`), copies the installed
+`library/` tree into `target/`, checks the patch before applying it, and then
+requires both of these properties:
+
+- a second forward `git apply --check` fails, detecting double application;
+- `git apply --reverse --check` succeeds, identifying the expected patched
+  state.
+
+A source/patch context mismatch or a toolchain commit mismatch is fatal. All
+script writes are below `user/stdpal/target/stdpal/rust-src/`.
+
+For an isolated Cargo output directory as used in the recorded S0 build, add:
+
+```sh
+CARGO_TARGET_DIR=target/stdpal/after-target
+```
+
+to the build's environment. `STD-BUILD-LOG.md` records the real before/after
+commands, exit codes, and diagnostics.
+
+## How this Cargo finds the patched sources
+
+`RUST_SRC_PATH` is **not** a `build-std` override in the pinned Cargo. This was
+tested with a nonexistent value: the `core,alloc` build still exited 0 and named
+the installed sysroot's `core`, `alloc`, and `compiler-builtins` paths.
+
+The pinned Cargo source (`rust-lang/cargo` commit
+`f93c676e3e7ab1aee08dc95d869700f6b99a1a20`,
+`src/compiler/standard_lib.rs`, function `detect_sysroot_src_path`) first reads
+`__CARGO_TESTS_ONLY_SRC_ROOT`; without it, Cargo constructs
+`<sysroot>/lib/rustlib/src/rust/library`. The same source joins `Cargo.toml`
+directly onto the selected path, so the environment value must name the
+**`library/` directory**, not its parent.
+
+A nonexistent `__CARGO_TESTS_ONLY_SRC_ROOT=/definitely/not/a/rust-src` fails
+with exit 101 and `failed to read .../Cargo.toml`. The patched build's real log
+names `target/stdpal/rust-src/library/std`, proving that the out-of-tree copy is
+consumed. This variable is an internal Cargo test hook, not a stable interface;
+it is valid for this pinned toolchain and must be re-checked on any Cargo bump.
+The upstream source consulted is:
+
+```text
+https://github.com/rust-lang/cargo/blob/f93c676e3e7ab1aee08dc95d869700f6b99a1a20/src/compiler/standard_lib.rs
+```
+
+## `target_has_threads` probe (S0 / R6)
+
+Run:
+
+```sh
+./probe-max-threads.sh
+```
+
+The script creates same-basename target JSON variants below
+`target/stdpal/max-threads-probe/` and invokes:
+
+```sh
+rustc +nightly-2026-11-20 -Zunstable-options --print cfg --target <variant.json>
+```
+
+Observed result:
+
+```text
+baseline: target_has_threads=present
+max-threads=1: rejected as an unknown target-spec field
+singlethread=true: target_has_threads=absent
+RESULT: "singlethread": true controls target_has_threads on nightly-2026-11-20
+```
+
+Thus the plan's literal `max-threads` hypothesis is false for this rustc. The
+winning field is `"singlethread": true`. An unpatched `std` build with that
+field changed from eleven errors to seven: exactly the four `no_threads`
+diagnostics disappeared, with no new diagnostic.
+
+The tracked target JSON now sets only this additional field for the S1
+single-threaded stage. This is temporary staging, not thread support and not a
+claim that synchronization or TLS is implemented. S2 must remove it when real
+threads, futexes, TLS, and synchronization land. The S0 allocator is likewise
+compile-only: every allocation returns null, so no alignment or ownership
+contract is fabricated; S1 must replace it before any runtime allocation claim.

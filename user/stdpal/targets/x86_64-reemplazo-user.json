@@ -16,6 +16,7 @@
   "plt-by-default": false,
   "position-independent-executables": false,
   "relocation-model": "static",
+  "singlethread": true,
   "stack-probes": {
     "kind": "inline"
   },
