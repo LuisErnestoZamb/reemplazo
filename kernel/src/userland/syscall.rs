@@ -25,6 +25,14 @@ use crate::idt::Frame;
 
 use super::userptr;
 
+// Keep ALLOC_P0 inside the assigned dispatch surface; mod.rs remains owned by
+// the userland integrator. The path is relative to this file's directory.
+// The module is visible across `userland` (was syscall-private) so the
+// scheduler's termination paths can drain a dying process's mmap frames via
+// `mm::teardown_pid` (F1); the syscall handlers themselves stay `pub(super)`.
+#[path = "mm.rs"]
+pub(in crate::userland) mod mm;
+
 // --- Stable syscall numbers (mirrored in `userlib`) ----------------------
 /// `write(fd: u64, buf: *const u8, len: u64) -> i64`
 pub const NR_WRITE: u64 = 0;
@@ -34,10 +42,15 @@ pub const NR_EXIT: u64 = 1;
 pub const NR_YIELD: u64 = 2;
 /// `time() -> i64` (milliseconds since boot)
 pub const NR_TIME: u64 = 3;
+/// `mmap(len: u64) -> address` (ALLOC_P0 anonymous user-RW pages)
+pub const NR_MMAP: u64 = 31;
+/// `munmap(address: u64, len: u64) -> 0` (one whole ALLOC_P0 mapping)
+pub const NR_MUNMAP: u64 = 32;
 
 // --- Errno values (negative returns, mirrored in `userlib`) --------------
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
+pub const ENOMEM: i64 = -12;
 pub const EPERM: i64 = -13;
 pub const ENOSYS: i64 = -38;
 
@@ -80,6 +93,11 @@ pub fn dispatch_resume(frame: &mut Frame) -> *mut Frame {
 }
 
 fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
+    // The scheduler restores the loader-era coarse VMA on every switch. P0's
+    // per-PID high-water record re-publishes any live allocation envelope
+    // before *any* handler validates a user buffer; uninitialised processes
+    // are unaffected and retain the old fail-closed behaviour.
+    mm::republish_current();
     let nr = frame.rax;
     let ptr: *mut Frame = frame;
     let (ret, next) = match nr {
@@ -87,6 +105,8 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
         NR_EXIT => (sys_exit(frame.rdi as i64), ptr),
         NR_YIELD => (0, sys_yield(ptr)),
         NR_TIME => (sys_time(), ptr),
+        NR_MMAP => (mm::sys_mmap(frame.rdi), ptr),
+        NR_MUNMAP => (mm::sys_munmap(frame.rdi, frame.rsi), ptr),
         n => (
             crate::userland::console::dispatch_extra(
                 n,

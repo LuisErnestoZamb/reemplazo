@@ -6,6 +6,12 @@ publish.workspace = true
 
 [dependencies]
 mbi = { path = "../mbi" }
+# ALLOC_P0 mapping policy: the pure rules behind the bounded anonymous
+# user-mapping allocator (length rounding, per-process page/VMA budgets, VMA
+# bookkeeping, the allocation window, and the overlap predicate). Extracted
+# into a host-testable `no_std` crate because the kernel is only ever built
+# for x86_64-unknown-none and can therefore not be unit-tested on the host.
+mmpolicy = { path = "../mmpolicy" }
 # 8x8 bitmap glyphs for the framebuffer text mirror (M1 of the desktop
 # plan): MIT, `no_std` with default features off (basic latin only — the
 # console is ASCII). No runtime allocation.

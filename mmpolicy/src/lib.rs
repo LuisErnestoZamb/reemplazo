@@ -1,0 +1,718 @@
+//! ALLOC_P0 mapping policy — the pure rules behind the kernel's bounded
+//! anonymous user-mapping allocator.
+//!
+//! The kernel side of ALLOC_P0 (`kernel/src/userland/mm.rs`) owns the
+//! hardware: page-table walks, frame allocation, TLB invalidation, and the
+//! exact-frame readback. Everything *else* — how a request is rounded, how
+//! many pages or VMAs a process may hold, which mapping a `munmap` names, and
+//! where the next mapping may start — is policy. That policy lives here so it
+//! is machine-checkable on the host: the kernel crate is never built for the
+//! host (`x86_64-unknown-none` only), so policy that stays inside the kernel
+//! can only be proven by booting QEMU.
+//!
+//! # Scope (ALLOC_P0, deliberately small)
+//!
+//! - One process owns a fixed-capacity array of at most [`MAX_LIVE_VMAS`]
+//!   mappings, at most [`MAX_LIVE_PAGES`] live pages in total, and at most
+//!   [`MAX_PAGES_PER_MAPPING`] pages in any one mapping.
+//! - A mapping's virtual address is chosen by the kernel, always *above* the
+//!   previous mapping: addresses are never reused, not even after `munmap`.
+//! - `munmap` names one whole mapping: the exact base and the originally
+//!   requested length. Partial unmaps, splitting, hints, file mappings, and
+//!   `mprotect` do not exist here.
+//! - The allocation window is bounded by [`MAX_WINDOW_SPAN`] above the
+//!   loader's highest mapping, and never reaches into the stack.
+//!
+//! # Design notes
+//!
+//! - `#![no_std]`, `#![forbid(unsafe_code)]`, zero dependencies: this crate
+//!   is linked into the kernel and must not pull `std` or an allocator into
+//!   ring 0.
+//! - Every error is a numbered [`Errno`] whose value is exactly the kernel's
+//!   `EINVAL`/`EFAULT`/`ENOMEM`; the kernel asserts that correspondence at
+//!   compile time, so the syscall ABI cannot drift from this crate.
+//! - All arithmetic that could overflow is checked. A user-supplied length or
+//!   address never wraps, never panics, and never reaches the page tables.
+//!
+//! # Example
+//!
+//! ```
+//! use mmpolicy::{MappingRequest, VmaSet, PAGE_SIZE};
+//!
+//! let mut vmas = VmaSet::new(0x0000_0080_0000_0000, 0x0000_0080_0010_0000);
+//! let request = MappingRequest::new(PAGE_SIZE + 1).unwrap();
+//! // One requested byte over a page still costs two whole pages.
+//! assert_eq!(request.mapped_len(), 2 * PAGE_SIZE);
+//! assert_eq!(request.pages(), 2);
+//!
+//! let plan = vmas.plan(request).unwrap();
+//! vmas.reserve(plan).unwrap();
+//! assert_eq!(vmas.next(), 0x0000_0080_0000_0000 + 2 * PAGE_SIZE);
+//! ```
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// Page size in bytes. Must match the kernel's `FRAME_SIZE`; the kernel
+/// asserts that equality at compile time.
+pub const PAGE_SIZE: u64 = 4096;
+
+/// Maximum number of simultaneously live mappings (VMAs) per process.
+pub const MAX_LIVE_VMAS: usize = 16;
+
+/// Maximum number of pages in one mapping.
+pub const MAX_PAGES_PER_MAPPING: usize = 64;
+
+/// Maximum number of live pages across all of a process's mappings.
+pub const MAX_LIVE_PAGES: usize = 64;
+
+/// Maximum number of *requested* bytes in one mapping.
+pub const MAX_MAPPING_BYTES: u64 = MAX_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
+
+/// Upper bound on the distance between the loader's highest mapping and the
+/// end of the allocation window. Addresses are never reused, so the window is
+/// a one-way high-water mark, not a free-space map.
+pub const MAX_WINDOW_SPAN: u64 = 256 * PAGE_SIZE;
+
+/// Why a mapping request or an unmap request was refused.
+///
+/// The discriminants are the kernel's errno values, so the syscall ABI is
+/// exactly what it was before this policy was extracted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum Errno {
+    /// `EINVAL` (-1): the request itself is malformed (zero length, too
+    /// long, unaligned address, or a `munmap` that does not name exactly one
+    /// live mapping).
+    Invalid = -1,
+    /// `EFAULT` (-2): the request names something that cannot exist in this
+    /// address space (a bad loader envelope, or bookkeeping that does not
+    /// add up).
+    Fault = -2,
+    /// `ENOMEM` (-12): a bounded resource is exhausted (live pages, live
+    /// VMAs, or the allocation window).
+    NoMemory = -12,
+}
+
+impl Errno {
+    /// The numeric errno returned to user space.
+    pub const fn code(self) -> i64 {
+        self as i64
+    }
+}
+
+impl core::fmt::Display for Errno {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "invalid argument",
+            Self::Fault => "bad address",
+            Self::NoMemory => "out of memory",
+        })
+    }
+}
+
+impl core::error::Error for Errno {}
+
+/// Round a requested mapping length up to a page multiple and count pages.
+///
+/// The rules are the kernel's, unchanged:
+///
+/// - a zero length is `EINVAL`;
+/// - a length above [`MAX_MAPPING_BYTES`] is `EINVAL` (the cap is checked
+///   *before* rounding, so a length one byte over the cap is refused even
+///   though it would round to the same number of pages);
+/// - the length is rounded **up** to the next page multiple, so a
+///   non-page-multiple request costs a whole extra page;
+/// - the page count and the rounded length are computed with checked
+///   arithmetic, so a `u64` overflow is `EINVAL` rather than a wrap.
+///
+/// The returned tuple is `(mapped_len, pages)`.
+pub fn mapping_len(requested: u64) -> Result<(u64, usize), Errno> {
+    if requested == 0 || requested > MAX_MAPPING_BYTES {
+        return Err(Errno::Invalid);
+    }
+    let pages_u64 = requested.div_ceil(PAGE_SIZE);
+    let pages = usize::try_from(pages_u64).map_err(|_| Errno::Invalid)?;
+    let mapped_len = pages_u64.checked_mul(PAGE_SIZE).ok_or(Errno::Invalid)?;
+    Ok((mapped_len, pages))
+}
+
+/// A validated `mmap` request: the requested length plus its rounded
+/// mapping size and page count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappingRequest {
+    requested_len: u64,
+    mapped_len: u64,
+    pages: usize,
+}
+
+impl MappingRequest {
+    /// Validate a requested length and build the request.
+    ///
+    /// Fails with [`Errno::Invalid`] exactly like [`mapping_len`].
+    pub fn new(requested_len: u64) -> Result<Self, Errno> {
+        let (mapped_len, pages) = mapping_len(requested_len)?;
+        Ok(Self {
+            requested_len,
+            mapped_len,
+            pages,
+        })
+    }
+
+    /// The length the caller asked for, in bytes.
+    pub const fn requested_len(&self) -> u64 {
+        self.requested_len
+    }
+
+    /// The page-rounded size of the mapping, in bytes.
+    pub const fn mapped_len(&self) -> u64 {
+        self.mapped_len
+    }
+
+    /// The number of pages the mapping consumes.
+    pub const fn pages(&self) -> usize {
+        self.pages
+    }
+}
+
+/// A validated `munmap` request: the address plus the length the caller
+/// originally requested for that mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnmapRequest {
+    address: u64,
+    requested_len: u64,
+    mapped_len: u64,
+    pages: usize,
+}
+
+impl UnmapRequest {
+    /// Validate a `munmap(address, len)` request.
+    ///
+    /// The length is checked first (zero or over-long is [`Errno::Invalid`]),
+    /// then the address must be page-aligned (`[`Errno::Invalid`]). The order
+    /// matches the kernel's original pre-check order.
+    pub fn new(address: u64, requested_len: u64) -> Result<Self, Errno> {
+        let (mapped_len, pages) = mapping_len(requested_len)?;
+        if !address.is_multiple_of(PAGE_SIZE) {
+            return Err(Errno::Invalid);
+        }
+        Ok(Self {
+            address,
+            requested_len,
+            mapped_len,
+            pages,
+        })
+    }
+
+    /// The address the caller named.
+    pub const fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// The length the caller named. It must equal the length originally
+    /// requested for the mapping — `munmap` never takes a partial length.
+    pub const fn requested_len(&self) -> u64 {
+        self.requested_len
+    }
+
+    /// The page-rounded size of the mapping being released.
+    pub const fn mapped_len(&self) -> u64 {
+        self.mapped_len
+    }
+
+    /// The number of pages the mapping being release occupies.
+    pub const fn pages(&self) -> usize {
+        self.pages
+    }
+}
+
+/// The bounded window a process may allocate in.
+///
+/// `start` is the first address the allocator may hand out (the loader's
+/// highest mapping) and `limit` is the last address it may reach. The window
+/// only ever grows upward: virtual addresses are never reused in P0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappingWindow {
+    start: u64,
+    limit: u64,
+}
+
+impl MappingWindow {
+    /// The first address the allocator may use.
+    pub const fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// The last address the allocator may reach (exclusive).
+    pub const fn limit(&self) -> u64 {
+        self.limit
+    }
+}
+
+/// Derive a process's allocation window from the loader's coarse envelope.
+///
+/// The validation is the kernel's, unchanged: the loader's `brk` range must
+/// be page-aligned and inside the user window, the stack must sit above the
+/// `brk` range and inside the user window, and the allocation window is the
+/// smaller of "one [`MAX_WINDOW_SPAN`] above the `brk` range", the stack base,
+/// and the end of the user window. A malformed envelope is [`Errno::Fault`]
+/// (`EFAULT`), exactly as before.
+pub fn mapping_window(
+    user_base: u64,
+    user_end: u64,
+    brk_base: u64,
+    brk_end: u64,
+    stack_base: u64,
+    stack_end: u64,
+) -> Result<MappingWindow, Errno> {
+    if brk_base < user_base
+        || brk_end <= brk_base
+        || !brk_base.is_multiple_of(PAGE_SIZE)
+        || !brk_end.is_multiple_of(PAGE_SIZE)
+        || stack_base < brk_end
+        || stack_end <= stack_base
+        || stack_end > user_end
+    {
+        return Err(Errno::Fault);
+    }
+    let span_end = brk_end.checked_add(MAX_WINDOW_SPAN).ok_or(Errno::Fault)?;
+    let limit = span_end.min(stack_base).min(user_end);
+    Ok(MappingWindow {
+        start: brk_end,
+        limit,
+    })
+}
+
+/// Compute the exclusive end of a mapping inside a window.
+///
+/// The end is computed with checked arithmetic, and the whole range must lie
+/// inside `[window_start, window_end]`. A range that starts below the window,
+/// overflows `u64`, or ends past the limit is [`Errno::NoMemory`]
+/// (`ENOMEM`), matching the kernel's original window check.
+pub fn checked_mapping_end(
+    start: u64,
+    mapped_len: u64,
+    window_start: u64,
+    window_end: u64,
+) -> Result<u64, Errno> {
+    if start < window_start {
+        return Err(Errno::NoMemory);
+    }
+    let end = start.checked_add(mapped_len).ok_or(Errno::NoMemory)?;
+    if end > window_end {
+        return Err(Errno::NoMemory);
+    }
+    Ok(end)
+}
+
+/// Do two half-open address ranges overlap?
+///
+/// `[a_start, a_end)` overlaps `[b_start, b_end)` when each range starts
+/// before the other ends. Adjacent ranges (`a_end == b_start`) do **not**
+/// overlap. No arithmetic is performed, so the predicate cannot overflow.
+pub const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+/// One live mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    base: u64,
+    requested_len: u64,
+    mapped_len: u64,
+}
+
+impl Region {
+    /// The "no mapping here" slot value.
+    pub const EMPTY: Self = Self {
+        base: 0,
+        requested_len: 0,
+        mapped_len: 0,
+    };
+
+    /// The base address of the mapping.
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// The length originally requested for this mapping.
+    pub const fn requested_len(&self) -> u64 {
+        self.requested_len
+    }
+
+    /// The page-rounded size of this mapping.
+    pub const fn mapped_len(&self) -> u64 {
+        self.mapped_len
+    }
+
+    /// Is this slot occupied by a live mapping?
+    pub const fn is_live(&self) -> bool {
+        self.mapped_len != 0
+    }
+}
+
+/// A planned mapping that has not been reserved yet.
+///
+/// A plan is the preflight half of [`VmaSet::reserve`]: the kernel uses it to
+/// learn the address and size *before* touching the page tables, and reserves
+/// it only after every page is committed and read back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappingPlan {
+    request: MappingRequest,
+    base: u64,
+    end: u64,
+    region_index: usize,
+    previous_live_pages: usize,
+    new_live_pages: usize,
+}
+
+impl MappingPlan {
+    /// The base address the mapping would occupy.
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// The exclusive end address of the mapping.
+    pub const fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// The page-rounded size of the mapping.
+    pub const fn mapped_len(&self) -> u64 {
+        self.request.mapped_len()
+    }
+
+    /// The number of pages the mapping occupies.
+    pub const fn pages(&self) -> usize {
+        self.request.pages()
+    }
+
+    /// The VMA slot the mapping would occupy.
+    pub const fn region_index(&self) -> usize {
+        self.region_index
+    }
+
+    /// The process's live-page count before the mapping is reserved.
+    pub const fn previous_live_pages(&self) -> usize {
+        self.previous_live_pages
+    }
+
+    /// The process's live-page count after the mapping is reserved.
+    pub const fn new_live_pages(&self) -> usize {
+        self.new_live_pages
+    }
+}
+
+/// A planned release of one live mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleasePlan {
+    request: UnmapRequest,
+    region: Region,
+    region_index: usize,
+    new_live_pages: usize,
+    end: u64,
+}
+
+impl ReleasePlan {
+    /// The base address of the mapping to release.
+    pub const fn address(&self) -> u64 {
+        self.request.address()
+    }
+
+    /// The exclusive end address of the mapping to release.
+    pub const fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// The page-rounded size of the mapping to release.
+    pub const fn mapped_len(&self) -> u64 {
+        self.request.mapped_len()
+    }
+
+    /// The number of pages the mapping to release occupies.
+    pub const fn pages(&self) -> usize {
+        self.request.pages()
+    }
+
+    /// The VMA slot the mapping occupies.
+    pub const fn region_index(&self) -> usize {
+        self.region_index
+    }
+
+    /// The process's live-page count after the release.
+    pub const fn new_live_pages(&self) -> usize {
+        self.new_live_pages
+    }
+}
+
+/// One popped mapping of a whole-set drain.
+///
+/// [`VmaSet::drain_next`] returns one live mapping per call, in slot order,
+/// for a process-exit teardown: the kernel walks every page of
+/// `base()..end()`, clears the page-table entries, and frees each backing
+/// frame exactly once. The step is a snapshot — popping the mapping removes
+/// it from the bookkeeping, so a resumed drain can never return it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainStep {
+    base: u64,
+    end: u64,
+    pages: usize,
+}
+
+impl DrainStep {
+    /// The first address of the mapping being drained.
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// The exclusive end address of the mapping being drained.
+    pub const fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// The number of pages the mapping occupies.
+    pub const fn pages(&self) -> usize {
+        self.pages
+    }
+}
+
+/// A process's fixed-capacity mapping bookkeeping.
+///
+/// The type owns everything the kernel used to keep in `ProcessMm`: the
+/// high-water address, the live-page count, and the VMA array. It is a
+/// fixed-capacity array — no allocation, no `Vec`, no `alloc` — so it is safe
+/// to embed in the kernel's static state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmaSet {
+    window_start: u64,
+    next: u64,
+    limit: u64,
+    live_pages: usize,
+    regions: [Region; MAX_LIVE_VMAS],
+}
+
+impl VmaSet {
+    /// An empty set whose first mapping starts at `window_start` and whose
+    /// window ends at `limit`.
+    pub const fn new(window_start: u64, limit: u64) -> Self {
+        Self {
+            window_start,
+            next: window_start,
+            limit,
+            live_pages: 0,
+            regions: [Region::EMPTY; MAX_LIVE_VMAS],
+        }
+    }
+
+    /// The next address the allocator will hand out.
+    pub const fn next(&self) -> u64 {
+        self.next
+    }
+
+    /// The first address the allocator may use.
+    pub const fn window_start(&self) -> u64 {
+        self.window_start
+    }
+
+    /// The exclusive end of the allocation window.
+    pub const fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// The number of live pages across all mappings.
+    pub const fn live_pages(&self) -> usize {
+        self.live_pages
+    }
+
+    /// The live-page budget per process.
+    pub const fn max_live_pages(&self) -> usize {
+        MAX_LIVE_PAGES
+    }
+
+    /// The VMA slots, in slot order.
+    pub const fn regions(&self) -> &[Region; MAX_LIVE_VMAS] {
+        &self.regions
+    }
+
+    /// Find the live mapping with this exact base and requested length.
+    ///
+    /// Returns the slot index and the mapping, or `None` when no live mapping
+    /// matches. The match is exact on purpose: P0 has no address reuse, so
+    /// two live mappings never share a base.
+    pub fn find(&self, address: u64, requested_len: u64) -> Option<(usize, Region)> {
+        self.regions
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, region)| {
+                region.is_live() && region.base == address && region.requested_len == requested_len
+            })
+    }
+
+    /// Plan a mapping without changing any state.
+    ///
+    /// The checks are the kernel's, in the kernel's order: a free VMA slot
+    /// must exist ([`Errno::NoMemory`]), the live-page budget must not be
+    /// exceeded ([`Errno::NoMemory`]), and the mapping must fit inside the
+    /// window ([`Errno::NoMemory`]). The planned address is always the
+    /// current high-water mark, so it is never one that was used before.
+    pub fn plan(&self, request: MappingRequest) -> Result<MappingPlan, Errno> {
+        let Some(region_index) = self.regions.iter().position(|region| !region.is_live()) else {
+            return Err(Errno::NoMemory);
+        };
+        let new_live_pages = self
+            .live_pages
+            .checked_add(request.pages())
+            .ok_or(Errno::NoMemory)?;
+        if new_live_pages > MAX_LIVE_PAGES {
+            return Err(Errno::NoMemory);
+        }
+        let end = checked_mapping_end(
+            self.next,
+            request.mapped_len(),
+            self.window_start,
+            self.limit,
+        )?;
+        Ok(MappingPlan {
+            request,
+            base: self.next,
+            end,
+            region_index,
+            previous_live_pages: self.live_pages,
+            new_live_pages,
+        })
+    }
+
+    /// Reserve a planned mapping.
+    ///
+    /// The plan is re-checked against the current state, so a plan that does
+    /// not belong to this set, or one that was made before the set changed,
+    /// is refused with [`Errno::Fault`] instead of corrupting the
+    /// bookkeeping. On success the VMA slot is filled, the live-page count
+    /// grows, and the high-water mark advances to the end of the new
+    /// mapping.
+    pub fn reserve(&mut self, plan: MappingPlan) -> Result<Region, Errno> {
+        if self.next != plan.base {
+            return Err(Errno::Fault);
+        }
+        if self.live_pages != plan.previous_live_pages {
+            return Err(Errno::Fault);
+        }
+        let new_live_pages = self
+            .live_pages
+            .checked_add(plan.request.pages())
+            .ok_or(Errno::Fault)?;
+        if new_live_pages != plan.new_live_pages {
+            return Err(Errno::Fault);
+        }
+        let Some(slot) = self.regions.get_mut(plan.region_index) else {
+            return Err(Errno::Fault);
+        };
+        if slot.is_live() {
+            return Err(Errno::Fault);
+        }
+        let region = Region {
+            base: plan.base,
+            requested_len: plan.request.requested_len(),
+            mapped_len: plan.request.mapped_len(),
+        };
+        *slot = region;
+        self.next = plan.end;
+        self.live_pages = new_live_pages;
+        Ok(region)
+    }
+
+    /// Plan the release of exactly one live mapping.
+    ///
+    /// The request must name a live mapping's exact base *and* its
+    /// originally requested length. A duplicate `munmap`, a partial unmap,
+    /// and a wrong-length `munmap` are all [`Errno::Invalid`] (`EINVAL`).
+    /// Bookkeeping that does not add up is [`Errno::Fault`] (`EFAULT`).
+    pub fn find_release(&self, request: UnmapRequest) -> Result<ReleasePlan, Errno> {
+        let Some(region_index) = self.regions.iter().position(|region| {
+            region.is_live()
+                && region.base == request.address()
+                && region.requested_len == request.requested_len()
+                && region.mapped_len == request.mapped_len()
+        }) else {
+            return Err(Errno::Invalid);
+        };
+        let new_live_pages = self
+            .live_pages
+            .checked_sub(request.pages())
+            .ok_or(Errno::Fault)?;
+        let end = request
+            .address()
+            .checked_add(request.mapped_len())
+            .ok_or(Errno::Fault)?;
+        Ok(ReleasePlan {
+            request,
+            region: self.regions[region_index],
+            region_index,
+            new_live_pages,
+            end,
+        })
+    }
+
+    /// Release a planned mapping.
+    ///
+    /// The VMA slot is cleared and the live-page count shrinks. The
+    /// high-water mark does **not** move: P0 never reuses a virtual address,
+    /// so the freed range stays permanently unusable.
+    pub fn release(&mut self, plan: ReleasePlan) -> Result<Region, Errno> {
+        let new_live_pages = self
+            .live_pages
+            .checked_sub(plan.request.pages())
+            .ok_or(Errno::Fault)?;
+        if new_live_pages != plan.new_live_pages {
+            return Err(Errno::Fault);
+        }
+        let Some(slot) = self.regions.get_mut(plan.region_index) else {
+            return Err(Errno::Fault);
+        };
+        if *slot != plan.region {
+            return Err(Errno::Fault);
+        }
+        let released = *slot;
+        *slot = Region::EMPTY;
+        self.live_pages = new_live_pages;
+        Ok(released)
+    }
+
+    /// Pop the next live mapping for a whole-set teardown (process exit).
+    ///
+    /// Mappings come out in slot order, one per call, and each is removed
+    /// from the bookkeeping as it is returned: once `Ok(None)` is seen the
+    /// set holds no live mapping and [`Self::live_pages`] is zero. A mapping
+    /// that was popped is never returned twice, and a drain that stops early
+    /// can resume later. Like [`Self::release`], the high-water mark does
+    /// not move.
+    ///
+    /// Bookkeeping that does not add up — a live mapping whose size is not a
+    /// whole number of pages, an address that overflows, or a live mapping
+    /// larger than the recorded live-page total — is [`Errno::Fault`]. The
+    /// caller must then stop draining and discard the set instead of freeing
+    /// frames from a state it cannot account for.
+    pub fn drain_next(&mut self) -> Result<Option<DrainStep>, Errno> {
+        let Some(index) = self.regions.iter().position(|region| region.is_live()) else {
+            return Ok(None);
+        };
+        let region = self.regions[index];
+        if region.mapped_len == 0 || !region.mapped_len.is_multiple_of(PAGE_SIZE) {
+            return Err(Errno::Fault);
+        }
+        let pages = usize::try_from(region.mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
+        let end = region
+            .base
+            .checked_add(region.mapped_len)
+            .ok_or(Errno::Fault)?;
+        let new_live_pages = self.live_pages.checked_sub(pages).ok_or(Errno::Fault)?;
+        self.regions[index] = Region::EMPTY;
+        self.live_pages = new_live_pages;
+        Ok(Some(DrainStep {
+            base: region.base,
+            end,
+            pages,
+        }))
+    }
+}
