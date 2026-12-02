@@ -29,7 +29,7 @@ break)
 
 | Rule | Why it matters here |
 |---|---|
-| **Code is written by Kimi K3.1 Pro.** GLM-5.3-Flash and MiniMax-M3.1-Flash do research, analysis, audits, review reports and documentation. | Keeps authorship attributable for the cross-model rule. |
+| **Code is written by Kimi K3.1 Pro.** GLM-5.3-Flash and MiniMax-M3.1-Flash do research, analysis, audits, review reports and documentation — **and code only when the Kimi provider is degraded** (HTTP 429 / "Service temporarily overloaded"). | Keeps authorship attributable for the cross-model rule. |
 | **Every slice needs a review by a model that did not author it.** The reviewer is recorded in the milestone report. | A slice without it is *not* "verified" and must not be described as such in a commit message, in `docs/roadmap.md`, or in a milestone report. |
 | **A failed Kimi attempt is retried, never silently replaced** by an unreviewed MiniMax/GLM change. | A 429 is a provider failure, not a correctness signal. |
 | **At most two Kimi agents concurrently**; prefer one when the provider is returning 429s. | The provider degrades under concurrency. |
@@ -48,11 +48,11 @@ may only start when the stage before it is committed, pushed and reviewed.
 
 | Stage | Brief | Goal | Gate | State |
 |---|---|---|---|---|
-| **A1** | `10-ual4b-f3-remediation.md` | Close the two F3 findings of the UAL-4b cross-review (the false `Exited` invariant, the handle sign/generation wrap). | `cargo xtask check` + `cargo test -p mmpolicy` + `cargo test -p xtask` green; `smoke-user` green; a cross-review records the verdict. | **in flight** (the Kimi attempt hit HTTP 429 and must be retried) |
-| **A2** | `11-std-s0-review-fixes.md` | Close the F2 documentation contradiction and the five F3 hardening findings of the `std` S0 cross-review. | The committed README/plan no longer contradict the committed target JSON; the preparer is pinned and fails closed. | pending |
+| **A1** | `10-ual4b-f3-remediation.md` | Close the two F3 findings of the UAL-4b cross-review (the false `Exited` invariant, the handle sign/generation wrap). | `cargo xtask check` + `cargo test -p mmpolicy` + `cargo test -p xtask` green; `smoke-user` green; a cross-review records the verdict. | **in flight** — Kimi failed **three** times with provider overload, so **GLM-5.3-Flash** is completing the slice from Kimi's partial; the review must come from **MiniMax-M3.1-Flash** |
+| **A2** | `11-std-s0-review-fixes.md` | Close the F2 documentation contradiction and the five F3 hardening findings of the `std` S0 cross-review. | The committed README/plan no longer contradict the committed target JSON; the preparer is pinned and fails closed. | **in flight** — the F2 landed in `3724277`; the five F3 (preparer ordering, upstream caveat, cargo pin, symlink guard, probe anchor) are closed and await the final build check |
 | **A3** | `13-abi-guard-cross-review.md` | Get a cross-model review of the ABI drift guard fix (`ad137e3`). | A reviewer that did not author it records a verdict. | pending |
 | **A4** | this directory + `docs/roadmap.md` | Record every review verdict, the author and the reviewer, in the roadmap. | Roadmap rows name reviewer + verdict. | partially done |
-| **A5** | `14-smoke-ssh-window-fragility.md` | Restore the SSH regression net: the lane's 45 s accept window races the client's real-GitHub phase, so `smoke-ssh` is currently red for a reason that is **not** in the OS. | `smoke-ssh` green three times in a row; the other seven lanes stay green. | **the lane is red today** — recommended before stage B |
+| **A5** | `14-smoke-ssh-window-fragility.md` | Restore the SSH regression net: the server's accept window opens at the **start** of its chain while the client dials at the **end** of its own (real-GitHub) chain, and the client's retry only covers a failed `connect`, not a connection that closes before the banner. | `smoke-ssh` green three times in a row; the other seven lanes stay green. | **in flight** — the lane is red today; **GLM-5.3-Flash** is authoring the fix |
 | **B** | `12-ual5-window.md` | Ring-3 window over the native compositor (`Client::User`, the blit path, `USER_WINDOW_OK`). | `USER_WINDOW_OK` in `smoke-user`; `desktoptest` asserts pixels. | blueprint in flight |
 | **C** | `30-ual6-8-input-timers-threads.md` | UAL-6 unified ring-3 input, UAL-7 timers and frame pacing, UAL-8 threads + TLS. | Per-sub-stage gates in the brief. | not started |
 | **D** | `20-std-port-s1.md` | The real `std` runtime: page-cap raise, `sys/io/error/reemplazo`, TLS key backend, mapping-backed allocator, clocks/fs/args. | A ring-3 binary linked against the patched `std` runs `format!`, allocates, writes, reads. | not started (S0 shipped) |
