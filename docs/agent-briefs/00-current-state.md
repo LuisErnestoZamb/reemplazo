@@ -1,6 +1,6 @@
 # Current state — the ledger
 
-**Snapshot:** 2026-12-02, branch `main`, HEAD `cf96d4f`.
+**Snapshot:** 2026-12-02, branch `main`, HEAD `48182da`.
 Keep this file short. It is the first thing an agent reads and the last thing
 it should have to re-derive.
 
@@ -8,6 +8,9 @@ it should have to re-derive.
 
 | Commit | What it is | Author / reviewer |
 |---|---|---|
+| `48182da` | fix: close the `std` S0 hardening findings (the preparer's ordering, the cargo pin, the symlink guard, the probe's anchor, the upstream caveat) | MiniMax-M3.1-Flash — **cross-review pending** |
+| `3724277` | docs: close the `std` S0 documentation contradiction and record the `smoke-ssh` fragility | MiniMax-M3.1-Flash — **cross-review pending** |
+| `c119e85` | docs: cut the work into staged briefs under `docs/agent-briefs/` | operator |
 | `cf96d4f` | docs: renumber the `std` port plan's proposed syscalls 33–51 → 37–55 (UAL-4b had taken 33–36) | operator |
 | `940adf4` | fix: correct the stale blob-count wording in the push verifier (F1 of the `bfc6186` review) | operator, after GLM-5.3-Flash |
 | `ad137e3` | fix: make the ABI drift guard see every syscall constant declaration (comment/attribute normalisation) | Kimi K3.1 Pro — **cross-review pending** |
@@ -26,8 +29,10 @@ here.
 
 | Item | Owner | State |
 |---|---|---|
-| UAL-4b F3 remediation (stage A1) | Kimi K3.1 Pro | **the attempt failed with HTTP 429 — it must be retried, not replaced.** A *partial* implementation is sitting **uncommitted in the working tree**: `kernel/src/userland/sched.rs` has the `publish_exited` helper and all four call sites converted (F3-1 done in the tree, but with no `xtask/src/exit_guard.rs` guard yet), and `mmpolicy/src/lib.rs` has the doc header for the handle ABI (F3-2 barely started). `kernel/src/userland/gfx_surface.rs` and `xtask/` are untouched, so the tree compiles but the slice is **not** complete. The retry must read the brief and the current diff before editing. |
-| UAL-5 blueprint (stage B) | MiniMax-M3.1-Flash | in flight; the brief already records the operator's corrections |
+| UAL-4b F3 remediation (stage A1) | **GLM-5.3-Flash** (Kimi's partial) | Kimi failed **three** times with provider overload, so GLM is completing the slice from Kimi's **uncommitted partial** in the working tree: `sched.rs` has the `publish_exited` helper and all four call sites converted (F3-1's code half), `mmpolicy/src/lib.rs` has the handle ABI, `gfx_surface.rs` has the kernel wiring (F3-2's core). **Still missing:** `xtask/src/exit_guard.rs`, the `mmpolicy` handle-ABI tests, and the `docs/syscall-abi.md` §4 prose note. The **review must come from MiniMax-M3.1-Flash** (it did not author it). |
+| `smoke-ssh` window fix (stage A5) | **GLM-5.3-Flash** | The lane is **red** (twice, identical signature) for a reason that is **not** in the OS. The diagnosis is in `14-smoke-ssh-window-fragility.md`: the server opens its accept window at the *start* of its boot chain while the client dials at the *end* of its own real-GitHub chain, and the client's retry only covers a failed `connect`, not a connection that closes before the banner. The review must come from **MiniMax-M3.1-Flash**. |
+| `std` S0 review fixes (stage A2) | MiniMax-M3.1-Flash | **Landed** (`3724277` + `48182da`): all six findings closed, the `std` build still reports exactly **4** diagnostics, the preparer is idempotent, and all three failure modes were reproduced and closed. **Awaiting a cross-review** by GLM-5.3-Flash or Kimi. |
+| UAL-5 blueprint (stage B) | MiniMax-M3.1-Flash | **Landed** and merged into `12-ual5-window.md`, with the operator's six open questions answered. Not started as code. |
 
 ## Reviews received, not yet recorded in the roadmap
 
@@ -49,10 +54,12 @@ here.
   the kernel dispatch constants (`kernel/src/userland/syscall.rs` and its
   per-subsystem siblings), the `userlib` mirror (`userlib/src/lib.rs`), and the
   §4 table in `docs/syscall-abi.md`.
-- 33–36 are the UAL-4b shared-surface calls. 37+ are **proposed** in
-  `docs/std-port-plan.md` §4.2, not live.
+- 33–36 are the UAL-4b shared-surface calls. 37+ are **proposed**, not live.
 - The `std` port plan's proposals were renumbered to 37–55 in `cf96d4f`
-  because UAL-4b had already taken 33–36.
+  because UAL-4b had already taken 33–36. **Stage B will take 37–39**
+  (`gfx_window_create/present/destroy`) and renumber the plan's block to
+  **40–58 in the same change** — the operator's decision, recorded in
+  `12-ual5-window.md` §2.
 
 ### Marker chains (do not weaken, do not reorder)
 
@@ -97,8 +104,9 @@ loader charge alone crosses the cap. The cap raise must precede the allocator.
   `env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" CARGO_TARGET_DIR=target/stdpal/<dir> cargo +nightly-2026-11-20 -Zjson-target-spec build --release -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem --target targets/x86_64-reemplazo-user.json`.
 - **The rustc target-spec field is `"singlethread": true`.** The plan's
   `max-threads` hypothesis is false; `max-threads` is rejected as an unknown
-  field. The field is currently a **temporary S1 mutation** — the committed
-  README still contradicts it (stage A2).
+  field. The field is a **temporary S1 mutation** and must be **removed in
+  S2**; the disclosure and the gate are now consistent across the README,
+  `PATCHING.md`, the plan and the UAL-8 roadmap row (stage A2, closed).
 - **`std::sys::pal` exists upstream** in the pinned nightly (it falls through to
   its `unsupported` PAL), so the port adds a `target_os = "reemplazo"` arm
   rather than inventing a module.
