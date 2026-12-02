@@ -1,0 +1,393 @@
+# `stdpal`: pinned-nightly `build-std` groundwork
+
+This standalone workspace proves that this repository can compile **Rust's own
+`core` and `alloc` sources** for the Reemplazo user target. It is deliberately
+`no_std`; it is not a `std` port, a PAL stub, a GPUI proof, or a ring-3 runtime
+proof.
+
+The successful artifact is `target/x86_64-reemplazo-user/release/stdpal`.
+`Cargo.lock` belongs to this isolated workspace. Nothing here is a member of the
+root workspace, and the root toolchain is unchanged.
+
+## 1. Toolchain pin and installation
+
+`rust-toolchain.toml` pins:
+
+```text
+nightly-2026-11-20
+rustc 1.102.0-nightly (6905905bb 2026-11-19)
+commit 6905905bb7727fd0f9223f5fdc9ad4e62236d5a2
+LLVM 23.1.6
+cargo 1.102.0-nightly (f93c676e3 2026-11-15)
+```
+
+This is a fixed, available dated nightly rather than a moving `nightly`
+channel. Nightly is required for Cargo's `-Z build-std`; `RUSTC_BOOTSTRAP=1` is
+not used. `rust-src` supplies upstream's actual library sources, `llvm-tools`
+supplies `rust-lld` and the ELF/disassembly tools, and `rustfmt`/`clippy` support
+checks scoped to this workspace.
+
+The exact installation commands run on the development Mac were:
+
+```sh
+rustup toolchain install nightly-2026-11-20 \
+  --profile minimal --component rust-src,llvm-tools
+rustup component add rustfmt clippy --toolchain nightly-2026-11-20
+```
+
+The checked-in toolchain file names all four components so rustup can also
+install missing components automatically. Verification commands (all exit 0):
+
+```sh
+cd user/stdpal
+rustup toolchain list
+rustc -Vv
+cargo -V
+rustup component list --installed
+```
+
+Relevant actual output:
+
+```text
+nightly-2026-11-20-x86_64-apple-darwin (active)
+rustc 1.102.0-nightly (6905905bb 2026-11-19)
+commit-hash: 6905905bb7727fd0f9223f5fdc9ad4e62236d5a2
+host: x86_64-apple-darwin
+LLVM version: 23.1.6
+cargo 1.102.0-nightly (f93c676e3 2026-11-15)
+rust-src
+llvm-tools-x86_64-apple-darwin
+rustfmt-x86_64-apple-darwin
+clippy-x86_64-apple-darwin
+```
+
+## 2. Reproducible `core` + `alloc` source build
+
+From this directory, including from a clean local target directory:
+
+```sh
+cargo clean
+cargo -Zjson-target-spec build --release \
+  -Z build-std=core,alloc \
+  -Z build-std-features=compiler-builtins-mem \
+  --target targets/x86_64-reemplazo-user.json
+```
+
+The source build completed with **exit 0**. Cargo's log names the real input
+paths under the pinned sysroot:
+
+```text
+.../lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins
+.../lib/rustlib/src/rust/library/core
+.../lib/rustlib/src/rust/library/alloc
+```
+
+It also builds the local `stdpal` fixture. The resulting unstripped ELF was
+36,040 bytes in the verified build. `compiler-builtins-mem` supplies the bare
+target's memory routines (the final symbol table includes `memcpy`) without a
+host libc.
+
+Nightly-2026-11-20 requires the JSON-target opt-in. In addition to the explicit
+CLI flag, `.cargo/config.toml` contains:
+
+```toml
+[unstable]
+json-target-spec = true
+```
+
+The config entry is needed for Cargo's build-std unit graph; the CLI flag alone
+still produced the following pre-build error here (exit 101):
+
+```text
+error: `.json` target specs require -Zjson-target-spec to be added to the cargo invocation
+```
+
+The config also repeats `-C target-cpu=x86-64`,
+`-C relocation-model=static`, and `-C code-model=large` for every target crate,
+including build-std crates. There is no `target-cpu=native`, host feature
+sampling, root-workspace dependency, Docker, or QEMU in this build.
+
+The fixture links real `alloc::vec::Vec` and `alloc::string::String` operations.
+Its bounded, process-lifetime bump allocator exists only to make that link
+concrete; it is not proposed as the future `std` allocator. No runtime success
+is claimed in this slice.
+
+## 3. Target specification and why the fields matter
+
+`targets/x86_64-reemplazo-user.json` starts from the established
+`user/stdhello/targets/x86_64-reemplazo-user.json` without changing that file.
+
+| Field/value | Reason |
+| --- | --- |
+| `arch = "x86_64"`, little-endian, 64-bit pointers | Matches the T7400 and the kernel's x86-64 user ABI. |
+| `llvm-target = "x86_64-unknown-none-elf"` | Selects bare static ELF code generation, not a host executable format. |
+| `os = "reemplazo"`, `vendor = "reemplazo"` | Gives std a distinct target cfg; importantly, it does **not** pretend to be Unix or another supported OS. |
+| `cpu = "x86-64"` | Pins the x86-64-v1 baseline rather than the modern build host. |
+| `features = "+mmx,+sse,+sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-sse4a,-popcnt,-avx,-avx2,-avx512f"` | Explicitly excludes post-baseline ISA. Merom supports SSSE3, but it is disabled here to retain the repo's stricter v1 contract. |
+| `code-model = "large"` | The user image is linked at `0x0000008000000000`, outside the small code model's addressing assumptions. |
+| `relocation-model = "static"` | Produces fixed addresses suitable for the loader, which performs no dynamic relocation. |
+| `dynamic-linking = false`, `position-independent-executables = false`, `static-position-independent-executables = false`, `plt-by-default = false` | Requests fixed `ET_EXEC`, with no interpreter, PIE, dynamic PLT, or runtime linker contract. |
+| `panic-strategy = "abort"` (also release `panic = "abort"`) | Avoids claiming an unwinder/personality runtime that userland does not yet have. |
+| `linker = "rust-lld"`, `linker-flavor = "gnu-lld"` | Uses the pinned toolchain's linker rather than a host system linker. |
+| `max-atomic-width = 64` | Provides baseline 64-bit atomics without assuming wider atomic instructions. |
+| `stack-probes.kind = "inline"` | Avoids an external stack-probe runtime dependency. |
+| `eh-frame-header = false` | Avoids an unwind-header contract; the linker script also discards `.eh_frame*`. |
+
+The target deliberately does **not** set `singlethread`: hiding the thread
+requirements would be dishonest for the intended std/GPUI userland.
+
+`user.ld` starts `.text` at user base + 4 KiB, page-separates `.text`, `.rodata`,
+and `.data`, folds `.bss*` inputs into the single `.data` output, discards unwind
+metadata, and links with 4 KiB maximum page alignment, a non-executable stack,
+and `--no-undefined`.
+
+### Exact loader constraints checked
+
+`kernel/src/userland/elf.rs` and `kernel/src/userland/load.rs` were read before
+choosing the link layout. The parser requires ELF64 little-endian x86-64
+`ET_EXEC`, 64-byte ELF/56-byte program headers, at most 16 program headers,
+nonempty in-file `PT_LOAD`s with `filesz <= memsz`, no `PF_W|PF_X`, no overlaps,
+and load ranges in `[0x0000008000000000, 0x0000008040000000)`. Load alignment
+must be a power of two of at least 4 KiB with matching file/virtual alignment.
+The entry must be in the user range and in file-backed load data. The loader
+also reserves the top 16 KiB for the user stack.
+
+Two precise nuances: the parser is section-name agnostic and the loader can
+zero-fill `memsz > filesz`; it does not literally count writable segments.
+Thus “no `.bss` output section” and “exactly one writable `PT_LOAD`” are the
+stricter established output invariants used by `stdhello` and retained here,
+not misreported as section-name checks in the kernel parser.
+
+## 4. Verified ELF and instruction set
+
+With the pinned nightly selected by the toolchain file:
+
+```sh
+SYSROOT="$(rustc --print sysroot)"
+HOST="$(rustc --print host-tuple)"
+LLVM_BIN="$SYSROOT/lib/rustlib/$HOST/bin"
+BIN=target/x86_64-reemplazo-user/release/stdpal
+
+"$LLVM_BIN/llvm-readobj" \
+  --file-headers --program-headers --sections "$BIN"
+"$LLVM_BIN/llvm-objdump" \
+  -d --no-show-raw-insn --x86-asm-syntax=intel "$BIN" \
+  > target/stdpal.disasm
+python3 scan_isa.py target/stdpal.disasm
+```
+
+`llvm-readobj`, `llvm-objdump`, and the scanner each exited 0. The verified ELF
+facts are:
+
+- ELF64, little-endian, `EM_X86_64`, type `ET_EXEC` (`0x2`).
+- Entry `0x8000001000`, which is `_start` in the first executable load.
+- 64-byte ELF header, 56-byte program-header entries, five total program
+  headers (therefore three `PT_LOAD`s, below the loader's cap).
+- Exactly these load segments; every alignment is 4,096 and every segment is
+  inside the user window and below the reserved stack:
+
+| Offset | Virtual address | File size | Memory size | Flags |
+| ---: | ---: | ---: | ---: | --- |
+| `0x1000` | `0x8000001000` | 6,143 | 6,143 | `R+X` |
+| `0x3000` | `0x8000003000` | 720 | 720 | `R` |
+| `0x4000` | `0x8000004000` | 16,400 | 16,400 | `R+W` |
+
+- Exactly one writable load, no writable+executable load, no overlapping loads,
+  and no second/extra writable load. The two non-load headers are `PT_GNU_RELRO`
+  (covering the `.data` range) and `PT_GNU_STACK` (`RW`, not executable);
+  neither is a `PT_LOAD`, and the kernel parser skips every non-`PT_LOAD`
+  program header (`kernel/src/userland/elf.rs`: `if u32_at(ph, 0)? != PT_LOAD
+  { continue; }`).
+- Allocated output sections are only `.text`, `.rodata`, and `.data`. There is
+  **no `.bss` output section**. The 16 KiB zero-initialized heap input was folded
+  into PROGBITS `.data`, so the RW load has equal file/memory sizes.
+- No dynamic interpreter or host-libc dependency is part of the link contract.
+
+The final scan output was:
+
+```text
+ISA_SCAN_OK instructions=1756 unique_mnemonics=68 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0
+```
+
+`scan_isa.py` parses actual Intel-syntax instruction mnemonics rather than
+searching for the strings `avx*`/`sse4*` (real AVX mnemonics normally begin
+with `v`). It rejects AVX/AVX-512 `v*` and opmask instructions, a specific
+SSE4/SSE4a/POPCNT list, and—more strictly—SSE3/SSSE3. It deliberately does not
+misclassify baseline SSE2 `pcmpgtb`, `pcmpeqd`, or `pinsrw` as SSE4. This scan
+covers every instruction in the final linked executable's disassembly. Future
+features can pull different generic code into the image, so the scan must be
+rerun for every new artifact; it is not a blanket proof about all unused rlib
+code.
+
+The scanner was also negative-tested so the `ISA_SCAN_OK` above cannot be
+vacuous: a synthetic disassembly containing `popcnt`, `pcmpestrm`, `vmovdqa`,
+and `palignr` (plus honest `add` and `lock cmpxchg`) is rejected with exit 1:
+
+```text
+FORBIDDEN SSE3/SSSE3: palignr (count=1, first disassembly line=4)
+FORBIDDEN SSE4/POPCNT: pcmpestrm (count=1, first disassembly line=3)
+FORBIDDEN SSE4/POPCNT: popcnt (count=1, first disassembly line=1)
+FORBIDDEN AVX/AVX512: vmovdqa (count=1, first disassembly line=2)
+ISA_SCAN_FAIL forbidden_mnemonics=4
+```
+
+Scoped quality checks also pass:
+
+```sh
+cargo fmt -- --check                         # exit 0
+cargo -Zjson-target-spec clippy --release \
+  -Z build-std=core,alloc \
+  -Z build-std-features=compiler-builtins-mem \
+  --target targets/x86_64-reemplazo-user.json -- -D warnings  # exit 0
+```
+
+## 5. Honest upstream `build-std=std` probe
+
+The unmodified pinned `rust-src` tree was also probed, without adding a fake
+PAL or changing the fixture to claim `std` support:
+
+```sh
+cargo -Zjson-target-spec build --release \
+  -Z build-std=std,panic_abort \
+  -Z build-std-features=compiler-builtins-mem \
+  --target targets/x86_64-reemplazo-user.json
+```
+
+This **failed with exit 101**, as expected for an unknown OS. Cargo did compile
+the upstream `std` crate attempt and its dependencies before rustc rejected
+`std`; this is not a successful std build. The primary diagnostics were:
+
+```text
+error: none of the predicates in this `cfg_select` evaluated to true
+  .../library/std/src/sys/alloc/mod.rs:66:1
+
+error: none of the predicates in this `cfg_select` evaluated to true
+  .../library/std/src/sys/io/error/mod.rs:1:1
+
+error: Using no_threads implementation on a target with threads
+  .../library/std/src/sys/sync/condvar/no_threads.rs:15:1
+error: Using no_threads implementation on a target with threads
+  .../library/std/src/sys/sync/mutex/no_threads.rs:13:1
+error: Using no_threads implementation on a target with threads
+  .../library/std/src/sys/sync/once/no_threads.rs:15:1
+error: Using no_threads implementation on a target with threads
+  .../library/std/src/sys/sync/rwlock/no_threads.rs:13:1
+
+error[E0432]: unresolved imports `crate::sys::io::decode_error_kind`, `crate::sys::io::errno`, `crate::sys::io::format_error`, `crate::sys::io::is_interrupted`
+error[E0432]: unresolved import `imp`
+error[E0432]: unresolved imports `error::decode_error_kind`, `error::errno`, `error::format_error`, `error::is_interrupted`
+error[E0432]: unresolved imports `super::key::Key`, `super::key::LazyKey`, `super::key::get`, `super::key::set`
+
+error: could not compile `std` (lib) due to 11 previous errors
+```
+
+At this source revision, `library/std/src/sys/pal/mod.rs` falls back to its
+`unsupported` PAL for `target_os = "reemplazo"`. That does not make std usable:
+the allocator and I/O-error cfg dispatches have no matching implementation, the
+sync fallbacks deliberately reject a thread-capable target, and OS TLS keys are
+empty. These errors define concrete next-milestone integration points.
+
+## 6. Remaining work for real official Rust `std`
+
+A new OS PAL cannot be added only in this application crate. The next milestone
+must patch the **exact std sources being compiled**, using either:
+
+1. a reviewable rust-lang/rust fork based on commit
+   `6905905bb7727fd0f9223f5fdc9ad4e62236d5a2`, or
+2. a reproducibly patched copy/package of this nightly's `rust-src` in a custom
+   sysroot used by build-std.
+
+Editing an untracked installed toolchain in place is not a reproducible port.
+The required implementation includes, at minimum:
+
+| Area | Real work still required |
+| --- | --- |
+| PAL dispatch | Add `std::sys::pal::reemplazo` and its `target_os = "reemplazo"` dispatch, then wire every other relevant `std::sys` cfg; one new `pal/mod.rs` branch alone is insufficient for this nightly. |
+| Allocation | Add the `std::sys::alloc` implementation and `alloc`/`dealloc`/`realloc`/`alloc_zeroed` over validated page mappings, including alignment, growth, OOM, and exact-length unmapping. |
+| stdio + I/O errors | Implement stdin/stdout/stderr over the real read/write ABI, std buffering/error behavior, and `decode_error_kind`, `errno`, `format_error`, and `is_interrupted` for Reemplazo's negative-errno ABI. |
+| args/env + cwd | Define a kernel/user startup contract for argv and environment (the current `_start` receives no argc/argv), owned `OsString` conversion, environment mutation rules, and current-directory behavior. |
+| Threads | Real spawn/stack setup/guard pages, IDs, join/detach, exit cleanup, scheduling, sleep/yield, and per-process address-space semantics. Do not hide this with `singlethread`. |
+| TLS | Native or OS-key TLS, key creation/access/destruction, thread-local destructors, runtime init/cleanup, and the `std::sys::thread_local` cfg integration. |
+| Futex + sync | Atomic-user-word wait/wake with validation and timeouts, then real mutex, condvar, rwlock, once, and thread-parker implementations instead of `no_threads`. |
+| Time | `Instant` from a monotonic clock, `SystemTime` from an epoch-aware wall clock, precision/overflow behavior, and sleep/deadlines. Boot milliseconds alone do not provide `SystemTime`. |
+| Filesystem | Owned fd lifecycle, `File`/`OpenOptions`/`Read`/`Write`/`Seek`, paths/metadata/directories, and missing kernel operations such as seek, removal, and rename where std requires them. |
+| Random | A kernel-backed cryptographic entropy API suitable for `HashMap` seeds; the T7400 cannot be assumed to provide RDRAND. |
+| Process/runtime | Exit/abort, spawn/wait/status and stdio inheritance as supported, `std::rt` init/cleanup, allocation-error behavior, panic output/stack-overflow policy, and initially `panic_abort`. Backtrace/unwinding must not be claimed until implemented. |
+| Other std surfaces | Audit `std::net`, path/os-string conventions, and any additional cfg-selected modules pulled in by actual consumers. |
+| Runtime acceptance | Re-run the ELF/ISA checks on a std-linked binary, then run ring-3 tests for console, allocation, files, time, threads/TLS/futex, random, and process behavior. Only those passing services may be claimed. |
+
+Even a complete std PAL is not by itself GPUI support: GPUI's graphics,
+windowing, fonts, input, threading, and dependency requirements remain separate
+acceptance work.
+
+## Verification log
+
+Everything above was independently re-verified on 2026-12-01 (review pass by
+GLM-5.3-Flash against Kimi's original slice), from this directory, with these
+observed results:
+
+```sh
+rustup toolchain list                     # nightly-2026-11-20-x86_64-apple-darwin present
+rustc -Vv                                 # 1.102.0-nightly (6905905bb 2026-11-19), LLVM 23.1.6
+rustup component list --installed --toolchain nightly-2026-11-20
+                                          # rust-src + llvm-tools + rustfmt + clippy
+cargo clean                               # full rebuild, not incremental trust
+cargo -Zjson-target-spec build --release \
+  -Z build-std=core,alloc \
+  -Z build-std-features=compiler-builtins-mem \
+  --target targets/x86_64-reemplazo-user.json   # exit 0 (clean: 48.4 s; warm: exit 0)
+cargo fmt -- --check                      # exit 0
+cargo -Zjson-target-spec clippy --release \
+  -Z build-std=core,alloc \
+  -Z build-std-features=compiler-builtins-mem \
+  --target targets/x86_64-reemplazo-user.json -- -D warnings   # exit 0
+cargo build --release --target targets/x86_64-reemplazo-user.json
+                                          # exit 101 with .cargo/config.toml removed:
+                                          # "error: `.json` target specs require
+                                          # -Zjson-target-spec to be added to the cargo
+                                          # invocation" (config restored afterwards)
+```
+
+Re-checked ELF facts (identical to section 4): 36,040-byte ELF64 `ET_EXEC`,
+entry `0x8000001000` = `_start`, 5 program headers = 3 `PT_LOAD` (6,143 B
+`R+X` / 720 B `R` / 16,400 B `R+W`) + `PT_GNU_RELRO` + `PT_GNU_STACK`, all
+`PT_LOAD` alignments 4,096, all inside the loader's user window, `filesz ==
+memsz` on every load, and no `.bss` section (only `.text`, `.rodata`,
+`.data`, plus non-alloc `.symtab`/`.strtab`). `llvm-nm` shows the linked
+upstream library code is real, not stubbed: `alloc::raw_vec::RawVecInner::
+reserve`/`finish_grow`, `handle_alloc_error`, `core::fmt::write`,
+`Formatter::pad_integral`, `core::panicking::panic_nounwind_fmt`, and
+compiler-builtins `memcpy` (via `compiler-builtins-mem`).
+
+Re-run ISA scan: `ISA_SCAN_OK instructions=1756 unique_mnemonics=68
+sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0` (exit 0), plus the negative test
+above (exit 1).
+
+Re-run the upstream std probe (section 5): exit 101 again, same 11 errors
+(2 × `cfg_select` at `sys/alloc/mod.rs:66:1` and `sys/io/error/mod.rs:1:1`,
+4 × `no_threads` in `sys/sync/{condvar,mutex,once,rwlock}/no_threads.rs`,
+5 × `E0432` unresolved imports in `sys/io`, `sys/thread_local`, and pals).
+`grep -r` over the pinned rust-src tree confirms the string `reemplazo`
+appears nowhere in `library/` — `sys/pal/mod.rs`'s `cfg_select!` falls
+through to `_ => { mod unsupported; pub use self::unsupported::*; }`, so a
+`std::sys::pal::reemplazo` module must be added to the std sources
+themselves.
+
+Housekeeping re-checked: `user/stdpal/__pycache__/` deleted;
+`git check-ignore` proves `.gitignore` matches both `user/stdpal/target` and
+`user/stdpal/__pycache__` (`.gitignore:1:/target/`,
+`.gitignore:2:/__pycache__/`), and the root `Cargo.toml`/`Cargo.lock` contain
+no `stdpal` member.
+
+## Proven vs not proven
+
+**Proven:** the pinned nightly and rust-src installation; custom-target cfg;
+source compilation of upstream `core`/`alloc`; a fixed static `ET_EXEC` satisfying
+the inspected load-layout invariants; absence of post-v1 instruction mnemonics
+in that final linked image; scoped fmt/clippy; and the exact upstream std
+failure mode.
+
+**Not proven:** any `std` compilation or link, any `std::sys::pal::reemplazo`,
+ring-3 execution of this fixture, real hardware execution, GPUI compatibility,
+or the root repository's normal QEMU/xtask smoke chains. Those were deliberately
+not run in this toolchain-only, isolated-workspace slice.
