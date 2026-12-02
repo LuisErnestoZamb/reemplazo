@@ -299,23 +299,60 @@ consequences follow, and both are cheap to state and expensive to get wrong:
 | futex | `sys/sync/futex/mod.rs:38` selects nothing | `futex_wait` (51) / `futex_wake` (52) |
 | `Parker` | `sys/sync/thread_parking/mod.rs:42-45` selects `unsupported` | reuse `sys/sync/thread_parking/futex.rs` unchanged; it depends only on the generic futex API (`sys/sync/thread_parking/futex.rs:1-16`) |
 
-### 5.4 The `max-threads` question, deliberately left open
+### 5.4 The `max-threads` question — RESOLVED: the field is `singlethread`
 
 Errors 3-6 fire because `target_has_threads` was **true** for the JSON target
 spec (`user/stdpal/targets/x86_64-reemplazo-user.json:1-26` declares no thread
-opt-out). There is a target-spec knob that would flip that predicate off and
-make the `no_threads` backends legal, which would produce a compiling `std`
-with no thread support. That is a legitimate **S0 probe**, because it
-unblocks errors 1, 2 and 7-11 without pretending to have threads.
+opt-out). There is a target-spec knob that flips that predicate off and makes
+the `no_threads` backends legal, which produces a compiling `std` with no
+thread support. That was a legitimate **S0 probe**, because it unblocks errors
+1, 2 and 7-11 without pretending to have threads.
 
-It is not the destination. The groundwork forbids the dodge ("Do not hide this
-with `singlethread`", `user/stdpal/README.md:309`), the roadmap schedules the
-real work as UAL-8 — "`thread_create`/`thread_join`/`tls_set`; stop clearing
-FS/GS for threads that own an FS base — the GPUI prerequisite"
-(`docs/roadmap.md:444`) — and the exact name and semantics of the rustc
-target-spec field that drives `target_has_threads` are **not verified in this
-repository**. The field name and its effect are therefore recorded here as an
-open question with a probe attached, not as a fact (§9, risk R6).
+**The probe has run and the question is closed.** The plan's literal
+`max-threads` hypothesis is **false** for this rustc: the field is rejected as
+an unknown target-spec field. The field that works is **`"singlethread":
+true`**, and `user/stdpal/probe-max-threads.sh` records the three-line result:
+
+```text
+baseline: target_has_threads=present
+max-threads=1: rejected as an unknown target-spec field
+singlethread=true: target_has_threads=absent
+```
+
+The upstream mechanism, at the pinned rustc `6905905bb`:
+`compiler/rustc_target/src/spec/json.rs:190` makes `singlethread` a legal JSON
+field; `compiler/rustc_session/src/config/cfg.rs:309-311` is the **only** cfg
+effect (`target_has_threads` disappears); `compiler/rustc_target/src/spec/mod.rs:2139-2142`
+documents that the field *"affects both optimizations (e.g., atomics can be
+lowered to regular operations) and is also exposed as cfg(target_has_threads)"*.
+
+**Measured for this toolchain and target: the optimisation half does not
+materialise.** A `#![no_std]` probe with `fetch_add` / `compare_exchange` /
+`fence` at SeqCst compiles to **identical** normalised disassembly with and
+without the field (`lock cmpxchgq` and `lock xaddq` preserved in both), and the
+`target_has_atomic*` cfg sets are identical. The field's only real effect here
+is the `target_has_threads` cfg. (`compiler/rustc_codegen_llvm/src/context.rs:577-585`
+would emit a `"thread-model"="single"` module flag, but only on LLVM ≥ 24.0.0;
+this toolchain is LLVM 23.1.6.)
+
+**The flag is temporary staging, not a design.** `singlethread` is **not** in
+the final target: the real work is scheduled as UAL-8 — "`thread_create`/
+`thread_join`/`tls_set`; stop clearing FS/GS for threads that own an FS base —
+the GPUI prerequisite" (`docs/roadmap.md:444`) — and the flag must be
+**removed in S2**, with that gate recorded in the UAL-8 roadmap row (R5 below).
+The disclosure lives in `user/stdpal/README.md` §3 and `user/stdpal/PATCHING.md`.
+
+**Why the env var is also temporary.** The build currently selects the patched
+source tree through `__CARGO_TESTS_ONLY_SRC_ROOT`, cargo's own *test* hook
+(`src/compiler/standard_lib.rs::detect_sysroot_src_path` at cargo commit
+`f93c676e3e7ab1aee08dc95d869700f6b99a1a20`). A **supported alternative
+exists** and was verified end to end: a custom toolchain whose sysroot contains
+the patched `rust-src` makes Cargo's default path pick it up, with no env var
+and no test hook (`rustup toolchain link patched-review <sysroot>` → the
+identical four remaining diagnostics). S1 should migrate to that route; the
+plan's own S0 deliverable already describes it as *"a reproducibly patched
+copy/package of this nightly's `rust-src` in a custom sysroot used by
+build-std"* (`docs/std-port-plan.md:565-572`).
 
 ---
 
@@ -736,9 +773,18 @@ port yields a `std` that cannot spawn threads, and the roadmap's UAL-8
 and check whether `std::thread::spawn` is reachable at all. If it is not, the
 configuration is permanent and must be reversed before S2 is scheduled.
 
-**Mitigation if confirmed.** Keep the S0 probe explicitly labelled as
-temporary in the fork's README, and gate any permanent `max-threads` decision
-on the UAL-8 roadmap row.
+**Mitigation if confirmed.** The S0 probe is explicitly labelled as temporary
+in the fork's README (`user/stdpal/README.md` §3) and in `PATCHING.md`, and the
+permanent decision is gated on the UAL-8 roadmap row: **the target JSON's
+`"singlethread": true` must be removed in S2**, when the real thread and TLS
+support lands. The UAL-8 row of `docs/roadmap.md` now carries that gate
+explicitly, so the risk cannot be forgotten.
+
+**Status (2026-12-02): OPEN, with the gate in place.** The probe's field name
+is resolved (§5.4: `singlethread`, not `max-threads`), the temporary label is
+now consistent across the README, `PATCHING.md` and this plan, and the removal
+gate is recorded in the UAL-8 roadmap row. The risk stays open until S2 removes
+the field.
 
 ### R6 — The `max-threads` field name and semantics are assumed, not verified
 
@@ -758,6 +804,16 @@ against rustc's target-spec reference.
 
 **Mitigation.** Until the probe runs, treat the field name as a hypothesis
 and do not put it in any committed file.
+
+**Status (2026-12-02): RESOLVED — the claim was wrong and is corrected.**
+The probe ran (`user/stdpal/probe-max-threads.sh`) and the literal
+`max-threads` hypothesis is **false**: rustc rejects it as an unknown
+target-spec field. The field that works is **`"singlethread": true`**, which
+removes exactly the `target_has_threads` cfg and nothing else that this
+toolchain and target observe (§5.4 has the upstream file/line citations and
+the measured codegen result). The field is in the committed target JSON as a
+**temporary S1 staging** step, disclosed in the README and `PATCHING.md`, and
+gated on removal by S2 (R5).
 
 ### R7 — The `std` binary's own footprint breaks the ISA and loader invariants
 
