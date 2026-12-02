@@ -1,156 +1,293 @@
-# Userland syscall ABI (milestone 1 — cooperative)
+# Userland syscall ABI (live, numbers 0–32)
 
-Status: **designed and implemented in the `m-syscalls` worktree; pending
-integration with `m-privilege` (gate/IDT) and `m-scheduler` (process VMAs).**
+Status: **live.** This document describes the ABI the kernel implements today, read
+off the dispatch code rather than off a plan. Every row below was checked against
+the handler it names; where this document and the code disagree, **the code wins**
+and §8 lists the disagreements that the previous revision of this file carried.
 
-## 1. Mechanism — decision
+The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
+siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
+whole live surface is the 33 numbers `0..=32`.
 
-`int 0x80`, **not** `syscall`/`sysret`. The architect's blueprint assigns the
-privilege transition to `m-privilege`, which owns `entry.S`, `idt.rs` and
-`interrupts.S`: GDT6 + TSS, the vector-128 stub and a DPL3 (`0xEE`) IDT gate.
-A CPL3 `int $0x80` makes the CPU switch to the TSS kernel stack, push the
-old SS/RSP/RFLAGS/CS/RIP, and land in `isr_common`, which saves the GPRs into
-an `idt::Frame` exactly as for any other interrupt.
+## 1. Mechanism
 
-This module is therefore transport-agnostic: the only kernel entry point it
-exposes to `m-privilege` is
+`int $0x80`, not `syscall`/`sysret`.
 
-```rust
-// in idt::interrupt_dispatch, vector 128 arm:
-let ret = crate::userland::syscall::dispatch(frame);
-frame.rax = ret as u64;
-```
-
-`dispatch` also writes `frame.rax` itself, so either convention is correct.
-`isr_common` restores all GPRs and `iretq` returns to CPL3; no extra return
-stub is needed. The kernel stack switch for CPL3 interrupts is provided by
-`m-privilege`'s TSS, so no `swapgs` or ad-hoc stack juggling lives here.
-
-**File boundaries respected by this milestone:** `entry.S`, `idt.rs` and
-`interrupts.S` were not touched. `kernel/src/main.rs` received exactly one
-line, `mod userland;`, so the new module is compiled; no init call or marker
-print was added there. The marker hook is documented in §6.
+- The IDT installs a **DPL 3 gate at vector 128** (`0x80`): `USER_INTERRUPT_GATE =
+  0xEE` and `USER_VECTOR = 0x80` in `kernel/src/idt.rs`; the vector-128 arm of
+  `interrupt_dispatch` loads the registered syscall hook (`kernel/src/idt.rs`,
+  vector arm at line 407).
+- The privilege transition itself is ring-0 code: **GDT6 + TSS** in
+  `kernel/src/entry.S` (`gdt64`, and the `ltr` before `kernel_main`), with the TSS
+  `RSP0` rewritten on **every** context switch by `idt::set_tss_rsp0`
+  (`kernel/src/idt.rs`) called from `kernel/src/userland/sched.rs`
+  (`install_context`). There is no `swapgs` and no ad-hoc stack juggling.
+- The vector-128 stub pushes the vector and the error code;
+  `kernel/src/interrupts.S::isr_common` then saves every GPR into `idt::Frame`
+  (`kernel/src/idt.rs`, `pub struct Frame`) in the exact order the Rust struct
+  declares, so the SysV argument registers land in the fields this ABI names.
+- The hook is `kernel/src/userland/mod.rs::syscall_hook`, registered through
+  `idt::register_syscall_hook`. It intercepts `NR_EXIT` before dispatch and
+  otherwise calls `syscall::dispatch_resume`.
+- `dispatch` / `dispatch_resume` (`kernel/src/userland/syscall.rs`) read the
+  syscall number from `frame.rax`, and `dispatch_inner` **writes the result back
+  into `frame.rax`** (`unsafe { (*ptr).rax = ret as u64 }`) before the common
+  epilogue restores the GPRs and `iretq` returns to CPL3. Either calling
+  convention therefore works: the value in `frame.rax` is the ABI result.
 
 ## 2. Register convention and return values
 
 | Item | Convention |
 | --- | --- |
-| Selector | `int $0x80`, IDT vector 128, DPL 3 |
+| Selector | `int $0x80`, IDT vector 128, DPL 3 (`kernel/src/idt.rs`) |
 | Number | `rax` on entry (read from `frame.rax`) |
-| Args | SysV: `rdi, rsi, rdx, r10, r8, r9` → `frame.rdi…frame.r9` |
-| Result | `i64` in `rax` (`frame.rax` also written by `dispatch`) |
-| Errors | negative errno, never an exception into user space |
-| Preserved | all other registers by `isr_common` |
+| Args | SysV: `rdi, rsi, rdx, r10, r8, r9` → `frame.rdi … frame.r9` |
+| Result | `i64` in `rax` (`frame.rax` is also written by `dispatch_inner`) |
+| Errors | negative errno, never an exception thrown into user space |
+| Preserved | every other register, restored by the common interrupt epilogue |
+| Concurrency | single core; the `int 0x80` path runs with interrupts masked, so no user page can change under a validated buffer |
 
-## 3. Syscall table (stable numbers)
+A **negative** return is an errno; **zero or positive** is a success value. The
+success value is syscall-specific (byte counts, a packed address, an opaque
+handle, a pid) — it is not normalized to `0`.
 
-| # | Name | Args | Success | Failure |
+## 3. Dispatch chain
+
+`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles six numbers inline and
+lets everything else fall through a fixed chain of per-subsystem dispatchers:
+
+```text
+inline:      0 write · 1 exit · 2 yield · 3 time · 31 mmap · 32 munmap
+chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
+          → fs::dispatch_fs            (10 … 15)
+          → spawn::dispatch_spawn      (22, 23, 24 — and 25 … 27 delegated to ipc)
+          → net::dispatch_net          (16 … 21)
+          → log::dispatch_log          (28, 29)
+          → ENOSYS (-38)
+```
+
+Each link returns `None` for a number it does not own, so the chain is
+order-independent in effect but fixed in source order. An unknown number ends at
+`ENOSYS` (`kernel/src/userland/syscall.rs`).
+
+## 4. The live syscall table
+
+Every number from `0` to `32` is listed; there are no gaps and no unlisted
+numbers. "Failure" lists the errno values the handler can actually return.
+
+| # | Name | Args (SysV order) | Success | Failure |
 | --- | --- | --- | --- | --- |
-| 0 | `write` | `fd: u64, buf: *const u8, len: u64` | bytes written (`len`) | `-1`, `-2` |
-| 1 | `exit` | `code: i64` | never returns | — |
+| 0 | `write` (console) | `fd: u64, buf: *const u8, len: u64` | bytes written (`len`) | `-1` `EINVAL`, `-2` `EFAULT` |
+| 1 | `exit` | `code: i64` | never returns to user space | — |
 | 2 | `yield` | — | `0` | — |
-| 3 | `time` | — | ms since boot (`u64` as `i64`) | — |
-| other | — | — | — | `-38` (`ENOSYS`) |
+| 3 | `time` | — | milliseconds since boot (`crate::clock::now_ms()`) | — |
+| 4 | `read` (console) | `fd: u64, buf: *mut u8, len: u64` | bytes copied, or `0` when no line is ready | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 5 | `vga_dims` | — | `cols \| (rows << 16)` | `-1` `EINVAL`, `-13` `EPERM` |
+| 6 | `vga_put_cell` | `x: u64, y: u64, glyph: u64, attr: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
+| 7 | `vga_clear` | — | `0` | `-13` `EPERM` |
+| 8 | `vga_flush` | — | `0` | `-13` `EPERM` |
+| 9 | `vga_peek` | `x: u64, y: u64` | `glyph \| (attr << 8)` | `-1` `EINVAL`, `-13` `EPERM` |
+| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 11 | `close` (fs) | `fd: u64` | `0` | `-1` `EINVAL` |
+| 12 | `fs_read` | `fd: u64, buf: *mut u8, len: u64` | bytes read | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 13 | `fs_write` | `fd: u64, buf: *const u8, len: u64` | bytes written | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 14 | `stat` | `fd: u64, out: *mut u8, len: u64` | `vfs::STAT_LEN` (16) | `-1` `EINVAL`, `-2` `EFAULT` |
+| 15 | `readdir` | `fd: u64, out: *mut u8, len: u64` | bytes written, `0` for an empty directory | `-1` `EINVAL`, `-2` `EFAULT` |
+| 16 | `dns_resolve` | `name: *const u8, name_len: u64, out: *mut u8, out_len: u64` | packed IPv4 (`u32` big-endian) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 17 | `sock_connect` | `ip: *const u8, ip_len: u64, port: u64` | opaque socket handle | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 18 | `sock_send` | `handle: i64, buf: *const u8, len: u64` | bytes sent (a short count is possible) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 19 | `sock_recv` | `handle: i64, buf: *mut u8, len: u64` | bytes copied, `0` on an orderly close | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 20 | `sock_close` | `handle: i64` | `0` | `-1` `EINVAL` |
+| 21 | `tls_upgrade` | `handle: i64, host: *const u8, host_len: u64` | the same handle, now TLS-flagged | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 22 | `spawn` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | child pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 23 | `waitpid` | `pid: u32, opts: u64` | the child's exit code, or `0` with `WNOHANG` | `-1` `EINVAL`, `-16` `EBUSY` |
+| 24 | `kill` | `pid: u32` | `0` | `-13` `EPERM` |
+| 25 | `ipc_send` | `handle: u64, buf: *const u8, len: u64` | bytes queued | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 26 | `ipc_recv` | `buf: *mut u8, len: u64` | bytes copied, `0` when the inbox is empty | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 27 | `ipc_close` | — | `0` | `-13` `EPERM` |
+| 28 | `log_write` | `buf: *const u8, len: u64` | `0` | `-1` `EINVAL` |
+| 29 | `log_read` | `seq: u64, buf: *mut u8, len: u64` | `512` (one record) | `-1` `EINVAL`, `-2` `EFAULT` |
+| 30 | `key_read` | — | one key event, `0` when none is waiting | `-13` `EPERM` |
+| 31 | `mmap` | `len: u64` | the mapping's base address | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
+| 32 | `munmap` | `address: u64, len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 
-- `write` sends the bytes through the kernel's existing `serial_print!` path
-  (COM1 **and** the VGA text mirror). fd 1 and 2 are the same console; fd 0
-  is input and is refused. Milestone 1 is text-only: a non-UTF-8 buffer gets
-  `-1` rather than being reinterpreted.
-- `exit` prints a one-line notice and calls the scheduler's termination hook
-  if one was installed with `set_exit_hook`; with no process subsystem it
-  halts (fail-closed). The hook returns `!` in spirit; if it ever returns,
-  the kernel still halts.
-- `yield` switches tasks in milestone 2 (`sched::yield_current`); the PIT
-  tick becoming a preemptive context switch is milestone 2 (scheduler).
-- `time` is `crate::clock::now_ms()` — the PIT-driven monotonic clock already
-  used by smoltcp, so it is consistent with the network stack's deadlines.
+### Notes on individual rows
 
-Errno constants (mirrored in `userlib` and in
-`kernel/src/userland/syscall.rs`):
+- **0 `write` is the console write**, not a filesystem write: fd `1` and `2` are the
+  same console and fd `0` is refused with `EINVAL`. The buffer must be UTF-8; a
+  non-UTF-8 payload is refused with `EINVAL` rather than reinterpreted
+  (`kernel/src/userland/syscall.rs::sys_write`).
+- **1 `exit`** is intercepted by the adapter in `kernel/src/userland/mod.rs` before
+  dispatch and routed to the scheduler's termination path.
+  `kernel/src/userland/syscall.rs::sys_exit` remains the fail-closed fallback: it
+  prints a notice, calls the installed exit hook, and halts the CPU if the hook
+  ever returns.
+- **4 `read` is the console read**; **12 `fs_read` / 13 `fs_write` are the volume
+  calls**. The two families share no descriptor space: console fds are `0/1/2`,
+  volume fds are tagged `0x4000_0000 | index`
+  (`kernel/src/userland/fs.rs`), so a random integer can never alias a volume
+  descriptor. `read` is non-blocking and returns `0` when no complete line is
+  waiting.
+- **10 `open`** accepts only the known flag bits (`O_RDONLY`/`O_WRONLY`/`O_RDWR`,
+  `O_CREAT`, `O_TRUNC`, `O_APPEND`); an unknown bit is refused with `EINVAL`. A
+  path that tries to escape the volume returns `EPERM`
+  (`kernel/src/userland/vfs.rs::validate_path`).
+- **16 `dns_resolve`** resolves an IPv4 literal locally and only resolves a named
+  host that is on the pinned-root whitelist (`github.com`, `api.github.com`);
+  anything else is `EPERM`. A named lookup that fails is `EAGAIN`.
+- **17–21** use opaque handles tagged `0x8000_0000` with a generation counter, so
+  a stale handle can never address a replacement socket
+  (`kernel/src/userland/net.rs`). While a TLS session is live, the plain-socket
+  calls are refused with `EPERM` so no two `&mut Stack` borrows can coexist.
+- **22 `spawn`** resolves only the one registered executable, `/GIT.ELF`
+  (`kernel/src/userland/spawn.rs::GIT_IMAGE`); an unknown path is `EINVAL`, not a
+  silent fallback to whatever image happens to be staged.
+- **23 `waitpid`** is a bounded poll: an alive child is `-16` (`EBUSY`) unless
+  `WNOHANG` is set, in which case the call returns `0`.
+- **28 `log_write`** maps a refused user buffer to `EINVAL` rather than `EFAULT`
+  (`kernel/src/userland/log.rs::sys_log_write` drops the validator's error). This is
+  a live inconsistency with every other subsystem, recorded here as the code's
+  behavior; it is not a documented contract.
+- **25–27 `ipc_send` / `ipc_recv` / `ipc_close`** are the IPC trio, implemented in
+  `kernel/src/userland/ipc.rs` and reached through `spawn::dispatch_spawn`'s fallback
+  (`kernel/src/userland/spawn.rs:342`). The failure sets in §4 are exact:
+  `ipc_send` returns `EPERM` for a forged handle or a full inbox, `EINVAL` for a length
+  over the inbox cap, and `EFAULT` for a bad user buffer; `ipc_recv` returns `EINVAL` for a
+  length over the cap, `EFAULT` for a bad buffer, and `EPERM` when the caller's inbox is
+  closed; `ipc_close` can fail only with `EPERM`. A full inbox is refused, never truncated,
+  and `ipc_recv` is non-blocking — it returns `0` when the inbox is empty.
+- **30 `key_read`** has exactly one failure mode: `EPERM`, when another process owns the
+  console input queue (`kernel/src/userland/console.rs:99-109`, `:253-274`). It returns `0`
+  when no key event is waiting and a non-negative event code otherwise.
+- **31 `mmap`** is deliberately smaller than POSIX `mmap`: one bounded anonymous
+  private, zero-filled, user-RW mapping per call, at a monotonically increasing
+  address above the process's highest loader page. `mmap`/`munmap` are the only
+  calls that touch the page tables, and both validate the result by reading every
+  committed mapping back before publishing it
+  (`kernel/src/userland/mm.rs`).
 
-| Value | Name |
-| --- | --- |
-| `-1` | `EINVAL` |
-| `-2` | `EFAULT` |
-| `-13` | `EPERM` |
-| `-38` | `ENOSYS` |
+## 5. Errno values
 
-`EPERM` is reserved for the process/subsystem checks that arrive with the
-scheduler; it is not returned by the four milestone-1 calls. There is no
-`EBADF` in the blueprint table, so an invalid fd maps to `EINVAL`.
+| Value | Name | Defined in | Meaning |
+| --- | --- | --- | --- |
+| `-1` | `EINVAL` | `kernel/src/userland/syscall.rs` | the request itself is malformed |
+| `-2` | `EFAULT` | `kernel/src/userland/syscall.rs` | the request names something that cannot exist in this address space |
+| `-11` | `EAGAIN` | `kernel/src/userland/net.rs` | no data / no answer yet; poll again |
+| `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
+| `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
+| `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | the named child is still alive (`waitpid`) |
+| `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
 
-## 4. User-pointer validation (`copy_from_user`)
+`mmpolicy` maps its own three-value error set onto the same numbers
+(`Errno::Invalid = -1`, `Errno::Fault = -2`, `Errno::NoMemory = -12` in
+`mmpolicy/src/lib.rs`), so `mmap`/`munmap` report the ABI errnos above without a
+second table.
 
-`kernel/src/userland/userptr.rs` is the only place that may turn a user
-address into a slice. `validated_slice(ptr, len)` checks, in this order,
-before any dereference:
+**`-16` is not `EAGAIN`.** `-16` is Linux's `EBUSY`, and this ABI uses it for one
+thing only: "the child you asked about is still running". The unified `EAGAIN` is
+`-11`, owned by `kernel/src/userland/net.rs` for "no data ready yet". The two
+markers mean different things, so they carry different numbers. The `-16` value is
+**frozen**: changing it would silently change the meaning of every live `waitpid`
+caller, so it stays `-16` until a migration can update the producers and the
+consumers in one change (`kernel/src/userland/spawn.rs::EBUSY` documents this).
 
-1. `len == 0` → empty slice, no access. `len > 64 KiB` → `-1` (`EINVAL`).
-2. `ptr + len` must not overflow, and the whole range must lie inside the
-   global user window. The default start is the blueprint constant
-   `USER_BASE = 0x0000_0080_0000_0000` (**not** the older `0x40…` value);
-   the default end is `USER_BASE + 1 GiB`. The loader can replace both via
-   `set_bounds`.
-3. The range must fit **entirely inside one** of the current process's two
-   VMAs — `brk` or stack — published with `set_vm(Vm { brk_*, stack_* })`.
-   A buffer straddling two VMAs, an unregistered process (the default), a
-   null pointer and any kernel-space address all yield `-2` (`EFAULT`).
-4. Only then is a **read-only** `&[u8]` created with `from_raw_parts` under a
-   documented `// SAFETY:`. No `&mut` to user memory is ever produced, no
-   `unwrap`/`expect` touches user data, and every failure is an errno return.
+There is no `EBADF` in this ABI: an invalid or foreign descriptor is `EINVAL`.
 
-The scheduler must call `userptr::set_vm(...)` from the PCB's `brk`/stack
-VMAs on every context switch. If it does not, every user pointer fails
-closed. A user #PF/#GP is not recovered here: `m-privilege`'s exception path
-kills the offending process (milestone 2).
+## 6. User-pointer validation contract
 
-## 5. `userlib` (new crate, `no_std`, zero dependencies)
+`kernel/src/userland/userptr.rs` is the only place in the kernel that may turn a
+user address into a pointer. The contract every syscall obeys:
 
-`userlib/` builds for `x86_64-unknown-none` and links into the user ELF. It
-exports the syscall numbers and errnos above plus `write_str`, `write`,
-`exit`, `r#yield` (alias `yield_now`) and `time`. The raw `int 0x80` wrapper
-is the crate's only `unsafe` code, isolated in a private `arch` module; the
-crate root is `#![deny(unsafe_code)]` (`forbid` cannot be scoped to allow the
-asm wrapper — this is the documented deviation).
+1. **Fail closed.** A `(ptr, len)` pair is checked *before* any dereference. If the
+   check fails, the syscall returns an errno and touches no user memory. No
+   syscall ever recovers from a user `#PF`/`#GP` as a validator: a fault in CPL3
+   kills the offending process (`kernel/src/userland/mod.rs::fault_hook`).
+2. **Per-page proof.** Every page covered by the range is walked in the current
+   CR3 hierarchy and must be **PRESENT and USER** for a read, and **PRESENT, USER
+   and R/W at every level** for a write
+   (`kernel/src/memory.rs::current_user_page_flags`; the effective flags are the
+   intersection of all levels, so a read-only intermediate level refuses a write).
+   The walk reads the page tables through the supervisor identity map, never
+   through the untrusted virtual address.
+3. **The range must be wholly inside one accepted region.** A buffer that crosses
+   a hole, straddles two adjacent regions, extends past the last mapping, or
+   names kernel space is refused with `EFAULT`.
+4. **Bounded.** A single call may touch at most 64 KiB (`MAX_IO_LEN`); a longer
+   request is `EINVAL`. A zero-length request performs no access at all.
+5. **No `&mut` to user memory escapes a syscall.** The kernel materializes a
+   read-only `&[u8]` for input buffers and writes through a short-lived raw
+   pointer for output buffers, always after the same proof. No reference outlives
+   the call, and no `unwrap`/`expect` ever touches user data.
+6. **Errors are errnos, not exceptions.** Every failure path returns `-1`/`-2`
+   (or the subsystem's errno), never a kernel fault and never a panic.
 
-`user/hello/src/sys.rs` can inline the same seven-line wrapper; it should
-take the numbers from `userlib::NR_*` if it links the crate, or keep the
-constants byte-for-byte identical to §3.
+The **region model behind rule 3 is a real per-process VMA list** (landed in UAL-4a,
+commit `64b15f3`) — the allocator owns one `mmpolicy::VmaSet` per process (every loader
+`PT_LOAD` extent, the stack, and every live `mmap`), the scheduler republishes it
+on every context switch, and `mmap`/`munmap` republish it after each commit.
+`kernel/src/userland/userptr.rs` is the authority for that contract and for the
+validation itself; the legacy coarse two-envelope entry point
+(`userptr::set_vm`) is deliberately refused so a fabricated envelope can never
+become a second source of truth.
 
-## 6. `SYSCALL_OK` gate and integration checklist
+One consequence of the real list is worth stating explicitly: a buffer that
+straddles two **adjacent** VMA extents is now `EFAULT`, where the old coarse
+envelope accepted it. That is a tightening, not a regression — the whole range must
+fit inside one live VMA — and no live path depended on the looser rule (the
+27-marker `smoke` chain is unchanged).
 
-`userland::syscall::selftest()` runs the real `dispatch` path once against a
-temporarily registered one-VMA test buffer, then checks:
+## 7. `userlib` — the user-side mirror
 
-- `write(1, buf, len) == len` (and `frame.rax == len`) — the byte count;
-- a pointer outside all VMAs returns `EFAULT`;
-- an unknown number returns `ENOSYS`.
+`userlib/` is a `no_std`, zero-dependency crate that links into user ELFs. It
+mirrors **every** number and errno in §4 and §5 (`userlib/src/lib.rs`) and exposes
+typed wrappers: `write_str`, `write`, `exit`, `yield_now`/`r#yield`, `time`,
+`read`, `key_read`, `console_dims`, `vga_put_cell`, `vga_clear`, `vga_flush`,
+`vga_peek`, `log_write`, `log_read`, `fs_open`, `fs_close`, `fs_read`, `fs_write`,
+`fs_stat`, `fs_readdir`, `dns_resolve`, `sock_connect`, `sock_send`, `sock_recv`,
+`sock_close`, `tls_upgrade`, `mmap`, `munmap`, `spawn`, `waitpid`, `kill`,
+`ipc_send`, `ipc_recv`, `ipc_close`.
 
-On success it prints `SYSCALL_OK`; on any mismatch it prints `FATAL: syscall:`
-and halts, so a broken ABI cannot pass silently. The first real `dispatch`
-also triggers it lazily, so a real process exercises the gate even if nobody
-calls `selftest()` explicitly.
+The raw `int $0x80` wrapper is the crate's only `unsafe` code, isolated in a
+private `arch` module; the crate root is `#![deny(unsafe_code)]` (`forbid` cannot
+be scoped to allow the asm wrapper — the documented deviation). `user/git` now
+uses these wrappers instead of its own private ABI copy.
 
-To land the marker in the smoke chain **after `SHELL_OK`**, the integrator
-(owner of `shell.rs` and `xtask/`) must:
+## 8. Differences from the previous revision of this document
 
-1. call `crate::userland::syscall::selftest();` in `shell::run` immediately
-   after the `serial_println!("SHELL_OK")` line, and
-2. append `"SYSCALL_OK"` to the xtask `MARKERS` array between `SHELL_OK` and
-   `KEYBOARD_OK`.
+The previous revision of this file described the milestone-1 surface: four
+syscalls, a two-region `userptr` envelope, and a four-value errno table. The code
+had moved on; the code wins in every one of these cases.
 
-The existing 30 markers are untouched by this crate; without those two
-integration lines the smoke still runs 30/30 and simply does not look for
-the new marker.
-
-## 7. What remains (not in this milestone)
-
-| Deliverable | State | What's left |
+| Previous claim | Live code | Followed |
 | --- | --- | --- |
-| Syscall ABI + userptr + userlib | implemented here | review/merge with `m-privilege` |
-| `int 0x80` gate + GDT6/TSS + stub | `m-privilege` | wire vector 128 to `dispatch` |
-| `SYSCALL_OK` after `SHELL_OK` | ready (`selftest()`) | 1 line in `shell.rs` + 1 entry in xtask markers |
-| First ELF 'hello' | `m-userland-elf` / `m-elf-loader` | load, map user pages in `0x80…`, register VMA, run |
-| Process lifecycle | `m-scheduler` | `set_exit_hook`, `set_vm` on switch, kill on #PF/#GP |
-| Preemptive tick | **done (hito 2)** | RR con quantum de 10 ticks, `fxsave`/`fxrstor`, #PF/#GP de CPL3 → kill; `SCHED_RR_OK`, `USER_YIELD_OK`, `USER_FAULT_OK` |
-| Binary fds / larger I/O | deferred | UTF-8-only text console, 64 KiB cap |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 33 numbers, `0..=32` | code |
+| errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -11, -12, -13, -16, -38 }` | code |
+| "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
+| `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
+| `SYSCALL_OK` gate "to be wired by the integrator" | wired: `kernel/src/userland/syscall.rs::selftest` runs from the first dispatch and prints `SYSCALL_OK` | code |
+| "milestone 1 is cooperative; the preemptive tick is milestone 2" | the scheduler is preemptive (hito 2 landed) | code |
+
+`docs/userland.md` described the hito-1 surface (four syscalls, a four-value
+errno table). That table is kept as the hito-1 record and now carries a pointer to
+this document for the live surface.
+
+## 9. The `SYSCALL_OK` gate
+
+`kernel/src/userland/syscall.rs::selftest` runs the real `dispatch` path once and
+asserts that a pointer outside every registered region is refused with `EFAULT`
+and that an unknown number is refused with `ENOSYS`. On success it prints
+`SYSCALL_OK`; on any mismatch it prints `FATAL: syscall:` and halts, so a broken
+ABI cannot pass silently. The first real dispatch triggers it lazily, so a user
+process exercises the gate even if nobody calls `selftest()` explicitly.
+`cargo xtask smoke-user` asserts the marker.
+
+## 10. What remains
+
+| Item | State | What's left |
+| --- | --- | --- |
+| Numbers `0..=32` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| `userlib` mirror | complete for the live surface | keep it in step with any new number |
+| Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
+| `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |
+| `log_write` errno inconsistency | live (`EINVAL` where other subsystems return `EFAULT`) | decide with the log subsystem's owner; the table in §4 records the code's behavior |
+| Errors via exceptions | none; the ABI is errno-only | keep it that way — a user fault kills the process instead of unwinding into user space |

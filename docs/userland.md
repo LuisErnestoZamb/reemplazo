@@ -12,14 +12,14 @@ Estado: **hito 1 completado** (`e53295e`).kernel+apps separados por una frontera
 | Loader ELF | `kernel/src/userland/elf.rs` | parser `no_std`, sin `unsafe`, sin `unwrap`, `checked_*` en todo: `ET_EXEC`, `EM_X86_64`, `e_phentsize=56`, `e_phnum≤16`, PT_LOAD con `p_filesz≤p_memsz`, `[USER_BASE,USER_END)`, `p_align` potencia de 2 ≥4 KiB, sin `PF_W|PF_X`, sin solapes. 8 tests host adversariales. |
 | Page tables | `kernel/src/memory.rs` | `USER_BASE=0x0000_0080_0000_0000` (PML4[1]), `USER_END=+1 GiB`. PML4 nuevo por proceso: entrada 0 copiada del kernel con U/S=0, PML4[1]→PDPT/PD/PT con U/S=1. Páginas de 4 KiB, stacks de usuario 16 KiB y kernel 4 KiB. Sin PCID: flush TLB completo por switch. Sin NXE (Merom no lo necesita para el hito 1). |
 | PCB/scheduler | `kernel/src/userland/{process,sched}.rs` | 8 PCBs estáticos, estados `Unused/Ready/Running/Blocked/Exited`, RR cooperativo en el hito 1, `save_idle_frame` para volver a PID0 tras `Exit`. |
-| Syscalls | `kernel/src/userland/{syscall,userptr}.rs` | `int 0x80`, args SysV (`rdi,rsi,rdx,r10,r8,r9`), número en `rax`. `Write=0`, `Exit=1`, `Yield=2`, `Time=3`, resto `ENOSYS(-38)`. `copy_from_user` valida el VMA del PCB y **cada página cubierta** en el CR3 actual (`PRESENT+USER`; salidas también `R/W` efectivo en todos los niveles), `len≤64 KiB`, nunca `&mut` directo. Errnos: `EINVAL(-1)`, `EFAULT(-2)`, `EPERM(-13)`, `ENOSYS(-38)`. |
+| Syscalls | `kernel/src/userland/{syscall,userptr}.rs` | `int 0x80`, args SysV (`rdi,rsi,rdx,r10,r8,r9`), número en `rax`. `Write=0`, `Exit=1`, `Yield=2`, `Time=3`, resto `ENOSYS(-38)` (superficie del hito 1; la superficie viva son 33 números `0..=32` — ver `docs/syscall-abi.md`). `copy_from_user` valida el VMA del PCB y **cada página cubierta** en el CR3 actual (`PRESENT+USER`; salidas también `R/W` efectivo en todos los niveles), `len≤64 KiB`, nunca `&mut` directo. Errnos (hito 1): `EINVAL(-1)`, `EFAULT(-2)`, `EPERM(-13)`, `ENOSYS(-38)`; la errno table viva añade `EAGAIN(-11)`, `ENOMEM(-12)` y `EBUSY(-16)`. |
 | ABI de usuario | `userlib/` + `user/hello/` | `no_std`, sin libc/heap. `hello` enlazado en `USER_BASE+0x1000`, PT_LOAD `R|X` (el loader rechaza `W|X`), llama `Write(1,…)` y `Exit(0)`. `code-model=large` **solo** en la invocación cargo de `user-hello` (global rompía el kernel: 2.4→3.6 MiB, boot muerto). |
 
 ## Verificación
 
 | Gate | cadena |
 |---|---|
-| `cargo xtask smoke` | 30 markers originales, byte-idénticos — el ISO no lleva módulo `hello` |
+| `cargo xtask smoke` | 27 marcadores: `BOOT_OK … KEYBOARD_OK` — la cadena base; el subsistema de navegador y sus 4 marcadores se quitaron por decisión explícita del usuario, así que la cuenta viva es 27 (el ISO no lleva módulo `hello`) |
 | `cargo xtask smoke-user` | 34 marcadores: `… SHELL_OK, ELF_OK, USER_RUN_OK, SYSCALL_OK, USER_CONSOLE_OK, USER_SHELL_OK, USER_FS_OK, USER_EDITOR_OK, USER_RETURN_OK, SCHED_RR_OK, USER_YIELD_OK, USER_FAULT_OK` |
 | `cargo xtask smoke-ssh` | PASS (interop OpenSSH real, intento 1) |
 | `cargo xtask smoke-install` | PASS: cadena completa hasta `NETINST_OK` (90 s) + verificación host del pack/GPT/FAT/kernel + arranque standalone del target (45 s) |

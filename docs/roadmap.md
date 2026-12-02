@@ -1,6 +1,6 @@
 # Living roadmap
 
-Updated: 2026-12-01
+Updated: 2026-12-02
 
 This is the cross-system work plan. The per-milestone implementation details remain in
 `README.md`, `docs/userland.md`, `docs/installer.md`, `docs/hardware.md`, and the other
@@ -433,22 +433,163 @@ is kept and extended, never replaced.
 
 | # | Milestone | State | Acceptance gate |
 |---|---|---|---|
-| UAL-0 | **ABI truth**: mirror syscalls 22–27 into `userlib` (currently duplicated privately in `user/git`), resolve the `EAGAIN` `-16` vs `-11` divergence without changing any caller's meaning, and list every live syscall (0–32) in `docs/syscall-abi.md` | in progress | `cargo xtask check` + `smoke-user` + `smoke-git` green; marker counts unchanged |
-| UAL-1 | **ALLOC_P0 runtime**: kernel anonymous user mappings (syscalls 31/32) + host-tested `mmpolicy` + the `user/stdhello` ring-3 proof, staged and executed by a dedicated lane | kernel + policy implemented and host-tested (33 tests); ring-3 lane in progress | the new lane passes twice; `cargo xtask smoke` unchanged; `mmpolicy` in the `check` clippy/test lists |
-| UAL-2 | **Allocator teardown**: free mmap frames/tables when a process exits (today they are outside every inventory and leak monotonically), reset `ProcessMm` on slot reset, and derive the allocation window from PCB bounds rather than the mutable `userptr` global | fix in progress | `smoke-user` + `smoke-git` green; frame accounting asserted in the lane |
+| UAL-0 | **ABI truth**: mirror syscalls 22–27 into `userlib` (currently duplicated privately in `user/git`), resolve the `EAGAIN` `-16` vs `-11` divergence without changing any caller's meaning, and list every live syscall (0–32) in `docs/syscall-abi.md` | implemented — `user/git` now uses the `userlib` mirror, the `-16`/`-11` divergence is resolved by naming (`EBUSY` vs `EAGAIN`, the `-16` value frozen), and `docs/syscall-abi.md` was rewritten against the live dispatch code (all 33 numbers, `0..=32`); the gates are green on the current tree (`cargo xtask check`, `smoke-user`, `smoke-git` all exit 0) | `cargo xtask check` + `smoke-user` + `smoke-git` green; marker counts unchanged |
+| UAL-1 | **ALLOC_P0 runtime**: kernel anonymous user mappings (syscalls 31/32) + host-tested `mmpolicy` + the `user/stdhello` ring-3 proof, staged and executed by a dedicated lane | implemented and machine-verified (cross-reviewed now): kernel mappings + host-tested policy (43 tests + 1 doc-test in the current tree; 37 + 1 as the review recorded it on the reviewed tree); the ring-3 lane is green (`stdhello-test`, two identical boots, `ALLOC_P0_OK probes=17 errno=exact`) and `cargo xtask smoke` is green at 27/27 markers | the new lane passes twice; `cargo xtask smoke` unchanged; `mmpolicy` in the `check` clippy/test lists |
+| UAL-2 | **Allocator teardown**: free mmap frames/tables when a process exits (today they are outside every inventory and leak monotonically), reset `ProcessMm` on slot reset, and derive the allocation window from PCB bounds rather than the mutable `userptr` global | implemented and machine-verified (cross-reviewed now) — PASS-WITH-FIXES, no F1 blocker, no F2 major defect, and three F3 findings: two OPEN and deliberate (pre-existing debt outside the slice) and one CLOSED by UAL-4a (see "UAL-2 — allocator teardown: implementation state and cross-model review" below); `smoke-user` and `smoke-git` are green on the current tree | `smoke-user` + `smoke-git` green; frame accounting asserted in the lane |
 | UAL-3 | **Real `std` groundwork**: pinned nightly + `rust-src`, custom target, `build-std=core,alloc` proven, the exact `build-std=std` failure recorded as the PAL work list | toolchain done (`nightly-2026-11-20`, ELF + ISA scan verified, 11 recorded `std` errors) | `std::sys::pal::reemplazo` modules land one by one, each with a ring-3 acceptance test |
-| UAL-4 | **VMA list + shared surface**: replace the two-envelope `userptr` model with a real VMA list; `gfx_surface_create/map/unmap` so ring-3 can write pixels the kernel compositor samples | not started | `USER_SURFACE_OK` in `smoke-user`; `desktoptest` unchanged |
+| UAL-4 | **VMA list + shared surface**: replace the two-envelope `userptr` model with a real VMA list; `gfx_surface_create/map/unmap` so ring-3 can write pixels the kernel compositor samples | in progress — UAL-4a shipped (`64b15f3`) and is cross-reviewed (GLM-5.3-Flash, PASS, no F1/F2): the two-envelope `userptr` model is replaced by a real per-process VMA list (`mmpolicy::VmaSet`, republished by the scheduler and by `mmap`/`munmap`); the shared surface is still open | `USER_SURFACE_OK` in `smoke-user`; `desktoptest` unchanged |
 | UAL-5 | **Ring-3 window over the native compositor**: a `Client::User(surface)` variant alongside the existing kernel clients; the compositor copies from the shared surface | not started | `USER_WINDOW_OK` + PPM pixel assertions in `desktoptest` |
 | UAL-6 | **Unified ring-3 input**: a kernel-owned event service (the polled keyboard/mouse decoders keep exactly one consumer); `gfx_event_read`/`gfx_wait_event` | not started | `desktoptest` drives a click+key assertion through the queue |
-| UAL-7 | **Timers + frame pacing**: `clock_sleep`; the ring-3 loop paces instead of busy-polling | not started | `desktoptest` + the idle-CPU duty cycle measured on the real target |
+| UAL-7 | **Timers + frame pacing**: `clock_sleep`; the ring-3 loop paces instead of busy-polling | not started — the kernel-side busy-wait is fixed (86.13 % → 19.88 % measured under QEMU), so what remains is the ring-3 pacing half plus a native measurement | `desktoptest` + a **native** idle-CPU duty cycle measured on the real target (the QEMU residual is emulation overhead, not the native number) |
 | UAL-8 | **Threads + TLS**: `thread_create`/`thread_join`/`tls_set`; stop clearing FS/GS for threads that own an FS base — the GPUI prerequisite | not started | `smoke-git` multi-process regression + a two-thread ring-3 test |
 | UAL-9 | **Multi-ELF init, argv/envp, fs seek/truncate, clipboard** — the "real application" tier | not started | existing lanes green; new markers in `smoke-user`/`desktoptest` |
 
-Ordering rule: UAL-4 must precede UAL-5 (a mapped surface outside the two envelopes is
-`EFAULT` today), and UAL-2 must precede any workload that maps more than a few pages
+Ordering rule: UAL-4 must precede UAL-5 (a mapped surface that is not a live VMA of the
+process is `EFAULT`), and UAL-2 must precede any workload that maps more than a few pages
 (256 KiB live cap, monotone leak). The idle-CPU duty cycle of every interactive milestone is
-measured on the real MacBook with `target/measure-idle-cpu.sh`; the recorded baseline is
-86.13 %, caused by the UHCI busy-wait, which the USB idle fix targets.
+measured on the real MacBook with `target/measure-idle-cpu.sh`; the recorded baseline was
+86.13 %, caused by the UHCI busy-wait. The USB idle fix has since landed, and the same
+measurement on the same profile now reads 19.88 % — see "Idle CPU on the real target — after
+the USB idle fix" below for the measured result and its attribution.
+
+### UAL-2 — allocator teardown: implementation state and cross-model review
+
+**Implementation state (2026-12-02): implemented and machine-verified; cross-model review
+verdict PASS-WITH-FIXES — no F1 blocker, no F2 major defect, and three F3 findings: two
+remain OPEN and deliberate (pre-existing debt outside the slice) and one is CLOSED by
+UAL-4a.** The review ran against the reviewed tree `45ef780`; the anchors below
+name both that tree and the current one (`64b15f3`) where a line has moved.
+
+- **Authors and reviewer.** The slice was written by two models: **GLM-5.3-Flash** (the
+  allocator, the host-tested `mmpolicy` crate, the PCB-derived allocation window and the
+  page-table inventory) and **Kimi K3.1 Pro** (the teardown lifecycle and its drain). The
+  review was performed by **MiniMax-M3.1-Flash**, which authored neither part, so the
+  cross-model rule in `AGENTS.md` is satisfied. The attribution matches the `223c468` commit
+  message, which is the record of truth for it.
+- **Verdict.** PASS-WITH-FIXES. No F1 blocker and no F2 major defect was found in the teardown
+  drain, the PCB-derived window, or the page-table inventory.
+- **The Kill-path question is CONFIRMED.** The review walked "does tearing down a killed
+  process corrupt the running one?" and confirmed the answer: `teardown_pid` walks the dying
+  process's own `mm.root_phys` and never loads that CR3 into the CPU
+  (`kernel/src/userland/mm.rs:692-739` in the current tree); `invlpg`/`invalidate` is issued
+  only when the dying CR3 is the one currently loaded
+  (`kernel/src/userland/mm.rs:715-728`, `:806`); CR4 carries PAE only — the boot path sets
+  `CR4 |= PAE (bit 5)` and nothing else (`kernel/src/entry.S:100-103`) — so there is no PGE
+  and no PCIDE, and every context switch writes CR3 unconditionally
+  (`kernel/src/userland/sched.rs:293-295`). A stale translation therefore cannot survive into
+  the next process.
+- **F3 #1 — OPEN, deliberate.** `kernel/src/userland/sched.rs` (`sched::exit` at line 427 in
+  the current tree and at line 430 in the reviewed tree `45ef780`, with the
+  `mm::teardown_pid` call at line 438 and line 441 respectively): the exit path drains the
+  mmap data frames but does **not** release the
+  PCB's loader address space (`memory::free_user_page_table` / the PCB frame inventory). This
+  is pre-existing documented hito-3 work, outside this slice; the slice does not make it
+  worse, and closing it is scheduled separately.
+- **F3 #2 — OPEN, deliberate.** `kernel/src/userland/mm.rs:707-723` in the reviewed tree
+  `45ef780` (the same block is at `:774-790` in the current tree): a mid-mapping page-table
+  walk failure breaks the capture and leaks that mapping's suffix. The leak is bounded by
+  `MAX_PAGES_PER_MAPPING` (64 pages) and the code says so; crucially, no freed frame is ever
+  re-referenced, because only the captured prefix is freed and a frame that could not be
+  walked is left allocated rather than guessed at.
+- **F3 #3 — CLOSED in UAL-4a.** In the reviewed tree `45ef780` the file
+  `mmpolicy/tests/policy.rs` ended at line 620 and carried the coverage gap — no hostile test
+  drove `drain_next` into `Err(Errno::Fault)` through a non-page-multiple `mapped_len`, and
+  none drove a `live_pages` underflow. Both hostile cases have since landed in the current
+  tree (`mmpolicy/tests/policy.rs:747` and `:759`), so this item closes with the UAL-4a slice
+  (`64b15f3`).
+- **Reviewer commands and exit codes.** `cargo test -p mmpolicy` → exit 0 (37 tests + 1
+  doc-test as the review recorded it on the reviewed tree; the current tree reads
+  43 tests + 1 doc-test because the parallel UAL-4a agent added the two hostile cases);
+  `cargo clippy -p mmpolicy --all-targets -- -D warnings` → exit 0;
+  `cargo build -p kernel --release --target x86_64-unknown-none` → exit 0;
+  `cargo clippy -p kernel --release --target x86_64-unknown-none -- -D warnings` → exit 0.
+
+### UAL-4a — real VMA list: implementation state and cross-model review
+
+**Implementation state (2026-12-02): implemented, machine-verified, cross-model review
+verdict PASS — no F1 blocker, no F2 major defect, four F3 findings.** The slice shipped in
+commit `64b15f3`.
+
+- **Author and reviewer.** The slice was written by **Kimi K3.1 Pro**. The review was
+  performed by **GLM-5.3-Flash**, which did not author it, so the cross-model rule in
+  `AGENTS.md` is satisfied.
+- **Verdict.** PASS. No F1 blocker and no F2 major defect was found in the VMA-list model, the
+  republishing path, the teardown interaction, or the test suite.
+- **What the reviewer traced with no defect.** The eight attack lines were: dereference
+  before proof, the TOCTOU window between the VMA check and the page walk, the loader's
+  page-rounded `PT_LOAD` extents, the teardown double-free risk, the `VmaSet` arithmetic,
+  the `PublishedVmas` `UnsafeCell` soundness, the `set_vm` clearing, and the quality of the
+  tests. All eight were traced and none produced a defect.
+- **The reviewer ran no lane.** The review was a static-analysis pass: the reviewer did not
+  execute the four cargo commands. The machine-verification leg therefore rests on the
+  operator's own runs (`cargo test -p mmpolicy` → 43 integration tests + 1 doctest, exit 0;
+  `cargo xtask check` → exit 0) and on the author's lane report, not on the reviewer.
+- **F3 #1 — coverage gap, OPEN.** `mmpolicy/src/lib.rs:614-617`: `insert_fixed`'s
+  `new_live_pages > MAX_LIVE_PAGES` refusal is not pinned by any test. The kernel-side
+  effect is fail-closed (`ENOMEM` → `EFAULT` → the validator is cleared), so this is a
+  coverage gap, not a defect.
+- **F3 #2 — stale comment, OPEN.** `kernel/src/userland/console.rs:111-115`: the
+  `ensure_user_vm` comment still describes the pre-UAL-4a coarse envelope. Since `set_vm`
+  now clears instead of accepting, the bridge can never grant anything; the behavior is
+  fail-closed but the comment is misleading.
+- **F3 #3 — behavior tightening, accepted.** A buffer that straddles two adjacent
+  page-rounded `PT_LOAD` extents now returns `EFAULT` where the old coarse envelope accepted
+  it. The 27-marker `smoke` chain is green and no live path regressed; the tightening is the
+  intended model.
+- **F3 #4 — reliance note, OPEN.** In `validate_access`
+  (`kernel/src/userland/userptr.rs:226` → `:233`) the window between the VMA check and the
+  page walk is preemptible in principle, but it is unreachable today: vector 128 is an
+  **interrupt gate**, so IF=0 spans the containment check, the walk and the dereference, and
+  userland launches with IF=0. Revisit if the m-privilege ever switches to a trap gate.
+
+### Idle CPU on the real target — after the USB idle fix
+
+**Measured 2026-12-02 on the real 2007 MacBook2,1.** Setup: Debian host `luis@192.168.1.67`
+running QEMU with our OS parked at the `reemplazo>` prompt; guest = the ISO built from commit
+`45ef780` (the USB idle fix); boot profile = `wm`, the same profile as the baseline ISO, so
+the comparison is like-for-like. The window is 60 s of host CPU sampled from QEMU's own
+`/proc/<pid>/stat` `utime`+`stime` deltas.
+
+| Configuration | Host CPU duty cycle |
+| --- | --- |
+| Before the fix (baseline, same profile and same method) | 86.13 % |
+| After the fix | 19.88 % (a 30 s A/B/C run: 19.90 % with the guest running, 19.87 % after resuming it) |
+
+The baseline's root cause was the UHCI busy-wait, which spun the whole 40 ms NAK window on
+every shell pump. The fix cuts the guest's idle cost by ~4.3×.
+
+**Attribution — why the residual is emulation overhead and not a busy-wait in our kernel.**
+Each of the following is a measurement.
+
+- **QEMU's own floor is zero.** With the guest paused (monitor `stop`) the measured host duty
+  cycle is 0.00 %, so 100 % of the residual is the guest's wake path as seen through the
+  emulator.
+- **There is no interrupt storm.** The guest's interrupt rate measures ~100 IRQ0/s (QEMU
+  `-d int`: 7189 IRQ0 deliveries in the session, ~22 log lines per delivery, every vector
+  `v=20`/IRQ0). That is exactly the PIT's programmed 100 Hz. The first reading of the raw log
+  looked like a 2200/s storm; it is not — the log prints ~22 lines per delivery.
+- **The guest does essentially nothing.** QEMU `-d exec` measures 1155 translated blocks/s
+  (3465 TBs in 3 s), i.e. roughly 11 TBs per wake. Sampled guest RIP puts 158 of 160 samples
+  inside the `hlt` in the shell loop (98.8 %) and 2 of 160 in `interrupt_dispatch`.
+- **Most of the residual is the emulated UHCI frame schedule.** The same ISO booted *without*
+  the USB keyboard — so no UHCI controller and therefore no 1 ms frame timer — measures
+  6.20 %. About 69 % of the residual is QEMU emulating the UHCI 1 ms frame schedule, work
+  real hardware does inside the controller. The remaining ~6 % is the rest of the emulated
+  machine (PIT at 100 Hz, e1000/slirp, VGA refresh).
+- **Conclusion.** Our kernel's idle duty is now bounded by the 100 Hz PIT wake, and the USB
+  poll costs a few register reads. The residual measured under QEMU on a 2.16 GHz Core2 is
+  emulation overhead, not a busy-wait.
+- **The native measurement is still open.** No native number is claimed here: on that machine
+  a native boot is a one-way trip (no keyboard — the MacBook's keyboard is USB/UHCI, no serial
+  port, no network), so it needs a person next to the machine and the physical power button.
+  The native duty cycle is **pending**, not estimated.
+
+**Two operational rules that must not be rediscovered the hard way.**
+
+| Rule | Why |
+| --- | --- |
+| Measure with the `wm` (or `production`) boot profile. | The ordinary ISO dies before the prompt on real hardware: its AI phase requires the local mock on `10.0.2.2:8099`, which does not exist outside QEMU's slirp. |
+| The measurement helper must always leave the VM stopped. | A first attempt aborted before its cleanup step and left the VM running on the MacBook at 86 % CPU for hours. The fix is to kill the QEMU process on every exit path, including failures. |
 
 ## Dependency order
 
@@ -484,7 +625,7 @@ executable test; no speculative abstraction-only milestone.
 | Workstream | State | Next observable result |
 |---|---|---|
 | MacBook2,1 product deliverables | In progress; details in the subsystem docs | Preserve and complete the existing real-hardware, installer, userland, and desktop milestones |
-| Userland and GUI track (UAL) | UAL-1/UAL-3 mostly implemented (kernel mappings + host-tested policy; `build-std=core,alloc` proven); UAL-0 and UAL-2 in progress; UAL-4+ not started | Ring-3 `ALLOC_P0_OK` lane green twice; then the VMA-list/shared-surface slice (UAL-4) and the `std::sys::pal::reemplazo` modules (UAL-3) |
+| Userland and GUI track (UAL) | UAL-0's ABI truth landed (`userlib` mirror, `docs/syscall-abi.md` rewritten against the live dispatch code); UAL-1, UAL-2 and UAL-4a implemented, machine-verified and cross-reviewed; UAL-3 toolchain groundwork done; the shared surface (UAL-4b) and UAL-5+ not started | Land the shared-surface syscalls (UAL-4b) and the `std::sys::pal::reemplazo` modules (UAL-3); the kernel idle busy-wait is fixed (86.13 % → 19.88 % measured under QEMU) and the native duty cycle is still pending |
 | Portability design | PORT-0 implemented and runtime-verified; PORT-1's first slice (neutral `BootInfo` + boot-owned range reservation) implemented and cross-built | Run the unchanged smoke lanes (`cargo xtask check`, `smoke`, `smoke-install`, `smoke-user`) for the PORT-1 boundary, then isolate the x86-64 entry/paging/exception/context/syscall layer |
 | Second PC platform | Not started | q35 reaches a local shell through PORT-5 |
 | UEFI x86-64 | Not started | OVMF shell, then installed ESP-only disk reboot |
