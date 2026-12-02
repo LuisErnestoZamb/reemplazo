@@ -11,9 +11,9 @@
 //! - **Polled, no IRQ.** Interrupt-IN transfers are scheduled and
 //!   polled with bounded waits, exactly like `e1000`/`ata` — IRQ-driven
 //!   USB (resolving the PIRQ line) is future work (§2.7 step 8). Every
-//!   wait is double-bounded: a `POLL_LIMIT` spin cap *and* a
-//!   `pit::ticks()` deadline, so a dead controller fails closed in
-//!   milliseconds instead of hanging boot.
+//!   wait has a `POLL_LIMIT` iteration cap and a `pit::ticks()` deadline.
+//!   With IF=1 the tick deadline requires a live IRQ0; with IF=0 the
+//!   iteration cap bounds the spin even though the PIT cannot advance.
 //! - **Boot keyboard only.** HID *report descriptors* are declared in
 //!   the config but never fetched or parsed (`usbwire` carries their
 //!   length only) — the boot interface fixes the report at 8 bytes
@@ -31,6 +31,46 @@
 //!   none — verified by trace: zero `ps2_keyboard_event` hits for
 //!   injected keys). The MacBook has no i8042 at all (§2.1), so there
 //!   only the USB path exists.
+//!
+//! # Bounded waits and the interrupt-IN hot path
+//!
+//! Controller bring-up and synchronous transfers wait through
+//! [`crate::power::idle`] instead of `core::hint::spin_loop()`:
+//!
+//! - **IF=1 (ring 0):** `hlt` until the next interrupt. IRQ0 (the PIT
+//!   at [`crate::pit::HZ`] = 100 Hz) is the only unmasked line, so one
+//!   idle step is ≤10 ms. The PIT counter keeps advancing while the CPU
+//!   sleeps, preserving every tick deadline below.
+//! - **IF=0 (the ring-3 `key_read` path, where the PIT is frozen):**
+//!   [`crate::power::idle`] degrades to `spin_loop`, preserving the old
+//!   synchronous polling semantics. [`UsbKbd::wait_td`] keeps its
+//!   `NAK_FRAMES` fallback because UHCI frames advance independently of
+//!   the frozen PIT.
+//!
+//! The shell's interrupt-IN poll needs different treatment. Sleeping in
+//! every NAK wait made one pump take 40–50 ms, while QEMU's endpoint
+//! retains only the newest HID report. With IF=1 the runtime poll now
+//! leaves its TD scheduled across shell passes: an active NAK is already
+//! the proof that the schedule is live, so the pump returns immediately
+//! and the shell's own 10 ms idle supplies the cadence. A completed TD is
+//! unlinked before its report buffer is read; a new TD is never written
+//! until a frame boundary after the unlink. Thus an idle prompt performs
+//! only a few register/DMA reads per 10 ms pass instead of spinning or
+//! sleeping inside the USB driver.
+//!
+//! The initial synchronous boot proof and diagnostics still use the
+//! bounded waits above. A short (at most one frame in the common case)
+//! inline frame-barrier spin is used only when a new asynchronous TD is
+//! armed; a steady idle NAK never rearms it. On the real 2007 MacBook2,1
+//! the old 40 ms spin per pump pinned one Core2 core at **89 % duty**;
+//! the expected steady-shell duty here is well below 1 %.
+//!
+//! **Fail-closed note:** the `hlt` paths assume IRQ0 is live. It is:
+//! [`crate::usb::init`] runs *after* `main::arm_interrupts` (IDT +
+//! PIC + PIT armed, `sti` executed), and the same assumption is already
+//! made by `power::wait_ms`, `gfx::wm`'s event loop, the app launcher
+//! and `sshd`. Before that point the waits run with IF=0 and fall back
+//! to `spin_loop`, exactly as they did.
 //!
 //! # How to verify (what the smoke does *not* cover)
 //!
@@ -232,9 +272,12 @@ const ARENA_DATA: usize = 0x300; // control/interrupt data staging
 /// Staging for one configuration descriptor (`usbwire::MAX_CONFIG_TOTAL`).
 const DATA_BUF_LEN: usize = 256;
 
-// --- Bounds (fail-closed: every wait is double-bounded) --------------------
-/// Absolute spin cap per poll — the fallback if the PIT were dead (the
-/// tick deadlines below normally fire far earlier).
+// --- Bounds (tick deadline with live IRQ0; iteration fallback with IF=0) ---
+/// Absolute iteration cap per wait. With IF=1 the tick deadlines below
+/// fire far earlier and require the live IRQ0 wakeup assumed by
+/// `power::idle`; this cap cannot recover a wait if IRQ0 itself dies.
+/// With IF=0 (the ring-3 syscall path) the PIT is frozen, every
+/// iteration is a spin, and this cap is the finite fallback.
 const POLL_LIMIT: u32 = 5_000_000;
 /// Tick deadline (PIT `HZ = 100` → 10 ticks = 100 ms) for one transfer.
 const TRANSFER_TICKS: u64 = 20;
@@ -330,7 +373,10 @@ fn stop_controller(io: u16) -> Result<(), &'static str> {
             return Err("controller did not halt after Run/Stop cleared");
         }
         spins += 1;
-        core::hint::spin_loop();
+        // Sleep, do not spin: the deadline is tick-bounded and IRQ0
+        // wakes us (module header: "Bounded waits sleep, they do not
+        // spin"). The deadline and the error string are unchanged.
+        crate::power::idle();
     }
     Ok(())
 }
@@ -370,17 +416,35 @@ fn disable_legacy(loc: pci::Location, vendor: u16) -> u16 {
 
 // --- Timing ----------------------------------------------------------------
 
-/// Sleep (bounded) for `ticks` PIT ticks: the tick deadline is the real
-/// bound; `POLL_LIMIT` stops us dead if IRQ0 never fires.
+/// RFLAGS.IF selects the nonblocking shell poll versus the synchronous
+/// ring-3 wait. `power::idle` makes the same distinction internally, but
+/// keeps its helper private; this path must choose before entering it.
+#[inline]
+fn interrupts_enabled() -> bool {
+    let flags: u64;
+    // SAFETY: `pushfq; pop` only snapshots RFLAGS into this function's
+    // own stack frame and changes no flags.
+    unsafe {
+        core::arch::asm!("pushfq", "pop {flags}", flags = out(reg) flags, options(preserves_flags));
+    }
+    flags & (1 << 9) != 0
+}
+
+/// Sleep for `ticks` PIT ticks. With IF=1 a live IRQ0 is the wakeup and
+/// the tick deadline is the effective bound; with IF=0 `POLL_LIMIT`
+/// bounds the spin when the PIT cannot advance.
 fn wait_ticks(ticks: u64) {
     let deadline = crate::pit::ticks().saturating_add(ticks.max(1));
     let mut spins = 0u32;
     while crate::pit::ticks() < deadline {
         if spins > POLL_LIMIT {
-            return; // PIT wedged: give up early, stay bounded
+            return; // IF=0: frozen PIT cannot advance; bounded spin gives up
         }
         spins += 1;
-        core::hint::spin_loop();
+        // `hlt` until the next IRQ0 tick (IF=1) — the same 10 ms
+        // granularity the spin used to cover, at ~0 % CPU. With IF=0
+        // this degrades to `spin_loop` (module header).
+        crate::power::idle();
     }
 }
 
@@ -493,11 +557,21 @@ struct UsbKbd {
     low_speed: bool,
     /// Raw TD status of the last interrupt poll (diagnostics).
     last_status: u32,
+    /// FRNUM when the QH was last unlinked. The next TD writer only has
+    /// to wait if no frame boundary has passed since that unlink.
+    last_unlink_frame: Option<u16>,
     /// The keyboard's interrupt-IN endpoint (validated by `usbwire`).
     endpoint: usbwire::EndpointDescriptor,
     /// Interrupt pipe data toggle (DATA0 at endpoint enable, USB 2.0
     /// §5.6.3), flipped after every completed transfer.
     int_toggle: bool,
+    /// IF=1 runtime state: one interrupt TD remains device-owned across
+    /// shell passes until it completes. The deadlines distinguish the
+    /// first transfer timeout from a post-NAK frame-counter failure.
+    int_in_flight: bool,
+    int_nak_seen: bool,
+    int_frame: u16,
+    int_deadline: u64,
     /// HID usage → set-1 diff engine (`usbwire`).
     translator: Translator,
     /// Translated bytes waiting for `keyboard.rs`.
@@ -563,7 +637,7 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
             return Err("HCRESET never cleared");
         }
         spins += 1;
-        core::hint::spin_loop();
+        crate::power::idle(); // sleep, do not spin (module header)
     }
     if reg_read(io, USBSTS) & USBSTS_HCH == 0 {
         return Err("controller not halted after reset");
@@ -610,6 +684,11 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
             interval: 0,
         },
         int_toggle: false,
+        last_unlink_frame: None,
+        int_in_flight: false,
+        int_nak_seen: false,
+        int_frame: 0,
+        int_deadline: 0,
         translator: Translator::new(),
         pending: [0; PENDING_LEN],
         pending_pos: 0,
@@ -641,7 +720,7 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
             return Err("controller did not start (HCH stayed set)");
         }
         spins += 1;
-        core::hint::spin_loop();
+        crate::power::idle(); // sleep, do not spin (module header)
     }
     serial_println!("usb: running, frame list at {fl_phys:#010x}");
 
@@ -697,7 +776,7 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
                 break;
             }
             spins += 1;
-            core::hint::spin_loop();
+            crate::power::idle(); // sleep, do not spin (module header)
             sc = reg_read(io, PORTSC1 + 2 * port);
         }
         if sc & PORT_PE == 0 && sc & PORT_CCS != 0 {
@@ -956,13 +1035,27 @@ impl UsbKbd {
         self.arena.cast()
     }
 
-    /// Wait (bounded) for the frame counter to advance — proof the
-    /// controller is ticking, and the barrier that guarantees no frame
-    /// is still fetching the *previous* chain while we rewrite TDs
-    /// (without it, real hardware could DMA through a half-written
-    /// buffer pointer).
+    /// Wait (bounded) for a frame boundary after the previous unlink —
+    /// proof the controller is ticking and that no frame is still
+    /// fetching the previous chain while we rewrite TDs. A boundary that
+    /// already passed (normally during the shell's own idle) is free.
     fn wait_frame(&self) -> Result<(), &'static str> {
-        let start = reg_read(self.io, FRNUM) & 0x7FF;
+        self.wait_frame_inner(false)
+    }
+
+    /// Inline variant for arming the IF=1 asynchronous interrupt TD. It
+    /// spins for at most one 1 ms frame in the common case, and only after
+    /// a completed report or the one-time initial arm; steady NAK polls
+    /// never call it. That keeps report re-arm latency below the shell's
+    /// 10 ms cadence without reintroducing an idle busy loop.
+    fn wait_frame_spin(&self) -> Result<(), &'static str> {
+        self.wait_frame_inner(true)
+    }
+
+    fn wait_frame_inner(&self, spin: bool) -> Result<(), &'static str> {
+        let start = self
+            .last_unlink_frame
+            .unwrap_or(reg_read(self.io, FRNUM) & 0x7FF);
         let deadline = crate::pit::ticks().saturating_add(FRAME_TICKS);
         let mut spins = 0u32;
         loop {
@@ -973,25 +1066,33 @@ impl UsbKbd {
                 return Err("frame counter not advancing (controller dead?)");
             }
             spins += 1;
-            core::hint::spin_loop();
+            if spin {
+                core::hint::spin_loop();
+            } else {
+                // IF=0 degrades to the old bounded spin; IF=1 sleeps only
+                // when the required boundary has not already passed.
+                crate::power::idle();
+            }
         }
     }
 
-    /// Schedule `specs` as one chain under the permanent QH, poll the
-    /// last TD to completion (bounded), then unlink. `allow_nak`
-    /// returns [`Done::Nak`] while the device keeps NAKing (idle
-    /// interrupt-IN); control transfers never NAK and wait it out.
+    /// Publish `specs` as one chain under the permanent QH. The caller
+    /// owns the chain until it unlinks it with [`UsbKbd::unlink_specs`].
     ///
     /// # Safety contract
     /// Every `specs[i].buffer` must be DMA-capable memory this driver
     /// owns for `specs[i].len` bytes — all callers stage inside this
-    /// arena frame.
-    fn run_specs(&mut self, specs: &[TdSpec], allow_nak: bool) -> Result<Done, &'static str> {
+    /// arena frame. No other chain may be in flight.
+    fn schedule_specs(&mut self, specs: &[TdSpec], spin_frame: bool) -> Result<(), &'static str> {
         if specs.is_empty() || specs.len() > MAX_TDS {
             return Err("bad transfer descriptor count");
         }
         // No in-flight fetch may overlap the TD writes below.
-        self.wait_frame()?;
+        if spin_frame {
+            self.wait_frame_spin()?;
+        } else {
+            self.wait_frame()?;
+        }
 
         let n = specs.len();
         for (i, s) in specs.iter().enumerate() {
@@ -1038,12 +1139,13 @@ impl UsbKbd {
             )
         };
         fence(Ordering::SeqCst);
+        Ok(())
+    }
 
-        let done = self.wait_td(n, allow_nak);
-
-        // Unlink before anything is rewritten: the next chain's
-        // `wait_frame` then proves no fetch is in flight.
-        // SAFETY: as above — restoring the idle (terminated) state.
+    /// Stop publishing the current chain and remember the unlink epoch.
+    /// The next writer's frame barrier starts here, not at its entry.
+    fn unlink_specs(&mut self) {
+        // SAFETY: the QH is ours; restore its idle (terminated) state.
         unsafe {
             write_volatile(
                 self.qh(),
@@ -1054,6 +1156,17 @@ impl UsbKbd {
             )
         };
         fence(Ordering::SeqCst);
+        self.last_unlink_frame = Some(reg_read(self.io, FRNUM) & 0x7FF);
+    }
+
+    /// Schedule `specs`, poll the last TD to completion (bounded), then
+    /// unlink. `allow_nak` returns [`Done::Nak`] while the device keeps
+    /// NAKing (idle interrupt-IN); control transfers never NAK and wait
+    /// it out.
+    fn run_specs(&mut self, specs: &[TdSpec], allow_nak: bool) -> Result<Done, &'static str> {
+        self.schedule_specs(specs, false)?;
+        let done = self.wait_td(specs.len(), allow_nak);
+        self.unlink_specs();
         done
     }
 
@@ -1101,7 +1214,12 @@ impl UsbKbd {
                 return Err("transfer never completed (schedule not running?)");
             }
             spins += 1;
-            core::hint::spin_loop();
+            // Sleep, do not spin: this is the loop that burned ~40 ms
+            // of CPU on every idle keyboard poll (the measured 89 %
+            // duty on the real MacBook). The NAK deadline, the frame
+            // fallback, the error scan and every error string are
+            // unchanged — only the CPU cost of the wait is.
+            crate::power::idle();
         }
     }
 
@@ -1205,47 +1323,147 @@ impl UsbKbd {
         Ok(())
     }
 
-    /// One polled interrupt-IN transfer on the keyboard endpoint.
-    /// `Ok(Some(report))` — 8 bytes received (HID boot report);
-    /// `Ok(None)` — device NAKed (idle, nothing pressed);
-    /// `Err` — schedule/device failure (caller decides fatal vs. latch).
-    fn poll_interrupt(&mut self) -> Result<Option<[u8; 8]>, &'static str> {
-        let spec = TdSpec {
+    fn interrupt_spec(&self) -> TdSpec {
+        TdSpec {
             addr: self.addr,
             ep: self.endpoint.address & 0x0F,
             pid: PID_IN,
             toggle: self.int_toggle,
             len: usize::from(self.endpoint.max_packet_size),
             buffer: self.data_phys(),
+        }
+    }
+
+    /// Consume a completed interrupt TD after its QH has been unlinked.
+    fn finish_interrupt(&mut self, st: u32) -> Result<Option<[u8; 8]>, &'static str> {
+        if let Some(e) = td_error(st) {
+            return Err(e);
+        }
+        let got = actual_len(st);
+        if got != usbwire::BOOT_REPORT_LEN {
+            // HID 1.11 §7.1 fixes the boot report at 8 bytes; anything
+            // else means we are not talking to one.
+            return Err("interrupt transfer was not an 8-byte boot report");
+        }
+        let mut report = [0u8; usbwire::BOOT_REPORT_LEN];
+        // SAFETY: data staging inside the arena frame; `got == 8` ≤
+        // DATA_BUF_LEN, and the inactive TD plus unlink order the DMA
+        // writes before this read.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.arena.add(ARENA_DATA),
+                report.as_mut_ptr(),
+                usbwire::BOOT_REPORT_LEN,
+            );
+        }
+        self.int_toggle = !self.int_toggle;
+        crate::logdisk::log(0xF5, b"usb: kbd first report");
+        Ok(Some(report))
+    }
+
+    /// Original inline interrupt wait, used by the boot proof, hardware
+    /// diagnostics and every IF=0 call. If a shell-era asynchronous TD is
+    /// still live, first retire that exact TD rather than overwriting
+    /// device-owned memory. `NAK_FRAMES` therefore remains the ring-3
+    /// bound whether or not the call path changed since the last poll.
+    fn poll_interrupt_sync(&mut self) -> Result<Option<[u8; 8]>, &'static str> {
+        let outcome = if self.int_in_flight {
+            let done = self.wait_td(1, true);
+            self.unlink_specs();
+            self.int_in_flight = false;
+            done?
+        } else {
+            let spec = self.interrupt_spec();
+            self.run_specs(core::slice::from_ref(&spec), true)?
         };
-        let outcome = self.run_specs(core::slice::from_ref(&spec), true)?;
-        // SAFETY: our TD ring, post-completion read (diagnostics).
-        self.last_status = unsafe { read_volatile(self.td_ptr(0)) }.status;
+        // SAFETY: the chain is unlinked and the TD is no longer being
+        // written by us; hardware may only have completed it by DMA.
+        let st = unsafe { read_volatile(self.td_ptr(0)) }.status;
+        self.last_status = st;
         match outcome {
             Done::Nak => Ok(None),
-            Done::Complete => {
-                // SAFETY: our TD ring, post-completion read.
-                let st = unsafe { read_volatile(self.td_ptr(0)) }.status;
-                let got = actual_len(st);
-                if got != usbwire::BOOT_REPORT_LEN {
-                    // HID 1.11 §7.1 fixes the boot report at 8 bytes;
-                    // anything else means we are not talking to one.
-                    return Err("interrupt transfer was not an 8-byte boot report");
-                }
-                let mut report = [0u8; usbwire::BOOT_REPORT_LEN];
-                // SAFETY: data staging inside the arena frame; `got == 8`
-                // ≤ DATA_BUF_LEN, ordered by the completion fence.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        self.arena.add(ARENA_DATA),
-                        report.as_mut_ptr(),
-                        usbwire::BOOT_REPORT_LEN,
-                    );
-                }
-                self.int_toggle = !self.int_toggle;
-                crate::logdisk::log(0xF5, b"usb: kbd first report");
-                Ok(Some(report))
+            Done::Complete => self.finish_interrupt(st),
+        }
+    }
+
+    /// Arm the next IF=1 interrupt TD. Called before the first shell
+    /// poll and, crucially, immediately after each completed report is
+    /// copied — not only after its scancodes drain. That leaves no
+    /// multi-report window in which QEMU can overwrite an unseen report.
+    fn arm_interrupt_async(&mut self) -> Result<(), &'static str> {
+        let spec = self.interrupt_spec();
+        self.schedule_specs(core::slice::from_ref(&spec), true)?;
+        self.int_in_flight = true;
+        self.int_nak_seen = false;
+        self.int_frame = reg_read(self.io, FRNUM) & 0x7FF;
+        self.int_deadline = crate::pit::ticks().saturating_add(TRANSFER_TICKS);
+        Ok(())
+    }
+
+    /// Nonblocking IF=1 shell poll. The interrupt TD stays scheduled over
+    /// an idle NAK, so each shell pass costs only volatile reads. The
+    /// first NAK proves the schedule ran; before that, TRANSFER_TICKS is
+    /// the original fail-closed transfer bound. Afterwards, a frozen
+    /// FRNUM still fails within FRAME_TICKS instead of accepting a stale
+    /// NAK forever.
+    fn poll_interrupt_async(&mut self) -> Result<Option<[u8; 8]>, &'static str> {
+        if !self.int_in_flight {
+            self.arm_interrupt_async()?;
+        }
+
+        let now = crate::pit::ticks();
+        let frame = reg_read(self.io, FRNUM) & 0x7FF;
+        // SAFETY: this TD remains device-owned while `int_in_flight` is
+        // set; volatile read is the only CPU access to its DMA status.
+        let st = unsafe { read_volatile(self.td_ptr(0)) }.status;
+        self.last_status = st;
+
+        if st & TD_ACTIVE == 0 {
+            self.unlink_specs();
+            self.int_in_flight = false;
+            let report = self.finish_interrupt(st)?;
+            // Re-arm before the report enters the pending queue. The
+            // report owns a copy, so new DMA into ARENA_DATA cannot
+            // clobber it while the decoder drains earlier scancodes.
+            self.arm_interrupt_async()?;
+            return Ok(report);
+        }
+
+        if !self.int_nak_seen {
+            if st & TD_NAK != 0 {
+                self.int_nak_seen = true;
+                self.int_frame = frame;
+                self.int_deadline = now.saturating_add(FRAME_TICKS);
+                return Ok(None);
             }
+            if now >= self.int_deadline {
+                self.unlink_specs();
+                self.int_in_flight = false;
+                return Err("transfer never completed (schedule not running?)");
+            }
+            return Ok(None); // armed; the shell's idle lets UHCI run
+        }
+
+        if frame != self.int_frame {
+            self.int_frame = frame;
+            self.int_deadline = now.saturating_add(FRAME_TICKS);
+        } else if now >= self.int_deadline {
+            self.unlink_specs();
+            self.int_in_flight = false;
+            return Err("frame counter not advancing (controller dead?)");
+        }
+        Ok(None) // ACTIVE|NAK: idle device, still scheduled
+    }
+
+    /// One polled interrupt-IN transfer on the keyboard endpoint.
+    /// `Ok(Some(report))` — 8 bytes received (HID boot report);
+    /// `Ok(None)` — NAK, or an IF=1 transfer armed for the next pass;
+    /// `Err` — schedule/device failure (caller decides fatal vs. latch).
+    fn poll_interrupt(&mut self) -> Result<Option<[u8; 8]>, &'static str> {
+        if interrupts_enabled() {
+            self.poll_interrupt_async()
+        } else {
+            self.poll_interrupt_sync()
         }
     }
 
@@ -1394,7 +1612,7 @@ pub fn init(scan: &Scan) {
                 // `USB_RET_NAK`), which sets the TD's NAK bit — a live
                 // schedule, no key needed. A timeout or error here is
                 // present-but-broken: fail closed before the marker.
-                match kbd.poll_interrupt() {
+                match kbd.poll_interrupt_sync() {
                     Ok(None) => serial_println!("usb: interrupt-IN NAKs at idle (schedule live)"),
                     Ok(Some(raw)) => {
                         // A key was already down at boot: translate it
@@ -1486,7 +1704,7 @@ pub fn poll_debug(iters: u32) -> (bool, bool, u32, u32, Option<&'static str>, Op
     let mut first_byte = None;
     let mut first_status = 0u32;
     for i in 0..iters {
-        match kbd.poll_interrupt() {
+        match kbd.poll_interrupt_sync() {
             Ok(_) if i == 0 => first_status = kbd.last_status,
             Ok(None) => {
                 if i == 0 {

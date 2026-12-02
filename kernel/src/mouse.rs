@@ -6,6 +6,13 @@
 //! whose status has AUX_OBF set. IRQ12 remains masked (the PIC currently
 //! unmasks IRQ0 only), so all state has one ring-0 consumer and no IRQ aliases.
 //! USB HID pointer devices are intentionally outside this driver.
+//!
+//! The one bounded wait here — the AUX command reply — **sleeps** through
+//! [`crate::power::idle`] instead of spinning: `hlt` until the next IRQ0 tick
+//! with IF=1, `spin_loop` with IF=0 (the ring-3 syscall path, where the PIT
+//! is frozen). It is bounded twice, by a tick deadline ([`AUX_REPLY_TICKS`])
+//! and by [`POLL_LIMIT`] iterations, so a wedged controller still fails
+//! closed with the same error instead of burning a core.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,6 +34,13 @@ const MOUSE_ACK: u8 = 0xFA;
 /// Every controller wait and stale-AUX drain is finite. No controller reset
 /// (`0xFE`) is ever sent on the shared i8042 command port.
 const POLL_LIMIT: u32 = 100_000;
+/// Tick budget for one i8042 AUX reply. The ACK arrives in well under a
+/// millisecond on real hardware, so 20 ms (two PIT ticks) is generous — but
+/// it is a *time* bound, which the iteration count alone no longer is: the
+/// wait now sleeps a whole tick per iteration instead of spinning for
+/// nanoseconds, so without a tick deadline a wedged controller would turn
+/// `POLL_LIMIT` iterations into minutes instead of microseconds.
+const AUX_REPLY_TICKS: u64 = 2;
 const STALE_AUX_LIMIT: usize = 16;
 const POLL_BYTE_LIMIT: usize = 12;
 const PACKET_QUEUE_CAP: usize = 16;
@@ -248,10 +262,22 @@ fn mouse_command(command: u8) -> Result<(), &'static str> {
     if !keyboard::send_cmd(CMD_WRITE_AUX) || !keyboard::write_data(command) {
         return Err("AUX command not accepted");
     }
+    // Two bounds, as everywhere else in the kernel: a tick deadline (the
+    // real one with IF=1) and the iteration cap (the one that still fires
+    // with IF=0, where the PIT is frozen). The tick deadline is what keeps
+    // this wait bounded now that each iteration may *sleep* for a whole
+    // tick instead of spinning for nanoseconds.
+    let deadline = crate::pit::ticks().saturating_add(AUX_REPLY_TICKS);
     for _ in 0..POLL_LIMIT {
         let status = keyboard::status();
         if status & OBF == 0 {
-            core::hint::spin_loop();
+            if crate::pit::ticks() >= deadline {
+                break; // timed out: same fail-closed outcome as before
+            }
+            // Sleep, do not spin: `power::idle` is `hlt` with IF=1 (the
+            // PIT tick wakes us) and `spin_loop` with IF=0 — the same
+            // primitive the USB driver's bounded waits use.
+            crate::power::idle();
             continue;
         }
         if status & AUX_OBF == 0 {
