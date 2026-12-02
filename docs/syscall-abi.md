@@ -245,7 +245,10 @@ typed wrappers: `write_str`, `write`, `exit`, `yield_now`/`r#yield`, `time`,
 `vga_peek`, `log_write`, `log_read`, `fs_open`, `fs_close`, `fs_read`, `fs_write`,
 `fs_stat`, `fs_readdir`, `dns_resolve`, `sock_connect`, `sock_send`, `sock_recv`,
 `sock_close`, `tls_upgrade`, `mmap`, `munmap`, `spawn`, `waitpid`, `kill`,
-`ipc_send`, `ipc_recv`, `ipc_close`.
+`ipc_send`, `ipc_recv`, `ipc_close`. Three decoding helpers sit beside them and
+are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
+`dirent_name` (one `Readdir` record's name) and `ipc_handle` (the opaque inbox
+handle for a pid).
 
 The raw `int $0x80` wrapper is the crate's only `unsafe` code, isolated in a
 private `arch` module; the crate root is `#![deny(unsafe_code)]` (`forbid` cannot
