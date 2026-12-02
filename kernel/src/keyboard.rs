@@ -88,13 +88,21 @@ const CMD_ENABLE_KBD: u8 = 0xAE; // enable the keyboard interface
 const KBD_ENABLE_SCAN: u8 = 0xF4; // reply: 0xFA ACK
 const KBD_ACK: u8 = 0xFA;
 
-/// Upper bound for every controller poll. Each iteration is one `in`
-/// (a few hundred ns on the T7400), so a full wait is well under
-/// 100 ms — far longer than any real i8042 needs (IBF clears in
-/// microseconds, keyboard replies in milliseconds) and short enough
-/// that a missing controller (§2.1) cannot stall boot. Bounded waits
-/// are the fail-soft contract: no `while` here may spin forever.
+/// Absolute iteration cap for every controller poll. Bounded waits are the
+/// fail-soft contract: no loop here may spin forever. With IF=0 the PIT is
+/// frozen and `power::idle` spins, so this cap remains the finite fallback;
+/// with IF=1 the tick deadlines below are the effective time bound.
 const POLL_LIMIT: u32 = 100_000;
+/// Tick budget for controller waits: five PIT ticks = 50 ms, generous for an
+/// i8042 whose IBF clears in microseconds. With IF=1 this deadline is the real
+/// bound and IRQ0 wakes each `power::idle` `hlt`; with IF=0 the PIT is frozen
+/// and `POLL_LIMIT` remains the finite fallback.
+const CTRL_TICKS: u64 = 5;
+/// Tick budget for the scan-enable ACK: five PIT ticks = 50 ms, generous for a
+/// reply that normally takes milliseconds. With IF=1 this deadline is the real
+/// bound and IRQ0 wakes each `power::idle` `hlt`; with IF=0 the PIT is frozen
+/// and `POLL_LIMIT` remains the finite fallback.
+const SCAN_ACK_TICKS: u64 = 5;
 /// Bytes dropped when flushing a stale output buffer at bring-up.
 const FLUSH_LIMIT: u32 = 256;
 
@@ -300,9 +308,15 @@ fn configure() -> Result<(), &'static str> {
     // scanning. QEMU's keyboard already scans, so a missing 0xFA ACK is
     // non-fatal — we bound the wait and move on.
     if write_data(KBD_ENABLE_SCAN) {
+        let deadline = crate::pit::ticks().saturating_add(SCAN_ACK_TICKS);
         for _ in 0..POLL_LIMIT {
             if status() & OBF == 0 {
-                core::hint::spin_loop();
+                if crate::pit::ticks() >= deadline {
+                    break; // no ACK: still non-fatal, just stop waiting
+                }
+                // IRQ0 wakes the `hlt` with IF=1; with IF=0 this is the old
+                // spin and the iteration cap above remains the finite bound.
+                crate::power::idle();
                 continue;
             }
             if read_data() == KBD_ACK {
@@ -323,22 +337,35 @@ pub(crate) fn status() -> u8 {
 
 /// Wait (bounded) for the controller's input buffer to accept a write.
 fn wait_ibf_clear() -> bool {
+    let deadline = crate::pit::ticks().saturating_add(CTRL_TICKS);
     for _ in 0..POLL_LIMIT {
         if status() & IBF == 0 {
             return true;
         }
-        core::hint::spin_loop();
+        if crate::pit::ticks() >= deadline {
+            return false;
+        }
+        // Check the port before sleeping: the ready fast path is unchanged.
+        // IRQ0 wakes the `hlt` with IF=1; with IF=0 this spins and the
+        // iteration cap is the finite fallback because the PIT cannot advance.
+        crate::power::idle();
     }
     false
 }
 
 /// Wait (bounded) for a reply byte to arrive at 0x60.
 pub(crate) fn wait_obf() -> bool {
+    let deadline = crate::pit::ticks().saturating_add(CTRL_TICKS);
     for _ in 0..POLL_LIMIT {
         if status() & OBF != 0 {
             return true;
         }
-        core::hint::spin_loop();
+        if crate::pit::ticks() >= deadline {
+            return false;
+        }
+        // As above: preserve the ready fast path, then sleep until IRQ0 with
+        // IF=1 or fall back to a capped spin with IF=0.
+        crate::power::idle();
     }
     false
 }
