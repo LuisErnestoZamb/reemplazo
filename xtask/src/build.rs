@@ -356,6 +356,79 @@ fn build_user_git(root: &Path) -> Option<PathBuf> {
     Some(elf)
 }
 
+/// Build the ALLOC_P0 ring-3 ELF (`user/stdhello`) in its own workspace.
+///
+/// Same baseline flags as every other user ELF in this repo
+/// (`target-cpu=x86-64`, `relocation-model=static`, `code-model=large`) —
+/// never `target-cpu=native`: the 2007 MacBook's Merom would SIGILL on
+/// anything above x86-64-v1, and `code-model=large` is scoped to *this*
+/// cargo invocation because `USER_BASE` (512 GiB) is outside the signed
+/// 32-bit absolute relocation range.
+///
+/// The ELF is validated with the desktop's strict contract before it can
+/// become a boot module: exactly one writable, fully file-backed `PT_LOAD`,
+/// no NOBITS/.bss state, and the entry point inside an executable load.
+/// That is the same shape the kernel's loader (`kernel/src/userland/elf.rs`)
+/// accepts, so no kernel change is needed to boot it.
+fn build_user_stdhello(root: &Path) -> Option<PathBuf> {
+    let manifest = root.join("user/stdhello/Cargo.toml");
+    let target_dir = root.join("user/stdhello/target");
+    let status = Command::new("cargo")
+        .args([
+            "build",
+            "--manifest-path",
+            &manifest.to_string_lossy(),
+            "--release",
+            "--target",
+            "x86_64-unknown-none",
+        ])
+        .env(
+            "RUSTFLAGS",
+            "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
+        )
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .current_dir(root)
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!("xtask stdhello: cargo build failed with {status}");
+            return None;
+        }
+        Err(e) => {
+            eprintln!("xtask stdhello: cannot run cargo: {e}");
+            return None;
+        }
+    }
+    let elf = target_dir.join("x86_64-unknown-none/release/user-stdhello");
+    let bytes = match std::fs::read(&elf) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("xtask stdhello: cannot read {}: {e}", elf.display());
+            return None;
+        }
+    };
+    if let Err(e) = super::desktop::validate_user_elf(&bytes) {
+        eprintln!("xtask stdhello: invalid user ELF {}: {e}", elf.display());
+        return None;
+    }
+    if bytes.len() as u64 > HELLO_MODULE_CAP {
+        eprintln!(
+            "xtask stdhello: ELF is {} B, above the {HELLO_MODULE_CAP} B module cap",
+            bytes.len()
+        );
+        return None;
+    }
+    println!("xtask stdhello: built and validated {}", elf.display());
+    Some(elf)
+}
+
+/// Where the ALLOC_P0 ELF is built. The lane's ISA scan reads this exact
+/// file, so the scanned bytes are the bytes that get staged.
+pub(crate) fn stdhello_elf_path(root: &Path) -> PathBuf {
+    root.join("user/stdhello/target/x86_64-unknown-none/release/user-stdhello")
+}
+
 /// Hito 5 counterpart of [`stage_hello_module`]: stage the `user-net` ELF
 /// as the `hello` multiboot module for the dedicated `smoke-user` ISO.
 /// Reuses the existing capture path in `kernel/src/userland/module.rs`, so
@@ -460,7 +533,13 @@ pub(crate) fn iso(root: &Path) -> bool {
 /// Dedicated ISO whose one GRUB entry is `reemplazo-desktop` and whose
 /// `hello` module is the actual standalone `user-desktop` ELF.
 pub(crate) fn iso_desktop(root: &Path) -> bool {
-    iso_inner_ex(root, false, false, false, false, true, false)
+    iso_inner_ex(root, false, false, false, false, true, false, false, false)
+}
+
+/// Dedicated kernel-compositor ISO. Only the exact `wm` module argument opts
+/// into the WM boot path; the ordinary ISO and all of its assertions stay put.
+pub(crate) fn iso_wm(root: &Path) -> bool {
+    iso_inner_ex(root, false, false, false, false, false, false, true, false)
 }
 
 /// Hito 6: stage the actual `user-git` ELF in the loader's one `hello`
@@ -470,7 +549,20 @@ pub(crate) fn iso_desktop(root: &Path) -> bool {
 /// stack without running unrelated internet proofs; the staged image is still
 /// exclusively user-git, not user-desktop.
 pub(crate) fn iso_git(root: &Path) -> bool {
-    iso_inner_ex(root, false, false, false, false, false, true)
+    iso_inner_ex(root, false, false, false, false, false, true, false, false)
+}
+
+/// Dedicated ALLOC_P0 ISO: the real `user/stdhello` ELF in the loader's one
+/// `hello` module slot, plus the `demo` flag that keeps the boot chain free
+/// of every internet proof (no network, no credentials, no mocks).
+///
+/// The staged-module mechanism is the established one: GRUB loads the ELF as
+/// the multiboot2 module `hello`, and the kernel captures it into its own
+/// 4 MiB static before the frame allocator exists
+/// (`kernel/src/userland/module.rs`), exactly like `smoke-user`'s `user-net`
+/// image and the desktop's `user-desktop` image.
+pub(crate) fn iso_stdhello(root: &Path) -> bool {
+    iso_inner_ex(root, false, false, true, false, false, false, false, true)
 }
 
 /// Hard cap on the `hello` module: the kernel's capture buffer is 4 MiB
@@ -562,7 +654,9 @@ pub(crate) fn iso_inner(
     demo: bool,
     shell: bool,
 ) -> bool {
-    iso_inner_ex(root, hwtest, user_mode, demo, shell, false, false)
+    iso_inner_ex(
+        root, hwtest, user_mode, demo, shell, false, false, false, false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -574,6 +668,8 @@ fn iso_inner_ex(
     shell: bool,
     desktop: bool,
     git: bool,
+    wm: bool,
+    stdhello: bool,
 ) -> bool {
     if !build_kernel(root) {
         return false;
@@ -753,50 +849,91 @@ fn iso_inner_ex(
         }
     }
     if demo {
-        // The demo boots a *real* user process (hito 7): either the
-        // editor (default) or the persistent log viewer, selected with
-        // REEMPLAZO_DEMO_MODULE=logger. Both crates have their own
-        // workspace, so CARGO_TARGET_DIR must point at that crate's
-        // target dir — reading the root `target/` here used to stage a
-        // STALE ELF (the cause of "QEMU passed, hardware showed nothing").
-        let use_logger = std::env::var("REEMPLAZO_DEMO_MODULE").as_deref() == Ok("logger");
-        let (crate_dir, binary) = if use_logger {
-            ("logger", "user-logger")
-        } else {
-            ("edit", "user-edit")
-        };
-        let manifest = root.join(format!("user/{crate_dir}/Cargo.toml"));
-        let target_dir = root.join(format!("user/{crate_dir}/target"));
-        let status = Command::new("cargo")
-            .args([
-                "build",
-                "--manifest-path",
-                &manifest.to_string_lossy(),
-                "--release",
-                "--target",
-                "x86_64-unknown-none",
-            ])
-            .env(
-                "RUSTFLAGS",
-                "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
-            )
-            .env("CARGO_TARGET_DIR", &target_dir)
-            .current_dir(root)
-            .status();
-        if !matches!(status, Ok(s) if s.success()) {
-            eprintln!("demo: cannot build user-{crate_dir}");
-            return false;
-        }
-        let elf = target_dir.join("x86_64-unknown-none/release").join(binary);
-        match std::fs::read(&elf) {
-            Ok(bytes) => {
-                let _ = std::fs::write(iso_root.join("boot/hello.elf"), bytes);
-            }
-            Err(e) => {
-                eprintln!("demo: cannot read {}: {e}", elf.display());
+        if stdhello {
+            // ALLOC_P0 lane: the real `user/stdhello` ELF in the loader's
+            // one `hello` slot. The staged-module mechanism is the
+            // established one — GRUB loads the ELF as the multiboot2 module
+            // `hello` and the kernel captures it into its own 4 MiB static
+            // before the frame allocator exists
+            // (`kernel/src/userland/module.rs`), exactly like `smoke-user`'s
+            // `user-net` image and the desktop's `user-desktop` image.
+            let Some(elf) = build_user_stdhello(root) else {
+                return false;
+            };
+            if let Err(e) = std::fs::copy(&elf, iso_root.join("boot/hello.elf")) {
+                eprintln!("xtask stdhello: cannot stage {}: {e}", elf.display());
                 return false;
             }
+            let cfg_path = boot_dir.join("grub.cfg");
+            let cfg = match std::fs::read_to_string(&cfg_path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("xtask stdhello: cannot read {}: {e}", cfg_path.display());
+                    return false;
+                }
+            };
+            let cfg = cfg.replacen(
+                "    boot\n",
+                "    module2 /boot/hello.elf hello\n    boot\n",
+                1,
+            );
+            if !cfg.contains("module2 /boot/hello.elf hello") {
+                eprintln!("xtask stdhello: base grub.cfg has no boot insertion point");
+                return false;
+            }
+            if let Err(e) = std::fs::write(&cfg_path, cfg) {
+                eprintln!("xtask stdhello: cannot write {}: {e}", cfg_path.display());
+                return false;
+            }
+        } else {
+            // The demo boots a *real* user process (hito 7): either the
+            // editor (default) or the persistent log viewer, selected with
+            // REEMPLAZO_DEMO_MODULE=logger. Both crates have their own
+            // workspace, so CARGO_TARGET_DIR must point at that crate's
+            // target dir — reading the root `target/` here used to stage a
+            // STALE ELF (the cause of "QEMU passed, hardware showed nothing").
+            let use_logger = std::env::var("REEMPLAZO_DEMO_MODULE").as_deref() == Ok("logger");
+            let (crate_dir, binary) = if use_logger {
+                ("logger", "user-logger")
+            } else {
+                ("edit", "user-edit")
+            };
+            let manifest = root.join(format!("user/{crate_dir}/Cargo.toml"));
+            let target_dir = root.join(format!("user/{crate_dir}/target"));
+            let status = Command::new("cargo")
+                .args([
+                    "build",
+                    "--manifest-path",
+                    &manifest.to_string_lossy(),
+                    "--release",
+                    "--target",
+                    "x86_64-unknown-none",
+                ])
+                .env(
+                    "RUSTFLAGS",
+                    "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
+                )
+                .env("CARGO_TARGET_DIR", &target_dir)
+                .current_dir(root)
+                .status();
+            if !matches!(status, Ok(s) if s.success()) {
+                eprintln!("demo: cannot build user-{crate_dir}");
+                return false;
+            }
+            let elf = target_dir.join("x86_64-unknown-none/release").join(binary);
+            match std::fs::read(&elf) {
+                Ok(bytes) => {
+                    let _ = std::fs::write(iso_root.join("boot/hello.elf"), bytes);
+                }
+                Err(e) => {
+                    eprintln!("demo: cannot read {}: {e}", elf.display());
+                    return false;
+                }
+            }
         }
+        // The `demo` flag puts the kernel in its network-free userland mode:
+        // no DHCP/DNS/TLS/git/SSH proofs, so the lane needs no external
+        // network, no credentials and no mocks.
         let _ = std::fs::write(iso_root.join("boot/demo.flag"), b"demo");
         let cfg_path = boot_dir.join("grub.cfg");
         if let Ok(cfg) = std::fs::read_to_string(&cfg_path) {
@@ -822,6 +959,33 @@ fn iso_inner_ex(
                 1,
             );
             let _ = std::fs::write(&cfg_path, cfg);
+        }
+    }
+    if wm {
+        // The payload is deliberately inert: the kernel matches the complete
+        // module command line `wm`, not this file's name or contents.
+        if let Err(e) = std::fs::write(iso_root.join("boot/wm.flag"), b"wm\n") {
+            eprintln!("xtask wm: cannot write wm.flag: {e}");
+            return false;
+        }
+        let cfg_path = boot_dir.join("grub.cfg");
+        let cfg = match std::fs::read_to_string(&cfg_path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("xtask wm: cannot read {}: {e}", cfg_path.display());
+                return false;
+            }
+        };
+        let cfg = match super::wmtest::wm_grub_config(&cfg) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("xtask wm: {e}");
+                return false;
+            }
+        };
+        if let Err(e) = std::fs::write(&cfg_path, cfg) {
+            eprintln!("xtask wm: cannot write {}: {e}", cfg_path.display());
+            return false;
         }
     }
     // I1b: the config embedded in the installed disk's core.img.

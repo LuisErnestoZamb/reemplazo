@@ -22,6 +22,12 @@
 //!   desktoptest  boot the real ring-3 desktop; drive all four tabs with
 //!           HMP sendkey and assert VGA cells, saved-file readback and two
 //!           HTTP fixture pages (bounded VM/mock lifetime)
+//!   wmtest  boot the kernel compositor; drive real HMP mouse/keyboard input
+//!           and assert captured PPM pixels through shell return
+//!   stdhello-test  boot the real `user/stdhello` ALLOC_P0 ELF; assert the
+//!           page-backed allocator in ring 3 (exact errnos, no address
+//!           reuse, EFAULT holes), twice with identical results, then the
+//!           unchanged `smoke`
 //!
 //! Backends: grub-mkrescue always runs in the `reemplazo-tools` container
 //! (no native macOS build). QEMU prefers a host `qemu-system-x86_64` and
@@ -42,6 +48,8 @@ mod log;
 mod mocks;
 mod production;
 mod qemu;
+mod stdhello_test;
+mod wmtest;
 
 use build::{build_kernel, build_user, check, iso, iso_inner};
 use disk::{
@@ -171,6 +179,8 @@ fn main() {
         "demo" => demo_qemu(&root),
         "shelltest" => shelltest(&root),
         "desktoptest" => desktop::desktoptest(&root),
+        "wmtest" => wmtest::wmtest(&root),
+        "stdhello-test" => stdhello_test::stdhello_test(&root),
         "iso" => iso(&root),
         "smoke" => smoke(&root),
         "smoke-install" => smoke_install(&root),
@@ -183,7 +193,7 @@ fn main() {
         "logtest" => logtest(&root),
         _ => {
             eprintln!(
-                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-production|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|provisionlog|readlog|logtest>"
+                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-production|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|wmtest|stdhello-test|provisionlog|readlog|logtest>"
             );
             false
         }
