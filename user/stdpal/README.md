@@ -132,9 +132,23 @@ is claimed in this slice.
 | `max-atomic-width = 64` | Provides baseline 64-bit atomics without assuming wider atomic instructions. |
 | `stack-probes.kind = "inline"` | Avoids an external stack-probe runtime dependency. |
 | `eh-frame-header = false` | Avoids an unwind-header contract; the linker script also discards `.eh_frame*`. |
+| `singlethread = true` | **Temporary, S1-only; removed in S2.** It removes the `target_has_threads` cfg, which makes upstream's `no_threads` backends legal and clears four of the eleven `std` diagnostics. It is a probe result, not a design: the finished userland must have real threads. |
 
-The target deliberately does **not** set `singlethread`: hiding the thread
-requirements would be dishonest for the intended std/GPUI userland.
+The target **does** set `singlethread`, and that is a deliberate **temporary**
+exception to the rule stated in §"Real work still required" below, not a claim
+about the finished system.
+
+The field name was measured, not assumed: `user/stdpal/probe-max-threads.sh`
+shows that `max-threads` is rejected as an unknown target-spec field and that
+`"singlethread": true` is accepted and removes exactly the `target_has_threads`
+cfg, with no new diagnostic. The probe output, the measurement of its effect
+on the `target_has_atomic*` cfg set and on the generated code, and the
+upstream caveat about its broader optimisation meaning are recorded in
+`user/stdpal/PATCHING.md`.
+
+**S2 must remove the field**, when UAL-8 lands the real thread and TLS
+support. That gate is recorded in `docs/roadmap.md`'s UAL-8 row, and the
+`std` port plan's R5 risk depends on it.
 
 `user.ld` starts `.text` at user base + 4 KiB, page-separates `.text`, `.rodata`,
 and `.data`, folds `.bss*` inputs into the single `.data` output, discards unwind
@@ -306,7 +320,7 @@ The required implementation includes, at minimum:
 | Allocation | Add the `std::sys::alloc` implementation and `alloc`/`dealloc`/`realloc`/`alloc_zeroed` over validated page mappings, including alignment, growth, OOM, and exact-length unmapping. |
 | stdio + I/O errors | Implement stdin/stdout/stderr over the real read/write ABI, std buffering/error behavior, and `decode_error_kind`, `errno`, `format_error`, and `is_interrupted` for Reemplazo's negative-errno ABI. |
 | args/env + cwd | Define a kernel/user startup contract for argv and environment (the current `_start` receives no argc/argv), owned `OsString` conversion, environment mutation rules, and current-directory behavior. |
-| Threads | Real spawn/stack setup/guard pages, IDs, join/detach, exit cleanup, scheduling, sleep/yield, and per-process address-space semantics. Do not hide this with `singlethread`. |
+| Threads | Real spawn/stack setup/guard pages, IDs, join/detach, exit cleanup, scheduling, sleep/yield, and per-process address-space semantics. The temporary `singlethread` probe flag (§3) must be **removed** when this work lands — it is a diagnostic workaround, not thread support. |
 | TLS | Native or OS-key TLS, key creation/access/destruction, thread-local destructors, runtime init/cleanup, and the `std::sys::thread_local` cfg integration. |
 | Futex + sync | Atomic-user-word wait/wake with validation and timeouts, then real mutex, condvar, rwlock, once, and thread-parker implementations instead of `no_threads`. |
 | Time | `Instant` from a monotonic clock, `SystemTime` from an epoch-aware wall clock, precision/overflow behavior, and sleep/deadlines. Boot milliseconds alone do not provide `SystemTime`. |
