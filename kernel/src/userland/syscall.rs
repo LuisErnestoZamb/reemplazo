@@ -93,11 +93,9 @@ pub fn dispatch_resume(frame: &mut Frame) -> *mut Frame {
 }
 
 fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
-    // The scheduler restores the loader-era coarse VMA on every switch. P0's
-    // per-PID high-water record re-publishes any live allocation envelope
-    // before *any* handler validates a user buffer; uninitialised processes
-    // are unaffected and retain the old fail-closed behaviour.
-    mm::republish_current();
+    // `userptr` already holds the current process's real VMA snapshot: the
+    // scheduler publishes it on every switch and mm republishes each successful
+    // mmap/munmap commit. No syscall-time coarse-envelope repair is needed.
     let nr = frame.rax;
     let ptr: *mut Frame = frame;
     let (ret, next) = match nr {
