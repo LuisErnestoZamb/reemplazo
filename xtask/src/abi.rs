@@ -7,6 +7,7 @@ mod tests {
     const KERNEL_USERLAND_DIR: &str = "kernel/src/userland";
     const USERLIB: &str = "userlib/src/lib.rs";
     const SYSCALL_DOC: &str = "docs/syscall-abi.md";
+    const DOC_TABLE_HEADER: &str = "| # | Name | Args (SysV order) | Success | Failure |";
 
     // The filesystem calls deliberately have different names on the two sides.
     // Any further kernel/userlib naming difference must be fixed or recorded here
@@ -42,20 +43,276 @@ mod tests {
             .unwrap_or_else(|error| panic!("failed to read {relative}: {error}"))
     }
 
+    #[derive(Default)]
+    struct CodeNormalizer {
+        block_comment_depth: usize,
+        in_string: bool,
+        raw_string_hashes: Option<usize>,
+    }
+
+    fn next_char_len(text: &str, index: usize) -> usize {
+        text[index..]
+            .chars()
+            .next()
+            .expect("index is inside the source line")
+            .len_utf8()
+    }
+
+    fn raw_string_prefix(text: &str, start: usize) -> Option<(usize, usize)> {
+        let bytes = text.as_bytes();
+        if bytes.get(start) != Some(&b'r') {
+            return None;
+        }
+        let mut cursor = start + 1;
+        let mut hashes = 0;
+        while bytes.get(cursor) == Some(&b'#') {
+            hashes += 1;
+            cursor += 1;
+        }
+        (bytes.get(cursor) == Some(&b'"')).then_some((cursor + 1, hashes))
+    }
+
+    fn raw_string_end(text: &str, mut index: usize, hashes: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        while index < bytes.len() {
+            if bytes[index] == b'"' {
+                let end = index + 1 + hashes;
+                if end <= bytes.len() && bytes[index + 1..end].iter().all(|byte| *byte == b'#') {
+                    return Some(end);
+                }
+            }
+            index += next_char_len(text, index);
+        }
+        None
+    }
+
+    fn quoted_end(text: &str, mut index: usize, quote: u8) -> Option<usize> {
+        let bytes = text.as_bytes();
+        while index < bytes.len() {
+            if bytes[index] == b'\\' {
+                index += 1;
+                if index < bytes.len() {
+                    index += next_char_len(text, index);
+                }
+            } else if bytes[index] == quote {
+                return Some(index + 1);
+            } else {
+                index += next_char_len(text, index);
+            }
+        }
+        None
+    }
+
+    fn lifetime_at(text: &str, start: usize) -> bool {
+        let mut characters = text[start + 1..].char_indices();
+        let Some((_, first)) = characters.next() else {
+            return false;
+        };
+        (first == '_' || first.is_alphabetic()) && !matches!(characters.next(), Some((_, '\'')))
+    }
+
+    impl CodeNormalizer {
+        fn strip_comments(&mut self, line: &str) -> String {
+            let bytes = line.as_bytes();
+            let mut code = String::with_capacity(line.len());
+            let mut index = 0;
+            while index < bytes.len() {
+                if self.block_comment_depth > 0 {
+                    if line[index..].starts_with("/*") {
+                        self.block_comment_depth += 1;
+                        index += 2;
+                    } else if line[index..].starts_with("*/") {
+                        self.block_comment_depth -= 1;
+                        index += 2;
+                    } else {
+                        index += next_char_len(line, index);
+                    }
+                    continue;
+                }
+                if let Some(hashes) = self.raw_string_hashes {
+                    if let Some(end) = raw_string_end(line, index, hashes) {
+                        code.push_str(&line[index..end]);
+                        index = end;
+                        self.raw_string_hashes = None;
+                    } else {
+                        code.push_str(&line[index..]);
+                        index = bytes.len();
+                    }
+                    continue;
+                }
+                if self.in_string {
+                    if let Some(end) = quoted_end(line, index, b'"') {
+                        code.push_str(&line[index..end]);
+                        index = end;
+                        self.in_string = false;
+                    } else {
+                        code.push_str(&line[index..]);
+                        index = bytes.len();
+                    }
+                    continue;
+                }
+                if line[index..].starts_with("//") {
+                    break;
+                }
+                if line[index..].starts_with("/*") {
+                    self.block_comment_depth = 1;
+                    code.push(' ');
+                    index += 2;
+                    continue;
+                }
+                if let Some((content_start, hashes)) = raw_string_prefix(line, index) {
+                    code.push_str(&line[index..content_start]);
+                    index = content_start;
+                    self.raw_string_hashes = Some(hashes);
+                    continue;
+                }
+                if bytes[index] == b'"' {
+                    code.push('"');
+                    index += 1;
+                    self.in_string = true;
+                    continue;
+                }
+                if bytes[index] == b'\''
+                    && !lifetime_at(line, index)
+                    && let Some(end) = quoted_end(line, index + 1, b'\'')
+                {
+                    code.push_str(&line[index..end]);
+                    index = end;
+                    continue;
+                }
+                let length = next_char_len(line, index);
+                code.push_str(&line[index..index + length]);
+                index += length;
+            }
+            code
+        }
+
+        fn normalize_line(&mut self, line: &str) -> String {
+            let code = self.strip_comments(line);
+            strip_leading_attributes(&code)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    }
+
+    fn attribute_end(code: &str) -> Option<usize> {
+        let bytes = code.as_bytes();
+        let mut index = if code.starts_with("#![") { 2 } else { 1 };
+        let mut depth = 0;
+        while index < bytes.len() {
+            if let Some((content_start, hashes)) = raw_string_prefix(code, index) {
+                index = raw_string_end(code, content_start, hashes)?;
+                continue;
+            }
+            if bytes[index] == b'"' {
+                index = quoted_end(code, index + 1, b'"')?;
+                continue;
+            }
+            if bytes[index] == b'\''
+                && !lifetime_at(code, index)
+                && let Some(end) = quoted_end(code, index + 1, b'\'')
+            {
+                index = end;
+                continue;
+            }
+            match bytes[index] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(index + 1);
+                    }
+                }
+                _ => {}
+            }
+            index += next_char_len(code, index);
+        }
+        None
+    }
+
+    fn strip_leading_attributes(code: &str) -> String {
+        let mut rest = code.trim_start();
+        while rest.starts_with("#[") || rest.starts_with("#![") {
+            let Some(end) = attribute_end(rest) else {
+                return String::new();
+            };
+            rest = rest[end..].trim_start();
+        }
+        rest.to_owned()
+    }
+
+    fn strip_keyword<'a>(code: &'a str, keyword: &str) -> Option<&'a str> {
+        let rest = code.strip_prefix(keyword)?;
+        if rest
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            None
+        } else {
+            Some(rest)
+        }
+    }
+
+    fn constant_declaration_rest(code: &str) -> Option<&str> {
+        let rest = if let Some(after_pub) = strip_keyword(code, "pub") {
+            let after_pub = after_pub.trim_start();
+            if after_pub.starts_with('(') {
+                after_pub.split_once(')')?.1.trim_start()
+            } else {
+                after_pub
+            }
+        } else {
+            code
+        };
+        Some(strip_keyword(rest, "const")?.trim_start())
+    }
+
+    fn leading_identifier(code: &str) -> &str {
+        let end = code
+            .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .unwrap_or(code.len());
+        &code[..end]
+    }
+
     fn parse_constants(root: &Path, path: &Path) -> Vec<Constant> {
         let display_path = path.strip_prefix(root).unwrap_or(path);
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        let mut normalizer = CodeNormalizer::default();
+        let normalized = text
+            .lines()
+            .map(|line| normalizer.normalize_line(line))
+            .collect::<Vec<_>>();
         let mut constants = Vec::new();
         for (index, line) in text.lines().enumerate() {
             let line_number = index + 1;
-            let declaration = line.trim();
-            if !declaration.starts_with("pub const NR_") {
+            let original = line.trim();
+            let declaration = &normalized[index];
+            let Some(rest) = constant_declaration_rest(declaration) else {
                 continue;
+            };
+            let mut name = leading_identifier(rest);
+            if name.is_empty() && rest.is_empty() {
+                name = normalized[index + 1..]
+                    .iter()
+                    .find(|line| !line.is_empty())
+                    .map(|line| leading_identifier(line))
+                    .unwrap_or("");
+            }
+            if !name.starts_with("NR_") {
+                continue;
+            }
+            if !declaration.starts_with("pub const NR_") {
+                panic!(
+                    "unsupported syscall constant declaration at {}:{line_number}: expected exactly `pub const NR_<NAME>: u64 = <N>;`, original `{original}`, normalised `{declaration}`; write the declaration on one line with unrestricted `pub`, type `u64`, and a decimal value",
+                    display_path.display()
+                );
             }
             let malformed = || {
                 format!(
-                    "malformed syscall constant at {}:{line_number}: expected `pub const NR_<NAME>: u64 = <N>;`, got `{declaration}`",
+                    "malformed syscall constant at {}:{line_number}: expected `pub const NR_<NAME>: u64 = <N>;`, original `{original}`, normalised `{declaration}`",
                     display_path.display()
                 )
             };
@@ -92,19 +349,40 @@ mod tests {
         constants
     }
 
+    fn collect_kernel_rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
+        let mut entries = std::fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("failed to list {}: {error}", directory.display()))
+            .map(|entry| {
+                entry.unwrap_or_else(|error| {
+                    panic!("failed to list {}: {error}", directory.display())
+                })
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .unwrap_or_else(|error| panic!("failed to inspect {}: {error}", path.display()));
+            assert!(
+                !file_type.is_symlink(),
+                "refusing to follow symbolic link {} while walking {KERNEL_USERLAND_DIR}; use regular files inside the kernel tree",
+                path.display()
+            );
+            if file_type.is_dir() {
+                collect_kernel_rust_files(&path, files);
+            } else if file_type.is_file()
+                && path.extension().is_some_and(|extension| extension == "rs")
+            {
+                files.push(path);
+            }
+        }
+    }
+
     fn kernel_constants(root: &Path) -> Vec<Constant> {
         let directory = root.join(KERNEL_USERLAND_DIR);
-        let mut files = std::fs::read_dir(&directory)
-            .unwrap_or_else(|error| panic!("failed to read {}: {error}", directory.display()))
-            .map(|entry| {
-                entry
-                    .unwrap_or_else(|error| {
-                        panic!("failed to list {}: {error}", directory.display())
-                    })
-                    .path()
-            })
-            .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
-            .collect::<Vec<_>>();
+        let mut files = Vec::new();
+        collect_kernel_rust_files(&directory, &mut files);
         files.sort();
         let constants = files
             .iter()
@@ -117,15 +395,19 @@ mod tests {
         constants
     }
 
+    fn doc_table_header(lines: &[&str]) -> usize {
+        lines
+            .iter()
+            .position(|line| line.trim() == DOC_TABLE_HEADER)
+            .unwrap_or_else(|| {
+                panic!("{SYSCALL_DOC}: could not find the §4 live syscall table header")
+            })
+    }
+
     fn doc_table(root: &Path) -> Vec<DocRow> {
         let text = read_repo_file(root, SYSCALL_DOC);
         let lines = text.lines().collect::<Vec<_>>();
-        let header = lines
-            .iter()
-            .position(|line| line.trim() == "| # | Name | Args (SysV order) | Success | Failure |")
-            .unwrap_or_else(|| {
-                panic!("{SYSCALL_DOC}: could not find the §4 live syscall table header")
-            });
+        let header = doc_table_header(&lines);
         let mut rows = Vec::new();
         for (index, line) in lines.iter().enumerate().skip(header + 1) {
             let trimmed = line.trim();
@@ -385,18 +667,21 @@ mod tests {
     }
 
     /// The prose summary is a second, human-facing statement of the table's
-    /// size and upper bound. Its wording may change, but deleting it or leaving
-    /// stale count/range values after adding a syscall is ABI drift.
+    /// size and lower/upper bounds. Its wording may change, but deleting it or
+    /// leaving stale count/range values after adding a syscall is ABI drift.
     #[test]
     fn syscall_abi_doc_summary_line_matches_the_table() {
         let root = repo_root();
         let text = read_repo_file(&root, SYSCALL_DOC);
-        let summary_start = text.find("live surface").unwrap_or_else(|| {
+        let lines = text.lines().collect::<Vec<_>>();
+        let header = doc_table_header(&lines);
+        let before_table = lines[..header].join("\n");
+        let summary_start = before_table.find("live surface is the").unwrap_or_else(|| {
             panic!(
-                "{SYSCALL_DOC}: the live-surface summary sentence is missing; restore it with the table's current count and maximum"
+                "{SYSCALL_DOC}: could not find the §4 live-surface summary containing `live surface is the` before the table header `{DOC_TABLE_HEADER}`; restore it with the table's current count and range"
             )
         });
-        let summary = text[summary_start..]
+        let summary = before_table[summary_start..]
             .split("\n\n")
             .next()
             .expect("a non-empty summary paragraph");
@@ -431,7 +716,7 @@ mod tests {
         let (stated_min, stated_max) = range
             .split_once("..=")
             .unwrap_or_else(|| panic!("{SYSCALL_DOC}: malformed live-surface range `{range}`"));
-        stated_min.parse::<u64>().unwrap_or_else(|_| {
+        let stated_min = stated_min.parse::<u64>().unwrap_or_else(|_| {
             panic!("{SYSCALL_DOC}: invalid minimum in live-surface range `{range}`")
         });
         let stated_max = stated_max.parse::<u64>().unwrap_or_else(|_| {
@@ -439,6 +724,11 @@ mod tests {
         });
 
         let docs = doc_table(&root);
+        let actual_min = docs
+            .iter()
+            .map(|row| row.number)
+            .min()
+            .expect("doc_table rejects an empty table");
         let actual_max = docs
             .iter()
             .map(|row| row.number)
@@ -449,6 +739,10 @@ mod tests {
             docs.len() as u64,
             "{SYSCALL_DOC}: live-surface prose claims {stated_count} numbers, but the §4 table has {} rows",
             docs.len()
+        );
+        assert_eq!(
+            stated_min, actual_min,
+            "{SYSCALL_DOC}: live-surface prose claims minimum {stated_min}, but the §4 table's smallest number is {actual_min}"
         );
         assert_eq!(
             stated_max, actual_max,
