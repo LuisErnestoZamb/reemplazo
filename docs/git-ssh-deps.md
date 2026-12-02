@@ -207,14 +207,28 @@ plan):** two halves, both in-tree, no new crate.
   `target/iso-root/push-capture.bin`. After QEMU exits xtask frames
   that capture, decodes the pack with `git-pack` and requires exactly
   the local commit's reachable graph (parent = `.git/shallow`, a
-  measured 196 objects = 1 commit / 60 trees / 135 blobs, 1 094 398 B),
-  then real host `git index-pack --strict` (advertised head seeded as a
-  loose object + shallow boundary, so connectivity reflects a server
-  that already has the old head), `cat-file -t/-p` and `ls-tree -r`.
-  `smoke` stays 30/30 (no disk → no store → no push); `smoke-ssh` is
-  untouched by assertion and both its VMs push successfully against the
-  same mock. **Pending:** a real GitHub push (credentials + the pinned
-  TLS path), delta/side-band encoding, and the `.idx` write.
+  measured 361 objects = 1 commit / 87 trees / 273 blobs, 1 614 105 B,
+  at 277 leaf paths), then real host `git index-pack --strict`
+  (advertised head seeded as a loose object + shallow boundary, so
+  connectivity reflects a server that already has the old head),
+  `cat-file -t/-p` and `ls-tree -r`. `smoke` stays 27/27 (no disk → no
+  store → no push); `smoke-ssh` is untouched by assertion and both its
+  VMs push successfully against the same mock. **Pending:** a real
+  GitHub push (credentials + the pinned TLS path), delta/side-band
+  encoding, and the `.idx` write.
+- **Verifier fix (2026-12-02): path counting must follow `git ls-tree -r`
+  and count leaf entry OCCURRENCES, not unique subtree objects.** The
+  repo grew two byte-identical directories (`user/stdhello/targets`
+  and `user/stdpal/targets`, same tree OID), and the host verifier
+  de-duplicated subtrees by OID while walking, so it counted 276 paths
+  where git listed 277 and the lane failed at its last check even though
+  the pushed tree was byte-exact and `index-pack --strict` accepted the
+  pack. The OS was never wrong: the kernel rebuilds every directory
+  occurrence (`kernel/src/git_store.rs:304-340`) and the pack stores each
+  object once, which is exactly git's model. Only the host-side counter
+  was wrong; it now walks every occurrence while keeping the object
+  accounting unique, with a host regression test
+  (`xtask/src/disk.rs::tests::shared_subtree_counts_each_path_but_each_object_once`).
 
 **Filesystem extension it needed:** the `fat` crate's directories were
 capped at their first cluster (FS3's documented limit); git's
