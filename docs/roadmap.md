@@ -433,10 +433,10 @@ is kept and extended, never replaced.
 
 | # | Milestone | State | Acceptance gate |
 |---|---|---|---|
-| UAL-0 | **ABI truth**: mirror syscalls 22–27 into `userlib` (currently duplicated privately in `user/git`), resolve the `EAGAIN` `-16` vs `-11` divergence without changing any caller's meaning, and list every live syscall (0–32) in `docs/syscall-abi.md` | implemented — `user/git` now uses the `userlib` mirror, the `-16`/`-11` divergence is resolved by naming (`EBUSY` vs `EAGAIN`, the `-16` value frozen), and `docs/syscall-abi.md` was rewritten against the live dispatch code (all 33 numbers, `0..=32`); the gates are green on the current tree (`cargo xtask check`, `smoke-user`, `smoke-git` all exit 0) | `cargo xtask check` + `smoke-user` + `smoke-git` green; marker counts unchanged |
+| UAL-0 | **ABI truth**: mirror syscalls 22–27 into `userlib` (currently duplicated privately in `user/git`), resolve the `EAGAIN` `-16` vs `-11` divergence without changing any caller's meaning, and list every live syscall (0–32) in `docs/syscall-abi.md` | implemented — `user/git` now uses the `userlib` mirror, the `-16`/`-11` divergence is resolved by naming (`EBUSY` vs `EAGAIN`, the `-16` value frozen), and `docs/syscall-abi.md` was rewritten against the live dispatch code (all 33 numbers, `0..=32`); the gates are green on the current tree (`cargo xtask check`, `smoke-user`, `smoke-git` all exit 0); **the three-way representation is now machine-guarded** (`73c0c19`): `xtask/src/abi.rs` fails closed when the kernel dispatch, the `userlib` mirror and the docs table disagree on any number or name | `cargo xtask check` + `smoke-user` + `smoke-git` green; marker counts unchanged; the guard's three tests are part of `cargo xtask check` |
 | UAL-1 | **ALLOC_P0 runtime**: kernel anonymous user mappings (syscalls 31/32) + host-tested `mmpolicy` + the `user/stdhello` ring-3 proof, staged and executed by a dedicated lane | implemented and machine-verified (cross-reviewed now): kernel mappings + host-tested policy (43 tests + 1 doc-test in the current tree; 37 + 1 as the review recorded it on the reviewed tree); the ring-3 lane is green (`stdhello-test`, two identical boots, `ALLOC_P0_OK probes=17 errno=exact`) and `cargo xtask smoke` is green at 27/27 markers | the new lane passes twice; `cargo xtask smoke` unchanged; `mmpolicy` in the `check` clippy/test lists |
 | UAL-2 | **Allocator teardown**: free mmap frames/tables when a process exits (today they are outside every inventory and leak monotonically), reset `ProcessMm` on slot reset, and derive the allocation window from PCB bounds rather than the mutable `userptr` global | implemented and machine-verified (cross-reviewed now) — PASS-WITH-FIXES, no F1 blocker, no F2 major defect, and three F3 findings: two OPEN and deliberate (pre-existing debt outside the slice) and one CLOSED by UAL-4a (see "UAL-2 — allocator teardown: implementation state and cross-model review" below); `smoke-user` and `smoke-git` are green on the current tree | `smoke-user` + `smoke-git` green; frame accounting asserted in the lane |
-| UAL-3 | **Real `std` groundwork**: pinned nightly + `rust-src`, custom target, `build-std=core,alloc` proven, the exact `build-std=std` failure recorded as the PAL work list | toolchain done (`nightly-2026-11-20`, ELF + ISA scan verified, 11 recorded `std` errors); the port plan is written and independently anchor-checked (`docs/std-port-plan.md`: the 11 errors verbatim, the PAL inventory, 19 **proposed** syscall numbers 33–51, the memory budget, the S0–S4 stages, ranked risks with falsifiers) | `std::sys::pal::reemplazo` modules land one by one, each with a ring-3 acceptance test, starting with S0 (the reproducible patched-`rust-src` substrate) |
+| UAL-3 | **Real `std` groundwork**: pinned nightly + `rust-src`, custom target, `build-std=core,alloc` proven, the exact `build-std=std` failure recorded as the PAL work list | toolchain done (`nightly-2026-11-20`, ELF + ISA scan verified, 11 recorded `std` errors); the port plan is written and independently anchor-checked (`docs/std-port-plan.md`: the 11 errors verbatim, the PAL inventory, 19 **proposed** syscall numbers 33–51, the memory budget, the S0–S4 stages, ranked risks with falsifiers); the binding constraint is now **measured**: the current core-only ring-3 ELF charges 5 loader pages + 4 stack pages of the 64-page budget, while a trivial host `std` program maps 76 pages of text+data — the loader charge alone crosses the cap; **S0 shipped** (`c794430`): a reproducible patched-`rust-src` substrate, the `target_has_threads` probe resolved (`"singlethread": true`, not `max-threads`), and the diagnostics changed 11 → 4 with no new diagnostic | `std::sys::pal::reemplazo` modules land one by one, each with a ring-3 acceptance test; S1 must first raise the page caps, replace the compile-only allocator with a mapping-backed one, land `sys/io/error/reemplazo`, and resolve the TLS-key diagnostic that survives `singlethread` |
 | UAL-4 | **VMA list + shared surface**: replace the two-envelope `userptr` model with a real VMA list; `gfx_surface_create/map/unmap` so ring-3 can write pixels the kernel compositor samples | in progress — UAL-4a shipped (`64b15f3`) and is cross-reviewed (GLM-5.3-Flash, PASS, no F1/F2): the two-envelope `userptr` model is replaced by a real per-process VMA list (`mmpolicy::VmaSet`, republished by the scheduler and by `mmap`/`munmap`); the shared surface is still open | `USER_SURFACE_OK` in `smoke-user`; `desktoptest` unchanged |
 | UAL-5 | **Ring-3 window over the native compositor**: a `Client::User(surface)` variant alongside the existing kernel clients; the compositor copies from the shared surface | not started | `USER_WINDOW_OK` + PPM pixel assertions in `desktoptest` |
 | UAL-6 | **Unified ring-3 input**: a kernel-owned event service (the polled keyboard/mouse decoders keep exactly one consumer); `gfx_event_read`/`gfx_wait_event` | not started | `desktoptest` drives a click+key assertion through the queue |
@@ -536,11 +536,56 @@ commit `64b15f3`.
   page-rounded `PT_LOAD` extents now returns `EFAULT` where the old coarse envelope accepted
   it. The 27-marker `smoke` chain is green and no live path regressed; the tightening is the
   intended model.
-- **F3 #4 — reliance note, OPEN.** In `validate_access`
+- **F3 #4 — reliance note, OPEN, wording corrected by the `1aadb97` review.** In
+  `validate_access`
   (`kernel/src/userland/userptr.rs:226` → `:233`) the window between the VMA check and the
   page walk is preemptible in principle, but it is unreachable today: vector 128 is an
   **interrupt gate**, so IF=0 spans the containment check, the walk and the dereference, and
   userland launches with IF=0. Revisit if the m-privilege ever switches to a trap gate.
+  **Correction (2026-12-02, MiniMax review of `1aadb97`): the note's stated reason was
+  wrong.** The load-bearing element is **not** the gate type: `kernel/src/userland/sched.rs:324`
+  writes `rflags = 0x2` into the first user frame, so IF is clear for the entire CPL3
+  lifetime and ring 3 cannot clear it (IOPL=0). A trap gate (`0xFF`) would therefore **not**
+  "allow an interrupt before use" under the current design; it would only become dangerous
+  if userland were ever launched with IF=1, because then the *interrupt gate* is what masks
+  IF on entry. The invariant itself is TRUE and the reviewer traced all 19
+  `validate_access`/`validated_slice`/`published_contains` call sites to the single
+  `int 0x80` chain (`idt.rs:407-419` → `userland/mod.rs:42-61` → `syscall.rs:95` →
+  the per-subsystem dispatchers), with no validator reachable from a CPL0 or IF=1 context,
+  and with no `sti`/`cli` anywhere in `kernel/src/interrupts.S`. The wording fix is folded
+  into the UAL-4b slice, which edits the same file.
+
+### UAL-4a F3 closure — `1aadb97`: implementation state and cross-model review
+
+**Implementation state (2026-12-02): implemented, machine-verified, cross-model review
+verdict PASS-WITH-FIXES — no F1 blocker, no F2 major defect, one F3 (comment accuracy).**
+The slice shipped in commit `1aadb97`.
+
+- **Author and reviewer.** The slice was written by **Kimi K3.1 Pro**. The review was
+  performed by **MiniMax-M3.1-Flash**, which did not author it, so the cross-model rule in
+  `AGENTS.md` is satisfied.
+- **Verdict.** PASS-WITH-FIXES. No F1 blocker and no F2 major defect was found in the new
+  test, in the two refreshed comments, or in the `ensure_user_vm` reachability analysis.
+- **What the reviewer closed.** UAL-4a's F3 #1 (the `insert_fixed` live-page refusal at
+  `mmpolicy/src/lib.rs:614-617` was not pinned by any test) and F3 #2 (the stale
+  `console.rs:111-115` comment) are **CLOSED** by this slice.
+- **The test is load-bearing on three independent axes.** The reviewer proved it with three
+  mutations in a scratch copy outside the repo: disabling the `> MAX_LIVE_PAGES` branch
+  fails the errno assertion; making the refusal branch bump `live_pages` fails the
+  *state-unchanged* assertion one line further on, independently of the errno; and
+  changing `>` to `>=` fails the boundary case at the cap. The reviewer also re-ran the
+  whole verification set inside a `git archive` checkout of exactly `1aadb97`, so the
+  verdict is pinned to the reviewed tree and not to a moving HEAD.
+- **The `ensure_user_vm` bridge is a genuine fail-closed no-op.** The reviewer proved the
+  equivalence `vm() == Vm::NONE` ⟺ the published list holds no live region (the `vm()`
+  match is exhaustive over all three `RegionKind` variants, and every live region sets at
+  least one non-zero field), so `set_vm` → `clear()` can neither grant access to anything
+  nor revoke a legitimately published list. The refreshed comment's claim is accurate.
+- **F3 — comment accuracy, OPEN, folded into UAL-4b.** The reliance note in
+  `kernel/src/userland/userptr.rs:226-230` attributes the IF=0 span to the **gate type**,
+  which is the wrong causal element; see the correction under UAL-4a's F3 #4 above. The
+  invariant it describes is true and its "revisit if…" advice is conservative, but the
+  note teaches the wrong mechanism. Comment-only; no behavior changes.
 
 ### Idle CPU on the real target — after the USB idle fix
 
@@ -632,7 +677,7 @@ executable test; no speculative abstraction-only milestone.
 | Workstream | State | Next observable result |
 |---|---|---|
 | MacBook2,1 product deliverables | In progress; details in the subsystem docs | Preserve and complete the existing real-hardware, installer, userland, and desktop milestones |
-| Userland and GUI track (UAL) | UAL-0's ABI truth landed (`userlib` mirror, `docs/syscall-abi.md` rewritten against the live dispatch code); UAL-1, UAL-2 and UAL-4a implemented, machine-verified and cross-reviewed; UAL-3 toolchain groundwork done; the shared surface (UAL-4b) and UAL-5+ not started | Land the shared-surface syscalls (UAL-4b) and the `std::sys::pal::reemplazo` modules (UAL-3); the kernel idle busy-wait is fixed (86.13 % → 19.88 % measured under QEMU) and the native duty cycle is still pending |
+| Userland and GUI track (UAL) | UAL-0's ABI truth landed (`userlib` mirror, `docs/syscall-abi.md` rewritten against the live dispatch code, and the three-way representation is now machine-guarded by `73c0c19`); UAL-1, UAL-2 and UAL-4a implemented, machine-verified and cross-reviewed; UAL-3 toolchain groundwork done and its **S0 substrate shipped** (`c794430`, 11 → 4 diagnostics); the shared surface (UAL-4b) and UAL-5+ not started | Land the shared-surface syscalls (UAL-4b) and the `std::sys::pal::reemplazo` modules (UAL-3); the kernel idle busy-wait is fixed (86.13 % → 19.88 % measured under QEMU) and the native duty cycle is still pending |
 | Portability design | PORT-0 implemented and runtime-verified; PORT-1's first slice (neutral `BootInfo` + boot-owned range reservation) implemented and cross-built | Run the unchanged smoke lanes (`cargo xtask check`, `smoke`, `smoke-install`, `smoke-user`) for the PORT-1 boundary, then isolate the x86-64 entry/paging/exception/context/syscall layer |
 | Second PC platform | Not started | q35 reaches a local shell through PORT-5 |
 | UEFI x86-64 | Not started | OVMF shell, then installed ESP-only disk reboot |
