@@ -98,6 +98,22 @@ winning field is `"singlethread": true`. An unpatched `std` build with that
 field changed from eleven errors to seven: exactly the four `no_threads`
 diagnostics disappeared, with no new diagnostic.
 
+**Upstream's caveat, and this toolchain's measurement.** Upstream documents
+the field as broader than a cfg switch: at
+`compiler/rustc_target/src/spec/mod.rs:2139-2142` (rustc `6905905bb`) it says
+the field *"affects both optimizations (e.g., atomics can be lowered to
+regular operations) and is also exposed as cfg(target_has_threads)"*. On
+**this** toolchain and target the optimisation half does **not** materialise:
+the `target_has_atomic*` cfg sets are identical with and without the field
+(checked by `probe-max-threads.sh`, which now compares the entire cfg set
+minus `target_has_threads` and fails closed on any other difference), and a
+`#![no_std]` probe using `fetch_add`, `compare_exchange` and `fence` at
+SeqCst compiles to identical normalised disassembly with and without it — the
+`lock` prefixes survive in both. The field's only observable effect here is
+the `target_has_threads` cfg. That is a measurement of *this* toolchain, not
+a promise about another one, and it is one more reason the field stays
+temporary staging gated on S2.
+
 The tracked target JSON now sets only this additional field for the S1
 single-threaded stage. This is temporary staging, not thread support and not a
 claim that synchronization or TLS is implemented. S2 must remove it when real

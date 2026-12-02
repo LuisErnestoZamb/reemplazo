@@ -17,13 +17,65 @@ case "$WORK" in
 esac
 rm -rf "$WORK"
 mkdir -p "$WORK/baseline" "$WORK/max-threads" "$WORK/singlethread"
+
+# Insert a field after the target JSON's opening brace. The anchor must not
+# be a *key* that could be renamed: if the anchor were a key and that key
+# were renamed, the variant would silently become identical to the
+# baseline, rustc would accept it, and the probe would report a
+# misleading result. The opening brace cannot be renamed without breaking
+# the target spec itself. (Review F3-5.)
+insert_field() {
+    # $1 = source file, $2 = field text, $3 = destination file
+    awk -v field="$2" '
+        BEGIN { done = 0 }
+        { print }
+        !done && $0 ~ /^\{/ { print field; done = 1 }
+        END { if (!done) exit 3 }
+    ' "$1" > "$3"
+}
+
 # Always derive the baseline without the field, including after the tracked
 # target adopts singlethread=true for the temporary S1 configuration.
 awk '!/"singlethread"[[:space:]]*:/' "$TARGET_JSON" > "$WORK/baseline/$TARGET_NAME"
-awk '{print} /"max-atomic-width"/ {print "  \"max-threads\": 1,"}' \
-    "$WORK/baseline/$TARGET_NAME" > "$WORK/max-threads/$TARGET_NAME"
-awk '{print} /"max-atomic-width"/ {print "  \"singlethread\": true,"}' \
-    "$WORK/baseline/$TARGET_NAME" > "$WORK/singlethread/$TARGET_NAME"
+if cmp -s "$WORK/baseline/$TARGET_NAME" "$TARGET_JSON"; then
+    echo "error: the tracked target carries no singlethread field to strip" >&2
+    exit 1
+fi
+if ! insert_field "$WORK/baseline/$TARGET_NAME" \
+    '  "max-threads": 1,' "$WORK/max-threads/$TARGET_NAME"; then
+    echo "error: could not locate the target JSON's opening brace; refusing to build the probe variant" >&2
+    exit 1
+fi
+if ! insert_field "$WORK/baseline/$TARGET_NAME" \
+    '  "singlethread": true,' "$WORK/singlethread/$TARGET_NAME"; then
+    echo "error: could not locate the target JSON's opening brace; refusing to build the probe variant" >&2
+    exit 1
+fi
+
+# Each variant must differ from the baseline by exactly one field and by
+# nothing else: strip the inserted field again and require byte equality
+# with the baseline. This makes "the variant silently became the baseline"
+# impossible, whatever the JSON looks like.
+strip_field() {
+    # $1 = file, $2 = key
+    grep -v "\"[ ]*$2\"[ ]*:" "$1"
+}
+for variant in max-threads singlethread; do
+    key=$variant
+    if ! strip_field "$WORK/$variant/$TARGET_NAME" "$key" \
+        > "$WORK/$variant.stripped"; then
+        echo "error: cannot strip the $key field from the probe variant" >&2
+        exit 1
+    fi
+    if ! cmp -s "$WORK/baseline/$TARGET_NAME" "$WORK/$variant.stripped"; then
+        echo "error: the $variant probe variant differs from the baseline by more than its own field" >&2
+        exit 1
+    fi
+    if cmp -s "$WORK/baseline/$TARGET_NAME" "$WORK/$variant/$TARGET_NAME"; then
+        echo "error: the $variant probe variant is byte-identical to the baseline" >&2
+        exit 1
+    fi
+done
 
 rustc "+$TOOLCHAIN" -Zunstable-options --print cfg \
     --target "$WORK/baseline/$TARGET_NAME" > "$WORK/baseline.cfg"
@@ -50,6 +102,17 @@ if ! grep -Fx 'target_has_threads' "$WORK/baseline.cfg" >/dev/null; then
 fi
 if grep -Fx 'target_has_threads' "$WORK/singlethread.cfg" >/dev/null; then
     echo "error: singlethread=true did not remove target_has_threads" >&2
+    exit 1
+fi
+
+# The field's only *cfg* effect must be target_has_threads: every other cfg
+# line (the target_has_atomic* family included) has to be identical. The
+# probe used to leave this unchecked. (Review F3-2.)
+grep -v '^target_has_threads$' "$WORK/baseline.cfg" > "$WORK/baseline.cfg.stripped"
+grep -v '^target_has_threads$' "$WORK/singlethread.cfg" > "$WORK/singlethread.cfg.stripped"
+if ! cmp -s "$WORK/baseline.cfg.stripped" "$WORK/singlethread.cfg.stripped"; then
+    echo "error: singlethread changed the cfg set beyond target_has_threads" >&2
+    diff -u "$WORK/baseline.cfg.stripped" "$WORK/singlethread.cfg.stripped" >&2 || true
     exit 1
 fi
 
