@@ -40,6 +40,7 @@ use std::process::{Child, Command, Stdio, exit};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+mod abi;
 mod build;
 mod desktop;
 mod disk;
