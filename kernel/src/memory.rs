@@ -1,16 +1,17 @@
-//! Physical frame allocator: bitmap over the Multiboot2 memory map.
+//! Physical frame allocator: bitmap over the neutral `BootInfo` memory map.
 //!
 //! Design notes:
 //! - Bitmap is `[AtomicU64; N]`, not `static mut` (project rule); atomics
 //!   also make `alloc` safe if an IRQ handler ever races the boot code.
-//! - Bits start as *used*; [`init`] frees the bootloader's available
-//!   regions, then re-reserves what the spec §3.6.8 says is listed as
-//!   available anyway: kernel image, mbi, and low conventional memory.
+//! - Bits start as *used*; [`init`] frees the memory map's usable regions,
+//!   then re-reserves every boot-owned range: low conventional memory, the
+//!   kernel image, the loader's own structure and each boot module. The
+//!   adapter already proved those ranges disjoint and accounted for.
 //! - Frames are 4 KiB; tracked space is 4 GiB because `entry.S` only
 //!   identity-maps the first 4 GiB (regions beyond that are ignored).
 
+use crate::bootinfo::BootInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
-use multiboot2::{BootInformation, MemoryAreaType};
 
 /// Frame size in bytes (x86-64 standard page).
 pub const FRAME_SIZE: u64 = 4096;
@@ -45,34 +46,32 @@ impl Frame {
     }
 }
 
-/// Free every frame inside the bootloader's available regions, then reserve
-/// what Multiboot2 §3.6.8 guarantees is *also* listed as available: the
-/// kernel image (incl. `.bss`: stack, page tables, this bitmap) and the mbi
-/// structure. Low memory (< 1 MiB) is reserved conservatively.
+/// Free every frame inside the memory map's usable regions, then reserve
+/// every boot-owned range: low memory (< 1 MiB, conservatively), the kernel
+/// image (incl. `.bss`: stack, page tables, this bitmap), the loader's own
+/// structure and each boot module.
+///
+/// Reserving the module ranges is what makes their ownership explicit:
+/// Multiboot2 §3.6.8 lists them as available RAM, so without this the
+/// allocator could hand them out. The early captures in `kernel_main` still
+/// run first, exactly as before — reservation is now the second, systematic
+/// guarantee rather than a per-consumer hope.
 ///
 /// Call once, before handing frames out. Idempotent.
-pub fn init(info: &BootInformation, mbi_addr: u64) {
-    if let Some(map) = info.memory_map_tag() {
-        // `memory_areas()` asserts `entry_size == 24` (GRUB's §3.6.8
-        // value): a bootloader that lied panics into our loud panic path
-        // instead of mis-iterating — no UB, the tag walk was already
-        // bounds-validated by the crate.
-        for area in map.memory_areas() {
-            if area.typ() == MemoryAreaType::Available {
-                set_range(
-                    area.start_address(),
-                    area.start_address().saturating_add(area.size()),
-                    false,
-                );
-            }
+pub fn init(info: &BootInfo) {
+    for area in info.memory.iter() {
+        if area.usable {
+            let start = area.base.get();
+            set_range(start, start.saturating_add(area.length), false);
         }
     }
     // Re-reservations (order matters: free first, then reserve).
     set_range(0, 1 << 20, true); // conventional memory below 1 MiB
-    let (ks, ke) = kernel_range();
-    set_range(ks, ke, true); // kernel image, rounded out to whole frames
-    let mbi_end = mbi_addr.saturating_add(info.total_size() as u64);
-    set_range(mbi_addr, mbi_end, true);
+    for range in info.owned_ranges() {
+        // Rounded out to whole frames, so a partially touched frame is never
+        // handed to anyone else.
+        set_range(range.start.get(), range.end.get(), true);
+    }
 }
 
 /// Set frames in `[start, end)` to used/free.
@@ -240,7 +239,8 @@ pub fn carve_contiguous(target: u64) -> Option<(u64, u64)> {
 }
 
 /// (start, end) of the kernel image, from symbols defined in `linker.ld`.
-/// Also used to keep a bootloader-reported framebuffer out of this image.
+/// Read once by the `bootinfo` adapter, which publishes it as the neutral
+/// kernel-image range (physical reservation + kernel virtual range).
 pub(crate) fn kernel_range() -> (u64, u64) {
     unsafe extern "C" {
         static kernel_start: u8;
@@ -281,7 +281,7 @@ fn must_alloc() -> Frame {
 
 /// Machine-checked allocator test: prints `MEM_OK` on success, otherwise
 /// dumps context and parks (so `cargo xtask smoke` fails on the marker).
-pub fn selftest(info: &BootInformation, mbi_addr: u64) {
+pub fn selftest(info: &BootInfo) {
     let f0 = free_count();
     serial_println!(
         "memory: {f0} frames free ({} KiB)",
@@ -291,13 +291,26 @@ pub fn selftest(info: &BootInformation, mbi_addr: u64) {
         fatal("no free frames after init");
     }
 
-    // Reservations must hold: low memory, kernel image, mbi.
-    let (ks, ke) = kernel_range();
+    // Reservations must hold: low memory and every boot-owned range.
+    let (ks, ke) = (
+        info.kernel_image.virt.start.get(),
+        info.kernel_image.virt.end.get(),
+    );
     serial_println!("memory: kernel {:#x}..{:#x}", ks, ke);
     check_range_used(0, 1 << 20, "low memory");
     check_range_used(ks, ke, "kernel image");
-    let mbi_end = mbi_addr.saturating_add(info.total_size() as u64);
-    check_range_used(mbi_addr, mbi_end, "mbi");
+    check_range_used(
+        info.loader.structure.start.get(),
+        info.loader.structure.end.get(),
+        "loader structure",
+    );
+    for module in info.modules.iter() {
+        check_range_used(
+            module.range.start.get(),
+            module.range.end.get(),
+            "boot module",
+        );
+    }
 
     // Exhaustion: every free bit must be handed out exactly once. A missed
     // bit leaves free_count() > 0; a duplicate/never-set bit either loops
@@ -317,7 +330,7 @@ pub fn selftest(info: &BootInformation, mbi_addr: u64) {
     }
 
     // Deterministic re-init: same inputs must yield the same state.
-    init(info, mbi_addr);
+    init(info);
     let f1 = free_count();
     if f1 != f0 {
         fatal("re-init changed the free-frame count");

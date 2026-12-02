@@ -148,7 +148,6 @@ use embedded_io::Write;
 use embedded_tls::TlsError;
 use embedded_tls::blocking::{Aes128GcmSha256, TlsConnection};
 use gptwire::{Guid, Partition, TYPE_BASIC_DATA, TYPE_BIOS_GRUB};
-use multiboot2::BootInformation;
 use net::http::{self, ResponseParser};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;

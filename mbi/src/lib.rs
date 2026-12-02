@@ -181,6 +181,138 @@ pub fn check_copy(source_start: u64, destination_start: u64, len: u64) -> Result
     Ok(())
 }
 
+// --- Neutral memory-map and boot-owned range validation (PORT-1) --------
+//
+// The kernel's neutral `BootInfo` (kernel/src/bootinfo.rs) is built by one
+// loader adapter. These helpers are the arithmetic half of its contract and
+// live here — `forbid(unsafe_code)` and host-tested — so hostile firmware
+// input is exercised without booting a kernel.
+
+/// One loader-reported memory area, in the raw form the validation helpers
+/// operate on. It describes the half-open range `[base, base + length)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryArea {
+    /// Physical base address of the area.
+    pub base: u64,
+    /// Area length in bytes.
+    pub length: u64,
+    /// Whether the loader marked the area available for general use.
+    pub usable: bool,
+}
+
+/// Why a memory map or a boot-owned range was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationError {
+    /// `base + length` does not fit in the 64-bit address space.
+    Overflow { base: u64, length: u64 },
+    /// A half-open range contains no bytes.
+    Empty { start: u64, end: u64 },
+    /// A range's end precedes its start.
+    Reversed { start: u64, end: u64 },
+    /// Two ranges that must be disjoint share at least one byte.
+    Overlap {
+        a_start: u64,
+        a_end: u64,
+        b_start: u64,
+        b_end: u64,
+    },
+    /// A boot-owned range is not fully contained in any reported area: the
+    /// loader never accounted for the memory it handed over.
+    Unaccounted { start: u64, end: u64 },
+}
+
+/// Exclusive end of `[start, start + length)`, refusing address overflow.
+pub fn checked_end(start: u64, length: u64) -> Result<u64, ValidationError> {
+    start.checked_add(length).ok_or(ValidationError::Overflow {
+        base: start,
+        length,
+    })
+}
+
+/// Validate the shape of one half-open range `[start, end)`.
+pub fn check_bounds(start: u64, end: u64) -> Result<(), ValidationError> {
+    match end.cmp(&start) {
+        core::cmp::Ordering::Less => Err(ValidationError::Reversed { start, end }),
+        core::cmp::Ordering::Equal => Err(ValidationError::Empty { start, end }),
+        core::cmp::Ordering::Greater => Ok(()),
+    }
+}
+
+/// Validate a whole loader memory map: every area has a representable,
+/// non-empty range and no two areas overlap. An empty map is accepted here —
+/// it simply accounts for nothing, so [`check_accounted`] refuses every
+/// boot-owned range handed over with it.
+pub fn validate_memory_map(areas: &[MemoryArea]) -> Result<(), ValidationError> {
+    for (index, area) in areas.iter().enumerate() {
+        let end = checked_end(area.base, area.length)?;
+        check_bounds(area.base, end)?;
+        for other in &areas[..index] {
+            let other_end = checked_end(other.base, other.length)?;
+            if ranges_overlap(other.base, other_end, area.base, end) {
+                return Err(ValidationError::Overlap {
+                    a_start: other.base,
+                    a_end: other_end,
+                    b_start: area.base,
+                    b_end: end,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Require a boot-owned range to be fully covered by the reported areas.
+///
+/// Coverage is the **union** of the areas, not containment in a single one:
+/// firmware may split one physical region into several adjacent map entries,
+/// and a boot-owned range that spans such a split is still accounted for.
+/// "Covered by usable RAM" is deliberately *not* the rule either — firmware
+/// may legitimately mark its own handoff data reserved. What is never
+/// acceptable is memory the map does not describe at all (a gap in the
+/// coverage): the allocator could not know who owns it.
+pub fn check_accounted(start: u64, end: u64, areas: &[MemoryArea]) -> Result<(), ValidationError> {
+    check_bounds(start, end)?;
+    // Greedy union walk: extend the covered prefix with every area that
+    // starts at or before it, until the whole range is covered. Each round
+    // strictly advances `covered`, so this terminates.
+    let mut covered = start;
+    while covered < end {
+        let mut extended = covered;
+        for area in areas {
+            let Some(area_end) = area.base.checked_add(area.length) else {
+                continue; // an area that cannot even describe its own end is unusable
+            };
+            if area.base <= covered && area_end > extended {
+                extended = area_end;
+            }
+        }
+        if extended == covered {
+            return Err(ValidationError::Unaccounted { start, end });
+        }
+        covered = extended;
+    }
+    Ok(())
+}
+
+/// Require every boot-owned range to be well-formed and pairwise disjoint.
+/// Ranges are half-open `(start, end)` pairs, so touching neighbours are fine.
+pub fn check_disjoint(ranges: &[(u64, u64)]) -> Result<(), ValidationError> {
+    for (index, &(start, end)) in ranges.iter().enumerate() {
+        check_bounds(start, end)?;
+        for &(other_start, other_end) in &ranges[..index] {
+            if ranges_overlap(other_start, other_end, start, end) {
+                return Err(ValidationError::Overlap {
+                    a_start: other_start,
+                    a_end: other_end,
+                    b_start: start,
+                    b_end: end,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +527,364 @@ mod tests {
         // An end exactly at u64::MAX is representable and does not wrap.
         assert_eq!(check_copy(u64::MAX - 4, 0, 4), Ok(()));
         assert_eq!(check_copy(u64::MAX, u64::MAX, 0), Ok(()));
+    }
+
+    // --- neutral memory map / boot-owned ranges (PORT-1) -----------------
+
+    const AREA: MemoryArea = MemoryArea {
+        base: 0x10_0000,
+        length: 0x20_0000,
+        usable: true,
+    };
+
+    #[test]
+    fn memory_map_accepts_adjacent_and_reserved_areas() {
+        let areas = [
+            AREA,
+            MemoryArea {
+                base: 0x30_0000,
+                length: 0x1000,
+                usable: false,
+            },
+            MemoryArea {
+                base: 0x40_0000,
+                length: 0x1000,
+                usable: true,
+            },
+        ];
+        assert_eq!(validate_memory_map(&areas), Ok(()));
+        // No areas is not itself malformed: nothing is accounted for either.
+        assert_eq!(validate_memory_map(&[]), Ok(()));
+    }
+
+    #[test]
+    fn memory_map_rejects_area_end_overflow() {
+        let areas = [MemoryArea {
+            base: u64::MAX - 0xFFF,
+            length: 0x2000,
+            usable: true,
+        }];
+        assert_eq!(
+            validate_memory_map(&areas),
+            Err(ValidationError::Overflow {
+                base: u64::MAX - 0xFFF,
+                length: 0x2000
+            })
+        );
+        // The tightest representable area still fits.
+        assert_eq!(checked_end(u64::MAX - 4, 4), Ok(u64::MAX));
+    }
+
+    #[test]
+    fn memory_map_rejects_empty_areas() {
+        let areas = [MemoryArea {
+            base: 0x1000,
+            length: 0,
+            usable: true,
+        }];
+        assert_eq!(
+            validate_memory_map(&areas),
+            Err(ValidationError::Empty {
+                start: 0x1000,
+                end: 0x1000
+            })
+        );
+    }
+
+    #[test]
+    fn memory_map_rejects_overlapping_areas() {
+        for (a, b) in [(0x1000u64, 0x1800u64), (0x1800, 0x1000)] {
+            let areas = [
+                MemoryArea {
+                    base: a,
+                    length: 0x1000,
+                    usable: true,
+                },
+                MemoryArea {
+                    base: b,
+                    length: 0x1000,
+                    usable: false,
+                },
+            ];
+            assert!(
+                matches!(
+                    validate_memory_map(&areas),
+                    Err(ValidationError::Overlap { .. })
+                ),
+                "a={a:#x} b={b:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn boot_ranges_reject_reversed_and_empty_bounds() {
+        assert_eq!(
+            check_bounds(0x2000, 0x1000),
+            Err(ValidationError::Reversed {
+                start: 0x2000,
+                end: 0x1000
+            })
+        );
+        assert_eq!(
+            check_bounds(0x1000, 0x1000),
+            Err(ValidationError::Empty {
+                start: 0x1000,
+                end: 0x1000
+            })
+        );
+        assert_eq!(check_bounds(0x1000, 0x1001), Ok(()));
+        // The same shapes are refused inside a boot-owned range list.
+        assert_eq!(
+            check_disjoint(&[(0x2000, 0x1000)]),
+            Err(ValidationError::Reversed {
+                start: 0x2000,
+                end: 0x1000
+            })
+        );
+        assert!(matches!(
+            check_accounted(0x2000, 0x1000, &[AREA]),
+            Err(ValidationError::Reversed { .. })
+        ));
+    }
+
+    #[test]
+    fn boot_owned_ranges_must_be_accounted() {
+        // Whole area, a prefix of it, and a single byte inside it all count.
+        assert_eq!(check_accounted(0x10_0000, 0x30_0000, &[AREA]), Ok(()));
+        assert_eq!(check_accounted(0x10_0000, 0x10_1000, &[AREA]), Ok(()));
+        assert_eq!(check_accounted(0x2F_FFFF, 0x30_0000, &[AREA]), Ok(()));
+        // Straddling the area's end, living past it, and an empty map are
+        // all unaccounted: the loader never described that memory.
+        for (start, end) in [
+            (0x2F_F000u64, 0x30_1000u64),
+            (0x30_0000, 0x30_1000),
+            (0, 0x1000),
+        ] {
+            assert_eq!(
+                check_accounted(start, end, &[AREA]),
+                Err(ValidationError::Unaccounted { start, end }),
+                "start={start:#x} end={end:#x}"
+            );
+        }
+        assert_eq!(
+            check_accounted(0x1000, 0x2000, &[]),
+            Err(ValidationError::Unaccounted {
+                start: 0x1000,
+                end: 0x2000
+            })
+        );
+        // A reserved (non-usable) area still accounts for boot-owned memory.
+        let reserved = [MemoryArea {
+            usable: false,
+            ..AREA
+        }];
+        assert_eq!(check_accounted(0x10_0000, 0x30_0000, &reserved), Ok(()));
+        // Adjacent areas cover a range that spans the split: the union is
+        // what the loader described, not one entry.
+        let split = [
+            MemoryArea {
+                base: 0x1000,
+                length: 0x1000,
+                usable: true,
+            },
+            MemoryArea {
+                base: 0x2000,
+                length: 0x1000,
+                usable: true,
+            },
+        ];
+        assert_eq!(check_accounted(0x1000, 0x3000, &split), Ok(()));
+        // A gap between two areas is not covered: the middle bytes are
+        // memory the loader never described.
+        let gapped = [
+            MemoryArea {
+                base: 0x1000,
+                length: 0x1000,
+                usable: true,
+            },
+            MemoryArea {
+                base: 0x3000,
+                length: 0x1000,
+                usable: true,
+            },
+        ];
+        assert_eq!(
+            check_accounted(0x1000, 0x4000, &gapped),
+            Err(ValidationError::Unaccounted {
+                start: 0x1000,
+                end: 0x4000
+            })
+        );
+        assert_eq!(
+            check_accounted(0x1800, 0x2800, &gapped),
+            Err(ValidationError::Unaccounted {
+                start: 0x1800,
+                end: 0x2800
+            })
+        );
+    }
+
+    #[test]
+    fn real_firmware_maps_account_for_boot_owned_ranges() {
+        // Pins the invariant that makes [`check_accounted`] safe to enforce:
+        // GRUB/SeaBIOS load the kernel image, the modules and the MBI only
+        // into memory the E820 map marks available, and GRUB passes the full
+        // E820 map through (usable and reserved entries alike). So the union
+        // of the reported areas always covers every boot-owned range — the
+        // rule refuses hostile loaders, not real firmware. The shapes below
+        // are representative SeaBIOS/QEMU and Core2-era laptop tables (the
+        // exact Apple BIOS-emulation table is only verifiable on hardware).
+        //
+        // GRUB placements from a real boot: kernel linked at 2 MiB
+        // (~0x1A51000 bytes of image), MBI in low conventional memory, the
+        // installer ISO's `grubpayload` + `payload` modules right after the
+        // kernel image.
+        const KERNEL: (u64, u64) = (0x20_0000, 0x1C5_1000);
+        const MODULES: [(u64, u64); 2] = [(0x1C5_1000, 0x1EB_1000), (0x1EB_1000, 0x3EB_1000)];
+        let qemu_256m = [
+            MemoryArea {
+                base: 0,
+                length: 0x9_FC00,
+                usable: true,
+            },
+            MemoryArea {
+                base: 0x9_FC00,
+                length: 0x400,
+                usable: false,
+            }, // EBDA
+            MemoryArea {
+                base: 0xF_0000,
+                length: 0x1_0000,
+                usable: false,
+            }, // BIOS ROM
+            MemoryArea {
+                base: 0x10_0000,
+                length: 0xFEED_E000,
+                usable: true,
+            },
+            MemoryArea {
+                base: 0xFFFE_0000,
+                length: 0x2_0000,
+                usable: false,
+            },
+        ];
+        let owned = [
+            (0x9000u64, 0x9200u64), // MBI in low conventional memory
+            KERNEL,
+            MODULES[0],
+            MODULES[1],
+        ];
+        for &(start, end) in &owned {
+            assert_eq!(
+                check_accounted(start, end, &qemu_256m),
+                Ok(()),
+                "QEMU/SeaBIOS map refuses {start:#x}..{end:#x}"
+            );
+        }
+
+        // MacBook2,1-style table: 2.9 GiB usable above 1 MiB, the GMA950's
+        // stolen-RAM hole reserved inside it, ACPI NVS/reclaimable entries
+        // (recorded with usable=false), and firmware ROM at the top.
+        let macbook21 = [
+            MemoryArea {
+                base: 0,
+                length: 0x9_FC00,
+                usable: true,
+            },
+            MemoryArea {
+                base: 0x9_FC00,
+                length: 0x400,
+                usable: false,
+            },
+            MemoryArea {
+                base: 0xE_0000,
+                length: 0x2_0000,
+                usable: false,
+            },
+            MemoryArea {
+                base: 0x10_0000,
+                length: 0x3F3_EF000,
+                usable: true,
+            },
+            MemoryArea {
+                base: 0x3F4_EF000,
+                length: 0x1_11000,
+                usable: false,
+            }, // GMA950 UMA
+            MemoryArea {
+                base: 0x3F6_00000,
+                length: 0x9_00000,
+                usable: false,
+            }, // ACPI NVS
+            MemoryArea {
+                base: 0x3FF_00000,
+                length: 0x1_00000,
+                usable: true,
+            },
+            MemoryArea {
+                base: 0xFEE_00000,
+                length: 0x1_00000,
+                usable: false,
+            },
+        ];
+        for &(start, end) in &owned {
+            assert_eq!(
+                check_accounted(start, end, &macbook21),
+                Ok(()),
+                "MacBook2,1-style map refuses {start:#x}..{end:#x}"
+            );
+        }
+
+        // A firmware that splits one usable region into adjacent entries the
+        // kernel image straddles (or that emits areas in any order) must not
+        // change the verdict: coverage is the union, and the walk is order-
+        // independent.
+        let split = [
+            MemoryArea {
+                base: 0x10_0000,
+                length: 0x10_0000,
+                usable: true,
+            },
+            MemoryArea {
+                base: 0,
+                length: 0x10_0000,
+                usable: true,
+            },
+        ];
+        assert_eq!(check_accounted(0x0, 0x20_0000, &split), Ok(()));
+        let descending = [
+            MemoryArea {
+                base: 0x10_0000,
+                length: 0x10_0000,
+                usable: true,
+            },
+            // A lower area emitted after the upper one; together the two
+            // cover 0x2000..0x200000 with no gap.
+            MemoryArea {
+                base: 0x2000,
+                length: 0xFE_000,
+                usable: true,
+            },
+        ];
+        assert_eq!(check_accounted(0x2000, 0x20_0000, &descending), Ok(()));
+    }
+
+    #[test]
+    fn boot_owned_ranges_must_be_disjoint() {
+        assert_eq!(
+            check_disjoint(&[(0x1000, 0x2000), (0x2000, 0x3000), (0x3000, 0x3001)]),
+            Ok(())
+        );
+        assert_eq!(check_disjoint(&[]), Ok(()));
+        for ranges in [
+            &[(0x1000u64, 0x2000u64), (0x1000, 0x2000)][..],
+            &[(0x1000, 0x2000), (0x1FFF, 0x3000)][..],
+            &[(0x1000, 0x2000), (0x3000, 0x4000), (0x1800, 0x2800)][..],
+        ] {
+            assert!(
+                matches!(check_disjoint(ranges), Err(ValidationError::Overlap { .. })),
+                "ranges={ranges:?}"
+            );
+        }
     }
 }

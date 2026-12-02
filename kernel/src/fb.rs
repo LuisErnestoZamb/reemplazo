@@ -14,7 +14,7 @@
 //! on the mode: 1024x768 → 1x (640x400 pixels of text), 1280x800 →
 //! 2x (1280x800 exactly — the MacBook's panel).
 
-use multiboot2::{BootInformation, FramebufferTag, FramebufferType, MemoryAreaType};
+use crate::bootinfo::{BootInfo, FramebufferDesc, FramebufferKind, PhysAddr};
 
 /// Geometry limits for modes this mirror actually supports. They cover the
 /// 1024x768 QEMU mode, the GMA950's 1280x800 panel, and modes through
@@ -58,7 +58,7 @@ pub struct FramebufferInfo {
     pub format: PixelFormat,
 }
 
-/// A bounded volatile-pixel view of the already validated Multiboot2 window.
+/// A bounded volatile-pixel view of the already validated boot framebuffer.
 /// It hands out no references or pointers to MMIO. The WM owns one value for
 /// its flush/readback pass; the text mirror continues to use the private `Fb`.
 pub struct Framebuffer {
@@ -199,57 +199,27 @@ pub fn framebuffer() -> Option<Framebuffer> {
     fb().map(|inner| Framebuffer { inner })
 }
 
-/// Whether the candidate window aliases memory the boot flow owns. A memory
-/// map cannot positively identify MMIO, but it can rule out usable RAM; the
-/// explicit kernel/MBI/module checks cover boot allocations that Multiboot2
-/// permits the map to describe as available. No address-range heuristic is
-/// applied: QEMU's 0xfd000000 window and the GMA950's assigned MMIO both stay
-/// eligible when they do not overlap any of these ranges.
-fn overlaps_boot_memory(info: &BootInformation, mbi_addr: u64, fb_start: u64, fb_end: u64) -> bool {
-    if let Some(map) = info.memory_map_tag() {
-        for area in map.memory_areas() {
-            if area.typ() == MemoryAreaType::Available {
-                let area_start = area.start_address();
-                let area_end = area_start.saturating_add(area.size());
-                if mbi::ranges_overlap(fb_start, fb_end, area_start, area_end) {
-                    return true;
-                }
-            }
-        }
-    }
-    let (kernel_start, kernel_end) = crate::memory::kernel_range();
-    if mbi::ranges_overlap(fb_start, fb_end, kernel_start, kernel_end) {
-        return true;
-    }
-    let mbi_end = mbi_addr.saturating_add(info.total_size() as u64);
-    if mbi::ranges_overlap(fb_start, fb_end, mbi_addr, mbi_end) {
-        return true;
-    }
-    info.module_tags().any(|module| {
-        mbi::ranges_overlap(
-            fb_start,
-            fb_end,
-            u64::from(module.start_address()),
-            u64::from(module.end_address()),
-        )
-    })
-}
-
 /// Bind a direct-RGB framebuffer: validate geometry and boot-memory
 /// provenance, clear to black, and prove one pixel round-trips (a dead MMIO
 /// window must not silently claim success). On any refusal `FB` stays `None`
 /// and the text path continues — fail-closed, never a hang.
-pub fn init(info: &BootInformation, mbi_addr: u64, tag: &FramebufferTag) {
-    if !matches!(tag.buffer_type(), Ok(FramebufferType::RGB { .. })) || tag.bpp() != 32 {
+///
+/// The validation is unchanged from the Multiboot2-tag era; only its input
+/// changed: the neutral [`FramebufferDesc`] plus the neutral [`BootInfo`]
+/// (whose `overlaps_boot_memory` applies the same "usable RAM + every
+/// boot-owned range" rule as before, with no address-range heuristic).
+pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
+    if desc.kind != FramebufferKind::DirectRgb || desc.bpp != 32 {
         serial_println!("fb: no direct-RGB 32bpp mode — text path kept");
         return;
     }
     let (width, height, pitch) = (
-        tag.width() as usize,
-        tag.height() as usize,
-        tag.pitch() as usize,
+        desc.width as usize,
+        desc.height as usize,
+        desc.pitch as usize,
     );
-    if width == 0 || height == 0 || tag.address() == 0 {
+    let base_addr = desc.base.get();
+    if width == 0 || height == 0 || base_addr == 0 {
         serial_println!("fb: implausible geometry — text path kept");
         return;
     }
@@ -272,7 +242,7 @@ pub fn init(info: &BootInformation, mbi_addr: u64, tag: &FramebufferTag) {
     }
     // Volatile u32 pixel access requires aligned base and pitch: a
     // malformed firmware tag must not make the round-trip store invalid.
-    if tag.address() & 3 != 0 || pitch & 3 != 0 {
+    if base_addr & 3 != 0 || pitch & 3 != 0 {
         serial_println!("fb: unaligned base/pitch — text path kept");
         return;
     }
@@ -283,7 +253,7 @@ pub fn init(info: &BootInformation, mbi_addr: u64, tag: &FramebufferTag) {
         serial_println!("fb: range overflow — text path kept");
         return;
     };
-    let Some(end) = tag.address().checked_add(bytes) else {
+    let Some(end) = base_addr.checked_add(bytes) else {
         serial_println!("fb: range overflow — text path kept");
         return;
     };
@@ -291,14 +261,14 @@ pub fn init(info: &BootInformation, mbi_addr: u64, tag: &FramebufferTag) {
         serial_println!("fb: framebuffer outside the identity map — text path kept");
         return;
     }
-    if overlaps_boot_memory(info, mbi_addr, tag.address(), end) {
+    if info.overlaps_boot_memory(desc.base, PhysAddr::new(end)) {
         serial_println!("fb: range overlaps boot RAM/metadata — text path kept");
         return;
     }
     let scale = (width / 640).min(height / 400).clamp(1, 2);
     // SAFETY: the bootloader reports this MMIO window and `entry.S`
     // identity-maps the first 4 GiB, which covers it; single core.
-    let base = tag.address() as usize as *mut u8;
+    let base = base_addr as usize as *mut u8;
     // SAFETY: single writer, early boot.
     unsafe {
         FB = Some(Fb {
