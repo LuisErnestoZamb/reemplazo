@@ -1,5 +1,23 @@
 # AGENTS.md
 
+## Start here: the agent briefs
+
+**Before you read anything else, read `docs/agent-briefs/README.md`.** The work
+is cut into stages, and each stage has a self-contained brief that names its
+files, its acceptance gate, its verification commands and its risks — so you
+can pick up one slice without carrying the whole conversation.
+
+- `docs/agent-briefs/00-current-state.md` — the ledger: what landed, what is in
+  flight, the live ABI, the budgets, the marker chains, what is blocked.
+- `docs/agent-briefs/README.md` — the stage map and the operating rules.
+- `docs/agent-briefs/91-decisions-ledger.md` — decisions that are already
+  settled; do not relitigate them.
+- `docs/agent-briefs/90-verification-matrix.md` — the host gates, the
+  operator's exclusive Docker/QEMU lanes, and the real-hardware list.
+
+`docs/roadmap.md` remains the authoritative living roadmap; the briefs are the
+execution packets derived from it. When the two disagree, the roadmap wins.
+
 ## What this is
 
 - From-scratch OS written in **Rust** for a 2007 MacBook2,1 (hardware below). You are establishing structure, build, and test conventions; document them here as they land.
