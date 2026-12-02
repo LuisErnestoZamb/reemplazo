@@ -1,0 +1,94 @@
+# Stage D — the real `std` runtime (S1 … S4)
+
+**Status:** not started. S0 shipped (`c794430`): a reproducible patched
+`rust-src` substrate, the `singlethread` probe resolved, the diagnostics
+11 → 4 with no new diagnostic. S0's review fixes are stage A2.
+
+**Goal:** a ring-3 binary linked against the **real upstream `std`** (patched,
+not reimplemented) runs `format!`, allocates, grows a `Vec`, writes to stdout,
+reads a file, and reports the time.
+
+## The binding constraint (measured, not estimated)
+
+The per-process user-page budget is **64 pages**. The current core-only ring-3
+ELF charges **5 loader pages + 4 stack pages = 9 of 64**. A trivial host `std`
+program maps **76 pages** of text+data, so the loader charge alone crosses the
+cap.
+
+**Therefore the page-cap raise must land BEFORE the allocator.** This is the
+ordering the plan already states and the reason S1 starts with the cap.
+
+## The four remaining diagnostics
+
+After S0 the build reports exactly four, and each has a known landing site:
+
+| # | Diagnostic | Landing site |
+|---|---|---|
+| 1 | `sys/io/error`: "none of the predicates in this cfg_select evaluated to true" | a `target_os = "reemplazo"` arm plus a `sys/io/error/reemplazo` module exporting `decode_error_kind`, `errno`, `format_error`, `is_interrupted` |
+| 2-4 | `sys/thread_local/key`: `unresolved imports super::key::{Key, LazyKey, get, set}` | a `target_os = "reemplazo"` arm in the key dispatch plus a `sys/thread_local/key/reemplazo` module |
+
+The TLS diagnostic **survives `singlethread`** because
+`library/std/src/sys/thread_local/mod.rs:36-58` never consults that flag — it
+selects the `os` backend, whose key submodule's own `cfg_select!` ends in
+`_ => {}` and selects no backend. That is a *measured* result, not a guess.
+
+## The sub-stages
+
+Each is one slice, one review, one commit. The order is forced.
+
+| Sub-stage | What lands | Gate |
+|---|---|---|
+| **D1** | **Raise the user-page caps.** The loader's page-rounded `PT_LOAD` extents and the 16 KiB stack are charged against the same 64 pages before the heap gets anything. Raise the per-process live-page budget and the per-mapping budget to what a `std` program actually needs, and keep the accounting exact. | The trivial `std` proxy links and runs; `mmpolicy`'s budget tests updated to the new numbers; the anonymous cap still bounds a runaway process. |
+| **D2** | **`sys/io/error/reemplazo`.** The four exported functions, mapping the kernel's errno set (`EINVAL -1`, `EFAULT -2`, `EAGAIN -11`, `ENOMEM -12`, `EPERM -13`, `EBUSY -16`, `ENOSYS -38`) onto `std::io::ErrorKind`. | One diagnostic gone (4 → 3); a ring-3 test that provokes each errno sees the right `ErrorKind`. |
+| **D3** | **The TLS key backend.** `sys/thread_local/key/reemplazo` with `Key`, `LazyKey`, `get`, `set`. The key path must be **truthful**: `singlethread: true` does not remove the requirement, it only moves it. | The remaining diagnostics gone (3 → 0); `thread_local!` works in a single-threaded program. |
+| **D4** | **A mapping-backed `GlobalAlloc`.** The S0 stub returns null (legal per upstream's contract: null means failure → `AllocError` → abort), but a real `std` needs an allocator. It must map and unmap through the kernel's bounded anonymous mappings, and it must honour arbitrary alignments — `mmap` is only 4 KiB-aligned, so either the PAL does the alignment work or the proposed `mem_map_aligned` (46 in the plan) lands first. | `Vec` grows and shrinks; the live-page budget is never exceeded; an over-allocation is eventually trimmed. |
+| **D5** | **Clocks, entropy, fs seek/truncate/unlink/rename, argv/envp, aligned mapping.** The S1 syscall set, 37–46 in the plan. Each number lands in the kernel, the `userlib` mirror and the §4 table **in the same change**. | `Instant::now`, `SystemTime::now`, `thread::sleep`, `HashMap`'s `RandomState`, `File::seek`/`set_len`, `fs::remove_file`/`rename`, `env::args` all work in a ring-3 test. |
+| **D6** | **S2: threads, TLS base publication, futex.** `thread_create`/`thread_join`/`thread_exit` (47–49), `tls_set` (50), `futex_wait`/`futex_wake` (51–52). The scheduler must publish each thread's FS base instead of zeroing it (`kernel/src/userland/sched.rs:552` today). | A two-thread ring-3 test that exchanges data through a `Mutex` and a `Condvar`. |
+| **D7** | **S3: generalised spawn, wait-any, pipes.** 53–55. The spawn path must leave the single registered `/GIT.ELF` executable (`kernel/src/userland/spawn.rs:66`), and the argc/argv/envp startup contract that `runtime_entry` needs must be settled. | A ring-3 test spawns a second `std` binary with arguments and an environment, pipes its output, and observes its exit status. |
+
+## Rules for this stage
+
+- **The `std` is upstream `std`, patched.** Never reimplement `std` in the repo;
+  the port lives in `user/stdpal/patches/` and the PAL modules under
+  `sys/*/reemplazo`.
+- **The installed toolchain is never modified.** The preparer copies
+  `library/` out and patches the copy.
+- **The env var is temporary.** `__CARGO_TESTS_ONLY_SRC_ROOT` is a cargo
+  *test* hook. At S1, migrate to the supported route the reviewer verified: a
+  custom toolchain whose sysroot contains the patched `rust-src`, so Cargo's
+  default path picks it up with no env var.
+- **Never build with `-C target-cpu=native`.** The target's ISA ceiling is
+  SSSE3; the baseline is x86-64-v1, and `std` is built with the pinned
+  nightly for the custom target.
+- **Every new syscall number lands in three places at once** or the drift
+  guard fails the build.
+- **A `std` program must not exceed the RAM budget.** 2.9 GB on the target,
+  and the page accounting is per process, not per machine.
+
+## The build command (from `user/stdpal/`)
+
+```
+RUST_SRC=$(./prepare-sysroot.sh)
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+    CARGO_TARGET_DIR=target/stdpal/<dir> \
+    cargo +nightly-2026-11-20 -Zjson-target-spec build --release \
+      -Z build-std=std,panic_abort \
+      -Z build-std-features=compiler-builtins-mem \
+      --target targets/x86_64-reemplazo-user.json
+```
+
+The build is expected to **fail** while diagnostics remain: the diagnostic
+count is the progress metric, and it must go **down**, never sideways.
+
+## The plan
+
+`docs/std-port-plan.md` is the authoritative plan: the 11 original errors
+verbatim, the PAL inventory, the proposed numbers (now **37–55**), the memory
+budget, the S0–S4 stages, and the ranked risks with falsifiers. Read §4, §6
+and §9 before starting a sub-stage.
+
+## Verification
+
+`cargo xtask check`, `cargo test -p mmpolicy`, `cargo test -p xtask`, plus a
+new ring-3 lane for the `std` program (there is already a `stdhello-test`
+lane — model the new one on it). The operator owns the Docker/QEMU lanes.
