@@ -586,60 +586,16 @@ pub(crate) fn verify_pushed_pack(root: &Path, disk: &Path) -> bool {
         Ok(tree) => tree,
         Err(e) => return fail(format_args!("pushed commit refused: {e:?}")),
     };
-    let mut reachable: std::collections::BTreeMap<[u8; 20], git_pack::Kind> =
-        std::collections::BTreeMap::new();
+    let TreeWalkStats {
+        mut reachable,
+        trees,
+        blobs,
+        paths,
+    } = match walk_pushed_tree(&by_oid, root_tree) {
+        Ok(stats) => stats,
+        Err(e) => return fail(e),
+    };
     reachable.insert(new_oid, git_pack::Kind::Commit);
-    reachable.insert(root_tree, git_pack::Kind::Tree);
-    let mut pending = vec![root_tree];
-    let mut trees = 0usize;
-    // Paths, not unique blobs: `git ls-tree -r` lists one line per tree
-    // entry, and the same blob may appear at two paths.
-    let mut paths = 0usize;
-    while let Some(tree_oid) = pending.pop() {
-        let Some(tree) = by_oid.get(&tree_oid) else {
-            return fail(format_args!(
-                "tree {} is missing from the pack",
-                hex40(&tree_oid)
-            ));
-        };
-        if tree.kind != git_pack::Kind::Tree {
-            return fail(format_args!("{} is not a tree", hex40(&tree_oid)));
-        }
-        trees += 1;
-        let mut offset = 0usize;
-        while offset < tree.data.len() {
-            let (entry, consumed) = match git_pack::parse_tree_entry(&tree.data[offset..]) {
-                Ok(parsed) => parsed,
-                Err(e) => return fail(format_args!("pushed tree refused: {e:?}")),
-            };
-            offset = match offset.checked_add(consumed) {
-                Some(next) => next,
-                None => return fail("tree entry offset overflow"),
-            };
-            match entry.mode {
-                git_pack::EntryMode::Tree => {
-                    if let std::collections::btree_map::Entry::Vacant(slot) =
-                        reachable.entry(entry.oid)
-                    {
-                        slot.insert(git_pack::Kind::Tree);
-                        pending.push(entry.oid);
-                    }
-                }
-                git_pack::EntryMode::Blob
-                | git_pack::EntryMode::Executable
-                | git_pack::EntryMode::Symlink => {
-                    reachable.entry(entry.oid).or_insert(git_pack::Kind::Blob);
-                    paths += 1;
-                }
-                // The store skips gitlinks (their commit is not in a
-                // shallow fetch); one appearing in the pushed pack is a
-                // graph this proof cannot vouch for.
-                git_pack::EntryMode::Gitlink => {
-                    return fail("the pushed tree names a gitlink");
-                }
-            }
-        }
-    }
     if reachable.len() != objects.len() {
         return fail(format_args!(
             "pack holds {} object(s) but only {} are reachable from the pushed commit",
@@ -654,10 +610,6 @@ pub(crate) fn verify_pushed_pack(root: &Path, disk: &Path) -> bool {
             None => return fail("a reachable object is missing from the pack"),
         }
     }
-    let blobs = reachable
-        .values()
-        .filter(|kind| **kind == git_pack::Kind::Blob)
-        .count();
     println!(
         "smoke-install: push pack ok — {} object(s) reachable from {}, \
          pack {} B (1 commit, {} tree(s), {} blob(s) at {} path(s), parent {} = .git/shallow)",
@@ -691,6 +643,82 @@ pub(crate) fn verify_pushed_pack(root: &Path, disk: &Path) -> bool {
          {commit_hex}, ls-tree -r {tree_hex} = {paths} path(s))"
     );
     true
+}
+
+/// Object and path counts from a pushed commit's root tree. `reachable`,
+/// `trees` and `blobs` count unique objects, while `paths` counts leaf
+/// entry occurrences, exactly as `git ls-tree -r` does.
+struct TreeWalkStats {
+    reachable: std::collections::BTreeMap<[u8; 20], git_pack::Kind>,
+    trees: usize,
+    blobs: usize,
+    paths: usize,
+}
+
+/// Walk every tree entry occurrence, but retain each reachable object only
+/// once: a shared subtree is one pack object reached from multiple paths.
+fn walk_pushed_tree(
+    by_oid: &std::collections::BTreeMap<[u8; 20], &git_pack::Object>,
+    root_tree: [u8; 20],
+) -> Result<TreeWalkStats, String> {
+    let mut reachable = std::collections::BTreeMap::new();
+    reachable.insert(root_tree, git_pack::Kind::Tree);
+    let mut pending = vec![root_tree];
+    let mut paths = 0usize;
+    while let Some(tree_oid) = pending.pop() {
+        let Some(tree) = by_oid.get(&tree_oid) else {
+            return Err(format!(
+                "tree {} is missing from the pack",
+                hex40(&tree_oid)
+            ));
+        };
+        if tree.kind != git_pack::Kind::Tree {
+            return Err(format!("{} is not a tree", hex40(&tree_oid)));
+        }
+        let mut offset = 0usize;
+        while offset < tree.data.len() {
+            let (entry, consumed) = match git_pack::parse_tree_entry(&tree.data[offset..]) {
+                Ok(parsed) => parsed,
+                Err(e) => return Err(format!("pushed tree refused: {e:?}")),
+            };
+            offset = match offset.checked_add(consumed) {
+                Some(next) => next,
+                None => return Err("tree entry offset overflow".into()),
+            };
+            match entry.mode {
+                git_pack::EntryMode::Tree => {
+                    reachable.entry(entry.oid).or_insert(git_pack::Kind::Tree);
+                    pending.push(entry.oid);
+                }
+                git_pack::EntryMode::Blob
+                | git_pack::EntryMode::Executable
+                | git_pack::EntryMode::Symlink => {
+                    reachable.entry(entry.oid).or_insert(git_pack::Kind::Blob);
+                    paths += 1;
+                }
+                // The store skips gitlinks (their commit is not in a
+                // shallow fetch); one appearing in the pushed pack is a
+                // graph this proof cannot vouch for.
+                git_pack::EntryMode::Gitlink => {
+                    return Err("the pushed tree names a gitlink".into());
+                }
+            }
+        }
+    }
+    let trees = reachable
+        .values()
+        .filter(|kind| **kind == git_pack::Kind::Tree)
+        .count();
+    let blobs = reachable
+        .values()
+        .filter(|kind| **kind == git_pack::Kind::Blob)
+        .count();
+    Ok(TreeWalkStats {
+        reachable,
+        trees,
+        blobs,
+        paths,
+    })
 }
 
 /// Lowercase hex of an object id (host-side reporting).
@@ -1112,5 +1140,48 @@ mod tests {
         assert_eq!(&data[510..512], &[0x00, 0x00]);
         assert!(data[..DISK_MAGIC_OFFSET].iter().all(|&b| b == 0));
         assert!(data[end + 1..].iter().all(|&b| b == 0));
+    }
+
+    /// `git ls-tree -r` counts leaf entry occurrences, not unique subtree
+    /// objects: two directories may name the same tree OID, and every path
+    /// below both directories must be counted even though the pack stores
+    /// that subtree and its blob only once.
+    #[test]
+    fn shared_subtree_counts_each_path_but_each_object_once() {
+        fn entry(mode: &[u8], name: &[u8], oid: &[u8; 20]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(mode);
+            bytes.push(b' ');
+            bytes.extend_from_slice(name);
+            bytes.push(0);
+            bytes.extend_from_slice(oid);
+            bytes
+        }
+
+        let blob = git_pack::Object {
+            kind: git_pack::Kind::Blob,
+            data: b"shared contents\n".to_vec(),
+        };
+        let shared_tree = git_pack::Object {
+            kind: git_pack::Kind::Tree,
+            data: entry(b"100644", b"file.txt", &blob.oid()),
+        };
+        let mut root_data = entry(b"40000", b"one", &shared_tree.oid());
+        root_data.extend_from_slice(&entry(b"40000", b"two", &shared_tree.oid()));
+        let root_tree = git_pack::Object {
+            kind: git_pack::Kind::Tree,
+            data: root_data,
+        };
+        let by_oid = std::collections::BTreeMap::from([
+            (root_tree.oid(), &root_tree),
+            (shared_tree.oid(), &shared_tree),
+            (blob.oid(), &blob),
+        ]);
+
+        let stats = walk_pushed_tree(&by_oid, root_tree.oid()).expect("shared subtree walks");
+        assert_eq!(stats.trees, 2);
+        assert_eq!(stats.blobs, 1);
+        assert_eq!(stats.paths, 2);
+        assert_eq!(stats.reachable.len(), 3);
     }
 }
