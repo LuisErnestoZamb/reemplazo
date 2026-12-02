@@ -6,8 +6,8 @@
 
 use mmpolicy::{
     Errno, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
-    MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, Region, UnmapRequest, VmaSet, checked_mapping_end,
-    mapping_len, mapping_window, ranges_overlap,
+    MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, Region, RegionKind, UnmapRequest, VmaSet,
+    checked_mapping_end, mapping_len, mapping_window, ranges_overlap,
 };
 
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -617,4 +617,152 @@ fn drain_pages_total_matches_the_live_page_count() {
         );
     }
     assert_eq!(vmas.live_pages(), 0);
+}
+
+// --- unified loader + stack + mmap VMA list (UAL-4a) -------------------------
+
+#[test]
+fn unified_list_contains_real_extents_but_not_holes_or_straddles() {
+    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
+    let text = USER_BASE;
+    let data = USER_BASE + 2 * PAGE_SIZE;
+    let stack = USER_BASE + 16 * PAGE_SIZE;
+    vmas.insert_fixed(text, PAGE_SIZE, RegionKind::Loader)
+        .expect("text PT_LOAD inserted");
+    vmas.insert_fixed(data, 2 * PAGE_SIZE, RegionKind::Loader)
+        .expect("data PT_LOAD inserted");
+    vmas.insert_fixed(stack, 4 * PAGE_SIZE, RegionKind::Stack)
+        .expect("stack inserted");
+
+    assert!(vmas.contains(text, text + PAGE_SIZE));
+    assert!(vmas.contains(text + 17, text + PAGE_SIZE));
+    assert!(vmas.contains(data, data + 2 * PAGE_SIZE));
+    assert!(vmas.contains(stack + 1, stack + 4 * PAGE_SIZE));
+    assert!(!vmas.contains(text + PAGE_SIZE, data), "PT_LOAD hole");
+    assert!(!vmas.contains(text, data + PAGE_SIZE), "hole/straddle");
+    assert!(!vmas.contains(data, data + 3 * PAGE_SIZE), "past PT_LOAD");
+    assert!(!vmas.contains(stack, stack + 5 * PAGE_SIZE), "past stack");
+    assert!(
+        !vmas.contains(text, text),
+        "empty ranges are not VMA access"
+    );
+
+    let anonymous = reserve(&mut vmas, 1);
+    assert!(vmas.contains(anonymous, anonymous + PAGE_SIZE));
+    assert!(!vmas.contains(anonymous + 1, anonymous + PAGE_SIZE + 1));
+}
+
+#[test]
+fn fixed_vma_insert_rejects_overlap_and_malformed_extents_atomically() {
+    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
+    vmas.insert_fixed(USER_BASE, 2 * PAGE_SIZE, RegionKind::Loader)
+        .expect("loader inserted");
+    let before = vmas;
+
+    assert_eq!(
+        vmas.insert_fixed(USER_BASE + PAGE_SIZE, PAGE_SIZE, RegionKind::Loader),
+        Err(Errno::Fault)
+    );
+    assert_eq!(vmas, before, "overlap cannot partially insert");
+    assert_eq!(
+        vmas.insert_fixed(USER_BASE + 2 * PAGE_SIZE + 1, PAGE_SIZE, RegionKind::Loader),
+        Err(Errno::Fault)
+    );
+    assert_eq!(
+        vmas.insert_fixed(USER_BASE + 2 * PAGE_SIZE, PAGE_SIZE + 1, RegionKind::Loader),
+        Err(Errno::Fault)
+    );
+    assert_eq!(
+        vmas.insert_fixed(USER_BASE + 2 * PAGE_SIZE, PAGE_SIZE, RegionKind::Anonymous),
+        Err(Errno::Fault)
+    );
+    assert_eq!(
+        vmas.insert_fixed(USER_BASE + 5 * PAGE_SIZE, PAGE_SIZE, RegionKind::Stack),
+        Err(Errno::Fault),
+        "a fixed VMA may not collide with the anonymous allocation window"
+    );
+    assert_eq!(vmas, before);
+}
+
+#[test]
+fn fixed_vmas_share_the_existing_vma_and_live_page_budgets() {
+    let mut full = set(64);
+    full.insert_fixed(USER_BASE - PAGE_SIZE, PAGE_SIZE, RegionKind::Loader)
+        .expect("loader inserted");
+    full.insert_fixed(USER_END, 4 * PAGE_SIZE, RegionKind::Stack)
+        .expect("stack inserted");
+    for _ in 0..(MAX_LIVE_VMAS - 2) {
+        reserve(&mut full, 1);
+    }
+    assert!(full.regions().iter().all(|region| region.is_live()));
+    assert_eq!(
+        full.plan(MappingRequest::new(PAGE_SIZE).expect("valid request")),
+        Err(Errno::NoMemory)
+    );
+
+    let mut pages = set(64);
+    pages
+        .insert_fixed(USER_BASE - 4 * PAGE_SIZE, 4 * PAGE_SIZE, RegionKind::Stack)
+        .expect("four fixed pages inserted");
+    assert_eq!(
+        pages.plan(MappingRequest::new(61 * PAGE_SIZE).expect("valid request")),
+        Err(Errno::NoMemory)
+    );
+    reserve(&mut pages, 60);
+    assert_eq!(pages.live_pages(), MAX_LIVE_PAGES);
+}
+
+#[test]
+fn teardown_drains_only_anonymous_vmas_and_retains_fixed_ownership() {
+    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
+    let loader = USER_BASE;
+    let stack = USER_END;
+    vmas.insert_fixed(loader, PAGE_SIZE, RegionKind::Loader)
+        .expect("loader inserted");
+    vmas.insert_fixed(stack, 4 * PAGE_SIZE, RegionKind::Stack)
+        .expect("stack inserted");
+    let first = reserve(&mut vmas, 1);
+    let second = reserve(&mut vmas, 2);
+
+    let step = vmas
+        .drain_next()
+        .expect("valid anonymous mapping")
+        .expect("first anonymous VMA");
+    assert_eq!(step.base(), first);
+    let step = vmas
+        .drain_next()
+        .expect("valid anonymous mapping")
+        .expect("second anonymous VMA");
+    assert_eq!(step.base(), second);
+    assert_eq!(vmas.drain_next(), Ok(None));
+    assert_eq!(vmas.live_pages(), 5, "loader + stack stay accounted");
+    assert_eq!(vmas.regions()[0].kind(), RegionKind::Loader);
+    assert_eq!(vmas.regions()[1].kind(), RegionKind::Stack);
+    assert!(vmas.contains(loader, loader + PAGE_SIZE));
+    assert!(vmas.contains(stack, stack + 4 * PAGE_SIZE));
+    assert!(!vmas.contains(first, first + PAGE_SIZE));
+}
+
+#[test]
+fn drain_rejects_a_non_page_multiple_mapped_len_without_mutating_state() {
+    let mut vmas = set(16);
+    reserve(&mut vmas, 1);
+    vmas.hostile_override_for_test(0, PAGE_SIZE + 1, 1);
+    let before = vmas;
+
+    assert_eq!(vmas.drain_next(), Err(Errno::Fault));
+    assert_eq!(vmas, before, "a rejected drain must not pop or wrap");
+    assert_eq!(vmas.drain_next(), Err(Errno::Fault), "still fail-closed");
+}
+
+#[test]
+fn drain_rejects_live_pages_underflow_without_wrapping() {
+    let mut vmas = set(16);
+    reserve(&mut vmas, 1);
+    vmas.hostile_override_for_test(0, PAGE_SIZE, 0);
+    let before = vmas;
+
+    assert_eq!(vmas.drain_next(), Err(Errno::Fault));
+    assert_eq!(vmas.live_pages(), 0, "no usize underflow wrap");
+    assert_eq!(vmas, before, "the live VMA is not popped on error");
 }

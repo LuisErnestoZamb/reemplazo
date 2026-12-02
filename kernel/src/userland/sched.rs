@@ -37,7 +37,7 @@
 use crate::idt::Frame as InterruptFrame;
 use crate::memory::USER_STACK_SIZE;
 use crate::userland::process::{KERNEL_STACK_SIZE, MAX_FREE_FRAMES, MAX_PROCS, Process, State};
-use crate::userland::userptr::{Vm, set_vm};
+use crate::userland::syscall::mm::{self, LoaderLayout};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -247,15 +247,15 @@ fn read_cr3() -> u64 {
     value
 }
 
-/// Build the loader-derived mapping envelope and the real stack from a PCB.
-/// Sparse PT_LOAD holes remain inside the coarse envelope by ABI necessity;
-/// `userptr` rejects them through the current page tables before dereference.
-fn loader_vm(p: &Process) -> Option<Vm> {
+/// Copy the loader facts needed to derive the anonymous allocation window.
+/// These coarse extrema never become pointer-validation VMAs: `mm` reconstructs
+/// and owns the real PT_LOAD extents plus the stack and anonymous mappings.
+fn loader_layout(p: &Process) -> Option<LoaderLayout> {
     if p.pid == 0 {
         return None;
     }
     let stack_lo = p.user_stack_top.checked_sub(USER_STACK_SIZE)?;
-    Some(Vm {
+    Some(LoaderLayout {
         brk_base: p.user_map_base,
         brk_end: p.brk_end,
         stack_base: stack_lo,
@@ -263,24 +263,21 @@ fn loader_vm(p: &Process) -> Option<Vm> {
     })
 }
 
-/// Publish only the current PCB's loader-derived bounds to the legacy ABI.
+/// Publish the destination process's allocator-owned VMA list. PID0 and any
+/// malformed layout clear the validator, so a stale previous list cannot leak
+/// across a context switch.
 fn publish_vm(p: &Process) {
-    set_vm(loader_vm(p).unwrap_or(Vm::NONE));
+    mm::publish_process(p.pid, p.cr3_phys, loader_layout(p));
 }
 
-/// Snapshot the current process's loader bounds directly from its PCB.
-///
-/// The returned `Vm` contains `user_map_base`, the loader-initialized
-/// `brk_end`, and `user_stack_top` (with `stack_base` derived using the same
-/// `USER_STACK_SIZE` rule as `publish_vm`). Unlike `userptr::vm()`, this is
-/// not a mutable, high-water-extended envelope and cannot be replaced by the
-/// console's legacy fallback. The PCB values do not change across context
-/// switches, so consumers derive the same initial bounds after every switch.
-pub(super) fn current_bounds() -> Option<Vm> {
+/// Snapshot the current process's loader facts directly from its PCB. These
+/// values are allocation-window inputs only; they never describe validation
+/// coverage and cannot be replaced by the console's legacy fallback.
+pub(super) fn current_bounds() -> Option<LoaderLayout> {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
     let pid = s.current_pid;
-    loader_vm(s.proc(pid)?)
+    loader_layout(s.proc(pid)?)
 }
 
 /// Install `pid`'s kernel stack / page table as the current hardware

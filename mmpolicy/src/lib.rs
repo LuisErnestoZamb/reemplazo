@@ -314,12 +314,24 @@ pub const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) 
     a_start < b_end && b_start < a_end
 }
 
+/// Ownership of one live VMA.
+///
+/// Loader and stack VMAs describe mappings owned by the ELF loader's address
+/// space teardown. Only anonymous VMAs belong to ALLOC_P0's frame drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionKind {
+    Loader,
+    Stack,
+    Anonymous,
+}
+
 /// One live mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
     base: u64,
     requested_len: u64,
     mapped_len: u64,
+    kind: RegionKind,
 }
 
 impl Region {
@@ -328,6 +340,7 @@ impl Region {
         base: 0,
         requested_len: 0,
         mapped_len: 0,
+        kind: RegionKind::Loader,
     };
 
     /// The base address of the mapping.
@@ -348,6 +361,16 @@ impl Region {
     /// Is this slot occupied by a live mapping?
     pub const fn is_live(&self) -> bool {
         self.mapped_len != 0
+    }
+
+    /// Which subsystem owns this mapping's backing frames?
+    pub const fn kind(&self) -> RegionKind {
+        self.kind
+    }
+
+    /// Does this slot hold an ALLOC_P0 mapping that `munmap`/teardown may free?
+    pub const fn is_anonymous(&self) -> bool {
+        self.is_live() && matches!(self.kind, RegionKind::Anonymous)
     }
 }
 
@@ -534,6 +557,78 @@ impl VmaSet {
         &self.regions
     }
 
+    /// Does `start..end` fit wholly inside one live VMA?
+    ///
+    /// Empty/inverted ranges, overflowing or corrupt VMA ends, holes, and a
+    /// range that straddles even two adjacent VMAs all fail closed. Containment
+    /// is deliberately independent of the allocation high-water mark.
+    pub fn contains(&self, start: u64, end: u64) -> bool {
+        if end <= start {
+            return false;
+        }
+        self.regions.iter().any(|region| {
+            region.is_live()
+                && start >= region.base
+                && region
+                    .base
+                    .checked_add(region.mapped_len)
+                    .is_some_and(|region_end| end <= region_end)
+        })
+    }
+
+    /// Insert one loader- or stack-owned VMA into the unified list.
+    ///
+    /// Fixed mappings share the same 16-VMA/64-page process budget as anonymous
+    /// mappings and the same 64-page per-extent bound. They must be page
+    /// extents, may not overlap any live VMA or the future anonymous allocation
+    /// window, and never advance the no-address-reuse high-water mark. Failure
+    /// is atomic: no slot or counter changes unless every check has passed.
+    pub fn insert_fixed(
+        &mut self,
+        base: u64,
+        mapped_len: u64,
+        kind: RegionKind,
+    ) -> Result<Region, Errno> {
+        if matches!(kind, RegionKind::Anonymous)
+            || mapped_len == 0
+            || mapped_len > MAX_MAPPING_BYTES
+            || !base.is_multiple_of(PAGE_SIZE)
+            || !mapped_len.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(Errno::Fault);
+        }
+        let pages = usize::try_from(mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
+        let end = base.checked_add(mapped_len).ok_or(Errno::Fault)?;
+        if ranges_overlap(base, end, self.window_start, self.limit) {
+            return Err(Errno::Fault);
+        }
+        for existing in self.regions.iter().filter(|region| region.is_live()) {
+            let existing_end = existing
+                .base
+                .checked_add(existing.mapped_len)
+                .ok_or(Errno::Fault)?;
+            if ranges_overlap(base, end, existing.base, existing_end) {
+                return Err(Errno::Fault);
+            }
+        }
+        let new_live_pages = self.live_pages.checked_add(pages).ok_or(Errno::NoMemory)?;
+        if new_live_pages > MAX_LIVE_PAGES {
+            return Err(Errno::NoMemory);
+        }
+        let Some(slot) = self.regions.iter_mut().find(|region| !region.is_live()) else {
+            return Err(Errno::NoMemory);
+        };
+        let region = Region {
+            base,
+            requested_len: mapped_len,
+            mapped_len,
+            kind,
+        };
+        *slot = region;
+        self.live_pages = new_live_pages;
+        Ok(region)
+    }
+
     /// Find the live mapping with this exact base and requested length.
     ///
     /// Returns the slot index and the mapping, or `None` when no live mapping
@@ -545,7 +640,9 @@ impl VmaSet {
             .copied()
             .enumerate()
             .find(|(_, region)| {
-                region.is_live() && region.base == address && region.requested_len == requested_len
+                region.is_anonymous()
+                    && region.base == address
+                    && region.requested_len == requested_len
             })
     }
 
@@ -573,6 +670,15 @@ impl VmaSet {
             self.window_start,
             self.limit,
         )?;
+        for existing in self.regions.iter().filter(|region| region.is_live()) {
+            let existing_end = existing
+                .base
+                .checked_add(existing.mapped_len)
+                .ok_or(Errno::Fault)?;
+            if ranges_overlap(self.next, end, existing.base, existing_end) {
+                return Err(Errno::Fault);
+            }
+        }
         Ok(MappingPlan {
             request,
             base: self.next,
@@ -602,8 +708,24 @@ impl VmaSet {
             .live_pages
             .checked_add(plan.request.pages())
             .ok_or(Errno::Fault)?;
-        if new_live_pages != plan.new_live_pages {
+        if new_live_pages != plan.new_live_pages || new_live_pages > MAX_LIVE_PAGES {
             return Err(Errno::Fault);
+        }
+        let expected_end = plan
+            .base
+            .checked_add(plan.request.mapped_len())
+            .ok_or(Errno::Fault)?;
+        if expected_end != plan.end || plan.base < self.window_start || plan.end > self.limit {
+            return Err(Errno::Fault);
+        }
+        for existing in self.regions.iter().filter(|region| region.is_live()) {
+            let existing_end = existing
+                .base
+                .checked_add(existing.mapped_len)
+                .ok_or(Errno::Fault)?;
+            if ranges_overlap(plan.base, plan.end, existing.base, existing_end) {
+                return Err(Errno::Fault);
+            }
         }
         let Some(slot) = self.regions.get_mut(plan.region_index) else {
             return Err(Errno::Fault);
@@ -615,6 +737,7 @@ impl VmaSet {
             base: plan.base,
             requested_len: plan.request.requested_len(),
             mapped_len: plan.request.mapped_len(),
+            kind: RegionKind::Anonymous,
         };
         *slot = region;
         self.next = plan.end;
@@ -630,7 +753,7 @@ impl VmaSet {
     /// Bookkeeping that does not add up is [`Errno::Fault`] (`EFAULT`).
     pub fn find_release(&self, request: UnmapRequest) -> Result<ReleasePlan, Errno> {
         let Some(region_index) = self.regions.iter().position(|region| {
-            region.is_live()
+            region.is_anonymous()
                 && region.base == request.address()
                 && region.requested_len == request.requested_len()
                 && region.mapped_len == request.mapped_len()
@@ -679,13 +802,15 @@ impl VmaSet {
         Ok(released)
     }
 
-    /// Pop the next live mapping for a whole-set teardown (process exit).
+    /// Pop the next anonymous mapping for a whole-set teardown (process exit).
     ///
-    /// Mappings come out in slot order, one per call, and each is removed
-    /// from the bookkeeping as it is returned: once `Ok(None)` is seen the
-    /// set holds no live mapping and [`Self::live_pages`] is zero. A mapping
-    /// that was popped is never returned twice, and a drain that stops early
-    /// can resume later. Like [`Self::release`], the high-water mark does
+    /// Anonymous mappings come out in slot order, one per call, and each is
+    /// removed from the bookkeeping as it is returned. Loader and stack VMAs
+    /// are skipped: their frames belong to the loader teardown, not ALLOC_P0.
+    /// Once `Ok(None)` is seen no anonymous mapping remains; fixed VMAs and
+    /// their pages stay accounted until the kernel discards the dead set. A
+    /// mapping that was popped is never returned twice, and a drain that stops
+    /// early can resume later. Like [`Self::release`], the high-water mark does
     /// not move.
     ///
     /// Bookkeeping that does not add up — a live mapping whose size is not a
@@ -694,7 +819,7 @@ impl VmaSet {
     /// caller must then stop draining and discard the set instead of freeing
     /// frames from a state it cannot account for.
     pub fn drain_next(&mut self) -> Result<Option<DrainStep>, Errno> {
-        let Some(index) = self.regions.iter().position(|region| region.is_live()) else {
+        let Some(index) = self.regions.iter().position(|region| region.is_anonymous()) else {
             return Ok(None);
         };
         let region = self.regions[index];
@@ -714,5 +839,24 @@ impl VmaSet {
             end,
             pages,
         }))
+    }
+
+    /// Corrupt one region and the total page count for hostile host tests.
+    ///
+    /// This is deliberately absent from the bare-metal kernel build. Keeping
+    /// the fields private in every real configuration means only tests can
+    /// manufacture bookkeeping that the public constructors would reject.
+    #[doc(hidden)]
+    #[cfg(not(target_os = "none"))]
+    pub fn hostile_override_for_test(
+        &mut self,
+        region_index: usize,
+        mapped_len: u64,
+        live_pages: usize,
+    ) {
+        if let Some(region) = self.regions.get_mut(region_index) {
+            region.mapped_len = mapped_len;
+        }
+        self.live_pages = live_pages;
     }
 }

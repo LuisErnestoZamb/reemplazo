@@ -1,21 +1,19 @@
-//! ALLOC_P0: bounded anonymous mappings for the current ring-3 process.
+//! Per-process user VMA ownership plus bounded ALLOC_P0 anonymous mappings.
 //!
-//! This is deliberately smaller than POSIX `mmap`: the kernel chooses a
-//! monotonically increasing address immediately above the loader's mapping
-//! envelope, every mapping is private/anonymous/zero-filled/user-RW, and
-//! `munmap` must name one whole mapping. There are no file mappings, hints,
-//! protection changes, partial unmaps, or VMA reuse yet.
+//! Each process has exactly one allocator-owned `mmpolicy::VmaSet`: the real
+//! page-rounded `PT_LOAD` extents, the stack, and every live anonymous mapping.
+//! The scheduler asks this module to publish that list on every switch;
+//! `userptr` receives a validation-only snapshot, never a coarse envelope.
+//! `mmap`/`munmap` update and republish the same list. A pointer in a loader
+//! hole or an unmapped gap is absent from the list before the independent
+//! per-page page-table proof runs.
 //!
-//! The initial allocation window comes from the current process's loader
-//! bounds in its PCB, snapshotted by `sched::current_bounds`; the mutable
-//! `userptr::vm()` envelope is never an input to allocation policy. The
-//! legacy `userptr` ABI has one coarse `brk` envelope, which we extend to the
-//! allocation high-water mark after every mapping and at the start of every
-//! syscall (the scheduler restores the loader-era PCB values on a context
-//! switch). Holes left by `munmap` remain inside that coarse envelope, but
-//! the existing per-page walk in `userptr` still rejects them. No user pointer
-//! is dereferenced here: addresses only index a registered VMA and the current
-//! process's page tables.
+//! Anonymous allocation remains deliberately smaller than POSIX `mmap`: the
+//! kernel chooses a monotonically increasing address above the highest loader
+//! page, every mapping is private/anonymous/zero-filled/user-RW, and `munmap`
+//! names one whole mapping. The high-water allocation window is policy only;
+//! it is never a pointer-validation envelope. There are no file mappings,
+//! hints, protection changes, partial unmaps, or VMA reuse yet.
 //!
 //! On termination (`sched::exit`, `exit_current`, `on_user_fault`) the
 //! scheduler drains a dying process's live mappings through `teardown_pid`,
@@ -27,12 +25,14 @@
 
 use core::cell::UnsafeCell;
 
-use mmpolicy::{Errno, MAX_PAGES_PER_MAPPING, MappingRequest, PAGE_SIZE, UnmapRequest, VmaSet};
+use mmpolicy::{
+    Errno, MAX_PAGES_PER_MAPPING, MappingRequest, PAGE_SIZE, RegionKind, UnmapRequest, VmaSet,
+};
 
 use crate::memory::{self, FRAME_SIZE, Frame, USER_BASE, USER_END, USER_PAGE_RW};
 use crate::userland::process::MAX_PROCS;
 use crate::userland::sched;
-use crate::userland::userptr::{self, Vm};
+use crate::userland::userptr;
 
 use super::{EFAULT, ENOMEM};
 
@@ -47,6 +47,25 @@ const _: () = {
     assert!(Errno::Fault.code() == super::EFAULT);
     assert!(Errno::NoMemory.code() == super::ENOMEM);
 };
+
+/// Loader facts copied from the PCB. They define the anonymous allocation
+/// window only; the validation list is built from the actual ELF extents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::userland) struct LoaderLayout {
+    pub brk_base: u64,
+    pub brk_end: u64,
+    pub stack_base: u64,
+    pub stack_end: u64,
+}
+
+impl LoaderLayout {
+    const NONE: Self = Self {
+        brk_base: 0,
+        brk_end: 0,
+        stack_base: 0,
+        stack_end: 0,
+    };
+}
 
 // Page-table bits mirror memory.rs's private user-space implementation.
 const PT_PRESENT: u64 = 1 << 0;
@@ -66,9 +85,7 @@ const MAX_TABLE_FRAMES_PER_PROCESS: usize = 4;
 struct ProcessMm {
     initialized: bool,
     root_phys: u64,
-    map_base: u64,
-    stack_base: u64,
-    stack_end: u64,
+    layout: LoaderLayout,
     /// Physical addresses of parent table frames allocated by mmap. These are
     /// ownership records only: munmap and process drain never free them,
     /// because loader and mmap mappings can share every parent level.
@@ -83,9 +100,7 @@ impl ProcessMm {
     const EMPTY: Self = Self {
         initialized: false,
         root_phys: 0,
-        map_base: 0,
-        stack_base: 0,
-        stack_end: 0,
+        layout: LoaderLayout::NONE,
         table_frames: [0; MAX_TABLE_FRAMES_PER_PROCESS],
         table_count: 0,
         vmas: VmaSet::new(0, 0),
@@ -119,51 +134,87 @@ impl ProcessMm {
     }
 
     fn publish(&self) {
-        userptr::set_vm(Vm {
-            brk_base: self.map_base,
-            brk_end: self.vmas.next(),
-            stack_base: self.stack_base,
-            stack_end: self.stack_end,
-        });
+        userptr::set_vmas(self.vmas);
     }
 
-    fn initialize(&mut self, root: Frame) -> Result<(), i64> {
+    fn initialize(&mut self, root: Frame, layout: LoaderLayout) -> Result<(), i64> {
         if self.initialized {
-            return if self.root_phys == root.start_phys() {
+            return if self.root_phys == root.start_phys() && self.layout == layout {
                 Ok(())
             } else {
                 Err(EFAULT)
             };
         }
 
-        // The allocation boundary must come from this process's own PCB, not
-        // the mutable legacy envelope (which mmap extends and the console's
-        // compatibility fallback can replace). These loader fields are not
-        // changed by context switches, so first-use derivation is identical
-        // before or after a switch; once initialized, republish_current only
-        // reuses this stored window and high-water state.
-        let bounds = sched::current_bounds().ok_or(EFAULT)?;
-        // The loader envelope validation and the bounded allocation window
-        // are policy: `mmpolicy` owns them, the kernel only supplies the
-        // user-space bounds.
+        // The coarse PCB extent is used only to derive the no-reuse allocation
+        // window. It never becomes a validation VMA.
         let window = mmpolicy::mapping_window(
             USER_BASE,
             USER_END,
-            bounds.brk_base,
-            bounds.brk_end,
-            bounds.stack_base,
-            bounds.stack_end,
+            layout.brk_base,
+            layout.brk_end,
+            layout.stack_base,
+            layout.stack_end,
         )
         .map_err(|errno| errno.code())?;
+        let mut vmas = VmaSet::new(window.start(), window.limit());
+
+        // The current loader ABI stages one immutable executable. Re-parse its
+        // already validated program headers to recover every real PT_LOAD page
+        // extent, then prove each named page exists in this process's own root.
+        // A mismatch or malformed image creates no partial ProcessMm state.
+        let raw = crate::userland::module::hello_bytes().ok_or(EFAULT)?;
+        let image = crate::userland::elf::parse(raw).map_err(|_| EFAULT)?;
+        let mut lowest = u64::MAX;
+        let mut highest = 0u64;
+        for segment in image.segments() {
+            let segment_end = segment.vaddr.checked_add(segment.memsz).ok_or(EFAULT)?;
+            let first = segment.vaddr - (segment.vaddr % FRAME_SIZE);
+            let last = segment_end
+                .div_ceil(FRAME_SIZE)
+                .checked_mul(FRAME_SIZE)
+                .ok_or(EFAULT)?;
+            let mapped_len = last.checked_sub(first).ok_or(EFAULT)?;
+            let mut page = first;
+            while page < last {
+                if walk_current_leaf(root, page, false).is_none() {
+                    return Err(EFAULT);
+                }
+                page = page.checked_add(FRAME_SIZE).ok_or(EFAULT)?;
+            }
+            vmas.insert_fixed(first, mapped_len, RegionKind::Loader)
+                .map_err(|errno| errno.code())?;
+            lowest = lowest.min(first);
+            highest = highest.max(last);
+        }
+        // `user_load_bounds` derived these PCB values from the same root. An
+        // exact match proves the parsed image and the PCB describe one layout,
+        // including the real holes between PT_LOAD extents.
+        if lowest != layout.brk_base || highest != layout.brk_end {
+            return Err(EFAULT);
+        }
+
+        let mut stack_page = layout.stack_base;
+        while stack_page < layout.stack_end {
+            if walk_current_leaf(root, stack_page, true).is_none() {
+                return Err(EFAULT);
+            }
+            stack_page = stack_page.checked_add(FRAME_SIZE).ok_or(EFAULT)?;
+        }
+        vmas.insert_fixed(
+            layout.stack_base,
+            layout.stack_end - layout.stack_base,
+            RegionKind::Stack,
+        )
+        .map_err(|errno| errno.code())?;
+
         *self = Self {
             initialized: true,
             root_phys: root.start_phys(),
-            map_base: bounds.brk_base,
-            stack_base: bounds.stack_base,
-            stack_end: bounds.stack_end,
+            layout,
             table_frames: self.table_frames,
             table_count: self.table_count,
-            vmas: VmaSet::new(window.start(), window.limit()),
+            vmas,
         };
         Ok(())
     }
@@ -350,28 +401,32 @@ fn rollback_committed(
     free_frames(frames);
 }
 
-/// Re-extend the legacy coarse VMA after a scheduler context switch.
-/// Uninitialized processes retain exactly the old syscall behaviour.
-pub(super) fn republish_current() {
-    let irq = IrqGuard::new();
-    let pid = sched::current_pid();
-    if pid == 0 {
-        return;
-    }
-    let Some(root) = current_root() else {
-        userptr::set_vm(Vm::NONE);
+/// Publish `pid`'s one real VMA list for pointer validation.
+///
+/// Called by the scheduler with the destination PCB's own root and loader
+/// facts. First publication builds the list; later switches republish the
+/// allocator's live state, including holes left by `munmap`. Every failure
+/// clears the snapshot instead of retaining a previous process's access.
+pub(in crate::userland) fn publish_process(pid: u32, root_phys: u64, layout: Option<LoaderLayout>) {
+    let Some(layout) = layout.filter(|_| pid != 0) else {
+        userptr::clear();
         return;
     };
+    let Some(root) = Frame::from_phys(root_phys & PHYS_MASK) else {
+        userptr::clear();
+        return;
+    };
+    let irq = IrqGuard::new();
     irq.with_state(|state| {
-        let Some(mm) = usize::try_from(pid).ok().and_then(|index| state.get(index)) else {
-            userptr::set_vm(Vm::NONE);
+        let Some(mm) = usize::try_from(pid)
+            .ok()
+            .and_then(|index| state.get_mut(index))
+        else {
+            userptr::clear();
             return;
         };
-        if !mm.initialized {
-            return;
-        }
-        if mm.root_phys != root.start_phys() {
-            userptr::set_vm(Vm::NONE);
+        if mm.initialize(root, layout).is_err() {
+            userptr::clear();
             return;
         }
         mm.publish();
@@ -392,6 +447,9 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         Ok(request) => request,
         Err(errno) => return errno.code(),
     };
+    let Some(layout) = sched::current_bounds() else {
+        return EFAULT;
+    };
 
     irq.with_state(|state| {
         let Some(index) = usize::try_from(pid).ok() else {
@@ -400,7 +458,7 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         let Some(mm) = state.get_mut(index) else {
             return super::EPERM;
         };
-        if let Err(errno) = mm.initialize(root) {
+        if let Err(errno) = mm.initialize(root, layout) {
             return errno;
         }
         // The plan is the policy's preflight: a free VMA slot, the live-page
@@ -604,6 +662,9 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
             invalidate(*page);
             memory::free(*frame);
         }
+        // Removal is now visible to the pointer validator: the just-freed
+        // range is a hole in the one real list, not merely a cleared PTE.
+        mm.publish();
 
         0
     })
@@ -695,7 +756,13 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
         // The condition re-peeks at the top of every iteration, so a mapping
         // popped in the body is never revisited and an empty set ends the
         // drain.
-        while let Some(region) = mm.vmas.regions().iter().copied().find(|r| r.is_live()) {
+        while let Some(region) = mm
+            .vmas
+            .regions()
+            .iter()
+            .copied()
+            .find(|region| region.is_anonymous())
+        {
             // Peek the first live mapping in slot order without mutating
             // anything. The IrqGuard keeps the set unmutated until the pop
             // below, so the popped step is provably this region.
@@ -746,13 +813,17 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
             }
         }
 
-        // The process is dead and its pid is never re-issued, so the live
-        // mapping state resets: no uninitialized bookkeeping can survive to a
-        // future spawn. The bounded parent inventory remains in this tombstone
-        // for a future full address-space teardown; no parent is freed here.
-        // `userptr`'s envelope is left alone — on the kill path it describes
-        // the *current* (killer) process.
+        // The process is dead and its pid is never re-issued, so the whole VMA
+        // list resets: fixed loader/stack entries are ownership records only
+        // and were never drained as anonymous frames. The bounded parent
+        // inventory remains in this tombstone for a future full address-space
+        // teardown; no parent is freed here. On a non-current kill the published
+        // snapshot describes the killer and must stay untouched; on self-death
+        // it names this dying root and is cleared fail-closed.
         mm.reset_live();
+        if cr3_is_current {
+            userptr::clear();
+        }
     });
     freed
 }
