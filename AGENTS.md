@@ -30,6 +30,12 @@
 - **Don't assume headroom.** 2.9 GB RAM and a 5400 rpm disk rule out heavyweight runtimes, large indexes, and chatty logging at rest.
 - **Networking is on the early critical path** (not "later"): clone/push vs GitHub, sshd, and the network installer all need sky2 → DHCP → DNS → TCP/IP → TLS 1.2+ / ssh (GitHub rejects legacy sha1 ssh-rsa). Prioritize the network stack accordingly.
 
+## Model routing and review policy
+
+- **Code is written by Kimi K3.1 Pro** (`nvidia/moonshotai/kimi-k3.1-pro`). **MiniMax-M3.1-Flash** (`nvidia/minimaxai/minimax-m3.1-flash`) and **GLM-5.3-Flash** (`nvidia/z-ai/glm-5.3-flash`) are used for non-code work — research, analysis, audits, review reports and documentation — and for coding only when the Kimi provider is degraded (HTTP 429 / "Service temporarily overloaded"). Try Kimi first, fall back to MiniMax, and if an agent blocked on Kimi still fails, try GLM-5.3-Flash; the three models may run concurrently, with at most two Kimi agents at a time. Which model authored a slice is recorded in the milestone report.
+- **Every slice must be reviewed by a model other than the one that authored it before it is trusted** — Kimi when available, otherwise GLM-5.3-Flash when Kimi is degraded (the reviewer is recorded either way, and a Kimi-degraded review may be retried with Kimi later). The reviewer attacks the slice adversarially (correctness, memory safety, fail-closed behavior, invariant preservation, test quality), fixes the confirmed defects surgically, and pins each fix with a machine-checkable test. A slice without such a cross-model review is not "verified" and must not be described as such in a commit message, in `docs/roadmap.md`, or in a milestone report.
+- Do not saturate the Kimi provider: run at most two Kimi agents concurrently, prefer one when the provider is returning 429s, and retry later instead of stacking retries. A failed Kimi attempt is retried, never silently replaced by a MiniMax *unreviewed* change.
+
 ## Workflow
 
 - Git: branch `main`, remote `git@github.com:LuisErnestoZamb/reemplazo.git`. Commits: conventional (`feat:`, `fix:`, `docs:`, `build:`), one milestone per commit, message records what was actually verified.

@@ -46,10 +46,10 @@ port already works.
 | Area | Current coupling | Why it matters on another machine |
 |---|---|---|
 | Entry and handoff | `kernel/src/entry.S` expects 32-bit protected-mode Multiboot2, paging off, a low MBI pointer, and a kernel linked at 2 MiB | Native UEFI and AArch64 cannot satisfy this entry contract unchanged |
-| Boot information | Multiboot2 types reach main, memory, framebuffer, and user-module capture | Every new loader otherwise leaks another firmware API through the kernel |
+| Boot information | One adapter (`kernel/src/bootinfo/multiboot2.rs`) owns Multiboot2 parsing; main, memory, framebuffer and the module captures consume the neutral `BootInfo`. Firmware-discovery pointers are still loader-specific | Every new loader otherwise leaks another firmware API through the kernel |
 | Physical/virtual memory | The trampoline identity-maps 4 GiB; frame allocation ignores RAM above it and MMIO is accessed through physical-address casts | High RAM and high BARs/framebuffers cannot be used; a larger flat RW map is not an acceptable fix |
 | Heap | `kernel/src/heap.rs` requests one physically contiguous 16 MiB run | Fragmented firmware maps can unnecessarily prevent or shrink heap initialization |
-| Boot-owned ranges | Modules are captured before frame initialization because their frames are not generally reserved | Every loader must reserve or capture all loader, module, boot-data, and firmware-owned ranges |
+| Boot-owned ranges | The loader structure, kernel image and every boot module are validated (disjoint, covered by the memory map) and reserved by `memory::init`; the early captures remain the first guarantee | Every loader must reserve or capture all loader, module, boot-data, and firmware-owned ranges |
 | DMA | Several paths assume low identity-mapped memory and x86 cache coherency; legacy devices also require 32-bit DMA addresses | CPU virtual, device/DMA, and MMIO addresses need distinct contracts; non-coherent architectures need cache maintenance |
 | PCI | Config access uses CF8/CFC mechanism #1 and a bounded 64-function scan | PCIe ECAM, ACPI MCFG, larger topologies, and non-x86 hosts need another backend |
 | IRQ/time | PIC 8259, PIT IRQ0 at 100 Hz, and CMOS RTC are initialized unconditionally | UEFI/AArch64 platforms may require APIC/HPET or GIC/generic timer and another clock source |
@@ -159,6 +159,67 @@ cargo xtask smoke
 cargo xtask smoke-install
 cargo xtask smoke-user
 ```
+
+**Implementation state (2026-12-01): first vertical slice implemented (host-tested and cross-built); the runtime gates below are still open.**
+
+- `kernel/src/bootinfo.rs` owns the neutral contract: a validated memory map, the kernel
+  image (physical frames to reserve *and* the kernel virtual range it is linked at),
+  classified boot modules with validated ranges, a framebuffer description, the console
+  capabilities of the firmware path, and the loader's provenance (bounded name plus the
+  loader's own structure range). Address vocabulary is explicit — `PhysAddr`, `VirtAddr`
+  and `UserAddr` are distinct newtypes, and ranges are half-open `PhysRange`/`VirtRange`
+  values, not raw pairs.
+- `kernel/src/bootinfo/multiboot2.rs` is the **only** module that names `multiboot2`
+  types. It keeps the previous pointer range pre-checks (`mbi::check_addr`/`check_range`)
+  and the crate's tag-walk load unchanged, then validates the memory map, the loader
+  structure, the kernel image and every module range with the new `mbi` helpers before
+  building `BootInfo`. A malformed *recognized* module still fails the boot; malformed
+  unnamed modules stay ignored, as before.
+- Main, the frame allocator, the framebuffer driver, the installer payload capture and
+  the user-module capture consume `BootInfo` only — no Multiboot2 type crosses the
+  boundary. The installer module lost its now-unused loader import; nothing else outside
+  this slice changed.
+- Every boot-owned range (loader structure, kernel image, each boot module) is reserved
+  by `memory::init` **before the first frame can be handed out**, and `memory::selftest`
+  re-checks every reservation. The early captures (installer payloads, sshd config, user
+  ELF) still run before `memory::init`, in the same order, with the same failure modes.
+- Framebuffer validation is unchanged inside `fb::init`: direct-RGB 32 bpp only, the same
+  geometry caps, base/pitch alignment, identity-map bounds, and the same MMIO eligibility
+  rule ("usable RAM or a boot-owned range" — no address-range heuristic). It now reads the
+  neutral description instead of a loader tag.
+- Host suite: `mbi` gained `validate_memory_map`, `check_accounted`, `check_disjoint`,
+  `check_bounds` and `checked_end`, with adversarial tests for overlapping areas, address
+  overflow, reversed/empty ranges and unaccounted boot-owned ranges, plus a pinning test
+  that representative SeaBIOS/QEMU and MacBook2,1-style E820 tables account for the real
+  GRUB placements (kernel image, MBI, installer modules). `cargo test -p mbi` passes
+  (21 unit tests + 11 parser tests).
+- Verified in this slice: `cargo test -p mbi`, plus a direct
+  `cargo clippy -p kernel --release --target x86_64-unknown-none -- -D warnings` and
+  `cargo build -p kernel --release --target x86_64-unknown-none` with the repository
+  RUSTFLAGS (x86-64 baseline, static relocations, serial curve25519 backend).
+- **Cross-model review (GLM-5.3-Flash reviewing the MiniMax-authored slice):** the slice's
+  core claims hold; the review fixed one broken gate (`FramebufferKind::Unparsable` was
+  never constructed → dead-code lint failed clippy `-D warnings`; now annotated as the
+  fail-closed arm for future loader adapters), hardened `PhysRange::len` against a reversed
+  range with `saturating_sub`, and corrected two comments that misstated the pre-slice
+  framebuffer behavior. One documented behavior change is intentional and contract-mandated:
+  a *parsed* framebuffer tag with an unknown type byte now keeps the RAM text path and
+  prints `VGA_OK` (the old `sync_vga` disabled VGA for that case); an *unparsable* tag
+  still disables VGA and prints no marker — the distinction is pinned by
+  `unknown_framebuffer_type_still_has_a_parsed_tag` in `mbi`. The review also verified, from
+  GRUB 2.12's actual sources, that the new coverage rule cannot refuse a legitimate
+  MacBook2,1 boot (GRUB writes the mmap/boot-loader-name/module tags unconditionally on the
+  i386-pc path, copies every non-zero-length E820 entry, and allocates the kernel image,
+  modules and MBI only from memory it knows is available), so the strictness stays.
+- **Runtime gates still open (not run in this slice):** `cargo xtask check`,
+  `cargo xtask smoke`, `cargo xtask smoke-install` and `cargo xtask smoke-user` must show
+  the marker chains unchanged (`BOOT_OK → … → MEM_OK → ALLOC_OK → … → FB_OK`), prove that
+  the additional module reservations do not starve the 16 MiB heap carve, and prove that
+  the installed-system boot (no modules at all) still reaches `SHELL_OK`. The `wm`,
+  `production`, `desktop` and `shell` lanes must keep their current gating.
+- **Still outside this slice:** the x86-64 architecture boundary (entry, paging,
+  exceptions, context, syscall assembly) and the firmware-discovery pointers remain
+  PORT-1 work; no PORT-2 mapping/DMA contract, no UEFI, q35 or AArch64 was started.
 
 ### PORT-2 — Real mapping and DMA contracts; noncontiguous heap
 
@@ -360,6 +421,35 @@ cargo xtask smoke-user
 cargo xtask smoke-smp # planned only when PORT-8 starts
 ```
 
+## Userland and GUI track (UAL)
+
+This track runs alongside the portability milestones and owns the path from today's
+text-mode ring-3 world to a real GUI application. The sequencing below reflects measured
+constraints, not aspirations: the ring-3 memory budget and the `userptr` envelope model are
+the binding constraints, not the syscall count. Per the hardware facts in `docs/wm.md`
+(GMA950 is GL 2.1 with no Vulkan; upstream `wgpu` requires GL 3.3+), **upstream GPUI cannot
+run on the GMA950** — the target is a GPUI-*shaped* API over the native compositor, which
+is kept and extended, never replaced.
+
+| # | Milestone | State | Acceptance gate |
+|---|---|---|---|
+| UAL-0 | **ABI truth**: mirror syscalls 22–27 into `userlib` (currently duplicated privately in `user/git`), resolve the `EAGAIN` `-16` vs `-11` divergence without changing any caller's meaning, and list every live syscall (0–32) in `docs/syscall-abi.md` | in progress | `cargo xtask check` + `smoke-user` + `smoke-git` green; marker counts unchanged |
+| UAL-1 | **ALLOC_P0 runtime**: kernel anonymous user mappings (syscalls 31/32) + host-tested `mmpolicy` + the `user/stdhello` ring-3 proof, staged and executed by a dedicated lane | kernel + policy implemented and host-tested (33 tests); ring-3 lane in progress | the new lane passes twice; `cargo xtask smoke` unchanged; `mmpolicy` in the `check` clippy/test lists |
+| UAL-2 | **Allocator teardown**: free mmap frames/tables when a process exits (today they are outside every inventory and leak monotonically), reset `ProcessMm` on slot reset, and derive the allocation window from PCB bounds rather than the mutable `userptr` global | fix in progress | `smoke-user` + `smoke-git` green; frame accounting asserted in the lane |
+| UAL-3 | **Real `std` groundwork**: pinned nightly + `rust-src`, custom target, `build-std=core,alloc` proven, the exact `build-std=std` failure recorded as the PAL work list | toolchain done (`nightly-2026-11-20`, ELF + ISA scan verified, 11 recorded `std` errors) | `std::sys::pal::reemplazo` modules land one by one, each with a ring-3 acceptance test |
+| UAL-4 | **VMA list + shared surface**: replace the two-envelope `userptr` model with a real VMA list; `gfx_surface_create/map/unmap` so ring-3 can write pixels the kernel compositor samples | not started | `USER_SURFACE_OK` in `smoke-user`; `desktoptest` unchanged |
+| UAL-5 | **Ring-3 window over the native compositor**: a `Client::User(surface)` variant alongside the existing kernel clients; the compositor copies from the shared surface | not started | `USER_WINDOW_OK` + PPM pixel assertions in `desktoptest` |
+| UAL-6 | **Unified ring-3 input**: a kernel-owned event service (the polled keyboard/mouse decoders keep exactly one consumer); `gfx_event_read`/`gfx_wait_event` | not started | `desktoptest` drives a click+key assertion through the queue |
+| UAL-7 | **Timers + frame pacing**: `clock_sleep`; the ring-3 loop paces instead of busy-polling | not started | `desktoptest` + the idle-CPU duty cycle measured on the real target |
+| UAL-8 | **Threads + TLS**: `thread_create`/`thread_join`/`tls_set`; stop clearing FS/GS for threads that own an FS base — the GPUI prerequisite | not started | `smoke-git` multi-process regression + a two-thread ring-3 test |
+| UAL-9 | **Multi-ELF init, argv/envp, fs seek/truncate, clipboard** — the "real application" tier | not started | existing lanes green; new markers in `smoke-user`/`desktoptest` |
+
+Ordering rule: UAL-4 must precede UAL-5 (a mapped surface outside the two envelopes is
+`EFAULT` today), and UAL-2 must precede any workload that maps more than a few pages
+(256 KiB live cap, monotone leak). The idle-CPU duty cycle of every interactive milestone is
+measured on the real MacBook with `target/measure-idle-cpu.sh`; the recorded baseline is
+86.13 %, caused by the UHCI busy-wait, which the USB idle fix targets.
+
 ## Dependency order
 
 ```text
@@ -394,7 +484,8 @@ executable test; no speculative abstraction-only milestone.
 | Workstream | State | Next observable result |
 |---|---|---|
 | MacBook2,1 product deliverables | In progress; details in the subsystem docs | Preserve and complete the existing real-hardware, installer, userland, and desktop milestones |
-| Portability design | PORT-0 implemented and cross-built; central dispatch and runtime gates pending | Wire and run `smoke-production`, then re-run the unchanged legacy smoke lanes |
+| Userland and GUI track (UAL) | UAL-1/UAL-3 mostly implemented (kernel mappings + host-tested policy; `build-std=core,alloc` proven); UAL-0 and UAL-2 in progress; UAL-4+ not started | Ring-3 `ALLOC_P0_OK` lane green twice; then the VMA-list/shared-surface slice (UAL-4) and the `std::sys::pal::reemplazo` modules (UAL-3) |
+| Portability design | PORT-0 implemented and runtime-verified; PORT-1's first slice (neutral `BootInfo` + boot-owned range reservation) implemented and cross-built | Run the unchanged smoke lanes (`cargo xtask check`, `smoke`, `smoke-install`, `smoke-user`) for the PORT-1 boundary, then isolate the x86-64 entry/paging/exception/context/syscall layer |
 | Second PC platform | Not started | q35 reaches a local shell through PORT-5 |
 | UEFI x86-64 | Not started | OVMF shell, then installed ESP-only disk reboot |
 | AArch64 | Not started | QEMU `virt` boot-to-user proof through PORT-7 |
