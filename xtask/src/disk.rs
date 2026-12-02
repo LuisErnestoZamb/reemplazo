@@ -407,7 +407,7 @@ impl fat::BlockDevice for PartSlice<'_> {
 ///    the source volume (read here through the host `fat` crate);
 /// 3. hands the same bytes to **real host git**: `git index-pack
 ///    --strict`, `cat-file -t/-p` on the pushed commit and `ls-tree -r`
-///    (whose line count must equal the pack's blob count). That is the
+///    (whose line count must equal the pack's path count). That is the
 ///    independent implementation check the G4 agent used with `git fsck`
 ///    — a `fsck` here would report the fetched head as a missing parent,
 ///    which is exactly what a push omits (the server has it).
