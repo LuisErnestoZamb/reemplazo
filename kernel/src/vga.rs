@@ -355,9 +355,10 @@ pub fn clear_screen() {
     }
     console.cursor = 0; // next mirrored print starts top-left
     console.esc = 0; // no half-consumed escape sequence survives
-    // M1: clear the mirrored pixels too, or the app frame stays on the
-    // panel after the buffer is already blank.
-    crate::fb::clear(0x000000);
+    // M1: clear the mirrored text band too, or the app frame stays on the
+    // panel after the buffer is already blank. Rows below that band belong to
+    // the compositor and must survive a console clear.
+    crate::fb::clear_band(0x000000);
 }
 
 /// Byte offset of cell `(x, y)` — `None` when out of range or on

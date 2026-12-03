@@ -11,8 +11,8 @@
 //! Scope: direct RGB, 32 bpp only. Indexed or 16/24 bpp modes fall
 //! back to the text path with a note, never to invented memory.
 //! The font is `font8x8` (MIT, `no_std`), scaled 1x or 2x depending
-//! on the mode: 1024x768 → 1x (640x400 pixels of text), 1280x800 →
-//! 2x (1280x800 exactly — the MacBook's panel).
+//! on the mode: 1024x768 → 1x (640x200 pixels of text), 1280x800 →
+//! 2x (a 1280x400 band at the top of the MacBook's panel).
 
 use crate::bootinfo::{BootInfo, FramebufferDesc, FramebufferKind, PhysAddr};
 
@@ -333,10 +333,39 @@ fn fill_rect(x: usize, y: usize, w: usize, h: usize, rgb: u32) {
     }
 }
 
+/// Pixel rows at the top of the panel owned by the mirrored text console.
+///
+/// `None` means the console owns no pixel rows: there is no graphics
+/// framebuffer, the mirror is disabled (the WM's whole-panel mode), or no text
+/// console with rows is bound. Overflowing geometry also returns `None`; window
+/// creation treats that case as unproven and refuses rather than guessing.
+pub fn console_band_rows() -> Option<usize> {
+    if !mirroring() {
+        return None;
+    }
+    let f = fb()?;
+    let (_, rows) = crate::vga::dims()?;
+    if rows == 0 {
+        return None;
+    }
+    mmpolicy::console_band_rows(f.width, f.height, rows)
+}
+
 /// Clear the whole framebuffer to one colour.
 pub fn clear(rgb: u32) {
     if let Some(f) = fb() {
         fill_rect(0, 0, f.width, f.height, rgb);
+    }
+}
+
+/// Clear only the mirrored console's top band, leaving the compositor's rows
+/// untouched. With no band there is nothing to clear.
+pub fn clear_band(rgb: u32) {
+    let Some(rows) = console_band_rows() else {
+        return;
+    };
+    if let Some(f) = fb() {
+        fill_rect(0, 0, f.width, rows, rgb);
     }
 }
 
