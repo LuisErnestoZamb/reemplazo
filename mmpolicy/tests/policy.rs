@@ -9,11 +9,11 @@ use mmpolicy::{
     MAX_SURFACE_HANDLE_GENERATION, MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING,
     MAX_SURFACE_PAGES_PER_PROCESS, MAX_WINDOW_GENERATION, MAX_WINDOW_SPAN, MAX_WINDOWS,
     MappingRequest, PAGE_SIZE, Region, RegionKind, SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG,
-    UnmapRequest, VmaSet, WINDOW_GENERATION_EXHAUSTED, WINDOW_TITLE_CAP, WindowRect,
-    checked_mapping_end, client_frame, client_frame_fits, mapping_len, mapping_window,
-    ranges_overlap, retire_window_generation, surface_handle_decode, surface_handle_encode,
-    surface_handle_generation_is_usable, title_fits, title_is_printable_ascii,
-    window_generation_is_usable, window_id_decode, window_id_encode,
+    SurfaceInfo, UnmapRequest, VmaSet, WINDOW_GENERATION_EXHAUSTED, WINDOW_TITLE_CAP, WindowRect,
+    checked_mapping_end, checked_surface_info, client_frame, client_frame_fits, decode_i32,
+    mapping_len, mapping_window, ranges_overlap, retire_window_generation, surface_handle_decode,
+    surface_handle_encode, surface_handle_generation_is_usable, title_fits,
+    title_is_printable_ascii, window_generation_is_usable, window_id_decode, window_id_encode,
 };
 
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -1267,4 +1267,106 @@ fn user_title_bytes_are_printable_ascii_only() {
     assert!(!title_is_printable_ascii(&[0x1F]));
     assert!(!title_is_printable_ascii(&[0x7F]));
     assert!(!title_is_printable_ascii("caf\u{00e9}".as_bytes()));
+}
+
+// --- UAL-5 syscall arguments and mapped-surface layout (B2) ------------------
+
+#[test]
+fn i32_arguments_accept_canonical_sign_extension() {
+    assert_eq!(decode_i32(0), Ok(0));
+    assert_eq!(decode_i32(8), Ok(8));
+    assert_eq!(decode_i32(i32::MAX as u64), Ok(i32::MAX));
+    assert_eq!(decode_i32((-1i32) as u64), Ok(-1));
+    assert_eq!(decode_i32(i32::MIN as u64), Ok(i32::MIN));
+}
+
+#[test]
+fn i32_arguments_reject_noncanonical_upper_bits() {
+    for argument in [
+        1u64 << 32,
+        u32::MAX as u64,
+        i32::MAX as u64 + 1,
+        0xFFFF_FFFF_7FFF_FFFF,
+        1u64 << 63,
+    ] {
+        assert_eq!(
+            decode_i32(argument),
+            Err(Errno::Invalid),
+            "non-canonical argument {argument:#x} must not be truncated"
+        );
+    }
+}
+
+#[test]
+fn surface_layout_accepts_a_consistent_mapped_surface() {
+    let pixel_len = 76u64 * 34 * 4;
+    assert_eq!(
+        checked_surface_info(76, 34, pixel_len, 3, true),
+        Ok(SurfaceInfo {
+            width: 76,
+            height: 34,
+        })
+    );
+}
+
+#[test]
+fn surface_layout_refuses_unmapped_and_inconsistent_state() {
+    let pixel_len = 76u64 * 34 * 4;
+    assert_eq!(
+        checked_surface_info(76, 34, pixel_len, 3, false),
+        Err(Errno::Invalid)
+    );
+    assert_eq!(
+        checked_surface_info(76, 34, pixel_len, 0, true),
+        Err(Errno::Invalid)
+    );
+    assert_eq!(
+        checked_surface_info(76, 34, pixel_len, 2, true),
+        Err(Errno::Invalid)
+    );
+    assert_eq!(
+        checked_surface_info(76, 34, pixel_len, 4, true),
+        Err(Errno::Invalid)
+    );
+    assert_eq!(
+        checked_surface_info(76, 34, 0, 3, true),
+        Err(Errno::Invalid)
+    );
+    assert_eq!(checked_surface_info(0, 34, 0, 1, true), Err(Errno::Invalid));
+    assert_eq!(
+        checked_surface_info(76, 34, pixel_len + 1, 3, true),
+        Err(Errno::Invalid)
+    );
+    assert_eq!(
+        checked_surface_info(76, 34, pixel_len, MAX_SURFACE_PAGES_PER_MAPPING + 1, true,),
+        Err(Errno::Invalid)
+    );
+    assert_eq!(
+        checked_surface_info(u64::MAX, 2, 0, 1, true),
+        Err(Errno::Invalid)
+    );
+}
+
+#[test]
+fn surface_layout_refuses_dimension_and_page_rounding_overflow() {
+    // The pixel-count multiplication itself overflows.
+    assert_eq!(
+        checked_surface_info(u64::MAX / 2, 3, 0, 1, true),
+        Err(Errno::Invalid)
+    );
+    // The dimensions multiply, but the four-bytes-per-pixel conversion does not.
+    assert_eq!(
+        checked_surface_info(u64::MAX / 4 + 1, 1, 0, 1, true),
+        Err(Errno::Invalid)
+    );
+
+    // This is the largest representable four-byte pixel length. It passes the
+    // multiplication and exact-length checks, then overflows `pixel_len +
+    // PAGE_SIZE - 1`; it must be refused rather than rounded by wrapping.
+    let width = u64::MAX / 4;
+    let pixel_len = width * 4;
+    assert_eq!(
+        checked_surface_info(width, 1, pixel_len, 1, true),
+        Err(Errno::Invalid)
+    );
 }

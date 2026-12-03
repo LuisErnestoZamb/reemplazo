@@ -32,7 +32,9 @@
 //!   never wrap onto a live handle from an earlier slot lifetime.
 //! - UAL-5's window ids, generation retirement, frame geometry and title fit
 //!   rule are pure policy as well. The compositor owns the windows and pixels;
-//!   this crate pins the arithmetic without requiring a kernel boot.
+//!   this crate pins the arithmetic without requiring a kernel boot. Its signed
+//!   syscall-argument canonicalisation and mapped-surface layout checks live
+//!   here for the same reason.
 //!
 //! # Design notes
 //!
@@ -333,6 +335,57 @@ pub const fn title_fits(title_len: usize, client_w: u64) -> bool {
 /// the built-in 8x8 font cannot represent faithfully.
 pub fn title_is_printable_ascii(title: &[u8]) -> bool {
     title.iter().all(|byte| (0x20..=0x7E).contains(byte))
+}
+
+/// Decode an `i32` syscall argument from its canonical `u64` register encoding.
+///
+/// Userlib sign-extends an `i32` into the `u64` syscall register: the upper 32
+/// bits must be all zero for a non-negative value and all one for a negative
+/// value. Non-canonical upper bits are rejected rather than truncated, so a
+/// hostile positive value cannot be wrapped into the accepted `i32` range.
+pub fn decode_i32(argument: u64) -> Result<i32, Errno> {
+    i32::try_from(argument as i64).map_err(|_| Errno::Invalid)
+}
+
+/// The validated dimensions of a mapped shared surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceInfo {
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Validate surface layout arithmetic independently of the physical-frame proof.
+///
+/// A usable surface is mapped, has a nonzero bounded page count, stores exactly
+/// `width * height * 4` bytes, and has exactly the pages needed for that byte
+/// length. Every calculation is checked so hostile dimensions fail closed
+/// instead of wrapping.
+pub fn checked_surface_info(
+    width: u64,
+    height: u64,
+    stored_pixel_len: u64,
+    pages: usize,
+    mapped: bool,
+) -> Result<SurfaceInfo, Errno> {
+    if !mapped || pages == 0 || pages > MAX_SURFACE_PAGES_PER_MAPPING {
+        return Err(Errno::Invalid);
+    }
+    let pixel_len = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(Errno::Invalid)?;
+    if pixel_len == 0 || pixel_len != stored_pixel_len {
+        return Err(Errno::Invalid);
+    }
+    let required_pages = pixel_len
+        .checked_add(PAGE_SIZE - 1)
+        .map(|len| len / PAGE_SIZE)
+        .and_then(|pages| usize::try_from(pages).ok())
+        .ok_or(Errno::Invalid)?;
+    if required_pages == 0 || pages != required_pages {
+        return Err(Errno::Invalid);
+    }
+    Ok(SurfaceInfo { width, height })
 }
 
 /// Upper bound on the distance between the loader's highest mapping and the
