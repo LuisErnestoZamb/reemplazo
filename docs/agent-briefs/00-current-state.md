@@ -1,6 +1,6 @@
 # Current state — the ledger
 
-**Snapshot:** 2026-12-02, branch `main`, HEAD `48182da`.
+**Snapshot:** 2026-12-02, branch `main`, HEAD `a029389`.
 Keep this file short. It is the first thing an agent reads and the last thing
 it should have to re-derive.
 
@@ -8,12 +8,13 @@ it should have to re-derive.
 
 | Commit | What it is | Author / reviewer |
 |---|---|---|
-| `48182da` | fix: close the `std` S0 hardening findings (the preparer's ordering, the cargo pin, the symlink guard, the probe's anchor, the upstream caveat) | MiniMax-M3.1-Flash — **cross-review pending** |
-| `3724277` | docs: close the `std` S0 documentation contradiction and record the `smoke-ssh` fragility | MiniMax-M3.1-Flash — **cross-review pending** |
+| `a029389` | docs: the ABI drift guard's cross-review verdict — PASS-WITH-FIXES (one F2: a declaration that does not start its line is invisible; two F3) | MiniMax-M3.1-Flash (reviewer) |
+| `48182da` | fix: close the `std` S0 hardening findings (the preparer's ordering, the cargo pin, the symlink guard, the probe's anchor, the upstream caveat) | MiniMax-M3.1-Flash — **cross-review in flight** (Kimi) |
+| `3724277` | docs: close the `std` S0 documentation contradiction and record the `smoke-ssh` fragility | MiniMax-M3.1-Flash — **cross-review in flight** (Kimi) |
 | `c119e85` | docs: cut the work into staged briefs under `docs/agent-briefs/` | operator |
 | `cf96d4f` | docs: renumber the `std` port plan's proposed syscalls 33–51 → 37–55 (UAL-4b had taken 33–36) | operator |
 | `940adf4` | fix: correct the stale blob-count wording in the push verifier (F1 of the `bfc6186` review) | operator, after GLM-5.3-Flash |
-| `ad137e3` | fix: make the ABI drift guard see every syscall constant declaration (comment/attribute normalisation) | Kimi K3.1 Pro — **cross-review pending** |
+| `ad137e3` | fix: make the ABI drift guard see every syscall constant declaration (comment/attribute normalisation) | Kimi K3.1 Pro — **reviewed** (MiniMax-M3.1-Flash, PASS-WITH-FIXES; the F2 fix is in flight) |
 | `90c6463` | docs: record the UAL-4b commit and the operator regression matrix | operator |
 | `bf6e7a3` | feat: the shared-surface syscalls 33–36 (`gfx_surface_create/map/read/unmap`) | Kimi K3.1 Pro — reviewed by GLM-5.3-Flash, PASS-WITH-FIXES |
 | `968f8f6` | docs: measure the `std` loader charge and record the UAL-4a F3 closure | operator |
@@ -29,19 +30,69 @@ here.
 
 | Item | Owner | State |
 |---|---|---|
-| UAL-4b F3 remediation (stage A1) | **GLM-5.3-Flash** (Kimi's partial) | Kimi failed **three** times with provider overload, so GLM is completing the slice from Kimi's **uncommitted partial** in the working tree: `sched.rs` has the `publish_exited` helper and all four call sites converted (F3-1's code half), `mmpolicy/src/lib.rs` has the handle ABI, `gfx_surface.rs` has the kernel wiring (F3-2's core). **Still missing:** `xtask/src/exit_guard.rs`, the `mmpolicy` handle-ABI tests, and the `docs/syscall-abi.md` §4 prose note. The **review must come from MiniMax-M3.1-Flash** (it did not author it). |
-| `smoke-ssh` window fix (stage A5) | **GLM-5.3-Flash** | The lane is **red** (twice, identical signature) for a reason that is **not** in the OS. The diagnosis is in `14-smoke-ssh-window-fragility.md`: the server opens its accept window at the *start* of its boot chain while the client dials at the *end* of its own real-GitHub chain, and the client's retry only covers a failed `connect`, not a connection that closes before the banner. The review must come from **MiniMax-M3.1-Flash**. |
-| `std` S0 review fixes (stage A2) | MiniMax-M3.1-Flash | **Landed** (`3724277` + `48182da`): all six findings closed, the `std` build still reports exactly **4** diagnostics, the preparer is idempotent, and all three failure modes were reproduced and closed. **Awaiting a cross-review** by GLM-5.3-Flash or Kimi. |
+| UAL-4b F3 remediation (stage A1) | **GLM-5.3-Flash** (Kimi's partial) | The slice is **complete in the working tree**: `sched.rs` has the single `publish_exited` helper (drain first, then publish) with all four call sites converted; `mmpolicy/src/lib.rs` owns the handle ABI (`surface_handle_encode/decode`, the `0x7FFF_FFFF` generation cap, saturated retirement); `gfx_surface.rs` uses them and refuses an exhausted slot with `ENOMEM`; `xtask/src/exit_guard.rs` is the host-side **textual** guard (not compiler-enforced — see brief 10 §9.1/§9.4); `mmpolicy/tests/policy.rs` has the handle-ABI tests; `docs/syscall-abi.md` §4 has the handle prose note. The operator's four found defects (a type error, three clippy `needless_borrow`s, a vacuous assertion, a missing negative test) are **closed**; the author also hardened the helper-body brace search and pinned the operator-rejection trace with a test. Gates green on a scratch copy: `cargo test -p mmpolicy` 0, `cargo test -p xtask --bin xtask` 0, `cargo clippy -p xtask --all-targets -- -D warnings` 0, `git diff --check` 0 — and the operator's **own lane now passes**: `cargo xtask smoke-user` **exit 0** (41 s), all **35** markers including `USER_SURFACE_OK`, `SCHED_RR_OK`, `USER_YIELD_OK` and `USER_FAULT_OK`, no leftover containers. **Cross-review in flight: MiniMax-M3.1-Flash** (it did not author it). The operator's own notes carry two open F3s the author has not seen: the guard does not assert that `sched_mut()` is still private, and `publication_sites` keys on the literal spelling `state = State::Exited`. |
+| `smoke-ssh` window fix (stage A5) | **GLM-5.3-Flash** (A5.1–A5.3), **Kimi K3.1 Pro** (A5.4) | **The lane is still red**, with a *different* signature. A5.1–A5.3 landed (phase alignment, 3 accept windows, a bounded pre-banner liveness probe) and the gates are green, but the measured run shows the server **does** print `SSHD_LISTEN_OK` and the client dies one step later with `FATAL: ssh: connection closed before the server banner` — the server's raw serial log has **no** `client connected` line. **New diagnosis** (brief `14-…md` §8): the client's SYN reached the guest **before** the server armed its listener, so the guest RST'd it; the RST arrived only after the server's poll-free stretch (the git store), so A5.2's 500 ms silence deadline expired first and `peer_answered()` mistook silence for life. **A5.4 is in flight (Kimi)**: arm the listener **before** the long chain (never RST a client SYN) and make the pre-banner probe three-way (answered / closed-with-zero-bytes / silent), where only the two pre-banner shapes retry and everything post-banner stays fatal. The review must come from **MiniMax-M3.1-Flash**. |
+| ABI guard F2 fix (stage A3) | **Kimi K3.1 Pro** | The review found one **F2**: a declaration that does **not start its line** is invisible to the guard, so a new syscall number in the kernel can pass the three-way check. The fix searches the code-only projection for `const` + `NR_` anywhere on the line, and closes the two F3s (the document's unchecked title; the first-match anchor's behaviour documented). Brief: `13-abi-guard-cross-review.md`. **The operator's review of the fix accepted the F2 closure** (the 9-case position battery is 0 mismatches; the macro hole is closed; the title's max *and* min are checked; legitimate growth still passes) and found **one new F3**: `&raw const NR_READ` — a *use* of a constant in Rust, not a declaration — made the guard panic. **That F3 is fixed** (the `NR_` + `:` discriminator) and the author replayed a 21-case scratch battery with 0 mismatches. **Cross-review in flight: GLM-5.3-Flash** (Kimi authored it). |
+| `std` S0 review fixes (stage A2) | MiniMax-M3.1-Flash | **Landed** (`3724277` + `48182da`): all six findings closed, the `std` build still reports exactly **4** diagnostics, the preparer is idempotent, and all three failure modes were reproduced and closed. **The cross-review is still owed**: Kimi K3.1 Pro failed twice (HTTP 429 "Too Many Requests", then "Service temporarily overloaded"), so it was **explicitly reassigned to GLM-5.3-Flash** — a failed Kimi attempt is retried, never silently replaced by an unreviewed change. |
 | UAL-5 blueprint (stage B) | MiniMax-M3.1-Flash | **Landed** and merged into `12-ual5-window.md`, with the operator's six open questions answered. Not started as code. |
 
 ## Reviews received, not yet recorded in the roadmap
 
+- **UAL-4b F3 remediation (stage A1, uncommitted)** — MiniMax-M3.1-Flash,
+  **PASS-WITH-FIXES**: **no F1**. The slice's *behaviour* is correct today (the
+  only `Exited` publication is `sched::publish_exited`, which drains
+  `mm::teardown_pid(pid)` first; the handle ABI is exactly as specified and was
+  independently re-verified, including that the largest usable encoding is
+  exactly `i64::MAX` and that a retired slot is skipped, never re-encoded; the
+  registry remains the **sole** freer of the surface frames; every error path
+  refuses loudly) and every gate is green. But two **F2** must be closed:
+  - **F2-1** — the guard detects a *spelling*, not the invariant: six silent
+    bypasses keep it green (a local binding, a `const` binding,
+    `mem::replace`, `ptr::write`, a renamed field, an aliased variant path).
+  - **F2-2** — the guard's scope rests on an **unasserted privacy fact**: it
+    walks only `kernel/src/userland/`, so a clean-compiling `&mut State`
+    accessor plus a publication in `kernel/src/main.rs` compiles *and* passes
+    the guard. One-line fix: walk `kernel/src`.
+  The operator's own two findings were adjudicated: the `sched_mut` privacy
+  finding was **confirmed but upgraded** to F2-2 (the operator's `pub(crate)`
+  spelling is caught by rustc's `private_interfaces` lint, not by the guard —
+  the reviewer supplied the stronger, clean-compiling falsifier), and the
+  "a rename silently disables the invariant" finding was **not reproducible as
+  stated** (a global field *or* variant rename makes the guard fail loudly,
+  exit 101 — the real shape of that risk is the indirection holes of F2-1).
+  The fix is **in flight (Kimi K3.1 Pro)**; MiniMax re-reviews it.
+- **ABI drift guard (`ad137e3`)** — MiniMax-M3.1-Flash, **PASS-WITH-FIXES**: no
+  F1; one **F2** (a declaration that does not start its line is invisible, so a
+  new syscall number in the kernel can pass the three-way check — proved
+  directly) and two F3 (the document's unchecked title; the first-match
+  anchor's fail-closed behaviour). Brief: `13-abi-guard-cross-review.md`.
+  The fix is in flight.
 - **UAL-4b (`bf6e7a3`)** — GLM-5.3-Flash, **PASS-WITH-FIXES**: no F1, no F2; two
   F3 (the false `Exited` invariant, the handle sign/generation wrap). Brief:
   `10-ual4b-f3-remediation.md`.
 - **`std` S0 (`c794430`)** — MiniMax-M3.1-Flash, **PASS-WITH-FIXES**: one F2 (the
   committed README/plan contradict the committed target JSON) and five F3.
   Brief: `11-std-s0-review-fixes.md`.
+- **`std` S0 review fixes (`3724277` + `48182da`)** — **GLM-5.3-Flash**,
+  **PASS-WITH-FIXES**: **no F1, no F2**. The reviewer independently reproduced
+  every claim: the preparer is idempotent (identical aggregate content hash
+  over two runs), the `std` build still reports **exactly 4** diagnostics and
+  no new one, the cargo pin is enforced *before* any copy, the opening-brace
+  anchor fails closed on a BOM'd JSON, the repo-root guard precedes the
+  `rm -rf` (a pre-seeded marker survives a refusal), and the `singlethread`
+  codegen claim is **true as written** — an atomic probe compiled against both
+  target variants is **byte-identical** (10 instructions, 3 `lock` prefixes in
+  both). Four **F3** remain: **N1** the *probe* (not just the preparer) still
+  deletes external content through an intermediate symlink, so F3-4 is only
+  **partially** closed; **N2** the preparer's `mkdir -p` runs *before* the
+  physical check, so a refusal still creates a directory outside the repo
+  (the "untouched" claim is overstated); **N3** the plan quotes a sentence the
+  F2 fix deleted, citing a now-wrong line; **N4** a stale line-number citation
+  to the UAL-8 roadmap row (added by the very commit that wrote it). N3 and N4
+  are **closed by the operator** (the citations now name the row instead of the
+  line — the roadmap grows); N1 and N2 are shell-script changes and are queued
+  for Kimi. Also recorded: the probe hard-fails once S2 removes `singlethread`
+  (deliberate, fail-loud, by design).
 - **`bfc6186` (the push verifier)** — GLM-5.3-Flash, **PASS-WITH-FIXES**: one
   F1 (a stale docstring — **fixed** in `940adf4`) and one optional F2 (an
   occurrence cap — **deliberately deferred**, with the reasoning recorded in

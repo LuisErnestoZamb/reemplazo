@@ -168,3 +168,86 @@ stays: it is what clears the four `no_threads` diagnostics), the patch, or
 The operator commits and pushes, and records the verdict in `docs/roadmap.md`.
 This stage is documentation plus two shell scripts: the author may be any
 model, but the **review** must come from a model that did not author it.
+
+---
+
+# 6. The cross-review verdict, and what it left open
+
+**Reviewer:** GLM-5.3-Flash (Kimi was the first choice and **failed twice**
+with provider overload — HTTP 429 "Too Many Requests", then "Service
+temporarily overloaded"; the project's rule is that a failed Kimi attempt is
+**retried, never silently replaced by an unreviewed change**, so it was
+explicitly reassigned; the slice's author was MiniMax-M3.1-Flash, so the
+cross-model rule holds). **Verdict: PASS-WITH-FIXES — no F1, no F2.**
+
+**Status of the six original findings:** F2-1 **closed**, F3-1 **closed**,
+F3-2 **closed**, F3-3 **closed**, F3-5 **closed**, F3-4 **partially closed**
+(see N1 below).
+
+**What the reviewer independently reproduced:** the preparer is idempotent
+(identical aggregate content hash over two consecutive runs); the `std` build
+still reports **exactly 4** diagnostics and no new one (exit 101, the four
+named); the cargo pin is enforced **before any copy** (a zeroed commit exits
+1 with no tree created); the opening-brace anchor **fails closed** on a
+BOM'd JSON (and on leading whitespace); the repo-root guard precedes the
+`rm -rf` (a pre-seeded marker survives a refusal); a corrupted patch hunk
+leaves **no leftover tree**; and legitimate invocations (a path with a space, a
+relative invocation from another cwd, an invocation through a symlinked repo
+path) are **not** refused.
+
+**The `singlethread` codegen claim is true as written.** The reviewer compiled
+the same `#![no_std]` atomic probe (`fetch_add` / `compare_exchange` / `fence`,
+all SeqCst) against the probe-generated **baseline** and **`singlethread`**
+target JSONs (core built per variant with `build-std`, so the compile is real)
+and disassembled with the toolchain's `llvm-objdump`: **10 instructions,
+byte-identical** between the two targets, with **3 `lock` prefixes in both**
+(`lock xaddq`, `lock cmpxchgq`, `lock orl`). The `target_has_atomic*` cfg sets
+are identical. The one thing the reviewer could **not** verify locally is the
+plan's *upstream compiler* citations — the installed `rust-src` component
+ships `library/` only, not compiler sources; they are consistent with the
+observed behaviour, and every operative claim was verified directly.
+
+## 6.1 The four F3 that remain
+
+- **N1 (F3-4 is only partially closed)** — `user/stdpal/probe-max-threads.sh:18`
+  does `rm -rf "$WORK"` with **no physical-parent guard anywhere in the
+  script**. The reviewer reproduced it: a scratch repo with
+  `stdpal/target` → a symlink to an external directory, a canary pre-seeded
+  in the external tree, and the probe **exit 0** with the canary **gone** and
+  the probe tree built inside the external directory. The preparer got the
+  guard; the probe did not. The roadmap's unqualified claim ("the physical
+  destination is asserted inside the physical repository, closing the
+  intermediate-symlink hole") must be qualified until this is fixed.
+  **Fix:** apply the preparer's physical-parent guard to the probe (resolve
+  the physical path with `cd -P` and assert it is inside the physical
+  repository **before** the `rm -rf`).
+- **N2 (a side effect of the F3-4 fix)** — `user/stdpal/prepare-sysroot.sh:66`
+  runs `mkdir -p "$SCRIPT_DIR/target/stdpal"` **before** the physical check at
+  `:67-74`. With a fresh, empty external directory behind a `target` symlink
+  the script correctly **exits 1**, but the external directory gained an
+  empty `stdpal/`. Nothing is deleted — the dangerous half is closed — but
+  "the external directory is untouched" is **not literally true**.
+  **Fix:** move the `mkdir -p` **below** the physical check.
+- **N3 (F2-1 residue)** — `docs/std-port-plan.md` §2 still quoted *"Do not hide
+  this with `singlethread`" (`user/stdpal/README.md:309`)* — a sentence the
+  F2 fix had **deleted**, cited to a line that now reads something else.
+  **Closed by the operator:** the sentence is restated against the current
+  rule (a temporary S1-only exception, removed in S2, gated by the UAL-8 row).
+- **N4 (a stale citation added by the slice)** — `docs/std-port-plan.md` cited
+  the UAL-8 roadmap row as `docs/roadmap.md:444`, but it was at **451** on the
+  very commit that wrote the citation. **Closed by the operator:** the plan
+  now cites the roadmap **by row name** ("the UAL-8 row of
+  `docs/roadmap.md`"), because the roadmap grows and a line number drifts.
+
+## 6.2 Recorded for the S2 operator
+
+The probe **hard-fails** once S2 performs its mandated removal of
+`singlethread`: it refuses unless the tracked target carries the field, and
+exits 1 with a precise message instead of running. That is fail-loud and
+deliberate — the probe is an S0/R6 artifact — but the S2 operator must know
+it, or they will read it as a regression.
+
+## 6.3 Status
+
+N3 and N4 are **closed**. N1 and N2 are shell-script changes and are **queued
+for Kimi K3.1 Pro**.

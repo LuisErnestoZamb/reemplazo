@@ -1,11 +1,19 @@
 # Stage A5 — the `smoke-ssh` accept-window fragility
 
-**Status:** not started. **This lane is currently red, and the cause is the
-lane's own design, not the OS.**
+**Status:** A5.1–A5.3 landed (phase alignment, 3 accept windows, a bounded
+pre-banner liveness probe). **The lane is still red**, with a *different*
+signature — see §"What A5.1–A5.3 did not solve" below. The follow-up fix
+(**A5.4**, the early listener + a three-way pre-banner probe) is in flight.
 
 **Found:** 2026-12-02, during the operator's lane matrix on `c119e85`.
 `smoke-ssh` exited 1; the other seven lanes exited 0. It failed **twice in a
 row** with an identical signature, so it is not a one-off flake.
+
+> **Reading order.** §1–§7 are the *first* diagnosis, written before any
+> code changed; they are kept because they are the evidence trail and because
+> A5.1–A5.3 are built on them. §8 onward is the **current** diagnosis and the
+> live spec. If the two disagree, §8 wins — it is the one backed by a
+> measured run.
 
 ## The evidence that it is not a regression
 
@@ -224,3 +232,153 @@ passed once. The other seven lanes must stay green.
 `smoke-ssh` is the regression net for the SSH userauth finding. Until it is
 green again, **no SSH-related change may be described as verified**, and the
 other seven lanes are the coverage that remains.
+
+---
+
+# 8. What A5.1–A5.3 did not solve (the current diagnosis)
+
+**Measured:** 2026-12-02, on the live tree with A5.1–A5.3 applied. The lane
+still exits 1, but the signature changed: the server now **does** print
+`SSHD_LISTEN_OK`, and the failure moved from "the server never answered" to
+"the client died one step later".
+
+## 8.1 The evidence
+
+**Client VM (VM2)** — after its own `kex_smoke`:
+
+```
+ssh: connected to 10.0.2.2:2222
+FATAL: ssh: connection closed before the server banner
+```
+
+That `FATAL` is `kernel/src/ssh.rs:450` (`Chunk::Closed => fatal(…)`) inside
+`session()`. It is **not** `probe_server`'s retry path — so `peer_answered()`
+returned `true`, and it did so through its **500 ms silence deadline**
+(`kernel/src/ssh.rs:123`, `:309-311`), **not** because a byte arrived.
+
+**Server VM (VM1)** — its raw serial log (`target/iso-root/sshd-server-serial.log`)
+ends at:
+
+```
+sshd: host key (ssh-ed25519) …
+sshd: listening on :2222 (up to 3 connections, 45 s per window)
+SSHD_LISTEN_OK
+```
+
+with **no** `sshd: client connected` line and **no**
+`sshd: no client within 45 s; window N/3 expired` line: the server was still
+inside window 0's accept loop when xtask killed it.
+
+**Reading the lane log:** the `smoke|` lines are the client VM's stdout and
+the `smoke-ssh|srv|` lines are the server VM's serial file — **two separate
+FIFOs**, drained at different times. Their relative line order in
+`/tmp/smoke-ssh-1.log` says **nothing** about wall-clock order. The only
+time-ordered evidence is inside each stream.
+
+## 8.2 The mechanism
+
+The client's SYN reached the guest VM **before** the server called
+`stack.listen_ssh(2222)`. The guest TCP stack therefore had **no listener**
+and answered the SYN with an **RST**.
+
+The RST reached the client only **much later**, because the server VM was in
+a stretch of the boot chain that does not call `stack.poll()` (the git store
+/ FAT checkout — thousands of FAT writes). The guest stack cannot process a
+queued SYN until it polls. So:
+
+1. the client connects (slirp's `hostfwd` accepts the host-side handshake even
+   with no guest listener — the trap A5.2 was written for);
+2. the client waits 500 ms in `peer_answered()` — the guest has not even
+   *looked* at the SYN yet, so the socket is open and silent;
+3. **500 ms elapse → `peer_answered()` returns `true`** ("the peer answered")
+   — this is the bug A5.2 introduced: silence was mistaken for life;
+4. `session()` sends our banner and polls; the RST finally lands →
+   `Chunk::Closed` → the fail-closed `FATAL` halts the guest.
+
+**A5.1 did not fix this because phase alignment is not synchronisation.** The
+two VMs run the same chain but are not clock-coupled; the client can be a
+fraction of a second ahead, and "a fraction of a second" is exactly the
+window in which the guest has no listener.
+
+## 8.3 The fix — A5.4
+
+Two independent changes. Both are required.
+
+### A5.4a — arm the listener **before** the long chain (server side)
+
+The listener must exist for the whole boot, so a client SYN is **never**
+RST'd: it is queued in the NIC's RX ring and accepted the next time the
+server polls.
+
+- The listener is armed early in the network chain, guarded by
+  `sshd_config.is_some()` — the plain `smoke` / `smoke-install` lanes carry no
+  server key and must stay **completely neutral** (no listener, no line, no
+  marker).
+- The armed socket must survive the chain: `listen_ssh` currently sets a
+  **20 s** idle timeout. smoltcp's `Socket::timed_out`
+  (`smoltcp-0.14.0/src/socket/tcp.rs:2292`) needs `remote_last_ts` to be
+  `Some`, so a *listening* socket never times out — but once a SYN is
+  processed, `remote_last_ts` is set and the 20 s timeout **would** kill the
+  accepted-but-not-yet-served connection. The early listener therefore needs a
+  **long** timeout (300 s); the 20 s stays on the window re-listen path.
+- `serve_once` must **not** re-listen at the top: `listen_ssh` aborts whatever
+  is open, which would destroy the connection the early listener already
+  accepted. The lifecycle splits into `sshd::listen(stack)` (arm + print
+  `SSHD_LISTEN_OK` exactly once) and `serve_once(stack, cfg)` (which
+  *ensures* a listener rather than unconditionally re-arming one).
+- `serve_once` must still work with **no** early listener: the real-hardware
+  bring-up path (`kernel/src/hwtest.rs`) calls it repeatedly.
+- Window 0 must not re-listen; windows ≥ 1 may (the existing fresh-window
+  behaviour). The interop marker stays keyed by the **authenticated user**
+  (`INTEROP_USER`), not by the window index.
+
+### A5.4b — silence is not "the peer answered" (client side)
+
+`peer_answered()` gets a **three-way** outcome:
+
+| outcome | meaning | action |
+|---|---|---|
+| **Answered** | a byte is queued | hand the connection to `session()`; everything from here stays **fail-closed** |
+| **Closed with zero bytes** | the peer is not listening yet | **retry** the connect |
+| **Silent** | open, no byte, deadline reached | **retry**, after aborting the stale socket |
+
+The per-attempt deadline must cover the skew between the two VMs' chain ends
+(the peer may be a few seconds behind): the current 500 ms is far too short —
+use a deadline in the same order as `OP_DEADLINE_MS` (10 s). The **overall**
+budget must cover several attempts and still fit xtask's
+`SSH_SMOKE_TIMEOUT = 90 s` (`xtask/src/main.rs:1219`), which is measured from
+the start of the client VM's boot — and the client VM's chain already costs
+~30 s. ~30 s for the whole probe is the target.
+
+`connect()` already resets a stale socket before dialling
+(`kernel/src/ssh.rs:374-378`; `is_open()` is `state != Closed`, so `TimeWait`
+is aborted too) — the retry path must not add a second, conflicting reset.
+
+**The fail-closed policy is unchanged:** only the two *pre-banner* shapes are
+retryable. Once the peer's banner has started, every failure stays `FATAL`.
+
+## 8.4 Alternatives considered and rejected
+
+| Option | Why not |
+|---|---|
+| Widen `PROBE_LIVENESS_MS` alone | It hides the symptom, not the cause: the guest still had no listener, so the connection was doomed; a longer wait just delays the same fatal. |
+| Lengthen `ACCEPT_DEADLINE_MS` | A bigger constant is not a fix, and it does not help the *client-side* RST at all. |
+| Have the client dial **early** (before its chain) | The server only sends its banner from its accept loop, at the *end* of its chain — the client would then have to wait the whole chain for the banner, far past `OP_DEADLINE_MS`. |
+| Reimplement `session` as a `Result` | ~35 internal `fatal()` sites; a large refactor for a timing bug. Rejected (unchanged from §6). |
+
+## 8.5 The invariants the lane must keep proving
+
+Unchanged from §7 — plus one that A5.4 adds:
+
+- the server's listener is armed **before** the chain and survives it;
+- `SSHD_LISTEN_OK` is printed **exactly once** per boot and the server marker
+  order stays `SSHD_LISTEN_OK → SSHD_KEXINIT_OK → SSHD_SESSION_OK →
+  SSHD_INTEROP_OK`;
+- a **pre-banner** close is retried; a **post-banner** failure is still fatal;
+- the plain `smoke` lane stays at 27 markers with no listener at all.
+
+## 8.6 Verification
+
+`cargo xtask check`, then the operator runs `smoke-ssh` **at least three times
+in a row** — the whole point is repeatability, not a single green run. The
+other seven lanes must stay green.

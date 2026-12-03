@@ -73,8 +73,11 @@ the shape of the whole port:
   given a `target_os = "reemplazo"` arm, one module at a time.
 - Error 3-6 show that upstream's `no_threads` sync backends deliberately
   `compile_error!` rather than silently degrade when `target_has_threads` is
-  set. The groundwork is explicit that this must not be dodged: "Do not hide
-  this with `singlethread`" (`user/stdpal/README.md:309`).
+  set. The groundwork is explicit that this must not be dodged: the target
+  carries `singlethread = true` as a **temporary S1-only exception**, it must
+  be **removed in S2**, and that gate is owned by the UAL-8 row of
+  `docs/roadmap.md` (R5 below). See `user/stdpal/README.md` §3 and
+  `user/stdpal/PATCHING.md` for the disclosure.
 
 `grep -r` over the pinned `rust-src` confirms the string `reemplazo` appears
 nowhere in `library/` (`user/stdpal/README.md:370-371`), and
@@ -259,7 +262,7 @@ process with a non-zero user entry (`kernel/src/userland/sched.rs:548-553`,
 and again at `kernel/src/userland/sched.rs:1062`). This is the single
 structural change that user TLS requires: the roadmap already names it —
 "stop clearing FS/GS for threads that own an FS base"
-(`docs/roadmap.md:444`).
+(the **UAL-8 row** of `docs/roadmap.md`).
 
 ### 5.2 The FS-base problem, stated precisely
 
@@ -338,7 +341,8 @@ this toolchain is LLVM 23.1.6.)
 **The flag is temporary staging, not a design.** `singlethread` is **not** in
 the final target: the real work is scheduled as UAL-8 — "`thread_create`/
 `thread_join`/`tls_set`; stop clearing FS/GS for threads that own an FS base —
-the GPUI prerequisite" (`docs/roadmap.md:444`) — and the flag must be
+the GPUI prerequisite" (the **UAL-8 row** of `docs/roadmap.md`; cite the row
+by name, never by line number — the roadmap grows) — and the flag must be
 **removed in S2**, with that gate recorded in the UAL-8 roadmap row (R5 below).
 The disclosure lives in `user/stdpal/README.md` §3 and `user/stdpal/PATCHING.md`.
 
@@ -444,7 +448,7 @@ preference but a precondition.
 This is a policy change, not a syscall change, and it must land before the
 allocator does. The groundwork already flags the same ordering constraint:
 "UAL-2 must precede any workload that maps more than a few pages (256 KiB
-live cap, monotone leak)" (`docs/roadmap.md:447-449`).
+live cap, monotone leak)" (the **UAL-2 row** of `docs/roadmap.md`).
 
 ### 6.3 Consequences for the `std` allocator
 
@@ -640,7 +644,7 @@ zeroing it (`kernel/src/userland/sched.rs:552`).
 Acceptance: a two-thread ring-3 test that spawns, exchanges data through a
 `Mutex` and a `Condvar`, exercises a `thread_local!` across a reschedule, and
 joins — asserted by a new marker in `smoke-user`, with `smoke-git` green as
-the multi-process regression (`docs/roadmap.md:444`).
+the multi-process regression (the **UAL-8 row** of `docs/roadmap.md`).
 
 ### S3 — Processes, pipes, and the runtime contract
 
@@ -767,7 +771,8 @@ thread-capable target (`sys/sync/condvar/no_threads.rs:15`), which is a
 deliberate upstream refusal, not an accident. If the S0 probe flips
 `target_has_threads` off and that becomes the permanent configuration, the
 port yields a `std` that cannot spawn threads, and the roadmap's UAL-8
-("the GPUI prerequisite", `docs/roadmap.md:444`) stays blocked.
+("the GPUI prerequisite", the **UAL-8 row** of `docs/roadmap.md`) stays
+blocked.
 
 **Falsifier.** After S0, grep the built `std` for the thread-backend symbols
 and check whether `std::thread::spawn` is reachable at all. If it is not, the
@@ -865,7 +870,7 @@ absence is a decision rather than an omission.
 | Actually editing the installed toolchain in place | "not a reproducible port" (`user/stdpal/README.md:300`) |
 | Any `cargo`, QEMU, Docker, or git run to produce this document | the document is a research artifact; the build and smoke commands belong to S0-S4 |
 | Upstreaming the patch to `rust-lang/rust` | the fork is a project-local substrate; an upstream PR is a separate decision with its own review process |
-| GPUI, windowing, fonts, input, and graphics | "Even a complete std PAL is not by itself GPUI support" (`user/stdpal/README.md:319-321`); the shared surface is UAL-4b/UAL-5 (`docs/roadmap.md:440-442`) |
+| GPUI, windowing, fonts, input, and graphics | "Even a complete std PAL is not by itself GPUI support" (`user/stdpal/README.md:319-321`); the shared surface is UAL-4b/UAL-5 (the **UAL-4 and UAL-5 rows** of `docs/roadmap.md`) |
 | A `std::process::Command` with full stdio inheritance, shell pipelines, or job control | S3 covers the minimum (`spawn_path`, `wait_any`, `pipe_create`); the rest needs a shell and a scheduler that S2 has not yet delivered |
 | Unwinding, backtraces, and `panic = "unwind"` | the target spec is `panic-strategy = "abort"` (`user/stdpal/targets/x86_64-reemplazo-user.json:15`) and the groundwork says backtrace/unwinding "must not be claimed until implemented" (`user/stdpal/README.md:315`) |
 | Signals, signal handlers, and `SIGSEGV`-based stack-overflow detection | not required by the `std` port itself; a separate milestone if a consumer needs it |
