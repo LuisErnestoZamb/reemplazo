@@ -26,6 +26,7 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
 mod legacy;
 mod surface;
+mod window;
 
 const RESP_CAP: usize = 1024;
 const MAX_POLLS: u32 = 500_000;
@@ -93,6 +94,7 @@ fn write_u64(mut value: u64) {
 pub extern "C" fn main() -> ! {
     legacy::prove();
     surface::prove();
+    window::prove();
     net_proof();
     sys::exit(0)
 }
