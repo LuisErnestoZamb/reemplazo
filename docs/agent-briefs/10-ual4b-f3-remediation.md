@@ -33,6 +33,17 @@ invariant.
 **Mandated fix — make the invariant structural, do not just rewrite the
 comment:**
 
+> **Superseded by §9 (2026-12-03).** The word "structural" is **not** what
+> landed: the guard is **textual** — it is neither compiler enforcement nor
+> data-flow analysis — and §9.4 records the compiler-enforced follow-up
+> (make `Process::state` private to `process.rs`). The mandate below is
+> kept as the original statement of intent; §9 is the authority on what the
+> guard actually proves. The round-2 cross-review
+> (**MiniMax-M3.1-Flash**, PASS-WITH-FIXES) also found that the
+> value-keyed rewrite **regressed** on one shape the spelling-keyed guard
+> used to catch (a publication in a match arm's expression body), so the
+> guard is **not** yet audited.
+
 1. Add one private helper in `kernel/src/userland/sched.rs` that becomes the
    **only** place in the whole `kernel/src/userland/` tree that assigns
    `State::Exited`. It calls `crate::userland::syscall::mm::teardown_pid(pid)`
