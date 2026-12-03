@@ -422,25 +422,36 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     Some(pid)
 }
 
+/// Publish a process tombstone. Every termination path goes through this
+/// helper, so the drain of the dying process's mappings can never be skipped:
+/// `mm::teardown_pid` runs first, then the tombstone is published. The
+/// tombstone is what `sched::process_is_live` observes and therefore what the
+/// surface registry's lazy prune keys on. Unknown and never-mapped pids are
+/// safe: the drain returns early and an unknown pid has no PCB to publish.
+fn publish_exited(s: &mut Scheduler, pid: u32) {
+    mm::teardown_pid(pid);
+    if let Some(p) = s.proc_mut(pid) {
+        p.state = State::Exited;
+    }
+}
+
 /// Mark a live process `Exited`. Its slot stays as a tombstone and is skipped
 /// by the picker. Returns false for an unknown, unused, or already-exited pid.
 pub fn exit(pid: u32) -> bool {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
-    match s.proc_mut(pid) {
-        Some(p) if p.is_allocated() && p.state != State::Exited => {
-            // Drain the process's mmap frames before the tombstone is
-            // published. This is the only termination site a `Kill` target
-            // ever reaches (it never traps again, so neither `exit_current`
-            // nor `on_user_fault` would run for it); for the self-termination
-            // paths the later drain there is a no-op. The drain runs under
-            // mm's own nested IrqGuard and touches only mm state, not SCHED.
-            crate::userland::syscall::mm::teardown_pid(pid);
-            p.state = State::Exited;
-            true
-        }
-        _ => false,
+    let live = s
+        .proc(pid)
+        .is_some_and(|p| p.is_allocated() && p.state != State::Exited);
+    if !live {
+        return false;
     }
+    // This is the only termination site a `Kill` target ever reaches (it
+    // never traps again, so neither `exit_current` nor `on_user_fault` would
+    // run for it). The helper's drain uses mm's own nested IrqGuard and
+    // touches only mm state, not SCHED.
+    publish_exited(s, pid);
+    true
 }
 
 /// Cooperative block/unblock (reserved for wait/sleep syscalls).
@@ -609,14 +620,10 @@ pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         let _guard = IrqGuard::lock();
         let s = sched_mut();
         let pid = s.current_pid;
-        // Drain the exiting process's mmap frames (F1) before the tombstone
-        // is published. Its CR3 is still the loaded one here, so the drain's
-        // `invlpg` path is live and the cleared mappings cannot leave stale
-        // translations behind.
-        crate::userland::syscall::mm::teardown_pid(pid);
-        if let Some(p) = s.proc_mut(pid) {
-            p.state = State::Exited;
-        }
+        // The exiting process's CR3 is still the loaded one here, so the
+        // helper's drain uses the live `invlpg` path before publishing the
+        // tombstone and cannot leave stale translations behind.
+        publish_exited(s, pid);
         let (cr3, entry, stack) = match s.proc(pid) {
             Some(p) => (p.cr3_phys, p.user_entry, p.user_stack_top),
             None => (0, 0, 0),
@@ -763,10 +770,16 @@ fn prove_yield(from_frame: *mut InterruptFrame, expected: u32) {
 fn finish_proofs() {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
-    for p in s.procs.iter_mut() {
+    let mut pids = [0u32; MAX_PROCS];
+    let mut count = 0usize;
+    for p in &s.procs {
         if p.pid != 0 && p.is_allocated() {
-            p.state = State::Exited;
+            pids[count] = p.pid;
+            count += 1;
         }
+    }
+    for pid in pids.into_iter().take(count) {
+        publish_exited(s, pid);
     }
     s.current_pid = 0;
     if let Some(p) = s.proc_mut(0) {
@@ -993,13 +1006,12 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
             p.frames = [0; MAX_FREE_FRAMES];
             p.frame_count = 0;
             p.saved_context = core::ptr::null_mut();
-            // Drain the faulting process's mmap frames (F1) before the
-            // tombstone: its CR3 is still loaded, so the cleared mappings are
-            // invalidated here. The loader frames freed above are disjoint
-            // from the mmap frames (different allocation paths).
-            crate::userland::syscall::mm::teardown_pid(pid);
-            p.state = State::Exited;
         }
+        // The loader frames freed above are disjoint from the mmap frames
+        // (different allocation paths) and are freed first. The helper then
+        // drains the mmap frames while the faulting process's CR3 is still
+        // loaded, invalidating every cleared mapping before the tombstone.
+        publish_exited(s, pid);
         pid
     };
     let _ = frame; // stays on the dead task's stack; never resumed

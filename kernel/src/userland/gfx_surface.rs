@@ -15,6 +15,7 @@ use core::cell::UnsafeCell;
 
 use mmpolicy::{
     MAX_LIVE_SURFACES, MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_PROCESS, PAGE_SIZE,
+    surface_handle_decode, surface_handle_encode, surface_handle_generation_is_usable,
 };
 
 use crate::memory::{self, Frame};
@@ -39,10 +40,6 @@ const MAX_HEIGHT: u64 = 800;
 const BYTES_PER_PIXEL: u64 = 4;
 const MAX_SURFACES: usize = 4;
 const MAX_SURFACE_PAGES_GLOBAL: usize = 4096;
-const SURFACE_TAG: u64 = 0xC000_0000;
-// The tag occupies the upper two low-word bits; the remaining 30 bits are the
-// slot index. `SURFACE_TAG - 1` is NOT this mask for a two-bit tag.
-const SURFACE_INDEX_MASK: u64 = 0x3FFF_FFFF;
 
 const _: () = assert!(MAX_WIDTH * MAX_HEIGHT * BYTES_PER_PIXEL == 1000 * PAGE_SIZE);
 const _: () = assert!(MAX_SURFACE_PAGES_PER_MAPPING == 1000);
@@ -134,19 +131,12 @@ impl Drop for IrqGuard {
     }
 }
 
-fn encode(index: usize, generation: u32) -> i64 {
-    (SURFACE_TAG | ((generation as u64) << 32) | index as u64) as i64
-}
-
 /// Validate tag/index/generation first, then distinguish a live foreign handle
 /// (EPERM) from a malformed or stale one (EINVAL).
 fn find(state: &RegistryState, handle: i64, pid: u32) -> Result<usize, i64> {
-    let raw = handle as u64;
-    if raw & SURFACE_TAG != SURFACE_TAG {
+    let Some((index, generation)) = surface_handle_decode(handle) else {
         return Err(EINVAL);
-    }
-    let index = (raw & SURFACE_INDEX_MASK) as usize;
-    let generation = (raw >> 32) as u32;
+    };
     let Some(entry) = state.entries.get(index) else {
         return Err(EINVAL);
     };
@@ -176,13 +166,14 @@ fn release_frames(entry: &mut Surface) {
 
 /// Retire a live handle and its frames exactly once. Marking the slot unused
 /// and advancing the generation before releasing frames makes every old handle
-/// fail closed even when a later create reuses this slot.
+/// fail closed even when a later create reuses this slot. Saturation never
+/// wraps; crossing the positive-generation cap makes the slot unusable forever.
 fn retire(entry: &mut Surface) {
     if !entry.used {
         return;
     }
     entry.used = false;
-    entry.generation = entry.generation.wrapping_add(1);
+    entry.generation = entry.generation.saturating_add(1);
     entry.owner = u32::MAX;
     entry.width = 0;
     entry.height = 0;
@@ -192,10 +183,11 @@ fn retire(entry: &mut Surface) {
     release_frames(entry);
 }
 
-/// Reclaim surfaces whose owner died. Every termination path that can own a
-/// surface runs mm::teardown_pid before publishing Exited, so the surface PTEs
-/// have already been cleared when this predicate becomes false. Synthetic
-/// scheduler-proof processes cannot issue syscalls. Pids are never re-issued.
+/// Reclaim surfaces whose owner died. Every termination path, including
+/// finish_proofs, goes through sched's single publish_exited helper: it drains
+/// mm mappings before publishing Exited, so surface PTEs are already clear when
+/// this predicate becomes false. Synthetic scheduler-proof processes cannot
+/// issue syscalls. Pids are never re-issued.
 fn prune_dead(state: &mut RegistryState) {
     for entry in &mut state.entries {
         if entry.used && !sched::process_is_live(entry.owner) {
@@ -261,7 +253,19 @@ fn sys_create(width: u64, height: u64) -> i64 {
         {
             return ENOMEM;
         }
-        let Some(index) = state.entries.iter().position(|entry| !entry.used) else {
+        let Some(index) = state
+            .entries
+            .iter()
+            .position(|entry| !entry.used && surface_handle_generation_is_usable(entry.generation))
+        else {
+            // Full slots and permanently generation-exhausted slots are both
+            // resource exhaustion; neither may produce a wrapped handle.
+            return ENOMEM;
+        };
+        // The selection above proves this encoding usable. Compute it before
+        // allocation as a second fail-closed check, with no published slot or
+        // allocated frames to roll back if the registry invariant is broken.
+        let Some(handle) = surface_handle_encode(index, state.entries[index].generation) else {
             return ENOMEM;
         };
 
@@ -288,7 +292,7 @@ fn sys_create(width: u64, height: u64) -> i64 {
         entry.pixel_len = pixel_len;
         entry.mapped = false;
         entry.mapped_base = 0;
-        encode(index, entry.generation)
+        handle
     })
 }
 

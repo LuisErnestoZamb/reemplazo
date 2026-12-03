@@ -6,9 +6,11 @@
 
 use mmpolicy::{
     Errno, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
-    MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_PROCESS,
-    MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, Region, RegionKind, UnmapRequest, VmaSet,
-    checked_mapping_end, mapping_len, mapping_window, ranges_overlap,
+    MAX_SURFACE_HANDLE_GENERATION, MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING,
+    MAX_SURFACE_PAGES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, Region, RegionKind,
+    SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG, UnmapRequest, VmaSet, checked_mapping_end,
+    mapping_len, mapping_window, ranges_overlap, surface_handle_decode, surface_handle_encode,
+    surface_handle_generation_is_usable,
 };
 
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -970,4 +972,171 @@ fn anonymous_drain_skips_surface_vmas() {
     assert_eq!(vmas.surface_pages(), 2);
     assert!(vmas.contains(surface, surface + 2 * PAGE_SIZE));
     assert!(vmas.regions().iter().any(|region| region.is_surface()));
+}
+
+// --- shared-surface handle ABI (UAL-4b F3-2) ---------------------------------
+
+#[test]
+fn handle_constants_have_the_documented_bit_layout() {
+    assert_eq!(SURFACE_HANDLE_TAG, 0xC000_0000);
+    assert_eq!(SURFACE_HANDLE_INDEX_MASK, 0x3FFF_FFFF);
+    assert_eq!(MAX_SURFACE_HANDLE_GENERATION, 0x7FFF_FFFF);
+    // The tag and the index field partition the low word; the generation
+    // occupies the whole high word.
+    assert_eq!(SURFACE_HANDLE_TAG & SURFACE_HANDLE_INDEX_MASK, 0);
+    assert_eq!(SURFACE_HANDLE_TAG | SURFACE_HANDLE_INDEX_MASK, 0xFFFF_FFFF);
+    assert_eq!(SURFACE_HANDLE_TAG >> 32, 0);
+}
+
+#[test]
+fn handle_encode_decode_round_trips_across_the_field_bounds() {
+    for index in [
+        0usize,
+        1,
+        3,
+        0x1234_5678,
+        SURFACE_HANDLE_INDEX_MASK as usize,
+    ] {
+        for generation in [
+            0u32,
+            1,
+            0x1234_5678,
+            MAX_SURFACE_HANDLE_GENERATION - 1,
+            MAX_SURFACE_HANDLE_GENERATION,
+        ] {
+            let Some(handle) = surface_handle_encode(index, generation) else {
+                panic!("({index:#x}, {generation:#x}) is inside every bound");
+            };
+            assert_eq!(
+                surface_handle_decode(handle),
+                Some((index, generation)),
+                "the round trip lost ({index:#x}, {generation:#x})"
+            );
+            assert_eq!(
+                (handle as u64) & SURFACE_HANDLE_TAG,
+                SURFACE_HANDLE_TAG,
+                "the tag is part of every encoding"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_usable_handle_is_a_positive_i64() {
+    for index in [0usize, 1, 2, SURFACE_HANDLE_INDEX_MASK as usize] {
+        for generation in [0u32, 1, 0x4000_0000, MAX_SURFACE_HANDLE_GENERATION] {
+            let handle = surface_handle_encode(index, generation).expect("usable fields");
+            assert!(
+                handle > 0,
+                "handle {handle:#x} for ({index:#x}, {generation:#x}) is not positive"
+            );
+            // The non-vacuous form of the range bound: the raw bits stay
+            // inside the positive `i64` range (the sign bit is clear).
+            assert!((handle as u64) <= i64::MAX as u64);
+        }
+    }
+    // The largest usable encoding exactly fills the positive range: no
+    // usable handle can ever collide with an errno by sign.
+    assert_eq!(
+        surface_handle_encode(
+            SURFACE_HANDLE_INDEX_MASK as usize,
+            MAX_SURFACE_HANDLE_GENERATION
+        ),
+        Some(i64::MAX)
+    );
+}
+
+#[test]
+fn handle_encode_refuses_a_generation_above_the_cap() {
+    assert!(surface_handle_encode(0, MAX_SURFACE_HANDLE_GENERATION).is_some());
+    assert_eq!(
+        surface_handle_encode(0, MAX_SURFACE_HANDLE_GENERATION + 1),
+        None
+    );
+    assert_eq!(surface_handle_encode(0, u32::MAX), None);
+}
+
+#[test]
+fn handle_encode_refuses_an_index_above_the_mask() {
+    assert!(surface_handle_encode(SURFACE_HANDLE_INDEX_MASK as usize, 0).is_some());
+    assert_eq!(
+        surface_handle_encode(SURFACE_HANDLE_INDEX_MASK as usize + 1, 0),
+        None
+    );
+    assert_eq!(surface_handle_encode(usize::MAX, 0), None);
+}
+
+#[test]
+fn handle_decode_refuses_zero_negative_and_untagged_handles() {
+    assert_eq!(
+        surface_handle_decode(0),
+        None,
+        "zero is errno-shaped, not a handle"
+    );
+    assert_eq!(surface_handle_decode(-1), None);
+    assert_eq!(surface_handle_decode(i64::MIN), None);
+    // The tag missing entirely (a plain small integer) is refused.
+    assert_eq!(surface_handle_decode(0x5), None);
+    // kernel/src/userland/fs.rs tags volume fds with bit 30 alone and
+    // kernel/src/userland/net.rs tags sockets with bit 31 alone: neither
+    // single-bit tag is the surface tag.
+    assert_eq!(surface_handle_decode(0x4000_0005), None);
+    assert_eq!(surface_handle_decode(0x8000_0005), None);
+    // A tagged handle whose generation sits above the cap is malformed too
+    // (bit 63 makes it negative, so both decode guards refuse it).
+    let saturated = (0x8000_0000u64 << 32) | SURFACE_HANDLE_TAG | 5;
+    assert_eq!(surface_handle_decode(saturated as i64), None);
+}
+
+#[test]
+fn generation_usability_boundary_sits_at_the_cap() {
+    assert!(surface_handle_generation_is_usable(0));
+    assert!(surface_handle_generation_is_usable(
+        MAX_SURFACE_HANDLE_GENERATION - 1
+    ));
+    assert!(surface_handle_generation_is_usable(
+        MAX_SURFACE_HANDLE_GENERATION
+    ));
+    assert!(!surface_handle_generation_is_usable(
+        MAX_SURFACE_HANDLE_GENERATION + 1
+    ));
+    assert!(!surface_handle_generation_is_usable(u32::MAX));
+}
+
+#[test]
+fn an_exhausted_generation_is_permanently_unpublishable() {
+    // `gfx_surface::retire` advances the generation with `saturating_add`,
+    // so a slot that reaches the cap lands exactly one generation past it
+    // and stays there: no wrap can ever re-encode this slot's handle.
+    let exhausted = MAX_SURFACE_HANDLE_GENERATION.saturating_add(1);
+    assert_eq!(exhausted, 0x8000_0000);
+    assert!(!surface_handle_generation_is_usable(exhausted));
+    assert_eq!(surface_handle_encode(0, exhausted), None);
+    assert_eq!(
+        surface_handle_encode(SURFACE_HANDLE_INDEX_MASK as usize, exhausted),
+        None
+    );
+    // Every later generation stays unusable too (saturating, not wrapping).
+    assert!(!surface_handle_generation_is_usable(
+        exhausted.saturating_add(1)
+    ));
+    assert!(!surface_handle_generation_is_usable(u32::MAX));
+}
+
+#[test]
+fn surface_tag_is_disjoint_from_the_volume_and_socket_tags() {
+    // The three handle spaces must stay disjoint (kernel/src/userland/fs.rs
+    // bit 30, kernel/src/userland/net.rs bit 31): the surface tag holds both
+    // bits, so a single-bit foreign tag can never full-match it and a handle
+    // cannot be smuggled across the three spaces.
+    const VOLUME_FD_TAG: u64 = 0x4000_0000;
+    const SOCKET_TAG: u64 = 0x8000_0000;
+    assert_eq!(SURFACE_HANDLE_TAG & VOLUME_FD_TAG, VOLUME_FD_TAG);
+    assert_eq!(SURFACE_HANDLE_TAG & SOCKET_TAG, SOCKET_TAG);
+    assert_ne!(SURFACE_HANDLE_TAG, VOLUME_FD_TAG);
+    assert_ne!(SURFACE_HANDLE_TAG, SOCKET_TAG);
+    assert_ne!(VOLUME_FD_TAG, SOCKET_TAG);
+    // Consequently neither foreign tag passes the surface decode.
+    assert_eq!(surface_handle_decode(VOLUME_FD_TAG as i64), None);
+    assert_eq!(surface_handle_decode(SOCKET_TAG as i64), None);
 }
