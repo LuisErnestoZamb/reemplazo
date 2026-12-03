@@ -18,6 +18,7 @@ use mmpolicy::{
     surface_handle_decode, surface_handle_encode, surface_handle_generation_is_usable,
 };
 
+use crate::gfx::Surface as GfxSurface;
 use crate::memory::{self, Frame};
 
 use super::sched;
@@ -46,17 +47,17 @@ const _: () = assert!(MAX_SURFACE_PAGES_PER_MAPPING == 1000);
 
 /// One registry slot. Zero physical addresses are unused slots; every live
 /// prefix entry was returned by memory::alloc_zeroed and is below 4 GiB.
-struct Surface {
+pub(in crate::userland) struct Surface {
     used: bool,
     owner: u32,
     generation: u32,
-    width: u64,
-    height: u64,
-    pixel_len: u64,
-    pages: usize,
-    mapped: bool,
+    pub(in crate::userland) width: u64,
+    pub(in crate::userland) height: u64,
+    pub(in crate::userland) pixel_len: u64,
+    pub(in crate::userland) pages: usize,
+    pub(in crate::userland) mapped: bool,
     mapped_base: u64,
-    frames: [u64; MAX_SURFACE_PAGES_PER_MAPPING],
+    pub(in crate::userland) frames: [u64; MAX_SURFACE_PAGES_PER_MAPPING],
 }
 
 impl Surface {
@@ -194,6 +195,26 @@ fn prune_dead(state: &mut RegistryState) {
             retire(entry);
         }
     }
+}
+
+/// Resolve a live, owned surface and run `f` under the registry's IF=0 guard.
+/// Window syscalls are prune points too: dead owners are reclaimed before the
+/// caller's handle is decoded, without changing `find`/`retire` themselves.
+pub(in crate::userland) fn with_surface<R>(
+    handle: i64,
+    pid: u32,
+    f: impl FnOnce(&Surface) -> R,
+) -> Result<R, i64> {
+    let irq = IrqGuard::new();
+    irq.with_state(|state| {
+        prune_dead(state);
+        if pid == 0 {
+            return Err(EPERM);
+        }
+        let index = find(state, handle, pid)?;
+        let entry = state.entries.get(index).ok_or(EINVAL)?;
+        Ok(f(entry))
+    })
 }
 
 fn live_pages(state: &RegistryState) -> usize {
@@ -359,6 +380,120 @@ unsafe fn sample_to_raw(
         copied += chunk;
     }
     Ok(copied)
+}
+
+/// Resolve user pixels for the compositor and copy complete rows by physical
+/// frame address. `false` means unavailable and makes the compositor suppress
+/// the hardware flush; the surface's user VA is never read or retained.
+pub(in crate::userland) fn blit_user_surface(
+    handle: i64,
+    owner: u32,
+    dst: &mut GfxSurface<'_>,
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+) -> bool {
+    with_surface(handle, owner, |entry| {
+        if !entry.mapped || entry.pages == 0 || entry.pages > MAX_SURFACE_PAGES_PER_MAPPING {
+            return false;
+        }
+        let (Ok(expected_width), Ok(expected_height)) =
+            (u64::try_from(width), u64::try_from(height))
+        else {
+            return false;
+        };
+        if width == 0
+            || height == 0
+            || entry.width != expected_width
+            || entry.height != expected_height
+        {
+            return false;
+        }
+        let Some(pixel_len) = entry
+            .width
+            .checked_mul(entry.height)
+            .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL))
+        else {
+            return false;
+        };
+        if pixel_len == 0 || pixel_len != entry.pixel_len {
+            return false;
+        }
+        let Some(required_pages) = pixel_len
+            .checked_add(PAGE_SIZE - 1)
+            .map(|len| len / PAGE_SIZE)
+            .and_then(|pages| usize::try_from(pages).ok())
+        else {
+            return false;
+        };
+        if required_pages == 0 || entry.pages != required_pages {
+            return false;
+        }
+        let Some(frames) = entry.frames.get(..entry.pages) else {
+            return false;
+        };
+        if frames
+            .iter()
+            .any(|&phys| phys == 0 || Frame::from_phys(phys).is_none())
+        {
+            return false;
+        }
+
+        // Validate the complete destination before the first write. These are
+        // checked rectangle bounds, not the surface's untrusted user mapping.
+        let (Ok(dst_x), Ok(dst_y)) = (usize::try_from(x), usize::try_from(y)) else {
+            return false;
+        };
+        let (Some(right), Some(bottom)) = (dst_x.checked_add(width), dst_y.checked_add(height))
+        else {
+            return false;
+        };
+        if right > dst.width() || bottom > dst.height() {
+            return false;
+        }
+        let Some(row_bytes) = width.checked_mul(BYTES_PER_PIXEL as usize) else {
+            return false;
+        };
+        for row_index in 0..height {
+            let Some(destination_y) = dst_y.checked_add(row_index) else {
+                return false;
+            };
+            let Some(destination) = dst
+                .row_mut(destination_y)
+                .and_then(|row| row.get_mut(dst_x..right))
+            else {
+                return false;
+            };
+            if destination.len() != width {
+                return false;
+            }
+            let Some(offset) = u64::try_from(row_index)
+                .ok()
+                .and_then(|row| row.checked_mul(row_bytes as u64))
+            else {
+                return false;
+            };
+            // SAFETY: the checked destination row is exactly `row_bytes` long;
+            // the registry IF=0 guard keeps every prevalidated source frame
+            // live, and offset+row_bytes stays inside the exact pixel extent.
+            // `sample_to_raw` splits at physical page boundaries and never
+            // reads the user VA.
+            match unsafe {
+                sample_to_raw(
+                    entry,
+                    offset,
+                    destination.as_mut_ptr().cast::<u8>(),
+                    row_bytes,
+                )
+            } {
+                Ok(copied) if copied == row_bytes => {}
+                _ => return false,
+            }
+        }
+        true
+    })
+    .unwrap_or(false)
 }
 
 fn sys_read(handle: i64, offset: u64, buf: u64, len: u64) -> i64 {

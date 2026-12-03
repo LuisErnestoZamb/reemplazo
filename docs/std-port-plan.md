@@ -22,13 +22,14 @@ command output. Every statement about upstream `std` cites a path and line
 inside the pinned nightly's `rust-src`; the sysroot location and the
 abbreviation used below are given in §7.
 
-Live ABI boundary: the whole live userland syscall surface is the 37 numbers
-`0..=36` (`docs/syscall-abi.md:10`). Numbers 33–36 are the UAL-4b shared
+Live ABI boundary: the whole live userland syscall surface is the 40 numbers
+`0..=39` (`docs/syscall-abi.md:10`). Numbers 33–36 are the UAL-4b shared
 surface calls (`gfx_surface_create`/`map`/`read`/`unmap`), landed in commit
-`bf6e7a3`; they are a graphics ABI with no `std` surface. The next free
-number is **37**. Every syscall number above 36 in this document is
-**proposed, not live** — it is a reservation for future work, not an ABI that
-exists in the kernel today.
+`bf6e7a3`; numbers 37–39 are UAL-5's window calls
+(`gfx_window_create`/`present`/`destroy`). They are graphics ABIs with no `std`
+surface. The next free number is **40**. Every syscall number above 39 in this
+document is **proposed, not live** — it is a reservation for future work, not
+an ABI that exists in the kernel today.
 
 ---
 
@@ -169,7 +170,7 @@ nightly" (`user/stdpal/README.md:305`).
 
 ### 4.1 What the live surface can serve today
 
-The live ABI is `0..=36` (`docs/syscall-abi.md:10`). The rows below are the
+The live ABI is `0..=39` (`docs/syscall-abi.md:10`). The rows below are the
 subset that a `std` PAL could actually use without a new number, with the gap
 that remains.
 
@@ -185,39 +186,40 @@ that remains.
 | 22-24 | `spawn`/`waitpid`/`kill` | part of `std::process` | `spawn` resolves only the one registered executable `/GIT.ELF` (`kernel/src/userland/spawn.rs:66`, `docs/syscall-abi.md:142-144`); `waitpid` is a bounded poll that returns `-16` `EBUSY` for a live child unless `WNOHANG` is set (`docs/syscall-abi.md:145-146`) |
 | 31-32 | `mmap`/`munmap` | the substrate for a `GlobalAlloc` | one bounded anonymous private mapping per call, 4 KiB-aligned only, and the per-process live-page budget is 64 pages (§6) |
 | 33-36 | `gfx_surface_create`/`map`/`read`/`unmap` | none | the UAL-4b shared pixel surface is a graphics ABI: the kernel owns the frames, the handle is not a file descriptor, and no `std` surface maps onto it |
+| 37-39 | `gfx_window_create`/`present`/`destroy` | none | the UAL-5 compositor window is a graphics ABI: the window id is not a file descriptor, and no `std` surface maps onto it |
 
-Everything else in `0..=36` is console, VGA, log, IPC, key-event, or
-shared-surface traffic with no `std` surface.
+Everything else in `0..=39` is console, VGA, log, IPC, key-event, or
+graphics traffic with no `std` surface.
 
-### 4.2 Proposed numbers (37 and above) — proposed, not live
+### 4.2 Proposed numbers (40 and above) — proposed, not live
 
 These are reservations. **None of them exists in the kernel today**; the live
-surface ends at 36 (`docs/syscall-abi.md:10`). Each would need a kernel
+surface ends at 39 (`docs/syscall-abi.md:10`). Each would need a kernel
 handler, a `userlib` mirror, and a row in `docs/syscall-abi.md` in the same
 change, per the rule already recorded there: "a new number must be added here
 and mirrored in `userlib` in the same change" (`docs/syscall-abi.md:319`).
 
 | # (proposed) | Name | Purpose | `std` surface unlocked | Stage |
 | --- | --- | --- | --- | --- |
-| 37 | `clock_monotonic` | nanoseconds since boot, monotonic | `Instant::now`, `Instant::elapsed` | S1 |
-| 38 | `clock_realtime` | Unix epoch seconds plus nanoseconds | `SystemTime::now`, `UNIX_EPOCH` | S1 |
-| 39 | `clock_sleep` | sleep until a monotonic deadline | `thread::sleep`, `Instant::sleep` | S1 |
-| 40 | `random_bytes` | kernel entropy | `HashMap` seeds, `RandomState` | S1 |
-| 41 | `fs_seek` | move a file descriptor's offset | `File::seek`, `SeekFrom` | S1 |
-| 42 | `fs_truncate` | set a file's length | `File::set_len` | S1 |
-| 43 | `fs_unlink` | remove a file | `fs::remove_file` | S1 |
-| 44 | `fs_rename` | rename a file | `fs::rename` | S1 |
-| 45 | `proc_args` | fetch argc/argv/envp for the calling process | `env::args`, `env::args_os` | S1 |
-| 46 | `mem_map_aligned` | map an anonymous region with an explicit alignment and flags | `GlobalAlloc` alignment, `alloc_zeroed` | S1 |
-| 47 | `thread_create` | create a thread inside the calling process | `thread::spawn` | S2 |
-| 48 | `thread_join` | join and reap a thread | `JoinHandle::join` | S2 |
-| 49 | `thread_exit` | terminate the calling thread | thread teardown | S2 |
-| 50 | `tls_set` | publish the calling thread's FS base | `thread_local!` | S2 |
-| 51 | `futex_wait` | atomic wait on a user word, with an optional timeout | `Mutex`, `Condvar`, `Parker` | S2 |
-| 52 | `futex_wake` | wake N waiters on a user word | `Mutex`, `Condvar`, `Parker` | S2 |
-| 53 | `spawn_path` | spawn an arbitrary ELF path | `Command::spawn` | S3 |
-| 54 | `wait_any` | wait for any child | `Child::wait` | S3 |
-| 55 | `pipe_create` | create an anonymous pipe | `Command` stdio piping | S3 |
+| 40 | `clock_monotonic` | nanoseconds since boot, monotonic | `Instant::now`, `Instant::elapsed` | S1 |
+| 41 | `clock_realtime` | Unix epoch seconds plus nanoseconds | `SystemTime::now`, `UNIX_EPOCH` | S1 |
+| 42 | `clock_sleep` | sleep until a monotonic deadline | `thread::sleep`, `Instant::sleep` | S1 |
+| 43 | `random_bytes` | kernel entropy | `HashMap` seeds, `RandomState` | S1 |
+| 44 | `fs_seek` | move a file descriptor's offset | `File::seek`, `SeekFrom` | S1 |
+| 45 | `fs_truncate` | set a file's length | `File::set_len` | S1 |
+| 46 | `fs_unlink` | remove a file | `fs::remove_file` | S1 |
+| 47 | `fs_rename` | rename a file | `fs::rename` | S1 |
+| 48 | `proc_args` | fetch argc/argv/envp for the calling process | `env::args`, `env::args_os` | S1 |
+| 49 | `mem_map_aligned` | map an anonymous region with an explicit alignment and flags | `GlobalAlloc` alignment, `alloc_zeroed` | S1 |
+| 50 | `thread_create` | create a thread inside the calling process | `thread::spawn` | S2 |
+| 51 | `thread_join` | join and reap a thread | `JoinHandle::join` | S2 |
+| 52 | `thread_exit` | terminate the calling thread | thread teardown | S2 |
+| 53 | `tls_set` | publish the calling thread's FS base | `thread_local!` | S2 |
+| 54 | `futex_wait` | atomic wait on a user word, with an optional timeout | `Mutex`, `Condvar`, `Parker` | S2 |
+| 55 | `futex_wake` | wake N waiters on a user word | `Mutex`, `Condvar`, `Parker` | S2 |
+| 56 | `spawn_path` | spawn an arbitrary ELF path | `Command::spawn` | S3 |
+| 57 | `wait_any` | wait for any child | `Child::wait` | S3 |
+| 58 | `pipe_create` | create an anonymous pipe | `Command` stdio piping | S3 |
 
 Two design notes on this table.
 
@@ -292,14 +294,14 @@ consequences follow, and both are cheap to state and expensive to get wrong:
 
 | Upstream requirement | Site | Reemplazo obligation |
 | --- | --- | --- |
-| `Thread::new(stack, init)` | `sys/thread/unsupported.rs:19-21` returns `UNSUPPORTED_PLATFORM` today | a real thread spawn over the proposed `thread_create` (47) |
-| `Thread::join` | `sys/thread/unsupported.rs:23-26` is a no-op | `thread_join` (48) |
-| `sleep` | `sys/thread/unsupported.rs:44-46` **panics** with `"can't sleep"` | `clock_sleep` (39) |
+| `Thread::new(stack, init)` | `sys/thread/unsupported.rs:19-21` returns `UNSUPPORTED_PLATFORM` today | a real thread spawn over the proposed `thread_create` (50) |
+| `Thread::join` | `sys/thread/unsupported.rs:23-26` is a no-op | `thread_join` (51) |
+| `sleep` | `sys/thread/unsupported.rs:44-46` **panics** with `"can't sleep"` | `clock_sleep` (42) |
 | `yield_now` | `sys/thread/unsupported.rs:36-38` is a no-op | the live `yield` (2) already suffices |
 | `DEFAULT_MIN_STACK_SIZE` | `sys/thread/unsupported.rs:15` is 64 KiB; the Unix arm uses 2 MiB (`sys/thread/unix.rs:33`); Hermit uses 1 MiB (`sys/thread/hermit.rs:15`) | a Reemplazo value that fits the §6 budget |
 | TLS key backend | `sys/thread_local/mod.rs:166-217`, `_ => {}` at `:216` | `sys/thread_local/key/reemplazo` with `Key`, `LazyKey`, `get`, `set` |
 | TLS destructors + guard | `sys/thread_local/mod.rs:67-93`, `:98-157` | destructor list and a thread-exit hook |
-| futex | `sys/sync/futex/mod.rs:38` selects nothing | `futex_wait` (51) / `futex_wake` (52) |
+| futex | `sys/sync/futex/mod.rs:38` selects nothing | `futex_wait` (54) / `futex_wake` (55) |
 | `Parker` | `sys/sync/thread_parking/mod.rs:42-45` selects `unsupported` | reuse `sys/sync/thread_parking/futex.rs` unchanged; it depends only on the generic futex API (`sys/sync/thread_parking/futex.rs:1-16`) |
 
 ### 5.4 The `max-threads` question — RESOLVED: the field is `singlethread`
@@ -465,7 +467,7 @@ live cap, monotone leak)" (the **UAL-2 row** of `docs/roadmap.md`).
    bounded mapping per call and `munmap` frees it; a `std` program reallocates
    constantly, and a bump allocator would exhaust the live-page budget on
    fragmentation alone.
-3. **Do the alignment work in the PAL or via proposed call 46.** `mmap` is
+3. **Do the alignment work in the PAL or via proposed call 49.** `mmap` is
    4 KiB-aligned; `GlobalAlloc` must honour arbitrary alignments.
 4. **Keep the kernel-side inventory exact.** `MAX_USER_PAGES` exists so frames
    "can be freed on exit" (`kernel/src/memory.rs:393-394`); a `std` process
@@ -622,7 +624,7 @@ Land the `std::sys` modules that do not need threads: `sys/alloc/reemplazo`
 9), `sys/stdio/reemplazo`, `sys/time/reemplazo`, `sys/args/reemplazo`,
 `sys/env/reemplazo`, `sys/random/reemplazo`, `sys/fs/reemplazo`,
 `sys/paths/reemplazo`, and `sys/pal/reemplazo` itself. This requires the
-kernel-side calls proposed as 37-46 and the `mmpolicy`/kernel page-cap raise
+kernel-side calls proposed as 40-49 and the `mmpolicy`/kernel page-cap raise
 from §6.3.
 
 Acceptance: a ring-3 binary linked against the patched `std` runs
@@ -637,7 +639,7 @@ Land `sys/thread/reemplazo`, `sys/thread_local/key/reemplazo`,
 `sys/sync/{mutex,condvar,rwlock,once}/reemplazo`, `sys/sync/futex/reemplazo`,
 and a `target_os = "reemplazo"` arm in `sys/sync/thread_parking/mod.rs` that
 reuses the existing futex `Parker` unchanged (clearing errors 3-6 and 10). This
-requires the kernel-side calls proposed as 47-52 and the FS-base change
+requires the kernel-side calls proposed as 50-55 and the FS-base change
 described in §5.2: the scheduler must publish each thread's FS base instead of
 zeroing it (`kernel/src/userland/sched.rs:552`).
 
@@ -652,7 +654,7 @@ Land `sys/process/reemplazo` and `sys/pipe/reemplazo`, generalise the spawn
 path beyond the single registered `/GIT.ELF` image
 (`kernel/src/userland/spawn.rs:66`), and settle the argc/argv/envp startup
 contract that `runtime_entry` needs (§3.3). This requires the kernel-side
-calls proposed as 53-55.
+calls proposed as 56-58.
 
 Acceptance: a ring-3 test that spawns a second `std` binary with arguments
 and an environment, pipes its output, and observes its exit status — asserted
@@ -677,9 +679,9 @@ either closed or explicitly deferred.
 | Stage | Kernel work | Proposed syscall numbers | `std::sys` modules |
 | --- | --- | --- | --- |
 | S0 | none | none | the patch substrate only |
-| S1 | clocks, entropy, fs seek/truncate/unlink/rename, argv/envp, aligned mapping; raise the user page caps | 37-46 | `alloc`, `io/error`, `stdio`, `time`, `args`, `env`, `random`, `fs`, `paths`, `pal` |
-| S2 | thread create/join/exit, TLS base publication, futex wait/wake | 47-52 | `thread`, `thread_local`, `sync/*` |
-| S3 | generalized spawn, wait-any, pipes, startup contract | 53-55 | `process`, `pipe` |
+| S1 | clocks, entropy, fs seek/truncate/unlink/rename, argv/envp, aligned mapping; raise the user page caps | 40-49 | `alloc`, `io/error`, `stdio`, `time`, `args`, `env`, `random`, `fs`, `paths`, `pal` |
+| S2 | thread create/join/exit, TLS base publication, futex wait/wake | 50-55 | `thread`, `thread_local`, `sync/*` |
+| S3 | generalized spawn, wait-any, pipes, startup contract | 56-58 | `process`, `pipe` |
 | S4 | audit-driven | none planned | `net`, `paths`, `os_str`, remainder |
 
 ---
@@ -760,7 +762,7 @@ the live bounds, and assert that the total live pages never exceed the cap and
 that every over-allocation is eventually trimmed. If the accounting closes,
 the risk is bounded.
 
-**Mitigation if confirmed.** Land the proposed `mem_map_aligned` (46) before
+**Mitigation if confirmed.** Land the proposed `mem_map_aligned` (49) before
 the allocator, and make the kernel-side page accounting exact rather than
 approximate.
 
