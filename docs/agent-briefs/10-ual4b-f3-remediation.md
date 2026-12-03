@@ -155,3 +155,118 @@ them. The operator runs `smoke-user` afterwards.
   remediation is Kimi K3.1 Pro, so the reviewer must be GLM-5.3-Flash or
   MiniMax-M3.1-Flash.
 - Then stage A2 (the `std` S0 review fixes) and stage B (UAL-5).
+
+---
+
+# 9. The cross-review verdict, and what it changed
+
+**Reviewer:** MiniMax-M3.1-Flash (did not author the slice). **Verdict:
+PASS-WITH-FIXES — no F1.** The operator's own `smoke-user` lane passes (exit
+0, 41 s, all 35 markers including `USER_SURFACE_OK`, `SCHED_RR_OK`,
+`USER_YIELD_OK`, `USER_FAULT_OK`).
+
+**What the reviewer confirmed as correct:** the only `Exited` publication is
+`sched::publish_exited`, which drains `mm::teardown_pid(pid)` first; the
+handle ABI is exactly as specified and was independently re-verified (the
+largest usable encoding is exactly `i64::MAX`; the first retired generation
+decodes to `None`; a retired slot is **skipped, never re-encoded**, and an
+exhausted registry returns `ENOMEM`); the registry remains the **sole** freer
+of the surface frames (process death clears the PTEs and invalidates them but
+frees nothing); the drain-then-publish order holds at all four call sites;
+every error path refuses loudly (no `unwrap`/`expect`/`?` in the new code).
+
+## 9.1 The two F2 that must be closed
+
+### F2-1 — the guard detects a *spelling*, not the invariant
+
+`xtask/src/exit_guard.rs`'s `publication_sites` keys on the literal text
+`<ident> = State::Exited`. The reviewer proved **six silent bypasses** — in
+each case the guard stayed **green** while a drain-less publication was
+possible:
+
+| bypass | why the current guard misses it |
+|---|---|
+| `let dead = State::Exited; p.state = dead;` | the LHS is not `state` |
+| `const DEAD: State = State::Exited; p.state = DEAD;` | same |
+| `core::mem::replace(&mut p.state, State::Exited);` | same |
+| `core::ptr::write(&mut p.state, State::Exited);` | same |
+| `p.status = State::Exited;` | the field is renamed |
+| `use …::State as S; p.state = S::Exited;` | the variant path is aliased |
+
+**Mandated fix:** key the detector on the **value** (`State::Exited`), not on
+the assignment spelling. Classify every occurrence of the token `Exited` in
+the code-only projection as `VariantDeclaration` (inside the `enum State`
+block, not preceded by `::` — exactly one allowed), `Qualified` (preceded by
+`State::` — a publication candidate unless it is a read), `Aliased`
+(preceded by another `X::` — **reject loudly**) or `Bare` (not preceded by
+`::` and outside the enum block — **reject loudly**). The read-only shapes to
+exclude from the candidate set: a comparison (`==`, `!=`, `<=`, `>=`, `..=`
+immediately before — the tree has two, `sched.rs:445` and `:924`), a match-arm
+pattern, a struct-literal field (`state: State::Exited`), and a `matches!`
+argument. **Exactly one** candidate must survive, inside `publish_exited`, on a
+`.state` field, with `teardown_pid(` before it.
+
+The trade-off is explicit: a benign `let state = State::Exited;` outside the
+helper becomes a **loud** false positive. That is the accepted price of a
+textual guard; the diagnostic must say what to do.
+
+### F2-2 — the guard's scope rests on an unasserted privacy fact
+
+The guard walks only `kernel/src/userland/`. That is sufficient today only
+because no code outside can obtain a `&mut Process` / `&mut State`. The
+reviewer proved it with a **clean-compiling** falsifier — a `pub fn` in
+`sched.rs` returning `&mut State`, plus a publication in
+`kernel/src/main.rs`: the kernel compiles **and** the guard passes. (The
+operator's simpler `pub(crate) fn sched_mut()` is caught by rustc's
+`private_interfaces` lint, not by the guard — so the operator's finding was
+correct in substance but its falsifier was the wrong one.)
+
+**Mandated fix (one line):** walk **`kernel/src`** instead of
+`kernel/src/userland/`. The reviewer verified the whole kernel tree holds
+exactly one `fn publish_exited` and exactly one publication candidate, so the
+guard stays green today and the privacy dependency disappears.
+
+## 9.2 The operator's own two findings, adjudicated
+
+| operator finding | verdict |
+|---|---|
+| the guard does not assert that `sched_mut()` is still private | **Confirmed but upgraded to F2-2** — the guard does miss it, but that spelling is caught by rustc, not by the guard; the reviewer's clean-compiling accessor is the real hole. |
+| `publication_sites` keys on the literal `state = State::Exited`, so a rename silently disables the invariant | **Not reproducible as stated** — a global field *or* variant rename makes the guard fail **loudly** ("found 0 …", exit 101). The real shape of that risk is the indirection holes of F2-1. |
+
+## 9.3 The F3 findings
+
+**Close:** F3-6 (`publish_exited`'s doc comment is wrong — the PCB table is
+dense, so an unknown pid *does* have a slot; publish only when the slot is
+allocated, keep the drain unconditional); F3-7 (the "no helper found" and
+"found 2 helpers" branches have no unit test); F3-4 (the kernel-side
+generation-cap wiring — `saturating_add` in `retire`, the
+`generation_is_usable` filter in `sys_create` — is only *modelled* in the
+tests, never checked); F3-5 (the "disjoint from volume and socket handles"
+claim is one-directional and overstated in both the test comment and
+`docs/syscall-abi.md`); F3-3 (`(handle as u64) <= i64::MAX as u64` restates
+`handle > 0` and adds no coverage); F3-8 (`docs/syscall-abi.md` says the
+generation occupies "bits 32–63"; the **usable** range is bits 32–62).
+**Note:** F3-2 — `handle_constants_have_the_documented_bit_layout` is an **ABI
+pin**, not behavioural coverage (it would pass with
+`surface_handle_encode`/`decode` deleted); keep it, but say so.
+
+## 9.4 The durable fix — recorded, not implemented
+
+A textual guard cannot fully close the indirection hole. The
+**compiler-enforced** version is to move `Process`/`State` into
+`kernel/src/userland/sched.rs`, or to make `Process::state` private to
+`process.rs` with the write path living in `sched.rs` — so the **compiler**,
+not a scan, enforces "the only publication is the drained one". This is a
+**follow-up item**, recorded in the guard's module header; it is not part of
+this stage.
+
+## 9.5 The claim must become honest
+
+Until the durable fix lands, the guard proves a **textual** property: *the
+variant is mentioned exactly once outside read-only contexts, and that mention
+is the drained publication inside `publish_exited`*. It does **not** prove the
+invariant is compiler-enforced. The module header, the doc comments and the
+roadmap must say exactly that and must point at §9.4.
+
+**Status of the fix:** in flight (Kimi K3.1 Pro). MiniMax-M3.1-Flash
+re-reviews it.
