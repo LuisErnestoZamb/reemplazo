@@ -61,10 +61,14 @@ esac
 # The physical destination must stay inside the physical repository: an
 # intermediate symlink (`target` pointing elsewhere) would otherwise make
 # `rm -rf` reach outside the workspace. A final-component symlink is only
-# unlinked, so checking the parent is enough. (Review F3-4.)
+# unlinked, so checking the parent (or nearest existing ancestor) is enough.
+# Resolve without creating anything; only mkdir after the guard. (Review F3-4.)
 REPO_ROOT_REAL=$(CDPATH= cd -P "$REPO_ROOT" && pwd)
-mkdir -p "$SCRIPT_DIR/target/stdpal"
-WORK_PARENT_REAL=$(CDPATH= cd -P "$SCRIPT_DIR/target/stdpal" && pwd)
+WORK_PARENT="$SCRIPT_DIR/target/stdpal"
+while [ ! -d "$WORK_PARENT" ]; do
+    WORK_PARENT=$(dirname "$WORK_PARENT")
+done
+WORK_PARENT_REAL=$(CDPATH= cd -P "$WORK_PARENT" && pwd)
 case "$WORK_PARENT_REAL" in
     "$REPO_ROOT_REAL"/*) ;;
     *)
@@ -73,6 +77,7 @@ case "$WORK_PARENT_REAL" in
         ;;
 esac
 
+mkdir -p "$SCRIPT_DIR/target/stdpal"
 rm -rf "$WORK"
 mkdir -p "$WORK"
 cp -R "$SOURCE_LIBRARY" "$WORK/library"
