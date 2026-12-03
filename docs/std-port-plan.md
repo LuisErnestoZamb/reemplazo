@@ -199,27 +199,36 @@ handler, a `userlib` mirror, and a row in `docs/syscall-abi.md` in the same
 change, per the rule already recorded there: "a new number must be added here
 and mirrored in `userlib` in the same change" (`docs/syscall-abi.md:319`).
 
+> **The numbers below are settled by decision D-15**
+> (`docs/agent-briefs/91-decisions-ledger.md`), which publishes **one**
+> reserved block, **40–60**, with a single canonical table. UAL-6 (the ring-3
+> event service) takes **40** and **41** (`gfx_event_read` / `gfx_wait_event`),
+> so the `std` plan's block shifted **+2** (40–58 → 42–60). This plan's
+> **internal order is unchanged**. A future slice takes its number from the D-15
+> table rather than inventing a block. **The live numbers `0..=39` do not
+> move.**
+
 | # (proposed) | Name | Purpose | `std` surface unlocked | Stage |
 | --- | --- | --- | --- | --- |
-| 40 | `clock_monotonic` | nanoseconds since boot, monotonic | `Instant::now`, `Instant::elapsed` | S1 |
-| 41 | `clock_realtime` | Unix epoch seconds plus nanoseconds | `SystemTime::now`, `UNIX_EPOCH` | S1 |
-| 42 | `clock_sleep` | sleep until a monotonic deadline | `thread::sleep`, `Instant::sleep` | S1 |
-| 43 | `random_bytes` | kernel entropy | `HashMap` seeds, `RandomState` | S1 |
-| 44 | `fs_seek` | move a file descriptor's offset | `File::seek`, `SeekFrom` | S1 |
-| 45 | `fs_truncate` | set a file's length | `File::set_len` | S1 |
-| 46 | `fs_unlink` | remove a file | `fs::remove_file` | S1 |
-| 47 | `fs_rename` | rename a file | `fs::rename` | S1 |
-| 48 | `proc_args` | fetch argc/argv/envp for the calling process | `env::args`, `env::args_os` | S1 |
-| 49 | `mem_map_aligned` | map an anonymous region with an explicit alignment and flags | `GlobalAlloc` alignment, `alloc_zeroed` | S1 |
-| 50 | `thread_create` | create a thread inside the calling process | `thread::spawn` | S2 |
-| 51 | `thread_join` | join and reap a thread | `JoinHandle::join` | S2 |
-| 52 | `thread_exit` | terminate the calling thread | thread teardown | S2 |
-| 53 | `tls_set` | publish the calling thread's FS base | `thread_local!` | S2 |
-| 54 | `futex_wait` | atomic wait on a user word, with an optional timeout | `Mutex`, `Condvar`, `Parker` | S2 |
-| 55 | `futex_wake` | wake N waiters on a user word | `Mutex`, `Condvar`, `Parker` | S2 |
-| 56 | `spawn_path` | spawn an arbitrary ELF path | `Command::spawn` | S3 |
-| 57 | `wait_any` | wait for any child | `Child::wait` | S3 |
-| 58 | `pipe_create` | create an anonymous pipe | `Command` stdio piping | S3 |
+| 42 | `clock_monotonic` | nanoseconds since boot, monotonic | `Instant::now`, `Instant::elapsed` | S1 |
+| 43 | `clock_realtime` | Unix epoch seconds plus nanoseconds | `SystemTime::now`, `UNIX_EPOCH` | S1 |
+| 44 | `clock_sleep` | sleep until a monotonic deadline | `thread::sleep`, `Instant::sleep` | S1 |
+| 45 | `random_bytes` | kernel entropy | `HashMap` seeds, `RandomState` | S1 |
+| 46 | `fs_seek` | move a file descriptor's offset | `File::seek`, `SeekFrom` | S1 |
+| 47 | `fs_truncate` | set a file's length | `File::set_len` | S1 |
+| 48 | `fs_unlink` | remove a file | `fs::remove_file` | S1 |
+| 49 | `fs_rename` | rename a file | `fs::rename` | S1 |
+| 50 | `proc_args` | fetch argc/argv/envp for the calling process | `env::args`, `env::args_os` | S1 |
+| 51 | `mem_map_aligned` | map an anonymous region with an explicit alignment and flags | `GlobalAlloc` alignment, `alloc_zeroed` | S1 |
+| 52 | `thread_create` | create a thread inside the calling process | `thread::spawn` | S2 |
+| 53 | `thread_join` | join and reap a thread | `JoinHandle::join` | S2 |
+| 54 | `thread_exit` | terminate the calling thread | thread teardown | S2 |
+| 55 | `tls_set` | publish the calling thread's FS base | `thread_local!` | S2 |
+| 56 | `futex_wait` | atomic wait on a user word, with an optional timeout | `Mutex`, `Condvar`, `Parker` | S2 |
+| 57 | `futex_wake` | wake N waiters on a user word | `Mutex`, `Condvar`, `Parker` | S2 |
+| 58 | `spawn_path` | spawn an arbitrary ELF path | `Command::spawn` | S3 |
+| 59 | `wait_any` | wait for any child | `Child::wait` | S3 |
+| 60 | `pipe_create` | create an anonymous pipe | `Command` stdio piping | S3 |
 
 Two design notes on this table.
 
@@ -294,14 +303,14 @@ consequences follow, and both are cheap to state and expensive to get wrong:
 
 | Upstream requirement | Site | Reemplazo obligation |
 | --- | --- | --- |
-| `Thread::new(stack, init)` | `sys/thread/unsupported.rs:19-21` returns `UNSUPPORTED_PLATFORM` today | a real thread spawn over the proposed `thread_create` (50) |
-| `Thread::join` | `sys/thread/unsupported.rs:23-26` is a no-op | `thread_join` (51) |
-| `sleep` | `sys/thread/unsupported.rs:44-46` **panics** with `"can't sleep"` | `clock_sleep` (42) |
+| `Thread::new(stack, init)` | `sys/thread/unsupported.rs:19-21` returns `UNSUPPORTED_PLATFORM` today | a real thread spawn over the proposed `thread_create` (52) |
+| `Thread::join` | `sys/thread/unsupported.rs:23-26` is a no-op | `thread_join` (53) |
+| `sleep` | `sys/thread/unsupported.rs:44-46` **panics** with `"can't sleep"` | `clock_sleep` (44) |
 | `yield_now` | `sys/thread/unsupported.rs:36-38` is a no-op | the live `yield` (2) already suffices |
 | `DEFAULT_MIN_STACK_SIZE` | `sys/thread/unsupported.rs:15` is 64 KiB; the Unix arm uses 2 MiB (`sys/thread/unix.rs:33`); Hermit uses 1 MiB (`sys/thread/hermit.rs:15`) | a Reemplazo value that fits the §6 budget |
 | TLS key backend | `sys/thread_local/mod.rs:166-217`, `_ => {}` at `:216` | `sys/thread_local/key/reemplazo` with `Key`, `LazyKey`, `get`, `set` |
 | TLS destructors + guard | `sys/thread_local/mod.rs:67-93`, `:98-157` | destructor list and a thread-exit hook |
-| futex | `sys/sync/futex/mod.rs:38` selects nothing | `futex_wait` (54) / `futex_wake` (55) |
+| futex | `sys/sync/futex/mod.rs:38` selects nothing | `futex_wait` (56) / `futex_wake` (57) |
 | `Parker` | `sys/sync/thread_parking/mod.rs:42-45` selects `unsupported` | reuse `sys/sync/thread_parking/futex.rs` unchanged; it depends only on the generic futex API (`sys/sync/thread_parking/futex.rs:1-16`) |
 
 ### 5.4 The `max-threads` question — RESOLVED: the field is `singlethread`
@@ -458,17 +467,33 @@ live cap, monotone leak)" (the **UAL-2 row** of `docs/roadmap.md`).
 `alloc_zeroed` over the live `mmap`/`munmap` pair
 (`user/stdpal/README.md:306`). Against the §6.2 arithmetic that means:
 
-1. **Raise `MAX_LIVE_PAGES` and `MAX_PAGES_PER_MAPPING` first.** The kernel's
-   own inventory (`kernel/src/memory.rs:394`, 128 pages) is already the looser
-   of the two bounds, so raising `mmpolicy` alone is not sufficient — the
-   kernel inventory must move too, or the process hits `PageLimit`
-   (`kernel/src/memory.rs:413-414`).
-2. **Use a free list, not a bump allocator.** The live `mmap` gives one
-   bounded mapping per call and `munmap` frees it; a `std` program reallocates
-   constantly, and a bump allocator would exhaust the live-page budget on
-   fragmentation alone.
-3. **Do the alignment work in the PAL or via proposed call 49.** `mmap` is
-   4 KiB-aligned; `GlobalAlloc` must honour arbitrary alignments.
+1. **Raise `MAX_LIVE_PAGES` and `MAX_PAGES_PER_MAPPING` first — but they are
+   not the binding bound.** The kernel's own inventory
+   (`kernel/src/memory.rs:394`, 128 pages) counts **only the loader's**
+   tracked pages, because `sys_mmap` maps its pages through
+   `prepare_current_leaf` + `write_entry_phys`, **bypassing**
+   `memory::map_user_page`/`record_page` (see the doc comment at
+   `kernel/src/userland/mm.rs:941-959`); `mmap`'d pages are drained separately
+   by `teardown_pid`. So the loader charge (8 pages for the measured
+   `std`-linked ELF + 4 for the 16 KiB stack = **12**) is far below 128 and
+   the kernel inventory does **not** bind. What *does* bind is
+   `MAX_LIVE_VMAS` (**16**: the loader takes one per `PT_LOAD` plus the
+   stack) and the **cumulative** `MAX_WINDOW_SPAN` (1 MiB — its high-water
+   mark **never moves back**, so it bounds the bytes ever mapped, not the live
+   ones). Both are raised by **D1**.
+2. **One `mmap` per allocation, with no address reuse — which *is* a bump
+   shape.** *(This supersedes the earlier "use a free list" advice in this
+   list: the kernel never reuses addresses, so a free list over recycled
+   address space is not implementable.)* The live `mmap` gives one bounded
+   mapping per call and `munmap` frees it; a `std` program reallocates
+   constantly, so the **real** consequence is that the cumulative window —
+   not fragmentation — is what runs out. A program that allocates and frees
+   in a loop survives roughly `MAX_WINDOW_SPAN / page` cycles and then gets
+   `ENOMEM` → PAL null → `AllocError` → abort.
+3. **Do the alignment work in the PAL or via proposed call 51.** `mmap` is
+   4 KiB-aligned; `GlobalAlloc` must honour arbitrary alignments. (`51` is
+   `mem_map_aligned` under decision **D-15**; it was `49` before the block
+   shifted +2.)
 4. **Keep the kernel-side inventory exact.** `MAX_USER_PAGES` exists so frames
    "can be freed on exit" (`kernel/src/memory.rs:393-394`); a `std` process
    that allocates and exits repeatedly would leak monotonically if the PAL
@@ -762,7 +787,7 @@ the live bounds, and assert that the total live pages never exceed the cap and
 that every over-allocation is eventually trimmed. If the accounting closes,
 the risk is bounded.
 
-**Mitigation if confirmed.** Land the proposed `mem_map_aligned` (49) before
+**Mitigation if confirmed.** Land the proposed `mem_map_aligned` (51) before
 the allocator, and make the kernel-side page accounting exact rather than
 approximate.
 

@@ -5,6 +5,22 @@
 These are the prerequisites for a real GPUI-shaped application: an event
 queue, a clock that can sleep, and threads with real TLS.
 
+**Syscall numbers (settled — D-15, `docs/agent-briefs/91-decisions-ledger.md`).**
+The live ABI is **40 numbers, `0..=39`**; the next free number is **40**. One
+reserved block, **40–60**, is published in D-15 with a single canonical table,
+and each stage below takes its numbers from it:
+
+| Stage | Numbers | Names |
+|---|---|---|
+| **UAL-6** | **40**, **41** | `gfx_event_read`, `gfx_wait_event` |
+| **UAL-7** | **42**, **43**, **44** | `clock_monotonic`, `clock_realtime`, `clock_sleep` |
+| **UAL-8** | **52**, **53**, **54**, **55** (+ **56**, **57**) | `thread_create`, `thread_join`, `thread_exit`, `tls_set` (+ `futex_wait`, `futex_wake`) |
+
+**UAL-7's and UAL-8's numbers are the same numbers the `std` port's plan
+already proposed** — the two tracks must never allocate the same syscall
+twice. The `std` plan's block therefore shifted by **+2** (40–58 → 42–60),
+which is the same kind of move the repository has already made twice.
+
 ## UAL-6 — unified ring-3 input
 
 **Goal:** a kernel-owned event service. Today the polled keyboard/mouse
@@ -16,7 +32,7 @@ application cannot read input without stealing it.
 | # | What lands | Gate |
 |---|---|---|
 | C6.1 | The event service in the kernel: a bounded ring of events (key press/release, mouse move/button), one producer (the existing decoders) and one consumer. The kernel's own consumers become the first subscriber. | The existing `smoke` chain is unchanged; the kernel shell still reads every key exactly once. |
-| C6.2 | `gfx_event_read` / `gfx_wait_event` as new syscalls (37+). `read` is non-blocking and returns "nothing yet"; `wait` blocks the caller until an event arrives (or a timeout expires). | A ring-3 process reads a key the kernel typed through the QEMU monitor; a spurious handle or a bad buffer fails closed with `EFAULT`/`EINVAL`. |
+| C6.2 | `gfx_event_read` (**40**) / `gfx_wait_event` (**41**) as new syscalls. `read` is non-blocking and returns "nothing yet"; `wait` blocks the caller until an event arrives (or a timeout expires). | A ring-3 process reads a key the kernel typed through the QEMU monitor; a spurious handle or a bad buffer fails closed with `EFAULT`/`EINVAL`. |
 | C6.3 | The `desktoptest` lane drives a **click + key** assertion through the queue. | `desktoptest` asserts an input event reached the ring-3 side. |
 
 **Risks:**
@@ -41,7 +57,7 @@ wants to redraw at 30 Hz needs a **sleep**, not a spin.
 
 | # | What lands | Gate |
 |---|---|---|
-| C7.1 | `clock_monotonic` (nanoseconds since boot) and `clock_sleep` (sleep until a monotonic deadline) as new syscalls. | `Instant::now` / `Instant::elapsed` / `thread::sleep` work in a ring-3 test; the ABI guard passes. |
+| C7.1 | `clock_monotonic` (**42**), `clock_realtime` (**43**) and `clock_sleep` (**44**) as new syscalls. | `Instant::now` / `Instant::elapsed` / `thread::sleep` work in a ring-3 test; the ABI guard passes. |
 | C7.2 | The desktop and the shell's ring-3 loops use the sleep instead of spinning. | The guest's idle duty cycle does not regress; `desktoptest` still passes. |
 
 **Risks:**
@@ -62,9 +78,9 @@ prerequisite: a real UI toolkit wants a worker thread and per-thread state.
 
 | # | What lands | Gate |
 |---|---|---|
-| C8.1 | `thread_create` / `thread_join` / `thread_exit` as new syscalls (47–49 in the plan). A thread is a scheduled ring-3 context with its own kernel stack (16 KiB, canaried) inside the same address space. | Two ring-3 threads run and join; a stack overflow is caught, not corrupting the kernel. |
+| C8.1 | `thread_create` (**52**) / `thread_join` (**53**) / `thread_exit` (**54**) as new syscalls (the `std` plan's proposed 50–52, shifted by +2 under D-15). A thread is a scheduled ring-3 context with its own kernel stack (16 KiB, canaried) inside the same address space. | Two ring-3 threads run and join; a stack overflow is caught, not corrupting the kernel. |
 | C8.2 | **FS-base publication.** The scheduler must publish each thread's FS base instead of zeroing it (`kernel/src/userland/sched.rs:552` today). | `thread_local!` resolves to a different value per thread. |
-| C8.3 | `tls_set` (50) and the futex pair (51–52), so `Mutex`/`Condvar`/`Parker` work. | A ring-3 test with a contended `Mutex` and a `Condvar` completes. |
+| C8.3 | `tls_set` (**55**) and the futex pair (**56**–**57**), so `Mutex`/`Condvar`/`Parker` work. | A ring-3 test with a contended `Mutex` and a `Condvar` completes. |
 | C8.4 | **Remove `singlethread` from the target JSON** — the temporary S1 mutation from stage A2, gated on this row (stage A2 records the gate). | The `std` build still reports no new diagnostic, and the thread diagnostics are gone *for the right reason*. |
 
 **Risks:**
@@ -85,7 +101,7 @@ prerequisite: a real UI toolkit wants a worker thread and per-thread state.
   fails.
 - The per-process page budget (64 pages today, raised in stage D1) is shared
   by all the threads of that process.
-- Do not touch the 27-marker boot chain or the 35-marker `smoke-user` chain
+- Do not touch the 27-marker boot chain or the 36-marker `smoke-user` chain
   except by **adding** markers in the documented positions.
 - A cross-model review by a model that did not author each slice is required
   before it is described as verified.

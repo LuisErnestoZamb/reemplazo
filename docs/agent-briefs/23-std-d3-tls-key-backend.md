@@ -189,7 +189,8 @@ The honest implementation is therefore a **process-local, bounded key table**:
 
 **There is no syscall and no kernel round-trip** — the table lives in the
 ring-3 program's own data segment. Do **not** invent a syscall for this: D3
-adds **no syscall number**, and the live ABI stays `0..=36` until B2 lands.
+adds **no syscall number**, and the live ABI (after B2 landed **37–39**) stays
+`0..=39`.
 
 **The table must be bounded.** A `thread_local!` declaration costs one key, so
 the table size is the program's key budget. Size it explicitly (256 slots is a
@@ -417,5 +418,5 @@ nothing else. Plus:
     `thread_local!` needs D4. **A report that claims a working `thread_local!`
     is an F2.**
 13. **Nothing else moved**: the patch must not touch a file outside
-    `sys/thread_local/`, the live ABI must stay `0..=36`, and the repository's
+    `sys/thread_local/`, the live ABI must stay `0..=39`, and the repository's
     own `cargo xtask check` must stay green.
