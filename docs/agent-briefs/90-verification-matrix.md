@@ -22,12 +22,34 @@ unwinding / duplicate `panic_impl` problem). `user/hello` is excluded from
 `default-members`, so `cargo xtask check` does not hit it. **Do not fix it as a
 side effect of another slice**; if a slice must touch it, say so first.
 
+**Known hole (H2) — the ring-3 crates are not in the host gate.** Only
+`user/hello` is a member of the root workspace; `user/shell`, `user/edit`,
+`user/logger`, `user/net`, `user/git`, `user/desktop` and `user/stdhello` are
+**standalone workspaces** with their own `[workspace]` table, and
+`cargo xtask check` compiles **none** of them. A ring-3 compile error is
+therefore invisible to the host gate and surfaces only as a failed boot inside
+the operator's exclusive Docker/QEMU lane. Until brief
+`33-ual5-host-gate-ring3-builds.md` lands, a ring-3 slice **must** build its
+own crate explicitly, with the load-bearing flags:
+
+```sh
+cd user/<crate> && \
+  RUSTFLAGS="-C target-cpu=x86-64 -C relocation-model=static -C code-model=large" \
+  CARGO_TARGET_DIR=/tmp/reemplazo-ring3-target \
+  cargo build --release --target x86_64-unknown-none
+```
+
+The `RUSTFLAGS` are **not** optional: the bare command fails at the link step
+with dozens of `relocation R_X86_64_32S out of range` errors, because each
+crate's `build.rs` adds only `-T user.ld` and the code model is deliberately
+scoped to the xtask cargo invocation (`xtask/src/build.rs:219-222`).
+
 ## The operator's lane matrix (exclusive, one at a time)
 
 | Lane | What it proves | Notes |
 |---|---|---|
 | `cargo xtask smoke` | the 27-marker boot chain, unchanged | no disk → the installer markers are correctly absent |
-| `cargo xtask smoke-user` | the 35-marker chain, including `USER_SURFACE_OK` | the ring-3 userland lane |
+| `cargo xtask smoke-user` | the **36**-marker chain, including `USER_SURFACE_OK` and `USER_WINDOW_OK` | the ring-3 userland lane. The marker vector holds **37** entries; `gfx: ring-3 compositor installed` is a **non-marker** log line. `USER_WINDOW_OK` sits between `USER_SURFACE_OK` and `USER_NET_OK`. |
 | `cargo xtask smoke-install` | the installer: source/target disks, FAT16, GPT, GRUB, the git store, the push verification, the network installer, and the **second boot from the installed target** | the longest lane; the host verifier re-checks `target.img` after QEMU exits |
 | `cargo xtask smoke-git` | the git fetch/store/push path against the in-container mock | |
 | `cargo xtask smoke-ssh` | the two-VM SSH end-to-end, including the **real OpenSSH interop** client | two QEMUs at once |
