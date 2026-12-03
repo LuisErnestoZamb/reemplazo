@@ -238,12 +238,27 @@ to write is compiled by nobody until the operator runs the Docker/QEMU lane** �
 a compile error in it would surface only in the lane, as a failed boot.
 
 **Add these two host-side gates** (measured: the audit timed the `user/net`
-build at **23 s**, exit 0):
+build at **23 s**, exit 0). **The command below is the CORRECTED one — the
+audit's original form does not link** (see the note under it):
 
 ```sh
-cargo build --manifest-path user/net/Cargo.toml --release --target x86_64-unknown-none
+cd user/net && \
+  RUSTFLAGS="-C target-cpu=x86-64 -C relocation-model=static -C code-model=large" \
+  CARGO_TARGET_DIR=/tmp/reemplazo-b3-target \
+  cargo build --release --target x86_64-unknown-none
 cargo fmt --manifest-path user/net/Cargo.toml --all -- --check
 ```
+
+> **The `RUSTFLAGS` are load-bearing.** `user/net/build.rs` adds only
+> `-T user.ld` to the link; the code model is deliberately scoped to the
+> **xtask cargo invocation** (`xtask/src/build.rs:219-222` sets exactly the
+> flags above). Without them the link fails with
+> `relocation R_X86_64_32S out of range: … is not in [-2147483648, 2147483647]`
+> — dozens of them, from `user_net::legacy` and `main`. The operator
+> reproduced this on 2026-12-03: the bare command fails at the link step,
+> the flagged one exits 0. **Do not** "fix" this by changing `user.ld`,
+> `build.rs`, or by setting the code model globally — the flag is
+> deliberately scoped to the one invocation.
 
 Put the **target directory outside the repository** (e.g.
 `CARGO_TARGET_DIR=/tmp/reemplazo-b3-target`) so the build does not pollute the

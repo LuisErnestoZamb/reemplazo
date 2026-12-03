@@ -3,6 +3,13 @@
 **Status:** not started. One slice has landed (the neutral `BootInfo` and the
 boot-owned range reservation); the remainder is below.
 
+**E5 is already shipped and is struck from this stage.** The "local
+production profile" was delivered by **PORT-0**, not by PORT-1 — the
+`production` boot profile runs with no GitHub, no mocks, no disks and no
+slirp, and the guest stops cleanly (`cargo xtask smoke-production` is
+green). PORT-1's boundary work is **E1–E4**. Do not re-implement E5 here,
+and do not count it as PORT-1 work in the roadmap.
+
 **Goal:** the kernel's x86-64 specifics (entry, paging, exceptions, context
 switch, the syscall gate) become a **replaceable boundary** with one
 implementation, so a second architecture (AArch64, stage F in the roadmap's
@@ -28,7 +35,7 @@ can run in parallel with the userland track, but it must not destabilise it.
 | **E2** | Isolate **paging**: the frame allocator's interface, the page-table API, and the identity-map requirements. | `cargo xtask check` green; the memory diagnostics unchanged; `mmpolicy` unaffected. |
 | **E3** | Isolate **exceptions**: the IDT, the fault classification, and the user-fault path (`on_user_fault`) behind an interface that names "fault" rather than "#PF". | `smoke-user` still reaches `USER_FAULT_OK`; the fault proof is unchanged. |
 | **E4** | Isolate **context switching** and the **syscall gate**: the `iretq`-based return path and the `int 0x80` entry behind an interface. | `smoke-user` unchanged; `SYSCALL_OK` and `USER_FAULT_OK` still print. |
-| **E5** | The **local production profile** end to end: PORT-0's `production` boot profile runs with no GitHub, no mocks, no disks, no slirp, and the guest stops cleanly. | `cargo xtask smoke-production` green; the guest is left stopped. |
+| **E5** | ~~The **local production profile** end to end~~ — **struck: already shipped by PORT-0.** `cargo xtask smoke-production` is green (no GitHub, no mocks, no disks, no slirp; the guest stops cleanly). | *(closed by PORT-0 — not PORT-1 work)* |
 
 ## The rules that make this stage safe
 
