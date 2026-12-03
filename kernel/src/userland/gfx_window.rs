@@ -8,7 +8,8 @@
 
 use mmpolicy::{
     MAX_WINDOWS, SurfaceInfo, WINDOW_TITLE_CAP, checked_surface_info, client_frame,
-    client_frame_fits, decode_i32, title_fits, title_is_printable_ascii, window_id_decode,
+    client_frame_avoids_console_band, client_frame_fits, decode_i32, title_fits,
+    title_is_printable_ascii, window_id_decode,
 };
 
 use crate::gfx::compositor::{Client, Compositor, CompositorError, UserSurface};
@@ -180,6 +181,10 @@ fn sys_create(surface: i64, x: u64, y: u64, title: u64, title_len: u64) -> Resul
             framebuffer.info().width,
             framebuffer.info().height,
         ) {
+            return Err(EINVAL);
+        }
+        if !client_frame_avoids_console_band(&geometry, crate::fb::console_band_rows()) {
+            serial_println!("gfx: window intersects the console band");
             return Err(EINVAL);
         }
 

@@ -30,11 +30,11 @@
 //!   index mask, generation bound, and fallible encode/decode arithmetic. A
 //!   valid handle is always a positive `i64`, and an exhausted generation can
 //!   never wrap onto a live handle from an earlier slot lifetime.
-//! - UAL-5's window ids, generation retirement, frame geometry and title fit
-//!   rule are pure policy as well. The compositor owns the windows and pixels;
-//!   this crate pins the arithmetic without requiring a kernel boot. Its signed
-//!   syscall-argument canonicalisation and mapped-surface layout checks live
-//!   here for the same reason.
+//! - UAL-5's window ids, generation retirement, frame geometry, console-band
+//!   partition and title fit rule are pure policy as well. The compositor owns
+//!   the windows and pixels; this crate pins the arithmetic without requiring a
+//!   kernel boot. Its signed syscall-argument canonicalisation and mapped-surface
+//!   layout checks live here for the same reason.
 //!
 //! # Design notes
 //!
@@ -317,6 +317,51 @@ pub const fn client_frame_fits(
         && bottom >= 0
         && (right as u64) <= framebuffer_width as u64
         && (bottom as u64) <= framebuffer_height as u64
+}
+
+/// The text mirror's integer glyph scale for this framebuffer geometry.
+///
+/// This is exactly `min(width / 640, height / 400)`, clamped to the mirror's
+/// supported scale range of one through two.
+pub fn text_scale(framebuffer_width: usize, framebuffer_height: usize) -> usize {
+    (framebuffer_width / 640)
+        .min(framebuffer_height / 400)
+        .clamp(1, 2)
+}
+
+/// Pixel rows owned by the mirrored text console, counted from the panel's top.
+///
+/// The band is the half-open range `0..console_rows * 8 * scale`, clipped to
+/// the visible screen height. An overflowing console geometry returns `None`:
+/// callers must not substitute a wrapped band and guess which rows are safe.
+pub fn console_band_rows(
+    framebuffer_width: usize,
+    framebuffer_height: usize,
+    console_rows: usize,
+) -> Option<usize> {
+    let scale = text_scale(framebuffer_width, framebuffer_height);
+    let text_rows = console_rows.checked_mul(8)?;
+    let pixel_rows = text_rows.checked_mul(scale)?;
+    Some(pixel_rows.min(framebuffer_height))
+}
+
+/// Is a window's complete outer frame below the mirrored console's band?
+///
+/// Console ownership is the half-open pixel-row range `0..band_rows`, so a
+/// frame whose top is exactly `band_rows` is adjacent and safe; `band_rows - 1`
+/// still intersects. A negative origin or unavailable band geometry fails
+/// closed. Because the frame's height is unsigned and its top is non-negative,
+/// proving its top edge below the band proves the whole frame below it without
+/// performing fallible edge arithmetic.
+pub const fn client_frame_avoids_console_band(
+    geometry: &ClientFrame,
+    band_rows: Option<usize>,
+) -> bool {
+    let Some(band_rows) = band_rows else {
+        return false;
+    };
+    let top = geometry.frame.y;
+    top >= 0 && (top as u64) >= band_rows as u64
 }
 
 /// Can a title of `title_len` bytes be drawn without leaving the title bar?

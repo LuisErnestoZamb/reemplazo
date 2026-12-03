@@ -854,15 +854,18 @@ impl Compositor {
         Ok(())
     }
 
-    /// Copy each visible row, never stride padding, through the framebuffer's
-    /// own byte-pitch-aware API. This is a bounded full-frame flush.
+    /// Copy each visible row owned by the compositor, never stride padding,
+    /// through the framebuffer's own byte-pitch-aware API. A live text mirror
+    /// retains its top band; with no band (including the WM lane) this remains
+    /// the original bounded full-frame flush.
     pub fn flush_full(&mut self) -> Result<(), CompositorError> {
         // This guard belongs at the commit point, not only in `present`: the WM
         // event loop also calls render + flush directly and must fail closed.
         if self.user_blit_failed {
             return Err(CompositorError::UserBlitFailed);
         }
-        for y in 0..self.surface.height() {
+        let first_row = crate::fb::console_band_rows().unwrap_or(0);
+        for y in first_row..self.surface.height() {
             let row = self
                 .surface
                 .row(y)

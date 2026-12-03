@@ -10,10 +10,11 @@ use mmpolicy::{
     MAX_SURFACE_PAGES_PER_PROCESS, MAX_WINDOW_GENERATION, MAX_WINDOW_SPAN, MAX_WINDOWS,
     MappingRequest, PAGE_SIZE, Region, RegionKind, SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG,
     SurfaceInfo, UnmapRequest, VmaSet, WINDOW_GENERATION_EXHAUSTED, WINDOW_TITLE_CAP, WindowRect,
-    checked_mapping_end, checked_surface_info, client_frame, client_frame_fits, decode_i32,
-    mapping_len, mapping_window, ranges_overlap, retire_window_generation, surface_handle_decode,
-    surface_handle_encode, surface_handle_generation_is_usable, title_fits,
-    title_is_printable_ascii, window_generation_is_usable, window_id_decode, window_id_encode,
+    checked_mapping_end, checked_surface_info, client_frame, client_frame_avoids_console_band,
+    client_frame_fits, console_band_rows, decode_i32, mapping_len, mapping_window, ranges_overlap,
+    retire_window_generation, surface_handle_decode, surface_handle_encode,
+    surface_handle_generation_is_usable, text_scale, title_fits, title_is_printable_ascii,
+    window_generation_is_usable, window_id_decode, window_id_encode,
 };
 
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -1243,6 +1244,80 @@ fn client_frame_derivation_matches_the_compositor_and_fit_boundaries() {
     assert_eq!(client_frame(i32::MAX, 0, 76, 34), None);
     assert_eq!(client_frame(0, 0, u64::MAX, 34), None);
     assert_eq!(client_frame(0, 0, u32::MAX as u64, 34), None);
+}
+
+#[test]
+fn console_text_scale_matches_the_mirror_at_real_and_boundary_geometries() {
+    assert_eq!(text_scale(1280, 800), 2, "1280x800 uses 16x16 cells");
+    assert_eq!(text_scale(1024, 768), 1, "1024x768 uses 8x8 cells");
+    assert_eq!(
+        text_scale(1280, 768),
+        1,
+        "the smaller width/height quotient selects the scale"
+    );
+    assert_eq!(text_scale(2560, 1600), 2, "the scale is capped at two");
+    assert_eq!(
+        text_scale(320, 200),
+        1,
+        "small modes still use the mirror's minimum scale of one"
+    );
+}
+
+#[test]
+fn console_band_matches_real_geometries_and_is_clamped_to_the_screen() {
+    assert_eq!(console_band_rows(1280, 800, 25), Some(400));
+    assert_eq!(console_band_rows(1024, 768, 25), Some(200));
+    assert_eq!(
+        console_band_rows(1024, 100, 25),
+        Some(100),
+        "a console taller than the panel owns only visible pixel rows"
+    );
+}
+
+#[test]
+fn console_band_refuses_each_multiplication_overflow_independently() {
+    // The scale-one mode isolates the first clause: wrapping yields zero (and
+    // a saturating mutation would yield the clamped screen height), rather
+    // than letting the second multiplication refuse the hostile input first.
+    let first_product_overflows = (usize::MAX / 8) + 1;
+    assert_eq!(
+        console_band_rows(1024, 768, first_product_overflows),
+        None,
+        "console_rows * 8 must not wrap"
+    );
+
+    // This value survives the first multiplication but overflows when the
+    // 1280x800 mode's scale of two is applied.
+    let second_product_overflows = usize::MAX / 8;
+    assert_eq!(
+        console_band_rows(1280, 800, second_product_overflows),
+        None,
+        "console_rows * 8 * scale must not wrap"
+    );
+}
+
+#[test]
+fn client_frame_band_rule_is_half_open_and_fail_closed() {
+    let below = client_frame(0, 400, 76, 34).expect("valid frame below the band");
+    assert!(client_frame_avoids_console_band(&below, Some(400)));
+    let strictly_below = client_frame(0, 401, 76, 34).expect("valid frame past the band");
+    assert!(client_frame_avoids_console_band(&strictly_below, Some(400)));
+    let empty_band = client_frame(0, 0, 76, 34).expect("valid frame beside an empty band");
+    assert!(client_frame_avoids_console_band(&empty_band, Some(0)));
+
+    let intersecting = client_frame(0, 399, 76, 34).expect("valid intersecting frame");
+    assert!(!client_frame_avoids_console_band(&intersecting, Some(400)));
+    assert!(
+        !client_frame_avoids_console_band(&below, None),
+        "unknown band geometry cannot prove the frame safe"
+    );
+
+    let mut negative = below;
+    negative.frame.y = -1;
+    assert!(
+        !client_frame_avoids_console_band(&negative, Some(0)),
+        "a negative origin must not wrap into a large unsigned row"
+    );
 }
 
 #[test]
