@@ -50,9 +50,9 @@ index 0000000000000000000000000000000000000000..e21165ca169bb6e678fc640d90e363f7
 +
 +/// Derive HashMap seeds from a stack address and a monotonic counter.
 +///
-+/// These keys are not cryptographically secure and are not unpredictable
-+/// across boots. Their only purpose is to blunt hash-flooding by varying the
-+/// hash seed; `HashMap`'s `RandomState` uses them as a seed, not as a secret.
++/// These keys are not cryptographically secure: fixed user stack, no ASLR,
++/// and a counter starting at 0 make them constant/predictable across boots,
++/// not a secret. They exist only to blunt hash-flooding within one boot.
 +/// No allocation is attempted, so the S0 null-returning allocator is irrelevant.
 +pub fn hashmap_random_keys() -> (u64, u64) {
 +    let stack = 0u8;

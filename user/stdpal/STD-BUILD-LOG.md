@@ -6,6 +6,49 @@ release, `panic_abort`, and `compiler-builtins-mem` options. The BEFORE target
 JSON had no `singlethread` field; the AFTER target adds only
 `"singlethread": true`, as established by `probe-max-threads.sh`.
 
+## Hash methods (every digest quoted below is re-derivable)
+
+A single ELF's SHA-256 is produced by:
+
+```sh
+BIN=target/stdpal/d3b-std-linked-target/x86_64-reemplazo-user/release/examples/std-linked
+shasum -a 256 "$BIN"
+```
+
+Every generated-tree and installed-toolchain digest below uses this exact
+command, with `ROOT` set to the tree's `library/` directory. It hashes regular
+files only, in sorted relative-path order, with explicit path and content
+lengths; it never follows symlinks or hashes the absolute build root:
+
+```sh
+ROOT=target/stdpal/rust-src/library  # or the installed library/ path
+python3 - "$ROOT" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+files = sorted(
+    (p for p in root.rglob("*") if p.is_file() and not p.is_symlink()),
+    key=lambda p: p.relative_to(root).as_posix(),
+)
+digest = hashlib.sha256()
+for path in files:
+    relative = path.relative_to(root).as_posix().encode("utf-8")
+    data = path.read_bytes()
+    digest.update(len(relative).to_bytes(8, "big"))
+    digest.update(relative)
+    digest.update(len(data).to_bytes(8, "big"))
+    digest.update(data)
+print(f"{digest.hexdigest()} files={len(files)}")
+PY
+```
+
+Earlier drafts quoted tree and transient-canary hashes without this command.
+Those under-specified values are replaced below by either this reproducible
+method or a file count plus a byte-for-byte comparison; no canary digest is
+quoted without its content and command.
+
 ## BEFORE: installed, unmodified `rust-src`
 
 Run from `user/stdpal/`:
@@ -278,13 +321,12 @@ explicit `x86_64-apple-darwin` host target:
   257th: exit **0**, one test passed.
 
 The target preparer ran twice after D3 with exit **0** both times. The generated
-library hash was identical both times:
-`96760dbdb8ebb2e869aba5b7dafe47c149a6eaeafc2f74a34b703036438aef54`
-(3,787 files). The installed toolchain library hash stayed
-`e5dfd30007114e0f384a05d4c807c2ce46870abbc6f11bf52f2b524dedf05d82`
-(3,784 files) before and after, and the external one-file canary hash stayed
-`f53fcfdeefc393326e1fde750f80c9898cc568d1129cdfc54ab205ebd694a32a`.
-For `0003`, applied after `0001` and `0002`, the forward check exited **0**,
+library tree contained **3,787 files** and compared identical both times; the
+old under-specified digest is not retained. The installed toolchain library
+contained **3,784 files** before and after and compared byte-identical. The
+external canary contained **one file** and likewise compared byte-identical;
+no transient-canary digest is quoted. For `0003`, applied after `0001` and
+`0002`, the forward check exited **0**,
 application exited **0**, the required repeated forward check exited **1**, and
 reverse identity exited **0**. The live-tree `cargo xtask check` exited **0**.
 
@@ -361,15 +403,19 @@ error-handling shortcut.
 
 The security-posture wording in the module is quoted verbatim:
 
-> These keys are not cryptographically secure and are not unpredictable
-> across boots. Their only purpose is to blunt hash-flooding by varying the
-> hash seed; `HashMap`'s `RandomState` uses them as a seed, not as a secret.
+> These keys are not cryptographically secure: fixed user stack, no ASLR,
+> and a counter starting at 0 make them constant/predictable across boots,
+> not a secret. They exist only to blunt hash-flooding within one boot.
 
-The keys use no `Box`, `Vec`, `String`, allocator, or syscall. XOR with one
-stack address preserves the difference between consecutive counter values, so
-`k1 != k2`; the atomic counter makes successive pairs differ. This is only a
-hash-seed staging measure, not cryptographic randomness or a defense against
-an attacker who can predict the seed.
+For a given call sequence, the keys repeat across boots on this target: the
+user stack is fixed at `USER_END - USER_STACK_SIZE`
+(`kernel/src/memory.rs:385-387`, `kernel/src/userland/spawn.rs:69-72`), there
+is no ASLR, and the counter starts at 0. They are not a secret and are not a
+defence against an attacker. The keys use no `Box`, `Vec`, `String`, allocator,
+or syscall. XOR with one stack address preserves the difference between
+consecutive counter values, so `k1 != k2`; the atomic counter makes successive
+pairs differ within one boot. This is only a hash-seed staging measure, not
+cryptographic randomness.
 
 The AFTER build used:
 
@@ -431,9 +477,10 @@ is:
 target/stdpal/d3b-std-linked-target/x86_64-reemplazo-user/release/examples/std-linked
 ```
 
-It is **46,232 bytes**, SHA-256
-`a82d82ad4ec92c23f78b51911815bacbccfc80288625d6f9151a3fbd62574d05`.
-It is ELF64 little-endian `ET_EXEC`, `EM_X86_64`, entry `0x8000001de0` (the
+It is **46,232 bytes**. `shasum -a 256 "$BIN"` reported SHA-256
+`a82d82ad4ec92c23f78b51911815bacbccfc80288625d6f9151a3fbd62574d05`
+for this particular build root. It is ELF64 little-endian `ET_EXEC`,
+`EM_X86_64`, entry `0x8000001de0` (the
 `main` symbol), with three `PT_LOAD`s plus `PT_GNU_RELRO` and `PT_GNU_STACK`. Page-rounded extents
 (end exclusive) are:
 | Flags | File/memory bytes | Page-rounded virtual extent | Pages |
@@ -454,38 +501,96 @@ BIN=target/stdpal/d3b-std-linked-target/x86_64-reemplazo-user/release/examples/s
 "$LLVM_BIN/llvm-objdump" \
   -d --no-show-raw-insn --x86-asm-syntax=intel "$BIN" \
   > target/stdpal/d3b-evidence/std-linked.disasm
-python3 scan_isa.py target/stdpal/d3b-evidence/std-linked.disasm
+./target-cfg.sh target/stdpal/d3b-evidence/target-cfg.txt
+python3 scan_isa.py \
+  target/stdpal/d3b-evidence/std-linked.disasm \
+  target/stdpal/d3b-evidence/target-cfg.txt
 ```
 
-The scanner exited **0**:
+`target-cfg.sh` uses the pinned nightly explicitly because the repository
+root's `1.98.1` stable toolchain cannot run `-Zunstable-options`. Its exact
+underlying command, also usable directly, is:
+
+```sh
+rustc +nightly-2026-11-20 -Zunstable-options --print cfg \
+  --target targets/x86_64-reemplazo-user.json \
+  -C target-cpu=x86-64 > target/stdpal/d3b-evidence/target-cfg.txt
+```
+
+The helper exited **0** and produced exactly `target_feature="fxsr"`, `"sse"`,
+`"sse2"`, and `"x87"` — no BMI, LZCNT, AVX, SSE4, AES, PCLMUL, SHA, or RDRAND
+feature. `llvm-objdump` exited **0**, and the two-argument scanner exited **0**:
 
 ```text
-ISA_SCAN_OK instructions=4928 unique_mnemonics=87 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0
+ISA_SCAN_OK instructions=4906 unique_mnemonics=86 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0 forbidden_other=0 rep_bsf_bsr_aliases=9 forbidden_target_features=0 cfg_target_features=4
 ```
 
-### The operator's independent reproduction, and what the SHA-256 does *not* pin
+The nine reported labels are the operator-measured `rep bsf` aliases: `F3 0F
+BC`/`F3 0F BD` has both a pre-BMI BSF/BSR-with-REP reading and a BMI/LZCNT
+reading. The alias is accepted **only** because the mandatory cfg gate proves
+the baseline target features; every one of the nine sites is also guarded by a
+zero-check branch. This does not renegotiate the v1 ceiling. A `haswell` cfg,
+any `bmi1`/`bmi2`/`lzcnt` feature, an unknown feature, or a missing/malformed
+cfg fails closed. The old scanner's 4,928 count included 22 standalone `lock`
+prefix lines emitted by LLVM; the new 4,906 count excludes prefixes while
+scanning every following real mnemonic.
 
-The operator reproduced the whole gate from the repository's own script and the
-repository's own patch, in an isolated archive copy of the committed state plus
-exactly this change (the copy was made its own git checkout, because
-`prepare-sysroot.sh` refuses to run outside one):
+The committed fixture suite ran with:
+
+```sh
+python3 -m unittest discover -s user/stdpal/tests -v
+```
+
+Exit **0**, **17 tests**. It includes the combined `tzcnt` + `bmi1` refusal,
+the exact Rust/Python `FORBIDDEN_OTHER` set comparison, operand-size forms,
+raw-byte/prefix parsing, and every mandatory-cfg failure mode.
+
+### Independent reproduction, negative controls, and what SHA-256 does *not* pin
+
+The original operator reproduction used an isolated archive copy made into its
+own git checkout. This F2 fix repeated the whole gate in a separate physical
+`git clone`, overlaid only the scanner/test/helper/patch changes, and kept
+`user/stdpal/target/` physical (not a symlink). The live tree was never used as
+a build destination:
 
 | Step | Exit | Result |
 | --- | ---: | --- |
 | `prepare-sysroot.sh` | **0** | the four-patch series applied |
 | patched-`std` build | **0** | **0** primary diagnostics, **0** warnings |
 | `std`-linked example build + link | **0** | **0** errors, **0** warnings |
-| `llvm-objdump` | **0** | |
-| `scan_isa.py` | **0** | `ISA_SCAN_OK instructions=4928 unique_mnemonics=87 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0` |
+| `llvm-objdump` | **0** | the real linked artifact disassembled |
+| `target-cfg.sh` | **0** | exactly four baseline features |
+| two-argument `scan_isa.py` | **0** | `ISA_SCAN_OK instructions=4906 unique_mnemonics=86 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0 forbidden_other=0 rep_bsf_bsr_aliases=9 forbidden_target_features=0 cfg_target_features=4` |
+| `python3 -m unittest discover -s tests -v` | **0** | **17 tests** |
 
-The operator's artifact is also **46,232 bytes**, with the **same** three
-`PT_LOAD` extents (5 + 1 + 2 = **8** pages, 4 KiB alignment) and the **same**
-instruction count and mnemonic set. Its SHA-256 is
-`492d8fa966e9f6e27ea13f4565a5142c670f29aade910ba941f65388edaebb72` — **not**
-the author's `a82d82ad…`.
+The required negative controls were then run against that same artifact:
 
-**The artifact is not bit-reproducible across build roots, and the difference
-is fully accounted for.** Comparing the two binaries byte for byte:
+| Control | Exit | Output line |
+| --- | ---: | --- |
+| baseline cfg + `target_feature="bmi1"` | **1** | `ISA_SCAN_FAIL forbidden_mnemonics=0 forbidden_target_features=1 instructions=4906` |
+| empty disassembly + valid baseline cfg | **1** | `ISA_SCAN_FAIL forbidden_mnemonics=0 forbidden_target_features=0 instructions=0` |
+| real `-C target-cpu=haswell` cfg (cfg generation itself exited **0**) | **1** | `ISA_SCAN_FAIL forbidden_mnemonics=0 forbidden_target_features=11 instructions=4906` |
+| **pre-fix** scanner on the real artifact | **0 — false PASS** | `ISA_SCAN_OK instructions=4928 unique_mnemonics=87 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0` |
+| **pre-fix** scanner on the empty disassembly | **0 — false PASS** | `ISA_SCAN_OK instructions=0 unique_mnemonics=0 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0` |
+
+The `bmi1` control also printed `FORBIDDEN target_feature: bmi1 (cfg line=39)`;
+the `haswell` control printed eleven forbidden features, including `bmi1`,
+`bmi2`, and `lzcnt`. Thus the alias cannot bypass the cfg gate, and the old
+false-PASS hole is reproduced rather than inferred.
+
+The original operator artifact was also **46,232 bytes**, with the same three
+`PT_LOAD` extents (5 + 1 + 2 = **8** pages, 4 KiB alignment) and old-scanner
+instruction count. `shasum -a 256 "$BIN"` gave it SHA-256
+`492d8fa966e9f6e27ea13f4565a5142c670f29aade910ba941f65388edaebb72` — not the
+author's `a82d82ad…`. The corrected-scanner scratch artifact is a third
+identity: **46,232 bytes**, the same 8-page extents and v1 verdict, but SHA-256
+`94ce9b0b0ababc6b60dec97e37c01c7bbfb52e01f8a8307c4a5cf80bbb2ff6ca`.
+Three distinct full-file hashes have therefore been observed for the same
+source; none is a page-cap input.
+
+**The artifact is not bit-reproducible across build roots.** For the original
+two binaries, the difference was fully accounted for by comparing them byte for
+byte:
 
 | Section | Differing bytes |
 | --- | ---: |
@@ -504,8 +609,8 @@ executable code is identical.**
 **What this means for the next slice:** D1 must size its page-cap raise from
 the **page-rounded `PT_LOAD` extents** (8 pages) and from the ISA scan — both
 of which **are** reproducible — and must **not** treat a SHA-256 of the linked
-`std` artifact as a reproducible identity. The hash is recorded above as the
-identity of *that one build*, not as a property of the port.
+`std` artifact as a reproducible identity. Each hash above identifies only its
+own build root, never a property of the port or an input to D1.
 
 ### D3b patch, preparer, and host verification facts
 
@@ -517,19 +622,20 @@ byte-identical after `0004`: `sys/alloc/{mod,reemplazo}.rs`,
 `sys/io/error/{mod,reemplazo}.rs`, `sys/thread_local/mod.rs`, and
 `sys/thread_local/key/reemplazo.rs`.
 
-The preparer exited **0** twice. Recursive SHA-256 hashes over sorted relative
-paths, file lengths, and file contents were identical:
+The preparer exited **0** twice. Running the exact tree-hash command at the
+top of this log before and after the second preparation produced the identical
+result:
 
 ```text
-e5dfd5450636025e430467ee9aacef2e6010d1da24119668bea1719fc6ad9e22 files=3788
+7be57ad7477207c2fd8e5a11edcd18957589897e05d556c1602d1b9b85db758d files=3788
 ```
 
-The installed toolchain library hash was
-`2a0deaf50fb71878e7721a2ec8e8be9f2522293b512e5be4562dbd672fdde4fc`
-(3,784 files) both before and after. The external one-file canary directory
-hash was `f45153ffe750b759898fd0fc79f6a346f21e5203ddcf3f0856cc51a70082c43b`
-before and after. Thus the preparer was idempotent and neither the installed
-toolchain nor the external directory changed.
+The same command on the installed toolchain library produced
+`2a0deaf50fb71878e7721a2ec8e8be9f2522293b512e5be4562dbd672fdde4fc files=3784`
+both before and after. The external canary contained **one file** and compared
+byte-identical before and after; its former under-specified digest is removed.
+Thus the preparer was idempotent and neither the installed toolchain nor the
+external directory changed.
 
 A host-only harness compiled the exact generated `reemplazo.rs` with
 `rustc --test -D warnings` and exited **0**: two tests passed, covering 129

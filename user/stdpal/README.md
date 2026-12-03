@@ -188,10 +188,22 @@ BIN=target/x86_64-reemplazo-user/release/stdpal
 "$LLVM_BIN/llvm-objdump" \
   -d --no-show-raw-insn --x86-asm-syntax=intel "$BIN" \
   > target/stdpal.disasm
-python3 scan_isa.py target/stdpal.disasm
+./target-cfg.sh target/stdpal/target-cfg.txt
+python3 scan_isa.py target/stdpal.disasm target/stdpal/target-cfg.txt
 ```
 
-`llvm-readobj`, `llvm-objdump`, and the scanner each exited 0. The verified ELF
+`target-cfg.sh` runs exactly this command with the pinned nightly (the root
+`1.98.1` stable toolchain cannot use `-Zunstable-options`):
+
+```sh
+rustc +nightly-2026-11-20 -Zunstable-options --print cfg \
+  --target targets/x86_64-reemplazo-user.json \
+  -C target-cpu=x86-64 > target/stdpal/target-cfg.txt
+```
+
+The helper writes through a temporary file and atomically renames it, so a failed
+rustc invocation cannot leave a partial cfg that looks usable. `llvm-readobj`,
+`llvm-objdump`, the cfg helper, and the scanner each exited 0. The verified ELF
 facts are:
 
 - ELF64, little-endian, `EM_X86_64`, type `ET_EXEC` (`0x2`).
@@ -221,18 +233,33 @@ facts are:
 The final scan output was:
 
 ```text
-ISA_SCAN_OK instructions=1756 unique_mnemonics=68 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0
+ISA_SCAN_OK instructions=1753 unique_mnemonics=67 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0 forbidden_other=0 rep_bsf_bsr_aliases=0 forbidden_target_features=0 cfg_target_features=4
 ```
 
 `scan_isa.py` parses actual Intel-syntax instruction mnemonics rather than
 searching for the strings `avx*`/`sse4*` (real AVX mnemonics normally begin
-with `v`). It rejects AVX/AVX-512 `v*` and opmask instructions, a specific
-SSE4/SSE4a/POPCNT list, and—more strictly—SSE3/SSSE3. It deliberately does not
-misclassify baseline SSE2 `pcmpgtb`, `pcmpeqd`, or `pinsrw` as SSE4. This scan
-covers every instruction in the final linked executable's disassembly. Future
-features can pull different generic code into the image, so the scan must be
-rerun for every new artifact; it is not a blanket proof about all unused rlib
-code.
+with `v`). It rejects AVX/AVX-512 `v*` and opmask instructions, the specific
+SSE4/SSE4a/POPCNT and stricter SSE3/SSSE3 lists, and `FORBIDDEN_OTHER`, copied
+from its source of truth in `xtask/src/stdhello_test.rs`. It deliberately does
+not misclassify baseline SSE2 `pcmpgtb`, `pcmpeqd`, or `pinsrw` as SSE4. A
+machine-checkable unittest keeps the Python and Rust `FORBIDDEN_OTHER` sets
+identical. Empty or unreadable disassemblies fail closed.
+
+The second argument is mandatory. The scanner accepts only the baseline
+`target_feature` names `fxsr`, `mmx`, `sse`, `sse2`, and `x87`; the pinned target
+currently prints exactly `fxsr`, `sse`, `sse2`, and `x87`. A missing, empty, or
+malformed cfg, a non-x86-64 cfg, or any other feature (including `bmi1`,
+`bmi2`, and `lzcnt`) is fatal. This gate is what permits the narrowly scoped
+`tzcnt`/`lzcnt` disassembler-alias policy described in §9; it is not a general
+waiver for BMI instructions.
+
+This scan covers every real instruction mnemonic in the final linked
+executable's disassembly. LLVM prints some `lock` prefixes on standalone
+address lines; those prefixes are not counted as instructions, while the
+following line's real mnemonic is still scanned. Future features can pull
+different generic code into the image, so both the cfg and the disassembly scan
+must be rerun for every new artifact; this is not a blanket proof about all
+unused rlib code.
 
 The scanner was also negative-tested so the `ISA_SCAN_OK` above cannot be
 vacuous: a synthetic disassembly containing `popcnt`, `pcmpestrm`, `vmovdqa`,
@@ -243,7 +270,7 @@ FORBIDDEN SSE3/SSSE3: palignr (count=1, first disassembly line=4)
 FORBIDDEN SSE4/POPCNT: pcmpestrm (count=1, first disassembly line=3)
 FORBIDDEN SSE4/POPCNT: popcnt (count=1, first disassembly line=1)
 FORBIDDEN AVX/AVX512: vmovdqa (count=1, first disassembly line=2)
-ISA_SCAN_FAIL forbidden_mnemonics=4
+ISA_SCAN_FAIL forbidden_mnemonics=4 forbidden_target_features=0 instructions=6
 ```
 
 Scoped quality checks also pass:
@@ -374,9 +401,10 @@ reserve`/`finish_grow`, `handle_alloc_error`, `core::fmt::write`,
 `Formatter::pad_integral`, `core::panicking::panic_nounwind_fmt`, and
 compiler-builtins `memcpy` (via `compiler-builtins-mem`).
 
-Re-run ISA scan: `ISA_SCAN_OK instructions=1756 unique_mnemonics=68
-sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0` (exit 0), plus the negative test
-above (exit 1).
+Re-run ISA scan with the mandatory cfg: `ISA_SCAN_OK instructions=1753
+unique_mnemonics=67 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0 forbidden_other=0
+rep_bsf_bsr_aliases=0 forbidden_target_features=0 cfg_target_features=4`
+(exit 0), plus the negative test above (exit 1).
 
 Re-run the upstream std probe (section 5): exit 101 again, same 11 errors
 (2 × `cfg_select` at `sys/alloc/mod.rs:66:1` and `sys/io/error/mod.rs:1:1`,
@@ -388,11 +416,11 @@ through to `_ => { mod unsupported; pub use self::unsupported::*; }`, so a
 `std::sys::pal::reemplazo` module must be added to the std sources
 themselves.
 
-Housekeeping re-checked: `user/stdpal/__pycache__/` deleted;
-`git check-ignore` proves `.gitignore` matches both `user/stdpal/target` and
-`user/stdpal/__pycache__` (`.gitignore:1:/target/`,
-`.gitignore:2:/__pycache__/`), and the root `Cargo.toml`/`Cargo.lock` contain
-no `stdpal` member.
+Housekeeping re-checked: stray `__pycache__/` directories are removed or
+ignored by `.gitignore`'s `__pycache__/` line; `git status --short
+--untracked-files=all` shows no cache entry. `user/stdpal/target` remains
+ignored by `user/*/target`, and the root `Cargo.toml`/`Cargo.lock` contain no
+`stdpal` member.
 
 ## Proven vs not proven
 
@@ -590,11 +618,15 @@ preserves the difference between consecutive counter values, so each returned
 pair has distinct keys and successive calls return different pairs. The
 security posture is deliberately limited and quoted verbatim from the backend:
 
-> These keys are not cryptographically secure and are not unpredictable
-> across boots. Their only purpose is to blunt hash-flooding by varying the
-> hash seed; `HashMap`'s `RandomState` uses them as a seed, not as a secret.
+> These keys are not cryptographically secure: fixed user stack, no ASLR,
+> and a counter starting at 0 make them constant/predictable across boots,
+> not a secret. They exist only to blunt hash-flooding within one boot.
 
-They are not a secret or a defense against an attacker who can predict them.
+For a given call sequence, the keys repeat across boots on this target: the
+user stack is fixed at `USER_END - USER_STACK_SIZE`
+(`kernel/src/memory.rs:385-387`, `kernel/src/userland/spawn.rs:69-72`), there
+is no ASLR, and the counter starts at 0. They are not a secret and are not a
+defence against an attacker.
 
 ### Diagnostic gate
 
@@ -645,31 +677,83 @@ Its three page-rounded `PT_LOAD` extents are five `R-X` pages at
 `0x8000007000..0x8000009000`: **8 pages total**, with 4 KiB alignment. The full
 file/memory sizes and SHA-256 are in `STD-BUILD-LOG.md`.
 
-**The artifact is not bit-reproducible across build roots.** Two builds of the
-same sources in different directories differ only in the crate-disambiguator
-string in `.rodata` and the matching symbol names (rustc derives that hash
-from the crate's absolute source identity): `.text` and `.data` are
-**byte-identical**, and the page-rounded `PT_LOAD` extents and the ISA scan are
-**identical**. The **extents** and the **scan** are the reproducible
-measurements; the SHA-256 identifies one build, not the port. `STD-BUILD-LOG.md`
-records the byte-level comparison.
+**The artifact is not bit-reproducible across build roots.** Three distinct
+SHA-256 values have been observed for the same source. For the first two
+builds, the difference was fully localised to the crate-disambiguator string
+in `.rodata` and the matching symbol names (rustc derives that hash from the
+crate's absolute source identity): `.text` and `.data` were **byte-identical**,
+and the page-rounded `PT_LOAD` extents and ISA verdict were identical. The
+third isolated build also retained the same size, 8-page extents, and v1 scan
+verdict under the corrected scanner. The **extents** and the **scan** are the
+reproducible measurements; a SHA-256 identifies one build, not the port.
+`STD-BUILD-LOG.md` records all three hashes, their exact `shasum -a 256`
+command, and the original byte-level comparison. **D1 must never size its page
+caps from a SHA-256.**
 
-The final-artifact scan used the pinned toolchain's `llvm-objdump` followed by
-`python3 scan_isa.py`, and exited **0**:
+The final-artifact scan used the pinned toolchain's `llvm-objdump`, the
+mandatory cfg, and the two-argument scanner:
 
-```text
-ISA_SCAN_OK instructions=4928 unique_mnemonics=87 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0
+```sh
+SYSROOT=$(rustc +nightly-2026-11-20 --print sysroot)
+HOST=$(rustc +nightly-2026-11-20 --print host-tuple)
+LLVM_BIN="$SYSROOT/lib/rustlib/$HOST/bin"
+BIN=target/stdpal/d3b-std-linked-target/x86_64-reemplazo-user/release/examples/std-linked
+"$LLVM_BIN/llvm-objdump" \
+  -d --no-show-raw-insn --x86-asm-syntax=intel "$BIN" \
+  > target/stdpal/d3b-evidence/std-linked.disasm
+./target-cfg.sh target/stdpal/d3b-evidence/target-cfg.txt
+python3 scan_isa.py \
+  target/stdpal/d3b-evidence/std-linked.disasm \
+  target/stdpal/d3b-evidence/target-cfg.txt
 ```
 
+The helper's exact underlying cfg command is:
+
+```sh
+rustc +nightly-2026-11-20 -Zunstable-options --print cfg \
+  --target targets/x86_64-reemplazo-user.json \
+  -C target-cpu=x86-64 > target/stdpal/d3b-evidence/target-cfg.txt
+```
+
+All three steps exited **0**. The actual corrected-scanner output is:
+
+```text
+ISA_SCAN_OK instructions=4906 unique_mnemonics=86 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0 forbidden_other=0 rep_bsf_bsr_aliases=9 forbidden_target_features=0 cfg_target_features=4
+```
+
+The nine aliases require explanation, not a ceiling change. Bytes `F3 0F BC`
+(and `F3 0F BD`) encode both TZCNT/LZCNT on a BMI/LZCNT-capable processor and
+BSF/BSR with a redundant REP prefix on a pre-BMI processor; no byte pattern
+can distinguish those readings. With the pinned LLVM, the non-BMI lowering is
+`rep bsf`/`rep bsr`, which is x86-64-v1-legal on Merom. The scanner therefore
+accepts only the `tzcnt`/`lzcnt` **labels** under the mandatory cfg gate, and
+reports their count. A cfg containing `bmi1`, `bmi2`, `lzcnt`, an unknown
+feature, or any other post-v1 feature fails even when the disassembly is
+clean; a `tzcnt` disassembly plus a `bmi1` cfg also fails. The measured cfg has
+exactly the four baseline features shown above. The operator's byte-level
+review also found that every one of these nine sites is guarded by a
+zero-check branch, so BSF-versus-TZCNT's zero-input difference is unobservable
+in this artifact. This is an alias policy for this measured lowering, not
+permission to emit BMI.
+
+The old one-argument scanner falsely passed this artifact and an empty
+disassembly. Its 4,928 count also included 22 standalone `lock` prefix lines;
+the corrected 4,906 count excludes those prefixes but scans every following
+real instruction. `STD-BUILD-LOG.md` records the isolated positive gate, the
+old scanner's false PASS, and each negative control's exit code.
+
 Two preparer runs both exited **0** and produced the identical 3,788-file
-content hash `e5dfd5450636025e430467ee9aacef2e6010d1da24119668bea1719fc6ad9e22`.
+content hash `7be57ad7477207c2fd8e5a11edcd18957589897e05d556c1602d1b9b85db758d`.
 The installed 3,784-file toolchain hash stayed
-`2a0deaf50fb71878e7721a2ec8e8be9f2522293b512e5be4562dbd672fdde4fc`,
-and the external canary was unchanged. The `0004` forward-check/apply/
-repeated-forward/reverse-check exits were **0 / 0 / 1 / 0** after the earlier
-series; all six earlier-patch files compared byte-identical afterward. A
-host-only harness passed two tests against the exact generated backend, and
-the live-tree `cargo xtask check` exited **0**.
+`2a0deaf50fb71878e7721a2ec8e8be9f2522293b512e5be4562dbd672fdde4fc`.
+`STD-BUILD-LOG.md` gives the exact Python tree-hash command that re-derives
+both values; the external one-file canary was unchanged and no un-re-derivable
+canary digest is quoted. The `0004` forward-check/apply/repeated-forward/
+reverse-check exits were **0 / 0 / 1 / 0** after the earlier series; all six
+earlier-patch files compared byte-identical afterward. A host-only harness
+passed two tests against the exact generated backend.
+`python3 -m unittest discover -s user/stdpal/tests -v` exited **0** with **17**
+scanner tests, and the live-tree `cargo xtask check` exited **0**.
 
 This is an author-measured compile/link result, **not** cross-model
 verification or a ring-3 runtime claim. No Docker/QEMU or real-hardware lane
