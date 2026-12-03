@@ -1,9 +1,18 @@
 # Stage A3 — cross-review of the ABI drift guard fix
 
-**Status:** **reviewed — PASS-WITH-FIXES.** One F2 (major), two F3 (minor).
-The reviewer was **MiniMax-M3.1-Flash** (it did not author `ad137e3`, which
-was Kimi K3.1 Pro's). The method, the batteries and the commands are all
-recorded below so the next reviewer can replay them.
+**Status:** **reviewed twice — PASS-WITH-FIXES both times.**
+
+**Round 1** (of `ad137e3`, the normalisation fix): the reviewer was
+**MiniMax-M3.1-Flash** (it did not author `ad137e3`, which was Kimi K3.1
+Pro's). Verdict: one F2 (major), two F3 (minor). The method, the batteries and
+the commands are all recorded below so the next reviewer can replay them.
+
+**Round 2** (of `7031802`, the F2 fix): the reviewer was **GLM-5.3-Flash**.
+Verdict: **PASS-WITH-FIXES**, no F1, with **two latent F2s** (a name/colon
+split and a homoglyph `NR_` name — both fail open) and one F3 (the title's
+range check disappears on a spelling variant). See *§"The F2 fix's own
+cross-review"* below. **All three are independently reproduced by the
+operator.**
 
 **Object of the review:** commit `ad137e3` — *"fix: make the ABI drift guard
 see every syscall constant declaration"*, authored by **Kimi K3.1 Pro**.
@@ -266,6 +275,129 @@ mistakes**, not guard holes: a macro invocation that names a constant that
 does not exist carries no declaration, and a decoy with the same value as the
 real summary is indistinguishable to a first-match anchor. Both are recorded
 as **not findings**.
+
+## The F2 fix's own cross-review — **PASS-WITH-FIXES**, two latent F2s
+
+**Author of the fix:** Kimi K3.1 Pro. **Reviewer:** **GLM-5.3-Flash** (it did
+not author the fix). **Object:** commit `7031802` — *"fix: close the ABI drift
+guard's F2 — a declaration that does not start its line"*.
+
+**Verdict: PASS-WITH-FIXES.** No F1. The fix does what its commit message
+claims and fails closed in every shape the reviewer could attack — but two
+**latent fail-open residuals** were found and proved. **Neither is live
+today**; both are recorded as mandatory follow-ups.
+
+### The correction to the operator's own verification
+
+The operator's earlier replay of the `&raw const NR_READ` case was run
+against a **stale prebuilt binary** and therefore measured the *pre-fix*
+behaviour. The reviewer caught this. On a **fresh** build of `HEAD`:
+
+| mutation | observed on a fresh build | correct? |
+|---|---|---|
+| `&raw const NR_READ` (a *use*, valid Rust) | guard **exit 0** — the use is ignored | **yes** — the `NR_` + `:` discriminator works |
+| the `enum`/declaration canonical shape | guard **exit 101** | yes |
+
+The committed code was always correct on this point; the operator's
+expectation in the stale battery was the thing that was wrong. The
+reproduction commands are in the operator's notes below.
+
+### F2-a (latent, major) — a declaration split between the name and the colon
+
+`pub const NR_FOO` ⏎ `: u64 = 37;` is **valid Rust** (rustc compiles and runs
+it), but the guard needs the colon on the **same line** as the name, so the
+declaration is invisible: the kernel would carry a syscall number that
+`userlib` and the docs do not know about — the exact drift class the guard
+exists to prevent.
+
+**Independently reproduced by the operator** (fresh build of `HEAD`, scratch
+copy, `kernel/src/userland/console.rs`):
+
+| case | mutation | observed |
+|---|---|---|
+| control | `pub const NR_FOO: u64 = 37;` (canonical) | **caught**, exit 101 ("live syscall number sets drifted apart") |
+| **F2-a** | `pub const NR_FOO` ⏎ `    : u64 = 37;` | **exit 0 — fail open** |
+| **F2-b** | `pub const NR_ОPEN: u64 = 37;` (Cyrillic `О`) | **exit 0 — fail open** |
+
+Every other split shape leaves a dangling `:` or `=` and already panics; the
+name/colon split is the one shape that escapes the otherwise fail-closed
+lookahead.
+
+### F2-b (latent, major) — a homoglyph `NR_` name is invisible
+
+`pub const NR_ОPEN: u64 = 37;` — with a Cyrillic `О` — is **valid Rust** and
+is a classic paste hazard. The guard's identifier scanner is ASCII-only, so
+the name truncates at the non-ASCII character, the colon check fails, and the
+line is silently ignored. The guard's own contract says an `NR_` declaration
+anywhere on a line must be rejected unless canonical; the homoglyph breaks
+that contract silently.
+
+### F3 (minor) — the title's range check disappears on a spelling variant
+
+The title's range is parsed from `numbers MIN–MAX`. A variant such as
+`numbers: 0–36` (a colon instead of the dash) makes the parse return `None`,
+and the check **silently disappears** rather than failing closed. The code
+comment claims the range must "never silently disappear because its spelling
+changed" — the colon variant does exactly that.
+
+**Independently reproduced by the operator:** mutating the title to
+`# Userland syscall ABI (live, numbers: 0–36)` → guard **exit 0**.
+
+**Mitigation:** the prose summary's count/minimum/maximum remain checked, so
+the range is still guarded *once* — the title is redundant, not load-bearing.
+
+### What the reviewer proved correct
+
+The reviewer ran **66 independent attack cases** plus the operator's
+replayed batteries, and confirmed: the position hole is closed (one-line
+function/macro bodies, same-line attributes, `impl`/`mod`/`where` prefixes all
+panic); `&raw const`, `& raw const`, a split `&raw\nconst` and `*const` uses
+are ignored as uses, not declarations; match arms, struct-literal fields,
+labelled blocks, turbofish and inline-const blocks are ignored; `constant`,
+`const_assert!` and `const fn` cannot trigger the discriminator; string,
+raw-string, byte-string and char-versus-lifetime blanking all work; every
+non-canonical shape fails closed (missing `pub`, wrong type, hex, `pub(crate)`,
+`u32`, a duplicate number, an empty `NR_`, a trailing-`const` lookahead); the
+title's **minimum and maximum** are both checked and a reversed range is
+caught; legitimate growth (adding 37–38 everywhere) passes while a stale
+title panics; the prose summary's stale count/minimum/maximum panic, a
+missing anchor panics and a decoy **before** the real summary panics; all
+three drift consequences are caught; and there are **zero false positives** on
+the real tree (37 canonical kernel declarations + 37 in `userlib`).
+
+The reviewer also re-ran the toolchain gates on a scratch copy of `HEAD`:
+`cargo test -p xtask` exit 0 (36 bin tests), `clippy --all-targets -D
+warnings` exit 0, `fmt --check` exit 0.
+
+### How the slice may be described
+
+**Verified** — the cross-model requirement is satisfied (Kimi authored,
+GLM-5.3-Flash reviewed) and the slice's *stated scope* is achieved.
+
+It must **not** be described as *"the guard now sees every syscall constant
+declaration"* — that claim is falsified by F2-a and F2-b. The accurate
+phrasing is:
+
+> The guard sees every **one-line, canonical-shaped** `NR_` declaration; two
+> **latent fail-open shapes** — a name/colon split and a homoglyph name —
+> are recorded as follow-ups.
+
+### The follow-up slice (mandatory before the `std` port adds nineteen numbers)
+
+1. **F2-a** — the declaration's name and its colon must be joinable across
+   lines (or the line-oriented parser must be replaced by a token-oriented
+   one). The *simplest* close that matches the guard's existing style: treat
+   a line whose code-only projection **ends** with an `NR_`-prefixed
+   identifier as the head of a declaration and require the **next** code
+   line to carry the `:` — anything else fails closed.
+2. **F2-b** — the identifier scanner must accept **non-ASCII** identifier
+   characters (Rust's `XID_Continue`) so a homoglyph is seen as a name and
+   then rejected as non-canonical.
+3. **F3** — the title's range must **fail closed** when the parenthetical is
+   present but unparseable, rather than disappearing.
+
+Each of the three needs a host-side regression test in `xtask/src/abi.rs` so
+the shape cannot reopen silently.
 
 ## The remediation, when it lands
 
