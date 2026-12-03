@@ -3,6 +3,20 @@
 **Status:** ready to launch once **B2** lands and is cross-reviewed. B3 needs
 B2 but **not** B4 — the two are independent.
 
+**Two landed dependencies, both required for the proof to mean anything:**
+
+1. **B2** (`c0d99c0`) — the syscalls 37–39, the `userlib` mirror and the ABI
+   document. B2 is **reviewed** (MiniMax-M3.1-Flash, PASS-WITH-FIXES) with
+   **two F2s open**; one is a documentation sentence (already fixed by the
+   operator) and one is a test-coverage gap (the two pure validators move
+   into `mmpolicy`, in flight). Neither changes the ABI.
+2. **B2b** (`2ad9807`) — the ring-3 compositor install. **Without it every
+   call in this proof returns `ENOSYS`**, because the compositor only existed
+   in the `wm` lane (which never reaches ring 3). B2b landed and closes that
+   gap; the operator's `smoke-user` lane shows the install line between
+   `ELF_OK` and `USER_RUN_OK`. **If `gfx_window_create` answers `ENOSYS`
+   instead of an id, the compositor is not installed — stop and report it.**
+
 **Source of truth:** `docs/agent-briefs/12-ual5-window.md` — the merged
 blueprint. This brief is the **execution packet**. Read §2 (the operator's
 settled decisions), §3 (the design), §5 (the fail-closed matrix) and §4's
