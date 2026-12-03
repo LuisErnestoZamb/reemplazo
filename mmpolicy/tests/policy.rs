@@ -1370,3 +1370,23 @@ fn surface_layout_refuses_dimension_and_page_rounding_overflow() {
         Err(Errno::Invalid)
     );
 }
+
+#[test]
+fn surface_layout_pins_each_overflow_and_page_cap_clause_independently() {
+    // width*height overflows: (2^63 + 1) * 2 wraps to 2 under a wrapping multiply.
+    assert_eq!(
+        checked_surface_info((1u64 << 63) + 1, 2, 8, 1, true),
+        Err(Errno::Invalid)
+    );
+    // The *4 conversion overflows: (2^62 + 1) * 4 wraps to 4 under a wrapping multiply.
+    assert_eq!(
+        checked_surface_info((1u64 << 62) + 1, 1, 4, 1, true),
+        Err(Errno::Invalid)
+    );
+    // One page over the per-mapping cap: 1024001 * 1 * 4 = 4096004 bytes,
+    // which rounds up to 1001 pages of 4096 bytes (the cap is 1000 pages).
+    assert_eq!(
+        checked_surface_info(1024001, 1, 4096004, 1001, true),
+        Err(Errno::Invalid)
+    );
+}
