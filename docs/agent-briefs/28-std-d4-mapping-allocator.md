@@ -8,10 +8,15 @@ it adds no syscall number and touches no file that B2 touches.
 **Packet author:** MiniMax-M3.1-Flash (the documentation lane — the routing
 rule assigns research, audits, reviews and documentation to MiniMax/GLM).
 **Slice author:** Kimi K3.1 Pro. **Reviewer of this packet:** GLM-5.3-Flash,
-a model that did not author it — **PASS-WITH-FIXES: no F1, two F2, six F3**
-(D-13, `docs/agent-briefs/91-decisions-ledger.md:167-176`). The cross-model
-review is mandatory before the slice is called verified, and the **slice**
-still needs a review by a model that did not author *it*.
+a model that did not author it — **round 1: PASS-WITH-FIXES: no F1, two F2,
+six F3**; **round 2 (re-review, after the fixes): PASS-WITH-FIXES — no F1,
+one new F2, two new F3**. The round-2 verdict closed **both** original F2s
+(the `reemplazo_syscall` seam and the page-rounded length convention) and
+found **one** new F2 (§5.4's mandated `rustc --test` line needed
+`--check-cfg=cfg(test)`) and two new F3s — all three are now applied below.
+D-13, `docs/agent-briefs/91-decisions-ledger.md:168`. The cross-model review
+is mandatory before the slice is called verified, and the **slice** still
+needs a review by a model that did not author *it*.
 
 **Operator owns:** the Docker/QEMU lanes, the commit, the push, and the
 roadmap/ledger updates.
@@ -279,7 +284,22 @@ unsafe extern "C" {
 3. **The harness compiles the *exact generated file*, with the seam's cfg on.**
    The harness must `include!` (or `#[path]`-mount) the generated
    `library/std/src/sys/alloc/reemplazo.rs` itself — **not a copy, not a
-   paraphrase** — with `--cfg reemplazo_harness`. Because the generated module
+   paraphrase** — with `--cfg reemplazo_harness`.
+
+   > **The mount must be in a submodule** (the cross-review's F3-A,
+   > GLM-5.3-Flash, 2026-12-03, reproduced on the pinned nightly
+   > `6905905bb`): a **same-scope** `include!` is **E0428** — the PAL's
+   > `unsafe extern "C" { fn reemplazo_harness_syscall }` declaration and
+   > the harness's own `#[no_mangle] pub extern "C" fn
+   > reemplazo_harness_syscall` then collide on one name in one namespace.
+   > The fix is to mount the generated file **inside a submodule** (e.g. via
+   > `#[path = "…/reemplazo.rs"] mod pal;`) and to keep the harness's
+   > **definition outside that module's namespace**, so the PAL's `extern`
+   > declaration resolves to the harness's symbol. A `#[path]`-mount works
+   > for the same reason. Either shape is acceptable; the **same-scope**
+   > `include!` is not.
+
+   Because the generated module
    currently imports `crate::alloc::Layout` and `crate::ptr` (the S0 stub,
    `user/stdpal/patches/0001-std-alloc-reemplazo-s0.patch:28-29`), the `0005`
    patch **must switch those two imports to `core::alloc::Layout` and
@@ -557,7 +577,7 @@ The author must **choose one** and **justify** it in the report:
 | `cargo test -p mmpolicy` | **0** (unchanged — a regression gate) |
 | `cargo test -p xtask` | **0** |
 | `cargo xtask check` | **0** |
-| `cargo clippy --workspace --all-targets -- -D warnings` | **101, pre-existing** — the untouched `user/hello` crate (a host-test `no_std` unwinding / duplicate `panic_impl` problem); reproduced identically on the parent; **not** this slice's finding; do **not** fix it as a side effect (`docs/agent-briefs/00-current-state.md`'s "The `std` port's known traps" bullet — `:284-288` at HEAD `f117668`; `:396-400` in the working tree) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **101, pre-existing** — the untouched `user/hello` crate (a host-test `no_std` unwinding / duplicate `panic_impl` problem); reproduced identically on the parent; **not** this slice's finding; do **not** fix it as a side effect (`docs/agent-briefs/00-current-state.md`'s "Environment facts that are easy to get wrong" section — the clippy bullet at `:396-400` in the working tree) |
 | `cargo fmt --all -- --check` | **0** |
 | `git diff --check` | **0** |
 
@@ -647,6 +667,7 @@ The harness's contract:
    rustc --test -D warnings \
      --cfg reemplazo_harness \
      --check-cfg=cfg(reemplazo_harness) \
+     --check-cfg=cfg(test) \
      --target x86_64-apple-darwin \
      -o target/alloc-harness/alloc-harness \
      user/stdpal/alloc-harness/harness.rs
@@ -656,6 +677,20 @@ The harness's contract:
    harness that compiles the file **without** `--cfg reemplazo_harness` would
    select the raw-asm arm and **fault on the host** — that is mutation (1)
    below, and it must fail **loudly**, not silently.
+
+   > **Why `--check-cfg=cfg(test)` is also required** (the cross-review's
+   > F2-3, GLM-5.3-Flash, 2026-12-03, reproduced on the pinned nightly
+   > `6905905bb`): the harness's own `#[test]` functions expand `cfg(test)`
+   > **inside attribute-macro context**, where rustc checks cfg names against
+   > **only the explicitly passed `--check-cfg` values**. Without the extra
+   > flag the mandated line above fails with
+   > `error: unexpected cfg condition name: test` under `-D warnings`.
+   > `#[test]` is unavoidable — a `rustc --test` run with no `#[test]`
+   > functions is a **vacuous 0-test harness**, which §5.4 item 7 forbids.
+   > The flag is **additive** and **harness-side only**: the §5.2 `std`-build
+   > side is unaffected, because no `#[test]` expansion occurs in a non-test
+   > `build-std` build (`cfg_select!` is a bang macro expanded by rustc
+   > itself, so its cfgs are checked normally).
 3. It provides a **fake kernel** whose `mmap`/`munmap` enforce the **live**
    rules: page-aligned base, monotonically advancing high-water mark that
    never moves back, exact-length-only unmap, the per-mapping byte cap, the
@@ -842,7 +877,8 @@ The harness's contract:
     `reemplazo_harness`; the `std` build compiles the **raw-asm arm only**
     (the symbol `reemplazo_harness_syscall` must be **absent** from the
     linked artifact); the harness compiles the **same exact file** with
-    `--cfg reemplazo_harness --check-cfg=cfg(reemplazo_harness)`; and the
+    `--cfg reemplazo_harness --check-cfg=cfg(reemplazo_harness)
+    --check-cfg=cfg(test)`; and the
     **only** syscall path in the file is through the seam — a second, direct
     `asm!` anywhere in `reemplazo.rs` is a finding, because it would bypass
     the fake and fault the host run.
@@ -874,10 +910,11 @@ The harness's contract:
     `page_round(layout.size())`, `dealloc` unmaps that same value, and the
     fake kernel's recorded `requested_len` is the rounded length.
 12. The **seam's evidence**: the seam's name and cfg, the harness's exact
-    `rustc --test` line (with `--cfg reemplazo_harness` and
-    `--check-cfg=cfg(reemplazo_harness)`), and the proof that the `std` build
-    compiled the **raw-asm arm only** — e.g. `nm`/`llvm-nm` on the linked
-    artifact showing that `reemplazo_harness_syscall` is **absent**.
+    `rustc --test` line (with `--cfg reemplazo_harness`,
+    `--check-cfg=cfg(reemplazo_harness)` **and** `--check-cfg=cfg(test)` — the
+    last one is **mandatory**, see §5.4's note), and the proof that the `std`
+    build compiled the **raw-asm arm only** — e.g. `nm`/`llvm-nm` on the
+    linked artifact showing that `reemplazo_harness_syscall` is **absent**.
 13. The **abort mechanism**: which non-unwinding abort the PAL uses
     (`core::intrinsics::abort()` or `crate::process::abort()`), and the
     harness evidence that the refusal path **does not unwind**.
