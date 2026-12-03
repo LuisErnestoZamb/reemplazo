@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–36)
+# Userland syscall ABI (live, numbers 0–39)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 37 numbers `0..=36`.
+whole live surface is the 40 numbers `0..=39`.
 
 ## 1. Mechanism
 
@@ -64,6 +64,7 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → net::dispatch_net          (16 … 21)
           → log::dispatch_log          (28, 29)
           → gfx_surface::dispatch_gfx_surface (33 … 36)
+          → gfx_window::dispatch_gfx_window   (37 … 39)
           → ENOSYS (-38)
 ```
 
@@ -73,7 +74,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-Every number from `0` to `36` is listed; there are no gaps and no unlisted
+Every number from `0` to `39` is listed; there are no gaps and no unlisted
 numbers. "Failure" lists the errno values the handler can actually return.
 
 | # | Name | Args (SysV order) | Success | Failure |
@@ -115,6 +116,9 @@ numbers. "Failure" lists the errno values the handler can actually return.
 | 34 | `gfx_surface_map` | `handle: i64` | page-aligned user VA of the first pixel | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 35 | `gfx_surface_read` | `handle: i64, offset: u64, buf: *mut u8, len: u64` | bytes copied | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 36 | `gfx_surface_unmap` | `handle: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
+| 37 | `gfx_window_create` | `surface: i64, x: i32, y: i32, title: *const u8, title_len: u64` | opaque window id | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM`, `-38` `ENOSYS` |
+| 38 | `gfx_window_present` | `window: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM`, `-38` `ENOSYS` |
+| 39 | `gfx_window_destroy` | `window: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM`, `-38` `ENOSYS` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -205,8 +209,19 @@ the table above records.
   freeing the frames exactly once; a second unmap or any stale-handle use is
   `EINVAL`. Process teardown likewise clears surface PTEs without freeing their
   frames, and the registry lazily prunes the dead owner's frames on the next
-  surface call (`kernel/src/userland/gfx_surface.rs`,
+  surface or window call (`kernel/src/userland/gfx_surface.rs`,
   `kernel/src/userland/mm.rs`).
+- **37–39 `gfx_window_*`** put a mapped shared surface on the native compositor.
+  A window id is a positive `i64` encoding `(generation << 8) | slot`, with
+  generation at least 1 and a slot below 8; kernel-client ids 1 and 2 are not
+  ring-3 addressable. `gfx_window_create` validates the surface, geometry and
+  printable-ASCII title and registers the window without presenting it.
+  `gfx_window_present` synchronously renders and flushes the scene, sampling
+  every user surface through its physical frames under the supervisor identity
+  map. `gfx_window_destroy` removes the window, retires its slot generation and
+  re-presents the remaining scene. A stale surface makes present fail with
+  `EINVAL` while leaving the window alive for destroy. Window calls also prune
+  dead owners' windows and surfaces before validating the request.
 
 ## 5. Errno values
 
@@ -288,7 +303,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `vga_peek`, `log_write`, `log_read`, `fs_open`, `fs_close`, `fs_read`, `fs_write`,
 `fs_stat`, `fs_readdir`, `dns_resolve`, `sock_connect`, `sock_send`, `sock_recv`,
 `sock_close`, `tls_upgrade`, `mmap`, `munmap`, `gfx_surface_create`,
-`gfx_surface_map`, `gfx_surface_read`, `gfx_surface_unmap`, `spawn`, `waitpid`,
+`gfx_surface_map`, `gfx_surface_read`, `gfx_surface_unmap`, `gfx_window_create`,
+`gfx_window_present`, `gfx_window_destroy`, `spawn`, `waitpid`,
 `kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Three decoding helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name) and `ipc_handle` (the opaque inbox
@@ -307,7 +323,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 37 numbers, `0..=36` | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 40 numbers, `0..=39` | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -11, -12, -13, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
@@ -332,7 +348,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=36` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=39` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

@@ -60,6 +60,11 @@ pub const NR_GFX_SURFACE_CREATE: u64 = 33;
 pub const NR_GFX_SURFACE_MAP: u64 = 34;
 pub const NR_GFX_SURFACE_READ: u64 = 35;
 pub const NR_GFX_SURFACE_UNMAP: u64 = 36;
+// UAL-5 — ring-3 windows over the native compositor (mirrors
+// kernel/src/userland/gfx_window.rs).
+pub const NR_GFX_WINDOW_CREATE: u64 = 37;
+pub const NR_GFX_WINDOW_PRESENT: u64 = 38;
+pub const NR_GFX_WINDOW_DESTROY: u64 = 39;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -507,6 +512,38 @@ pub fn gfx_surface_unmap(handle: i64) -> i64 {
     arch::syscall1(NR_GFX_SURFACE_UNMAP, handle as u64)
 }
 
+// --- UAL-5: ring-3 compositor windows --------------------------------------
+
+/// Register a mapped shared surface as a window without presenting it. The
+/// client rectangle is exactly the surface's size. Returns a positive opaque,
+/// generation-checked window id or a negative errno.
+#[inline]
+pub fn gfx_window_create(surface: i64, x: i32, y: i32, title: &[u8]) -> i64 {
+    arch::syscall5(
+        NR_GFX_WINDOW_CREATE,
+        surface as u64,
+        x as u64,
+        y as u64,
+        title.as_ptr() as u64,
+        title.len() as u64,
+    )
+}
+
+/// Render and synchronously flush the complete scene for a live owned window.
+/// Returns `0` on success or a negative errno; a stale surface leaves the
+/// window registered so it can still be destroyed.
+#[inline]
+pub fn gfx_window_present(window: i64) -> i64 {
+    arch::syscall1(NR_GFX_WINDOW_PRESENT, window as u64)
+}
+
+/// Remove a live owned window, retire its id generation, and re-present the
+/// remaining scene. Returns `0` on success or a negative errno.
+#[inline]
+pub fn gfx_window_destroy(window: i64) -> i64 {
+    arch::syscall1(NR_GFX_WINDOW_DESTROY, window as u64)
+}
+
 // --- Hito 6: processes and IPC (kernel spawn.rs / ipc.rs) -----------------
 
 /// `WNOHANG` flag for [`waitpid`]: answer `0` instead of [`EBUSY`] while
@@ -672,6 +709,16 @@ mod arch {
         // selected kernel handler validates their meaning and every pointer.
         // The fourth argument is r10, never rcx (which int 0x80 clobbers).
         unsafe { raw(nr, a1, a2, a3, a4, 0, 0) }
+    }
+
+    /// Invoke a syscall with five arguments (window create's ABI).
+    #[inline(always)]
+    pub fn syscall5(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+        // SAFETY: arguments are integers or raw user-buffer addresses; the
+        // selected kernel handler validates their meaning and every pointer.
+        // The fourth/fifth arguments are r10/r8, never rcx (which int 0x80
+        // clobbers).
+        unsafe { raw(nr, a1, a2, a3, a4, a5, 0) }
     }
 
     /// Raw gate. `rax` = number in / i64 result out; args in SysV registers.
