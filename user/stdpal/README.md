@@ -468,3 +468,95 @@ alone. `STD-BUILD-LOG.md` records both exact lists and the difference table.
 There is still no successful `std` library artifact or linked ring-3 image, so
 D2 claims no runtime behavior, final-artifact ISA scan, Docker/QEMU result, or
 cross-model verification.
+
+## 8. D3: upstream `std` TLS-key backend
+
+`patches/0003-std-thread-local-key-reemplazo-s1.patch` adds a `reemplazo` arm
+before the empty fallback in `library/std/src/sys/thread_local/mod.rs`, plus
+`library/std/src/sys/thread_local/key/reemplazo.rs`. The preparer's existing
+sorted loop applies it after `0001` and `0002`; D3 does not modify the preparer,
+any random source, the target JSON, the kernel, `userlib`, or the syscall ABI.
+
+The module exports exactly the four names upstream's `os.rs` and `guard/key.rs`
+import:
+
+```rust
+#[derive(Clone, Copy)]
+pub struct Key { /* private slot + generation */ }
+pub struct LazyKey { /* private atomic token + destructor */ }
+
+impl LazyKey {
+    pub const fn new(dtor: Option<unsafe extern "C" fn(*mut u8)>) -> LazyKey;
+    pub fn force(&self) -> super::Key;
+}
+
+pub unsafe fn get(key: Key) -> *mut u8;
+pub unsafe fn set(key: Key, value: *mut u8);
+```
+
+This is truthful process-local storage for the temporary single-threaded S1
+target, not pretend per-thread support. The bounded table has **256 slots**,
+each holding an atomic value pointer, destructor word, and generation (**6 KiB**
+total on x86-64), plus one atomic claim counter. The first `force()` claims a
+slot and publishes its nonzero token with a CAS; later calls return the same
+slot. Slots are never reclaimed. The slot-and-generation pair is checked on
+every access, so two live keys cannot alias; the 257th distinct claim aborts
+with `rtabort!("out of TLS keys")` rather than wrapping onto slot zero. There
+is no allocator, `Box`, syscall, or kernel round-trip.
+
+`get` returns exactly what `set` stored and starts at null. It does not inspect,
+normalise, or dereference the pointer. Upstream's without-provenance sentinel
+**1** therefore survives both as `os.rs`'s "destructor running" marker and as
+`guard/key.rs`'s `DEFER`; sentinel **2** survives as `RUN`. This is required by
+`os.rs`'s `ptr.addr() > 1` / `== 1` branches and the guard's `DEFER`/`RUN`
+transition.
+
+The limitations are explicit:
+
+1. There is no UAL-8 thread-exit path. The backend stores key destructors but
+   never invokes them, so `thread_local!` destructors and
+   `crate::rt::thread_cleanup()` never run. That is a leak, not a claim of
+   cleanup. The separate `rt::cleanup()` stdout path is unaffected.
+2. A working `thread_local!` also needs **D4**. Upstream `os.rs` allocates its
+   value through `System`; the S0 allocator returns null and upstream aborts
+   with `"Allocation failure"`. D3 proves the backend and the build boundary,
+   not a running `thread_local!`.
+3. Storage is process-local only because `singlethread: true` is the current
+   temporary target truth. S2/UAL-8 must replace this staging backend when real
+   threads land.
+
+Reproduce the diagnostic gate from `user/stdpal/` with:
+
+```sh
+RUST_SRC=$(./prepare-sysroot.sh)
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  CARGO_TARGET_DIR=target/stdpal/d3-after-target \
+  cargo +nightly-2026-11-20 -Zjson-target-spec build --release \
+    -Z build-std=std,panic_abort \
+    -Z build-std-features=compiler-builtins-mem \
+    --target targets/x86_64-reemplazo-user.json
+```
+
+The author-measured result on 2026-12-03 is exit **101**. D2's one TLS `E0432`
+is gone. The count changes **1 → 2** because rustc's cascade now reveals exactly
+these two pre-existing D3b errors and nothing else:
+
+```text
+error[E0425]: cannot find function `fill_bytes` in module `sys`
+   --> target/stdpal/rust-src/library/std/src/random.rs:148:14
+error[E0425]: cannot find function `fill_bytes` in this scope
+   --> target/stdpal/rust-src/library/std/src/sys/random/mod.rs:121:5
+```
+
+The exact BEFORE/AFTER lists and cascade table are in `STD-BUILD-LOG.md`. Two
+preparer runs produced the same generated-tree hash; the installed toolchain
+and an external canary were byte-identical before and after. The `0003` forward
+check/apply/repeated-forward/reverse-identity exits were **0 / 0 / 1 / 0**, as
+required. A host-only harness passed sentinel round trips, repeated-`force`
+idempotence, non-aliasing live keys, and loud 257th-key exhaustion; the module
+also passed its inherited Clippy envelope with `-D warnings`. The live-tree
+`cargo xtask check` exited **0**.
+
+D3 alone still has no linked `std` artifact, so it has no new final-artifact ISA
+scan and no ring-3 runtime claim. No Docker/QEMU lane was run, and cross-model
+review remains required before this slice can be called verified.
