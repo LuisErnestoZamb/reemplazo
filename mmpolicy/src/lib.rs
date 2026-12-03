@@ -30,6 +30,9 @@
 //!   index mask, generation bound, and fallible encode/decode arithmetic. A
 //!   valid handle is always a positive `i64`, and an exhausted generation can
 //!   never wrap onto a live handle from an earlier slot lifetime.
+//! - UAL-5's window ids, generation retirement, frame geometry and title fit
+//!   rule are pure policy as well. The compositor owns the windows and pixels;
+//!   this crate pins the arithmetic without requiring a kernel boot.
 //!
 //! # Design notes
 //!
@@ -146,6 +149,190 @@ pub const fn surface_handle_decode(handle: i64) -> Option<(usize, u32)> {
         return None;
     }
     Some(((raw & SURFACE_HANDLE_INDEX_MASK) as usize, generation))
+}
+
+// --- UAL-5 window policy ----------------------------------------------------
+
+/// Maximum number of compositor windows, including the two kernel clients.
+pub const MAX_WINDOWS: usize = 8;
+
+/// Width of the border on each side of a compositor window.
+pub const WINDOW_BORDER: u32 = 2;
+
+/// Height of a compositor window's title bar.
+pub const WINDOW_TITLE_HEIGHT: u32 = 22;
+
+/// Maximum number of bytes stored in a window title.
+pub const WINDOW_TITLE_CAP: usize = 24;
+
+/// Smallest user client area. With the border this is the compositor's
+/// existing 80-pixel minimum outer-frame width.
+pub const MIN_WINDOW_CLIENT_WIDTH: u64 = 76;
+
+/// Smallest user client area. With the border and title bar this is the
+/// compositor's existing 60-pixel minimum outer-frame height.
+pub const MIN_WINDOW_CLIENT_HEIGHT: u64 = 34;
+
+/// Last generation that may be published in a window id.
+///
+/// The id reserves bits 0..=7 for the slot and stays below the `i64` sign bit,
+/// so no valid id can be mistaken for a negative errno by the B2 syscall. One
+/// value above this generation is the permanent exhaustion sentinel, so
+/// retirement never has to wrap and the exhausted slot cannot reuse an old id.
+pub const MAX_WINDOW_GENERATION: u64 = (i64::MAX as u64) >> 8;
+
+/// Per-slot generation value after the last usable id has been retired.
+pub const WINDOW_GENERATION_EXHAUSTED: u64 = MAX_WINDOW_GENERATION + 1;
+
+/// Can this per-slot generation be published as a user window id?
+///
+/// Generation zero is reserved for the kernel clients' small ids 1 and 2.
+pub const fn window_generation_is_usable(generation: u64) -> bool {
+    generation >= 1 && generation <= MAX_WINDOW_GENERATION
+}
+
+/// Advance a generation after removing its window.
+///
+/// The transition saturates at [`WINDOW_GENERATION_EXHAUSTED`], not at an id
+/// that could later become valid again. Every value at or above the sentinel
+/// remains exhausted and unusable.
+pub const fn retire_window_generation(generation: u64) -> u64 {
+    let next = generation.saturating_add(1);
+    if next > WINDOW_GENERATION_EXHAUSTED {
+        WINDOW_GENERATION_EXHAUSTED
+    } else {
+        next
+    }
+}
+
+/// Encode a compositor slot and generation as an opaque user window id.
+///
+/// Invalid fields return zero, which [`window_id_decode`] always rejects. This
+/// keeps the required infallible signature without masking or truncating a bad
+/// field into an id that aliases a live window. Valid user ids are at least
+/// 256 and at most `i64::MAX`; the kernel clients' ids 1 and 2 are deliberately
+/// outside this space.
+pub const fn window_id_encode(slot: usize, generation: u64) -> u64 {
+    if slot >= MAX_WINDOWS || !window_generation_is_usable(generation) {
+        return 0;
+    }
+    (generation << 8) | slot as u64
+}
+
+/// Decode an opaque user window id into `(slot, generation)`.
+///
+/// Kernel-client ids, generation zero, out-of-range slots and exhausted
+/// generations are malformed. Staleness and ownership are checked by the
+/// compositor/window service after this pure arithmetic succeeds.
+pub const fn window_id_decode(id: u64) -> Option<(usize, u64)> {
+    let slot = (id & 0xFF) as usize;
+    let generation = id >> 8;
+    if slot >= MAX_WINDOWS || !window_generation_is_usable(generation) {
+        return None;
+    }
+    Some((slot, generation))
+}
+
+/// A pure-policy rectangle, mirroring the compositor's signed-origin geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// The outer frame and exact client rectangle derived from a user surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientFrame {
+    pub frame: WindowRect,
+    pub client: WindowRect,
+}
+
+/// Derive a window's outer frame and client rect from its surface dimensions.
+///
+/// The outer frame adds two 2-pixel borders and the 22-pixel title bar. The
+/// client starts at `(x + 2, y + 24)` and has exactly the surface's size: no
+/// scaling, cropping or second size source is possible. Negative origins,
+/// sub-minimum surfaces and arithmetic that cannot be represented by the
+/// compositor's `i32`/`u32` geometry fail closed.
+pub const fn client_frame(x: i32, y: i32, client_w: u64, client_h: u64) -> Option<ClientFrame> {
+    if x < 0 || y < 0 || client_w < MIN_WINDOW_CLIENT_WIDTH || client_h < MIN_WINDOW_CLIENT_HEIGHT {
+        return None;
+    }
+    let Some(frame_w) = client_w.checked_add(2 * WINDOW_BORDER as u64) else {
+        return None;
+    };
+    let Some(frame_h) = client_h.checked_add(2 * WINDOW_BORDER as u64 + WINDOW_TITLE_HEIGHT as u64)
+    else {
+        return None;
+    };
+    if frame_w > u32::MAX as u64
+        || frame_h > u32::MAX as u64
+        || client_w > u32::MAX as u64
+        || client_h > u32::MAX as u64
+    {
+        return None;
+    }
+    let Some(client_x) = x.checked_add(WINDOW_BORDER as i32) else {
+        return None;
+    };
+    let Some(client_y) = y.checked_add((WINDOW_BORDER + WINDOW_TITLE_HEIGHT) as i32) else {
+        return None;
+    };
+    Some(ClientFrame {
+        frame: WindowRect {
+            x,
+            y,
+            w: frame_w as u32,
+            h: frame_h as u32,
+        },
+        client: WindowRect {
+            x: client_x,
+            y: client_y,
+            w: client_w as u32,
+            h: client_h as u32,
+        },
+    })
+}
+
+/// Does the complete outer frame fit inside the visible framebuffer?
+///
+/// Edge calculations use `i64`, so a hostile rectangle cannot wrap past the
+/// right or bottom edge. Exact contact with either edge is valid.
+pub const fn client_frame_fits(
+    geometry: &ClientFrame,
+    framebuffer_width: usize,
+    framebuffer_height: usize,
+) -> bool {
+    let frame = geometry.frame;
+    if frame.x < 0 || frame.y < 0 {
+        return false;
+    }
+    let right = frame.x as i64 + frame.w as i64;
+    let bottom = frame.y as i64 + frame.h as i64;
+    right >= 0
+        && bottom >= 0
+        && (right as u64) <= framebuffer_width as u64
+        && (bottom as u64) <= framebuffer_height as u64
+}
+
+/// Can a title of `title_len` bytes be drawn without leaving the title bar?
+///
+/// Text starts seven pixels inside the client-width title bar and each glyph
+/// is eight pixels wide. The 24-byte storage cap and the visible-width cap
+/// both apply. A zero-length title is valid.
+pub const fn title_fits(title_len: usize, client_w: u64) -> bool {
+    if title_len > WINDOW_TITLE_CAP || client_w < 7 {
+        return false;
+    }
+    (title_len as u64) <= (client_w - 7) / 8
+}
+
+/// User titles are exactly printable ASCII, not control bytes or UTF-8 that
+/// the built-in 8x8 font cannot represent faithfully.
+pub fn title_is_printable_ascii(title: &[u8]) -> bool {
+    title.iter().all(|byte| (0x20..=0x7E).contains(byte))
 }
 
 /// Upper bound on the distance between the loader's highest mapping and the

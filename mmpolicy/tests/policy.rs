@@ -5,12 +5,15 @@
 //! `sys_mmap`/`sys_munmap` implement.
 
 use mmpolicy::{
-    Errno, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
+    ClientFrame, Errno, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
     MAX_SURFACE_HANDLE_GENERATION, MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING,
-    MAX_SURFACE_PAGES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, Region, RegionKind,
-    SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG, UnmapRequest, VmaSet, checked_mapping_end,
-    mapping_len, mapping_window, ranges_overlap, surface_handle_decode, surface_handle_encode,
-    surface_handle_generation_is_usable,
+    MAX_SURFACE_PAGES_PER_PROCESS, MAX_WINDOW_GENERATION, MAX_WINDOW_SPAN, MAX_WINDOWS,
+    MappingRequest, PAGE_SIZE, Region, RegionKind, SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG,
+    UnmapRequest, VmaSet, WINDOW_GENERATION_EXHAUSTED, WINDOW_TITLE_CAP, WindowRect,
+    checked_mapping_end, client_frame, client_frame_fits, mapping_len, mapping_window,
+    ranges_overlap, retire_window_generation, surface_handle_decode, surface_handle_encode,
+    surface_handle_generation_is_usable, title_fits, title_is_printable_ascii,
+    window_generation_is_usable, window_id_decode, window_id_encode,
 };
 
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -1140,4 +1143,128 @@ fn foreign_single_bit_tags_do_not_decode_as_surface_handles() {
     // Consequently neither foreign tag passes the surface decode.
     assert_eq!(surface_handle_decode(VOLUME_FD_TAG as i64), None);
     assert_eq!(surface_handle_decode(SOCKET_TAG as i64), None);
+}
+
+// --- UAL-5 window ids, geometry and titles -----------------------------------
+
+#[test]
+fn window_id_codec_round_trips_and_rejects_malformed_ids() {
+    assert_eq!(MAX_WINDOWS, 8, "the compositor budget is eight slots");
+    for slot in 0..MAX_WINDOWS {
+        for generation in [1, 2, 17, MAX_WINDOW_GENERATION - 1, MAX_WINDOW_GENERATION] {
+            let id = window_id_encode(slot, generation);
+            assert!(id >= 256, "user ids cannot alias kernel ids 1 and 2");
+            assert!(id <= i64::MAX as u64, "ids cannot alias negative errnos");
+            assert_eq!(window_id_decode(id), Some((slot, generation)));
+        }
+    }
+
+    // The kernel clients' ids have generation zero in this layout and are not
+    // valid user-window handles. Invalid encodes return the same invalid zero
+    // sentinel rather than truncating a field into a live id.
+    assert_eq!(window_id_decode(0), None);
+    assert_eq!(window_id_decode(1), None);
+    assert_eq!(window_id_decode(2), None);
+    assert_eq!(window_id_encode(MAX_WINDOWS, 1), 0);
+    assert_eq!(window_id_encode(usize::MAX, 1), 0);
+    assert_eq!(window_id_encode(0, 0), 0);
+    assert_eq!(window_id_encode(0, WINDOW_GENERATION_EXHAUSTED), 0);
+    assert_eq!(window_id_decode(8), None, "generation zero is invalid");
+    assert_eq!(window_id_decode((1 << 8) | MAX_WINDOWS as u64), None);
+    assert_eq!(
+        window_id_decode((WINDOW_GENERATION_EXHAUSTED << 8) | 1),
+        None
+    );
+}
+
+#[test]
+fn window_generation_saturation_refuses_every_later_id() {
+    assert!(window_generation_is_usable(1));
+    assert!(window_generation_is_usable(MAX_WINDOW_GENERATION));
+    assert!(!window_generation_is_usable(0));
+    assert!(!window_generation_is_usable(WINDOW_GENERATION_EXHAUSTED));
+
+    assert_eq!(
+        retire_window_generation(MAX_WINDOW_GENERATION - 1),
+        MAX_WINDOW_GENERATION
+    );
+    assert_eq!(
+        retire_window_generation(MAX_WINDOW_GENERATION),
+        WINDOW_GENERATION_EXHAUSTED
+    );
+    assert_eq!(
+        retire_window_generation(WINDOW_GENERATION_EXHAUSTED),
+        WINDOW_GENERATION_EXHAUSTED,
+        "retirement saturates instead of wrapping onto an old id"
+    );
+    assert_eq!(
+        retire_window_generation(u64::MAX),
+        WINDOW_GENERATION_EXHAUSTED
+    );
+    assert!(!window_generation_is_usable(retire_window_generation(
+        MAX_WINDOW_GENERATION
+    )));
+    assert_eq!(window_id_encode(0, WINDOW_GENERATION_EXHAUSTED), 0);
+}
+
+#[test]
+fn client_frame_derivation_matches_the_compositor_and_fit_boundaries() {
+    let geometry = client_frame(660, 420, 200, 150).expect("valid desktop window");
+    assert_eq!(
+        geometry,
+        ClientFrame {
+            frame: WindowRect {
+                x: 660,
+                y: 420,
+                w: 204,
+                h: 176,
+            },
+            client: WindowRect {
+                x: 662,
+                y: 444,
+                w: 200,
+                h: 150,
+            },
+        }
+    );
+    assert!(client_frame_fits(&geometry, 864, 596));
+    assert!(!client_frame_fits(&geometry, 863, 596));
+    assert!(!client_frame_fits(&geometry, 864, 595));
+
+    let minimum = client_frame(0, 0, 76, 34).expect("80x60 outer minimum");
+    assert_eq!(minimum.frame.w, 80);
+    assert_eq!(minimum.frame.h, 60);
+    assert_eq!((minimum.client.x, minimum.client.y), (2, 24));
+    assert!(client_frame_fits(&minimum, 80, 60));
+    assert_eq!(client_frame(0, 0, 75, 34), None);
+    assert_eq!(client_frame(0, 0, 76, 33), None);
+    assert_eq!(client_frame(-1, 0, 76, 34), None);
+    assert_eq!(client_frame(0, -1, 76, 34), None);
+    assert_eq!(client_frame(i32::MAX, 0, 76, 34), None);
+    assert_eq!(client_frame(0, 0, u64::MAX, 34), None);
+    assert_eq!(client_frame(0, 0, u32::MAX as u64, 34), None);
+}
+
+#[test]
+fn title_fit_rule_caps_storage_and_visible_glyph_width() {
+    assert_eq!(WINDOW_TITLE_CAP, 24);
+    assert!(title_fits(0, 76));
+    assert!(title_fits(8, 76), "(76 - 7) / 8 == 8");
+    assert!(!title_fits(9, 76));
+    assert!(title_fits(24, 199), "(199 - 7) / 8 == 24");
+    assert!(!title_fits(24, 198));
+    assert!(!title_fits(25, u64::MAX));
+    assert!(!title_fits(1, 6));
+}
+
+#[test]
+fn user_title_bytes_are_printable_ascii_only() {
+    assert!(title_is_printable_ascii(b"ring-3 window"));
+    assert!(title_is_printable_ascii(b" ~!"));
+    assert!(title_is_printable_ascii(b""));
+    assert!(!title_is_printable_ascii(b"line\nfeed"));
+    assert!(!title_is_printable_ascii(b"tab\ttitle"));
+    assert!(!title_is_printable_ascii(&[0x1F]));
+    assert!(!title_is_printable_ascii(&[0x7F]));
+    assert!(!title_is_printable_ascii("caf\u{00e9}".as_bytes()));
 }
