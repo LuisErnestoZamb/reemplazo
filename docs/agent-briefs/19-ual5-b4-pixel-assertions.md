@@ -111,6 +111,82 @@ report it**.
 6. `git diff --check` → 0.
 7. `git status --porcelain` → show it; confirm you changed only your files.
 
+### 4.1 The ring-3 crates are **standalone workspaces** — `cargo xtask check` does not compile them
+
+This is a **gate hole** found by the roadmap critical-path audit (2026-12-03).
+The root `Cargo.toml:3` lists the workspace members and **neither `user/net`
+nor `user/desktop` is among them**; each has its own `[workspace]` table.
+`cargo xtask check` builds only the root packages (`xtask/src/build.rs:3-124`),
+and `cargo fmt --all -- --check` likewise. **So the ring-3 code you are about
+to write is compiled by nobody until the operator runs the Docker/QEMU lane** —
+a compile error in it would surface only in the lane, as a failed boot.
+
+**Add these two host-side gates** (they are measured: the audit timed the
+`user/net` build at **23 s**, exit 0):
+
+```sh
+cargo build --manifest-path user/desktop/Cargo.toml --release --target x86_64-unknown-none
+cargo fmt --manifest-path user/desktop/Cargo.toml --all -- --check
+```
+
+Put the **target directory outside the repository** (e.g.
+`CARGO_TARGET_DIR=/tmp/reemplazo-b4-target`) so the build does not pollute the
+tree. Run them **before** the lane, not instead of it.
+
+`cargo clippy --manifest-path user/desktop/Cargo.toml --all-targets` is **not**
+a usable gate: the audit measured it failing on pre-existing lints and on
+`E0463 can't find crate for test` for the `no_std` bin. Do not try to make it
+green and do not report it as a failure of your slice.
+
+### 4.2 The QEMU framebuffer geometry is **not pinned** — this slice depends on it
+
+`xtask/src/qemu.rs:50-110` passes **no `-vga` and no `gfxmode`**, and the
+project's ISO GRUB config carries no `gfxmode` either. The project's own `wm`
+lane already knows the width varies (its harness handles both **1024×768**
+and **1280×800** — `xtask/src/wmtest.rs:646-647`). The band rule from B2c
+(`80c5fde`) makes this load-bearing: the console band is
+`console_rows × 8 × scale` rows, with `scale = min(width/640, height/400)`
+clamped to 1..2 → **200** rows at 1024×768 and **400** at 1280×800, and
+`gfx_window_create` **refuses** any frame that intersects the band.
+
+At a 640×480 default the window's 204×176 outer frame at `(660, 420)` does
+**not fit** at all (864 > 640), so `gfx_window_create` would answer `EINVAL`
+and the lane would fail for a **geometry** reason that reads like a logic bug.
+
+**The packet's framebuffer-size gate (≥ 864×596) is the mechanism that makes
+this safe** — keep it, and keep it **loud**: a lane that silently asserted
+against a smaller screen would be a false pass. If you find that the size
+gate is not actually reachable from the harness, **stop and report** rather
+than weakening it.
+
+**The operator's follow-up** (a separate slice, not this one) will pin the
+geometry for the `smoke-user` and `desktoptest` ISOs so the window placement
+is not a latent geometry dependency. Do **not** change the QEMU arguments
+yourself — `xtask/src/qemu.rs` is outside your file list.
+
+**The operator's measurement (2026-12-03) — the risk is real but currently
+not firing.** The nine committed `wmtest` baseline PPMs are **1280×800**
+(`P6 1280 800 255`), so the lanes run at 1280×800 today, where the console
+band is **400** rows and a 204×176 frame at `(660, 420)` fits with room to
+spare. The geometry is nevertheless **unpinned**: it is a property of the
+SeaBIOS/GRUB/QEMU version combination, not of the repository.
+
+**Why the operator did *not* simply pin `gfxmode` in the GRUB config.**
+`iso/boot/grub/grub.cfg` is the **real-hardware boot path**: the 2007
+MacBook2,1's GMA950 BIOS must offer the mode, and forcing
+`gfxmode 1280x800x32` in the shared ISO config would risk the actual target
+for a lane-only concern. Pinning the mode **per lane** (or deriving the
+placement from the observed framebuffer) is the correct shape, and it
+belongs to the separate slice above. **Do not** edit `iso/boot/grub/grub.cfg`
+either.
+
+**What this slice must therefore do.** The harness must **derive** the
+expected pixel coordinates from the **observed** framebuffer geometry (the
+PPM header gives the dimensions) and **fail loudly** when the geometry is
+too small for the window — the packet's ≥ 864×596 gate. A harness that
+hard-codes the coordinates and silently asserts against a smaller screen
+would be a false pass.
+
 **Do not run any Docker/QEMU lane** (`cargo xtask smoke*`, `desktoptest`,
 `wmtest`, `stdhello-test`) — reserved for the operator.
 

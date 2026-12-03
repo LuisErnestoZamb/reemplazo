@@ -1,7 +1,33 @@
 # Stage B3 — UAL-5: the ring-3 window proof (`USER_WINDOW_OK`)
 
-**Status:** ready to launch once **B2** lands and is cross-reviewed. B3 needs
-B2 but **not** B4 — the two are independent.
+**Status:** **landed** — `8cf4ae5` (author Kimi K3.1 Pro; the operator moved
+the window below the console band and added the band-refusal step). The
+operator's lanes: `smoke-user` **PASS** with **36** markers and
+`gfx: window intersects the console band` immediately before
+`USER_WINDOW_OK`; `wmtest` **PASS** with all nine PPM frames
+byte-identical; `desktoptest` **PASS**; the plain `smoke` **PASS** with 27
+markers and no ring-3 compositor line; 0 leftover containers.
+
+**The cross-model review (MiniMax-M3.1-Flash) landed: NOT VERIFIED — one F1,
+no F2, six F3.** The F1 is **step 3's `< 100 ms` hang guard**, which is
+**structurally incapable of failing** (the `time()` syscall is
+PIT-tick-derived and the user process runs with IF=0, so no IRQ0 can be
+delivered inside a present and the delta is always 0). The operator
+**independently re-derived** the whole chain (`pit::tick()` is called only
+from the IRQ0 handler at `kernel/src/idt.rs:398`; `int 0x80` uses the
+interrupt gate `USER_INTERRUPT_GATE = 0xEE` at `kernel/src/idt.rs:27`; the
+user frame is built with `rflags = 0x2` at
+`kernel/src/userland/sched.rs:319-324`; `sys_time` is `clock::now_ms()` at
+`kernel/src/userland/syscall.rs:246-248`) and **confirms the reviewer's
+finding**. The fix — delete the inert delta check, state the truth in the
+comment, and let the **lane timeout** be the hang guard — is a separate
+surgical slice; **B3 is not verified until it lands and is re-reviewed**.
+See §2.1.1 for the full verdict and the six F3s.
+
+**A dependency this packet did not anticipate: B2c** (`80c5fde`) — the
+spatial partition between the console band and the compositor. B2c changed
+step 2's placement and added step 6b; the table below reflects the landed
+shape.
 
 **Two landed dependencies, both required for the proof to mean anything:**
 
@@ -50,23 +76,94 @@ The blueprint's ten steps, in order:
 | # | call | expected |
 |---|---|---|
 | 1 | `gfx_surface_create(96, 64)` → handle; `gfx_surface_map(handle)` → VA; write a known pattern with ordinary CPL3 stores | the pattern is in the mapped VA |
-| 2 | `gfx_window_create(handle, 8, 8, b"win")` → id | the id is `> 0` |
-| 3 | `gfx_window_present(id)` → `0`; `time()` before/after → elapsed | `< 100 ms` (a **hang guard**) |
+| 2 | `gfx_window_create(handle, 660, 420, b"win")` → id | the id is `> 0` |
+| 3 | `gfx_window_present(id)` → `0` | the present **returns** (the **lane's** timeout is the hang guard — see below) |
 | 4 | `gfx_window_destroy(id)` → `0` | the window is gone |
 | 5 | `gfx_window_present(id)` → `EINVAL` | **stale window id** |
 | 6 | `gfx_window_create(0, …)` → `EINVAL` | **malformed surface handle** |
+| 6b | `gfx_window_create(handle, 8, 8, b"win")` → `EINVAL` | **inside the console band** |
 | 7 | `gfx_window_create(unmapped_surface, …)` → `EINVAL` | **never mapped** |
 | 8 | `gfx_window_create(too_small_surface, …)` → `EINVAL` | **geometry** |
 | 9 | `gfx_window_present(999_999)` → `EINVAL` | **unknown id** |
 | 10 | print **`USER_WINDOW_OK`** | — |
 
-**Step 3 is the hang guard and it matters.** The present runs with **IF=0**
-(the `int 0x80` gate is an interrupt gate) for roughly 3–8 ms on the target
-(blueprint §"The cost"), and it does so **under the user's CR3** — the
-blit reads only through the supervisor's identity map, so no CR3 switch and
-no user-page mapping is ever needed. A `time()` delta of `< 100 ms` bounds
-the whole call. The estimate is an estimate; the **measurement** is the
-gate.
+**Step 2's placement is not free — the window lives *below* the console band.**
+B2b's cross-review found that on the ring-3 path the mirrored text console and
+the compositor were two unarbitrated writers of the same panel. B2c
+(`80c5fde`) settled that with a **spatial partition**: the console owns the
+top band (`0..console_rows * 8 * scale` pixel rows — 400 rows at 1280×800,
+200 at 1024×768), the compositor owns every row below it, and
+`gfx_window_create` **refuses** a frame that intersects the band with
+`EINVAL` and the non-marker line `gfx: window intersects the console band`.
+A 96×64 client has a 100×90 outer frame, so `(660, 420)` puts it entirely
+below the 400-row band at 1280×800.
+
+**Step 6b** is the band refusal asserted from the ring-3 side. It uses the
+**same live, mapped surface** as step 2 so that the only rule it can trip is
+the band rule.
+
+**Step 3's hang guard was WRONG — corrected by the cross-review (2026-12-03).**
+The original text here said that a `time()` delta of `< 100 ms` bounds the
+present. **That check is structurally incapable of failing**, and the
+cross-review by MiniMax-M3.1-Flash proved it against the source:
+
+- `time()` (syscall **3**) is `crate::clock::now_ms()` — that is
+  `pit::ticks() * 1000 / pit::HZ` (`kernel/src/clock.rs:23-25`).
+- `pit::ticks()` is incremented **only** by the IRQ0 handler
+  (`kernel/src/pit.rs:39-41`, called from `kernel/src/idt.rs:398`).
+- The user process runs with **RFLAGS.IF = 0** (the frame is built with
+  `rflags = 0x2`, `kernel/src/userland/sched.rs:319-324`), and `int 0x80`
+  enters through an **interrupt gate** (`USER_INTERRUPT_GATE = 0xEE`,
+  `kernel/src/idt.rs:27`), which clears IF on entry.
+- The present is a **synchronous syscall** with no `yield_now()` in it, so
+  **no IRQ0 is delivered between the two readings**. The repository already
+  states this truth itself for the network path
+  (`kernel/src/userland/net.rs:427-431`: *"A PIT-based deadline never expires
+  with IF masked … an unreachable peer would hang ring 0 forever"* — which is
+  exactly why that loop carries a separate **iteration budget**).
+
+Therefore `after - before` is **always 0**, for a 3 ms present and for a
+10 s one alike. The original assertion therefore passed vacuously: it
+created false confidence that a hang was bounded, while bounding nothing.
+
+**What the hang guard actually is.** The **lane's** timeout is the real
+guard: `smoke-user` fails the boot if the marker chain does not complete
+within its budget. A **ring-3-visible free-running counter** does not exist
+today — `clock_monotonic` is syscall **42** under decision D-15 and is
+**not live** (the live ABI is `0..=39`). So the correct fix is to **delete
+the inert delta check**, say the truth in the comment, and rely on the lane
+timeout. A *real* latency gate needs a kernel-side free-running counter and
+is a **separate slice** (it belongs with UAL-7's clocks, not here).
+
+**Do not** try to make the old check work by "fixing" the clock — that would
+change the live ABI's semantics for every consumer. **Do not** weaken the
+lane timeout.
+
+### 2.1.1 The rest of the cross-review's verdict (recorded for the fix slice)
+
+The review found **no F2** and one **F1** (the vacuous guard above). It
+independently confirmed: the peak live-surface count is exactly **2** at
+every instant and never transiently **3**; the release ordering
+(`map` → `unmap` → `retire`) is correct; **step 6b is not vacuous** (the
+100×90 outer frame at `(8, 8)` *fits* the 1280×800 framebuffer, so it is the
+**band** rule — and not `client_frame_fits` — that refuses it); the
+minimum-geometry step fires the 76×34 rule with `title_fits(3, 32)` an exact
+tie; the overflow clause's `after >= before && …` short-circuit makes the
+subtraction safe and is the right backwards-clock guard; the physical-frame
+read path, the array-to-array compare, the alignment/length (24 576 bytes =
+exactly the 6 mapped pages), the slice's lifetime before the unmap, and the
+absence of a `nomem` reorder are all sound; `expect` aborts with
+`FATAL: unet: <label>` + `exit(1)`; the marker insertion is pure (35 → 36,
+order intact); and the foreign-handle `EPERM` gap is honestly unreachable
+from a single-process lane.
+
+Six **F3** observations (optional hardening, from the same review): the band
+step cannot say **which** rule refused; the title tie in step 8; `999_999`
+exercises the *malformed-id* branch, so an **unknown slot** (`263`) would be
+the better probe; the stale-id step reaches `EINVAL` via the empty-slot
+branch rather than the generation guard; the "bytes unchanged" claim covers
+16 of 24 576 bytes (the `0x55`/`0xAA` filler is never read back); and the
+`SAFETY` comment omits the aliasing clause.
 
 **Steps 5–9 are the fail-closed proof.** Each one must leave the state
 unchanged: no window created, no id allocated, no generation bumped, no
@@ -129,6 +226,46 @@ must change, **stop and report it**.
 5. `cargo fmt --all -- --check` → 0.
 6. `git diff --check` → 0.
 7. `git status --porcelain` → show it; confirm you changed only your files.
+
+### 4.1 The ring-3 crates are **standalone workspaces** — `cargo xtask check` does not compile them
+
+This is a **gate hole** found by the roadmap critical-path audit (2026-12-03).
+The root `Cargo.toml:3` lists the workspace members and **neither `user/net`
+nor `user/desktop` is among them**; each has its own `[workspace]` table.
+`cargo xtask check` builds only the root packages (`xtask/src/build.rs:3-124`),
+and `cargo fmt --all -- --check` likewise. **So the ring-3 code you are about
+to write is compiled by nobody until the operator runs the Docker/QEMU lane** —
+a compile error in it would surface only in the lane, as a failed boot.
+
+**Add these two host-side gates** (measured: the audit timed the `user/net`
+build at **23 s**, exit 0):
+
+```sh
+cargo build --manifest-path user/net/Cargo.toml --release --target x86_64-unknown-none
+cargo fmt --manifest-path user/net/Cargo.toml --all -- --check
+```
+
+Put the **target directory outside the repository** (e.g.
+`CARGO_TARGET_DIR=/tmp/reemplazo-b3-target`) so the build does not pollute the
+tree. Run them **before** the lane, not instead of it.
+
+`cargo clippy --manifest-path user/net/Cargo.toml --all-targets` is **not** a
+usable gate: the audit measured it failing on a pre-existing lint
+(`user/net/src/legacy.rs:221`, `manual_is_multiple_of`) and on `E0463 can't
+find crate for test` for the `no_std` bin. Do not try to make it green and do
+not report it as a failure of your slice.
+
+### 4.2 The QEMU framebuffer geometry is **not pinned**
+
+`xtask/src/qemu.rs:50-110` passes **no `-vga` and no `gfxmode`**. The
+project's `wm` lane already handles both **1024×768** and **1280×800**
+(`xtask/src/wmtest.rs:646-647`). Under B2c's band rule the console band is
+200 rows at 1024×768 and 400 at 1280×800, so a window placed **below** the
+band is geometry-dependent: a fixed `(660, 420)` does not fit at all on a
+640×480 screen (its 204×176 frame needs 864 columns). **B3's placement must
+be below the band at the *lane's* geometry**, and the lane's geometry is the
+operator's to pin — see the B4 packet's §4.2. Do **not** change the QEMU
+arguments yourself; `xtask/src/qemu.rs` is outside your file list.
 
 **Do not run any Docker/QEMU lane** (`cargo xtask smoke*`, `desktoptest`,
 `wmtest`, `stdhello-test`) — reserved for the operator.

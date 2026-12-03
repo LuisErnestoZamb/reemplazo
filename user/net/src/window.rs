@@ -1,8 +1,13 @@
 //! UAL-5 ring-3 window proof, run between the surface and network proofs.
 //!
-//! A mapped CPL3 surface becomes a compositor window, is presented within a
-//! bounded time, and is destroyed. Stale/unknown window ids, malformed surface
-//! handles, never-mapped surfaces, and sub-minimum geometry must all fail closed.
+//! A mapped CPL3 surface becomes a compositor window, is presented, and is
+//! destroyed. Stale/unknown window ids, malformed surface handles,
+//! never-mapped surfaces, and sub-minimum geometry must all fail closed.
+//!
+//! The present is guarded by the **lane's** timeout, not by an in-guest
+//! elapsed-time check: `time()` is PIT-tick-derived and the user process
+//! runs with interrupts disabled, so it cannot advance inside a syscall.
+//! See step (3) for the full argument.
 
 use userlib as sys;
 
@@ -15,7 +20,6 @@ const SMALL_WIDTH: u64 = 32;
 const SMALL_HEIGHT: u64 = 32;
 const PATTERN: &[u8; 16] = b"UAL5_RING3_PIXEL";
 const TITLE: &[u8] = b"win";
-const PRESENT_LIMIT_MS: i64 = 100;
 /// The window lives **below** the console's text band (the top
 /// `rows * 8 * scale` pixel rows of the framebuffer): the mirrored text
 /// console owns that band and the compositor owns everything under it, so
@@ -66,17 +70,36 @@ pub fn prove() {
     let window = sys::gfx_window_create(handle, WINDOW_X, WINDOW_Y, TITLE);
     expect(window > 0, b"window create");
 
-    // (3) time() has 10-ms resolution, so this is a hang guard, not a precise
-    // latency benchmark. The synchronous full-scene present must take <100 ms.
-    let before = sys::time();
-    expect(before >= 0, b"window clock before present");
+    // (3) The present must return. It is a synchronous syscall that copies the
+    // surface through the compositor, so its work is bounded by the surface's
+    // own pixel count; a hang here is a kernel bug, not a slow copy.
+    //
+    // There is deliberately **no elapsed-time assertion** here. The obvious
+    // one — `time()` before and after, expecting a delta under 100 ms — is
+    // **structurally incapable of failing** and was removed after the
+    // cross-review proved it (2026-12-03):
+    //
+    //   * `time()` (syscall 3) is `clock::now_ms()` = `pit::ticks() * 1000 /
+    //     pit::HZ`, and `pit::ticks()` is incremented **only** by the IRQ0
+    //     handler.
+    //   * The user process runs with RFLAGS.IF = 0, and `int 0x80` enters
+    //     through an interrupt gate, which clears IF on entry.
+    //   * This present never yields, so no IRQ0 is delivered between the two
+    //     readings.
+    //
+    // The delta is therefore **always 0**, for a 3 ms present and for a 10 s
+    // one alike: the old check passed vacuously and bounded nothing. The
+    // repository states the same truth for the network path
+    // (`kernel/src/userland/net.rs`: "A PIT-based deadline never expires with
+    // IF masked"), which is why that loop carries a separate iteration
+    // budget instead of a clock deadline.
+    //
+    // The **real** hang guard is the lane's own timeout: if this present does
+    // not return, `smoke-user` fails the boot. A ring-3-visible free-running
+    // counter does not exist yet — `clock_monotonic` is syscall 42 and is not
+    // live — so a real latency gate is a separate slice, not this one.
     let presented = sys::gfx_window_present(window);
-    let after = sys::time();
     expect(presented == 0, b"window present");
-    expect(
-        after >= before && after - before < PRESENT_LIMIT_MS,
-        b"window present exceeded 100ms",
-    );
 
     // (4)-(6) Destruction retires the id. A stale id and a malformed surface
     // handle are both refused without creating a replacement window.
