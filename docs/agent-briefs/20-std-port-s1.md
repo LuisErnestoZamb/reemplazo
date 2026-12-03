@@ -2,7 +2,12 @@
 
 **Status:** not started. S0 shipped (`c794430`): a reproducible patched
 `rust-src` substrate, the `singlethread` probe resolved, the diagnostics
-11 → 4 with no new diagnostic. S0's review fixes are stage A2.
+11 → 4 with no new diagnostic. S0's review fixes are stage A2 (the scripts'
+N1/N2 landed in `18bbaf9`; the GLM re-review is owed).
+
+**This stage is blocked on UAL-5's B2** for the *numbering* only: B2 takes
+syscalls 37–39, so the plan's proposed numbers move from 37–55 to **40–58**
+in B2's commit. D5–D7 use the post-renumber numbers.
 
 **Goal:** a ring-3 binary linked against the **real upstream `std`** (patched,
 not reimplemented) runs `format!`, allocates, grows a `Vec`, writes to stdout,
@@ -42,9 +47,9 @@ Each is one slice, one review, one commit. The order is forced.
 | **D2** | **`sys/io/error/reemplazo`.** The four exported functions, mapping the kernel's errno set (`EINVAL -1`, `EFAULT -2`, `EAGAIN -11`, `ENOMEM -12`, `EPERM -13`, `EBUSY -16`, `ENOSYS -38`) onto `std::io::ErrorKind`. | One diagnostic gone (4 → 3); a ring-3 test that provokes each errno sees the right `ErrorKind`. |
 | **D3** | **The TLS key backend.** `sys/thread_local/key/reemplazo` with `Key`, `LazyKey`, `get`, `set`. The key path must be **truthful**: `singlethread: true` does not remove the requirement, it only moves it. | The remaining diagnostics gone (3 → 0); `thread_local!` works in a single-threaded program. |
 | **D4** | **A mapping-backed `GlobalAlloc`.** The S0 stub returns null (legal per upstream's contract: null means failure → `AllocError` → abort), but a real `std` needs an allocator. It must map and unmap through the kernel's bounded anonymous mappings, and it must honour arbitrary alignments — `mmap` is only 4 KiB-aligned, so either the PAL does the alignment work or the proposed `mem_map_aligned` (46 in the plan) lands first. | `Vec` grows and shrinks; the live-page budget is never exceeded; an over-allocation is eventually trimmed. |
-| **D5** | **Clocks, entropy, fs seek/truncate/unlink/rename, argv/envp, aligned mapping.** The S1 syscall set, 37–46 in the plan. Each number lands in the kernel, the `userlib` mirror and the §4 table **in the same change**. | `Instant::now`, `SystemTime::now`, `thread::sleep`, `HashMap`'s `RandomState`, `File::seek`/`set_len`, `fs::remove_file`/`rename`, `env::args` all work in a ring-3 test. |
-| **D6** | **S2: threads, TLS base publication, futex.** `thread_create`/`thread_join`/`thread_exit` (47–49), `tls_set` (50), `futex_wait`/`futex_wake` (51–52). The scheduler must publish each thread's FS base instead of zeroing it (`kernel/src/userland/sched.rs:552` today). | A two-thread ring-3 test that exchanges data through a `Mutex` and a `Condvar`. |
-| **D7** | **S3: generalised spawn, wait-any, pipes.** 53–55. The spawn path must leave the single registered `/GIT.ELF` executable (`kernel/src/userland/spawn.rs:66`), and the argc/argv/envp startup contract that `runtime_entry` needs must be settled. | A ring-3 test spawns a second `std` binary with arguments and an environment, pipes its output, and observes its exit status. |
+| **D5** | **Clocks, entropy, fs seek/truncate/unlink/rename, argv/envp, aligned mapping.** The S1 syscall set — the plan's numbers, **40–49** after UAL-5's renumber. Each number lands in the kernel, the `userlib` mirror and the §4 table **in the same change**. | `Instant::now`, `SystemTime::now`, `thread::sleep`, `HashMap`'s `RandomState`, `File::seek`/`set_len`, `fs::remove_file`/`rename`, `env::args` all work in a ring-3 test. |
+| **D6** | **S2: threads, TLS base publication, futex.** `thread_create`/`thread_join`/`thread_exit` (**50–52**), `tls_set` (**53**), `futex_wait`/`futex_wake` (**54–55**). The scheduler must publish each thread's FS base instead of zeroing it (`kernel/src/userland/sched.rs:552` today). | A two-thread ring-3 test that exchanges data through a `Mutex` and a `Condvar`. |
+| **D7** | **S3: generalised spawn, wait-any, pipes.** **56–58**. The spawn path must leave the single registered `/GIT.ELF` executable (`kernel/src/userland/spawn.rs:66`), and the argc/argv/envp startup contract that `runtime_entry` needs must be settled. | A ring-3 test spawns a second `std` binary with arguments and an environment, pipes its output, and observes its exit status. |
 
 ## Rules for this stage
 
@@ -83,9 +88,16 @@ count is the progress metric, and it must go **down**, never sideways.
 ## The plan
 
 `docs/std-port-plan.md` is the authoritative plan: the 11 original errors
-verbatim, the PAL inventory, the proposed numbers (now **37–55**), the memory
-budget, the S0–S4 stages, and the ranked risks with falsifiers. Read §4, §6
-and §9 before starting a sub-stage.
+verbatim, the PAL inventory, the proposed numbers (now **40–58** — the plan's
+original 37–55 move by **+3** when UAL-5's B2 takes 37–39, and that renumber
+lands **in B2's commit**, not here), the memory budget, the S0–S4 stages, and
+the ranked risks with falsifiers. Read §4, §6 and §9 before starting a
+sub-stage.
+
+**The numbering is a hard coupling.** If UAL-5's B2 has not landed, the
+plan's table still reads 37–55 and the numbers in D5–D7 above are wrong.
+Check `docs/syscall-abi.md`'s title and the plan's §4.2 table before you
+trust either.
 
 ## Verification
 
