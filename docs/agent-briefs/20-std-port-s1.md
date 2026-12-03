@@ -12,12 +12,24 @@ new syscall number**, so they can run in parallel with the window track —
 D2's packet is `22-std-d2-io-error-pal.md` and D3's is
 `23-std-d3-tls-key-backend.md`.
 
-**The effective order is D2 → D3 → D1 → D4.** D1 (the page-cap raise) must
+**The effective order is D2 → D3 → D3b → D1 → D4.** D1 (the page-cap raise) must
 precede D4 (the allocator), but D1's *numbers* must be measured from the real
-ELF — and the real ELF only exists once the `std` library compiles. So the
-two pure `std`-patch slices come first; both are independent of B2 and of each
-other's kernel side (they touch disjoint patch files, and D3 must land after
-D2 so the preparer's patch loop is already in place).
+ELF — and the real ELF only exists once the `std` library compiles **and
+links**. The three pure `std`-patch slices come first; all of them are
+independent of B2 and of each other's kernel side (they touch disjoint patch
+files, and D3 must land after D2 so the preparer's patch loop is already in
+place).
+
+**D3b was discovered by measurement, not by reading.** The operator built
+the patched `std` in a scratch tree, one slice at a time, and the diagnostic
+count behaves as follows: S0 alone = **4**; **+D2** = **1** (the TLS key
+import); **+D3** = **2** (two `fill_bytes` errors that D3 *revealed* — rustc's
+cascade masks the later errors behind the earlier ones); **+D3b** = **0**, and
+the build **exits 0**. The operator has already proved, in scratch, that a
+`std`-linked binary (`format!`, `String`, `Vec`, `HashMap`) links against the
+patched `std` with **exit 0**, and measured its page-rounded `PT_LOAD`
+extents: **8 pages** across three segments — that is D1's sizing input, and
+the ISA scan found **no** SSE4+/AVX instructions.
 
 **Goal:** a ring-3 binary linked against the **real upstream `std`** (patched,
 not reimplemented) runs `format!`, allocates, grows a `Vec`, writes to stdout,
@@ -55,7 +67,8 @@ Each is one slice, one review, one commit. The order is forced.
 |---|---|---|
 | **D1** | **Raise the user-page caps.** The loader's page-rounded `PT_LOAD` extents and the 16 KiB stack are charged against the same 64 pages before the heap gets anything. Raise the per-process live-page budget and the per-mapping budget to what a `std` program actually needs, and keep the accounting exact. | The trivial `std` proxy links and runs; `mmpolicy`'s budget tests updated to the new numbers; the anonymous cap still bounds a runaway process. |
 | **D2** | **`sys/io/error/reemplazo`.** The four exported functions, mapping the kernel's errno set (`EINVAL -1`, `EFAULT -2`, `EAGAIN -11`, `ENOMEM -12`, `EPERM -13`, `EBUSY -16`, `ENOSYS -38`) onto `std::io::ErrorKind`. | **Three diagnostics gone (4 → 1)** — the three that share the one cause (the unmatched `cfg_select`, the two unresolved-import groups) clear together; a ring-3 test that provokes each errno sees the right `ErrorKind`. The packet is `22-std-d2-io-error-pal.md`. |
-| **D3** | **The TLS key backend.** `sys/thread_local/key/reemplazo` with `Key`, `LazyKey`, `get`, `set`. The key path must be **truthful**: `singlethread: true` does not remove the requirement, it only moves it. | The remaining diagnostic gone (**1 → 0**, after D2's 4 → 1) and the build exits **0**; the packet is `23-std-d3-tls-key-backend.md`. A working `thread_local!` additionally needs **D4** (the value is allocated with the global allocator) and the exit-time destructor needs UAL-8's thread-exit path — D3 must say so, not claim it. |
+| **D3** | **The TLS key backend.** `sys/thread_local/key/reemplazo` with `Key`, `LazyKey`, `get`, `set`. The key path must be **truthful**: `singlethread: true` does not remove the requirement, it only moves it. | The TLS diagnostic gone (**1 → 2** after D2's 4 → 1 — D3 *reveals* the `random` backend's two errors, which the cascade had masked); the packet is `23-std-d3-tls-key-backend.md`. A working `thread_local!` additionally needs **D4** (the value is allocated with the global allocator) and the exit-time destructor needs UAL-8's thread-exit path — D3 must say so, not claim it. |
+| **D3b** | **The random backend.** `sys/random/reemplazo` with `fill_bytes` (and, depending on the chosen shape, `hashmap_random_keys`). Found by **measurement**: rustc's cascade was hiding it behind the TLS error. | The last two diagnostics gone (**2 → 0**) and the build **exits 0**; the packet is `25-std-d3b-random-backend.md`. `fill_bytes` must fail **loudly** (there is no entropy syscall yet — the planned `random_bytes` is syscall 43, a later stage); `hashmap_random_keys` must not allocate (the allocator is still the S0 stub until D4) and must not claim to be cryptographically secure. |
 | **D4** | **A mapping-backed `GlobalAlloc`.** The S0 stub returns null (legal per upstream's contract: null means failure → `AllocError` → abort), but a real `std` needs an allocator. It must map and unmap through the kernel's bounded anonymous mappings, and it must honour arbitrary alignments — `mmap` is only 4 KiB-aligned, so either the PAL does the alignment work or the proposed `mem_map_aligned` (46 in the plan) lands first. | `Vec` grows and shrinks; the live-page budget is never exceeded; an over-allocation is eventually trimmed. |
 | **D5** | **Clocks, entropy, fs seek/truncate/unlink/rename, argv/envp, aligned mapping.** The S1 syscall set — the plan's numbers, **40–49** after UAL-5's renumber. Each number lands in the kernel, the `userlib` mirror and the §4 table **in the same change**. | `Instant::now`, `SystemTime::now`, `thread::sleep`, `HashMap`'s `RandomState`, `File::seek`/`set_len`, `fs::remove_file`/`rename`, `env::args` all work in a ring-3 test. |
 | **D6** | **S2: threads, TLS base publication, futex.** `thread_create`/`thread_join`/`thread_exit` (**50–52**), `tls_set` (**53**), `futex_wait`/`futex_wake` (**54–55**). The scheduler must publish each thread's FS base instead of zeroing it (`kernel/src/userland/sched.rs:552` today). | A two-thread ring-3 test that exchanges data through a `Mutex` and a `Condvar`. |
