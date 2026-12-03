@@ -1,8 +1,10 @@
 # Stage D1 — raise the page caps, sized from the real `std` ELF
 
 **Status:** ready to launch **after D2, D3 and D3b have landed** (the numbers
-below come from a build that has them). **Independent of UAL-5's B2** — it
-touches no syscall number and no file that B2 touches.
+below come from a build that has them) **and after D3b's ISA-scanner fix has
+landed** (D1 sizes a cap from that artifact, so the scanner that certifies it
+must be the trustworthy one). **Independent of UAL-5's B2** — it touches no
+syscall number and no file that B2 touches.
 
 **Author:** Kimi K3.1 Pro. **Reviewer:** a model that did not author it.
 
@@ -18,6 +20,13 @@ actual page-rounded `PT_LOAD` extents.
   real ELF, and the real ELF only exists once the patched `std` compiles
   **and** links. If the `std` build is still red, D1 must **STOP and report
   that** — do not guess the numbers.
+- **D3b's ISA-scanner fix must have landed.** The original
+  `user/stdpal/scan_isa.py` lacked the repository's `FORBIDDEN_OTHER` set and
+  **passed an empty disassembly**. D1's ISA evidence must come from the
+  **fixed, two-argument** scanner — the disassembly **and** the
+  `rustc --print cfg` output for this target. If the scanner is still
+  one-argument, or the cfg gate is missing, **STOP and report that**; the
+  artifact's cleanliness is the premise of the measurement.
 - **D1 must precede D4** (the allocator): the allocator needs the raised
   cap to exist. D1 is *sized* from the ELF, so it comes after D3b; D4 comes
   after D1.
@@ -43,6 +52,26 @@ EXIT=0
 ```
 
 And the ISA scan: **no** SSE4+/AVX instructions.
+
+> **The ISA scan must go through the *fixed* scanner.** D3b's cross-review
+> found the original `user/stdpal/scan_isa.py` untrustworthy: it lacked the
+> repository's `FORBIDDEN_OTHER` set and it **passed an empty disassembly**
+> (`ISA_SCAN_OK instructions=0`). The fixed scanner takes **two** arguments —
+> the `llvm-objdump` disassembly **and** the file produced by
+> `rustc -Zunstable-options --print cfg --target targets/x86_64-reemplazo-user.json -C target-cpu=x86-64` —
+> and fails closed on an empty disassembly, on any post-v1 mnemonic, and on
+> any target feature outside the baseline allowlist. **D1 must not launch
+> until that fix has landed**: the whole point of D1 is to size a cap from
+> this artifact, and an artifact that a broken scanner called clean is not a
+> measurement.
+>
+> The nine `tzcnt` sites the review flagged are **not** post-v1 instructions:
+> the bytes are `F3 0F BC`, LLVM's deliberate `rep bsf` lowering of
+> `llvm.cttz` without BMI, which is x86-64-v1-legal and executes as BSF on
+> the Merom. The fixed scanner accepts that alias **only** under the
+> mandatory target-feature gate, which proves the target has no BMI/LZCNT.
+> D1 must quote the **new** `ISA_SCAN_OK` line, including
+> `rep_bsf_bsr_aliases=N` and `cfg_target_features=K`.
 
 > **The measurement is a *floor*, not a ceiling.** The fixture is a small
 > program; a real application will pull in more of `std`. The numbers here
@@ -202,6 +231,11 @@ the existing ring-3 loader.
    `x86_64-unknown-none`.
 7. **The ISA ceiling**: the kernel cross-build must not emit SSE4+/AVX
    (the kernel is `x86_64-unknown-none` and the target's ceiling is SSSE3).
+   The `std`-linked ELF must additionally pass the **fixed, two-argument**
+   `scan_isa.py` — the disassembly **and** the `rustc --print cfg` output
+   for this target — and the report must quote the resulting `ISA_SCAN_OK`
+   line with `forbidden_target_features=0`. A one-argument scan, or a scan
+   that did not run the cfg gate, is **not** evidence.
 8. **The existing tests must not have been weakened.** Diff
    `mmpolicy/tests/policy.rs`: the new tests may be **added**; an existing
    assertion may only be **tightened**, never relaxed.

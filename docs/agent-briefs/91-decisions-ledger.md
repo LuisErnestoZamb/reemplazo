@@ -198,3 +198,71 @@ with the next model when the previous one actually failed.
 
 The chain is also mirrored in `AGENTS.md`'s *Model routing and review policy*,
 which is where a new agent reads it first.
+
+---
+
+## D-15 — One reserved syscall block, 40–60, published as a single table
+
+**Decided by the operator on 2026-12-03.**
+
+The live ABI is **40 numbers, `0..=39`**; the next free number is **40**. The
+`std` port's plan (`docs/std-port-plan.md`) proposes a block of **19** numbers
+for the `std` PAL's needs, and UAL-6 (the unified ring-3 input service) needs
+**two** more for `gfx_event_read` / `gfx_wait_event`. The two proposals
+collided on **40** and **41**.
+
+**The decision: one reserved block, 40–60, with one canonical table.**
+
+| # | syscall | owner |
+|---|---|---|
+| 40 | `gfx_event_read` | UAL-6 |
+| 41 | `gfx_wait_event` | UAL-6 |
+| 42 | `clock_monotonic` | UAL-7 + `std` S1 |
+| 43 | `clock_realtime` | UAL-7 + `std` S1 |
+| 44 | `clock_sleep` | UAL-7 + `std` S1 |
+| 45 | `random_bytes` | `std` S1 |
+| 46 | `fs_seek` | `std` S1 |
+| 47 | `fs_truncate` | `std` S1 |
+| 48 | `fs_unlink` | `std` S1 |
+| 49 | `fs_rename` | `std` S1 |
+| 50 | `proc_args` | `std` S1 |
+| 51 | `mem_map_aligned` | `std` S1 |
+| 52 | `thread_create` | UAL-8 + `std` S2 |
+| 53 | `thread_join` | UAL-8 + `std` S2 |
+| 54 | `thread_exit` | UAL-8 + `std` S2 |
+| 55 | `tls_set` | UAL-8 + `std` S2 |
+| 56 | `futex_wait` | `std` S2 |
+| 57 | `futex_wake` | `std` S2 |
+| 58 | `spawn_path` | `std` S3 |
+| 59 | `wait_any` | `std` S3 |
+| 60 | `pipe_create` | `std` S3 |
+
+**What this preserves.** The `std` plan's **internal order is unchanged** —
+its proposed block simply shifts by **+2** (40–58 → 42–60), which is exactly
+the move the repository has already made twice (33–55 → 37–55 → 40–58) each
+time a live slice took the lower numbers. UAL-7's `clock_sleep` and UAL-8's
+`thread_create` / `thread_join` / `tls_set` were **already** in that block;
+they are now the *same* numbers, not a second copy, so the two tracks never
+allocate the same syscall twice.
+
+**Why a single table.** Every prior renumbering was a **chase**: a proposal
+moved when a live slice landed, and the references (`random_bytes` = 43 in
+the D3b patch, the README, the build log and three briefs; `mem_map_aligned`
+= 49 in the plan and in D4's packet) had to be re-derived each time. One
+published table, owned in one place, ends the chase: a future slice takes its
+number from the table instead of inventing a block.
+
+**What does not change.** The **live** numbers `0..=39` keep their values —
+this decision moves **proposed** numbers only, exactly as the earlier
+renumberings did. The ABI **guard** (`xtask/src/abi.rs`) reads only the
+*live* numbers, so no guard change is implied; a slice that lands one of
+these numbers must add it to `kernel/src/userland/syscall.rs`,
+`userlib/src/lib.rs` and `docs/syscall-abi.md` **together**, and the guard
+then pins the three.
+
+**Still to be done by the operator:** publish the table in one canonical
+place and re-derive the stale references (`random_bytes` 43 → **45**,
+`mem_map_aligned` 49 → **51**, and the `std` plan's block 40–58 → **42–60**)
+in one pass. Those files were being edited by other agents when this decision
+was taken, so the renumbering was deliberately **deferred** rather than
+applied piecemeal.
