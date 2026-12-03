@@ -295,3 +295,251 @@ without UAL-8's thread-exit path; consequently `rt::thread_cleanup` and
 `thread_local!` destructors do not run. `rt::cleanup()` is separate and is not
 being discussed here. A working `thread_local!` also needs D4's allocator: the
 S0 allocator returns null and upstream aborts with `"Allocation failure"`.
+
+## D3b: the random backend takes the count from 2 to 0 and links `std`
+
+Recorded on 2026-12-03 with the same pinned toolchain and build options. The
+BEFORE tree had `0001` + `0002` + `0003`; the AFTER tree adds only
+`0004-std-random-reemplazo-s1.patch`. These are raw primary diagnostics,
+excluding the final Cargo summary from the count.
+
+### D3b BEFORE: allocator, I/O-error, and TLS-key patches
+
+The preparer exited **0**. The build ran from `user/stdpal/` with
+`CARGO_TARGET_DIR=target/stdpal/d3b-baseline-target`; the complete log is
+`target/stdpal/logs/d3b-before.log`.
+
+Exit code: **101**. Exact primary diagnostic list and locations (notes omitted):
+
+```text
+error[E0425]: cannot find function `fill_bytes` in module `sys`
+   --> target/stdpal/rust-src/library/std/src/random.rs:148:14
+error[E0425]: cannot find function `fill_bytes` in this scope
+   --> target/stdpal/rust-src/library/std/src/sys/random/mod.rs:121:5
+error: could not compile `std` (lib) due to 2 previous errors
+```
+
+There were exactly **2** primary diagnostics and **0** warnings.
+
+### D3b AFTER: the `reemplazo` random backend
+
+The patch uses **Shape B**. Its `cfg_select!` arm exports both `fill_bytes` and
+`hashmap_random_keys` from the new `sys/random/reemplazo.rs`, and its second
+hunk adds `target_os = "reemplazo"` to the `#[cfg(not(any(...)))]` exclusion
+list. Thus upstream's free `hashmap_random_keys` is not compiled for this
+target: it cannot duplicate the exported name or call the deliberately
+aborting `fill_bytes`.
+
+The new backend is exactly:
+
+```rust
+use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_SEED: AtomicU64 = AtomicU64::new(0);
+
+pub fn fill_bytes(_: &mut [u8]) {
+    panic!("Reemplazo has no entropy source: random_bytes syscall 43 is not implemented");
+}
+
+pub fn hashmap_random_keys() -> (u64, u64) {
+    let stack = 0u8;
+    let stack_address = ptr::from_ref(&stack).addr() as u64;
+    let sequence = NEXT_SEED.fetch_add(1, Ordering::Relaxed);
+    let k1 = stack_address ^ sequence;
+    let k2 = stack_address ^ sequence.wrapping_add(1);
+    (k1, k2)
+}
+```
+
+Its `fill_bytes` doc comment states that no OS entropy source exists, that the
+proposed `random_bytes` syscall **43** after the UAL-5 renumber is future D5–D7
+work, and that `panic-strategy = "abort"` makes the panic a loud abort. D3b
+adds no syscall and leaves the live ABI unchanged. The panic is the one
+intentional panic in the new file; it is the fail-closed mechanism, not an
+error-handling shortcut.
+
+The security-posture wording in the module is quoted verbatim:
+
+> These keys are not cryptographically secure and are not unpredictable
+> across boots. Their only purpose is to blunt hash-flooding by varying the
+> hash seed; `HashMap`'s `RandomState` uses them as a seed, not as a secret.
+
+The keys use no `Box`, `Vec`, `String`, allocator, or syscall. XOR with one
+stack address preserves the difference between consecutive counter values, so
+`k1 != k2`; the atomic counter makes successive pairs differ. This is only a
+hash-seed staging measure, not cryptographic randomness or a defense against
+an attacker who can predict the seed.
+
+The AFTER build used:
+
+```sh
+RUST_SRC=$(./prepare-sysroot.sh)
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  CARGO_TARGET_DIR=target/stdpal/d3b-after-target \
+  cargo +nightly-2026-11-20 -Zjson-target-spec build --release \
+    -Z build-std=std,panic_abort \
+    -Z build-std-features=compiler-builtins-mem \
+    --target targets/x86_64-reemplazo-user.json
+```
+
+The complete log is `target/stdpal/logs/d3b-after.log`. Exit code: **0**. Exact
+primary diagnostic list: **(empty)**. Count: **0**. Warnings: **0**. Cargo names
+`target/stdpal/rust-src/library/std` as the `std` source and finishes the
+release build successfully.
+
+### D3b difference table
+
+| BEFORE item | AFTER state | Reason |
+| --- | --- | --- |
+| `std/src/random.rs:148` missing `sys::fill_bytes` | **Cleared** | The `reemplazo` dispatch arm exports the fail-closed function. |
+| `sys/random/mod.rs:121` missing local `fill_bytes` | **Cleared** | The new target is excluded from upstream's free `hashmap_random_keys`; its own backend exports both required names. |
+| Summary | **Changed** from 2 previous errors to a successful build | Both raw primary diagnostics removed; zero added. |
+| New diagnostics or warnings | **None** | The AFTER diagnostic and warning lists are both empty. |
+| Real `std`-linked executable | **Linked** | The opt-in example below links with exit 0. |
+
+The arithmetic is **2 - 2 = 0**, and the build exit changes **101 → 0**. This
+is the measured D3b gate, not merely an inspection of the patch.
+
+### Real `std`-linked example, ELF extents, and ISA
+
+`examples/std-linked.rs` is opt-in, so the default `no_std` `core,alloc`
+fixture is unchanged. It has `#![feature(restricted_std)]` and uses `format!`,
+`String`, `Vec`, and `HashMap`. The existing `.cargo/config.toml` supplies
+`[unstable] json-target-spec = true` and `-C target-cpu=x86-64`; no native CPU
+feature detection is used. The package build script still supplies `user.ld`'s
+layout and default `ENTRY(_start)`. The additional `examples/std-linked.ld`
+overlay contains `ENTRY(main)`, so the exported Rust `main` roots the link
+without changing that default fixture or requiring a `_start` stub. Reproduce
+the clean build and link from `user/stdpal/` with:
+
+```sh
+RUST_SRC=$(./prepare-sysroot.sh)
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  CARGO_TARGET_DIR=target/stdpal/d3b-std-linked-target \
+  cargo +nightly-2026-11-20 rustc --release --example std-linked \
+    -Z build-std=std,panic_abort \
+    -Z build-std-features=compiler-builtins-mem \
+    -- -C "link-arg=-T$PWD/examples/std-linked.ld"
+```
+
+This single clean Cargo invocation built upstream `std` and linked the example.
+It exited **0** with **0** primary diagnostics and **0** warnings. The artifact
+is:
+
+```text
+target/stdpal/d3b-std-linked-target/x86_64-reemplazo-user/release/examples/std-linked
+```
+
+It is **46,232 bytes**, SHA-256
+`a82d82ad4ec92c23f78b51911815bacbccfc80288625d6f9151a3fbd62574d05`.
+It is ELF64 little-endian `ET_EXEC`, `EM_X86_64`, entry `0x8000001de0` (the
+`main` symbol), with three `PT_LOAD`s plus `PT_GNU_RELRO` and `PT_GNU_STACK`. Page-rounded extents
+(end exclusive) are:
+| Flags | File/memory bytes | Page-rounded virtual extent | Pages |
+| --- | ---: | --- | ---: |
+| `R-X` | 17,509 / 17,509 | `0x8000001000..0x8000006000` | 5 |
+| `R--` | 1,803 / 1,803 | `0x8000006000..0x8000007000` | 1 |
+| `RW-` | 6,272 / 6,272 | `0x8000007000..0x8000009000` | 2 |
+| **Total** | | | **8** |
+
+Every `PT_LOAD` has 4,096-byte alignment. The disassembly and scan commands
+were:
+
+```sh
+SYSROOT=$(rustc +nightly-2026-11-20 --print sysroot)
+HOST=$(rustc +nightly-2026-11-20 --print host-tuple)
+LLVM_BIN="$SYSROOT/lib/rustlib/$HOST/bin"
+BIN=target/stdpal/d3b-std-linked-target/x86_64-reemplazo-user/release/examples/std-linked
+"$LLVM_BIN/llvm-objdump" \
+  -d --no-show-raw-insn --x86-asm-syntax=intel "$BIN" \
+  > target/stdpal/d3b-evidence/std-linked.disasm
+python3 scan_isa.py target/stdpal/d3b-evidence/std-linked.disasm
+```
+
+The scanner exited **0**:
+
+```text
+ISA_SCAN_OK instructions=4928 unique_mnemonics=87 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0
+```
+
+### The operator's independent reproduction, and what the SHA-256 does *not* pin
+
+The operator reproduced the whole gate from the repository's own script and the
+repository's own patch, in an isolated archive copy of the committed state plus
+exactly this change (the copy was made its own git checkout, because
+`prepare-sysroot.sh` refuses to run outside one):
+
+| Step | Exit | Result |
+| --- | ---: | --- |
+| `prepare-sysroot.sh` | **0** | the four-patch series applied |
+| patched-`std` build | **0** | **0** primary diagnostics, **0** warnings |
+| `std`-linked example build + link | **0** | **0** errors, **0** warnings |
+| `llvm-objdump` | **0** | |
+| `scan_isa.py` | **0** | `ISA_SCAN_OK instructions=4928 unique_mnemonics=87 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0` |
+
+The operator's artifact is also **46,232 bytes**, with the **same** three
+`PT_LOAD` extents (5 + 1 + 2 = **8** pages, 4 KiB alignment) and the **same**
+instruction count and mnemonic set. Its SHA-256 is
+`492d8fa966e9f6e27ea13f4565a5142c670f29aade910ba941f65388edaebb72` — **not**
+the author's `a82d82ad…`.
+
+**The artifact is not bit-reproducible across build roots, and the difference
+is fully accounted for.** Comparing the two binaries byte for byte:
+
+| Section | Differing bytes |
+| --- | ---: |
+| `.text` (the code) | **0** |
+| `.rodata` | **16** |
+| `.data` | **0** |
+| `.symtab` / `.shstrtab` / `.strtab` | 5,306 |
+
+The `.rodata` difference is one 26-character crate-disambiguator string, and
+the symbol-table difference is the *same* hash rendered into the legacy
+mangled names (e.g. `Csl05Fhd4L1eG_` vs `CskLUO3VcBEn2_`). rustc derives that
+hash from the crate's source identity, which includes the absolute build root,
+so two builds in different directories produce different bytes. **The
+executable code is identical.**
+
+**What this means for the next slice:** D1 must size its page-cap raise from
+the **page-rounded `PT_LOAD` extents** (8 pages) and from the ISA scan — both
+of which **are** reproducible — and must **not** treat a SHA-256 of the linked
+`std` artifact as a reproducible identity. The hash is recorded above as the
+identity of *that one build*, not as a property of the port.
+
+### D3b patch, preparer, and host verification facts
+
+For `0004`, applied after `0001`, `0002`, and `0003` in that order, the forward
+check exited **0**, application exited **0**, the required repeated forward
+check exited **1**, and reverse identity exited **0**. Separate `cmp` checks
+proved all six files added or changed by the three prior patches remained
+byte-identical after `0004`: `sys/alloc/{mod,reemplazo}.rs`,
+`sys/io/error/{mod,reemplazo}.rs`, `sys/thread_local/mod.rs`, and
+`sys/thread_local/key/reemplazo.rs`.
+
+The preparer exited **0** twice. Recursive SHA-256 hashes over sorted relative
+paths, file lengths, and file contents were identical:
+
+```text
+e5dfd5450636025e430467ee9aacef2e6010d1da24119668bea1719fc6ad9e22 files=3788
+```
+
+The installed toolchain library hash was
+`2a0deaf50fb71878e7721a2ec8e8be9f2522293b512e5be4562dbd672fdde4fc`
+(3,784 files) both before and after. The external one-file canary directory
+hash was `f45153ffe750b759898fd0fc79f6a346f21e5203ddcf3f0856cc51a70082c43b`
+before and after. Thus the preparer was idempotent and neither the installed
+toolchain nor the external directory changed.
+
+A host-only harness compiled the exact generated `reemplazo.rs` with
+`rustc --test -D warnings` and exited **0**: two tests passed, covering 129
+successive seed pairs with distinct keys and changed pairs, plus the loud
+`fill_bytes` panic and its `random_bytes syscall 43` message. This harness is
+not a target-runtime test. The live-tree `cargo xtask check` exited **0**.
+
+These are author measurements, not cross-model verification. No Docker/QEMU
+lane, ring-3 execution, or real-hardware execution was run. The linked example
+cannot yet perform its allocations at runtime because the S0 allocator returns
+null; D4 remains necessary. `fill_bytes` intentionally aborts until the future
+kernel entropy syscall exists. The 8-page ELF and clean ISA scan are link-time
+facts only, not a claim that the binary has run.

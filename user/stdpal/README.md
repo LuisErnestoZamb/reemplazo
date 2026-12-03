@@ -560,3 +560,120 @@ also passed its inherited Clippy envelope with `-D warnings`. The live-tree
 D3 alone still has no linked `std` artifact, so it has no new final-artifact ISA
 scan and no ring-3 runtime claim. No Docker/QEMU lane was run, and cross-model
 review remains required before this slice can be called verified.
+
+## 9. D3b: upstream `std` random backend and the first `std` link
+
+`patches/0004-std-random-reemplazo-s1.patch` adds a `reemplazo` arm to upstream
+`library/std/src/sys/random/mod.rs` and the new upstream-side module
+`library/std/src/sys/random/reemplazo.rs`. The preparer's existing sorted loop
+applies it after `0001`, `0002`, and `0003`. D3b does not modify the preparer,
+the earlier patches, the target JSON, the kernel, `userlib`, or the syscall ABI.
+
+The patch uses **Shape B**: the arm exports both `fill_bytes` and
+`hashmap_random_keys`, and `target_os = "reemplazo"` is added to upstream's
+`#[cfg(not(any(...)))]` exclusion list. Consequently the free
+`hashmap_random_keys` at the bottom of upstream `mod.rs` is not compiled for
+Reemplazo. It cannot duplicate the backend's exported name, and HashMap seeding
+does not call the deliberately aborting `fill_bytes`.
+
+There is no kernel entropy source yet. `fill_bytes` therefore follows
+upstream's `unsupported` precedent and panics rather than returning predictable
+bytes as random data. The target's `panic-strategy = "abort"` makes that a loud
+abort. The doc comment names the future replacement: the proposed
+`random_bytes` syscall **43** after the UAL-5 renumber, in D5–D7. This slice
+adds no syscall number.
+
+`hashmap_random_keys` uses only a stack address and an `AtomicU64` monotonic
+counter. It has no `Box`, `Vec`, `String`, allocation, or syscall; this matters
+because the S0 allocator returns null until D4. XOR with the stack address
+preserves the difference between consecutive counter values, so each returned
+pair has distinct keys and successive calls return different pairs. The
+security posture is deliberately limited and quoted verbatim from the backend:
+
+> These keys are not cryptographically secure and are not unpredictable
+> across boots. Their only purpose is to blunt hash-flooding by varying the
+> hash seed; `HashMap`'s `RandomState` uses them as a seed, not as a secret.
+
+They are not a secret or a defense against an attacker who can predict them.
+
+### Diagnostic gate
+
+From `user/stdpal/`, reproduce the successful build with:
+
+```sh
+RUST_SRC=$(./prepare-sysroot.sh)
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  CARGO_TARGET_DIR=target/stdpal/d3b-after-target \
+  cargo +nightly-2026-11-20 -Zjson-target-spec build --release \
+    -Z build-std=std,panic_abort \
+    -Z build-std-features=compiler-builtins-mem \
+    --target targets/x86_64-reemplazo-user.json
+```
+
+The author-measured BEFORE run on 2026-12-03, with only `0001`–`0003`, exited
+**101** with exactly the two `fill_bytes` E0425 diagnostics recorded in
+`STD-BUILD-LOG.md` and zero warnings. With `0004`, the build exits **0** with an
+empty diagnostic list: **0** primary diagnostics and **0** warnings. The count
+therefore goes **2 → 0**, with no new diagnostic revealed.
+
+### Opt-in real `std`-linked fixture
+
+`examples/std-linked.rs` is a separate, opt-in example; it does not change the
+default `no_std` `core,alloc` fixture. It uses `#![feature(restricted_std)]`,
+`format!`, `String`, `Vec`, and `HashMap`. The package build script supplies the
+established `user.ld` fixed-address layout; the additional
+`examples/std-linked.ld` overlay supplies `ENTRY(main)`, rooting the exported
+Rust `main` without changing the default fixture's `ENTRY(_start)` or requiring
+a `_start` stub. Build it from `user/stdpal/` with:
+
+```sh
+RUST_SRC=$(./prepare-sysroot.sh)
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  CARGO_TARGET_DIR=target/stdpal/d3b-std-linked-target \
+  cargo +nightly-2026-11-20 rustc --release --example std-linked \
+    -Z build-std=std,panic_abort \
+    -Z build-std-features=compiler-builtins-mem \
+    -- -C "link-arg=-T$PWD/examples/std-linked.ld"
+```
+
+The link exits **0** with no diagnostics or warnings. The resulting
+**46,232-byte** artifact is
+`target/stdpal/d3b-std-linked-target/x86_64-reemplazo-user/release/examples/std-linked`.
+Its three page-rounded `PT_LOAD` extents are five `R-X` pages at
+`0x8000001000..0x8000006000`, one `R--` page at
+`0x8000006000..0x8000007000`, and two `RW-` pages at
+`0x8000007000..0x8000009000`: **8 pages total**, with 4 KiB alignment. The full
+file/memory sizes and SHA-256 are in `STD-BUILD-LOG.md`.
+
+**The artifact is not bit-reproducible across build roots.** Two builds of the
+same sources in different directories differ only in the crate-disambiguator
+string in `.rodata` and the matching symbol names (rustc derives that hash
+from the crate's absolute source identity): `.text` and `.data` are
+**byte-identical**, and the page-rounded `PT_LOAD` extents and the ISA scan are
+**identical**. The **extents** and the **scan** are the reproducible
+measurements; the SHA-256 identifies one build, not the port. `STD-BUILD-LOG.md`
+records the byte-level comparison.
+
+The final-artifact scan used the pinned toolchain's `llvm-objdump` followed by
+`python3 scan_isa.py`, and exited **0**:
+
+```text
+ISA_SCAN_OK instructions=4928 unique_mnemonics=87 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0
+```
+
+Two preparer runs both exited **0** and produced the identical 3,788-file
+content hash `e5dfd5450636025e430467ee9aacef2e6010d1da24119668bea1719fc6ad9e22`.
+The installed 3,784-file toolchain hash stayed
+`2a0deaf50fb71878e7721a2ec8e8be9f2522293b512e5be4562dbd672fdde4fc`,
+and the external canary was unchanged. The `0004` forward-check/apply/
+repeated-forward/reverse-check exits were **0 / 0 / 1 / 0** after the earlier
+series; all six earlier-patch files compared byte-identical afterward. A
+host-only harness passed two tests against the exact generated backend, and
+the live-tree `cargo xtask check` exited **0**.
+
+This is an author-measured compile/link result, **not** cross-model
+verification or a ring-3 runtime claim. No Docker/QEMU or real-hardware lane
+was run. The S0 allocator still returns null, so the example's allocation-using
+body cannot run successfully yet; D4 is still required. `fill_bytes` still
+aborts intentionally until real OS entropy lands. Cross-model review remains
+required before D3b can be called verified.

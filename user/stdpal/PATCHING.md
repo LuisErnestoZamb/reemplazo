@@ -9,10 +9,18 @@ patch series**, applied in C-locale lexical order:
 | `patches/0001-std-alloc-reemplazo-s0.patch` | the `target_os = "reemplazo"` allocator dispatch arm and its compile-only, always-allocation-failing module (**S0**) |
 | `patches/0002-std-io-error-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/io/error` and the four-function `sys/io/error/reemplazo.rs` backend (**D2**) |
 | `patches/0003-std-thread-local-key-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/thread_local`'s key dispatch and the process-local `sys/thread_local/key/reemplazo.rs` backend (**D3**) |
+| `patches/0004-std-random-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/random` and its `sys/random/reemplazo.rs` backend — a fail-closed `fill_bytes` and an allocation-free `hashmap_random_keys` (**D3b**) |
 
 Each patch is independent of the others and touches a disjoint set of upstream
 files. The series grows one patch per `std`-port slice; the preparer itself
 never changed to accommodate it.
+
+**`0004` also edits an upstream exclusion list.** Upstream's free
+`hashmap_random_keys` is gated by `#[cfg(not(any(...)))]`; `0004` adds
+`target_os = "reemplazo"` to that list so the free function is **not**
+compiled for this target and cannot collide with the backend's exported
+`hashmap_random_keys` (nor call the deliberately aborting `fill_bytes`). That
+one-line addition is the only hunk outside the new module.
 
 The generated tree is `target/stdpal/rust-src/library/`; `target/` is ignored.
 Re-running the preparer replaces that whole generated tree, so local edits under
