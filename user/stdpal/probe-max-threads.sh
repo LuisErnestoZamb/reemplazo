@@ -15,6 +15,36 @@ case "$WORK" in
         exit 1
         ;;
 esac
+
+# Every refusal must happen BEFORE anything is removed. Resolve the physical
+# destination without creating it: an intermediate symlink must not let
+# `rm -rf` reach outside the physical repository. (Review F3-4.)
+REPO_ROOT=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null) || {
+    echo "error: $SCRIPT_DIR is not inside a git checkout; refusing to build the probe" >&2
+    exit 1
+}
+case "$WORK" in
+    "$REPO_ROOT"/*) ;;
+    *)
+        echo "error: probe destination is outside the repository" >&2
+        exit 1
+        ;;
+esac
+
+REPO_ROOT_REAL=$(CDPATH= cd -P "$REPO_ROOT" && pwd)
+WORK_PARENT="$SCRIPT_DIR/target/stdpal"
+while [ ! -d "$WORK_PARENT" ]; do
+    WORK_PARENT=$(dirname "$WORK_PARENT")
+done
+WORK_PARENT_REAL=$(CDPATH= cd -P "$WORK_PARENT" && pwd)
+case "$WORK_PARENT_REAL" in
+    "$REPO_ROOT_REAL"/*) ;;
+    *)
+        echo "error: refusing to replace a destination outside the physical repository: $WORK_PARENT_REAL" >&2
+        exit 1
+        ;;
+esac
+
 rm -rf "$WORK"
 mkdir -p "$WORK/baseline" "$WORK/max-threads" "$WORK/singlethread"
 
