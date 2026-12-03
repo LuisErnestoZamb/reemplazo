@@ -391,6 +391,13 @@ impl Compositor {
         self.dirty = true;
     }
 
+    /// Remove the pixel resolver, restoring the no-resolver state. Any user
+    /// window still present will fail its next render closed without flushing.
+    pub fn clear_user_blit(&mut self) {
+        self.user_blit = None;
+        self.dirty = true;
+    }
+
     /// Register one user surface as a window without presenting it.
     ///
     /// Every validation precedes every mutation. In particular, a refused

@@ -1,0 +1,11 @@
+[package]
+name = "compositor-miri-model"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# This is a deliberately standalone host model, not a workspace member. The
+# production kernel remains x86_64-unknown-none-only and is never host-tested.
+[workspace]
+
+[dependencies]

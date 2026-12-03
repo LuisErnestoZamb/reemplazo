@@ -104,7 +104,7 @@ run while ring 3 runs:
 ```rust
 static mut COMPOSITOR: Option<Compositor> = None;
 pub fn install_compositor() -> Result<(), CompositorError>;
-pub fn compositor_mut() -> Option<&'static mut Compositor>;  // via addr_of_mut!
+pub fn with_compositor<R>(f: impl FnOnce(&mut Compositor) -> R) -> Option<R>;
 ```
 
 - The back buffer is **one-shot**: the `wm` lane takes it through
@@ -115,11 +115,18 @@ pub fn compositor_mut() -> Option<&'static mut Compositor>;  // via addr_of_mut!
 - `gfx::wm::boot_proof` is **refactored onto the singleton** without
   changing a byte of its behaviour. The `wmtest` summary line and its PPM
   assertions must stay **identical**.
-- **Aliasing discipline:** the compositor is touched only from (a) the `wm`
-  event loop, where **no user process exists** so no syscall can run
-  concurrently, and (b) — in B2 — the syscall path, where the `int 0x80`
-  interrupt gate runs with **IF=0**. State this in the code comments at the
-  accessor.
+- **Aliasing is enforced by the API, not by a comment:** the compositor is
+  touched only through `with_compositor`, whose `&mut Compositor` cannot escape
+  its closure. The `wm` event loop (where **no user process exists**) and B2's
+  syscall path (whose `int 0x80` interrupt gate runs with **IF=0**) remain
+  mutually exclusive. A dynamic borrow guard also rejects re-entrant nested
+  acquisition before it can create a second mutable reference. No safe API
+  returns `&'static mut Compositor`.
+- **Missing and refusing stay distinct:** `with_compositor` returns `None` only
+  when no compositor is installed. A closure may itself return `Result<R, E>`,
+  producing `Some(Err(E))`; callers must not flatten that into the `None` case.
+  The WM maps `None` to `WmError::BackBufferUnavailable`; B2 maps it to
+  `ENOSYS`, while preserving the closure's own error unchanged.
 
 ### 2.4 The window service's use of the registry — **this lands in B2, not B1**
 
