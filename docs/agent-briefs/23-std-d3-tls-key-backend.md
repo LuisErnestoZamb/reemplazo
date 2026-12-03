@@ -7,8 +7,9 @@ UAL-5's B2** — it adds no syscall number and touches no file that B2 touches.
 
 ## The goal, in one line
 
-Make the patched-`std` build's diagnostic count go **1 → 0**: the TLS key
-backend is the last host-side obstacle.
+Make the patched-`std` build's TLS key diagnostic **go away** — and let the
+cascade reveal what it was hiding (the count goes **1 → 2**, and the two that
+appear are the `sys/random` backend's, which are D3b's slice, not D3's).
 
 ## 0. Preconditions and ordering (read this first)
 
@@ -249,8 +250,7 @@ of those guards.**
 
 ## 4. The gate
 
-**The diagnostic count must go from 1 to 0, and the build must go from exit
-101 to exit 0.**
+**The TLS diagnostic must go, and the build must reveal what it was hiding.**
 
 The one remaining diagnostic that D2 leaves is the TLS key one:
 
@@ -259,15 +259,62 @@ error[E0432]: unresolved imports `super::key::{Key, LazyKey, get, set}`
   --> .../sys/thread_local/os.rs:1:5
 ```
 
-> **Correction to `docs/agent-briefs/20-std-port-s1.md`:** its D3 row says
-> "The remaining diagnostics gone (3 → 0)". The corrected count is **1 → 0**
+> **Correction to `docs/agent-briefs/20-std-port-s1.md`:** its D3 row said
+> "The remaining diagnostics gone (3 → 0)". The corrected count is **1 → 2**
 > (D2 takes 4 → 1). The operator fixes the S1 brief; the author of D3 does not
 > edit it.
 
-The progress metric is the **raw error count**, and it must go **down**, never
-sideways and never up. If the build surfaces a **new** diagnostic after the
-four names resolve, record it verbatim and report it — that is an F2 for the
-reviewer to judge, not something to fix in this slice.
+### The measured reality: D3's count goes **1 → 2**, not 1 → 0
+
+**This is the single most important thing in this section, and it was
+measured, not reasoned.** The operator built the patched tree in a scratch
+copy, one slice at a time, with the real pinned toolchain:
+
+| tree | diagnostics | the remaining ones |
+|---|---|---|
+| `0001` only (S0) | **4** | `sys/io/error` (3, one cause) + the TLS key import (1) |
+| `0001` + **D2** | **1** | the TLS key import |
+| `0001` + **D2** + **D3** | **2** | **two `fill_bytes` errors** (see below) |
+| `0001` + **D2** + **D3** + **D3b** | **0** | — and the build **exits 0** |
+
+**rustc's error cascade was masking a third obstacle.** With D2 alone the
+`sys/random` backend's missing `fill_bytes` is invisible — rustc stops
+reporting downstream errors once an earlier one is unresolved. D3 resolves
+the TLS import and **reveals** the two `fill_bytes` diagnostics:
+
+```
+error[E0425]: cannot find function `fill_bytes` in module `sys`
+   --> .../std/src/random.rs:148:14
+error[E0425]: cannot find function `fill_bytes` in this scope
+   --> .../std/src/sys/random/mod.rs:121:5
+```
+
+**Those two belong to the `random` backend — D3b's slice, not D3's.**
+`docs/agent-briefs/25-std-d3b-random-backend.md` is that packet, and it was
+written from the same measurement. The operator has already proved, in
+scratch, that **D2 + D3 + D3b builds and links the real `std` for this target
+with exit 0**.
+
+So **D3's gate is**:
+
+1. The TLS diagnostic is **gone** — the count goes from **1 to 2**, and the
+   two that appear must be **exactly** the two `fill_bytes` diagnostics
+   above, verbatim.
+2. **No new diagnostic** may appear besides those two. A third kind of error
+   is an F2 for the reviewer, not something to fix in this slice.
+3. The build's exit code stays **101** (the `std` library still cannot link
+   without the random backend). **A green build is not D3's achievement** — if
+   the author gets exit 0 with only D3, something is wrong with the
+   measurement and must be reported.
+
+**Do not "fix" the `fill_bytes` errors.** They are D3b's, and touching
+`sys/random/*` in D3 would break the slice separation the stage depends on.
+
+The progress metric is the **raw error count**, and it must go **down** for
+the *cause* D3 addresses — the TLS import — even though the *total* goes
+**up** because the cascade lifts. Say this explicitly in the report; a
+reviewer who sees "1 → 2" must be able to confirm that the two new ones are
+the masked `fill_bytes` pair and not a regression D3 introduced.
 
 Record the run in `user/stdpal/STD-BUILD-LOG.md` (the file already carries the
 BEFORE/AFTER pattern and the difference table) and in `user/stdpal/README.md`.
@@ -277,14 +324,15 @@ BEFORE/AFTER pattern and the difference table) and in `user/stdpal/README.md`.
 The S1 brief put **D1 (the page-cap raise) first** because the cap must be
 raised before the allocator. That is still true — **D1 must precede D4** — but
 D1's *numbers* must be **measured from the real ELF**, and the real ELF only
-exists once the `std` library compiles. So the effective order is:
+exists once the `std` library compiles **and links**. So the effective order
+is:
 
 ```
-D2 (io-error PAL) → D3 (TLS key backend) → D1 (measure, then raise the caps) → D4 (allocator)
+D2 (io-error PAL) → D3 (TLS key backend) → D3b (random backend) → D1 (measure, then raise the caps) → D4 (allocator)
 ```
 
-D2 and D3 are pure `std`-patch slices: they add **no syscall number**, touch
-**no kernel file**, and are fully independent of UAL-5's B2.
+D2, D3 and D3b are pure `std`-patch slices: they add **no syscall number**,
+touch **no kernel file**, and are fully independent of UAL-5's B2.
 
 ## 5. The rules
 
@@ -295,7 +343,7 @@ D2 and D3 are pure `std`-patch slices: they add **no syscall number**, touch
   sysroot is a later step of the stage.
 - **Never build with `-C target-cpu=native`.** The target's ISA ceiling is
   SSSE3; the baseline is x86-64-v1.
-- The build is **expected to fail** (exit 101) until D3 lands.
+- The build is **expected to fail** (exit 101) until D3b lands.
 - The **operator owns the Docker/QEMU lanes** — the author runs **none**.
 
 ## 6. Verification
@@ -312,7 +360,9 @@ env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
       --target targets/x86_64-reemplazo-user.json
 ```
 
-Report the **exit code** (0) and the **exact diagnostic list** (empty). Plus:
+Report the **exit code** (**101** — the build is still red without D3b) and
+the **exact diagnostic list**: it must be **the two `fill_bytes` errors** and
+nothing else. Plus:
 
 - the preparer is **idempotent** (two consecutive runs → an identical tree
   hash) and leaves the **external** directory untouched;
@@ -323,9 +373,12 @@ Report the **exit code** (0) and the **exact diagnostic list** (empty). Plus:
 
 ## 7. The reviewer's attack list
 
-1. **The count is the gate.** Re-run the build from a clean scratch: the error
-   count must be **0** and the build must exit **0**. A count of 1, or a *new*
-   diagnostic, is an F2.
+1. **The gate is the TLS diagnostic, not the total.** Re-run the build from a
+   clean scratch: the TLS `E0432` must be **gone**, and the remaining
+   diagnostics must be **exactly** the two `fill_bytes` `E0425`s, verbatim.
+   The count therefore goes **1 → 2** — the cascade lifting, not a
+   regression. A *third* kind of error, a changed `fill_bytes` message, or a
+   build that exits 0 with only D3, is an F2.
 2. **The four names and their signatures** must match upstream exactly
    (`Key: Copy`, `LazyKey::new` **const**, `force(&self) -> super::Key`,
    `unsafe fn get(Key) -> *mut u8`, `unsafe fn set(Key, *mut u8)`). Compare
