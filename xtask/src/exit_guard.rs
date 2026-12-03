@@ -13,9 +13,22 @@
 //! mention. That mention is a plain assignment to a `.state` field inside
 //! `publish_exited`, with `teardown_pid(` before it. Comparisons, match-arm
 //! patterns, struct-literal fields and `matches!` arguments are reads and
-//! are exempt. A second value mention is deliberately loud even when it is
+//! are exempt. A plain `=` assignment and a compound assignment (`+=`,
+//! `&=`, `<<=`, …) *write* the value, so they are candidates, not reads —
+//! except when the value is the left operand of a comparison, because a
+//! comparison binds tighter than `=` (`let c = State::Exited == x;` reads
+//! the value). A second value mention is deliberately loud even when it is
 //! only a local binding: a textual guard cannot prove that the binding is
 //! benign, so the variant may only be mentioned in the drained publication.
+//!
+//! **How a match-arm pattern is recognized.** For every `match` block the
+//! guard computes the *region* of each arm's pattern — the text between the
+//! arm's start and that arm's `=>` — and exempts a mention only when it
+//! lies inside such a region. A mention in an arm's *body* (the shape a
+//! publication takes, directly or through a helper call) is therefore a
+//! candidate, not a read. The `matches!` exemption is bounded to the macro
+//! invocation: an invocation whose `(` never closes grants no exemption at
+//! all, so malformed input cannot swallow the rest of the file.
 //!
 //! **What this does not prove.** This is neither compiler enforcement nor
 //! data-flow analysis. A sufficiently indirect publication that never makes
@@ -330,6 +343,11 @@ mod tests {
 
     /// Body spans of `matches!(…)` invocations. Any value mention in this
     /// macro is a pattern/read, never a publication.
+    ///
+    /// The scan is bounded to the invocation (see
+    /// `matching_macro_delimiter`): an invocation whose `(` never closes
+    /// grants **no** exemption, so a malformed macro cannot swallow the
+    /// rest of the file.
     fn matches_macro_bodies(chars: &[char]) -> Vec<(usize, usize)> {
         let mut bodies = Vec::new();
         for at in 0..chars.len() {
@@ -348,35 +366,55 @@ mod tests {
             if chars[open] != '(' {
                 continue;
             }
-            if let Some(close) = matching_delimiter(chars, open, '(', ')') {
+            if let Some(close) = matching_macro_delimiter(chars, open) {
                 bodies.push((open + 1, close));
             }
         }
         bodies
     }
 
-    /// Match a delimiter in normalized source. `normalize` has already
-    /// removed string, raw-string and char-literal contents, so delimiters in
-    /// literals cannot affect the balance; the remaining quote characters are
-    /// only markers (or lifetime apostrophes), not nesting syntax.
-    fn matching_delimiter(
-        chars: &[char],
-        open: usize,
-        opening: char,
-        closing: char,
-    ) -> Option<usize> {
-        if chars.get(open) != Some(&opening) {
+    /// Close index of the `matches!(…)` invocation whose `(` is at `open`.
+    ///
+    /// `normalize` has already removed string, raw-string and char-literal
+    /// contents, so delimiters in literals cannot affect the balance; the
+    /// remaining quote characters are only markers (or lifetime
+    /// apostrophes), not nesting syntax.
+    ///
+    /// The scan is **bounded to the invocation**. While the macro's own `(`
+    /// is still open, a top-level `;` or a `}` that closes an enclosing
+    /// block means the invocation never closed. Such input cannot compile;
+    /// the guard then refuses to exempt the region (`None`) instead of
+    /// swallowing everything in between — a fail-closed refusal, never a
+    /// silent skip.
+    fn matching_macro_delimiter(chars: &[char], open: usize) -> Option<usize> {
+        if chars.get(open) != Some(&'(') {
             return None;
         }
-        let mut depth = 0usize;
+        let mut parens = 0usize;
+        let mut brackets = 0usize;
+        let mut braces = 0usize;
         for (at, &c) in chars.iter().enumerate().skip(open) {
-            if c == opening {
-                depth += 1;
-            } else if c == closing {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(at);
+            match c {
+                '(' => parens += 1,
+                ')' => {
+                    if parens == 1 && brackets == 0 && braces == 0 {
+                        return Some(at);
+                    }
+                    parens = parens.checked_sub(1)?;
                 }
+                '[' => brackets += 1,
+                ']' => brackets = brackets.checked_sub(1)?,
+                '{' => braces += 1,
+                '}' => {
+                    // A `}` that closes an enclosing block while the macro's
+                    // `(` is still open: the invocation never closed.
+                    if braces == 0 {
+                        return None;
+                    }
+                    braces -= 1;
+                }
+                ';' if parens == 1 && brackets == 0 && braces == 0 => return None,
+                _ => {}
             }
         }
         None
@@ -416,10 +454,6 @@ mod tests {
         ["==", "!=", "<=", ">=", "..=", "<", ">"].contains(&operator)
     }
 
-    fn is_compound_assignment(operator: &str) -> bool {
-        ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].contains(&operator)
-    }
-
     /// `state: State::Exited` constructs a `Process`; it does not install
     /// that value in the scheduler table (`spawn` builds PCBs internally).
     fn is_struct_literal_field(chars: &[char], path_start: usize) -> bool {
@@ -444,30 +478,123 @@ mod tests {
         chars[begin..=end].iter().collect::<String>() == "state"
     }
 
-    /// Recognize a match-arm pattern, including an or-pattern or a guard.
-    /// A semicolon or brace first means the value was in an ordinary
-    /// expression, not in the pattern preceding an arm's `=>`.
-    fn is_match_arm_pattern(chars: &[char], from: usize) -> bool {
-        let mut i = from;
-        while i < chars.len() {
-            match chars[i] {
-                '=' if chars.get(i + 1) == Some(&'>') => return true,
-                ';' | '{' | '}' => return false,
-                _ => i += 1,
+    /// Regions of the match-arm *patterns* in one normalized file.
+    ///
+    /// A region is the source span of one arm's pattern: the text between
+    /// the arm's start and that arm's `=>`. A value mention inside a region
+    /// is a pattern — a read. A mention in an arm's *body* lies in no
+    /// region, so it is a candidate.
+    ///
+    /// The walk tracks `()`/`[]`/`{}` depth inside the match block, so a
+    /// `=>` that belongs to a nested match cannot end an outer arm, and an
+    /// arm body — a block, an `if`/`else` chain or a nested match — cannot
+    /// leak into the next arm's pattern. A `,` alone is not the arm
+    /// separator (it also occurs inside tuple patterns and inside call
+    /// arguments); the separator is the depth-zero `,` that follows the
+    /// body, or the end of a block body.
+    fn match_arm_pattern_regions(
+        chars: &[char],
+        file: &str,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        let mut regions = Vec::new();
+        let mut from = 0usize;
+        while let Some(at) = find_sub(chars, from, "match") {
+            from = at + 1;
+            // `matches!` is already rejected by the token check below, but a
+            // `match!` macro and a raw `r#match` are not match expressions.
+            if next_non_ws(chars, at + "match".len()).is_some_and(|bang| chars[bang] == '!')
+                || prev_non_ws(chars, at).is_some_and(|hash| chars[hash] == '#')
+            {
+                continue;
+            }
+            if !token_at(chars, at, "match") {
+                continue;
+            }
+            let Some(open) = body_opening_brace(chars, at) else {
+                return Err(format!("{file}: a `match` expression has no opening brace"));
+            };
+            let Some(close) = matching_brace(chars, open) else {
+                return Err(format!("{file}: a `match` block's braces do not balance"));
+            };
+            let mut pattern_start = open + 1;
+            let mut in_body = false;
+            let mut parens = 0usize;
+            let mut brackets = 0usize;
+            let mut braces = 0usize;
+            let mut i = open + 1;
+            while i < close {
+                let c = chars[i];
+                match c {
+                    '(' => parens += 1,
+                    ')' => parens = parens.saturating_sub(1),
+                    '[' => brackets += 1,
+                    ']' => brackets = brackets.saturating_sub(1),
+                    '{' => braces += 1,
+                    '}' => {
+                        braces = braces.saturating_sub(1);
+                        // A block body ends the arm; `if … { … } else { … }`
+                        // does not, so the `else` lookahead keeps the arm.
+                        if in_body && braces == 0 && parens == 0 && brackets == 0 {
+                            let continues = next_non_ws(chars, i + 1)
+                                .is_some_and(|next| token_at(chars, next, "else"));
+                            if !continues {
+                                in_body = false;
+                                pattern_start = i + 1;
+                            }
+                        }
+                    }
+                    ',' if in_body && parens == 0 && brackets == 0 && braces == 0 => {
+                        in_body = false;
+                        pattern_start = i + 1;
+                    }
+                    '=' if chars.get(i + 1) == Some(&'>')
+                        && !in_body
+                        && parens == 0
+                        && brackets == 0
+                        && braces == 0 =>
+                    {
+                        regions.push((pattern_start, i));
+                        in_body = true;
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
             }
         }
-        false
+        Ok(regions)
     }
 
-    fn is_read_only(chars: &[char], mention: &Mention, matches: &[(usize, usize)]) -> bool {
+    /// A mention is a read when it cannot write the value: a comparison, a
+    /// match-arm pattern, a struct-literal field or a `matches!` argument.
+    /// A plain `=` assignment and a compound assignment write the value, so
+    /// they are never reads.
+    fn is_read_only(
+        chars: &[char],
+        mention: &Mention,
+        matches: &[(usize, usize)],
+        patterns: &[(usize, usize)],
+    ) -> bool {
+        // A comparison operator binds tighter than `=`, so a value that is
+        // the left operand of a comparison is read even when the whole
+        // comparison is assigned: `let c = State::Exited == x;` reads the
+        // value, it does not write it.
+        let comparison_after = is_comparison(&operator_after(chars, mention.at + VARIANT.len()));
+        // An assignment is neither a pattern nor a comparison, so a mention
+        // whose immediately-preceding operator is exactly `=` writes the
+        // value and is never a read.
+        if operator_before(chars, mention.path_start) == "=" && !comparison_after {
+            return false;
+        }
         matches
             .iter()
             .any(|&(start, end)| mention.at >= start && mention.at < end)
             || is_struct_literal_field(chars, mention.path_start)
             || is_comparison(&operator_before(chars, mention.path_start))
-            || is_compound_assignment(&operator_before(chars, mention.path_start))
-            || is_comparison(&operator_after(chars, mention.at + VARIANT.len()))
-            || is_match_arm_pattern(chars, mention.at + VARIANT.len())
+            || comparison_after
+            || patterns
+                .iter()
+                .any(|&(start, end)| mention.at >= start && mention.at < end)
     }
 
     /// The surviving candidate must still be a plain `p.state = …` (or a
@@ -638,8 +765,9 @@ mod tests {
 
         let mut declarations = Vec::new();
         let mut sites: Vec<(usize, usize, bool)> = Vec::new();
-        for (file, (_, chars)) in sources.iter().enumerate() {
+        for (file, (name, chars)) in sources.iter().enumerate() {
             let matches = matches_macro_bodies(chars);
+            let patterns = match_arm_pattern_regions(chars, name)?;
             for mention in exited_mentions(chars, &state_enums[file]) {
                 match mention.kind {
                     MentionKind::VariantDeclaration => declarations.push((file, mention.at)),
@@ -656,7 +784,9 @@ mod tests {
                             where_is(file, mention.at),
                         ));
                     }
-                    MentionKind::Qualified if !is_read_only(chars, &mention, &matches) => {
+                    MentionKind::Qualified
+                        if !is_read_only(chars, &mention, &matches, &patterns) =>
+                    {
                         sites.push((file, mention.at, is_state_field_assignment(chars, &mention)));
                     }
                     MentionKind::Qualified => {}
@@ -738,11 +868,13 @@ mod tests {
         let chars = normalize(source).chars().collect::<Vec<_>>();
         let enums = state_enum_bodies(&chars, "synthetic.rs").expect("synthetic enum scan");
         let matches = matches_macro_bodies(&chars);
+        let patterns =
+            match_arm_pattern_regions(&chars, "synthetic.rs").expect("synthetic match scan");
         for mention in exited_mentions(&chars, &enums) {
             match mention.kind {
                 MentionKind::VariantDeclaration => {}
                 MentionKind::Qualified => assert!(
-                    is_read_only(&chars, &mention, &matches),
+                    is_read_only(&chars, &mention, &matches, &patterns),
                     "a read-only source produced a publication candidate at line {}",
                     line_at(&chars, mention.at)
                 ),
@@ -765,7 +897,7 @@ fn publish_exited(s: &mut Scheduler, pid: u32) {
 
     /// The real tree: exactly one publication, inside the drained helper.
     #[test]
-    fn real_userland_tree_publishes_exited_once_through_the_drained_helper() {
+    fn real_kernel_tree_publishes_exited_once_through_the_drained_helper() {
         let root = crate::repo_root();
         let directory = root.join(KERNEL_DIR);
         let mut paths = Vec::new();
@@ -893,33 +1025,103 @@ fn flagged(p: &Process) -> bool {
         check_publication_invariant(&files).expect("comparisons are not publications");
     }
 
-    /// Every operator that can sit between an identifier and
-    /// `State::Exited` except a plain `=` — comparisons (`!=`, `==`, `<=`,
-    /// `>=`, `..=`), a compound assignment (`+=`) and a struct-literal
-    /// field (`state:`) — must never count as a publication site.
+    /// Comparisons (`!=`, `==`, `<=`, `>=`, `..=`) and a struct-literal
+    /// field (`state:`) are reads: they never count as a publication site.
+    /// A compound assignment (`+=`) is **not** a read — it writes the
+    /// value — so it is counted as a candidate.
     #[test]
-    fn comparison_and_compound_operators_never_count_as_publications() {
-        let source = "\
+    fn comparisons_never_count_as_publications_but_a_compound_assignment_does() {
+        let comparisons = "\
 fn operators(p: &Process) -> bool {
     let mut matched = p.state != State::Exited;
     matched &= p.state == State::Exited;
     matched &= p.state <= State::Exited;
     matched &= p.state >= State::Exited;
-    let mut state = State::Running;
-    state += State::Exited;
     let rebuilt = Process { state: State::Exited, pid: 7 };
     let ranged = p.state ..= State::Exited;
-    let _ = (state, rebuilt, ranged);
+    let _ = (rebuilt, ranged);
     matched
 }
 ";
-        assert_only_reads(source);
+        assert_only_reads(comparisons);
         let files = vec![
             synthetic("sched.rs", &with_state_enum(HELPER_OK)),
-            synthetic("elsewhere.rs", source),
+            synthetic("elsewhere.rs", comparisons),
         ];
-        check_publication_invariant(&files)
-            .expect("comparisons and compound assignments are not publications");
+        check_publication_invariant(&files).expect("comparisons are not publications");
+
+        let compound = "\
+fn bump(state: &mut State) {
+    state += State::Exited;
+}
+";
+        let files = vec![
+            synthetic("sched.rs", &with_state_enum(HELPER_OK)),
+            synthetic("elsewhere.rs", compound),
+        ];
+        let error = check_publication_invariant(&files)
+            .expect_err("a compound assignment writes the value and must be counted");
+        assert!(
+            error.contains("found 2") && error.contains(HELPER),
+            "wrong diagnosis: {error}"
+        );
+    }
+
+    /// A publication inside a match arm's **expression body** is not an arm
+    /// pattern: the arm's `=>` belongs to the arm, not to the mention. The
+    /// arm's pattern region ends at the `=>`, so the body is a candidate.
+    #[test]
+    fn a_publication_in_a_match_arm_body_fails() {
+        let files = vec![
+            synthetic("sched.rs", &with_state_enum(HELPER_OK)),
+            synthetic(
+                "other.rs",
+                "fn kill_now(p: &mut Process, code: u8) {\n    match code {\n        0 => p.state = State::Exited,\n        1 => {}\n        _ => {}\n    }\n}\n",
+            ),
+        ];
+        let error = check_publication_invariant(&files)
+            .expect_err("a publication in an arm body must fail");
+        assert!(
+            error.contains("found 2") && error.contains(HELPER),
+            "wrong diagnosis: {error}"
+        );
+    }
+
+    /// The same shape, but the value is routed through a helper call: the
+    /// mention is an *argument*, not an arm pattern.
+    #[test]
+    fn a_value_routed_through_a_helper_in_a_match_arm_body_fails() {
+        let files = vec![
+            synthetic("sched.rs", &with_state_enum(HELPER_OK)),
+            synthetic(
+                "other.rs",
+                "fn kill_now(p: &mut Process) -> u32 {\n    match p.state {\n        State::Ready => take(p, State::Exited),\n        _ => 0,\n    }\n}\n\nfn take(p: &mut Process, s: State) -> u32 {\n    p.state = s;\n    0\n}\n",
+            ),
+        ];
+        let error = check_publication_invariant(&files)
+            .expect_err("a helper call in an arm body must fail");
+        assert!(
+            error.contains("found 2") && error.contains(HELPER),
+            "wrong diagnosis: {error}"
+        );
+    }
+
+    /// A `matches!` macro whose `(` never closes must not swallow the rest
+    /// of the file: the scanner is bounded to the macro invocation, so the
+    /// malformed invocation grants no exemption at all.
+    #[test]
+    fn a_malformed_matches_macro_cannot_swallow_a_publication() {
+        let source = "fn swallow(p: &mut Process) -> bool {\n    let _ = matches!(p.state, State::Exited\n}\nfn publication {\n    p.state = State::Exited;\n}\n)\n";
+        let files = vec![
+            synthetic("sched.rs", &with_state_enum(HELPER_OK)),
+            synthetic("other.rs", source),
+        ];
+        let error = check_publication_invariant(&files)
+            .expect_err("an unbalanced macro must not hide a publication");
+        assert!(
+            error.contains("found 3") && error.contains(HELPER),
+            "wrong diagnosis: {error}"
+        );
     }
 
     #[test]
@@ -1043,6 +1245,9 @@ fn operators(p: &Process) -> bool {
         );
     }
 
+    /// A literal can never unbalance the macro scanner: `normalize` empties
+    /// string, raw-string and char-literal contents, so the delimiters they
+    /// contain cannot move the brace/paren depth.
     #[test]
     fn literals_cannot_unbalance_a_matches_macro() {
         let source = r#"fn probe(p: &Process) -> bool {
@@ -1053,9 +1258,83 @@ fn operators(p: &Process) -> bool {
 "#;
         assert_only_reads(source);
         let chars = normalize("(").chars().collect::<Vec<_>>();
-        assert_eq!(matching_delimiter(&chars, 0, '(', ')'), None);
+        assert_eq!(matching_macro_delimiter(&chars, 0), None);
+        let chars = normalize(r#"matches!(p.state, State::Exited)"#)
+            .chars()
+            .collect::<Vec<_>>();
+        let open = chars
+            .iter()
+            .position(|&c| c == '(')
+            .expect("the macro opens a parenthesis");
+        assert_eq!(
+            matching_macro_delimiter(&chars, open),
+            Some(chars.len() - 1),
+            "a literal cannot swallow the macro's closing parenthesis"
+        );
     }
 
+    /// Every legitimate read shape the guard must not flag: the two
+    /// comparisons, the comparison *after* the value, a struct-literal
+    /// field, a match-arm pattern (plain, with a guard and as an
+    /// or-pattern), a `matches!` argument, a `use` import, a const/static
+    /// whose *name* contains `Exited`, and a doc comment or string literal
+    /// that mentions the value.
+    #[test]
+    fn legitimate_read_shapes_are_not_publications() {
+        let source = "\
+use crate::userland::process::State;
+
+/// A doc comment that mentions State::Exited is not code.
+const ExitedCount: u32 = 0;
+static ExitedFlag: bool = false;
+
+fn compare(p: &Process) -> bool {
+    p.state == State::Exited
+}
+
+fn compare_reversed(x: State) -> bool {
+    State::Exited == x
+}
+
+fn compare_assigned(x: State) -> bool {
+    let c = State::Exited == x;
+    c
+}
+
+fn rebuilt() -> Process {
+    Process { state: State::Exited, pid: 7 }
+}
+
+fn decide(p: &Process) -> u32 {
+    match p.state {
+        State::Exited => 1,
+        State::Exited | State::Ready => 2,
+        State::Exited if p.pid == 0 => 3,
+        _ => 0,
+    }
+}
+
+fn flagged(p: &Process) -> bool {
+    matches!(p.state, State::Exited)
+}
+
+fn text() -> &'static str {
+    \"State::Exited\"
+}
+";
+        assert_only_reads(source);
+        let files = vec![
+            synthetic("sched.rs", &with_state_enum(HELPER_OK)),
+            synthetic("elsewhere.rs", source),
+        ];
+        check_publication_invariant(&files).expect("legitimate reads are not publications");
+    }
+
+    /// The surface registry's generation cap, checked textually.
+    ///
+    /// Limitation: this is a *substring* check, so a semantic change that
+    /// preserves the substring would pass. The durable fix is to move the
+    /// selection predicate into `mmpolicy` as a pure, host-tested function.
     #[test]
     fn the_real_surface_registry_wires_the_generation_cap() {
         let path = crate::repo_root().join("kernel/src/userland/gfx_surface.rs");
