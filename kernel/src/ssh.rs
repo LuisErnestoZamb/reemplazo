@@ -109,9 +109,20 @@ const SSHD_PROBE_PORT: u16 = 2222;
 /// Local port of the S5 probe connection: its own socket (TIME-WAIT),
 /// like every sequential connection here.
 const PROBE_LOCAL_PORT: u16 = 49167;
-/// How long the S5 probe keeps retrying while the peer VM's sshd is
+/// Overall retry window for the S5 probe while the peer VM's sshd is
 /// still booting (`cargo xtask smoke-ssh` starts both VMs at once).
-const PROBE_RETRY_MS: u64 = 20_000;
+/// Thirty seconds covers several 10 s pre-banner attempts plus pauses,
+/// while leaving room for the client's ~30 s boot chain and the local
+/// session inside xtask's 90 s client-VM budget.
+const PROBE_RETRY_MS: u64 = 30_000;
+/// Per-attempt wait, after `connect()` succeeded, for the peer's first
+/// byte or its close. Silence is **not** evidence of life: slirp's
+/// `hostfwd` can complete the host-side handshake while the guest has
+/// no listener, and the guest's RST may be delayed until its next
+/// `poll`. After this bounded wait the stale socket is aborted and the
+/// whole connection retried. Ten seconds matches the other network
+/// operation deadlines and absorbs several seconds of VM skew.
+const PROBE_LIVENESS_MS: u64 = 10_000;
 /// Receive buffer for the whole connection: every server packet
 /// (plaintext or encrypted) is accumulated here, bounded — GitHub's
 /// packets are all well under 1 KiB, a declared packet that could not
@@ -202,31 +213,53 @@ pub fn auth_cmd(stack: &mut Stack, seed: [u8; 32]) {
 /// `SSHD_EXEC_OK` once the exec output came back intact — the
 /// `cargo xtask smoke-ssh` markers.
 ///
-/// Connect is **retried** for up to [`PROBE_RETRY_MS`]: both VMs boot
+/// Connect is **retried** within [`PROBE_RETRY_MS`]: both VMs boot
 /// concurrently, so the server may still be a few seconds away from
-/// `listen()`. Everything after the TCP handshake keeps S2/S3's
-/// fail-closed `FATAL` policy — a broken handshake must fail the
-/// smoke loudly, not be retried.
+/// serving. Only pre-banner failures are retried: a connect that never
+/// establishes, a connection that closes with zero bytes queued, and
+/// an established connection that stays silent for
+/// [`PROBE_LIVENESS_MS`]. The last two cover slirp's `hostfwd`, which
+/// accepts the host-side handshake even when the guest has no listener.
+/// A queued byte hands the connection to `session`; everything after
+/// the peer's banner started keeps S2/S3's fail-closed `FATAL` policy —
+/// a broken handshake must fail the smoke loudly, not be retried.
 pub fn probe_server(stack: &mut Stack, seed: [u8; 32]) {
     let ep = Endpoint::loopback_sshd(stack.tcp9_handle);
     let deadline = clock::now_ms() + PROBE_RETRY_MS;
     loop {
         match connect(stack, &ep) {
-            Ok(()) => break,
+            Ok(()) => {}
             Err(e) => {
+                // A timed-out SYN may still be in flight. Reset it
+                // before the pause so it cannot become a half-dead
+                // connection while the next attempt is being prepared.
+                abort_probe(stack, &ep);
                 if clock::now_ms() > deadline {
                     serial_println!("sshd-probe: {e} (peer sshd never came up)");
                     fatal("timeout connecting to the peer sshd");
                 }
                 serial_println!("sshd-probe: {e}; retrying");
-                // Bounded: the retry loop is the whole point of the
-                // deadline above. A short pause keeps the log readable.
-                let pause = clock::now_ms() + 500;
-                while clock::now_ms() < pause {
-                    stack.poll();
-                }
+                probe_pause(stack);
+                continue;
             }
         }
+        let reason = match probe_pre_banner(stack, &ep) {
+            PreBanner::Answered => break,
+            PreBanner::Closed => "peer closed before the banner",
+            PreBanner::Silent => "peer silent before the banner (stale connection aborted)",
+        };
+
+        // Both retryable shapes abandon this socket immediately. The
+        // next `connect` sees `Closed`, so its own guarded abort is a
+        // no-op rather than a second RST. `abort_probe` checks the state
+        // explicitly because smoltcp's `is_open` is false for TimeWait.
+        abort_probe(stack, &ep);
+        if clock::now_ms() > deadline {
+            serial_println!("sshd-probe: {reason}; retry budget exhausted");
+            fatal("timeout waiting for the peer sshd before the banner");
+        }
+        serial_println!("sshd-probe: {reason}; retrying");
+        probe_pause(stack);
     }
     session(
         stack,
@@ -235,6 +268,72 @@ pub fn probe_server(stack: &mut Stack, seed: [u8; 32]) {
         false,
         Some(b"echo SSHD_EXEC_OK"),
     );
+}
+
+/// Bounded pause between probe retries (`PROBE_RETRY_MS` is the real
+/// bound; the pause just keeps the log readable).
+fn probe_pause(stack: &mut Stack) {
+    let pause = clock::now_ms() + 500;
+    while clock::now_ms() < pause {
+        stack.poll();
+    }
+}
+
+/// Abandon one failed pre-banner attempt before retrying. smoltcp
+/// 0.14's `is_open()` is false for **both** `Closed` and `TimeWait`, so
+/// testing it would miss the latter. Abort every non-`Closed` state;
+/// afterwards the guarded reset at the start of [`connect`] is a no-op,
+/// which prevents a second RST.
+fn abort_probe(stack: &mut Stack, ep: &Endpoint) {
+    let sock = stack.sockets.get_mut::<tcp::Socket>(ep.handle);
+    if sock.state() != tcp::State::Closed {
+        sock.abort();
+    }
+}
+
+/// The only three ways a pre-banner probe may end. The order of the
+/// checks in [`probe_pre_banner`] matters: queued bytes win even if the
+/// peer has already closed, because `session` must parse the bytes that
+/// did arrive and fail closed on any truncation.
+enum PreBanner {
+    /// At least one byte is queued: the server's banner has started.
+    Answered,
+    /// Closed/reset (or orderly receive shutdown) with no bytes queued.
+    Closed,
+    /// Still able to receive, but no byte arrived before the deadline.
+    Silent,
+}
+
+/// Classify the connection `connect()` just established without
+/// consuming any bytes (`recv_queue()` only counts what is queued).
+///
+/// A queued byte means the banner started: `session` owns the
+/// connection from there, and every later failure keeps its fail-closed
+/// `FATAL`. A close with an empty receive buffer is the reset/FIN shape
+/// `recv_ready` reports as `Chunk::Closed`, so the whole connect may be
+/// retried. An open socket that remains silent for
+/// [`PROBE_LIVENESS_MS`] is retryable too — treating that silence as a
+/// live banner was the race that let a delayed RST reach `session` and
+/// kill the lane. No other post-handshake outcome is converted into a
+/// retry.
+fn probe_pre_banner(stack: &mut Stack, ep: &Endpoint) -> PreBanner {
+    let deadline = clock::now_ms() + PROBE_LIVENESS_MS;
+    loop {
+        stack.poll();
+        {
+            let sock = stack.sockets.get::<tcp::Socket>(ep.handle);
+            if sock.recv_queue() > 0 {
+                return PreBanner::Answered;
+            }
+            if matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait) || !sock.may_recv()
+            {
+                return PreBanner::Closed;
+            }
+        }
+        if clock::now_ms() > deadline {
+            return PreBanner::Silent;
+        }
+    }
 }
 
 /// Where a session connects and what host-key policy it applies. The
