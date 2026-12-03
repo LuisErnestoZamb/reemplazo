@@ -266,3 +266,50 @@ place and re-derive the stale references (`random_bytes` 43 → **45**,
 in one pass. Those files were being edited by other agents when this decision
 was taken, so the renumbering was deliberately **deferred** rather than
 applied piecemeal.
+
+**The renumbering has since landed** (operator, commit `b1d098b`):
+`docs/std-port-plan.md`'s table and its prose rows, brief 20's D5/D6/D7 rows
+and its "the plan" section, brief 30's stage table, and the roadmap's UAL-3
+row all carry the new numbers, and brief 20 states the live/`proposed`
+split explicitly (live `0..=39`, next free **40**, proposed **42–60** with
+UAL-6's **40**/**41** in front). The `std` plan's §6.3 was also corrected:
+the earlier "use a free list, not a bump allocator" advice is **superseded**
+(the kernel never reuses addresses, so one `mmap` per allocation *is* the
+shape, and the real consequence is the **cumulative** window), and the plan
+now records that `MAX_USER_PAGES = 128` does **not** bind, because `sys_mmap`
+maps through `prepare_current_leaf` + `write_entry_phys` and so bypasses
+`memory::map_user_page`/`record_page`.
+
+## D-16 — A routing exception is recorded, not silently applied
+
+**Decided by the operator on 2026-12-03.**
+
+D-14 (the model-routing chain) routes **code** to Kimi K3.1 Pro and limits
+**two** concurrent Kimi agents, because provider saturation has been this
+repository's dominant blocker. D-13 (the cross-model review) requires every
+slice to be reviewed by a model that did not author it.
+
+On 2026-12-03 both Kimi slots were occupied (by D1 and by the B2b F3s slice)
+when **B3's F1** had to be fixed: a cross-model review had found that B3's
+step-3 `< 100 ms` hang guard was **structurally incapable of failing** (the
+`time()` syscall is PIT-tick-derived and the user process runs with IF=0, so
+no IRQ0 can be delivered inside a present and the delta is always 0). B3 was
+therefore **not verified**, and B4 — the next slice on the window track — was
+blocked behind it.
+
+**The exception:** the operator (MiniMax-M3.1-Flash) authored the fix
+(`1a11e59`) as a **removal** of the inert assertion plus a comment — it adds
+no new mechanism and no new ISA surface — and had it reviewed by
+**GLM-5.3-Flash**, a model that did not author it. The deviation is recorded
+in the **commit message** itself, and the slice is **not** called verified
+until that review lands.
+
+**The rule this establishes.** When the Kimi concurrency cap blocks a
+**verification-critical** fix and the change is a *surgical removal* or a
+*comment*, the operator may author it and have a **different** model review
+it — provided the deviation is recorded in the commit message and in the
+ledger. **Additive** work (new mechanisms, new syscalls, new subsystems)
+still goes to Kimi first; a non-Kimi author is only acceptable for a change
+that adds no behaviour. The cross-model review requirement (D-13) is never
+waived: the reviewer must still be a model that did not author the change,
+and the slice is still **not verified** until the review lands.

@@ -1,6 +1,7 @@
 # Current state — the ledger
 
-**Snapshot:** 2026-12-03, branch `main`, HEAD `f117668`.
+**Snapshot:** 2026-12-03, branch `main`, HEAD `1997372` (pushed; `main` is in
+sync with `origin/main`).
 Keep this file short. It is the first thing an agent reads and the last thing
 it should have to re-derive.
 
@@ -8,8 +9,11 @@ it should have to re-derive.
 
 | Commit | What it is | Author / reviewer |
 |---|---|---|
+| `1997372` | test(gfx): pin the plain lane's ring-3 neutrality and install outcomes (B2b's deferred F3s) | Kimi K3.1 Pro — **cross-review pending**. The plain `smoke` lane now **forbids** the string `gfx: ring-3 compositor`; `AlreadyInstalled` prints the non-marker `gfx: ring-3 compositor already installed`; a new host test (`userland_guard::tests::user_compositor_install_order_and_reporting_are_pinned`) pins the install's position and **every** outcome arm, with **four** mutations each exiting **101** for the intended reason. The operator's lanes confirm the neutrality: plain `smoke` **PASS**, **27** markers, **zero** `gfx: ring-3 compositor` lines. |
+| `b1d098b` | docs: record D-15, the D3b PASS verdict, B3's F1 and the D4 packet | operator |
+| `1a11e59` | fix(userland): remove the vacuous present-timeout guard (B3's F1) | operator (MiniMax-M3.1-Flash) — **cross-review pending** (GLM-5.3-Flash). A **removal** of an inert assertion plus a comment; the routing deviation (Kimi's slots were occupied) is recorded in the commit message. |
 | `f117668` | fix(std): make the ISA scanner fail closed on post-v1 input (D3b's F2-1) | Kimi K3.1 Pro — **reviewed** (GLM-5.3-Flash, **PASS** — no F1, no F2; "the F2 is genuinely closed"). The operator independently verified the two-argument scan on the real artifact (`ISA_SCAN_OK instructions=4906 … rep_bsf_bsr_aliases=9 forbidden_target_features=0 cfg_target_features=4`) and all five negative controls (bmi1 cfg, empty disassembly, a real `vpxord`, the one-argument CLI, a non-x86-64 cfg) — all fail closed; the unittest suite is **17 tests, all green**. **D3b is verified.** Four F3 follow-ups (the parity test must assert every quoted token is `[a-z0-9]+`; `in`-style 2-char hex mnemonics are mislabeled; `target-cfg.sh` could refuse when `RUSTFLAGS` is set; `mmx` in the allowlist is dead today). |
-| `8cf4ae5` | feat(userland): the ring-3 window proof (UAL-5's B3 — `USER_WINDOW_OK`) | Kimi K3.1 Pro (the operator moved the window below the band and added the band-refusal step) — **reviewed** (MiniMax-M3.1-Flash, **NOT VERIFIED — one F1, no F2, six F3**): step 3's `< 100 ms` hang guard is **structurally incapable of failing** (the `time()` syscall is PIT-tick-derived and the user process runs with IF=0, so no IRQ0 can be delivered inside a present and the delta is always 0). The operator **re-derived the whole chain and confirms it**. The fix — delete the inert delta check and let the lane timeout be the hang guard — is a separate slice; **B3 is not verified until it lands and is re-reviewed**. |
+| `8cf4ae5` | feat(userland): the ring-3 window proof (UAL-5's B3 — `USER_WINDOW_OK`) | Kimi K3.1 Pro (the operator moved the window below the band and added the band-refusal step) — **reviewed** (MiniMax-M3.1-Flash, **NOT VERIFIED — one F1, no F2, six F3**): step 3's `< 100 ms` hang guard is **structurally incapable of failing** (the `time()` syscall is PIT-tick-derived and the user process runs with IF=0, so no IRQ0 can be delivered inside a present and the delta is always 0). The operator **re-derived the whole chain and confirms it**. The F1 is **closed by `1a11e59`**; the six F3s remain as follow-ups. |
 | `80c5fde` | fix(gfx): split the panel between the text console and the compositor (B2b's F2-1) | Kimi K3.1 Pro — **reviewed** (GLM-5.3-Flash, **PASS** — no F1, no F2; three F3 follow-ups → **B2c is verified**) |
 | `9fff4e2` | fix(mmpolicy): pin the surface-layout overflow and page-cap clauses (B2's residual F2) | Kimi K3.1 Pro — **re-review pending** (MiniMax-M3.1-Flash) |
 | `7a5628d` | feat(std): the upstream `std` random backend (D3b — `sys/random/reemplazo`) | Kimi K3.1 Pro — **reviewed** (GLM-5.3-Flash, PASS-WITH-FIXES: no F1; the **one F2** — the proof instrument — is closed by `f117668`) |
@@ -71,25 +75,37 @@ here.
 
 | Item | Model | What it is doing |
 |---|---|---|
-| **D1 — the cap raise** | Kimi K3.1 Pro | raising **four** `mmpolicy` constants: `MAX_LIVE_PAGES` and `MAX_PAGES_PER_MAPPING` from the measured `std`-linked ELF (the **extents**, never the hash), and `MAX_LIVE_VMAS` and `MAX_WINDOW_SPAN` from an explicit **demand model** (D4's shape is one `mmap` per allocation with **no address reuse**, so the 16-VMA cap and the never-moving 1 MiB high-water window are the two bounds that actually make a `std` program abort) |
-| **B2b's deferred F3s** | Kimi K3.1 Pro | the plain lane's forbidden-output check for `gfx: ring-3 compositor`, the non-silent `AlreadyInstalled` arm, and a host test pinning the ring-3 install's position and every outcome arm |
-| **B3's cross-review** (`8cf4ae5`) | MiniMax-M3.1-Flash | attacking the ten-step proof: the live-surface budget at every step, whether the band step is **vacuous** (does the geometry rule also refuse `(8, 8)`?), the `< 100 ms` hang guard, and the `unsafe` slice's soundness |
-| **D3b's F2-1 cross-review** (`f117668`) | GLM-5.3-Flash | attacking the two-argument ISA scanner: can the cfg gate be bypassed, can a crafted cfg make it print `ISA_SCAN_OK` on a post-v1 binary, and does the `FORBIDDEN_OTHER` equality test really hold? |
-| **D4's packet fixes** | MiniMax-M3.1-Flash | applying GLM-5.3-Flash's two F2s (the harness's missing syscall seam; the exact-size vs page-rounded length contradiction) and six F3s to `docs/agent-briefs/28-std-d4-mapping-allocator.md` |
+| **D1 — the cap raise** | Kimi K3.1 Pro | raising **four** `mmpolicy` constants: `MAX_LIVE_PAGES` and `MAX_PAGES_PER_MAPPING` from the measured `std`-linked ELF (the **extents**, never the hash), and `MAX_LIVE_VMAS` and `MAX_WINDOW_SPAN` from an explicit **demand model** (D4's shape is one `mmap` per allocation with **no address reuse**, so the 16-VMA cap and the never-moving 1 MiB high-water window are the two bounds that actually make a `std` program abort). **Scope expanded** by the operator: `user/stdhello` (its hard-coded `MAX_MAPPING_BYTES` probe must derive from `mmpolicy` instead) and `kernel/src/userland/mm.rs` (the **cumulative** `MAX_TABLE_FRAMES_PER_PROCESS = 4` inventory, whose justification is explicitly tied to the **1 MiB** window, must move with the 4 MiB window — the bound must become host-testable in `mmpolicy`). The agent's own measurement: the `std`-linked ELF is **46 232 bytes**, **5 + 1 + 2 = 8** page-rounded `PT_LOAD` pages, **span 8** (the older fixture's span 7 shared a page), loader charge **12** pages. |
+| **B4 — the pixel proof** | Kimi K3.1 Pro | the `desktoptest` PPM assertions: the desktop app's final phase creates a 200×150 surface, fills it yellow, marks the top-left magenta and the bottom-right green, creates the window at (660, 420) and presents it; the harness gains an HMP `screendump`, a `wait_window_pixels` step, a **loud** framebuffer-size gate (≥ 864×596) and the five assertions — one of which is **negative** |
+| **B3's F1 fix cross-review** (`1a11e59`) | GLM-5.3-Flash | attacking the removal of the inert `< 100 ms` guard: is the lane timeout really the hang guard, is the present's own work really bounded, did any other assertion get weakened, and is the routing deviation honestly recorded? |
+| **`9fff4e2`'s re-review** | MiniMax-M3.1-Flash | attacking B2's residual-F2 pin: are the new `mmpolicy` tests non-vacuous, do the page-cap clauses match what the kernel really enforces, and does the surface-layout overflow arithmetic hold against a malformed descriptor? |
+| **D4's packet re-review** | GLM-5.3-Flash | attacking the two F2 fixes: is the named `reemplazo_syscall` seam genuinely implementable, and is the page-rounded length convention stated consistently with **no survivor** of the old exact-size wording? |
 | **★ the GPUI-shaped ring-3 API** | MiniMax-M3.1-Flash | the roadmap critical-path audit found that the user's headline GUI deliverable has **no roadmap row at all**: writing the **UAL-10** row and its execution packet (the API shape, the font's home, immediate vs retained, the desktop app's migration, the event loop, the `std` dependency, the crate's build gate) |
 
-**Kimi concurrency: two agents active** (D1 and the B2b F3s) — the cap.
+**Kimi concurrency: two agents active** (D1 and B4) — the cap.
 
 **Landed and lane-verified since the last snapshot:** **B2c** (`80c5fde`,
-the spatial partition) and **B3** (`8cf4ae5`, the ring-3 window proof). The
-operator's matrix: `smoke-user` **PASS** with **36** markers and
-`gfx: window intersects the console band` immediately before
+the spatial partition), **B3** (`8cf4ae5`, the ring-3 window proof) and the
+**B2b F3s** (`1997372`, the plain lane's neutrality + the install outcomes).
+The operator's matrix, re-run on `1997372`: `smoke-user` **PASS** with **36**
+markers and `gfx: window intersects the console band` immediately before
 `USER_WINDOW_OK`; `wmtest` **PASS** with all **nine** PPM frames
 **byte-identical** to the committed baseline; `desktoptest` **PASS**; the
-plain `smoke` **PASS** with 27 markers and **no** ring-3 compositor line;
-**0** leftover containers. Host gates: `cargo test -p mmpolicy` **0** (78 +
-1), `cargo test -p xtask` **0**, `cargo xtask check` **0**,
-`cargo fmt --all -- --check` **0**, `git diff --check` **0**.
+plain `smoke` **PASS** with **27** markers and **zero** `gfx: ring-3
+compositor` lines; **0** leftover containers. Host gates: `cargo test -p
+mmpolicy` **0** (78 + 1), `cargo test -p xtask` **0** (60 + 8),
+`cargo xtask check` **0**, `cargo fmt --all -- --check` **0**, `git diff
+--check` **0**.
+
+**The operator's correction to the audit's host-side build command.** The
+audit recorded `cargo build --manifest-path user/<crate>/Cargo.toml --release
+--target x86_64-unknown-none` → exit 0. **That command does not link.** The
+ring-3 crates' `build.rs` adds only `-T user.ld`; the code model is
+deliberately scoped to the xtask cargo invocation (`xtask/src/build.rs:219-222`),
+so the bare command dies with dozens of `relocation R_X86_64_32S out of
+range` errors. The working form adds
+`RUSTFLAGS="-C target-cpu=x86-64 -C relocation-model=static -C code-model=large"`.
+Briefs 18 and 19 now carry the corrected command.
 
 **Settled by the operator: D-15** (`91-decisions-ledger.md`) — one reserved
 syscall block, **40–60**, with a single canonical table. UAL-6 takes **40** /
@@ -100,11 +116,10 @@ renumbering is applied**: `docs/std-port-plan.md`'s table and its prose, brief
 20's D5/D6/D7 rows, brief 30's stage table and the roadmap's UAL-3 row all
 carry the new numbers.
 
-**Next moves, in order:** collect D1 and the B2b F3s → the operator's lane
-matrix again → cross-review **D1**, **B3**, **D3b** and the F3 slice →
+**Next moves, in order:** collect D1 and B4 → the operator's lane matrix
+again → cross-review **D1**, **B4**, **B2b's F3s** and **B3's F1 fix** →
 launch **D4** (the mapping-backed `GlobalAlloc`, packet
-`28-std-d4-mapping-allocator.md`) → **B4** (the pixel proof) → the
-**GPUI-shaped API** slice.
+`28-std-d4-mapping-allocator.md`) → the **GPUI-shaped API** slice.
 
 ## Reviews received, not yet recorded in the roadmap
 
