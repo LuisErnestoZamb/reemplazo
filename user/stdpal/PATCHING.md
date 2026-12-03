@@ -1,10 +1,18 @@
 # S0 patched `rust-src` substrate
 
 This workspace patches a disposable copy of the pinned nightly's `rust-src`.
-The installed toolchain is never edited. The only upstream change in S0 is the
-`target_os = "reemplazo"` allocator dispatch arm and its compile-only,
-always-allocation-failing module in
-`patches/0001-std-alloc-reemplazo-s0.patch`.
+The installed toolchain is never edited. The upstream changes are a **sorted
+patch series**, applied in C-locale lexical order:
+
+| Patch | What it adds upstream |
+|---|---|
+| `patches/0001-std-alloc-reemplazo-s0.patch` | the `target_os = "reemplazo"` allocator dispatch arm and its compile-only, always-allocation-failing module (**S0**) |
+| `patches/0002-std-io-error-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/io/error` and the four-function `sys/io/error/reemplazo.rs` backend (**D2**) |
+| `patches/0003-std-thread-local-key-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/thread_local`'s key dispatch and the process-local `sys/thread_local/key/reemplazo.rs` backend (**D3**) |
+
+Each patch is independent of the others and touches a disjoint set of upstream
+files. The series grows one patch per `std`-port slice; the preparer itself
+never changed to accommodate it.
 
 The generated tree is `target/stdpal/rust-src/library/`; `target/` is ignored.
 Re-running the preparer replaces that whole generated tree, so local edits under
@@ -25,15 +33,20 @@ env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
 
 The preparer prints the absolute patched `library/` path. It checks the full
 rustc commit (`6905905bb7727fd0f9223f5fdc9ad4e62236d5a2`), copies the installed
-`library/` tree into `target/`, checks the patch before applying it, and then
-requires both of these properties:
+`library/` tree into `target/`, and then applies **every** patch in the series,
+each with its own independent property checks:
 
-- a second forward `git apply --check` fails, detecting double application;
-- `git apply --reverse --check` succeeds, identifying the expected patched
+- a forward `git apply --check` against the pristine context must succeed;
+- the patch is applied;
+- a second forward `git apply --check` must now **fail**, detecting double
+  application;
+- `git apply --reverse --check` must succeed, identifying the expected patched
   state.
 
-A source/patch context mismatch or a toolchain commit mismatch is fatal. All
-script writes are below `user/stdpal/target/stdpal/rust-src/`.
+A source/patch context mismatch or a toolchain commit mismatch is fatal, and a
+failure inside the patch stage removes the whole generated tree rather than
+leaving a half-applied series behind. All script writes are below
+`user/stdpal/target/stdpal/rust-src/`.
 
 For an isolated Cargo output directory as used in the recorded S0 build, add:
 

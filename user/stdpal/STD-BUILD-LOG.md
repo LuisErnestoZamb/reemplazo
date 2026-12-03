@@ -200,3 +200,98 @@ or ring-3 runtime proof. A host-only harness compiled the generated backend
 and passed one test covering every errno mapping and message, unknown errnos,
 initial `errno() == 0`, and always-false `is_interrupted`; that harness is not
 a target-runtime claim.
+
+## D3: the TLS backend clears its one error and reveals two random errors
+
+Recorded on 2026-12-03 with the same pinned toolchain and build options. The
+BEFORE tree had `0001` + `0002`; the AFTER tree adds only
+`0003-std-thread-local-key-reemplazo-s1.patch`. These are raw primary
+diagnostics, excluding the final Cargo summary from the count.
+
+### D3 BEFORE: allocator and I/O-error patches
+
+The preparer and build ran from `user/stdpal/` with
+`CARGO_TARGET_DIR=target/stdpal/d3-baseline-target`; the complete log is
+`target/stdpal/logs/d3-before.log`.
+
+Exit code: **101**. Exact primary diagnostic list and location (notes omitted):
+
+```text
+error[E0432]: unresolved imports `super::key::Key`, `super::key::LazyKey`, `super::key::get`, `super::key::set`
+   --> target/stdpal/rust-src/library/std/src/sys/thread_local/os.rs:1:18
+error: could not compile `std` (lib) due to 1 previous error
+```
+
+### D3 AFTER: allocator, I/O-error, and TLS-key patches
+
+The build used `CARGO_TARGET_DIR=target/stdpal/d3-after-target`; the complete
+log is `target/stdpal/logs/d3-after.log`. Cargo selected the generated sources
+under `target/stdpal/rust-src/library/std`.
+
+Exit code: **101**. Exact primary diagnostic list and locations (notes omitted):
+
+```text
+error[E0425]: cannot find function `fill_bytes` in module `sys`
+   --> target/stdpal/rust-src/library/std/src/random.rs:148:14
+error[E0425]: cannot find function `fill_bytes` in this scope
+   --> target/stdpal/rust-src/library/std/src/sys/random/mod.rs:121:5
+error: could not compile `std` (lib) due to 2 previous errors
+```
+
+There is no TLS diagnostic, no third kind of error, and no warning in the AFTER
+log. `sys/random/*` is untouched; those two diagnostics are D3b's work.
+
+### D3 difference table
+
+| BEFORE item | AFTER state | Reason |
+| --- | --- | --- |
+| `sys/thread_local/os.rs:1` unresolved `Key`, `LazyKey`, `get`, `set` | **Cleared** | The `reemplazo` dispatch arm exports exactly those four names from the new backend. |
+| `std/src/random.rs:148` missing `sys::fill_bytes` | **Revealed** | Resolving the earlier TLS import lets rustc's cascade reach the previously masked random backend error. |
+| `sys/random/mod.rs:121` missing local `fill_bytes` | **Revealed** | Same lifted cascade; D3 deliberately does not patch random. |
+| Summary | **Changed** from 1 to 2 previous errors | The addressed TLS cause is gone; the total rises only because two pre-existing, masked errors become visible. |
+
+The count is therefore **1 → 2**, not a regression and not a successful build.
+A zero-exit build with only D3 would be an invalid measurement.
+
+### D3 implementation and verification facts
+
+The process-local table has **256 slots**. Each slot contains an atomic value
+pointer, an atomic destructor word, and an atomic generation: 24 bytes per slot,
+or **6 KiB** on x86-64, plus the global claim counter. A key carries its slot and
+generation. `NEXT_SLOT.fetch_add(1)` claims each slot at most once, slots are
+never reclaimed, and `LazyKey`'s CAS publishes one stable token per lazy key.
+The 257th claim executes `rtabort!("out of TLS keys")`; it cannot wrap onto or
+alias a live slot. `get`/`set` validate the generation and load/store the raw
+pointer verbatim, including null and upstream's without-provenance sentinels
+**1** and **2**.
+
+A host-only harness compiled the exact generated module with the inherited
+`unsafe_op_in_unsafe_fn` and Clippy lint envelope. Final results, all with an
+explicit `x86_64-apple-darwin` host target:
+
+- `cargo clippy --lib -- -D warnings`: exit **0**;
+- null plus sentinel `1`, sentinel `2`, ordinary pointer, and repeated-`force`
+  round trips: exit **0**, one test passed;
+- two live keys retaining independent values across overwrites: exit **0**, one
+  test passed;
+- 256 successful claims followed by a caught `"out of TLS keys"` refusal on the
+  257th: exit **0**, one test passed.
+
+The target preparer ran twice after D3 with exit **0** both times. The generated
+library hash was identical both times:
+`96760dbdb8ebb2e869aba5b7dafe47c149a6eaeafc2f74a34b703036438aef54`
+(3,787 files). The installed toolchain library hash stayed
+`e5dfd30007114e0f384a05d4c807c2ce46870abbc6f11bf52f2b524dedf05d82`
+(3,784 files) before and after, and the external one-file canary hash stayed
+`f53fcfdeefc393326e1fde750f80c9898cc568d1129cdfc54ab205ebd694a32a`.
+For `0003`, applied after `0001` and `0002`, the forward check exited **0**,
+application exited **0**, the required repeated forward check exited **1**, and
+reverse identity exited **0**. The live-tree `cargo xtask check` exited **0**.
+
+These are host/build measurements, not cross-model verification. No linked
+`std` artifact exists with D3 alone, so there is no new final-artifact ISA scan.
+No Docker/QEMU lane or ring-3 runtime was run. The stored destructors never run
+without UAL-8's thread-exit path; consequently `rt::thread_cleanup` and
+`thread_local!` destructors do not run. `rt::cleanup()` is separate and is not
+being discussed here. A working `thread_local!` also needs D4's allocator: the
+S0 allocator returns null and upstream aborts with `"Allocation failure"`.
