@@ -174,3 +174,27 @@ milestone report. The reviewer is named.
 MiniMax-M3.1-Flash do research, analysis, audits, review reports and
 documentation, and code only when the Kimi provider is degraded. A failed
 Kimi attempt is **retried**, never silently replaced by an unreviewed change.
+
+## D-14 — Laguna XS 2.1 is the last fallback in the routing chain
+
+**Decided by the operator on 2026-12-03.**
+
+The routing chain is **Kimi K3.1 Pro → MiniMax-M3.1-Flash → GLM-5.3-Flash →
+Laguna XS 2.1** (`nvidia/poolside/laguna-xs-2.1`). Laguna takes the slot only
+when **both** Kimi and GLM have actually failed — provider saturation
+(HTTP 429), router timeouts ("max_wait_ms limit reached", "Timed out waiting
+for response headers").
+
+**Why:** the failures observed in this project have been **infrastructural**,
+not correctness signals — four agents died on router queue limits, and one
+died *after* leaving complete, correct work. A fourth model keeps the
+pipeline moving without weakening the review discipline.
+
+**What does not change:** the **cross-model review requirement** (D-13). A
+Laguna-authored slice still needs a review by a model that did not author it,
+and the author and the reviewer are recorded in the milestone report either
+way. Laguna is a **fallback, not a replacement**: a slice is only attempted
+with the next model when the previous one actually failed.
+
+The chain is also mirrored in `AGENTS.md`'s *Model routing and review policy*,
+which is where a new agent reads it first.
