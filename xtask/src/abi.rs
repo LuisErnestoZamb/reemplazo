@@ -287,13 +287,23 @@ mod tests {
 
     fn leading_identifier(code: &str) -> &str {
         let end = code
-            .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .char_indices()
+            .find(|(_, character)| !identifier_character(*character))
+            .map(|(index, _)| index)
             .unwrap_or(code.len());
         &code[..end]
     }
 
     fn identifier_character(character: char) -> bool {
-        character.is_ascii_alphanumeric() || character == '_'
+        if character.is_ascii() {
+            character.is_ascii_alphanumeric() || character == '_'
+        } else {
+            // Rust identifiers are Unicode. Over-approximate non-ASCII XID
+            // characters rather than truncating a homoglyph or combining-mark
+            // name into an invisible declaration; the canonical parser below
+            // still accepts ASCII uppercase names only.
+            !character.is_whitespace()
+        }
     }
 
     /// Return the text after a standalone `const` occurrence. Both ends of the
@@ -355,6 +365,46 @@ mod tests {
         })
     }
 
+    /// Detect the other incomplete declaration shape: a standalone declaration
+    /// `const` whose `NR_` name reaches the end of the code-only line. The name
+    /// must immediately follow that `const`; this keeps inline-const blocks and
+    /// other expressions from becoming declaration heads. Raw-pointer qualifiers
+    /// are uses, just as they are for the trailing-const lookahead above.
+    fn ends_with_syscall_declaration_name(code: &str) -> bool {
+        code.match_indices("const").any(|(start, _)| {
+            after_standalone_const(code, start).is_some_and(|after| {
+                if const_is_type_qualifier(code, start) {
+                    return false;
+                }
+                let name = after.trim_start();
+                name.starts_with("NR_") && leading_identifier(name).len() == name.len()
+            })
+        })
+    }
+
+    /// Whether `const NR_NAME` at `index` continues a raw-pointer or pointer
+    /// qualifier from the previous code line. Without this cross-line context,
+    /// `&raw` / `const NR_READ` / `;` would look like a declaration head even
+    /// though the same-line `&raw const NR_READ` form is already ignored.
+    fn continues_const_type_qualifier(normalized: &[CodeProjection], index: usize) -> bool {
+        let current = normalized[index].without_literals.as_str();
+        let Some(name) = current.strip_prefix("const ") else {
+            return false;
+        };
+        if !name.starts_with("NR_") || leading_identifier(name).len() != name.len() {
+            return false;
+        }
+        let Some(previous) = normalized[..index]
+            .iter()
+            .rev()
+            .find(|line| !line.code.is_empty())
+        else {
+            return false;
+        };
+        let combined = format!("{} const", previous.without_literals);
+        const_is_type_qualifier(&combined, combined.len() - "const".len())
+    }
+
     /// Parse the canonical declaration shape. This is the same strict parser
     /// used by the repository guard: unrestricted `pub`, an uppercase `NR_*`
     /// name, type `u64`, and a decimal value terminated by a semicolon.
@@ -376,11 +426,20 @@ mod tests {
         .then_some((name, number))
     }
 
+    /// Whether a name/colon split completes the canonical declaration when its
+    /// two code-only projections are joined. The colon must begin the next code
+    /// line; joining without a space reconstructs `NR_NAME: u64 = <N>;`.
+    fn canonical_name_colon_continuation(head: &str, continuation: &str) -> bool {
+        continuation.starts_with(':')
+            && parse_canonical_constant(&format!("{head}{continuation}")).is_some()
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum LineDecision<'a> {
         Ignore,
         Declaration { name: &'a str, number: u64 },
         IncompleteDeclaration,
+        IncompleteDeclarationAfterName,
         RejectUnsupported,
         RejectMalformed,
     }
@@ -389,13 +448,16 @@ mod tests {
     /// regression tests. `normalised` must be the literal-blanked projection.
     /// An `NR_` declaration anywhere on the line must still occupy the whole
     /// line in canonical form; wrappers, macro bodies and extra tokens reject.
-    /// A trailing standalone `const` remains incomplete so `parse_constants`
-    /// can keep its next-line lookahead and reject split declarations, even
-    /// when a function or macro wrapper precedes it on the same line.
+    /// A trailing standalone `const` or declaration name remains incomplete so
+    /// `parse_constants` can keep its next-line lookahead and reject split
+    /// declarations, even when a function or macro wrapper precedes it on the
+    /// same line.
     fn classify_line(normalised: &str) -> LineDecision<'_> {
         if !contains_syscall_declaration(normalised) {
             return if ends_with_declaration_const(normalised) {
                 LineDecision::IncompleteDeclaration
+            } else if ends_with_syscall_declaration_name(normalised) {
+                LineDecision::IncompleteDeclarationAfterName
             } else {
                 LineDecision::Ignore
             };
@@ -447,6 +509,29 @@ mod tests {
                         panic!("{}", unsupported());
                     }
                     continue;
+                }
+                LineDecision::IncompleteDeclarationAfterName => {
+                    let continuation = normalized[index + 1..]
+                        .iter()
+                        .find(|line| !line.code.is_empty())
+                        .map(|line| line.without_literals.as_str())
+                        .unwrap_or("");
+                    if !continuation.starts_with(':')
+                        && continues_const_type_qualifier(&normalized, index)
+                    {
+                        continue;
+                    }
+                    // A canonical continuation is still rejected: the guard's
+                    // contract is one canonical declaration on one line. The
+                    // lookahead distinguishes it from a malformed or absent
+                    // continuation, but neither shape may disappear silently.
+                    if canonical_name_colon_continuation(
+                        &normalized[index].without_literals,
+                        continuation,
+                    ) {
+                        panic!("{}", unsupported());
+                    }
+                    panic!("{}", malformed());
                 }
                 LineDecision::RejectUnsupported => panic!("{}", unsupported()),
                 LineDecision::RejectMalformed => panic!("{}", malformed()),
@@ -576,9 +661,9 @@ mod tests {
     }
 
     /// Read the optional `numbers MIN–MAX` statement in the document title.
-    /// Omitting the statement is allowed; once a numeric range is present it
-    /// must use the en-dash form and valid decimal bounds, never silently
-    /// disappear because its spelling changed.
+    /// Omitting `numbers` is allowed; once that token is present the range must
+    /// use the en-dash form and valid decimal bounds, never silently disappear
+    /// because its spelling changed.
     fn doc_title_range(title: &str) -> Option<(u64, u64)> {
         let (_, after_numbers) = title.split_once("numbers")?;
         let after_numbers = after_numbers.trim_start();
@@ -587,7 +672,9 @@ mod tests {
             .next()
             .is_some_and(|character| character.is_ascii_digit())
         {
-            return None;
+            panic!(
+                "{SYSCALL_DOC}:1: malformed title range `{after_numbers}`; expected `numbers MIN–MAX` with decimal bounds and an en dash"
+            );
         }
         let range = after_numbers
             .split(|character: char| character.is_whitespace() || character == ')')
@@ -812,6 +899,26 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_syscall_names_are_seen_and_rejected() {
+        for name in ["NR_ОPEN", "NR_FOO\u{301}"] {
+            let source = format!("pub const {name}: u64 = 37;");
+            let normalised = normalized_search_projection(&source);
+            assert_eq!(leading_identifier(&source["pub const ".len()..]), name);
+            assert_eq!(
+                classify_line(&normalised),
+                LineDecision::RejectMalformed,
+                "a non-ASCII name must reach the ASCII-only canonical parser: {source}"
+            );
+        }
+        for source in ["consté", "const\u{301}"] {
+            assert!(
+                after_standalone_const(source, 0).is_none(),
+                "a Unicode identifier suffix must bound the const keyword: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn split_syscall_declaration_preserves_fail_closed_lookahead() {
         for prefix in [
             "pub const",
@@ -831,6 +938,53 @@ mod tests {
     }
 
     #[test]
+    fn name_colon_split_preserves_fail_closed_lookahead() {
+        for source in [
+            "pub const NR_SPLIT",
+            "fn new_syscall() { pub const NR_SPLIT",
+            "macro_rules! emit { () => { pub const NR_SPLIT",
+        ] {
+            let normalised = normalized_search_projection(source);
+            assert_eq!(
+                classify_line(&normalised),
+                LineDecision::IncompleteDeclarationAfterName,
+                "a declaration name at end of line must retain lookahead: {source}"
+            );
+        }
+
+        let head = "pub const NR_SPLIT";
+        assert!(canonical_name_colon_continuation(head, ": u64 = 37;"));
+        for continuation in ["", ";", ": u32 = 37;", ": u64 = 0x25;"] {
+            assert!(
+                !canonical_name_colon_continuation(head, continuation),
+                "an absent or non-canonical continuation must not complete the declaration: `{continuation}`"
+            );
+        }
+    }
+
+    #[test]
+    fn line_final_nr_uses_do_not_trigger_name_colon_lookahead() {
+        for source in [
+            "NR_OPEN",
+            "NR_OPEN =>",
+            "const NR_OPEN =>",
+            "fn p() { let _ = &raw const NR_READ",
+            "fn p() { let _ = & raw const NR_READ",
+            "fn p() { let _: *const NR_READ",
+            "fn p() { let _ = const { NR_READ",
+            "'label: { const { NR_READ",
+            "const NR_READ;",
+        ] {
+            let normalised = normalized_search_projection(source);
+            assert_eq!(
+                classify_line(&normalised),
+                LineDecision::Ignore,
+                "a use or non-declaration token sequence must stay ignored: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn const_type_qualifiers_do_not_trigger_split_lookahead() {
         for source in [
             "fn p() { let _ = &raw const",
@@ -844,6 +998,23 @@ mod tests {
                 "a type qualifier is not an incomplete declaration: {source}"
             );
         }
+
+        for prefix in [
+            "fn p() { let _ = &raw",
+            "fn p() { let _ = & raw",
+            "fn p() { let _: *",
+        ] {
+            let mut normalizer = CodeNormalizer::default();
+            let normalized = [
+                normalizer.normalize_line(prefix),
+                normalizer.normalize_line("const NR_READ"),
+                normalizer.normalize_line(";"),
+            ];
+            assert!(
+                continues_const_type_qualifier(&normalized, 1),
+                "the qualifier must still be recognised across lines: {prefix}"
+            );
+        }
     }
 
     #[test]
@@ -852,6 +1023,12 @@ mod tests {
         assert_eq!(doc_title_range(title), Some((0, 36)));
         assert_doc_title_range(title, 0, 36);
         assert_eq!(doc_title_range("# Userland syscall ABI"), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected `numbers MIN–MAX` with decimal bounds and an en dash")]
+    fn unparseable_doc_title_range_fails_closed() {
+        doc_title_range("# Userland syscall ABI (live, numbers: 0–36)");
     }
 
     #[test]
