@@ -212,8 +212,10 @@ pub(crate) fn write_payload_mock(root: &Path, iso_dir: &Path) -> std::io::Result
 /// container's loopback (two ports — see the section note above). The
 /// ACK server **appends** every POST request to
 /// `/iso/push-capture.bin`, which the host decodes after QEMU exits.
-/// Both loops run for six connections: `smoke-install` needs one pair,
-/// `smoke-ssh` boots two VMs that each push.
+/// Both loops run for six connections: `smoke-install` needs one pair and the
+/// remaining iterations are bounded retry headroom. `smoke-ssh` never calls
+/// this function: its two VMs boot ordinary key volumes, push nothing, and
+/// deliberately leave `:8090`/`:8091` closed.
 pub(crate) fn push_mock_loop() -> String {
     "for i in 1 2 3 4 5 6; do \
      nc -l -s 127.0.0.1 -p 8090 < /iso/push-advertisement.txt > /dev/null 2>&1 || true; \
