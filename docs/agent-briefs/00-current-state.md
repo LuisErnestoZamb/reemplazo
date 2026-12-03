@@ -1,6 +1,6 @@
 # Current state — the ledger
 
-**Snapshot:** 2026-12-03, branch `main`, HEAD `f5b053a`.
+**Snapshot:** 2026-12-03, branch `main`, HEAD `2ad9807`.
 Keep this file short. It is the first thing an agent reads and the last thing
 it should have to re-derive.
 
@@ -8,10 +8,13 @@ it should have to re-derive.
 
 | Commit | What it is | Author / reviewer |
 |---|---|---|
+| `fc45164` | fix(ual-5): close B2's two F2s — the live ABI sentence and the dead tests | Kimi K3.1 Pro — **re-review in flight** (MiniMax-M3.1-Flash) |
+| `2ad9807` | feat(ual-5): install the compositor on the ring-3 path (B2b) | Kimi K3.1 Pro — **cross-review in flight** (MiniMax-M3.1-Flash) |
+| `998249c` | feat(std): the upstream `std` TLS-key backend (D3 — `sys/thread_local/key/reemplazo`) | Kimi K3.1 Pro — **reviewed** (GLM-5.3-Flash, **PASS** → **D3 is verified**) |
 | `f5b053a` | docs: correct D3's gate to the measured reality and write B2b's packet | operator |
-| `612a9d0` | fix(gfx): make the compositor's aliasing impossible instead of documented (B1's F2-1) | Kimi K3.1 Pro — **cross-review owed** (a non-Kimi model) |
-| `60c175b` | feat(std): the upstream `std` I/O-error backend (D2 — `sys/io/error/reemplazo`) | Kimi K3.1 Pro — **cross-review in flight** (GLM-5.3-Flash) |
-| `c0d99c0` | feat(ual-5): the ring-3 window syscalls (B2 — syscalls 37–39) | Kimi K3.1 Pro — **cross-review in flight** (MiniMax-M3.1-Flash) |
+| `612a9d0` | fix(gfx): make the compositor's aliasing impossible instead of documented (B1's F2-1) | Kimi K3.1 Pro — **cross-review in flight** (MiniMax-M3.1-Flash) |
+| `60c175b` | feat(std): the upstream `std` I/O-error backend (D2 — `sys/io/error/reemplazo`) | Kimi K3.1 Pro — **reviewed** (GLM-5.3-Flash, **PASS** → **D2 is verified**) |
+| `c0d99c0` | feat(ual-5): the ring-3 window syscalls (B2 — syscalls 37–39) | Kimi K3.1 Pro — **reviewed** (MiniMax-M3.1-Flash, PASS-WITH-FIXES: no F1, **two F2 open** → the fix is in flight) |
 | `dbc6ffc` | fix: make the `smoke-ssh` lane deterministically push-free (A7's F2) | Kimi K3.1 Pro — **reviewed** (GLM-5.3-Flash, **PASS** → **A7 is verified**) |
 | `9bcf88e` | fix: close the exit guard's match-arm hole (F2-1, F2-2, F3-1, F3-2, F3-5) | MiniMax-M3.1-Flash — **reviewed** (GLM-5.3-Flash, **PASS** → **A1 is verified**) |
 | `4431250` | docs: D2's execution packet for the `std` I/O-error PAL | operator |
@@ -64,26 +67,101 @@ here.
 | Item | Model | What it is doing |
 |---|---|---|
 | **B1-F2 cross-review** | MiniMax-M3.1-Flash | attacking `612a9d0`'s scoped accessor, the `CompositorBorrow` guard, the model's fidelity to production, and the one-shot back buffer |
-| **B2 cross-review** | MiniMax-M3.1-Flash | attacking `c0d99c0`'s three window syscalls (37–39) and the declared ring-3 compositor-install gap |
-| **D2 cross-review** | GLM-5.3-Flash | attacking `60c175b`'s `sys/io/error/reemplazo` backend — the errno table, the four-function surface, A2's preparer guards and the **4 → 1** count |
-| **D3 (the TLS key backend)** | Kimi K3.1 Pro | authoring `user/stdpal/patches/0003-std-thread-local-key-reemplazo-s1.patch`; the gate is **1 → 2** (the cascade lifting: exactly the two `fill_bytes` E0425s), exit stays **101** |
-| **B2b (the ring-3 compositor install)** | Kimi K3.1 Pro | authoring the install in `load::boot_proof()` (after the module check), idempotent, loud, non-fatal; the `smoke-user` lane must assert one non-marker line and the 35-marker chain must not grow |
+| **B2b cross-review** | MiniMax-M3.1-Flash | attacking `2ad9807`'s ring-3 compositor install: the one-seam claim, the ordering, idempotence, the frame-accounting, the failure policy and whether the `smoke-user` pin is a real ordered assertion |
+| **B2's F2 re-review** | MiniMax-M3.1-Flash | attacking `fc45164`: that the two pure validators now **run** in `cargo test -p mmpolicy`, that the accepted/rejected sets are **unchanged**, and that the third (unrunnable) kernel test was correctly deleted |
+| **D3b (the `std` random backend)** | Kimi K3.1 Pro | authoring `user/stdpal/patches/0004-std-random-reemplazo-s1.patch`; the gate is **2 → 0** and the build must **exit 0** — and the strongest gate is linking a real `std`-linked binary with no SSE4+/AVX (the author's log reports **46,232 bytes**, **8** page-rounded `PT_LOAD` pages and a clean scan) |
 
-**Kimi concurrency: two agents active** (D3 + B2b) — that is the cap. GLM and
-MiniMax are unlimited by the policy but are being kept to one slice each.
+**Kimi concurrency: one agent active** (D3b) — one slot is free.
 
-**Next moves, in order:** collect D3 → verify the 1 → 2 gate → commit →
-cross-review; collect B2b → run the four operator lanes (the plain `smoke`
-lane must show **no** install line, `smoke-user` must show it between
-`ELF_OK` and `USER_RUN_OK`, `wmtest`'s nine PPMs must stay byte-identical,
-`desktoptest` must stay green) → commit → cross-review; launch **D3b**
-(packet `25-std-d3b-random-backend.md`) after D3 lands — the operator has
-already proved that D2 + D3 + D3b links a real `std` binary with exit **0**;
-then **D1** (packet `26-std-d1-page-cap-raise.md`, sized from the measured
-8-page `std`-linked ELF), then **D4** (the mapping-backed `GlobalAlloc`).
+**Next moves, in order:** collect D3b → the operator reproduces the **2 → 0**
+gate from the repository's own script and patch → commit → cross-review;
+collect the four cross-reviews (**B1-F2**, **B2b**, **B2's F2s**, **D3**) →
+fix any confirmed F2 surgically and pin each with a machine-checkable test;
+then launch **B3** (the ring-3 window proof, `18-ual5-b3-ring3-proof.md`) —
+now unblocked, because B2b closed the ring-3 compositor-install gap — and
+**D1** (packet `26-std-d1-page-cap-raise.md`, sized from the measured 8-page
+`std`-linked ELF), then **D4** (the mapping-backed `GlobalAlloc`).
 
 ## Reviews received, not yet recorded in the roadmap
 
+- **`std` D3 (`998249c`)** — **GLM-5.3-Flash, PASS**: no F1, no F2; **D3 is
+  verified**. The reviewer reproduced **both** ends of the ladder (the D2 tree
+  is exactly **1** diagnostic and the D3 tree exactly **2**, so "1 → 2 is a
+  lifted cascade, not a regression" is *proven*, not assumed), the patch's
+  **0/0/1/0** identity quadruple, the **disjointness** of `0001`–`0003`'s
+  upstream file sets, and the fact that a corrupted context line makes the
+  preparer exit **1** with **no** tree left behind. It proved the dispatch arm
+  is actually **reached** (`rustc --print cfg` shows **no** `target_family`
+  and **no** `target_thread_local` for this target, so the outer dispatch
+  selects the `os` backend, the guard selects `key_based`, and the new arm is
+  the first match before `_ => {}`) and that the module path resolves to
+  `sys/thread_local/key/reemplazo.rs`. It verified the **four-name API
+  surface** item by item against upstream (`get`/`set` unsafe with matching
+  signatures, `LazyKey::new`'s `const` + `Option<unsafe extern "C" fn(*mut
+  u8)>`, `force(&self) -> super::Key` resolving to the *same nominal type*
+  through the re-export, `Key: Copy`, `LazyKey: Sync`), and confirmed the
+  **sentinel protocol** is a **static** property that holds (null / `1` / `2`
+  round-trip verbatim; `cleanup_pending()` is true after `enable()`; the
+  no-provenance pattern is identical to upstream's own `windows.rs`/`sgx.rs`)
+  while being **unreachable at runtime today** — the docs never claim
+  otherwise. It proved the **slot accounting** is loud and bounded (256
+  claims succeed, the 257th aborts, the counter never wraps onto slot zero;
+  the real key floor is ≈ **6–10**, so 256 is comfortable), the **publication
+  order** is sound (Release/Acquire), the module trips **none** of the seven
+  upstream-denied lints, and the "inherited Clippy envelope" claim is
+  **measurable as stated** (a host-only harness compiling the exact generated
+  module → exit **0**). Three **F3**: `Key` derives only `Clone, Copy`, so
+  upstream's own shared `key/tests.rs::smoke()` (which needs `PartialEq +
+  Debug`) cannot be wired in — the reviewer recommends adding the derives and
+  the test module opportunistically later; the `lazy_init` comment could be
+  misread as "thread-ready once `singlethread` goes away" (the *storage* is
+  what must change); and the three SHA-256 values in the build log are quoted
+  without naming the hash command. **No ISA scan was possible or claimed**
+  (the build is red at `sys/random` by design).
+- **UAL-5 B2 (`c0d99c0`)** — **MiniMax-M3.1-Flash, PASS-WITH-FIXES**: no F1;
+  no memory-safety hole, no fail-open path, no panic path, no ABI drift and no
+  errno drift; the `IF=0` concurrency argument holds on the real hardware
+  mechanism (the `int 0x80` gate is an *interrupt* gate, so the CPU clears IF
+  on entry). **Two F2s:** **F2-1** `docs/userland.md:15` still stated the
+  pre-B2 ABI (*37 numbers, `0..=36`*) — a **fourth** representation of the
+  live ABI that the `xtask/src/abi.rs` guard does not read; the operator has
+  fixed it to *40 numbers, `0..=39`* (the fix folds into B2's F2-2 commit).
+  **F2-2** the slice's **three new kernel unit tests can never execute**: the
+  kernel crate is `no_std` and only ever built for `x86_64-unknown-none`, and
+  `cargo xtask check` cross-**builds** but never cross-**tests** it — so the
+  slice's canonicalisation and layout rules were unproven by the repo's own
+  machinery. The prescribed fix is to move both pure validators into
+  `mmpolicy` and test them there (`cargo test -p mmpolicy` **is** in the
+  gate); the third test (`dispatch_gfx_window(u64::MAX, …) == None`) cannot
+  move — the dispatch has a deep kernel dependency web — and stays as a
+  documented limitation. The reviewer's own probe confirms the **behaviour**
+  is correct (a proof gap, not a defect), and the **F3**s are six: the
+  window id is taken as a `u64` although the ABI types it `i64` (negative
+  ids are refused by bit layout rather than by rule), the window path
+  collapses `EPERM` to `EINVAL` (currently unreachable, a latent trap), a
+  short framebuffer write makes `destroy` report `EINVAL` *after* the window
+  was destroyed, the `i64::try_from` on the publishable id can never fail,
+  the slice had **zero runtime reachability** at its commit (the very gap B2b
+  closed), and B2's `compositor_mut()` dependency was closed upstream by
+  `612a9d0` with a purely mechanical re-wrap.
+- **`std` D2 (`60c175b`)** — **GLM-5.3-Flash, PASS**: no F1, no F2. The
+  reviewer independently reproduced the **4 → 1** gate (both diagnostic lists
+  verbatim, exit **101** in both trees), the patch's four identity checks, the
+  four-function surface against upstream's `unix.rs` (and proved that the
+  unix-cfg'd `errno_location`/`set_errno` re-exports **cannot** activate on
+  this target — `rustc --print cfg` shows no `target_family` at all), the
+  errno table against the live ABI (the kernel's errno set is **exactly** the
+  seven table entries), the preparer's five refusal reproductions, its
+  idempotence (three runs → one identical content hash) and the fact that the
+  installed toolchain is never modified. Four **F3** documentation-precision
+  notes: `PATCHING.md` was stale (now fixed by the **series** table in
+  `998249c`), the commit's hash prefixes are not reproducible as documented,
+  the "any failure removes the whole generated tree" claim is scoped to the
+  patch stage (a copy-stage failure can leave a partial *unpatched* tree),
+  and the cited evidence logs live under gitignored `target/`. One
+  recommendation: the errno→`ErrorKind`/message table has **no committed
+  machine-checkable test** yet (the author's harness is uncommitted) — it
+  should be committed in a later slice of the ladder.
 - **UAL-4b F3 remediation (stage A1)** — the **round-2** review
   (MiniMax-M3.1-Flash, PASS-WITH-FIXES, no F1) is recorded in the roadmap
   row; the two F2 it opened (the match-arm regression and the helper-in-an-arm
