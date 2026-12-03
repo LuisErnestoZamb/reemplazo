@@ -26,6 +26,10 @@
 //!   page caps: their VMAs share the slot list, but a separate surface-page
 //!   counter enforces [`MAX_SURFACE_PAGES_PER_PROCESS`] without changing
 //!   `live_pages` or the anonymous high-water mark.
+//! - The shared-surface **handle ABI** is policy too: this crate owns its tag,
+//!   index mask, generation bound, and fallible encode/decode arithmetic. A
+//!   valid handle is always a positive `i64`, and an exhausted generation can
+//!   never wrap onto a live handle from an earlier slot lifetime.
 //!
 //! # Design notes
 //!
@@ -88,6 +92,59 @@ pub const MAX_SURFACE_PAGES_PER_PROCESS: usize = 1024;
 
 /// Maximum mapped bytes in one surface.
 pub const MAX_SURFACE_MAPPING_BYTES: u64 = MAX_SURFACE_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
+
+/// The two-bit shared-surface handle tag in bits 30..=31.
+///
+/// This is disjoint from the volume-fd tag (`0x4000_0000`) and the socket tag
+/// (`0x8000_0000`). Bits 32..=63 hold the generation.
+pub const SURFACE_HANDLE_TAG: u64 = 0xC000_0000;
+
+/// The slot-index field of a shared-surface handle, in bits 0..=29.
+pub const SURFACE_HANDLE_INDEX_MASK: u64 = 0x3FFF_FFFF;
+
+/// Last generation that can be published as a positive `i64` handle.
+///
+/// Retiring this generation advances the slot to `0x8000_0000`, which is
+/// permanently unusable rather than wrapping into an earlier slot lifetime.
+pub const MAX_SURFACE_HANDLE_GENERATION: u32 = 0x7FFF_FFFF;
+
+/// Can this generation be published in a positive shared-surface handle?
+pub const fn surface_handle_generation_is_usable(generation: u32) -> bool {
+    generation <= MAX_SURFACE_HANDLE_GENERATION
+}
+
+/// Encode a shared-surface slot index and generation.
+///
+/// Values above either field's usable bound are refused. Every successful
+/// encoding is positive, so user space can always distinguish it from errno.
+pub const fn surface_handle_encode(index: usize, generation: u32) -> Option<i64> {
+    if index > SURFACE_HANDLE_INDEX_MASK as usize
+        || !surface_handle_generation_is_usable(generation)
+    {
+        return None;
+    }
+    Some((SURFACE_HANDLE_TAG | ((generation as u64) << 32) | index as u64) as i64)
+}
+
+/// Decode a positive, tagged shared-surface handle into `(index, generation)`.
+///
+/// Zero, negative values, missing tag bits, and generations above the usable
+/// cap are malformed and return `None`; registry ownership and staleness are
+/// deliberately checked by the kernel after this pure arithmetic succeeds.
+pub const fn surface_handle_decode(handle: i64) -> Option<(usize, u32)> {
+    if handle <= 0 {
+        return None;
+    }
+    let raw = handle as u64;
+    if raw & SURFACE_HANDLE_TAG != SURFACE_HANDLE_TAG {
+        return None;
+    }
+    let generation = (raw >> 32) as u32;
+    if !surface_handle_generation_is_usable(generation) {
+        return None;
+    }
+    Some(((raw & SURFACE_HANDLE_INDEX_MASK) as usize, generation))
+}
 
 /// Upper bound on the distance between the loader's highest mapping and the
 /// end of the allocation window. Addresses are never reused, so the window is

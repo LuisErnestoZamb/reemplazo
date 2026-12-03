@@ -116,6 +116,18 @@ numbers. "Failure" lists the errno values the handler can actually return.
 | 35 | `gfx_surface_read` | `handle: i64, offset: u64, buf: *mut u8, len: u64` | bytes copied | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 36 | `gfx_surface_unmap` | `handle: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
 
+A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
+apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
+the slot index in bits 0–29 (`0x3FFF_FFFF`), and the slot generation in bits
+32–63. The generation is capped at `0x7FFF_FFFF`: after 2³¹ unmap/create
+cycles on one slot, `gfx_surface_unmap` retires it permanently —
+`gfx_surface_create` returns `ENOMEM` rather than ever re-encoding that slot,
+so a generation can never wrap onto a handle from an earlier slot lifetime.
+The encode/decode arithmetic lives in `mmpolicy`
+(`surface_handle_encode`/`surface_handle_decode`); the kernel maps a malformed
+or stale handle to `EINVAL` and a live foreign handle to `EPERM`, exactly as
+the table above records.
+
 ### Notes on individual rows
 
 - **0 `write` is the console write**, not a filesystem write: fd `1` and `2` are the

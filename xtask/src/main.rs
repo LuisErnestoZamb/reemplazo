@@ -44,6 +44,7 @@ mod abi;
 mod build;
 mod desktop;
 mod disk;
+mod exit_guard;
 mod git;
 mod log;
 mod mocks;
