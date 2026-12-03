@@ -1,9 +1,10 @@
 # `stdpal`: pinned-nightly `build-std` groundwork
 
 This standalone workspace proves that this repository can compile **Rust's own
-`core` and `alloc` sources** for the Reemplazo user target. It is deliberately
-`no_std`; it is not a `std` port, a PAL stub, a GPUI proof, or a ring-3 runtime
-proof.
+`core` and `alloc` sources** for the Reemplazo user target. Its local fixture
+is deliberately `no_std`. The patched `build-std=std` work recorded below is a
+staged port of upstream `std`, not a completed runtime, a GPUI proof, or a
+ring-3 runtime proof.
 
 The successful artifact is `target/x86_64-reemplazo-user/release/stdpal`.
 `Cargo.lock` belongs to this isolated workspace. Nothing here is a member of the
@@ -405,3 +406,65 @@ failure mode.
 ring-3 execution of this fixture, real hardware execution, GPUI compatibility,
 or the root repository's normal QEMU/xtask smoke chains. Those were deliberately
 not run in this toolchain-only, isolated-workspace slice.
+
+## 7. D2: upstream `std` I/O-error backend
+
+`patches/0002-std-io-error-reemplazo-s1.patch` adds a `reemplazo` arm to
+upstream `library/std/src/sys/io/error/mod.rs` and the new upstream-side module
+`library/std/src/sys/io/error/reemplazo.rs`. It changes no target JSON, kernel,
+userlib, syscall-number, or random/TLS source. The preparer applies the patch
+series in C-locale lexical order: `0001` (the S0 allocator), then `0002` (this
+backend). Every patch has its own forward check, application, no-longer-
+applicable check, and reverse-identity check; any failure removes the generated
+tree. The A2 repository-root and physical-destination guards remain before the
+copy and every removal.
+
+The backend's complete public surface is upstream's required four functions:
+
+```rust
+pub fn errno() -> i32
+pub fn is_interrupted(errno: i32) -> bool
+pub fn decode_error_kind(errno: i32) -> io::ErrorKind
+pub fn format_error(errno: i32, f: &mut fmt::Formatter<'_>) -> fmt::Result
+```
+
+It maps Reemplazo's direct negative syscall returns as follows:
+
+| errno | Name | `std::io::ErrorKind` | Message |
+| ---: | --- | --- | --- |
+| -1 | `EINVAL` | `InvalidInput` | `invalid argument` |
+| -2 | `EFAULT` | `Uncategorized` | `bad address` |
+| -11 | `EAGAIN` | `WouldBlock` | `resource temporarily unavailable` |
+| -12 | `ENOMEM` | `OutOfMemory` | `out of memory` |
+| -13 | `EPERM` | `PermissionDenied` | `operation not permitted` |
+| -16 | `EBUSY` | `ResourceBusy` | `resource busy` |
+| -38 | `ENOSYS` | `Unsupported` | `function not implemented` |
+
+Every other value maps to `Uncategorized` and formats as
+`unknown error (errno N)`. The gaps are deliberate and explicit: upstream has
+no distinct `ErrorKind` for `EFAULT`; Reemplazo has no `EINTR`, so
+`is_interrupted` is always false; and there is no libc or OS TLS. The atomic
+last-error slot is process-wide because the current target is single-threaded.
+It starts at zero and D2 adds no writer or syscall: `errno()` therefore returns
+zero until D5's PAL syscall wrappers add the recording path. This is not
+thread-local storage or a claim that I/O syscalls already exist in `std`.
+
+From `user/stdpal/`, reproduce the diagnostic gate with:
+
+```sh
+RUST_SRC=$(./prepare-sysroot.sh)
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  CARGO_TARGET_DIR=target/stdpal/d2-after-target \
+  cargo +nightly-2026-11-20 -Zjson-target-spec build --release \
+    -Z build-std=std,panic_abort \
+    -Z build-std-features=compiler-builtins-mem \
+    --target targets/x86_64-reemplazo-user.json
+```
+
+The author-measured result on 2026-12-03 is exit **101** with exactly **one**
+primary diagnostic, down from **four**: only the unresolved TLS-key import at
+`sys/thread_local/os.rs:1` remains. No `fill_bytes` diagnostic appears with D2
+alone. `STD-BUILD-LOG.md` records both exact lists and the difference table.
+There is still no successful `std` library artifact or linked ring-3 image, so
+D2 claims no runtime behavior, final-artifact ISA scan, Docker/QEMU result, or
+cross-model verification.
