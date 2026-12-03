@@ -111,6 +111,16 @@ const SSHD_PROBE_PORT: u16 = 2222;
 const PROBE_LOCAL_PORT: u16 = 49167;
 /// Overall retry window for the S5 probe while the peer VM's sshd is
 /// still booting (`cargo xtask smoke-ssh` starts both VMs at once).
+///
+/// The deadline is **checked between attempts**, not inside one: an
+/// attempt that starts before the deadline is never truncated. So the
+/// *enforced* wall-clock bound is `PROBE_RETRY_MS` plus one in-flight
+/// attempt's `connect()` deadline (`OP_DEADLINE_MS`, 10 s) plus one
+/// in-flight attempt's `PROBE_LIVENESS_MS` (10 s) — at most **50 s**,
+/// not 30 s. Only the all-silent path can reach that bound (a peer
+/// that answers breaks the loop at once), and xtask's client-VM budget
+/// is 90 s, so the worst case still fits.
+///
 /// Thirty seconds covers several 10 s pre-banner attempts plus pauses,
 /// while leaving room for the client's ~30 s boot chain and the local
 /// session inside xtask's 90 s client-VM budget.
