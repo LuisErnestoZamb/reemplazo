@@ -121,10 +121,11 @@ pub fn compositor_mut() -> Option<&'static mut Compositor>;  // via addr_of_mut!
   interrupt gate runs with **IF=0**. State this in the code comments at the
   accessor.
 
-### 2.4 The window service's use of the registry
+### 2.4 The window service's use of the registry — **this lands in B2, not B1**
 
-`kernel/src/userland/gfx_surface.rs` gains two `pub(in crate::userland)`
-items (no change to the existing `find`/`retire`/`prune_dead` semantics):
+`kernel/src/userland/gfx_surface.rs` will gain two
+`pub(in crate::userland)` items (no change to the existing `find`/`retire`/
+`prune_dead` semantics):
 
 ```rust
 /// Resolve a live, owned surface and run `f` under the registry's IF=0 guard.
@@ -138,9 +139,28 @@ pub(in crate::userland) fn blit_user_surface(
     x: i32, y: i32, width: usize, height: usize) -> bool;
 ```
 
-`with_surface` runs `prune_dead` **first**, so a window syscall is also a
-prune point — otherwise the registry's lazy prune would only ever run on
-*surface* syscalls.
+**B1 does NOT land these.** The merged blueprint's **B2 row is
+authoritative** and lists them there ("the three syscalls (37–39): …
+`gfx_surface.rs`'s `with_surface` / `blit_user_surface`"), because they are
+the *window service's* dependency on the registry — and the window service is
+B2's. B1 has no window service and no ring-3 surface, so it has nothing to
+resolve.
+
+**B1 proves the blit path with a test resolver instead.** The `UserBlit`
+seam is a plain function pointer, so B1 installs a **kernel-owned** resolver
+(the static pattern of §3) directly into the compositor. The seam, the
+clipping and the "resolver returned false ⇒ do not flush" rule are all
+exercised; the registry lookup is not — and the registry lookup is
+**B2's** to prove, together with the real resolver.
+
+This also keeps B1 clear of `kernel/src/userland/gfx_surface.rs`, which
+**A1's fix** touches (F3-4's textual assertion about `retire`'s
+`saturating_add` and `sys_create`'s `generation_is_usable` filter). One less
+overlap between concurrent slices.
+
+`with_surface` runs `prune_dead` **first** — in B2, so a window syscall is
+also a prune point; otherwise the registry's lazy prune would only ever run
+on *surface* syscalls (blueprint risk R2).
 
 ### 2.5 `mmpolicy` — the host-testable part
 
@@ -252,16 +272,15 @@ guarantee is the *mechanism* those errnos will use:
 
 - `kernel/src/gfx/compositor.rs`
 - `kernel/src/gfx/surface.rs`
-- `kernel/src/gfx/wm.rs` (the singleton refactor of `boot_proof`)
+- `kernel/src/gfx/wm.rs` (the singleton refactor of `boot_proof`, and the
+  kernel-owned **test resolver** of §3)
 - `kernel/src/gfx/mod.rs` (if the singleton accessor needs a home)
-- `kernel/src/userland/gfx_surface.rs` (only `with_surface` /
-  `blit_user_surface` — **do not** change `find`/`retire`/`prune_dead`
-  semantics)
-- `kernel/src/userland/mod.rs` (if the new items need a `pub(in)` path)
 - `mmpolicy/src/lib.rs`, `mmpolicy/tests/policy.rs`
 - `xtask/src/wmtest.rs` (the test client and the PPM read-back)
 
-**Not** `kernel/src/userland/sched.rs` (A1 owns it), **not**
+**Not** `kernel/src/userland/gfx_surface.rs` (the registry's `with_surface` /
+`blit_user_surface` are **B2's** — §2.4), **not**
+`kernel/src/userland/sched.rs` (A1 owns it), **not**
 `kernel/src/userland/load.rs` (the install point is B2/B3), **not**
 `user/**`, **not** `userlib/**`, **not** `docs/syscall-abi.md` (no ABI
 change in B1), **not** `docs/std-port-plan.md` (the renumber is B2), **not**
