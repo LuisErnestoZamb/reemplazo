@@ -175,16 +175,18 @@ pub(crate) fn load(raw: &[u8]) -> Result<LoadedProcess, LoadError> {
     })
 }
 
-enum UserCompositorInstall {
+#[derive(Debug)]
+pub(crate) enum UserCompositorInstall {
     Installed,
     AlreadyInstalled,
     Refused(CompositorError),
 }
 
 /// Install the optional window service before the ELF is loaded. An existing
-/// compositor is reused silently: a second install would refuse the one-shot
-/// back buffer even though the service is already available.
-fn install_user_compositor() -> UserCompositorInstall {
+/// compositor is reused and reported through a non-marker serial line: a second
+/// install would refuse the one-shot back buffer even though the service is
+/// already available.
+pub(crate) fn install_user_compositor() -> UserCompositorInstall {
     if crate::gfx::with_compositor(|_| ()).is_some() {
         return UserCompositorInstall::AlreadyInstalled;
     }
@@ -207,12 +209,14 @@ fn install_user_compositor() -> UserCompositorInstall {
 /// Report after the ELF proof so the successful-install diagnostic is ordered
 /// between `ELF_OK` and `USER_RUN_OK`. Ordinary refusals stay non-fatal: the
 /// existing window syscalls answer `ENOSYS` while no compositor is installed.
-fn report_user_compositor(install: UserCompositorInstall) {
+pub(crate) fn report_user_compositor(install: UserCompositorInstall) {
     match install {
         UserCompositorInstall::Installed => {
             serial_println!("gfx: ring-3 compositor installed");
         }
-        UserCompositorInstall::AlreadyInstalled => {}
+        UserCompositorInstall::AlreadyInstalled => {
+            serial_println!("gfx: ring-3 compositor already installed");
+        }
         UserCompositorInstall::Refused(error) => {
             serial_println!("gfx: ring-3 compositor unavailable: {:?}", error);
         }
