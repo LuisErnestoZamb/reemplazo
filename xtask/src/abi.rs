@@ -50,6 +50,20 @@ mod tests {
         raw_string_hashes: Option<usize>,
     }
 
+    /// Two views of the same source line. `code` retains literal contents for
+    /// diagnostics and attribute parsing; `without_literals` replaces every
+    /// string, raw-string and char-literal body with spaces so token searches
+    /// cannot mistake text for Rust code.
+    #[derive(Debug)]
+    struct CodeProjection {
+        code: String,
+        without_literals: String,
+    }
+
+    fn push_blanked_literal(output: &mut String, literal: &str) {
+        output.extend(literal.chars().map(|_| ' '));
+    }
+
     fn next_char_len(text: &str, index: usize) -> usize {
         text[index..]
             .chars()
@@ -112,9 +126,14 @@ mod tests {
     }
 
     impl CodeNormalizer {
-        fn strip_comments(&mut self, line: &str) -> String {
+        /// Strip comments while preserving literal boundaries. The same scan
+        /// emits both projections, so the searchable view cannot drift from
+        /// the normaliser's string, raw-string, char-literal and lifetime
+        /// handling.
+        fn strip_comments(&mut self, line: &str) -> CodeProjection {
             let bytes = line.as_bytes();
             let mut code = String::with_capacity(line.len());
+            let mut without_literals = String::with_capacity(line.len());
             let mut index = 0;
             while index < bytes.len() {
                 if self.block_comment_depth > 0 {
@@ -131,11 +150,15 @@ mod tests {
                 }
                 if let Some(hashes) = self.raw_string_hashes {
                     if let Some(end) = raw_string_end(line, index, hashes) {
+                        let closing_start = end - 1 - hashes;
                         code.push_str(&line[index..end]);
+                        push_blanked_literal(&mut without_literals, &line[index..closing_start]);
+                        without_literals.push_str(&line[closing_start..end]);
                         index = end;
                         self.raw_string_hashes = None;
                     } else {
                         code.push_str(&line[index..]);
+                        push_blanked_literal(&mut without_literals, &line[index..]);
                         index = bytes.len();
                     }
                     continue;
@@ -143,10 +166,13 @@ mod tests {
                 if self.in_string {
                     if let Some(end) = quoted_end(line, index, b'"') {
                         code.push_str(&line[index..end]);
+                        push_blanked_literal(&mut without_literals, &line[index..end - 1]);
+                        without_literals.push('"');
                         index = end;
                         self.in_string = false;
                     } else {
                         code.push_str(&line[index..]);
+                        push_blanked_literal(&mut without_literals, &line[index..]);
                         index = bytes.len();
                     }
                     continue;
@@ -157,17 +183,20 @@ mod tests {
                 if line[index..].starts_with("/*") {
                     self.block_comment_depth = 1;
                     code.push(' ');
+                    without_literals.push(' ');
                     index += 2;
                     continue;
                 }
                 if let Some((content_start, hashes)) = raw_string_prefix(line, index) {
                     code.push_str(&line[index..content_start]);
+                    without_literals.push_str(&line[index..content_start]);
                     index = content_start;
                     self.raw_string_hashes = Some(hashes);
                     continue;
                 }
                 if bytes[index] == b'"' {
                     code.push('"');
+                    without_literals.push('"');
                     index += 1;
                     self.in_string = true;
                     continue;
@@ -177,23 +206,37 @@ mod tests {
                     && let Some(end) = quoted_end(line, index + 1, b'\'')
                 {
                     code.push_str(&line[index..end]);
+                    without_literals.push('\'');
+                    push_blanked_literal(&mut without_literals, &line[index + 1..end - 1]);
+                    without_literals.push('\'');
                     index = end;
                     continue;
                 }
                 let length = next_char_len(line, index);
                 code.push_str(&line[index..index + length]);
+                without_literals.push_str(&line[index..index + length]);
                 index += length;
             }
-            code
+            CodeProjection {
+                code,
+                without_literals,
+            }
         }
 
-        fn normalize_line(&mut self, line: &str) -> String {
-            let code = self.strip_comments(line);
-            strip_leading_attributes(&code)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
+        fn normalize_line(&mut self, line: &str) -> CodeProjection {
+            let projection = self.strip_comments(line);
+            CodeProjection {
+                code: normalize_code(&projection.code),
+                without_literals: normalize_code(&projection.without_literals),
+            }
         }
+    }
+
+    fn normalize_code(code: &str) -> String {
+        strip_leading_attributes(code)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn attribute_end(code: &str) -> Option<usize> {
@@ -242,38 +285,128 @@ mod tests {
         rest.to_owned()
     }
 
-    fn strip_keyword<'a>(code: &'a str, keyword: &str) -> Option<&'a str> {
-        let rest = code.strip_prefix(keyword)?;
-        if rest
-            .chars()
-            .next()
-            .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_')
-        {
-            None
-        } else {
-            Some(rest)
-        }
-    }
-
-    fn constant_declaration_rest(code: &str) -> Option<&str> {
-        let rest = if let Some(after_pub) = strip_keyword(code, "pub") {
-            let after_pub = after_pub.trim_start();
-            if after_pub.starts_with('(') {
-                after_pub.split_once(')')?.1.trim_start()
-            } else {
-                after_pub
-            }
-        } else {
-            code
-        };
-        Some(strip_keyword(rest, "const")?.trim_start())
-    }
-
     fn leading_identifier(code: &str) -> &str {
         let end = code
             .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
             .unwrap_or(code.len());
         &code[..end]
+    }
+
+    fn identifier_character(character: char) -> bool {
+        character.is_ascii_alphanumeric() || character == '_'
+    }
+
+    /// Return the text after a standalone `const` occurrence. Both ends of the
+    /// keyword are bounded so names such as `constant` cannot trigger it.
+    fn after_standalone_const(code: &str, start: usize) -> Option<&str> {
+        if code[..start]
+            .chars()
+            .next_back()
+            .is_some_and(identifier_character)
+        {
+            return None;
+        }
+        let after_const = &code[start + "const".len()..];
+        if after_const.chars().next().is_some_and(identifier_character) {
+            return None;
+        }
+        Some(after_const)
+    }
+
+    /// Find a standalone `const` token followed by an `NR_`-prefixed
+    /// identifier and its type-annotation colon anywhere in a normalized,
+    /// literal-blanked line. The colon distinguishes a declaration from uses
+    /// such as `&raw const NR_READ`.
+    fn contains_syscall_declaration(code: &str) -> bool {
+        code.match_indices("const").any(|(start, _)| {
+            after_standalone_const(code, start).is_some_and(|after| {
+                let after = after.trim_start();
+                let name = leading_identifier(after);
+                name.starts_with("NR_") && after[name.len()..].trim_start().starts_with(':')
+            })
+        })
+    }
+
+    /// Whether the standalone `const` at `start` is a raw-pointer qualifier
+    /// rather than the beginning of a constant declaration.
+    fn const_is_type_qualifier(code: &str, start: usize) -> bool {
+        let before = code[..start].trim_end();
+        if before.ends_with('*') {
+            return true;
+        }
+        before.strip_suffix("raw").is_some_and(|before_raw| {
+            !before_raw
+                .chars()
+                .next_back()
+                .is_some_and(identifier_character)
+                && before_raw.trim_end().ends_with('&')
+        })
+    }
+
+    /// Preserve split-declaration lookahead even when a wrapper precedes the
+    /// trailing `const`. Without this, `fn f() { pub const` on one line and
+    /// `NR_X: u64 = 37;` on the next would combine the position and split holes.
+    /// Raw-pointer qualifiers are not incomplete constant declarations.
+    fn ends_with_declaration_const(code: &str) -> bool {
+        code.match_indices("const").any(|(start, _)| {
+            after_standalone_const(code, start).is_some_and(|after| {
+                after.trim().is_empty() && !const_is_type_qualifier(code, start)
+            })
+        })
+    }
+
+    /// Parse the canonical declaration shape. This is the same strict parser
+    /// used by the repository guard: unrestricted `pub`, an uppercase `NR_*`
+    /// name, type `u64`, and a decimal value terminated by a semicolon.
+    fn parse_canonical_constant(code: &str) -> Option<(&str, u64)> {
+        let (name, value) = code
+            .strip_prefix("pub const ")
+            .and_then(|rest| rest.split_once(':'))?;
+        let value = value
+            .trim()
+            .strip_prefix("u64")
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+            .and_then(|rest| rest.trim().strip_suffix(';'))?;
+        let number = value.trim().parse::<u64>().ok()?;
+        (name.starts_with("NR_")
+            && name.len() > 3
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'))
+        .then_some((name, number))
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum LineDecision<'a> {
+        Ignore,
+        Declaration { name: &'a str, number: u64 },
+        IncompleteDeclaration,
+        RejectUnsupported,
+        RejectMalformed,
+    }
+
+    /// Pure per-line decision used by both the repository parser and focused
+    /// regression tests. `normalised` must be the literal-blanked projection.
+    /// An `NR_` declaration anywhere on the line must still occupy the whole
+    /// line in canonical form; wrappers, macro bodies and extra tokens reject.
+    /// A trailing standalone `const` remains incomplete so `parse_constants`
+    /// can keep its next-line lookahead and reject split declarations, even
+    /// when a function or macro wrapper precedes it on the same line.
+    fn classify_line(normalised: &str) -> LineDecision<'_> {
+        if !contains_syscall_declaration(normalised) {
+            return if ends_with_declaration_const(normalised) {
+                LineDecision::IncompleteDeclaration
+            } else {
+                LineDecision::Ignore
+            };
+        }
+        if !normalised.starts_with("pub const NR_") {
+            return LineDecision::RejectUnsupported;
+        }
+        match parse_canonical_constant(normalised) {
+            Some((name, number)) => LineDecision::Declaration { name, number },
+            None => LineDecision::RejectMalformed,
+        }
     }
 
     fn parse_constants(root: &Path, path: &Path) -> Vec<Constant> {
@@ -289,56 +422,36 @@ mod tests {
         for (index, line) in text.lines().enumerate() {
             let line_number = index + 1;
             let original = line.trim();
-            let declaration = &normalized[index];
-            let Some(rest) = constant_declaration_rest(declaration) else {
-                continue;
-            };
-            let mut name = leading_identifier(rest);
-            if name.is_empty() && rest.is_empty() {
-                name = normalized[index + 1..]
-                    .iter()
-                    .find(|line| !line.is_empty())
-                    .map(|line| leading_identifier(line))
-                    .unwrap_or("");
-            }
-            if !name.starts_with("NR_") {
-                continue;
-            }
-            if !declaration.starts_with("pub const NR_") {
-                panic!(
+            let declaration = &normalized[index].code;
+            let unsupported = || {
+                format!(
                     "unsupported syscall constant declaration at {}:{line_number}: expected exactly `pub const NR_<NAME>: u64 = <N>;`, original `{original}`, normalised `{declaration}`; write the declaration on one line with unrestricted `pub`, type `u64`, and a decimal value",
                     display_path.display()
-                );
-            }
+                )
+            };
             let malformed = || {
                 format!(
                     "malformed syscall constant at {}:{line_number}: expected `pub const NR_<NAME>: u64 = <N>;`, original `{original}`, normalised `{declaration}`",
                     display_path.display()
                 )
             };
-            let (name, value) = declaration
-                .strip_prefix("pub const ")
-                .and_then(|rest| rest.split_once(':'))
-                .unwrap_or_else(|| panic!("{}", malformed()));
-            let value = value
-                .trim()
-                .strip_prefix("u64")
-                .and_then(|rest| rest.trim_start().strip_prefix('='))
-                .and_then(|rest| rest.trim().strip_suffix(';'))
-                .unwrap_or_else(|| panic!("{}", malformed()));
-            let number = value
-                .trim()
-                .parse::<u64>()
-                .unwrap_or_else(|_| panic!("{}", malformed()));
-            assert!(
-                name.starts_with("NR_")
-                    && name.len() > 3
-                    && name.bytes().all(|byte| byte.is_ascii_uppercase()
-                        || byte.is_ascii_digit()
-                        || byte == b'_'),
-                "{}",
-                malformed()
-            );
+            let (name, number) = match classify_line(&normalized[index].without_literals) {
+                LineDecision::Ignore => continue,
+                LineDecision::IncompleteDeclaration => {
+                    let next_name = normalized[index + 1..]
+                        .iter()
+                        .find(|line| !line.code.is_empty())
+                        .map(|line| leading_identifier(&line.code))
+                        .unwrap_or("");
+                    if next_name.starts_with("NR_") {
+                        panic!("{}", unsupported());
+                    }
+                    continue;
+                }
+                LineDecision::RejectUnsupported => panic!("{}", unsupported()),
+                LineDecision::RejectMalformed => panic!("{}", malformed()),
+                LineDecision::Declaration { name, number } => (name, number),
+            };
             constants.push(Constant {
                 name: name.to_owned(),
                 number,
@@ -462,6 +575,50 @@ mod tests {
         rows
     }
 
+    /// Read the optional `numbers MIN–MAX` statement in the document title.
+    /// Omitting the statement is allowed; once a numeric range is present it
+    /// must use the en-dash form and valid decimal bounds, never silently
+    /// disappear because its spelling changed.
+    fn doc_title_range(title: &str) -> Option<(u64, u64)> {
+        let (_, after_numbers) = title.split_once("numbers")?;
+        let after_numbers = after_numbers.trim_start();
+        if !after_numbers
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_digit())
+        {
+            return None;
+        }
+        let range = after_numbers
+            .split(|character: char| character.is_whitespace() || character == ')')
+            .next()
+            .expect("a numeric title range starts with a non-empty token");
+        let (minimum, maximum) = range.split_once('–').unwrap_or_else(|| {
+            panic!("{SYSCALL_DOC}:1: malformed title range `{range}`; expected `MIN–MAX`")
+        });
+        let minimum = minimum.parse::<u64>().unwrap_or_else(|_| {
+            panic!("{SYSCALL_DOC}:1: invalid minimum in title range `{range}`")
+        });
+        let maximum = maximum.parse::<u64>().unwrap_or_else(|_| {
+            panic!("{SYSCALL_DOC}:1: invalid maximum in title range `{range}`")
+        });
+        Some((minimum, maximum))
+    }
+
+    fn assert_doc_title_range(title: &str, actual_min: u64, actual_max: u64) {
+        let Some((stated_min, stated_max)) = doc_title_range(title) else {
+            return;
+        };
+        assert_eq!(
+            stated_min, actual_min,
+            "{SYSCALL_DOC}:1: title claims minimum {stated_min}, but the §4 table's smallest number is {actual_min}"
+        );
+        assert_eq!(
+            stated_max, actual_max,
+            "{SYSCALL_DOC}:1: title claims maximum {stated_max}, but the §4 table's largest number is {actual_max}"
+        );
+    }
+
     fn grouped_by_number(constants: &[Constant]) -> BTreeMap<u64, Vec<&Constant>> {
         let mut grouped = BTreeMap::<u64, Vec<&Constant>>::new();
         for constant in constants {
@@ -541,6 +698,166 @@ mod tests {
             .iter()
             .copied()
             .find(|(known_number, _, _)| *known_number == number)
+    }
+
+    fn normalized_search_projection(source: &str) -> String {
+        CodeNormalizer::default()
+            .normalize_line(source)
+            .without_literals
+    }
+
+    #[test]
+    fn one_line_wrappers_cannot_hide_syscall_declarations() {
+        for source in [
+            "fn new_syscall() { pub const NR_NEW_SYSCALL: u64 = 37; }",
+            "macro_rules! emit { () => { pub const NR_NEW_SYSCALL: u64 = 37; } }",
+        ] {
+            let normalised = normalized_search_projection(source);
+            assert_eq!(
+                classify_line(&normalised),
+                LineDecision::RejectUnsupported,
+                "wrapper must fail closed: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_syscall_declaration_classifies_and_parses() {
+        let normalised = normalized_search_projection("pub const NR_NEW_SYSCALL: u64 = 37;");
+        assert_eq!(
+            classify_line(&normalised),
+            LineDecision::Declaration {
+                name: "NR_NEW_SYSCALL",
+                number: 37,
+            }
+        );
+    }
+
+    #[test]
+    fn comments_and_literal_contents_cannot_fake_syscall_declarations() {
+        for source in [
+            "/// see NR_HOLE_B for details",
+            "// see NR_HOLE_B for details",
+            r#"const S: &str = "NR_HOLE_E";"#,
+            r#"const TEXT: &str = "pub const NR_STRING: u64 = 37;";"#,
+            r##"const RAW2: &str = r#"pub const NR_RAW: u64 = 37;"#;"##,
+            r#"const QUOTE: char = '\'';"#,
+            "fn borrowed<'a>(value: &'a str) {}",
+        ] {
+            let normalised = normalized_search_projection(source);
+            assert_eq!(
+                classify_line(&normalised),
+                LineDecision::Ignore,
+                "non-code text must not trigger declaration parsing: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_const_nr_tokens_and_match_arms_are_ignored() {
+        for source in [
+            "const FOO: u64 = 1;",
+            "static NR_X: u64 = 37;",
+            "NR_OPEN => sys_open(args[0]),",
+            "constant NR_X: u64 = 37;",
+        ] {
+            let normalised = normalized_search_projection(source);
+            assert_eq!(
+                classify_line(&normalised),
+                LineDecision::Ignore,
+                "line has no const NR_* declaration: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn syscall_constant_uses_are_not_declarations() {
+        for source in [
+            "fn probe() { let _ = &raw const NR_READ; }",
+            "fn probe2() { let _ = &raw const NR_READ; }",
+            "fn helper() -> u64 { const fn f() -> u64 { NR_READ } f() }",
+            "fn d(n: u64) -> u64 { match n { NR_READ => 1, _ => 0 } }",
+            "fn p() { let _ = &raw mut NR_READ; }",
+            "fn p() { unsafe { core::ptr::read(&raw const NR_READ) } }",
+            "fn p() { let x: u64 = NR_READ; }",
+            "fn p() { match n { NR_READ => 1, _ => 0 } }",
+        ] {
+            let normalised = normalized_search_projection(source);
+            assert_eq!(
+                classify_line(&normalised),
+                LineDecision::Ignore,
+                "a constant use is not a declaration: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_and_noncanonical_declarations_still_fail_closed() {
+        for source in [
+            "fn f() { pub const NR_X: u32 = 37; }",
+            "pub const NR_X: u32 = 37;",
+            "pub const NR_X: u64 = 37, NR_Y: u64 = 38;",
+            "pub const NR_HEX: u64 = 0x25;",
+            "pub(crate) const NR_X: u64 = 37;",
+        ] {
+            let normalised = normalized_search_projection(source);
+            assert!(
+                matches!(
+                    classify_line(&normalised),
+                    LineDecision::RejectUnsupported | LineDecision::RejectMalformed
+                ),
+                "declaration must fail closed: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_syscall_declaration_preserves_fail_closed_lookahead() {
+        for prefix in [
+            "pub const",
+            "fn new_syscall() { pub const",
+            "macro_rules! emit { () => { pub const",
+        ] {
+            let mut normalizer = CodeNormalizer::default();
+            let first = normalizer.normalize_line(prefix);
+            let second = normalizer.normalize_line("NR_SPLIT: u64 = 37;");
+            assert_eq!(
+                classify_line(&first.without_literals),
+                LineDecision::IncompleteDeclaration,
+                "trailing const must retain lookahead: {prefix}"
+            );
+            assert_eq!(leading_identifier(&second.code), "NR_SPLIT");
+        }
+    }
+
+    #[test]
+    fn const_type_qualifiers_do_not_trigger_split_lookahead() {
+        for source in [
+            "fn p() { let _ = &raw const",
+            "fn p() { let _ = & raw const",
+            "fn p() { let _: *const",
+        ] {
+            let normalised = normalized_search_projection(source);
+            assert_eq!(
+                classify_line(&normalised),
+                LineDecision::Ignore,
+                "a type qualifier is not an incomplete declaration: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn doc_title_range_is_optional_and_parses_en_dash_bounds() {
+        let title = "# Userland syscall ABI (live, numbers 0–36)";
+        assert_eq!(doc_title_range(title), Some((0, 36)));
+        assert_doc_title_range(title, 0, 36);
+        assert_eq!(doc_title_range("# Userland syscall ABI"), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "title claims maximum 99, but the §4 table's largest number is 36")]
+    fn stale_doc_title_range_fails_closed() {
+        assert_doc_title_range("# Userland syscall ABI (live, numbers 0–99)", 0, 36);
     }
 
     /// The live syscall numbers and names are one contract across kernel
@@ -669,6 +986,7 @@ mod tests {
     /// The prose summary is a second, human-facing statement of the table's
     /// size and lower/upper bounds. Its wording may change, but deleting it or
     /// leaving stale count/range values after adding a syscall is ABI drift.
+    /// The title's optional range is checked against the same table bounds.
     #[test]
     fn syscall_abi_doc_summary_line_matches_the_table() {
         let root = repo_root();
@@ -676,6 +994,10 @@ mod tests {
         let lines = text.lines().collect::<Vec<_>>();
         let header = doc_table_header(&lines);
         let before_table = lines[..header].join("\n");
+        // Deliberately take the first match. A decoy or duplicate summary is
+        // ambiguous input and its values must be checked, causing a loud panic
+        // on disagreement. Seeking a later "real" summary could hide drift and
+        // turn this fail-closed behaviour into a silent pass.
         let summary_start = before_table.find("live surface is the").unwrap_or_else(|| {
             panic!(
                 "{SYSCALL_DOC}: could not find the §4 live-surface summary containing `live surface is the` before the table header `{DOC_TABLE_HEADER}`; restore it with the table's current count and range"
@@ -748,6 +1070,7 @@ mod tests {
             stated_max, actual_max,
             "{SYSCALL_DOC}: live-surface prose claims maximum {stated_max}, but the §4 table's largest number is {actual_max}"
         );
+        assert_doc_title_range(lines[0], actual_min, actual_max);
     }
 
     /// Kernel module-local NR_* names may collide only where this guard records
