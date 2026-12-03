@@ -9,17 +9,22 @@ use crate::fb::{Framebuffer, PixelFormat};
 use crate::keyboard::Key;
 use crate::mouse::{MouseButtons, MouseEvent};
 
+use mmpolicy::{
+    client_frame, client_frame_fits, retire_window_generation, title_fits,
+    title_is_printable_ascii, window_generation_is_usable, window_id_decode, window_id_encode,
+};
+
 use super::font::{BitmapFont, Scale, TextStyle, psf_probe_font};
 use super::input::Event;
 use super::surface::{Color, Rect, Surface};
 
-pub const MAX_WINDOWS: usize = 8;
+pub const MAX_WINDOWS: usize = mmpolicy::MAX_WINDOWS;
 pub const BACK_BUFFER_WIDTH: usize = 1280;
-const BORDER: u32 = 2;
-const TITLE_HEIGHT: u32 = 22;
+const BORDER: u32 = mmpolicy::WINDOW_BORDER;
+const TITLE_HEIGHT: u32 = mmpolicy::WINDOW_TITLE_HEIGHT;
 const TERMINAL_COLS: usize = 56;
 const TERMINAL_ROWS: usize = 14;
-const TITLE_CAP: usize = 24;
+const TITLE_CAP: usize = mmpolicy::WINDOW_TITLE_CAP;
 
 const DESKTOP: Color = 0x17324A;
 const DESKTOP_RUN: Color = 0x21445F;
@@ -36,11 +41,18 @@ const CURSOR_WHITE: Color = 0xFFFFFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompositorError {
+    NoFramebuffer,
+    UnsupportedGeometry,
+    BackBufferUnavailable,
     UnsupportedFormat,
     SurfaceMismatch,
     TooManyWindows,
     DuplicateWindowId,
     InvalidWindowGeometry,
+    InvalidWindowTitle,
+    InvalidWindowId,
+    WindowGenerationExhausted,
+    UserBlitFailed,
     FlushShortWrite,
 }
 
@@ -150,6 +162,40 @@ impl Default for Terminal {
     }
 }
 
+/// A ring-3 window's identity and dimensions. The compositor stores no frame
+/// address: the surface registry remains the sole owner and sole freer of the
+/// frames, and the installed resolver looks the handle up on every present.
+#[derive(Clone, Copy)]
+pub struct UserSurface {
+    /// Opaque generation-checked surface-registry handle, never a user pointer.
+    pub handle: i64,
+    /// Process that owns the surface. Ownership/liveness checks stay in userland.
+    pub owner: u32,
+    /// Surface width, exactly equal to the window client rect's width.
+    pub width: u64,
+    /// Surface height, exactly equal to the window client rect's height.
+    pub height: u64,
+}
+
+// UAL-5 R11: the new carrier is bounded and contains no inline frame storage.
+const _: [(); 32] = [(); core::mem::size_of::<UserSurface>()];
+
+/// Resolve user pixels into the clipped client rectangle of `dst`.
+///
+/// This is the compositor's only user-pixel dependency. It is a plain function
+/// pointer so `gfx` never imports `userland`: B2 installs the registry-backed
+/// resolver from the userland side. `false` means unavailable/stale pixels and
+/// makes the complete present fail without touching the hardware framebuffer.
+pub type UserBlit = for<'a> fn(
+    handle: i64,
+    owner: u32,
+    dst: &mut Surface<'a>,
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+) -> bool;
+
 // Deliberately inline: fixed-capacity window storage must not allocate. The
 // enum is large because the terminal owns its complete bounded scrollback.
 #[allow(clippy::large_enum_variant)]
@@ -157,12 +203,14 @@ impl Default for Terminal {
 pub enum Client {
     Terminal(Terminal),
     Info,
+    /// A ring-3 window carrying only an opaque surface handle and metadata.
+    User(UserSurface),
 }
 
 /// One owned window. Its title and all client storage are inline and bounded.
 #[derive(Clone, Copy)]
 pub struct Window {
-    pub id: u8,
+    pub id: u64,
     /// Outer frame, including title bar and border, in desktop coordinates.
     pub frame: Rect,
     pub client: Client,
@@ -171,7 +219,7 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn new(id: u8, frame: Rect, title: &str, client: Client) -> Self {
+    pub fn new(id: u64, frame: Rect, title: &str, client: Client) -> Self {
         let mut stored_title = [b' '; TITLE_CAP];
         let mut title_len = 0;
         for &byte in title.as_bytes().iter().take(TITLE_CAP) {
@@ -235,6 +283,11 @@ pub struct Compositor {
     cursor_y: i32,
     buttons: MouseButtons,
     dirty: bool,
+    /// Next id generation for each fixed slot; kernel clients never use it.
+    generations: [u64; MAX_WINDOWS],
+    user_blit: Option<UserBlit>,
+    /// Sticky for one render. `flush_full` checks it before the first MMIO write.
+    user_blit_failed: bool,
 }
 
 impl Compositor {
@@ -263,6 +316,9 @@ impl Compositor {
             cursor_y,
             buttons: MouseButtons::empty(),
             dirty: true,
+            generations: [1; MAX_WINDOWS],
+            user_blit: None,
+            user_blit_failed: false,
         })
     }
 
@@ -293,7 +349,7 @@ impl Compositor {
         Ok(())
     }
 
-    pub fn add_window(&mut self, window: Window) -> Result<usize, CompositorError> {
+    fn add_window(&mut self, window: Window) -> Result<usize, CompositorError> {
         if self.order_len == MAX_WINDOWS {
             return Err(CompositorError::TooManyWindows);
         }
@@ -323,6 +379,114 @@ impl Compositor {
         self.focused = Some(slot);
         self.dirty = true;
         Ok(slot)
+    }
+
+    /// Install the one pixel resolver shared by all user windows.
+    ///
+    /// The function pointer is `Copy`; no closure, registry reference or frame
+    /// pointer crosses this boundary. Changing it requests one on-demand redraw,
+    /// never a redraw loop.
+    pub fn set_user_blit(&mut self, blit: UserBlit) {
+        self.user_blit = Some(blit);
+        self.dirty = true;
+    }
+
+    /// Register one user surface as a window without presenting it.
+    ///
+    /// Every validation precedes every mutation. In particular, a refused
+    /// create neither allocates an id nor advances a slot generation.
+    pub fn add_user_window(
+        &mut self,
+        user: UserSurface,
+        x: i32,
+        y: i32,
+        title: &str,
+    ) -> Result<u64, CompositorError> {
+        if !title_is_printable_ascii(title.as_bytes()) || !title_fits(title.len(), user.width) {
+            return Err(CompositorError::InvalidWindowTitle);
+        }
+        let geometry = client_frame(x, y, user.width, user.height)
+            .ok_or(CompositorError::InvalidWindowGeometry)?;
+        if !client_frame_fits(&geometry, self.surface.width(), self.surface.height()) {
+            return Err(CompositorError::InvalidWindowGeometry);
+        }
+        let slot = self
+            .windows
+            .iter()
+            .position(Option::is_none)
+            .ok_or(CompositorError::TooManyWindows)?;
+        let generation = self.generations[slot];
+        if !window_generation_is_usable(generation) {
+            return Err(CompositorError::WindowGenerationExhausted);
+        }
+        let id = window_id_encode(slot, generation);
+        if id == 0 {
+            return Err(CompositorError::InvalidWindowId);
+        }
+        let frame = Rect::new(
+            geometry.frame.x,
+            geometry.frame.y,
+            geometry.frame.w,
+            geometry.frame.h,
+        );
+        let window = Window::new(id, frame, title, Client::User(user));
+        let expected_client = Rect::new(
+            geometry.client.x,
+            geometry.client.y,
+            geometry.client.w,
+            geometry.client.h,
+        );
+        if window.client_rect() != expected_client {
+            return Err(CompositorError::InvalidWindowGeometry);
+        }
+        self.add_window(window)?;
+        Ok(id)
+    }
+
+    /// Remove a live user window and retire its generation. The pixels and
+    /// surface handle are deliberately untouched: only the registry can retire
+    /// or free the surface itself.
+    pub fn remove_user_window(&mut self, id: u64) -> Result<(), CompositorError> {
+        let (slot, _) = window_id_decode(id).ok_or(CompositorError::InvalidWindowId)?;
+        let window = self
+            .window(slot)
+            .copied()
+            .ok_or(CompositorError::InvalidWindowId)?;
+        if window.id != id || !matches!(window.client, Client::User(_)) {
+            return Err(CompositorError::InvalidWindowId);
+        }
+        let position = self.order[..self.order_len]
+            .iter()
+            .position(|&entry| usize::from(entry) == slot)
+            .ok_or(CompositorError::InvalidWindowId)?;
+
+        // All refusal checks are above this commit point.
+        for index in position..self.order_len - 1 {
+            self.order[index] = self.order[index + 1];
+        }
+        self.order_len -= 1;
+        self.order[self.order_len] = u8::MAX;
+        self.windows[slot] = None;
+        self.generations[slot] = retire_window_generation(self.generations[slot]);
+        if self.focused == Some(slot) {
+            self.focused = self.order[..self.order_len]
+                .last()
+                .map(|&entry| usize::from(entry));
+        }
+        if self.dragging.is_some_and(|drag| drag.window == slot) {
+            self.dragging = None;
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Render and synchronously flush one complete frame on demand.
+    ///
+    /// A failed user resolver leaves the hardware framebuffer untouched. There
+    /// is intentionally no timer, polling loop or implicit redraw here.
+    pub fn present(&mut self) -> Result<(), CompositorError> {
+        self.render();
+        self.flush_full()
     }
 
     pub fn window(&self, slot: usize) -> Option<&Window> {
@@ -458,6 +622,9 @@ impl Compositor {
 
     /// Full-scene redraw. Cursor pixels are intentionally the final writes.
     pub fn render(&mut self) {
+        // Failure is per render, not a permanent poison: a later present may
+        // succeed after B2's registry again makes the surface available.
+        self.user_blit_failed = false;
         self.surface.clear(DESKTOP);
         for y in (0..self.surface.height()).step_by(32) {
             self.surface
@@ -567,6 +734,24 @@ impl Compositor {
                     );
                 }
             }
+            Client::User(user) => {
+                let available = self.user_blit.is_some_and(|blit| {
+                    blit(
+                        user.handle,
+                        user.owner,
+                        &mut self.surface,
+                        client.x,
+                        client.y,
+                        client.w as usize,
+                        client.h as usize,
+                    )
+                });
+                if !available {
+                    // The back buffer is scratch and may be partially drawn;
+                    // `flush_full` is the hardware commit point and refuses.
+                    self.user_blit_failed = true;
+                }
+            }
         }
         self.surface.rect_outline(window.frame, BORDER_COLOR);
     }
@@ -647,7 +832,14 @@ impl Compositor {
                 CURSOR_BLACK, // cursor was drawn last
             ),
         ];
-        for (x, y, expected) in checks {
+        self.verify_pixels(&checks)
+    }
+
+    /// Check exact pixels in the RAM scene. The WM's temporary user client uses
+    /// this before the independent full-frame hardware readback; the checks are
+    /// caller-supplied expected content, not another copy of the framebuffer.
+    pub fn verify_pixels(&self, checks: &[(usize, usize, Color)]) -> Result<(), (usize, usize)> {
+        for &(x, y, expected) in checks {
             if self.surface.pixel(x, y) != Some(expected) {
                 return Err((x, y));
             }
@@ -658,6 +850,11 @@ impl Compositor {
     /// Copy each visible row, never stride padding, through the framebuffer's
     /// own byte-pitch-aware API. This is a bounded full-frame flush.
     pub fn flush_full(&mut self) -> Result<(), CompositorError> {
+        // This guard belongs at the commit point, not only in `present`: the WM
+        // event loop also calls render + flush directly and must fail closed.
+        if self.user_blit_failed {
+            return Err(CompositorError::UserBlitFailed);
+        }
         for y in 0..self.surface.height() {
             let row = self
                 .surface

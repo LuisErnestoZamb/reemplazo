@@ -238,6 +238,16 @@ impl<'a> Surface<'a> {
         let start = y * self.stride;
         Some(&self.pixels[start..start + self.width])
     }
+
+    /// Mutable counterpart to [`Self::row`], still excluding stride padding.
+    /// User-pixel resolvers use it only after clipping their destination rect.
+    pub fn row_mut(&mut self, y: usize) -> Option<&mut [Color]> {
+        if y >= self.height {
+            return None;
+        }
+        let start = y * self.stride;
+        Some(&mut self.pixels[start..start + self.width])
+    }
 }
 
 #[cfg(test)]

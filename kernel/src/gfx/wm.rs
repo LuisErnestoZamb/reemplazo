@@ -5,9 +5,12 @@ use crate::keyboard::{self, Key};
 use crate::mouse;
 use crate::power;
 
-use super::compositor::{BACK_BUFFER_WIDTH, Compositor, CompositorError};
+use mmpolicy::window_id_decode;
+
+use super::compositor::{Compositor, CompositorError, UserSurface};
 use super::input::{Event, EventQueue};
-use super::{BACK_BUFFER_BYTES, BACK_BUFFER_HEIGHT, take_surface};
+use super::surface::{Color, Rect, Surface};
+use super::{BACK_BUFFER_BYTES, compositor_mut, install_compositor};
 
 /// Return after one minute without real input. Escape returns sooner. A second
 /// independent poll budget bounds the loop even if the monotonic clock stops.
@@ -24,11 +27,17 @@ pub enum WmError {
     Compositor(CompositorError),
     SceneMismatch { x: usize, y: usize },
     ReadbackMismatch { x: usize, y: usize },
+    UserProofRefusal,
 }
 
 impl From<CompositorError> for WmError {
     fn from(error: CompositorError) -> Self {
-        Self::Compositor(error)
+        match error {
+            CompositorError::NoFramebuffer => Self::NoFramebuffer,
+            CompositorError::UnsupportedGeometry => Self::UnsupportedGeometry,
+            CompositorError::BackBufferUnavailable => Self::BackBufferUnavailable,
+            other => Self::Compositor(other),
+        }
     }
 }
 
@@ -46,6 +55,156 @@ pub struct RunStats {
     pub mouse_packet_drops: u32,
 }
 
+const USER_PROOF_HANDLE: i64 = 0x1234_5678;
+const USER_PROOF_OWNER: u32 = 0xA5;
+const USER_PROOF_X: i32 = 20;
+const USER_PROOF_Y: i32 = 20;
+const USER_PROOF_WIDTH: usize = 96;
+const USER_PROOF_HEIGHT: usize = 64;
+
+/// Kernel-owned test pixels. No surface registry or user address is involved
+/// in B1: the function-pointer seam itself is what this proof exercises.
+static USER_PROOF_PATTERN: [[Color; 4]; 4] = [
+    [0x102030, 0x203040, 0x304050, 0x405060],
+    [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00],
+    [0xFF00FF, 0x00FFFF, 0x123456, 0x654321],
+    [0xABCDEF, 0x0F1E2D, 0xC0FFEE, 0xD0E0F0],
+];
+
+/// B1's test resolver: paint known static pixels through the production
+/// `UserBlit` signature. The initial fill uses `Surface`'s checked rectangle
+/// intersection; every subsequent row and range is checked before indexing.
+fn user_proof_blit(
+    handle: i64,
+    owner: u32,
+    dst: &mut Surface<'_>,
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+) -> bool {
+    if handle != USER_PROOF_HANDLE
+        || owner != USER_PROOF_OWNER
+        || x != USER_PROOF_X + 2
+        || y != USER_PROOF_Y + 24
+        || width != USER_PROOF_WIDTH
+        || height != USER_PROOF_HEIGHT
+    {
+        return false;
+    }
+
+    // Exercise the same checked rectangle clipping used by every other blit.
+    // A later bounds failure still returns false, so none of this scratch RAM
+    // can reach the hardware framebuffer.
+    dst.fill_rect(
+        Rect::new(x, y, width as u32, height as u32),
+        USER_PROOF_PATTERN[0][0],
+    );
+    let (Ok(origin_x), Ok(origin_y)) = (usize::try_from(x), usize::try_from(y)) else {
+        return false;
+    };
+    let Some(end_x) = origin_x.checked_add(width) else {
+        return false;
+    };
+    for source_y in 0..height {
+        let Some(destination_y) = origin_y.checked_add(source_y) else {
+            return false;
+        };
+        let Some(row) = dst.row_mut(destination_y) else {
+            return false;
+        };
+        let Some(destination) = row.get_mut(origin_x..end_x) else {
+            return false;
+        };
+        for (source_x, pixel) in destination.iter_mut().enumerate() {
+            *pixel = USER_PROOF_PATTERN[source_y % 4][source_x % 4];
+        }
+    }
+    true
+}
+
+/// The failure half of the resolver proof. It deliberately has the same
+/// signature but never produces pixels.
+fn refuse_user_blit(
+    _handle: i64,
+    _owner: u32,
+    _dst: &mut Surface<'_>,
+    _x: i32,
+    _y: i32,
+    _width: usize,
+    _height: usize,
+) -> bool {
+    false
+}
+
+/// Add, present and read back one temporary user window, then prove that a
+/// resolver refusal cannot flush. The window is removed before the two seeded
+/// clients, leaving the scene that existing WM PPM assertions see unchanged.
+fn prove_user_window(compositor: &mut Compositor) -> Result<(), WmError> {
+    compositor.set_user_blit(user_proof_blit);
+    let id = compositor.add_user_window(
+        UserSurface {
+            handle: USER_PROOF_HANDLE,
+            owner: USER_PROOF_OWNER,
+            width: USER_PROOF_WIDTH as u64,
+            height: USER_PROOF_HEIGHT as u64,
+        },
+        USER_PROOF_X,
+        USER_PROOF_Y,
+        "ual5-b1",
+    )?;
+    if window_id_decode(id) != Some((0, 1)) {
+        return Err(WmError::UserProofRefusal);
+    }
+
+    compositor.present()?;
+    let client_x = (USER_PROOF_X + 2) as usize;
+    let client_y = (USER_PROOF_Y + 24) as usize;
+    let top_left = USER_PROOF_PATTERN[0][0];
+    compositor
+        .verify_pixels(&[
+            (client_x, client_y, top_left),
+            (client_x + 1, client_y, USER_PROOF_PATTERN[0][1]),
+            (
+                client_x + USER_PROOF_WIDTH - 1,
+                client_y + USER_PROOF_HEIGHT - 1,
+                USER_PROOF_PATTERN[3][3],
+            ),
+            (client_x + 5, client_y + 6, USER_PROOF_PATTERN[2][1]),
+        ])
+        .map_err(|(x, y)| WmError::SceneMismatch { x, y })?;
+    compositor
+        .verify_full_frame()
+        .map_err(|(x, y)| WmError::ReadbackMismatch { x, y })?;
+
+    // The failed render clears and redraws the scratch back buffer, including
+    // this client pixel. If even one hardware write leaked, this readback would
+    // stop matching the successfully presented pattern.
+    compositor.set_user_blit(refuse_user_blit);
+    if compositor.present() != Err(CompositorError::UserBlitFailed) {
+        return Err(WmError::UserProofRefusal);
+    }
+    let actual = fb::framebuffer()
+        .ok_or(WmError::NoFramebuffer)?
+        .read_pixel(client_x, client_y)
+        .ok_or(WmError::ReadbackMismatch {
+            x: client_x,
+            y: client_y,
+        })?;
+    if actual != top_left {
+        return Err(WmError::ReadbackMismatch {
+            x: client_x,
+            y: client_y,
+        });
+    }
+
+    // Commit to the original proof scene only after every new-machine check.
+    // `order`, focus and the visible RAM frame are rebuilt exactly as before;
+    // only the invisible per-slot generation has advanced.
+    compositor.remove_user_window(id)?;
+    Ok(())
+}
+
 /// Render two overlapping windows, read every visible hardware pixel back,
 /// emit `WM_OK` only after that proof, then serve real polled input until a
 /// bounded exit. The function returns to `kernel_main`; it never parks here.
@@ -53,17 +212,10 @@ pub fn boot_proof() -> Result<RunStats, WmError> {
     // Serial prints keep updating the RAM text console, but no text glyph may
     // overwrite the compositor's frame. The shell re-enables the mirror later.
     fb::disable_mirror();
-    let framebuffer = fb::framebuffer().ok_or(WmError::NoFramebuffer)?;
-    let info = framebuffer.info();
-    if info.width < 800
-        || info.height < 600
-        || info.width > BACK_BUFFER_WIDTH
-        || info.height > BACK_BUFFER_HEIGHT
-    {
-        return Err(WmError::UnsupportedGeometry);
-    }
-    let surface = take_surface(info.width, info.height).ok_or(WmError::BackBufferUnavailable)?;
-    let mut compositor = Compositor::new(framebuffer, surface)?;
+    let info = fb::framebuffer().ok_or(WmError::NoFramebuffer)?.info();
+    install_compositor()?;
+    let compositor = compositor_mut().ok_or(WmError::BackBufferUnavailable)?;
+    prove_user_window(compositor)?;
     compositor.seed_proof_windows()?;
     compositor.render();
     if let Err((x, y)) = compositor.verify_proof_scene() {
@@ -84,7 +236,7 @@ pub fn boot_proof() -> Result<RunStats, WmError> {
     );
     serial_println!("wm: full-frame readback matched");
     serial_println!("WM_OK");
-    run_event_loop(&mut compositor)
+    run_event_loop(compositor)
 }
 
 fn run_event_loop(compositor: &mut Compositor) -> Result<RunStats, WmError> {
