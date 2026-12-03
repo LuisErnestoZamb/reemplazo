@@ -11,11 +11,17 @@
 //!
 //! [`serve_once`] accepts up to [`SESSIONS_PER_CALL`] connections
 //! sequentially: the smoke path calls it once, so `cargo xtask
-//! smoke-ssh` gets VM2's own client first and then its **OpenSSH
-//! interop** phase (a real `ssh` from the tools container), which is
-//! what prints `SSHD_INTEROP_OK`. The hardware bring-up loop
-//! (`hwtest::run`) already called it repeatedly; the second window
-//! only widens the same bounded accept budget there.
+//! smoke-ssh` gets VM2's own client and then its **OpenSSH interop**
+//! phase (a real `ssh` from the tools container), which is what
+//! prints `SSHD_INTEROP_OK` — keyed by the **authenticated user**
+//! (`INTEROP_USER`), not by window index, so a late client that lands
+//! in an early window can never mint the interop marker and the
+//! harness is still guaranteed a window. An accept window that
+//! expires with no client re-listens and opens the next one instead
+//! of giving the listener up (the client VM may simply be seconds
+//! behind). The hardware bring-up loop (`hwtest::run`) already called
+//! it repeatedly; the extra windows only widen the same bounded
+//! accept budget there.
 //!
 //! Protocol shape (RFC4253, RFC4252, RFC4254):
 //!
@@ -50,12 +56,13 @@
 //! is the only failure type, so the reason text is ours and no wire
 //! byte can reach the log unsanitized.
 //!
-//! Two connections per [`serve_once`] call at most: smoltcp hands a
-//! listening socket one connection at a time, so each is accepted,
-//! served and closed before the next window opens, and every window
-//! waits a bounded 45 s. A real concurrent accept loop is a later
-//! milestone (it needs the shell/scheduler to run beside it); this is
-//! the end-to-end proof our client and the OpenSSH interop need.
+//! At most [`SESSIONS_PER_CALL`] connections per [`serve_once`] call:
+//! smoltcp hands a listening socket one connection at a time, so each
+//! is accepted, served and closed before the next window opens, and
+//! every window waits a bounded 45 s. A real concurrent accept loop
+//! is a later milestone (it needs the shell/scheduler to run beside
+//! it); this is the end-to-end proof our client and the OpenSSH
+//! interop need.
 
 use crate::clock;
 use crate::keyfile::ServerConfig;
@@ -63,6 +70,7 @@ use crate::netstack::{OP_DEADLINE_MS, Stack};
 use crate::power::idle;
 use crate::ssh;
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, Ordering};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use smoltcp::iface::SocketHandle;
@@ -81,18 +89,32 @@ use channel::channel_phase;
 /// Guest-side listener port (the two-VM harness forwards the
 /// container's loopback :2222 to it — see `cargo xtask smoke-ssh`).
 pub(crate) const LISTEN_PORT: u16 = 2222;
+/// Idle timeout for the listener armed before the boot's network
+/// chain. A client may complete the TCP handshake long before the
+/// server reaches [`serve_once`], so the accepted socket must survive
+/// the whole chain without smoltcp timing it out.
+const BOOT_LISTEN_TIMEOUT_SECS: u64 = 300;
+/// Idle timeout for a listener armed by the accept loop itself. This
+/// preserves the original bound once the server is actively serving
+/// windows rather than waiting for its own boot chain to finish.
+const WINDOW_LISTEN_TIMEOUT_SECS: u64 = 20;
 /// How long each accept window waits for its client (`smoke-ssh`
-/// starts both VMs together; the client needs ~20 s to finish its own
-/// boot).
+/// starts both VMs together; both reach the SSH leg at the same point
+/// of an identical boot chain, so a window absorbs the skew between
+/// the two VMs plus a few probe retries — see `ssh::probe_server`).
 const ACCEPT_DEADLINE_MS: u64 = 45_000;
 /// Connections served per [`serve_once`] call. The smoke path calls
 /// it once, so this is the whole budget `cargo xtask smoke-ssh` gets:
-/// window 0 is VM2's own client (the original S5 phase), window 1 is
-/// the **OpenSSH interop** phase — a real `ssh` run by xtask from
-/// inside the tools container against the same sshd, which is what
-/// prints `SSHD_INTEROP_OK`. Each window gets its own bounded accept
-/// deadline, so the interop client can never wedge the boot.
-const SESSIONS_PER_CALL: u32 = 2;
+/// window 0 normally takes VM2's own client, a later window the
+/// **OpenSSH interop** phase — a real `ssh` run by xtask from inside
+/// the tools container against the same sshd, whose completed session
+/// is what prints `SSHD_INTEROP_OK` (keyed by [`INTEROP_USER`], not
+/// by window index). One spare window absorbs a client that missed
+/// the first one, so the interop is still served after it. Each
+/// window gets its own bounded accept deadline and re-listens when it
+/// expires, so a quiet window never wedges the boot — and a client
+/// that never comes just spends the windows and moves on.
+const SESSIONS_PER_CALL: u32 = 3;
 /// Per-receive budget inside a session: a client that stalls is
 /// dropped, never wedged into the boot.
 const STEP_DEADLINE_MS: u64 = OP_DEADLINE_MS;
@@ -131,14 +153,21 @@ const CHANNEL_WINDOW: u32 = 64 * 1024;
 const MAX_PACKET: u32 = PAYLOAD_CAP as u32;
 /// Server-side channel id for the one session channel.
 const SERVER_CHANNEL: u32 = 0;
+/// The user the OpenSSH interop harness authenticates as (xtask's
+/// `ssh … reemplazo@127.0.0.1`, the same authorized key as the guest
+/// client): a completed session for it is what `SSHD_INTEROP_OK`
+/// means — see `accept::serve_once`. The kernel's own client always
+/// authenticates as `ssh_wire::AUTH_USER` (`git`), so it can never
+/// mint the interop marker, whichever window it lands in.
+const INTEROP_USER: &[u8] = b"reemplazo";
 /// Users the authorized key may authenticate **as** (audit F4): the
 /// key check alone would accept any name (`root`, `nobody`, …), a
 /// fail-open authorization default the future multi-user policy would
 /// inherit. Three names cover the deployments: `git` (the kernel's
-/// own client, `ssh_wire::AUTH_USER`), `reemplazo` (the OpenSSH
+/// own client, `ssh_wire::AUTH_USER`), [`INTEROP_USER`] (the OpenSSH
 /// interop harness) and `luis` (the live MacBook operator). Anything
 /// else gets `USERAUTH_FAILURE`, never `SUCCESS`.
-const SERVER_USERS: [&[u8]; 3] = [b"git", b"reemplazo", b"luis"];
+const SERVER_USERS: [&[u8]; 3] = [b"git", INTEROP_USER, b"luis"];
 /// `SSH_MSG_IGNORE`/`SSH_MSG_DEBUG`/`SSH_MSG_UNIMPLEMENTED` a session
 /// may receive (RFC4253 §6.1 requires *being able to receive* them;
 /// audit F7) before the session is dropped anyway — bounded so they
@@ -153,18 +182,79 @@ const PROBES_MAX: u32 = 16;
 /// IRQ0 never touches it, one connection at a time).
 static mut RX: [u8; RX_CAP] = [0; RX_CAP];
 
+/// The listen marker belongs to the first successful arm, not to every
+/// later re-arm. Relaxed ordering is sufficient: the kernel's single-
+/// threaded serve path uses this only as a print-once latch.
+static LISTEN_ANNOUNCED: AtomicBool = AtomicBool::new(false);
+
+/// Arm or re-arm the one sshd socket, announcing only the first
+/// successful arm of the boot. `listen_ssh` deliberately aborts an open
+/// socket, so callers that need to preserve an early accepted connection
+/// must use [`ensure_listener`] instead of calling this directly.
+fn arm_listener(stack: &mut Stack, timeout_secs: u64) -> bool {
+    if !stack.listen_ssh(LISTEN_PORT, timeout_secs) {
+        return false;
+    }
+    if !LISTEN_ANNOUNCED.swap(true, Ordering::Relaxed) {
+        serial_println!(
+            "sshd: listening on :{LISTEN_PORT} (up to {SESSIONS_PER_CALL} connections, {} s per window)",
+            ACCEPT_DEADLINE_MS / 1000
+        );
+        // machine-checked by `cargo xtask smoke-ssh` (server VM)
+        serial_println!("SSHD_LISTEN_OK");
+    }
+    true
+}
+
+/// Arm the boot-chain listener. A SYN received after this point is
+/// queued by the NIC/stack instead of being refused for lack of a
+/// listener, even though [`serve_once`] runs only after the long
+/// network/git chain. No server config means the caller never calls
+/// this: diskless and installer boots open no port and print nothing.
+pub(crate) fn listen(stack: &mut Stack) -> bool {
+    arm_listener(stack, BOOT_LISTEN_TIMEOUT_SECS)
+}
+
+/// Preserve the boot listener and any connection it has already
+/// accepted. With no early listener (the hardware bring-up loop), arm
+/// one here with the ordinary accept-window timeout. Every other state
+/// is stale or closing and is safely reset by `listen_ssh`.
+pub(super) fn ensure_listener(stack: &mut Stack) -> bool {
+    let state = stack
+        .sockets
+        .get::<tcp::Socket>(stack.listen_handle)
+        .state();
+    if matches!(
+        state,
+        tcp::State::Listen | tcp::State::SynReceived | tcp::State::Established
+    ) {
+        return true;
+    }
+    arm_listener(stack, WINDOW_LISTEN_TIMEOUT_SECS)
+}
+
+/// Start a fresh accept window. Unlike [`ensure_listener`], this is
+/// intentionally destructive: the previous session has finished (or
+/// its socket was reset), so any open state is safe to abort.
+pub(super) fn relisten(stack: &mut Stack) -> bool {
+    arm_listener(stack, WINDOW_LISTEN_TIMEOUT_SECS)
+}
+
 /// One wire failure reason — ours, static, safe to log.
 type Wire = Result<(), &'static str>;
 
-/// The whole server-side session. Returns `Ok(())` only after an
-/// authenticated `exec` finished and the channel closed.
+/// The whole server-side session. Returns `Ok(interop)` only after an
+/// authenticated `exec` finished and the channel closed; `interop` is
+/// `true` exactly when the authenticated user was [`INTEROP_USER`]
+/// (the OpenSSH interop harness) — the fact `SSHD_INTEROP_OK`
+/// reports. Any earlier refusal is `Err` (drop the connection).
 fn session(
     stack: &mut Stack,
     handle: SocketHandle,
     signing: &SigningKey,
     host_key_blob: &[u8],
     cfg: &ServerConfig,
-) -> Wire {
+) -> Result<bool, &'static str> {
     // SAFETY: single-use static (see `RX`); single core, one connection.
     let rx = unsafe { &mut *addr_of_mut!(RX) };
 
@@ -383,6 +473,10 @@ fn session(
     let mut failures = 0u32;
     let mut probes = 0u32;
     let mut noise = 0u32;
+    // Assigned exactly once, in the `Accepted` arm below — the loop's
+    // only exit — so the compiler itself proves a session cannot
+    // return without an interop verdict.
+    let interop;
     let mut payload = [0u8; PAYLOAD_CAP];
     loop {
         let plen = wire.recv_into(stack, &mut payload)?;
@@ -447,7 +541,18 @@ fn session(
                     return Err("USERAUTH_REQUEST before the service request");
                 }
                 match auth_request(stack, &mut wire, p, &session_id, cfg)? {
-                    AuthOutcome::Accepted => break,
+                    AuthOutcome::Accepted => {
+                        // Record *who* got in — `SSHD_INTEROP_OK` is
+                        // the interop harness's session, and only the
+                        // authenticated user can tell (the authorized
+                        // key is shared with the guest client). The
+                        // payload is the exact bytes `auth_request`
+                        // just accepted; the parser is the same
+                        // host-tested one, and a parse failure fails
+                        // closed (`false`, never a marker).
+                        interop = accepted_user_is_interop(p);
+                        break;
+                    }
                     AuthOutcome::ProbeAccepted => {
                         // Audit F11: probes need the authorized key,
                         // but they still consume the session — bounded
@@ -473,7 +578,20 @@ fn session(
     }
 
     // 8. S5b: one `session` channel with an `exec` request.
-    channel_phase(stack, &mut wire)
+    channel_phase(stack, &mut wire)?;
+    Ok(interop)
+}
+
+/// Whether the accepted `SSH_MSG_USERAUTH_REQUEST` payload named the
+/// OpenSSH interop harness user ([`INTEROP_USER`]). Re-parses with
+/// the same host-tested parser `auth_request` used — the payload is
+/// the exact bytes that were accepted — and fails closed (`false`) on
+/// any surprise, so a parse bug can never mint an interop marker.
+fn accepted_user_is_interop(payload: &[u8]) -> bool {
+    match ssh_wire::parse_userauth_request(payload) {
+        Ok(req) => req.user == INTEROP_USER,
+        Err(_) => false,
+    }
 }
 
 fn choice(choice: Option<&'static str>) -> &'static [u8] {

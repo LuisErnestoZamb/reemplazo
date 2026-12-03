@@ -3,7 +3,10 @@
 use super::*;
 
 /// Serve up to [`SESSIONS_PER_CALL`] clients, each inside its own
-/// bounded accept window, or give up after [`ACCEPT_DEADLINE_MS`].
+/// bounded accept window. A window that expires with no client
+/// re-listens and opens the next one — the client VM may simply be
+/// seconds behind — instead of giving the listener up; when every
+/// window has expired the listener is released and the boot moves on.
 /// Returns `true` when at least one session ran to completion — the
 /// hardware bring-up loop counts `false` as an idle window
 /// (`hwtest::run`). Called from the boot chain only when a disk
@@ -89,16 +92,15 @@ pub(crate) fn serve_once(stack: &mut Stack, cfg: &ServerConfig) -> bool {
     };
     ssh::print_public_key("sshd: host key (ssh-ed25519)", &blob[..blob_len]);
 
-    if !stack.listen_ssh(LISTEN_PORT) {
+    // The boot path armed the listener before the long network/git
+    // chain. Keep `Listen`, `SynReceived`, and especially `Established`
+    // intact: re-arming here would abort the very client the early
+    // listener accepted. With no early listener (`hwtest`), this arms
+    // one and emits the same one-time listen line and marker.
+    if !ensure_listener(stack) {
         serial_println!("sshd: cannot listen on :{LISTEN_PORT}; not serving");
         return false;
     }
-    serial_println!(
-        "sshd: listening on :{LISTEN_PORT} (up to {SESSIONS_PER_CALL} connections, {} s per window)",
-        ACCEPT_DEADLINE_MS / 1000
-    );
-    // machine-checked by `cargo xtask smoke-ssh` (server VM)
-    serial_println!("SSHD_LISTEN_OK");
 
     let handle = stack.listen_handle;
     let mut served = false;
@@ -106,7 +108,7 @@ pub(crate) fn serve_once(stack: &mut Stack, cfg: &ServerConfig) -> bool {
         // Window ≥ 1 starts from the previous session's socket, which
         // may still be closing (or dead mid-close): `listen_ssh`
         // aborts whatever is open before listening again.
-        if window > 0 && !stack.listen_ssh(LISTEN_PORT) {
+        if window > 0 && !relisten(stack) {
             serial_println!("sshd: cannot re-listen on :{LISTEN_PORT}");
             break;
         }
@@ -121,9 +123,7 @@ pub(crate) fn serve_once(stack: &mut Stack, cfg: &ServerConfig) -> bool {
             }
             // A SYN that immediately resets leaves the socket closed;
             // put it back into Listen (bounded by the window deadline).
-            if matches!(state, tcp::State::Closed | tcp::State::TimeWait)
-                && !stack.listen_ssh(LISTEN_PORT)
-            {
+            if matches!(state, tcp::State::Closed | tcp::State::TimeWait) && !relisten(stack) {
                 serial_println!("sshd: cannot re-listen on :{LISTEN_PORT}");
                 return served;
             }
@@ -142,18 +142,20 @@ pub(crate) fn serve_once(stack: &mut Stack, cfg: &ServerConfig) -> bool {
             idle();
         }
         if !connected {
-            if window == 0 {
-                serial_println!(
-                    "sshd: no client within {} s; not serving",
-                    ACCEPT_DEADLINE_MS / 1000
-                );
-                return false;
-            }
+            // No client in this window. Re-listen and open the next
+            // one (the `window > 0` arm at the top of the loop does
+            // the re-listen) rather than throwing the listener away:
+            // the client VM may simply be seconds behind, and a
+            // listener gone for good is what left `smoke-ssh` deaf —
+            // losing both the client session and the interop. On the
+            // last window the loop simply ends and the boot moves on.
             serial_println!(
-                "sshd: no second client within {} s; interop window expired",
-                ACCEPT_DEADLINE_MS / 1000
+                "sshd: no client within {} s; window {}/{} expired",
+                ACCEPT_DEADLINE_MS / 1000,
+                window + 1,
+                SESSIONS_PER_CALL
             );
-            break;
+            continue;
         }
 
         if let Some(remote) = stack.sockets.get::<tcp::Socket>(handle).remote_endpoint() {
@@ -163,16 +165,20 @@ pub(crate) fn serve_once(stack: &mut Stack, cfg: &ServerConfig) -> bool {
         }
 
         match session(stack, handle, &signing, &blob[..blob_len], cfg) {
-            Ok(()) => {
+            Ok(interop) => {
                 served = true;
                 serial_println!("sshd: session complete");
                 // machine-checked by `cargo xtask smoke-ssh` (server VM)
                 serial_println!("SSHD_SESSION_OK");
-                if window == 1 {
-                    // Window 1 of the smoke path is `cargo xtask
-                    // smoke-ssh`'s OpenSSH interop phase (VM2's own
-                    // client had window 0): a real `ssh` authenticated
-                    // and ran its exec to completion.
+                if interop {
+                    // The session that completed authenticated as the
+                    // OpenSSH interop harness user — a real `ssh` run
+                    // by xtask, not the guest client (which is always
+                    // `git`). Which *window* it used is deliberately
+                    // not part of the condition: windows exist to
+                    // absorb a late client, so "window N" does not
+                    // mean "the interop", while the authenticated user
+                    // cannot be minted by the kernel's own client.
                     serial_println!("SSHD_INTEROP_OK");
                 }
             }

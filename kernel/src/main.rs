@@ -556,11 +556,16 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         stack.set_static_ipv4();
         stack.prove_ping(); // NET_OK (ARP sniff) + PING_OK
         stack.wait_lease(); // DHCP_OK — slirp values asserted
-        // S5: the server VM serves one client before its own network
-        // chain continues (the client VM boots in parallel and dials
-        // in). No config → no listener, no line.
-        if let Some(cfg) = sshd_config.as_ref() {
-            crate::sshd::serve_once(stack, cfg); // SSHD_LISTEN_OK … SSHD_SESSION_OK
+        // S5: arm the server before the long DNS/TLS/git chain. The
+        // client dials at the mirror position after its own chain, and
+        // phase alignment alone is not synchronisation: without an early
+        // listener an early SYN is RST'd before `serve_once` can run.
+        // The listener's 300 s idle timeout preserves an accepted but
+        // not-yet-served connection across the chain. No server config
+        // means no listener, no line, and no marker (plain-smoke
+        // neutrality). A failure is retried by `serve_once` below.
+        if sshd_config.is_some() && !crate::sshd::listen(stack) {
+            serial_println!("sshd: early listen failed; the accept window will retry");
         }
         // git's host, per AGENTS.md.
         let Some(github_ip) = stack.resolve("github.com") else {
@@ -593,6 +598,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             crate::git_push::push(stack, drive); // GIT_PUSH_OK
         }
         ssh::kex_smoke(stack, github_ip); // SSH_KEXINIT_OK + SSH_KEX_OK
+        // S5: serve at the mirror position of the client's dial, but
+        // preserve the listener (and possibly established connection)
+        // armed above. Window 0 never re-listens; later windows re-arm
+        // only after the preceding session closed. `serve_once` also
+        // remains self-sufficient for hardware bring-up, which calls it
+        // without the early `listen` step.
+        if let Some(cfg) = sshd_config.as_ref() {
+            crate::sshd::serve_once(stack, cfg); // SSHD_KEXINIT_OK … SSHD_INTEROP_OK
+        }
         // S5: the client VM's half of the two-VM proof — connect to the
         // peer sshd through slirp → hostfwd, authenticate, exec.
         if let Some(seed) = probe_seed {

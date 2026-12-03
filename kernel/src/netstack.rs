@@ -581,22 +581,26 @@ impl Stack {
     }
 
     /// Put the pre-created listener socket into `Listen` on `port`
-    /// (S5). Called only when the attached disk carries a server key;
-    /// until then the socket is `Closed` and the stack never answers a
-    /// SYN — the diskless `smoke` neutrality requirement.
+    /// (S5), with the caller-selected idle timeout. Called only when
+    /// the attached disk carries a server key; until then the socket is
+    /// `Closed` and the stack never answers a SYN — the diskless
+    /// `smoke` neutrality requirement.
     ///
     /// smoltcp gives a listening socket to exactly one connection at a
     /// time: after the sshd closes it, the socket is `Closed`/`TimeWait`
     /// and a later `listen_ssh` would need it reset first — which this
     /// method does (abort anything open, then listen), so
     /// `serve_once` can accept its next window's client (the
-    /// sequencing is documented in `kernel/src/sshd.rs`).
-    pub fn listen_ssh(&mut self, port: u16) -> bool {
+    /// sequencing is documented in `kernel/src/sshd.rs`). The boot-chain
+    /// listener uses a long timeout because a connection may be accepted
+    /// long before the serve loop starts; later accept windows use the
+    /// shorter session timeout.
+    pub fn listen_ssh(&mut self, port: u16, timeout_secs: u64) -> bool {
         let sock = self.sockets.get_mut::<tcp::Socket>(self.listen_handle);
         if sock.is_open() {
             sock.abort();
         }
-        sock.set_timeout(Some(Duration::from_secs(20)));
+        sock.set_timeout(Some(Duration::from_secs(timeout_secs)));
         sock.listen(port).is_ok()
     }
 
