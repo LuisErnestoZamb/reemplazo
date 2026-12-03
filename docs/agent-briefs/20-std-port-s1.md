@@ -3,11 +3,13 @@
 **Status:** not started. S0 shipped (`c794430`): a reproducible patched
 `rust-src` substrate, the `singlethread` probe resolved, the diagnostics
 11 → 4 with no new diagnostic. S0's review fixes are stage A2 (the scripts'
-N1/N2 landed in `18bbaf9`; the GLM re-review is owed).
+N1/N2 landed in `18bbaf9`; the GLM re-review landed **PASS**).
 
 **This stage is blocked on UAL-5's B2** for the *numbering* only: B2 takes
 syscalls 37–39, so the plan's proposed numbers move from 37–55 to **40–58**
-in B2's commit. D5–D7 use the post-renumber numbers.
+in B2's commit. D5–D7 use the post-renumber numbers. **D1–D3 do not need any
+new syscall number**, so they can run in parallel with the window track —
+D2's packet is `22-std-d2-io-error-pal.md`.
 
 **Goal:** a ring-3 binary linked against the **real upstream `std`** (patched,
 not reimplemented) runs `format!`, allocates, grows a `Vec`, writes to stdout,
@@ -44,7 +46,7 @@ Each is one slice, one review, one commit. The order is forced.
 | Sub-stage | What lands | Gate |
 |---|---|---|
 | **D1** | **Raise the user-page caps.** The loader's page-rounded `PT_LOAD` extents and the 16 KiB stack are charged against the same 64 pages before the heap gets anything. Raise the per-process live-page budget and the per-mapping budget to what a `std` program actually needs, and keep the accounting exact. | The trivial `std` proxy links and runs; `mmpolicy`'s budget tests updated to the new numbers; the anonymous cap still bounds a runaway process. |
-| **D2** | **`sys/io/error/reemplazo`.** The four exported functions, mapping the kernel's errno set (`EINVAL -1`, `EFAULT -2`, `EAGAIN -11`, `ENOMEM -12`, `EPERM -13`, `EBUSY -16`, `ENOSYS -38`) onto `std::io::ErrorKind`. | One diagnostic gone (4 → 3); a ring-3 test that provokes each errno sees the right `ErrorKind`. |
+| **D2** | **`sys/io/error/reemplazo`.** The four exported functions, mapping the kernel's errno set (`EINVAL -1`, `EFAULT -2`, `EAGAIN -11`, `ENOMEM -12`, `EPERM -13`, `EBUSY -16`, `ENOSYS -38`) onto `std::io::ErrorKind`. | **Three diagnostics gone (4 → 1)** — the three that share the one cause (the unmatched `cfg_select`, the two unresolved-import groups) clear together; a ring-3 test that provokes each errno sees the right `ErrorKind`. The packet is `22-std-d2-io-error-pal.md`. |
 | **D3** | **The TLS key backend.** `sys/thread_local/key/reemplazo` with `Key`, `LazyKey`, `get`, `set`. The key path must be **truthful**: `singlethread: true` does not remove the requirement, it only moves it. | The remaining diagnostics gone (3 → 0); `thread_local!` works in a single-threaded program. |
 | **D4** | **A mapping-backed `GlobalAlloc`.** The S0 stub returns null (legal per upstream's contract: null means failure → `AllocError` → abort), but a real `std` needs an allocator. It must map and unmap through the kernel's bounded anonymous mappings, and it must honour arbitrary alignments — `mmap` is only 4 KiB-aligned, so either the PAL does the alignment work or the proposed `mem_map_aligned` (46 in the plan) lands first. | `Vec` grows and shrinks; the live-page budget is never exceeded; an over-allocation is eventually trimmed. |
 | **D5** | **Clocks, entropy, fs seek/truncate/unlink/rename, argv/envp, aligned mapping.** The S1 syscall set — the plan's numbers, **40–49** after UAL-5's renumber. Each number lands in the kernel, the `userlib` mirror and the §4 table **in the same change**. | `Instant::now`, `SystemTime::now`, `thread::sleep`, `HashMap`'s `RandomState`, `File::seek`/`set_len`, `fs::remove_file`/`rename`, `env::args` all work in a ring-3 test. |
