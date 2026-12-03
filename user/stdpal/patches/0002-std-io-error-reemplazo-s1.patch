@@ -1,0 +1,83 @@
+diff --git a/library/std/src/sys/io/error/mod.rs b/library/std/src/sys/io/error/mod.rs
+index a56030f..2db49ef 100644
+--- a/library/std/src/sys/io/error/mod.rs
++++ b/library/std/src/sys/io/error/mod.rs
+@@ -23,6 +23,10 @@ cfg_select! {
+         mod unix;
+         pub use unix::*;
+     }
++    target_os = "reemplazo" => {
++        mod reemplazo;
++        pub use reemplazo::*;
++    }
+     target_os = "windows" => {
+         mod windows;
+         pub use windows::*;
+diff --git a/library/std/src/sys/io/error/reemplazo.rs b/library/std/src/sys/io/error/reemplazo.rs
+new file mode 100644
+index 0000000..6343c2a
+--- /dev/null
++++ b/library/std/src/sys/io/error/reemplazo.rs
+@@ -0,0 +1,62 @@
++//! I/O errors for Reemplazo's direct negative-errno syscall ABI.
++//!
++//! There is no libc and no OS TLS. The current target is single-threaded, so
++//! the last-error slot is process-wide rather than thread-local. D5's PAL
++//! syscall wrappers will record their negative return values here; until then
++//! the slot remains zero and `errno()` honestly reports that no error was
++//! recorded.
++
++use core::sync::atomic::{AtomicI32, Ordering};
++
++use crate::{fmt, io};
++
++const EINVAL: i32 = -1;
++const EFAULT: i32 = -2;
++const EAGAIN: i32 = -11;
++const ENOMEM: i32 = -12;
++const EPERM: i32 = -13;
++const EBUSY: i32 = -16;
++const ENOSYS: i32 = -38;
++
++static LAST_ERROR: AtomicI32 = AtomicI32::new(0);
++
++pub fn errno() -> i32 {
++    // Relaxed is sufficient: this is a process-local value on a target with
++    // exactly one thread, not a synchronization primitive between threads.
++    LAST_ERROR.load(Ordering::Relaxed)
++}
++
++#[inline]
++pub fn is_interrupted(_errno: i32) -> bool {
++    // Reemplazo has no EINTR and never interrupts a syscall in this manner.
++    false
++}
++
++pub fn decode_error_kind(errno: i32) -> io::ErrorKind {
++    use io::ErrorKind::*;
++
++    match errno {
++        EINVAL => InvalidInput,
++        // Upstream has no distinct ErrorKind for EFAULT.
++        EFAULT => Uncategorized,
++        EAGAIN => WouldBlock,
++        ENOMEM => OutOfMemory,
++        EPERM => PermissionDenied,
++        EBUSY => ResourceBusy,
++        ENOSYS => Unsupported,
++        _ => Uncategorized,
++    }
++}
++
++pub fn format_error(errno: i32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++    match errno {
++        EINVAL => f.write_str("invalid argument"),
++        EFAULT => f.write_str("bad address"),
++        EAGAIN => f.write_str("resource temporarily unavailable"),
++        ENOMEM => f.write_str("out of memory"),
++        EPERM => f.write_str("operation not permitted"),
++        EBUSY => f.write_str("resource busy"),
++        ENOSYS => f.write_str("function not implemented"),
++        _ => write!(f, "unknown error (errno {errno})"),
++    }
++}
