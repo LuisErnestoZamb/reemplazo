@@ -202,58 +202,60 @@ fn sys_create(surface: i64, x: u64, y: u64, title: u64, title_len: u64) -> Resul
     if pid == 0 {
         return Err(EPERM);
     }
-    // The int 0x80 gate has IF=0. This single borrow covers validation and the
-    // commit; no user process or IRQ can mutate either registry concurrently.
-    let compositor = crate::gfx::compositor_mut().ok_or(ENOSYS)?;
-    prune_dead_windows(compositor)?;
+    // The int 0x80 gate has IF=0. This single scoped borrow covers validation
+    // and the commit; no user process or IRQ can mutate either registry.
+    crate::gfx::with_compositor(|compositor| -> Result<u64, i64> {
+        prune_dead_windows(compositor)?;
 
-    let info = surface_info(surface, pid)?;
-    let x = decode_i32(x)?;
-    let y = decode_i32(y)?;
-    let title_len = usize::try_from(title_len).map_err(|_| EINVAL)?;
-    if !title_fits(title_len, info.width) {
-        return Err(EINVAL);
-    }
-    let geometry = client_frame(x, y, info.width, info.height).ok_or(EINVAL)?;
-    let framebuffer = crate::fb::framebuffer().ok_or(ENOSYS)?;
-    if !client_frame_fits(
-        &geometry,
-        framebuffer.info().width,
-        framebuffer.info().height,
-    ) {
-        return Err(EINVAL);
-    }
+        let info = surface_info(surface, pid)?;
+        let x = decode_i32(x)?;
+        let y = decode_i32(y)?;
+        let title_len = usize::try_from(title_len).map_err(|_| EINVAL)?;
+        if !title_fits(title_len, info.width) {
+            return Err(EINVAL);
+        }
+        let geometry = client_frame(x, y, info.width, info.height).ok_or(EINVAL)?;
+        let framebuffer = crate::fb::framebuffer().ok_or(ENOSYS)?;
+        if !client_frame_fits(
+            &geometry,
+            framebuffer.info().width,
+            framebuffer.info().height,
+        ) {
+            return Err(EINVAL);
+        }
 
-    // Validate and copy the complete title before any compositor mutation.
-    let user_title = userptr::validated_slice(title, title_len)?;
-    if !title_is_printable_ascii(user_title) {
-        return Err(EINVAL);
-    }
-    let mut title_storage = [b' '; WINDOW_TITLE_CAP];
-    let title_bytes = title_storage.get_mut(..title_len).ok_or(EINVAL)?;
-    title_bytes.copy_from_slice(user_title);
-    let title = core::str::from_utf8(title_bytes).map_err(|_| EINVAL)?;
+        // Validate and copy the complete title before any compositor mutation.
+        let user_title = userptr::validated_slice(title, title_len)?;
+        if !title_is_printable_ascii(user_title) {
+            return Err(EINVAL);
+        }
+        let mut title_storage = [b' '; WINDOW_TITLE_CAP];
+        let title_bytes = title_storage.get_mut(..title_len).ok_or(EINVAL)?;
+        title_bytes.copy_from_slice(user_title);
+        let title = core::str::from_utf8(title_bytes).map_err(|_| EINVAL)?;
 
-    if !(0..MAX_WINDOWS).any(|slot| compositor.window(slot).is_none()) {
-        return Err(ENOMEM);
-    }
-    let id = compositor
-        .add_user_window(
-            UserSurface {
-                handle: surface,
-                owner: pid,
-                width: info.width,
-                height: info.height,
-            },
-            x,
-            y,
-            title,
-        )
-        .map_err(create_errno)?;
-    // Installation cannot fail and happens only after the window commit. The
-    // resolver itself remains in the registry module, so gfx never imports it.
-    compositor.set_user_blit(gfx_surface::blit_user_surface);
-    Ok(id)
+        if !(0..MAX_WINDOWS).any(|slot| compositor.window(slot).is_none()) {
+            return Err(ENOMEM);
+        }
+        let id = compositor
+            .add_user_window(
+                UserSurface {
+                    handle: surface,
+                    owner: pid,
+                    width: info.width,
+                    height: info.height,
+                },
+                x,
+                y,
+                title,
+            )
+            .map_err(create_errno)?;
+        // Installation cannot fail and happens only after the window commit. The
+        // resolver itself remains in the registry module, so gfx never imports it.
+        compositor.set_user_blit(gfx_surface::blit_user_surface);
+        Ok(id)
+    })
+    .ok_or(ENOSYS)?
 }
 
 fn sys_present(id: u64) -> Result<(), i64> {
@@ -261,13 +263,15 @@ fn sys_present(id: u64) -> Result<(), i64> {
     if pid == 0 {
         return Err(EPERM);
     }
-    let compositor = crate::gfx::compositor_mut().ok_or(ENOSYS)?;
-    prune_dead_windows(compositor)?;
-    find_user_window(compositor, id, pid)?;
-    // The compositor renders every user client, not only the named one. Prove
-    // the whole scene before entering it so any refusal leaves hardware alone.
-    validate_scene(compositor, None)?;
-    compositor.present().map_err(present_errno)
+    crate::gfx::with_compositor(|compositor| -> Result<(), i64> {
+        prune_dead_windows(compositor)?;
+        find_user_window(compositor, id, pid)?;
+        // The compositor renders every user client, not only the named one. Prove
+        // the whole scene before entering it so any refusal leaves hardware alone.
+        validate_scene(compositor, None)?;
+        compositor.present().map_err(present_errno)
+    })
+    .ok_or(ENOSYS)?
 }
 
 fn sys_destroy(id: u64) -> Result<(), i64> {
@@ -275,14 +279,16 @@ fn sys_destroy(id: u64) -> Result<(), i64> {
     if pid == 0 {
         return Err(EPERM);
     }
-    let compositor = crate::gfx::compositor_mut().ok_or(ENOSYS)?;
-    prune_dead_windows(compositor)?;
-    find_user_window(compositor, id, pid)?;
-    // Destroy may collect a stale target, but every remaining user client must
-    // be drawable before removal bumps the slot generation.
-    validate_scene(compositor, Some(id))?;
-    compositor.remove_user_window(id).map_err(|_| EINVAL)?;
-    compositor.present().map_err(present_errno)
+    crate::gfx::with_compositor(|compositor| -> Result<(), i64> {
+        prune_dead_windows(compositor)?;
+        find_user_window(compositor, id, pid)?;
+        // Destroy may collect a stale target, but every remaining user client must
+        // be drawable before removal bumps the slot generation.
+        validate_scene(compositor, Some(id))?;
+        compositor.remove_user_window(id).map_err(|_| EINVAL)?;
+        compositor.present().map_err(present_errno)
+    })
+    .ok_or(ENOSYS)?
 }
 
 /// Dispatch one window syscall. `None` means "not mine", preserving the final

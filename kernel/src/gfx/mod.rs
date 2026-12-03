@@ -23,7 +23,29 @@ pub const BACK_BUFFER_BYTES: usize = BACK_BUFFER_PIXELS * core::mem::size_of::<u
 /// grows through the kernel heap.
 static mut BACK_BUFFER: [u32; BACK_BUFFER_PIXELS] = [0; BACK_BUFFER_PIXELS];
 static BACK_BUFFER_TAKEN: AtomicBool = AtomicBool::new(false);
+static COMPOSITOR_BORROWED: AtomicBool = AtomicBool::new(false);
 static mut COMPOSITOR: Option<Compositor> = None;
+
+/// Owns the singleton's dynamic borrow until the scoped closure returns.
+/// The guard is what rejects re-entrant acquisition before it can alias the
+/// outer closure's `&mut Compositor`.
+struct CompositorBorrow;
+
+impl CompositorBorrow {
+    fn acquire() -> Self {
+        assert!(
+            !COMPOSITOR_BORROWED.swap(true, Ordering::AcqRel),
+            "compositor borrowed re-entrantly"
+        );
+        Self
+    }
+}
+
+impl Drop for CompositorBorrow {
+    fn drop(&mut self) {
+        COMPOSITOR_BORROWED.store(false, Ordering::Release);
+    }
+}
 
 /// Install the kernel's one compositor and take its one-shot back buffer.
 ///
@@ -31,6 +53,7 @@ static mut COMPOSITOR: Option<Compositor> = None;
 /// the first user process. A second call cannot replace a live compositor:
 /// `take_surface` returns `None` and the caller receives a loud error.
 pub fn install_compositor() -> Result<(), CompositorError> {
+    let _borrow = CompositorBorrow::acquire();
     let framebuffer = crate::fb::framebuffer().ok_or(CompositorError::NoFramebuffer)?;
     let info = framebuffer.info();
     if info.width < 800
@@ -43,25 +66,42 @@ pub fn install_compositor() -> Result<(), CompositorError> {
     let surface =
         take_surface(info.width, info.height).ok_or(CompositorError::BackBufferUnavailable)?;
     let compositor = Compositor::new(framebuffer, surface)?;
-    // SAFETY: the successful one-shot back-buffer acquisition proves no other
-    // installed compositor exists. Installation happens before the mode's event
-    // loop or first user process, so no `compositor_mut` reference can be live.
-    unsafe { core::ptr::write(core::ptr::addr_of_mut!(COMPOSITOR), Some(compositor)) };
+    let slot = core::ptr::addr_of_mut!(COMPOSITOR);
+    // SAFETY: `_borrow` excludes every scoped accessor for the whole install,
+    // and the successful one-shot back-buffer acquisition proves no other
+    // installed compositor exists. The explicit assertion pins the write's
+    // no-old-value premise: `ptr::write` does not drop a previous value. The
+    // raw pointer is valid for the static's lifetime.
+    unsafe {
+        assert!(
+            (*slot).is_none(),
+            "compositor installed over an existing value"
+        );
+        core::ptr::write(slot, Some(compositor));
+    }
     Ok(())
 }
 
-/// Borrow the installed compositor for the current synchronous mode.
+/// Run `f` with exclusive access to the installed compositor.
 ///
-/// Aliasing discipline: this is touched only from (a) the `wm` event loop,
-/// where no user process exists and therefore no syscall can run concurrently,
-/// and (b) B2's syscall path, whose `int 0x80` interrupt gate runs with IF=0.
-/// Callers must not invoke this accessor re-entrantly while holding its result.
-pub fn compositor_mut() -> Option<&'static mut Compositor> {
-    // SAFETY: the two call contexts above are mutually exclusive and B2 keeps
-    // interrupts disabled throughout its synchronous borrow. The raw-pointer
-    // form avoids a reference to the `static mut` itself; no second mutable
-    // borrow is created until the previous caller has returned.
-    unsafe { (*core::ptr::addr_of_mut!(COMPOSITOR)).as_mut() }
+/// The borrow cannot escape the closure, so safe code cannot retain two
+/// `&mut Compositor` references from separate calls. Re-entrant acquisition
+/// panics before creating a second reference, and the guard releases even if
+/// the closure unwinds. `None` means no compositor is installed; when `f`
+/// returns a `Result`, the outer `Option` keeps that outcome distinct from a
+/// refusal returned by the closure itself.
+///
+/// The WM event loop and B2's IF=0 syscall path are mutually exclusive. The
+/// dynamic borrow guard additionally makes accidental re-entry fail closed.
+pub fn with_compositor<R>(f: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
+    let _borrow = CompositorBorrow::acquire();
+    // SAFETY: `_borrow` is the sole dynamic borrow until this function returns,
+    // so no other call can create an alias. The raw pointer comes from the
+    // static allocation and is valid for reads and writes. `f` receives only a
+    // closure-scoped reborrow; its return type cannot carry that borrow out.
+    unsafe { &mut *core::ptr::addr_of_mut!(COMPOSITOR) }
+        .as_mut()
+        .map(f)
 }
 
 /// Take the unique back buffer for one compositor lifetime. The atomic makes
