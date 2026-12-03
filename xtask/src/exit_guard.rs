@@ -1,56 +1,46 @@
 //! Host-side **textual** guard for the `Exited` publication invariant
 //! (UAL-4b F3-1).
 //!
-//! `sched::publish_exited` must be the **only** place in
-//! `kernel/src/userland/` that assigns `State::Exited`, and it must call
-//! `mm::teardown_pid` **before** publishing: the surface registry's lazy
-//! dead-owner prune (`gfx_surface::prune_dead`) keys on
-//! `sched::process_is_live`, so a tombstone published without the drain
-//! would leak the dying process's mmap frames — exactly the trap the UAL-4b
-//! review found in `finish_proofs`. A second publication site, a
-//! publication outside the helper, or a missing or reordered drain fails
-//! `cargo test -p xtask` instead of silently becoming the next review
-//! finding.
+//! `sched::publish_exited` must be the only publication site in
+//! `kernel/src`, and it must call `mm::teardown_pid` **before** publishing:
+//! the surface registry's lazy dead-owner prune (`gfx_surface::prune_dead`)
+//! keys on `sched::process_is_live`, so a tombstone published without the
+//! drain would leave a stale translation onto frames that prune can free.
 //!
-//! **What this proves — and what it does not.** It proves a *textual*
-//! property: the literal token sequence `state = State::Exited` occurs
-//! exactly once in the walked tree, inside `publish_exited`, with the
-//! drain before it. It is **not** compiler-enforced and it does **not**
-//! prove that `Exited` can only be published through the drained helper.
-//! Two known holes, both confirmed by the cross-review (MiniMax-M3.1-
-//! Flash, PASS-WITH-FIXES), are open:
+//! **Exactly what this proves.** Over the comment/literal-stripped kernel
+//! source, there is exactly one declaration of the `Exited` variant, no
+//! aliased or bare mention of it, and exactly one non-read `State::Exited`
+//! mention. That mention is a plain assignment to a `.state` field inside
+//! `publish_exited`, with `teardown_pid(` before it. Comparisons, match-arm
+//! patterns, struct-literal fields and `matches!` arguments are reads and
+//! are exempt. A second value mention is deliberately loud even when it is
+//! only a local binding: a textual guard cannot prove that the binding is
+//! benign, so the variant may only be mentioned in the drained publication.
 //!
-//! 1. **Indirection.** The detector keys on the *assignment spelling*, so
-//!    a publication routed through any indirection — a local binding, a
-//!    `const`, `mem::replace`, `ptr::write`, a renamed field, an aliased
-//!    variant path — is invisible while this guard stays green. The
-//!    mandated fix is to key the detector on the **value** (`State::Exited`)
-//!    instead, classifying every mention of the variant.
-//! 2. **Scope.** The walk covers `kernel/src/userland/` only. That is
-//!    sufficient today only because no code outside the directory can
-//!    obtain a `&mut Process` / `&mut State`; the guard asserts neither
-//!    `sched_mut`'s privacy nor the absence of such an accessor, so the
-//!    reachable set can widen with nothing failing. The mandated fix is to
-//!    walk `kernel/src` instead.
-//!
-//! **The durable fix** is to make the compiler enforce the invariant:
-//! move `Process`/`State` into `kernel/src/userland/sched.rs`, or make
-//! `Process::state` private to `process.rs` with the write path living in
-//! `sched.rs`. Until that lands, do not describe the invariant as
-//! "structural" or "compiler-enforced" — it is a textual guard with the
-//! two holes above. See `docs/agent-briefs/10-ual4b-f3-remediation.md` §9.
+//! **What this does not prove.** This is neither compiler enforcement nor
+//! data-flow analysis. A sufficiently indirect publication that never makes
+//! another non-read `State::Exited` mention could still evade the scan. The
+//! durable fix is to move `Process`/`State` into `sched.rs`, or to make
+//! `Process::state` private to `process.rs` with its write path in
+//! `sched.rs`, so the compiler enforces the ownership boundary. That
+//! follow-up is recorded in
+//! `docs/agent-briefs/10-ual4b-f3-remediation.md` §9.4.
 
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    /// Walked recursively, in sorted order, refusing symlinks.
-    const KERNEL_USERLAND_DIR: &str = "kernel/src/userland";
+    /// Walked recursively, in sorted order, refusing symlinks. The scope is
+    /// the whole kernel: privacy of a scheduler accessor is not part of the
+    /// guard's safety argument.
+    const KERNEL_DIR: &str = "kernel/src";
     /// The one function allowed to publish `State::Exited`.
     const HELPER: &str = "publish_exited";
     /// The drain that must precede the publication inside the helper.
     const DRAIN: &str = "teardown_pid(";
-    /// The assignment the helper owns.
+    /// The value whose every code-only mention is classified.
+    const VARIANT: &str = "Exited";
+    /// The only accepted qualification of the value.
     const PUBLICATION: &str = "State::Exited";
 
     // --- the walker ---------------------------------------------------------
@@ -72,7 +62,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("failed to inspect {}: {error}", path.display()));
             assert!(
                 !file_type.is_symlink(),
-                "refusing to follow symbolic link {} while walking {KERNEL_USERLAND_DIR}; use regular files inside the kernel tree",
+                "refusing to follow symbolic link {} while walking {KERNEL_DIR}; use regular files inside the kernel tree",
                 path.display()
             );
             if file_type.is_dir() {
@@ -93,10 +83,7 @@ mod tests {
         let Some(&first) = chars.get(at + 1) else {
             return false;
         };
-        if first == '\\' {
-            return true;
-        }
-        (first == '_' || first.is_alphabetic()) && chars.get(at + 2) == Some(&'\'')
+        first == '\\' || chars.get(at + 2) == Some(&'\'')
     }
 
     /// Hash count of the raw-string prefix `r#"…"#` (or `r"…"`) at `at`.
@@ -204,56 +191,312 @@ mod tests {
         out
     }
 
-    // --- publication-site detection ------------------------------------------
+    // --- value-mention detection ----------------------------------------------
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum MentionKind {
+        VariantDeclaration,
+        Qualified,
+        Aliased,
+        Bare,
+    }
+
+    #[derive(Debug)]
+    struct Mention {
+        /// The `E` in `Exited`.
+        at: usize,
+        /// The first token of the whole value path (`crate` in
+        /// `crate::…::State::Exited`), or `at` for a bare mention.
+        path_start: usize,
+        /// The path segment immediately before `Exited`, if any.
+        qualifier: Option<String>,
+        kind: MentionKind,
+    }
+
+    fn is_ident(c: char) -> bool {
+        c == '_' || c.is_alphanumeric()
+    }
+
+    fn token_at(chars: &[char], at: usize, token: &str) -> bool {
+        let token: Vec<char> = token.chars().collect();
+        chars.get(at..at + token.len()) == Some(token.as_slice())
+            && (at == 0 || !is_ident(chars[at - 1]))
+            && chars.get(at + token.len()).is_none_or(|&c| !is_ident(c))
+    }
 
     fn prev_non_ws(chars: &[char], from: usize) -> Option<usize> {
         (0..from).rev().find(|&i| !chars[i].is_whitespace())
     }
 
-    /// Char indices where an identifier named `state` is assigned
-    /// `State::Exited` — `p.state = State::Exited` and its alias forms
-    /// (`*state = …`). Comparisons (`!=`, `==`, `<=`, `>=`, `..=`),
-    /// compound assignments, struct-literal fields (`state: State::Exited`)
-    /// and match arms never match.
-    fn publication_sites(chars: &[char]) -> Vec<usize> {
-        let needle: Vec<char> = PUBLICATION.chars().collect();
-        let mut sites = Vec::new();
-        if chars.len() < needle.len() {
-            return sites;
+    fn next_non_ws(chars: &[char], from: usize) -> Option<usize> {
+        (from..chars.len()).find(|&i| !chars[i].is_whitespace())
+    }
+
+    /// The identifier immediately before a `::` at `at`, returned with its
+    /// start and end. Single colons (struct fields and type annotations) do
+    /// not qualify as a path separator.
+    fn path_segment_before(chars: &[char], at: usize) -> Option<(usize, usize)> {
+        let second_colon = prev_non_ws(chars, at)?;
+        if chars[second_colon] != ':' {
+            return None;
         }
-        for start in 0..=chars.len() - needle.len() {
-            if chars[start..start + needle.len()] != needle[..] {
+        let first_colon = prev_non_ws(chars, second_colon)?;
+        if chars[first_colon] != ':' {
+            return None;
+        }
+        let end = prev_non_ws(chars, first_colon)?;
+        if !is_ident(chars[end]) {
+            return None;
+        }
+        let mut begin = end;
+        while begin > 0 && is_ident(chars[begin - 1]) {
+            begin -= 1;
+        }
+        Some((begin, end))
+    }
+
+    /// Body spans of every `enum State` in one normalized file. Locating the
+    /// declaration is mandatory: without it a bare `Exited` cannot be
+    /// distinguished from the variant declaration, so the caller fails closed.
+    fn state_enum_bodies(chars: &[char], file: &str) -> Result<Vec<(usize, usize)>, String> {
+        let mut bodies = Vec::new();
+        for at in 0..chars.len() {
+            if !token_at(chars, at, "enum") {
                 continue;
             }
-            // The token immediately before the value must be exactly `=`.
-            let Some(eq) = prev_non_ws(chars, start) else {
+            let Some(state) = next_non_ws(chars, at + "enum".len()) else {
                 continue;
             };
-            if chars[eq] != '=' {
+            if !token_at(chars, state, "State") {
                 continue;
             }
-            if let Some(before) = prev_non_ws(chars, eq)
-                && "!><+-*/%&|^:.".contains(chars[before])
-            {
-                continue;
-            }
-            // … and the identifier ending right before it must be `state`.
-            let Some(end) = prev_non_ws(chars, eq) else {
-                continue;
+            let Some(open) = body_opening_brace(chars, state + "State".len()) else {
+                return Err(format!("{file}: `enum State` has no opening brace"));
             };
-            if !(chars[end].is_alphanumeric() || chars[end] == '_') {
+            let Some(close) = matching_brace(chars, open) else {
+                return Err(format!("{file}: `enum State` braces do not balance"));
+            };
+            bodies.push((open + 1, close));
+        }
+        Ok(bodies)
+    }
+
+    /// Every token `Exited`, classified by its *value path* rather than by
+    /// the spelling of an assignment around it.
+    fn exited_mentions(chars: &[char], state_enums: &[(usize, usize)]) -> Vec<Mention> {
+        let mut mentions = Vec::new();
+        for at in 0..chars.len() {
+            if !token_at(chars, at, VARIANT) {
                 continue;
             }
-            let mut begin = end;
-            while begin > 0 && (chars[begin - 1].is_alphanumeric() || chars[begin - 1] == '_') {
-                begin -= 1;
-            }
-            let ident: String = chars[begin..=end].iter().collect();
-            if ident == "state" {
-                sites.push(start);
+            if let Some((qualifier_start, qualifier_end)) = path_segment_before(chars, at) {
+                let qualifier: String = chars[qualifier_start..=qualifier_end].iter().collect();
+                let mut path_start = qualifier_start;
+                let mut before = qualifier_start;
+                while let Some((start, _)) = path_segment_before(chars, before) {
+                    path_start = start;
+                    before = start;
+                }
+                let kind = if qualifier == "State" {
+                    MentionKind::Qualified
+                } else {
+                    MentionKind::Aliased
+                };
+                mentions.push(Mention {
+                    at,
+                    path_start,
+                    qualifier: Some(qualifier),
+                    kind,
+                });
+            } else {
+                let kind = if state_enums
+                    .iter()
+                    .any(|&(start, end)| at >= start && at < end)
+                {
+                    MentionKind::VariantDeclaration
+                } else {
+                    MentionKind::Bare
+                };
+                mentions.push(Mention {
+                    at,
+                    path_start: at,
+                    qualifier: None,
+                    kind,
+                });
             }
         }
-        sites
+        mentions
+    }
+
+    /// Body spans of `matches!(…)` invocations. Any value mention in this
+    /// macro is a pattern/read, never a publication.
+    fn matches_macro_bodies(chars: &[char]) -> Vec<(usize, usize)> {
+        let mut bodies = Vec::new();
+        for at in 0..chars.len() {
+            if !token_at(chars, at, "matches") {
+                continue;
+            }
+            let Some(bang) = next_non_ws(chars, at + "matches".len()) else {
+                continue;
+            };
+            if chars[bang] != '!' {
+                continue;
+            }
+            let Some(open) = next_non_ws(chars, bang + 1) else {
+                continue;
+            };
+            if chars[open] != '(' {
+                continue;
+            }
+            if let Some(close) = matching_delimiter(chars, open, '(', ')') {
+                bodies.push((open + 1, close));
+            }
+        }
+        bodies
+    }
+
+    /// Match a delimiter in normalized source. `normalize` has already
+    /// removed string, raw-string and char-literal contents, so delimiters in
+    /// literals cannot affect the balance; the remaining quote characters are
+    /// only markers (or lifetime apostrophes), not nesting syntax.
+    fn matching_delimiter(
+        chars: &[char],
+        open: usize,
+        opening: char,
+        closing: char,
+    ) -> Option<usize> {
+        if chars.get(open) != Some(&opening) {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (at, &c) in chars.iter().enumerate().skip(open) {
+            if c == opening {
+                depth += 1;
+            } else if c == closing {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+        }
+        None
+    }
+
+    fn operator_before(chars: &[char], from: usize) -> String {
+        let Some(end) = prev_non_ws(chars, from) else {
+            return String::new();
+        };
+        let mut begin = end;
+        while begin > 0 && "=!<>.+-*/%&|^".contains(chars[begin - 1]) {
+            begin -= 1;
+        }
+        if "=!<>.+-*/%&|^".contains(chars[end]) {
+            chars[begin..=end].iter().collect()
+        } else {
+            String::new()
+        }
+    }
+
+    fn operator_after(chars: &[char], from: usize) -> String {
+        let Some(begin) = next_non_ws(chars, from) else {
+            return String::new();
+        };
+        let mut end = begin;
+        while end + 1 < chars.len() && "=!<>.+-*/%&|^".contains(chars[end + 1]) {
+            end += 1;
+        }
+        if "=!<>.+-*/%&|^".contains(chars[begin]) {
+            chars[begin..=end].iter().collect()
+        } else {
+            String::new()
+        }
+    }
+
+    fn is_comparison(operator: &str) -> bool {
+        ["==", "!=", "<=", ">=", "..=", "<", ">"].contains(&operator)
+    }
+
+    fn is_compound_assignment(operator: &str) -> bool {
+        ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].contains(&operator)
+    }
+
+    /// `state: State::Exited` constructs a `Process`; it does not install
+    /// that value in the scheduler table (`spawn` builds PCBs internally).
+    fn is_struct_literal_field(chars: &[char], path_start: usize) -> bool {
+        let Some(colon) = prev_non_ws(chars, path_start) else {
+            return false;
+        };
+        if chars[colon] != ':'
+            || prev_non_ws(chars, colon).is_some_and(|before| chars[before] == ':')
+        {
+            return false;
+        }
+        let Some(end) = prev_non_ws(chars, colon) else {
+            return false;
+        };
+        if !is_ident(chars[end]) {
+            return false;
+        }
+        let mut begin = end;
+        while begin > 0 && is_ident(chars[begin - 1]) {
+            begin -= 1;
+        }
+        chars[begin..=end].iter().collect::<String>() == "state"
+    }
+
+    /// Recognize a match-arm pattern, including an or-pattern or a guard.
+    /// A semicolon or brace first means the value was in an ordinary
+    /// expression, not in the pattern preceding an arm's `=>`.
+    fn is_match_arm_pattern(chars: &[char], from: usize) -> bool {
+        let mut i = from;
+        while i < chars.len() {
+            match chars[i] {
+                '=' if chars.get(i + 1) == Some(&'>') => return true,
+                ';' | '{' | '}' => return false,
+                _ => i += 1,
+            }
+        }
+        false
+    }
+
+    fn is_read_only(chars: &[char], mention: &Mention, matches: &[(usize, usize)]) -> bool {
+        matches
+            .iter()
+            .any(|&(start, end)| mention.at >= start && mention.at < end)
+            || is_struct_literal_field(chars, mention.path_start)
+            || is_comparison(&operator_before(chars, mention.path_start))
+            || is_compound_assignment(&operator_before(chars, mention.path_start))
+            || is_comparison(&operator_after(chars, mention.at + VARIANT.len()))
+            || is_match_arm_pattern(chars, mention.at + VARIANT.len())
+    }
+
+    /// The surviving candidate must still be a plain `p.state = …` (or a
+    /// fully qualified value path). This rejects a renamed field and value
+    /// mentions routed through a local, `mem::replace` or `ptr::write` even
+    /// when they are moved into the helper itself.
+    fn is_state_field_assignment(chars: &[char], mention: &Mention) -> bool {
+        if operator_before(chars, mention.path_start) != "=" {
+            return false;
+        }
+        let Some(eq) = prev_non_ws(chars, mention.path_start) else {
+            return false;
+        };
+        let Some(end) = prev_non_ws(chars, eq) else {
+            return false;
+        };
+        if !is_ident(chars[end]) {
+            return false;
+        }
+        let mut begin = end;
+        while begin > 0 && is_ident(chars[begin - 1]) {
+            begin -= 1;
+        }
+        if chars[begin..=end].iter().collect::<String>() != "state" {
+            return false;
+        }
+        prev_non_ws(chars, begin).is_some_and(|dot| {
+            chars[dot] == '.' && prev_non_ws(chars, dot).is_none_or(|before| chars[before] != '.')
+        })
     }
 
     // --- the invariant ---------------------------------------------------------
@@ -330,9 +573,11 @@ mod tests {
     /// The invariant, over a whole file set (`name`, `contents`) pairs:
     ///
     /// 1. exactly one `fn publish_exited` helper exists in the tree;
-    /// 2. exactly one `state = State::Exited` assignment exists in the tree;
-    /// 3. that assignment is inside the helper's body;
-    /// 4. the helper's body calls `teardown_pid(` before the assignment.
+    /// 2. exactly one `enum State` and one `Exited` declaration exist;
+    /// 3. no aliased or bare `Exited` mention exists;
+    /// 4. exactly one qualified, non-read `State::Exited` candidate exists;
+    /// 5. that candidate is a plain `.state` assignment inside the helper;
+    /// 6. the helper calls `teardown_pid(` before the assignment.
     fn check_publication_invariant(files: &[(String, String)]) -> Result<(), String> {
         let sources: Vec<(String, Vec<char>)> = files
             .iter()
@@ -351,7 +596,7 @@ mod tests {
         }
         if helpers.is_empty() {
             return Err(format!(
-                "no `{HELPER}` helper found in {KERNEL_USERLAND_DIR}; the drain-before-publish invariant has no owner"
+                "no `{HELPER}` helper found in {KERNEL_DIR}; the drain-before-publish invariant has no owner"
             ));
         }
         if helpers.len() > 1 {
@@ -361,40 +606,97 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(format!(
-                "expected exactly one `{HELPER}` helper in {KERNEL_USERLAND_DIR}, found {}: {listed}",
+                "expected exactly one `{HELPER}` helper in {KERNEL_DIR}, found {}: {listed}",
                 helpers.len()
             ));
         }
         let (helper_file, body_start, body_end) = helpers[0];
 
-        let mut sites: Vec<(usize, usize)> = Vec::new();
-        for (file, (_, chars)) in sources.iter().enumerate() {
-            for at in publication_sites(chars) {
-                sites.push((file, at));
-            }
+        let mut state_enums = Vec::with_capacity(sources.len());
+        let mut enum_sites = Vec::new();
+        for (file, (name, chars)) in sources.iter().enumerate() {
+            let bodies = state_enum_bodies(chars, name)?;
+            enum_sites.extend(bodies.iter().map(|&(start, _)| (file, start)));
+            state_enums.push(bodies);
         }
-        if sites.is_empty() {
+        if enum_sites.is_empty() {
             return Err(format!(
-                "expected exactly one `state = {PUBLICATION}` publication site in {KERNEL_USERLAND_DIR}, found 0; the helper no longer publishes, so the guard cannot enforce the drain"
+                "no `enum State` block found in {KERNEL_DIR}; the guard cannot classify the variant declaration and must fail closed"
             ));
         }
-        if sites.len() > 1 {
-            let listed = sites
+        if enum_sites.len() > 1 {
+            let listed = enum_sites
                 .iter()
                 .map(|&(file, at)| where_is(file, at))
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(format!(
-                "expected exactly one `state = {PUBLICATION}` publication site in {KERNEL_USERLAND_DIR}, found {}; every termination path must publish through `{HELPER}`: {listed}",
+                "expected exactly one `enum State` block in {KERNEL_DIR}, found {}: {listed}",
+                enum_sites.len()
+            ));
+        }
+
+        let mut declarations = Vec::new();
+        let mut sites: Vec<(usize, usize, bool)> = Vec::new();
+        for (file, (_, chars)) in sources.iter().enumerate() {
+            let matches = matches_macro_bodies(chars);
+            for mention in exited_mentions(chars, &state_enums[file]) {
+                match mention.kind {
+                    MentionKind::VariantDeclaration => declarations.push((file, mention.at)),
+                    MentionKind::Aliased => {
+                        return Err(format!(
+                            "the `Exited` variant is mentioned through an aliased path ({}::Exited) at {}; an alias of the enum defeats the guard",
+                            mention.qualifier.as_deref().unwrap_or("?"),
+                            where_is(file, mention.at),
+                        ));
+                    }
+                    MentionKind::Bare => {
+                        return Err(format!(
+                            "the `Exited` variant is mentioned bare at {}; the variant may only be mentioned in the publication inside `{HELPER}`",
+                            where_is(file, mention.at),
+                        ));
+                    }
+                    MentionKind::Qualified if !is_read_only(chars, &mention, &matches) => {
+                        sites.push((file, mention.at, is_state_field_assignment(chars, &mention)));
+                    }
+                    MentionKind::Qualified => {}
+                }
+            }
+        }
+        if declarations.len() != 1 {
+            return Err(format!(
+                "expected exactly one declaration of the `Exited` variant, found {}",
+                declarations.len()
+            ));
+        }
+        if sites.is_empty() {
+            return Err(format!(
+                "expected exactly one non-read `{PUBLICATION}` publication candidate in {KERNEL_DIR}, found 0; the helper no longer publishes, so the guard cannot enforce the drain"
+            ));
+        }
+        if sites.len() > 1 {
+            let listed = sites
+                .iter()
+                .map(|&(file, at, _)| where_is(file, at))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "expected exactly one non-read `{PUBLICATION}` publication candidate in {KERNEL_DIR}, found {}; every termination path must publish through `{HELPER}`: {listed}",
                 sites.len()
             ));
         }
-        let (site_file, site_at) = sites[0];
+        let (site_file, site_at, plain_assignment) = sites[0];
         if site_file != helper_file || site_at < body_start || site_at >= body_end {
             return Err(format!(
-                "`state = {PUBLICATION}` at {} is not inside the `{HELPER}` helper (body at {}); every termination path must publish through the helper",
+                "`{PUBLICATION}` publication candidate at {} is not inside the `{HELPER}` helper (body at {}); every termination path must publish through the helper",
                 where_is(site_file, site_at),
                 where_is(helper_file, body_start),
+            ));
+        }
+        if !plain_assignment {
+            return Err(format!(
+                "`{PUBLICATION}` at {} is not a plain `.state` assignment; every termination path must publish through `{HELPER}` without indirection",
+                where_is(site_file, site_at),
             ));
         }
 
@@ -423,6 +725,34 @@ mod tests {
         (name.to_owned(), contents.to_owned())
     }
 
+    const ENUM_STATE: &str = "pub enum State { Running, Exited }\n";
+
+    fn with_state_enum(contents: &str) -> String {
+        format!("{ENUM_STATE}\n{contents}")
+    }
+
+    /// A classifier-level assertion for sources that deliberately have no
+    /// `enum State`: every qualified value must be a read, and no bare or
+    /// aliased spelling may slip through as an apparent success.
+    fn assert_only_reads(source: &str) {
+        let chars = normalize(source).chars().collect::<Vec<_>>();
+        let enums = state_enum_bodies(&chars, "synthetic.rs").expect("synthetic enum scan");
+        let matches = matches_macro_bodies(&chars);
+        for mention in exited_mentions(&chars, &enums) {
+            match mention.kind {
+                MentionKind::VariantDeclaration => {}
+                MentionKind::Qualified => assert!(
+                    is_read_only(&chars, &mention, &matches),
+                    "a read-only source produced a publication candidate at line {}",
+                    line_at(&chars, mention.at)
+                ),
+                MentionKind::Aliased | MentionKind::Bare => {
+                    panic!("a read-only source produced a hard-error mention")
+                }
+            }
+        }
+    }
+
     /// The shape of the real helper, as the invariant expects it.
     const HELPER_OK: &str = "\
 fn publish_exited(s: &mut Scheduler, pid: u32) {
@@ -437,13 +767,13 @@ fn publish_exited(s: &mut Scheduler, pid: u32) {
     #[test]
     fn real_userland_tree_publishes_exited_once_through_the_drained_helper() {
         let root = crate::repo_root();
-        let directory = root.join(KERNEL_USERLAND_DIR);
+        let directory = root.join(KERNEL_DIR);
         let mut paths = Vec::new();
         collect_rust_files(&directory, &mut paths);
         paths.sort();
         assert!(
             !paths.is_empty(),
-            "no .rs files found under {KERNEL_USERLAND_DIR}; the walker or the kernel tree moved"
+            "no .rs files found under {KERNEL_DIR}; the walker or the kernel tree moved"
         );
         let files = paths
             .iter()
@@ -466,7 +796,7 @@ fn publish_exited(s: &mut Scheduler, pid: u32) {
     #[test]
     fn a_second_publication_site_fails() {
         let files = vec![
-            synthetic("sched.rs", HELPER_OK),
+            synthetic("sched.rs", &with_state_enum(HELPER_OK)),
             synthetic(
                 "other.rs",
                 "fn kill_now(pid: u32) {\n    p.state = State::Exited;\n}\n",
@@ -484,7 +814,9 @@ fn publish_exited(s: &mut Scheduler, pid: u32) {
     fn a_publication_site_outside_the_helper_fails() {
         let files = vec![synthetic(
             "sched.rs",
-            "fn publish_exited(s: &mut Scheduler, pid: u32) {\n    mm::teardown_pid(pid);\n}\n\nfn kill_now(p: &mut Process) {\n    p.state = State::Exited;\n}\n",
+            &with_state_enum(
+                "fn publish_exited(s: &mut Scheduler, pid: u32) {\n    mm::teardown_pid(pid);\n}\n\nfn kill_now(p: &mut Process) {\n    p.state = State::Exited;\n}\n",
+            ),
         )];
         let error = check_publication_invariant(&files).expect_err("an outside site must fail");
         assert!(
@@ -498,7 +830,9 @@ fn publish_exited(s: &mut Scheduler, pid: u32) {
     fn an_assignment_before_the_drain_fails() {
         let files = vec![synthetic(
             "sched.rs",
-            "fn publish_exited(s: &mut Scheduler, pid: u32) {\n    if let Some(p) = s.proc_mut(pid) {\n        p.state = State::Exited;\n    }\n    mm::teardown_pid(pid);\n}\n",
+            &with_state_enum(
+                "fn publish_exited(s: &mut Scheduler, pid: u32) {\n    if let Some(p) = s.proc_mut(pid) {\n        p.state = State::Exited;\n    }\n    mm::teardown_pid(pid);\n}\n",
+            ),
         )];
         let error = check_publication_invariant(&files).expect_err("a reordered drain must fail");
         assert!(
@@ -512,7 +846,9 @@ fn publish_exited(s: &mut Scheduler, pid: u32) {
     fn a_helper_without_a_drain_fails() {
         let files = vec![synthetic(
             "sched.rs",
-            "fn publish_exited(s: &mut Scheduler, pid: u32) {\n    if let Some(p) = s.proc_mut(pid) {\n        p.state = State::Exited;\n    }\n}\n",
+            &with_state_enum(
+                "fn publish_exited(s: &mut Scheduler, pid: u32) {\n    if let Some(p) = s.proc_mut(pid) {\n        p.state = State::Exited;\n    }\n}\n",
+            ),
         )];
         let error = check_publication_invariant(&files).expect_err("a missing drain must fail");
         assert!(
@@ -544,13 +880,14 @@ fn decide(p: &Process) -> u32 {
         _ => 0,
     }
 }
+
+fn flagged(p: &Process) -> bool {
+    matches!(p.state, State::Exited)
+}
 ";
-        assert!(
-            publication_sites(&normalize(comparisons).chars().collect::<Vec<_>>()).is_empty(),
-            "a comparison was counted as a publication site"
-        );
+        assert_only_reads(comparisons);
         let files = vec![
-            synthetic("sched.rs", HELPER_OK),
+            synthetic("sched.rs", &with_state_enum(HELPER_OK)),
             synthetic("elsewhere.rs", comparisons),
         ];
         check_publication_invariant(&files).expect("comparisons are not publications");
@@ -576,10 +913,180 @@ fn operators(p: &Process) -> bool {
     matched
 }
 ";
+        assert_only_reads(source);
+        let files = vec![
+            synthetic("sched.rs", &with_state_enum(HELPER_OK)),
+            synthetic("elsewhere.rs", source),
+        ];
+        check_publication_invariant(&files)
+            .expect("comparisons and compound assignments are not publications");
+    }
+
+    #[test]
+    fn a_missing_helper_fails_closed() {
+        let files = vec![synthetic("process.rs", ENUM_STATE)];
+        let error = check_publication_invariant(&files).expect_err("a missing helper must fail");
         assert!(
-            publication_sites(&normalize(source).chars().collect::<Vec<_>>()).is_empty(),
-            "a comparison or compound assignment was counted as a publication site"
+            error.contains("no `publish_exited` helper found") && error.contains(KERNEL_DIR),
+            "wrong diagnosis: {error}"
         );
+    }
+
+    #[test]
+    fn two_helpers_fail_closed() {
+        let files = vec![synthetic(
+            "sched.rs",
+            &with_state_enum(&format!("{HELPER_OK}\n{HELPER_OK}")),
+        )];
+        let error = check_publication_invariant(&files).expect_err("two helpers must fail");
+        assert!(
+            error.contains("expected exactly one `publish_exited` helper")
+                && error.contains("found 2"),
+            "wrong diagnosis: {error}"
+        );
+    }
+
+    #[test]
+    fn a_missing_state_enum_fails_closed() {
+        let files = vec![synthetic("sched.rs", HELPER_OK)];
+        let error = check_publication_invariant(&files).expect_err("a missing enum must fail");
+        assert!(
+            error.contains("no `enum State` block found") && error.contains("fail closed"),
+            "wrong diagnosis: {error}"
+        );
+    }
+
+    #[test]
+    fn two_state_enums_fail_closed() {
+        let files = vec![
+            synthetic("sched.rs", &with_state_enum(HELPER_OK)),
+            synthetic("other.rs", ENUM_STATE),
+        ];
+        let error = check_publication_invariant(&files).expect_err("two enums must fail");
+        assert!(
+            error.contains("expected exactly one `enum State` block") && error.contains("found 2"),
+            "wrong diagnosis: {error}"
+        );
+    }
+
+    #[test]
+    fn the_variant_must_have_exactly_one_declaration() {
+        for (declaration, found) in [
+            ("pub enum State { Running }\n", "found 0"),
+            ("pub enum State { Exited, Exited }\n", "found 2"),
+        ] {
+            let files = vec![synthetic(
+                "sched.rs",
+                &format!("{declaration}\n{HELPER_OK}"),
+            )];
+            let error = check_publication_invariant(&files)
+                .expect_err("the declaration count must be enforced");
+            assert!(
+                error.contains("expected exactly one declaration of the `Exited` variant")
+                    && error.contains(found),
+                "wrong diagnosis: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn aliased_and_bare_mentions_fail_loudly() {
+        for (source, expected) in [
+            (
+                "fn kill_now(p: &mut Process) { p.state = S::Exited; }\n",
+                "aliased path (S::Exited)",
+            ),
+            (
+                "fn kill_now(p: &mut Process) { p.state = Exited; }\n",
+                "mentioned bare",
+            ),
+        ] {
+            let files = vec![
+                synthetic("sched.rs", &with_state_enum(HELPER_OK)),
+                synthetic("other.rs", source),
+            ];
+            let error = check_publication_invariant(&files).expect_err("the spelling must fail");
+            assert!(error.contains(expected), "wrong diagnosis: {error}");
+        }
+    }
+
+    #[test]
+    fn every_qualified_indirection_is_a_publication_candidate() {
+        for source in [
+            "fn bypass(p: &mut Process) { let dead = State::Exited; p.state = dead; }\n",
+            "const DEAD: State = State::Exited;\n",
+            "fn bypass(p: &mut Process) { core::mem::replace(&mut p.state, State::Exited); }\n",
+            "fn bypass(p: &mut Process) { core::ptr::write(&mut p.state, State::Exited); }\n",
+            "fn bypass(p: &mut Process) { p.status = State::Exited; }\n",
+        ] {
+            let files = vec![
+                synthetic("sched.rs", &with_state_enum(HELPER_OK)),
+                synthetic("other.rs", source),
+            ];
+            let error = check_publication_invariant(&files)
+                .expect_err("a second non-read value mention must fail");
+            assert!(
+                error.contains("found 2") && error.contains(HELPER),
+                "wrong diagnosis for {source}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_only_candidate_must_be_a_plain_state_assignment() {
+        let helper = "fn publish_exited(s: &mut Scheduler, pid: u32) {\n    mm::teardown_pid(pid);\n    let dead = State::Exited;\n}\n";
+        let files = vec![synthetic("sched.rs", &with_state_enum(helper))];
+        let error = check_publication_invariant(&files).expect_err("indirection must fail");
+        assert!(
+            error.contains("not a plain `.state` assignment") && error.contains(HELPER),
+            "wrong diagnosis: {error}"
+        );
+    }
+
+    #[test]
+    fn literals_cannot_unbalance_a_matches_macro() {
+        let source = r#"fn probe(p: &Process) -> bool {
+    let text = ") (";
+    let _ = text;
+    matches!((p.state, ')'), (State::Exited, ')'))
+}
+"#;
+        assert_only_reads(source);
+        let chars = normalize("(").chars().collect::<Vec<_>>();
+        assert_eq!(matching_delimiter(&chars, 0, '(', ')'), None);
+    }
+
+    #[test]
+    fn the_real_surface_registry_wires_the_generation_cap() {
+        let path = crate::repo_root().join("kernel/src/userland/gfx_surface.rs");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        let chars = normalize(&text).chars().collect::<Vec<_>>();
+        for (function, expected) in [
+            (
+                "retire",
+                "entry.generation=entry.generation.saturating_add(1)",
+            ),
+            (
+                "sys_create",
+                "!entry.used&&surface_handle_generation_is_usable(entry.generation)",
+            ),
+        ] {
+            let at = find_sub(&chars, 0, &format!("fn {function}"))
+                .unwrap_or_else(|| panic!("{function} disappeared from gfx_surface.rs"));
+            let open =
+                body_opening_brace(&chars, at).unwrap_or_else(|| panic!("{function} has no body"));
+            let close = matching_brace(&chars, open)
+                .unwrap_or_else(|| panic!("{function} has an unbalanced body"));
+            let compact = chars[open + 1..close]
+                .iter()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>();
+            assert!(
+                compact.contains(expected),
+                "{function} no longer contains `{expected}`"
+            );
+        }
     }
 
     /// A `{ … }` const expression inside a parameter's type must not be
@@ -589,7 +1096,9 @@ fn operators(p: &Process) -> bool {
     fn a_braced_parameter_type_does_not_confuse_the_helper_body() {
         let files = vec![synthetic(
             "sched.rs",
-            "fn publish_exited(s: &mut Scheduler, table: [u8; { 4 }], pid: u32) {\n    mm::teardown_pid(pid);\n    if let Some(p) = s.proc_mut(pid) {\n        p.state = State::Exited;\n    }\n}\n",
+            &with_state_enum(
+                "fn publish_exited(s: &mut Scheduler, table: [u8; { 4 }], pid: u32) {\n    mm::teardown_pid(pid);\n    if let Some(p) = s.proc_mut(pid) {\n        p.state = State::Exited;\n    }\n}\n",
+            ),
         )];
         check_publication_invariant(&files)
             .expect("the body brace is found past the braced parameter");

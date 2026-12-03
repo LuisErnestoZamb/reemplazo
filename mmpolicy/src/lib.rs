@@ -95,8 +95,10 @@ pub const MAX_SURFACE_MAPPING_BYTES: u64 = MAX_SURFACE_PAGES_PER_MAPPING as u64 
 
 /// The two-bit shared-surface handle tag in bits 30..=31.
 ///
-/// This is disjoint from the volume-fd tag (`0x4000_0000`) and the socket tag
-/// (`0x8000_0000`). Bits 32..=63 hold the generation.
+/// Volume-fd and socket handles carry only one of those bits and therefore
+/// fail this full-tag check. The reverse is not true: a surface handle carries
+/// both bits, so fs/net rely on their bounded table lookups for rejection.
+/// Bits 32..=63 store the generation; usable generations leave bit 63 clear.
 pub const SURFACE_HANDLE_TAG: u64 = 0xC000_0000;
 
 /// The slot-index field of a shared-surface handle, in bits 0..=29.

@@ -978,11 +978,14 @@ fn anonymous_drain_skips_surface_vmas() {
 
 #[test]
 fn handle_constants_have_the_documented_bit_layout() {
+    // This is an ABI pin, not behavioural coverage: it would still pass if the
+    // encode/decode functions were broken or deleted. The tests below exercise
+    // that behaviour; this test only prevents silent constant drift.
     assert_eq!(SURFACE_HANDLE_TAG, 0xC000_0000);
     assert_eq!(SURFACE_HANDLE_INDEX_MASK, 0x3FFF_FFFF);
     assert_eq!(MAX_SURFACE_HANDLE_GENERATION, 0x7FFF_FFFF);
-    // The tag and the index field partition the low word; the generation
-    // occupies the whole high word.
+    // The tag and the index field partition the low word. The high word stores
+    // the generation, whose usable values leave its top bit clear.
     assert_eq!(SURFACE_HANDLE_TAG & SURFACE_HANDLE_INDEX_MASK, 0);
     assert_eq!(SURFACE_HANDLE_TAG | SURFACE_HANDLE_INDEX_MASK, 0xFFFF_FFFF);
     assert_eq!(SURFACE_HANDLE_TAG >> 32, 0);
@@ -1030,13 +1033,11 @@ fn every_usable_handle_is_a_positive_i64() {
                 handle > 0,
                 "handle {handle:#x} for ({index:#x}, {generation:#x}) is not positive"
             );
-            // The non-vacuous form of the range bound: the raw bits stay
-            // inside the positive `i64` range (the sign bit is clear).
-            assert!((handle as u64) <= i64::MAX as u64);
         }
     }
-    // The largest usable encoding exactly fills the positive range: no
-    // usable handle can ever collide with an errno by sign.
+    // The largest usable encoding exactly fills the positive range. This
+    // boundary, rather than another `handle > 0` restatement, is the
+    // load-bearing proof that no usable handle collides with an errno by sign.
     assert_eq!(
         surface_handle_encode(
             SURFACE_HANDLE_INDEX_MASK as usize,
@@ -1124,11 +1125,11 @@ fn an_exhausted_generation_is_permanently_unpublishable() {
 }
 
 #[test]
-fn surface_tag_is_disjoint_from_the_volume_and_socket_tags() {
-    // The three handle spaces must stay disjoint (kernel/src/userland/fs.rs
-    // bit 30, kernel/src/userland/net.rs bit 31): the surface tag holds both
-    // bits, so a single-bit foreign tag can never full-match it and a handle
-    // cannot be smuggled across the three spaces.
+fn foreign_single_bit_tags_do_not_decode_as_surface_handles() {
+    // This rejection is deliberately one-directional. The surface tag holds
+    // both bit 30 (the volume-fd tag) and bit 31 (the socket tag), so a surface
+    // handle also satisfies the broad fs/socket tag tests. Cross-subsystem
+    // safety rests on fs/net's bounded table lookups, not on tag disjointness.
     const VOLUME_FD_TAG: u64 = 0x4000_0000;
     const SOCKET_TAG: u64 = 0x8000_0000;
     assert_eq!(SURFACE_HANDLE_TAG & VOLUME_FD_TAG, VOLUME_FD_TAG);

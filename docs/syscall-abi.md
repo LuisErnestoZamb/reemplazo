@@ -118,8 +118,9 @@ numbers. "Failure" lists the errno values the handler can actually return.
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
-the slot index in bits 0–29 (`0x3FFF_FFFF`), and the slot generation in bits
-32–63. The generation is capped at `0x7FFF_FFFF`: after 2³¹ unmap/create
+the slot index in bits 0–29 (`0x3FFF_FFFF`), and the usable slot generation
+in bits 32–62 (bit 63 stays clear). The generation is capped at
+`0x7FFF_FFFF`: after 2³¹ unmap/create
 cycles on one slot, `gfx_surface_unmap` retires it permanently —
 `gfx_surface_create` returns `ENOMEM` rather than ever re-encoding that slot,
 so a generation can never wrap onto a handle from an earlier slot lifetime.
@@ -189,8 +190,11 @@ the table above records.
   holds at most four surfaces and 4096
   frames. These caps are independent of ALLOC_P0's 64-page anonymous budget,
   although every mapped surface consumes one of the same 16 VMA slots.
-  Handles are tagged `0xC000_0000 | (generation << 32) | index`, disjoint from
-  volume and socket handles, and a live handle owned by another pid is `EPERM`.
+  Handles are tagged `0xC000_0000 | (generation << 32) | index`. The tag check
+  is one-directional: volume and socket handles cannot decode as surfaces, but
+  a surface handle also satisfies the broad fs/socket tag tests, so fs/net's
+  bounded table lookups provide the reverse rejection. A live handle owned by
+  another pid is `EPERM`.
   `gfx_surface_map` chooses a monotonically advancing VA above the anonymous
   window and below the stack; an unmapped VA is never re-issued. Ring 3 writes
   pixels with ordinary stores. `gfx_surface_read` samples the backing physical
