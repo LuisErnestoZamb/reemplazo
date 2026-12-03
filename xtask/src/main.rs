@@ -51,6 +51,7 @@ mod mocks;
 mod production;
 mod qemu;
 mod stdhello_test;
+mod userland_guard;
 mod wmtest;
 
 use build::{build_kernel, build_user, check, iso, iso_inner};
@@ -939,7 +940,16 @@ fn smoke_user(root: &Path) -> bool {
     if !iso_inner(root, false, true, false, false) {
         return false;
     }
-    boot_assert(root, "smoke-user", &markers, SMOKE_TIMEOUT, &[], &[], true)
+    boot_assert(
+        root,
+        "smoke-user",
+        &markers,
+        &[],
+        SMOKE_TIMEOUT,
+        &[],
+        &[],
+        true,
+    )
 }
 
 fn smoke(root: &Path) -> bool {
@@ -981,7 +991,16 @@ fn smoke(root: &Path) -> bool {
     if !iso(root) {
         return false;
     }
-    boot_assert(root, "smoke", &markers, SMOKE_TIMEOUT, &[], &[], true)
+    boot_assert(
+        root,
+        "smoke",
+        &markers,
+        &["gfx: ring-3 compositor"],
+        SMOKE_TIMEOUT,
+        &[],
+        &[],
+        true,
+    )
 }
 
 /// Installer milestones 1 + FS1 + FS2 + **I1** + **I2** (`BLK_OK`,
@@ -1078,6 +1097,7 @@ fn smoke_install(root: &Path) -> bool {
             "GIT_PUSH_OK",
             "NETINST_OK",
         ],
+        &[],
         INSTALL_TIMEOUT,
         &disks,
         &ahci_disks,
@@ -2017,10 +2037,12 @@ fn wait_for_file_markers(path: &Path, markers: &[&str], deadline: Instant) -> bo
 /// `echo <last marker>` through QEMU's HMP monitor and require that
 /// exact line — the keyboard milestone's end-to-end proof. The
 /// keyboard phase has its own [`KEYBOARD_PHASE_TIMEOUT`] budget.
+#[allow(clippy::too_many_arguments)]
 fn boot_assert(
     root: &Path,
     label: &str,
     markers: &[&str],
+    forbidden: &[&str],
     timeout: Duration,
     disks: &[&Path],
     ahci_disks: &[&Path],
@@ -2036,7 +2058,9 @@ fn boot_assert(
     ) else {
         return false;
     };
-    drive_vm(root, label, markers, timeout, keyboard, invocation)
+    drive_vm_with_forbidden(
+        root, label, markers, forbidden, timeout, keyboard, invocation,
+    )
 }
 
 /// I1b **disk-boot phase**: boot the installed `disk` alone (no ISO) and
@@ -2065,12 +2089,30 @@ fn boot_assert_disk(
 }
 
 /// Spawn `invocation`, drain its serial output, and require `markers` in
-/// order (plus the optional keyboard phase). The body shared by the ISO
-/// and disk-boot asserts.
+/// order (plus the optional keyboard phase). This compatibility wrapper keeps
+/// `smoke-git` and the disk-boot lane on the original no-forbidden-output API.
 fn drive_vm(
     root: &Path,
     label: &str,
     markers: &[&str],
+    timeout: Duration,
+    keyboard: bool,
+    invocation: Invocation,
+) -> bool {
+    drive_vm_with_forbidden(root, label, markers, &[], timeout, keyboard, invocation)
+}
+
+/// `drive_vm` with a forbidden-substring check over every collected line.
+/// Draining stops once the final marker arrives, so a forbidden line printed
+/// only after that marker is not covered. The plain lane's compositor install,
+/// if it regressed, would happen during boot — long before `KEYBOARD_OK` — so
+/// the check covers the neutrality case it exists for without claiming total
+/// post-marker coverage.
+fn drive_vm_with_forbidden(
+    root: &Path,
+    label: &str,
+    markers: &[&str],
+    forbidden: &[&str],
     timeout: Duration,
     keyboard: bool,
     (prog, args, container, mut mock): Invocation,
@@ -2156,19 +2198,32 @@ fn drive_vm(
         );
     }
 
-    let passed = next_marker == markers.len();
+    let forbidden_hit = collected.iter().find_map(|line| {
+        forbidden
+            .iter()
+            .copied()
+            .find(|needle| line.contains(*needle))
+            .map(|needle| (needle, line))
+    });
+    let markers_passed = next_marker == markers.len();
+    let passed = markers_passed && forbidden_hit.is_none();
     stop_vm(&mut child, container.as_deref(), &mut mock);
 
+    if let Some((needle, line)) = forbidden_hit {
+        eprintln!("{label}: FAIL — forbidden output {needle:?} in serial line {line:?}");
+    }
     if passed {
         println!("{label}: PASS — kernel reached {}", markers.join(" + "));
     } else {
-        let missing = markers[next_marker..].join(" + ");
-        let budget = if keyboard && next_marker == markers.len() - 1 {
-            format!("within {KEYBOARD_PHASE_TIMEOUT:?} of SHELL_OK")
-        } else {
-            format!("within {timeout:?}")
-        };
-        eprintln!("{label}: FAIL — missing {missing} {budget}");
+        if !markers_passed {
+            let missing = markers[next_marker..].join(" + ");
+            let budget = if keyboard && next_marker == markers.len() - 1 {
+                format!("within {KEYBOARD_PHASE_TIMEOUT:?} of SHELL_OK")
+            } else {
+                format!("within {timeout:?}")
+            };
+            eprintln!("{label}: FAIL — missing {missing} {budget}");
+        }
         for line in &collected {
             eprintln!("{label}| {line}");
         }

@@ -477,12 +477,29 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         keyboard::init();
         mouse::init();
         match gfx::wm::boot_proof() {
-            Ok(stats) => serial_println!(
-                "wm: returned ({:?}), queued drops={}, packet drops={}",
-                stats.reason,
-                stats.queued_drops,
-                stats.mouse_packet_drops
-            ),
+            Ok(stats) => {
+                serial_println!(
+                    "wm: returned ({:?}), queued drops={}, packet drops={}",
+                    stats.reason,
+                    stats.queued_drops,
+                    stats.mouse_packet_drops
+                );
+                // A successful WM proof leaves the compositor installed. Reusing
+                // it here performs no compositor mutation or framebuffer write;
+                // any other outcome is a one-shot-state invariant violation.
+                match crate::userland::load::install_user_compositor() {
+                    outcome @ crate::userland::load::UserCompositorInstall::AlreadyInstalled => {
+                        crate::userland::load::report_user_compositor(outcome);
+                    }
+                    other => {
+                        serial_println!(
+                            "FATAL: gfx: ring-3 compositor was not already installed after the wm proof: {:?}",
+                            other
+                        );
+                        halt();
+                    }
+                }
+            }
             Err(error) => serial_println!("wm: proof refused/failed: {:?}", error),
         }
         // A bounded proof returns to the ordinary interactive idle state.
