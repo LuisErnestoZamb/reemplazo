@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Reject post-x86-64-v1 instructions in llvm-objdump Intel disassembly."""
+"""Reject post-x86-64-v1 instructions and target features, fail closed."""
 
 import re
 import sys
 from collections import Counter
+from pathlib import Path
 
 # SSE4.1, SSE4.2, SSE4a, and POPCNT. SSE2's pcmpgt/pcmpeq/pinsrw are
 # deliberately not matched by broad pcmp*/pinsr* patterns.
@@ -29,57 +30,178 @@ SSE3_SSSE3 = {
     "pmulhrsw", "pshufb", "psignb", "psignd", "psignw",
 }
 
-INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+([a-z][a-z0-9.]*)\b", re.IGNORECASE)
+# Copied from FORBIDDEN_OTHER in xtask/src/stdhello_test.rs, which is the
+# repository's source of truth for this post-v1 mnemonic set. Keep the two
+# lists in sync when that file changes.
+FORBIDDEN_OTHER = {
+    "adcx", "adox", "aesdec", "aesdeclast", "aesenc", "aesenclast", "aesimc",
+    "aeskeygenassist", "andn", "bextr", "blsi", "blsmsk", "blsr", "bzhi",
+    "cldemote", "clflushopt", "clwb", "gf2p8affineqb", "gf2p8mulb", "hreset",
+    "lzcnt", "movbe", "mulx", "pclmulqdq", "pconfig", "pdep", "pext", "rdpid",
+    "rdrand", "rdseed", "rorx", "sarx", "serialize", "sha1msg1", "sha1msg2",
+    "sha1nexte", "sha1rnds4", "sha256msg1", "sha256msg2", "sha256rnds2", "shlx",
+    "shrx", "tzcnt", "waitpkg", "xacquire", "xrelease", "xsavec", "xsaveopt",
+    "xsaves",
+}
+
+# F3 0F BC / F3 0F BD are BSF/BSR with a redundant REP prefix on a processor
+# without BMI1/LZCNT. LLVM emits that encoding for cttz/ctlz without those
+# features; disassemblers label it tzcnt/lzcnt. The mandatory cfg gate below makes
+# accepting these aliases sound: BMI/LZCNT (and every other post-v1 feature)
+# must be absent. See README.md's D3b ISA-alias evidence.
+REP_BSF_BSR_ALIASES = {"tzcnt", "lzcnt"}
+
+# Accept only the features printed for this exact x86-64-v1 target. An allowlist
+# fails closed on a newly introduced post-v1 feature name instead of depending
+# on an inevitably incomplete denylist. The pinned target currently prints
+# fxsr, sse, sse2, and x87; mmx is also baseline if a toolchain exposes it.
+BASELINE_TARGET_FEATURES = {"fxsr", "mmx", "sse", "sse2", "x87"}
+
+INSTRUCTION_LINE = re.compile(r"^\s*[0-9a-f]+:\s*(.*)$", re.IGNORECASE)
+TARGET_FEATURE = re.compile(r'^\s*target_feature="([a-z0-9_.-]+)"\s*$')
 OPMASK = re.compile(
     r"^k(?:add|and|andn|mov|not|or|ortest|shiftl|shiftr|test|unpck|xnor|xor)[bwdq]$"
 )
-PREFIXES = {"bnd", "data16", "lock", "notrack", "rep", "repe", "repne", "repnz", "repz"}
+PREFIXES = {
+    "addr32", "addr64", "bnd", "cs", "data16", "ds", "es", "fs", "gs", "lock",
+    "notrack", "rep", "repe", "repne", "repnz", "repz", "ss",
+}
+
+
+def instruction_mnemonic(line):
+    """Read one llvm-objdump line, with or without raw instruction bytes."""
+    match = INSTRUCTION_LINE.match(line)
+    if not match:
+        return None
+    rest = match.group(1).lstrip()
+    while rest:
+        token = rest.split(None, 1)[0]
+        if len(token) <= 2 and all(char in "0123456789abcdefABCDEF" for char in token):
+            rest = rest[len(token):].lstrip()
+            continue
+        break
+    if not rest:
+        return None
+    token = rest.split(None, 1)[0]
+    if not token[0].isascii() or not token[0].isalpha():
+        return None
+    while token.lower() in PREFIXES:
+        rest = rest[len(token):].lstrip()
+        if not rest:
+            return None
+        token = rest.split(None, 1)[0]
+        if not token[0].isascii() or not token[0].isalpha():
+            return None
+    return token.lower()
+
+
+def mnemonic_candidates(mnemonic):
+    """Include objdump's operand-size forms (for example tzcntl -> tzcnt)."""
+    candidates = [mnemonic]
+    if len(mnemonic) > 2:
+        for suffix in "lwqb":
+            if mnemonic.endswith(suffix):
+                candidates.append(mnemonic[:-1])
+    return candidates
+
+
+def forbidden_category(mnemonic):
+    candidates = mnemonic_candidates(mnemonic)
+    for candidate in candidates:
+        if (candidate.startswith("v") and candidate not in {"verr", "verw"}) or OPMASK.match(candidate):
+            return "AVX/AVX512"
+        if candidate in SSE4_POPCNT:
+            return "SSE4/POPCNT"
+        if candidate in SSE3_SSSE3:
+            return "SSE3/SSSE3"
+    if any(candidate in REP_BSF_BSR_ALIASES for candidate in candidates):
+        return None
+    if any(candidate in FORBIDDEN_OTHER for candidate in candidates):
+        return "BMI/other"
+    return None
+
+
+def read_disassembly(path):
+    counts = Counter()
+    locations = {}
+    with Path(path).open(encoding="utf-8") as disassembly:
+        for line_number, line in enumerate(disassembly, 1):
+            mnemonic = instruction_mnemonic(line)
+            if mnemonic is None:
+                continue
+            counts[mnemonic] += 1
+            locations.setdefault(mnemonic, line_number)
+    return counts, locations
+
+
+def read_target_cfg(path):
+    with Path(path).open(encoding="utf-8") as cfg:
+        lines = list(cfg)
+    if not any(line.strip() == 'target_arch="x86_64"' for line in lines):
+        raise ValueError("missing target_arch=\"x86_64\" (not this target's rustc --print cfg output)")
+
+    features = {}
+    for line_number, line in enumerate(lines, 1):
+        match = TARGET_FEATURE.match(line)
+        if match:
+            features.setdefault(match.group(1), line_number)
+        elif "target_feature" in line:
+            raise ValueError(f"malformed target_feature at cfg line {line_number}")
+    if not features:
+        raise ValueError("no target_feature entries (not this target's rustc --print cfg output)")
+    forbidden = {name: line for name, line in features.items() if name not in BASELINE_TARGET_FEATURES}
+    return features, forbidden
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print(f"usage: {sys.argv[0]} <llvm-objdump-disassembly>", file=sys.stderr)
+    if len(sys.argv) != 3:
+        print(f"usage: {sys.argv[0]} <llvm-objdump-disassembly> <rustc-print-cfg>", file=sys.stderr)
         return 2
 
-    counts = Counter()
-    locations = {}
-    with open(sys.argv[1], encoding="utf-8") as disassembly:
-        for line_number, line in enumerate(disassembly, 1):
-            match = INSTRUCTION.match(line)
-            if not match:
-                continue
-            mnemonic = match.group(2).lower()
-            if mnemonic in PREFIXES:
-                remainder = line[match.end():].lstrip()
-                following = re.match(r"([a-z][a-z0-9.]*)\b", remainder, re.IGNORECASE)
-                if following:
-                    mnemonic = following.group(1).lower()
-            counts[mnemonic] += 1
-            locations.setdefault(mnemonic, line_number)
+    try:
+        counts, locations = read_disassembly(sys.argv[1])
+    except (OSError, UnicodeError) as error:
+        print(f"ISA_SCAN_FAIL cannot read disassembly: {error}", file=sys.stderr)
+        return 1
+    try:
+        features, forbidden_features = read_target_cfg(sys.argv[2])
+    except (OSError, UnicodeError, ValueError) as error:
+        print(f"ISA_SCAN_FAIL invalid target cfg: {error}", file=sys.stderr)
+        return 1
 
     forbidden = {}
+    alias_count = 0
     for mnemonic in counts:
-        if (mnemonic.startswith("v") and mnemonic not in {"verr", "verw"}) or OPMASK.match(mnemonic):
-            forbidden[mnemonic] = "AVX/AVX512"
-        elif mnemonic in SSE4_POPCNT:
-            forbidden[mnemonic] = "SSE4/POPCNT"
-        elif mnemonic in SSE3_SSSE3:
-            forbidden[mnemonic] = "SSE3/SSSE3"
+        category = forbidden_category(mnemonic)
+        if category is not None:
+            forbidden[mnemonic] = category
+        if any(candidate in REP_BSF_BSR_ALIASES for candidate in mnemonic_candidates(mnemonic)):
+            alias_count += counts[mnemonic]
 
-    if forbidden:
-        for mnemonic, category in sorted(forbidden.items()):
-            print(
-                f"FORBIDDEN {category}: {mnemonic} "
-                f"(count={counts[mnemonic]}, first disassembly line={locations[mnemonic]})",
-                file=sys.stderr,
-            )
-        print(f"ISA_SCAN_FAIL forbidden_mnemonics={len(forbidden)}", file=sys.stderr)
+    for mnemonic, category in sorted(forbidden.items()):
+        print(
+            f"FORBIDDEN {category}: {mnemonic} "
+            f"(count={counts[mnemonic]}, first disassembly line={locations[mnemonic]})",
+            file=sys.stderr,
+        )
+    for feature, line_number in sorted(forbidden_features.items()):
+        print(f"FORBIDDEN target_feature: {feature} (cfg line={line_number})", file=sys.stderr)
+
+    instruction_count = sum(counts.values())
+    if forbidden or forbidden_features or instruction_count == 0:
+        print(
+            f"ISA_SCAN_FAIL forbidden_mnemonics={len(forbidden)} "
+            f"forbidden_target_features={len(forbidden_features)} instructions={instruction_count}",
+            file=sys.stderr,
+        )
         return 1
 
     print(
         "ISA_SCAN_OK "
-        f"instructions={sum(counts.values())} unique_mnemonics={len(counts)} "
-        "sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0"
+        f"instructions={instruction_count} unique_mnemonics={len(counts)} "
+        "sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0 forbidden_other=0 "
+        f"rep_bsf_bsr_aliases={alias_count} forbidden_target_features=0 "
+        f"cfg_target_features={len(features)}"
     )
     return 0
 
