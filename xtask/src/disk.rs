@@ -153,7 +153,23 @@ const _: () = assert!(FAT_CLUSTERS + 2 <= FAT_SECTORS * (SECTOR_SIZE as u32 / 2)
 /// Cluster `/README.TXT` starts in (first data cluster).
 const README_CLUSTER: u32 = 2;
 
-pub(crate) fn write_fat16_image(path: &Path, files: &[(&str, &[u8])]) -> std::io::Result<()> {
+/// Create a 64 MiB raw FAT16 volume (superfloppy layout: no partition
+/// table, the whole disk is the volume) holding `files`.
+///
+/// `source_mark` decides whether the installer's source magic
+/// ([`DISK_MAGIC`] + its checksum at [`DISK_MAGIC_OFFSET`]) is written
+/// into the boot sector's bootstrap area. **Only a marked volume runs
+/// the installer's proofs** (`ata::probe` filters on it), so the SSH
+/// lane's volumes are built **unmarked**: they carry the key files, not
+/// an installer source, and marking them would make both of the lane's
+/// VMs run the git checkout/store/push proofs — two 1.8 MB pushes
+/// against one serial mock. The BPB at 11..62 and `55 AA` at 510 are
+/// spec-shaped either way, so the volume mounts without the marker.
+pub(crate) fn write_fat16_image(
+    path: &Path,
+    files: &[(&str, &[u8])],
+    source_mark: bool,
+) -> std::io::Result<()> {
     use std::io::ErrorKind;
     if files.len() > FAT_ROOT_ENTRIES as usize {
         return Err(std::io::Error::new(
@@ -187,8 +203,10 @@ pub(crate) fn write_fat16_image(path: &Path, files: &[(&str, &[u8])]) -> std::io
     boot[39..43].copy_from_slice(&0x2026_1121u32.to_le_bytes()); // volume id
     boot[43..54].copy_from_slice(b"REEMPLAZO  ");
     boot[54..62].copy_from_slice(b"FAT16   ");
-    boot[DISK_MAGIC_OFFSET..DISK_MAGIC_OFFSET + DISK_MAGIC.len()].copy_from_slice(DISK_MAGIC);
-    boot[DISK_MAGIC_OFFSET + DISK_MAGIC.len()] = magic_checksum();
+    if source_mark {
+        boot[DISK_MAGIC_OFFSET..DISK_MAGIC_OFFSET + DISK_MAGIC.len()].copy_from_slice(DISK_MAGIC);
+        boot[DISK_MAGIC_OFFSET + DISK_MAGIC.len()] = magic_checksum();
+    }
     boot[510] = 0x55; // signature: the last thing `mount` checks
     boot[511] = 0xAA;
     f.write_all(&boot)?;
@@ -1105,6 +1123,63 @@ mod tests {
         let end = DISK_MAGIC_OFFSET + DISK_MAGIC.len();
         assert_eq!(&data[DISK_MAGIC_OFFSET..end], DISK_MAGIC);
         assert_eq!(data[end], magic_checksum());
+        assert_eq!(&data[0..11], b"\xEB<\x90MSDOS5.0");
+        assert_eq!(data[510], 0x55);
+        assert_eq!(data[511], 0xAA);
+    }
+
+    /// The SSH lane's volumes are **ordinary** volumes: no source magic,
+    /// but still a spec-shaped FAT16 volume that mounts and serves its
+    /// files. The kernel reads the sshd/probe key files from such a
+    /// volume (a real MacBook's boot disk has no marker either), and the
+    /// absence of the magic is what keeps the installer proofs — and
+    /// their two 1.8 MB pushes — out of the SSH lane.
+    #[test]
+    fn an_unmarked_fat16_volume_mounts_and_carries_no_source_magic() {
+        let path = std::env::temp_dir().join(format!(
+            "reemplazo-unmarked-{:016x}.img",
+            checkout_hash(&repo_root())
+        ));
+        write_fat16_image(&path, &[("README.TXT", README_CONTENT)], false)
+            .expect("unmarked image written");
+        let data = std::fs::read(&path).expect("unmarked image readable");
+        assert_eq!(data.len() as u64, DISK_IMAGE_BYTES);
+
+        struct Slice<'a>(&'a [u8]);
+        impl fat::BlockDevice for Slice<'_> {
+            fn size_bytes(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), fat::Error> {
+                if !offset.is_multiple_of(512) || buf.is_empty() || !buf.len().is_multiple_of(512) {
+                    return Err(fat::Error::OutOfRange);
+                }
+                let end = offset
+                    .checked_add(buf.len() as u64)
+                    .ok_or(fat::Error::OutOfRange)?;
+                if end > self.0.len() as u64 {
+                    return Err(fat::Error::OutOfRange);
+                }
+                let start = offset as usize;
+                buf.copy_from_slice(&self.0[start..start + buf.len()]);
+                Ok(())
+            }
+        }
+
+        // The volume still mounts: the BPB and the signature are
+        // spec-shaped without the marker.
+        let dev = Slice(&data);
+        let fs = fat::Fat16::mount(&dev).expect("unmarked image mounts as FAT16");
+        let mut buf = [0u8; 64];
+        let n = fs.read_file("/README.TXT", &mut buf).expect("README.TXT");
+        assert_eq!(&buf[..n], README_CONTENT);
+
+        // …and it carries **no** source magic: `ata::probe` filters on
+        // it, so its absence is what keeps the installer proofs out.
+        let end = DISK_MAGIC_OFFSET + DISK_MAGIC.len();
+        assert_ne!(&data[DISK_MAGIC_OFFSET..end], DISK_MAGIC);
+        assert_ne!(data[end], magic_checksum());
+        // The spec-shaped parts are untouched.
         assert_eq!(&data[0..11], b"\xEB<\x90MSDOS5.0");
         assert_eq!(data[510], 0x55);
         assert_eq!(data[511], 0xAA);

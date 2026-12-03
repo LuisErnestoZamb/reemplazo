@@ -1178,6 +1178,7 @@ fn smoke_ssh(root: &Path) -> bool {
             ("HOST.BIN", &server_seed[..]),
             ("AUTH.KEY", &authorized[..]),
         ],
+        false,
     )
     .and_then(|()| {
         write_fat16_image(
@@ -1186,6 +1187,7 @@ fn smoke_ssh(root: &Path) -> bool {
                 ("README.TXT", README_CONTENT),
                 ("CLIENT.BIN", &client_seed[..]),
             ],
+            false,
         )
     });
     // The seeds only ever needed to exist in those two images.
