@@ -273,12 +273,39 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // and the diskless `smoke` are completely neutral. The keys live on
     // the **IDE** volume (`smoke-ssh` attaches no AHCI disk), so this
     // read stays on the IDE driver.
+    //
+    // The read must **not** depend on the installer's source magic: the
+    // SSH lane's volumes are ordinary volumes (a real MacBook's boot
+    // disk has no marker either), and marking them would make the
+    // kernel run the installer's git checkout/store/push proofs on both
+    // of the lane's VMs — two 1.8 MB pushes against one serial mock.
+    // So: the magic-filtered probe first (the install lane's source
+    // disk holds no key files, hence silence), then the IDE units
+    // without the filter. `ata::list` prints nothing.
     let mut sshd_config = None;
     let mut probe_seed = None;
-    if let Some(drive) = ide_drive.as_ref() {
-        sshd_config = crate::keyfile::server_config(drive);
-        if sshd_config.is_none() {
-            probe_seed = crate::keyfile::client_seed(drive);
+    if !production {
+        if let Some(drive) = ide_drive.as_ref() {
+            sshd_config = crate::keyfile::server_config(drive);
+            if sshd_config.is_none() {
+                probe_seed = crate::keyfile::client_seed(drive);
+            }
+        }
+        // The SSH lane's volumes are **ordinary** volumes: they carry the
+        // key files, not the installer's source magic, so the key read
+        // must not depend on `ata::probe`'s magic filter. Scan the IDE
+        // units without the filter (the install lane's volumes hold no
+        // key files, so that scan is silent there).
+        if sshd_config.is_none() && probe_seed.is_none() {
+            for drive in crate::ata::list().into_iter().flatten() {
+                sshd_config = crate::keyfile::server_config(&drive);
+                if sshd_config.is_none() {
+                    probe_seed = crate::keyfile::client_seed(&drive);
+                }
+                if sshd_config.is_some() || probe_seed.is_some() {
+                    break;
+                }
+            }
         }
     }
     let source_disk = ide_drive
