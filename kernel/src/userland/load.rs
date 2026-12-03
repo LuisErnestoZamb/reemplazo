@@ -9,6 +9,7 @@
 
 use super::elf::{self, ElfError, ElfImage, PF_W, Segment};
 use super::module;
+use crate::gfx::compositor::CompositorError;
 use crate::memory::{self, Frame, USER_END, USER_STACK_SIZE, UserMapError, UserPageTable};
 
 /// Why loading failed. Fatal in the boot proof; returned to the future
@@ -174,6 +175,50 @@ pub(crate) fn load(raw: &[u8]) -> Result<LoadedProcess, LoadError> {
     })
 }
 
+enum UserCompositorInstall {
+    Installed,
+    AlreadyInstalled,
+    Refused(CompositorError),
+}
+
+/// Install the optional window service before the ELF is loaded. An existing
+/// compositor is reused silently: a second install would refuse the one-shot
+/// back buffer even though the service is already available.
+fn install_user_compositor() -> UserCompositorInstall {
+    if crate::gfx::with_compositor(|_| ()).is_some() {
+        return UserCompositorInstall::AlreadyInstalled;
+    }
+    match crate::gfx::install_compositor() {
+        Ok(()) => UserCompositorInstall::Installed,
+        Err(CompositorError::BackBufferUnavailable) => {
+            // The check above proved no compositor exists, and this synchronous
+            // boot path cannot install one between the check and this refusal.
+            // A taken back buffer without an owner is therefore an invariant
+            // violation, not an optional service being absent.
+            serial_println!(
+                "FATAL: gfx: ring-3 compositor inconsistent: BackBufferUnavailable without an installed compositor"
+            );
+            crate::halt();
+        }
+        Err(error) => UserCompositorInstall::Refused(error),
+    }
+}
+
+/// Report after the ELF proof so the successful-install diagnostic is ordered
+/// between `ELF_OK` and `USER_RUN_OK`. Ordinary refusals stay non-fatal: the
+/// existing window syscalls answer `ENOSYS` while no compositor is installed.
+fn report_user_compositor(install: UserCompositorInstall) {
+    match install {
+        UserCompositorInstall::Installed => {
+            serial_println!("gfx: ring-3 compositor installed");
+        }
+        UserCompositorInstall::AlreadyInstalled => {}
+        UserCompositorInstall::Refused(error) => {
+            serial_println!("gfx: ring-3 compositor unavailable: {:?}", error);
+        }
+    }
+}
+
 /// Boot proof: silent without a `hello` module (diskless/installed boots
 /// keep their marker chains), prints `ELF_OK` only when the image parsed and
 /// every user page/stack mapping was verified. The PCB's static kernel stack
@@ -186,6 +231,7 @@ pub(crate) fn boot_proof() {
         crate::logdisk::log(0xE1, b"no user module");
         return;
     };
+    let compositor_install = install_user_compositor();
     match load(raw) {
         Ok(process) => {
             serial_println!(
@@ -195,6 +241,7 @@ pub(crate) fn boot_proof() {
                 raw.len()
             );
             serial_println!("ELF_OK"); // machine-checked by `cargo xtask smoke`
+            report_user_compositor(compositor_install);
             crate::rtc::trace(0xA3); // ELF parsed+mapped
             crate::logdisk::log(0xA3, b"ELF mapped");
             let cr3 = process.space.root.start_phys();
@@ -236,6 +283,7 @@ pub(crate) fn boot_proof() {
             unsafe { crate::userland::sched::enter_user(frame, cr3, kstack, resume) };
         }
         Err(e) => {
+            report_user_compositor(compositor_install);
             serial_println!("FATAL: elf: {:?}", e);
             crate::logdisk::log(0xE2, b"ELF load failed");
             crate::halt();

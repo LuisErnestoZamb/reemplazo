@@ -909,6 +909,7 @@ fn smoke_user(root: &Path) -> bool {
         "INT_OK",
         "SHELL_OK",
         "ELF_OK",
+        "gfx: ring-3 compositor installed",
         "USER_RUN_OK",
         "SYSCALL_OK",
         // Hito 3: the user process proves the VGA service round-trip and
