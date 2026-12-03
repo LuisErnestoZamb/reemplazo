@@ -426,11 +426,15 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
 /// helper, so the drain of the dying process's mappings can never be skipped:
 /// `mm::teardown_pid` runs first, then the tombstone is published. The
 /// tombstone is what `sched::process_is_live` observes and therefore what the
-/// surface registry's lazy prune keys on. Unknown and never-mapped pids are
-/// safe: the drain returns early and an unknown pid has no PCB to publish.
+/// surface registry's lazy prune keys on. The drain is unconditional and
+/// idempotent, so an unmapped or out-of-range pid is safe. The PCB table is
+/// dense: only an allocated slot may be tombstoned, while an unused slot stays
+/// free even when its index names a valid pid.
 fn publish_exited(s: &mut Scheduler, pid: u32) {
     mm::teardown_pid(pid);
-    if let Some(p) = s.proc_mut(pid) {
+    if let Some(p) = s.proc_mut(pid)
+        && p.is_allocated()
+    {
         p.state = State::Exited;
     }
 }
