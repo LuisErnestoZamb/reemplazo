@@ -1112,3 +1112,70 @@ and the fallback actually taken are all recorded in the milestone report.
 All three were **retried on the same model** (the rule), and the two
 MiniMax/GLM retries are in flight. Kimi recovered and is serving the **UAL-6
 fixes review** and the **G1 review** now.
+
+---
+
+## D-32 — OpenRouter is the fleet's **backup provider**, under a minimum-budget whitelist
+
+**Decided by the operator on 2026-12-04** ("backup the fleet" + minimum
+budget: free and cheap only), extending **D-30/D-31** with **provider**
+diversity.
+
+### Why
+
+Every routing decision so far assumed a single provider (`nvidia`). The
+failures recorded in D-30/D-31 were **provider saturation** (HTTP 429s,
+`max_wait_ms` stalls, streams ending early) — the fleet stalled because there
+was one road. OpenRouter hosts the **same** models the roster uses (Nemotron
+Ultra/Lightning/Super-VL, MiniMax-M3.1-Flash, Mistral Large 4) with **visible
+pricing** and free (`:free`) tiers, so it is a natural fallback that changes
+no roster role.
+
+### The decision
+
+1. **The roster does not change.** The *model fleet* section of `AGENTS.md`
+   stays binding: NVIDIA routes are primary for every role.
+2. **OpenRouter is a fallback only** — used when the NVIDIA route for a role
+   actually failed (the D-31 failure classes) or the operator asks for it —
+   and only within a **minimum-budget whitelist**: `:free` routes first, paid
+   routes with **output ≤ $0.50 / 1M tokens**.
+3. **Whitelisted routes** (role → route → in→out $/M):
+   - orchestrator → `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free`
+     (0; paid alternative 0.50→2.15)
+   - smoke/CI log triage → `openrouter/nvidia/nemotron-3.5-lightning:free`
+     (0; paid 0.06→0.16)
+   - visual QA → `openrouter/nvidia/nemotron-3.5-super-vl:free`
+     (0; paid 0.15→0.47)
+   - research/audits/docs/second review →
+     `openrouter/minimax/minimax-m3.1-flash` (0.075→0.30)
+   - triage alternates → `openrouter/deepseek/deepseek-v4.1-flash-1017`
+     (→0.20), `openrouter/openai/gpt-oss-120b` (→0.187),
+     `openrouter/qwen/qwen3.8-flash` (→0.47), and the free Google open models
+     `openrouter/google/gemma-4-26b-a4b-it:free` and
+     `openrouter/google/gemma-4-31b-it:free`, with paid backups
+     `gemma-4-26b-a4b-it` (→0.30) and `gemma-4-31b-it` (→0.40) — added on the
+     operator's question the same day; both paid versions fit the whitelist,
+     so they need no exception
+   - safety-gate backup → `openrouter/meta-llama/llama-guard-4-12b`
+     (0.18→0.18, a purpose-built guard; paid — never a free route for a gate)
+4. **Budget exceptions — binding fleet roles only, recorded here:** brief
+   critic → `openrouter/mistralai/mistral-large-4-0` (→2.10, the same model
+   the roster uses; report-only, so output volume is tiny); code author →
+   `openrouter/z-ai/glm-5.3-flashx` (→1.25, same family), only when both GLM
+   and Laguna on NVIDIA are unavailable.
+5. **Forbidden by budget:** Kimi via OpenRouter
+   (`openrouter/moonshotai/kimi-k3`, →16.00 output) and all Claude / GPT /
+   Gemini premium models.
+6. **`:free` caveat:** free routes are rate-limited and queued — acceptable
+   for triage, visual QA and light orchestration, never the only path when a
+   gate's timing depends on it. The hard gates themselves (`cargo xtask
+   check`, the smoke lanes) are deterministic and model-independent.
+7. **Prerequisite:** the OpenRouter credential must be configured
+   (`OPENROUTER_API_KEY` / provider settings). A missing credential is
+   reported **by name** under D-31's reporting rule and never retried
+   silently.
+
+**What it changes in the repository:** the `model-fleet` skill gains a
+*Level 2 — OpenRouter fallback* section carrying this whitelist, and its
+review-chain text is synchronized with D-31. The `AGENTS.md` roster is
+untouched.
