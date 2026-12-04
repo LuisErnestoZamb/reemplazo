@@ -1450,6 +1450,32 @@ mod mm_source {
             );
         }
 
+        // F3-6: pin the precedence, not just the presence. The capacity
+        // check's `?` must precede the allocator call, so an allocation that
+        // fails both checks reports TableLimit. The reordering mutation
+        // (allocator first, capacity second) preserves every marker above and
+        // used to survive the whole suite.
+        let position = |needle: &str, what: &str| {
+            allocate_body
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("{KERNEL_MM}: allocate_table lost {what}"))
+        };
+        let slot_line = position(".get_mut(self.table_count)", "the slot lookup");
+        let limit_line = position(
+            ".ok_or(PrepareError::TableLimit)?;",
+            "the TableLimit marker",
+        );
+        let alloc_line = position(
+            "memory::alloc_zeroed().ok_or(PrepareError::NoFrames)?;",
+            "the NoFrames marker",
+        );
+        assert!(
+            slot_line < limit_line && limit_line < alloc_line,
+            "{KERNEL_MM}: allocate_table must check the inventory slot before the allocator \
+             (slot line {slot_line}, TableLimit line {limit_line}, NoFrames line {alloc_line})"
+        );
+
         // Pin the behaviour as well as the names: both causes map to ENOMEM on
         // the anonymous mmap path and on the surface preparation path. Bodies
         // are inspected line by line rather than through a joined projection.

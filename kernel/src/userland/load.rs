@@ -7,6 +7,8 @@
 //! with `Yield`/`Exit`. This file never loads CR3, touches the GDT or arms a
 //! tick — those are owned by `m-privilege` / `m-scheduler`.
 
+use core::cell::UnsafeCell;
+
 use super::elf::{self, ElfError, ElfImage, PF_W, Segment};
 use super::module;
 use crate::gfx::compositor::CompositorError;
@@ -23,6 +25,9 @@ pub(crate) enum LoadError {
     MissingMapping(u64),
     /// A `PT_LOAD` range would overlap the reserved user stack.
     StackOverlap,
+    /// A previous load was never released or destroyed. Never overwritten:
+    /// the scratch is single-slot and the second caller is refused.
+    ScratchBusy,
 }
 
 /// A validated, mapped user process. Frames stay allocated until
@@ -41,6 +46,129 @@ impl LoadedProcess {
     /// loaded in CR3; switch back to the kernel map first.
     pub(crate) fn destroy(self) {
         memory::free_user_page_table(&self.space);
+    }
+}
+
+/// Static scratch for one in-flight user-image load. `load`'s heavy state —
+/// the parsed `ElfImage` (672 B), the whole `UserPageTable` (~1.6 KiB) and
+/// the `LoadedProcess` the spawn syscall used to materialise in its own
+/// frame — made the `NR_SPAWN` path the deepest per-PID kernel-stack user
+/// (measured 9,096 B of the 16 KiB stack before this scratch existed). The
+/// scratch keeps that state off the per-PID stack entirely, under the same
+/// discipline as mm's `MM_SCRATCH`: one boot core, IF=0 (vector 0x80 is an
+/// interrupt gate and the boot path never enables interrupts), no caller
+/// yields or enables interrupts while the scratch is occupied, and at most
+/// one load is in flight — `load` refuses a second one instead of
+/// overwriting (`LoadError::ScratchBusy`).
+struct LoadedScratch {
+    /// `EMPTY` (inert, frees nothing) while the scratch is free;
+    /// [`memory::init_user_page_table`] brings it to life in place.
+    process: LoadedProcess,
+    occupied: bool,
+}
+
+struct LoadedScratchCell(UnsafeCell<LoadedScratch>);
+
+// SAFETY: every access is inside `load`/`with_loaded` on the single boot core
+// with IF=0. The boot proof and the spawn syscall are the only users; neither
+// enables interrupts, yields or starts a second load while the scratch is
+// occupied, and no reference escapes the owning scope.
+unsafe impl Sync for LoadedScratchCell {}
+
+static LOADED: LoadedScratchCell = LoadedScratchCell(UnsafeCell::new(LoadedScratch {
+    process: LoadedProcess {
+        space: memory::UserPageTable::EMPTY,
+        entry: 0,
+        user_stack_top: 0,
+    },
+    occupied: false,
+}));
+
+impl LoadedScratch {
+    fn process_mut(&mut self) -> &mut LoadedProcess {
+        &mut self.process
+    }
+}
+
+/// Parse + map the captured ELF into the shared load scratch. The caller then
+/// reads the loaded process through [`with_loaded`] and finishes it with
+/// [`release_loaded`] (success — the child's frames stay allocated by design,
+/// exactly like the old by-value handle) or [`destroy_loaded`] (failure —
+/// every page-table and data frame is returned). Fail-closed: an occupied
+/// scratch is `ScratchBusy`, never a silent overwrite, and a failed load
+/// leaves the scratch empty.
+pub(crate) fn load(raw: &[u8]) -> Result<(), LoadError> {
+    // SAFETY: single boot core with IF=0 (the int-0x80 gate or the boot path);
+    // the borrow stays inside this function and no second load can run.
+    let scratch = unsafe { &mut *LOADED.0.get() };
+    if scratch.occupied {
+        return Err(LoadError::ScratchBusy);
+    }
+    let image = elf::parse(raw).map_err(LoadError::BadElf)?;
+    let space = &mut scratch.process.space;
+    if !memory::init_user_page_table(space) {
+        return Err(LoadError::NoFrames);
+    }
+    for seg in image.segments() {
+        if let Err(e) = map_segment(space, &image, seg) {
+            memory::free_user_page_table(space);
+            return Err(e);
+        }
+    }
+    let user_stack_top = match map_user_stack(space) {
+        Ok(v) => v,
+        Err(e) => {
+            memory::free_user_page_table(space);
+            return Err(e);
+        }
+    };
+    scratch.process.entry = image.entry;
+    scratch.process.user_stack_top = user_stack_top;
+    scratch.occupied = true;
+    Ok(())
+}
+
+/// Run `f` with the loaded process while the scratch is occupied. `None`
+/// before a successful `load` or after it was released or destroyed.
+pub(crate) fn with_loaded<R>(f: impl FnOnce(&mut LoadedProcess) -> R) -> Option<R> {
+    // SAFETY: single boot core with IF=0; the process reference stays inside
+    // the closure's scope and the caller holds the occupied invariant.
+    if !unsafe { &mut *LOADED.0.get() }.occupied {
+        return None;
+    }
+    let result = f(unsafe { &mut *LOADED.0.get() }.process_mut());
+    Some(result)
+}
+
+/// Give the loaded process up without freeing anything (the success path: the
+/// child's frames stay allocated and the PCB owns its CR3, mirroring the old
+/// by-value handle silently going out of scope).
+pub(crate) fn release_loaded() {
+    // SAFETY: single boot core with IF=0; the borrow stays inside this
+    // function and the scratch has no other user.
+    let scratch = unsafe { &mut *LOADED.0.get() };
+    scratch.process = LoadedProcess {
+        space: memory::UserPageTable::EMPTY,
+        entry: 0,
+        user_stack_top: 0,
+    };
+    scratch.occupied = false;
+}
+
+/// Tear the loaded process down and free every frame it owns (the failure
+/// path that used to destroy the by-value handle).
+pub(crate) fn destroy_loaded() {
+    // SAFETY: single boot core with IF=0; the borrow stays inside this
+    // function and the scratch has no other user.
+    let scratch = unsafe { &mut *LOADED.0.get() };
+    if scratch.occupied {
+        memory::free_user_page_table(&scratch.process.space);
+        scratch.process = LoadedProcess {
+            space: memory::UserPageTable::EMPTY,
+            entry: 0,
+            user_stack_top: 0,
+        };
+        scratch.occupied = false;
     }
 }
 
@@ -150,31 +278,6 @@ fn map_user_stack(space: &mut UserPageTable) -> Result<u64, LoadError> {
     Ok(top)
 }
 
-/// Parse + map the captured `hello` ELF. The returned process owns its
-/// frames; nothing here changes CR3 or enables interrupts.
-pub(crate) fn load(raw: &[u8]) -> Result<LoadedProcess, LoadError> {
-    let image = elf::parse(raw).map_err(LoadError::BadElf)?;
-    let mut space = memory::create_user_page_table().ok_or(LoadError::NoFrames)?;
-    for seg in image.segments() {
-        if let Err(e) = map_segment(&mut space, &image, seg) {
-            memory::free_user_page_table(&space);
-            return Err(e);
-        }
-    }
-    let user_stack_top = match map_user_stack(&mut space) {
-        Ok(v) => v,
-        Err(e) => {
-            memory::free_user_page_table(&space);
-            return Err(e);
-        }
-    };
-    Ok(LoadedProcess {
-        space,
-        entry: image.entry,
-        user_stack_top,
-    })
-}
-
 #[derive(Debug)]
 pub(crate) enum UserCompositorInstall {
     Installed,
@@ -237,27 +340,37 @@ pub(crate) fn boot_proof() {
     };
     let compositor_install = install_user_compositor();
     match load(raw) {
-        Ok(process) => {
-            serial_println!(
-                "elf: entry={:#x} user_stack={:#x} bytes={}",
-                process.entry,
-                process.user_stack_top,
-                raw.len()
-            );
-            serial_println!("ELF_OK"); // machine-checked by `cargo xtask smoke`
-            report_user_compositor(compositor_install);
-            crate::rtc::trace(0xA3); // ELF parsed+mapped
-            crate::logdisk::log(0xA3, b"ELF mapped");
-            let cr3 = process.space.root.start_phys();
-            let entry = process.entry;
-            let ustack = process.user_stack_top;
-            let pid = match crate::userland::sched::spawn_with_stack(entry, cr3, ustack) {
-                Some(pid) => pid,
-                None => {
-                    serial_println!("FATAL: elf: no PCB for the hello process");
-                    crate::halt();
-                }
+        Ok(()) => {
+            // The scratch is single-slot and the boot proof runs before any
+            // spawn syscall exists, so the with_loaded arm below cannot see
+            // an empty slot; the `None` fallback still fails closed.
+            let Some(spawned) = with_loaded(|process| {
+                serial_println!(
+                    "elf: entry={:#x} user_stack={:#x} bytes={}",
+                    process.entry,
+                    process.user_stack_top,
+                    raw.len()
+                );
+                serial_println!("ELF_OK"); // machine-checked by `cargo xtask smoke`
+                report_user_compositor(compositor_install);
+                crate::rtc::trace(0xA3); // ELF parsed+mapped
+                crate::logdisk::log(0xA3, b"ELF mapped");
+                let cr3 = process.space.root.start_phys();
+                let entry = process.entry;
+                let ustack = process.user_stack_top;
+                crate::userland::sched::spawn_with_stack(entry, cr3, ustack)
+                    .map(|pid| (pid, cr3, entry))
+            }) else {
+                serial_println!("FATAL: elf: load scratch empty at boot proof");
+                crate::halt();
             };
+            let Some((pid, cr3, entry)) = spawned else {
+                serial_println!("FATAL: elf: no PCB for the hello process");
+                crate::halt();
+            };
+            // The PCB owns the child's frames now (cr3 is live); the scratch
+            // handle is dead weight, so release it without freeing anything.
+            release_loaded();
             let kstack = match crate::userland::sched::stack_top_for_pid(pid) {
                 Some(top) => top,
                 None => {

@@ -261,55 +261,172 @@ fn table_frame_bound_covers_unaligned_window_and_surface_and_fails_beyond_it() {
 }
 
 #[test]
-fn worst_kernel_path_stack_budget_sums_real_call_chains() {
-    // Conservative source-level accounting composes every real call chain; it
-    // is not a maximum over unrelated per-function sums. `Frame` is a u64
-    // newtype without a niche, so these host mirrors have exactly the kernel
-    // arrays' element sizes. The release-frame measurements for elf::parse and
-    // the syscall entry are explicit terms rather than hidden in a percentage.
+fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
+    // Every reachable per-PID chain is enumerated and summed along its call
+    // path — the review fix of D1b's fix was exactly this enumeration: the
+    // NR_SPAWN loader chain (`dispatch_spawn → load::load → elf::parse`) had
+    // never been counted and measured 8,760 B = 53.47 % of the 16 KiB stack
+    // (9,096 B = 55.52 % once the entry term regrew at 8d9ba23). Design A
+    // moved the loader's heavy state into `load`'s static scratch
+    // (`LOADED`), so the chain now measures 3,176 B and the true worst
+    // enumerated chain is the mmap/reset one at 4,632 B measured.
+    //
+    // Method: the release binary's disassembly, frame = prologue pushes +
+    // `subq $N, %rsp`. Reproduce with:
+    //   cargo build -p kernel --release --target x86_64-unknown-none
+    //   objdump -d --demangle target/x86_64-unknown-none/release/kernel
+    // and read each function's prologue. These are static release-frame
+    // bounds, not runtime watermarks; the constants are transcribed from that
+    // listing (a change to any of them fails the asserts below and forces the
+    // re-derivation), and the structural pins further down make the scratch
+    // moves themselves mutation-detectable without objdump.
     const VMA_BYTES: usize = size_of::<VmaSet>();
     const FRAMES_BYTES: usize = size_of::<Option<u64>>() * MAX_PAGES_PER_MAPPING;
     const PTES_BYTES: usize = size_of::<u64>() * MAX_PAGES_PER_MAPPING;
     const RELEASES_BYTES: usize = size_of::<Option<(u64, u64, u64)>>() * MAX_PAGES_PER_MAPPING;
-    const INITIALIZE_BYTES: usize = VMA_BYTES;
+
+    // --- measured release frames -------------------------------------------
     const ELF_PARSE_BYTES: usize = 792;
+    const INITIALIZE_BYTES: usize = 2_744;
     const DISPATCH_INNER_BYTES: usize = 440;
     const SYSCALL_HOOK_BYTES: usize = 40;
     const INTERRUPT_DISPATCH_BYTES: usize = 168;
     const CPU_AND_ISR_ENTRY_BYTES: usize = 184;
-    const SYSCALL_ENTRY_BYTES: usize = DISPATCH_INNER_BYTES
-        + SYSCALL_HOOK_BYTES
-        + INTERRUPT_DISPATCH_BYTES
-        + CPU_AND_ISR_ENTRY_BYTES;
+    const DISPATCH_SPAWN_BYTES: usize = 72;
+    const LOAD_BYTES: usize = 1_480;
+    const SYS_MMAP_BYTES: usize = 264;
+    const DISPATCH_GFX_SURFACE_BYTES: usize = 168;
+    const SYS_MUNMAP_BYTES: usize = 3_240;
+    const TEARDOWN_PID_BYTES: usize = 3_176;
+    const SCHED_SCHEDULE_BYTES: usize = 88;
+    const SCHED_EXIT_CURRENT_BYTES: usize = 184;
+    const SCHED_FAULT_PROOF_RESUME_BYTES: usize = 72;
+    const SCHED_FIRST_FRAME_BYTES: usize = 88;
+    const SCHED_RESET_BYTES: usize = 744;
+    const SPAWN_TERMINATE_BYTES: usize = 40;
+    const FAULT_HOOK_BYTES: usize = 88;
 
-    // sys_mmap's arrays and map_surface's dry-run snapshot are static scratch
-    // under IF=0. Each path still publishes one VmaSet by value. initialize
-    // deliberately retains its own stack VmaSet: publishing it only after
-    // complete validation is what preserves no-partial-state-on-failure.
-    const MMAP_LOCAL_BYTES: usize = VMA_BYTES;
-    const SURFACE_MAP_LOCAL_BYTES: usize = VMA_BYTES;
-    const MUNMAP_LOCAL_BYTES: usize = VMA_BYTES + RELEASES_BYTES;
-    const TEARDOWN_LOCAL_BYTES: usize = VMA_BYTES + RELEASES_BYTES;
-    const MMAP_CHAIN_BYTES: usize =
-        MMAP_LOCAL_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES + SYSCALL_ENTRY_BYTES;
-    const SURFACE_CHAIN_BYTES: usize =
-        SURFACE_MAP_LOCAL_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES + SYSCALL_ENTRY_BYTES;
-    const MUNMAP_CHAIN_BYTES: usize = MUNMAP_LOCAL_BYTES + SYSCALL_ENTRY_BYTES;
-    const TEARDOWN_CHAIN_BYTES: usize = TEARDOWN_LOCAL_BYTES + SYSCALL_ENTRY_BYTES;
-    const WORST_MAP_CHAIN_BYTES: usize = if MMAP_CHAIN_BYTES > SURFACE_CHAIN_BYTES {
-        MMAP_CHAIN_BYTES
+    // --- entry terms ---------------------------------------------------------
+    // Syscall: isr_common + interrupt_dispatch + syscall_hook + dispatch_inner.
+    // IRQ (timer/#PF): isr_common + interrupt_dispatch. Exit path: the hook
+    // reaches exit_current without dispatch_inner.
+    const SYSCALL_ENTRY_BYTES: usize = CPU_AND_ISR_ENTRY_BYTES
+        + INTERRUPT_DISPATCH_BYTES
+        + SYSCALL_HOOK_BYTES
+        + DISPATCH_INNER_BYTES;
+    const IRQ_ENTRY_BYTES: usize = CPU_AND_ISR_ENTRY_BYTES + INTERRUPT_DISPATCH_BYTES;
+    const EXIT_ENTRY_BYTES: usize =
+        CPU_AND_ISR_ENTRY_BYTES + INTERRUPT_DISPATCH_BYTES + SYSCALL_HOOK_BYTES;
+
+    // F3-3: the 184 B CPU+isr term already counts one return address (the
+    // ISR's call into interrupt_dispatch); every further call level adds
+    // another 8 B. isr_common also aligns rsp with `andq $-16` after its
+    // pushes: the slack is 0 today (176 B of pushes, 16 KiB
+    // `#[repr(align(16))]` stacks), and the ≤ 15 B worst case is charged here
+    // so the bound survives a layout change.
+    const RETURN_ADDR_PER_CALL: usize = 8;
+    const ENTRY_ALIGN_SLACK: usize = 15;
+    const STOP_THRESHOLD_BYTES: usize = 30 * KERNEL_STACK_BYTES / 100;
+
+    // Each row: frame sum + 8 B per call level beyond the one already inside
+    // the entry term + the alignment slack. Every row therefore upper-bounds
+    // the measured chain it names (the old model under-counted the mmap row by
+    // 480 B because it charged a source-level VmaSet for initialize instead of
+    // the measured 2,744 B frame).
+    const SYSCALL_ENTRY_EXTRA_RAS: usize = 2;
+    const IRQ_ENTRY_EXTRA_RAS: usize = 1;
+    const EXIT_ENTRY_EXTRA_RAS: usize = 1;
+    const fn row(frames: usize, extra_ras: usize) -> usize {
+        frames + RETURN_ADDR_PER_CALL * extra_ras + ENTRY_ALIGN_SLACK
+    }
+
+    // 1. NR_SPAWN: the loader chain. 2 + 3 call levels beyond the entry's own.
+    const SPAWN_CHAIN_FRAMES: usize =
+        SYSCALL_ENTRY_BYTES + DISPATCH_SPAWN_BYTES + LOAD_BYTES + ELF_PARSE_BYTES;
+    const SPAWN_CHAIN_BYTES: usize = row(SPAWN_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
+    // 2. NR_MMAP: dispatch_inner → sys_mmap → initialize → elf::parse.
+    const MMAP_CHAIN_FRAMES: usize =
+        SYSCALL_ENTRY_BYTES + SYS_MMAP_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+    const MMAP_CHAIN_BYTES: usize = row(MMAP_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
+    // 3. gfx_surface map: dispatch_gfx_surface → map_surface (inlined) →
+    //    initialize → elf::parse.
+    const SURFACE_CHAIN_FRAMES: usize =
+        SYSCALL_ENTRY_BYTES + DISPATCH_GFX_SURFACE_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+    const SURFACE_CHAIN_BYTES: usize = row(SURFACE_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
+    // 4. NR_MUNMAP: sys_munmap alone (its releases array is still on-stack).
+    const MUNMAP_CHAIN_FRAMES: usize = SYSCALL_ENTRY_BYTES + SYS_MUNMAP_BYTES;
+    const MUNMAP_CHAIN_BYTES: usize = row(MUNMAP_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 1);
+    // 5. teardown_pid's three real entries (the old single row charged
+    //    dispatch_inner's 440 B for every entry — a +256 B over-count).
+    const TEARDOWN_EXIT_FRAMES: usize =
+        EXIT_ENTRY_BYTES + SCHED_EXIT_CURRENT_BYTES + TEARDOWN_PID_BYTES;
+    const TEARDOWN_EXIT_CHAIN_BYTES: usize = row(TEARDOWN_EXIT_FRAMES, EXIT_ENTRY_EXTRA_RAS + 2);
+    const TEARDOWN_FAULT_FRAMES: usize = IRQ_ENTRY_BYTES + FAULT_HOOK_BYTES + TEARDOWN_PID_BYTES;
+    const TEARDOWN_FAULT_CHAIN_BYTES: usize = row(TEARDOWN_FAULT_FRAMES, IRQ_ENTRY_EXTRA_RAS + 1);
+    const TEARDOWN_KILL_FRAMES: usize =
+        SYSCALL_ENTRY_BYTES + DISPATCH_SPAWN_BYTES + SPAWN_TERMINATE_BYTES + TEARDOWN_PID_BYTES;
+    const TEARDOWN_KILL_CHAIN_BYTES: usize = row(TEARDOWN_KILL_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
+    const TEARDOWN_CHAIN_BYTES: usize = if TEARDOWN_EXIT_CHAIN_BYTES > TEARDOWN_FAULT_CHAIN_BYTES {
+        TEARDOWN_EXIT_CHAIN_BYTES
     } else {
-        SURFACE_CHAIN_BYTES
+        TEARDOWN_FAULT_CHAIN_BYTES
     };
-    const WORST_RELEASE_CHAIN_BYTES: usize = if MUNMAP_CHAIN_BYTES > TEARDOWN_CHAIN_BYTES {
-        MUNMAP_CHAIN_BYTES
-    } else {
+    const TEARDOWN_WORST_CHAIN_BYTES: usize = if TEARDOWN_CHAIN_BYTES > TEARDOWN_KILL_CHAIN_BYTES {
         TEARDOWN_CHAIN_BYTES
-    };
-    const WORST_PATH_BYTES: usize = if WORST_MAP_CHAIN_BYTES > WORST_RELEASE_CHAIN_BYTES {
-        WORST_MAP_CHAIN_BYTES
     } else {
-        WORST_RELEASE_CHAIN_BYTES
+        TEARDOWN_KILL_CHAIN_BYTES
+    };
+    // 6. The scheduler paths that re-initialize a process's mm through
+    //    publish_process (initialize + elf::parse live at the leaf).
+    const SCHEDULE_CHAIN_FRAMES: usize =
+        SYSCALL_ENTRY_BYTES + SCHED_SCHEDULE_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+    const SCHEDULE_CHAIN_BYTES: usize = row(SCHEDULE_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
+    const EXIT_INIT_FRAMES: usize =
+        EXIT_ENTRY_BYTES + SCHED_EXIT_CURRENT_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+    const EXIT_INIT_CHAIN_BYTES: usize = row(EXIT_INIT_FRAMES, EXIT_ENTRY_EXTRA_RAS + 2);
+    const FAULT_RESUME_CHAIN_FRAMES: usize =
+        IRQ_ENTRY_BYTES + SCHED_FAULT_PROOF_RESUME_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+    const FAULT_RESUME_CHAIN_BYTES: usize = row(FAULT_RESUME_CHAIN_FRAMES, IRQ_ENTRY_EXTRA_RAS + 2);
+    // first_frame's fault-proof entries; its boot entry runs on the 128 KiB
+    // boot stack, not a per-PID stack.
+    const FIRST_FRAME_CHAIN_FRAMES: usize =
+        IRQ_ENTRY_BYTES + SCHED_FIRST_FRAME_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+    const FIRST_FRAME_CHAIN_BYTES: usize = row(FIRST_FRAME_CHAIN_FRAMES, IRQ_ENTRY_EXTRA_RAS + 2);
+    // reset's callers are boot-time; the IRQ entry is the conservative stand-in.
+    const RESET_CHAIN_FRAMES: usize =
+        IRQ_ENTRY_BYTES + SCHED_RESET_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+    const RESET_CHAIN_BYTES: usize = row(RESET_CHAIN_FRAMES, IRQ_ENTRY_EXTRA_RAS + 2);
+
+    const WORST_PATH_BYTES: usize = {
+        let mut worst = MMAP_CHAIN_BYTES;
+        if SPAWN_CHAIN_BYTES > worst {
+            worst = SPAWN_CHAIN_BYTES;
+        }
+        if SURFACE_CHAIN_BYTES > worst {
+            worst = SURFACE_CHAIN_BYTES;
+        }
+        if MUNMAP_CHAIN_BYTES > worst {
+            worst = MUNMAP_CHAIN_BYTES;
+        }
+        if TEARDOWN_WORST_CHAIN_BYTES > worst {
+            worst = TEARDOWN_WORST_CHAIN_BYTES;
+        }
+        if SCHEDULE_CHAIN_BYTES > worst {
+            worst = SCHEDULE_CHAIN_BYTES;
+        }
+        if EXIT_INIT_CHAIN_BYTES > worst {
+            worst = EXIT_INIT_CHAIN_BYTES;
+        }
+        if FAULT_RESUME_CHAIN_BYTES > worst {
+            worst = FAULT_RESUME_CHAIN_BYTES;
+        }
+        if FIRST_FRAME_CHAIN_BYTES > worst {
+            worst = FIRST_FRAME_CHAIN_BYTES;
+        }
+        if RESET_CHAIN_BYTES > worst {
+            worst = RESET_CHAIN_BYTES;
+        }
+        worst
     };
 
     assert_eq!(size_of::<mmpolicy::Region>(), 32);
@@ -317,12 +434,47 @@ fn worst_kernel_path_stack_budget_sums_real_call_chains() {
     assert_eq!(VMA_BYTES, 1264);
     const { assert!(VMA_BYTES <= 8 * 1024) };
 
-    // These are size checks even though the mmap arrays are now static: moving
-    // either array back into sys_mmap must not silently invalidate the chain
-    // accounting. The source assertions below make that structural mutation
-    // fail here rather than relying on an optional objdump installation.
+    // Size checks for the arrays that remain on the stack (munmap's releases).
     assert_eq!(FRAMES_BYTES, 1536);
     assert_eq!(PTES_BYTES, 768);
+    assert_eq!(RELEASES_BYTES, 3072);
+
+    // --- structural pins: the heavy load state stays in static scratch ------
+    let kernel_load = include_str!("../../kernel/src/userland/load.rs");
+    for required in [
+        "struct LoadedScratch",
+        "process: LoadedProcess",
+        "occupied: bool",
+        "static LOADED: LoadedScratchCell",
+        "memory::init_user_page_table(space)",
+        "LoadError::ScratchBusy",
+    ] {
+        assert!(
+            kernel_load.contains(required),
+            "kernel load scratch declaration is missing: {required}"
+        );
+    }
+    for forbidden in [
+        "Ok(p) => p",
+        "proc.destroy()",
+        "let mut space = memory::create_user_page_table()",
+    ] {
+        assert!(
+            !kernel_load.contains(forbidden),
+            "large loader state returned to the kernel stack: {forbidden}"
+        );
+    }
+    let kernel_spawn = include_str!("../../kernel/src/userland/spawn.rs");
+    for forbidden in [
+        "let proc = match super::load::load(raw)",
+        "Ok(p) => p",
+        "proc.destroy()",
+    ] {
+        assert!(
+            !kernel_spawn.contains(forbidden),
+            "the spawn syscall materialised LoadedProcess on the per-PID stack: {forbidden}"
+        );
+    }
     let kernel_mm = include_str!("../../kernel/src/userland/mm.rs");
     for required in [
         "static MM_SCRATCH: MmScratchCell",
@@ -345,25 +497,124 @@ fn worst_kernel_path_stack_budget_sums_real_call_chains() {
             "large mm scratch returned to the kernel stack: {forbidden}"
         );
     }
+    let kernel_memory = include_str!("../../kernel/src/memory.rs");
+    assert!(
+        kernel_memory.contains("pub fn init_user_page_table(out: &mut UserPageTable) -> bool"),
+        "the user page table must be built in place (no 1.6 KiB sret on the loader's stack)"
+    );
+    assert!(
+        !kernel_memory.contains("pub fn create_user_page_table() -> Option<UserPageTable>"),
+        "the by-value user page table constructor is back (1.6 KiB sret on the loader's stack)"
+    );
 
+    // --- enumeration pins ----------------------------------------------------
+    // Every per-PID chain above reaches its leaf through one of these call
+    // sites. A new call site is a new chain: the counts below fail until the
+    // chain is enumerated, measured and added as a row.
+    let count = |hay: &str, needle: &str| hay.matches(needle).count();
+    assert_eq!(
+        count(kernel_load, "elf::parse("),
+        1,
+        "a new elf::parse call site in load.rs is an unenumerated per-PID chain"
+    );
+    assert_eq!(
+        count(kernel_mm, "elf::parse("),
+        1,
+        "a new elf::parse call site in mm.rs is an unenumerated per-PID chain"
+    );
+    assert_eq!(
+        count(kernel_mm, ".initialize("),
+        3,
+        "publish_process, sys_mmap and map_surface are the only initialize callers; \
+         a new one is an unenumerated per-PID chain"
+    );
+    let kernel_sched = include_str!("../../kernel/src/userland/sched.rs");
+    assert_eq!(
+        count(kernel_sched, "publish_process("),
+        1,
+        "a new publish_process caller re-initializes a per-PID mm: enumerate its chain"
+    );
+    assert_eq!(
+        count(kernel_sched, "teardown_pid("),
+        1,
+        "a new teardown_pid caller is an unenumerated per-PID chain"
+    );
+    assert_eq!(
+        count(kernel_spawn, "super::load::load(raw)"),
+        1,
+        "a new loader call from the spawn path is an unenumerated per-PID chain"
+    );
+    assert_eq!(
+        count(kernel_load, "match load(raw)"),
+        1,
+        "a new loader call from the boot proof is an unenumerated chain"
+    );
+    let kernel_syscall = include_str!("../../kernel/src/userland/syscall.rs");
+    assert_eq!(
+        count(kernel_syscall, "dispatch_spawn("),
+        1,
+        "a new dispatch_spawn call site is an unenumerated per-PID chain"
+    );
+    let kernel_gfx_surface = include_str!("../../kernel/src/userland/gfx_surface.rs");
+    assert_eq!(
+        count(kernel_gfx_surface, "mm::map_surface("),
+        1,
+        "a new map_surface caller is an unenumerated per-PID chain"
+    );
+
+    // --- entry terms and the pinned rows --------------------------------------
     assert_eq!(SYSCALL_ENTRY_BYTES, 832);
-    assert_eq!(INITIALIZE_BYTES, 1264);
+    assert_eq!(IRQ_ENTRY_BYTES, 352);
+    assert_eq!(EXIT_ENTRY_BYTES, 392);
     assert_eq!(ELF_PARSE_BYTES, 792);
-    assert_eq!(MMAP_LOCAL_BYTES, 1264);
-    assert_eq!(SURFACE_MAP_LOCAL_BYTES, 1264);
-    assert_eq!(MMAP_CHAIN_BYTES, 1264 + 1264 + 792 + 832);
-    assert_eq!(SURFACE_CHAIN_BYTES, 1264 + 1264 + 792 + 832);
+    assert_eq!(INITIALIZE_BYTES, 2_744);
+    assert_eq!(DISPATCH_SPAWN_BYTES, 72);
+    assert_eq!(LOAD_BYTES, 1_480);
 
-    // sys_munmap's releases and teardown_pid's captured remain stack arrays.
-    // Their conservative chains are therefore the source-level worst case,
-    // even though the independently measured LLVM peak is the mmap chain.
-    assert_eq!(RELEASES_BYTES, 3072);
-    assert_eq!(MUNMAP_CHAIN_BYTES, 4336 + 832);
-    assert_eq!(TEARDOWN_CHAIN_BYTES, 4336 + 832);
-    assert_eq!(WORST_PATH_BYTES, 5168);
-    assert_eq!(WORST_PATH_BYTES * 100 / KERNEL_STACK_BYTES, 31);
-    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 11_216);
-    const { assert!(MMAP_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
-    const { assert!(SURFACE_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
+    // The NR_SPAWN loader chain: 832 + 72 + 1,480 + 792 + 40 + 15 = 3,231 B
+    // (19.72 %). Before the scratch it measured 9,096 B = 55.52 % — STOP 6
+    // fired on it both before and after D1b's fix; this row is the closure.
+    assert_eq!(SPAWN_CHAIN_FRAMES, 832 + 72 + 1_480 + 792);
+    assert_eq!(SPAWN_CHAIN_BYTES, 3_231);
+    const { assert!(SPAWN_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
+
+    // The worst enumerated chain: mmap (28.61 % with the slack terms; 4,632 B
+    // = 28.27 % from the bare frames) — the reset row ties it at 4,671 B.
+    assert_eq!(MMAP_CHAIN_BYTES, 4_687);
+    assert_eq!(RESET_CHAIN_BYTES, 4_671);
+    assert_eq!(SURFACE_CHAIN_BYTES, 4_591);
+    assert_eq!(MUNMAP_CHAIN_BYTES, 4_111);
+    assert_eq!(TEARDOWN_EXIT_CHAIN_BYTES, 3_791);
+    assert_eq!(TEARDOWN_KILL_CHAIN_BYTES, 4_175);
+    assert_eq!(TEARDOWN_FAULT_CHAIN_BYTES, 3_647);
+    assert_eq!(SCHEDULE_CHAIN_BYTES, 4_511);
+    assert_eq!(EXIT_INIT_CHAIN_BYTES, 4_151);
+    assert_eq!(FAULT_RESUME_CHAIN_BYTES, 3_999);
+    assert_eq!(FIRST_FRAME_CHAIN_BYTES, 4_015);
+
+    assert_eq!(WORST_PATH_BYTES, MMAP_CHAIN_BYTES);
+    assert_eq!(WORST_PATH_BYTES, 4_687);
+    assert_eq!(
+        WORST_PATH_BYTES * 100 / KERNEL_STACK_BYTES,
+        28,
+        "the worst enumerated per-PID chain must stay at or below 30 % (STOP 6)"
+    );
+    assert_eq!(STOP_THRESHOLD_BYTES, 4_915);
+    // The repository's STOP-6 rule, now bound to the true worst path (the old
+    // guard covered only two of the four rows).
+    const { assert!(WORST_PATH_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
     const { assert!(WORST_PATH_BYTES <= KERNEL_STACK_BYTES) };
+    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 11_697);
+
+    // --- flagged, not asserted ----------------------------------------------
+    // The remaining dispatch arms (console, fs, ipc, net, gfx_window,
+    // gfx_event) keep their heavy callees in verified frames or static
+    // scratch; a linear-rsp walk over the binary estimates their full chains
+    // below the mmap row (console ≈ 3.5 KiB, gfx_window ≈ 3.2 KiB, fs ≈
+    // 3.2 KiB, gfx_event ≈ 2.7 KiB, ipc ≈ 1.4 KiB) but that method
+    // over-approximates multi-block functions, so they are not rows here.
+    // The TLS/net depth is the one flagged unknown: its only runtime path
+    // today is the 128 KiB boot stack (the smoke's TLS_OK/GIT_* markers), and
+    // a ring-3 TLS dispatch would need its own measurement before it can be
+    // called bounded.
 }

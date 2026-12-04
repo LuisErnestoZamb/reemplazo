@@ -223,6 +223,16 @@ fn write_argv(space: &memory::UserPageTable, argv: &[u8], parent: u32) -> Result
     Ok(())
 }
 
+/// What the spawn sequence did with the loaded process in the load scratch.
+enum Spawned {
+    /// The child PCB exists; the scratch is released, not destroyed.
+    Pid(u32),
+    /// `write_argv` failed: the child's frames must be freed.
+    Fault,
+    /// The PCB table was full: the child's frames must be freed.
+    NoPcb,
+}
+
 fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
     if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
         return EINVAL;
@@ -251,37 +261,57 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
         Some(bytes) => bytes,
         None => return EINVAL, // this boot carries no user executable
     };
-    let proc = match super::load::load(raw) {
-        Ok(p) => p,
-        Err(_) => return EINVAL, // malformed ELF: fail closed
-    };
-    let parent = current_pid();
-    if write_argv(&proc.space, argv, parent).is_err() {
-        proc.destroy();
-        return EFAULT;
+    // The loaded process lives in `load`'s static scratch, not on this
+    // per-PID stack (the pre-scratch `NR_SPAWN` chain was the kernel's
+    // deepest stack user). Fail-closed: a refused load leaves the scratch
+    // untouched, so the outcome below always knows which cleanup to run.
+    if super::load::load(raw).is_err() {
+        return EINVAL; // malformed ELF or scratch invariant violation
     }
-    let cr3 = proc.space.root.start_phys();
-    let entry = proc.entry;
-    let stack = proc.user_stack_top;
-    let pid = match sched::spawn_with_stack(entry, cr3, stack) {
-        Some(pid) => pid,
-        None => {
-            proc.destroy();
-            return EPERM;
+    let parent = current_pid();
+    let outcome = super::load::with_loaded(|proc| {
+        if write_argv(&proc.space, argv, parent).is_err() {
+            return Spawned::Fault;
         }
-    };
-    // `LoadedProcess`/`UserPageTable` have no `Drop` implementation, so the
-    // handle falling out of scope here deliberately leaves the child's frames
-    // allocated: no milestone has a safe teardown point while its CR3 is live.
-    // Console ownership is deliberately not inherited: the foreground parent
-    // keeps its token, while a child may only claim a currently unowned one.
-
-    let child = &CHILDREN[slot];
-    child.pid.store(pid, Ordering::Relaxed);
-    child.parent.store(parent, Ordering::Relaxed);
-    child.code.store(0, Ordering::Relaxed);
-    child.state.store(CHILD_ALIVE, Ordering::Release);
-    pid as i64
+        let cr3 = proc.space.root.start_phys();
+        let entry = proc.entry;
+        let stack = proc.user_stack_top;
+        match sched::spawn_with_stack(entry, cr3, stack) {
+            Some(pid) => Spawned::Pid(pid),
+            None => Spawned::NoPcb,
+        }
+    });
+    match outcome {
+        // `LoadedProcess`/`UserPageTable` have no `Drop` implementation, so
+        // releasing the scratch handle deliberately leaves the child's frames
+        // allocated: no milestone has a safe teardown point while its CR3 is
+        // live. Console ownership is deliberately not inherited: the
+        // foreground parent keeps its token, while a child may only claim a
+        // currently unowned one.
+        Some(Spawned::Pid(pid)) => {
+            super::load::release_loaded();
+            let child = &CHILDREN[slot];
+            child.pid.store(pid, Ordering::Relaxed);
+            child.parent.store(parent, Ordering::Relaxed);
+            child.code.store(0, Ordering::Relaxed);
+            child.state.store(CHILD_ALIVE, Ordering::Release);
+            pid as i64
+        }
+        Some(Spawned::Fault) => {
+            super::load::destroy_loaded();
+            EFAULT
+        }
+        Some(Spawned::NoPcb) => {
+            super::load::destroy_loaded();
+            EPERM
+        }
+        // Unreachable behind the successful `load` above; failing closed
+        // costs nothing and keeps the scratch bookkeeping honest.
+        None => {
+            super::load::destroy_loaded();
+            EINVAL
+        }
+    }
 }
 
 fn sys_waitpid(pid: u32, opts: u64) -> i64 {
