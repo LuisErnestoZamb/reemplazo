@@ -87,6 +87,15 @@ Each is one slice, one review, one commit. The order is forced.
 
 ## Rules for this stage
 
+- **D5 and D6 are NOT separate work from UAL-7 and UAL-8 — they are the SAME
+  work.** The syscall numbers are identical because the work is identical:
+  D5's clocks are UAL-7's clocks (**42**, **43**, **44**), and D6's threads
+  and TLS are UAL-8's (**52**–**57**). **Do not implement either pair twice.**
+  One slice lands each set of numbers in the kernel, the `userlib` mirror,
+  `docs/syscall-abi.md` and the `std` plan's table **in the same change**,
+  and the two gates assert the same behaviour from the two directions. See
+  `docs/agent-briefs/30-ual6-8-input-timers-threads.md`'s merge table. The
+  settled order is **D5 + UAL-7 → UAL-6 → D6 + UAL-8 → D7 → UAL-9**.
 - **The `std` is upstream `std`, patched.** Never reimplement `std` in the repo;
   the port lives in `user/stdpal/patches/` and the PAL modules under
   `sys/*/reemplazo`.
