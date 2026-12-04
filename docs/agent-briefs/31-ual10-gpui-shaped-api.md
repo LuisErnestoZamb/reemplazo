@@ -1,8 +1,9 @@
 # Stage G — UAL-10: the GPUI-shaped ring-3 API
 
-**Status:** not started. The packet is written and **amended** (2026-12-03,
-see the amendment record below); nothing has landed. **G1 is unblocked
-today.**
+**Status:** not started. The packet is written and **amended twice**
+(2026-12-03 and 2026-12-04, see the amendment records below); nothing has
+landed. **G1 is unblocked now** — its only blocker, **H2b**, landed
+(`d62a35f`).
 
 > **Amendment record (2026-12-03) — cross-model review (1×F1, 1×F2, 12×F3)
 > plus the G1 author's five blocking contradictions, all closed here.**
@@ -41,7 +42,8 @@ today.**
 >    compile** (E0046 — re-verified against the packet's own text); it now
 >    has a body.
 > 9. Citations re-derived (C6.3 at brief-30 **:80**; zero `vga` hits in
->    `qemu.rs`; the marker vector at `xtask/src/main.rs:895-945`); the
+>    `qemu.rs`; the marker vector at `xtask/src/main.rs:895-945` — now
+>    **`:902-955`**, see §17.1's N13); the
 >    marker-count arithmetic is spelled out (37 entries / 36 markers → 38
 >    entries / 37 markers); §11 gains the ring-3 panic semantics; G2's
 >    gate gains a negative-open + reopen step; G3's gate gains a loud
@@ -55,9 +57,18 @@ today.**
 > **O8**, **R9**, **§16.1** and the new **§17** (the review record). The
 > **API design is unchanged** — the reviewer re-derived and confirmed the
 > font decision, the signed-`Pixels` geometry, the fail-closed matrix, the
-> scene and the marker arithmetic. **G1 is unblocked** once **H2b** (the
-> operator's one-line follow-up that lets a library-only crate through the
-> ring-3 gate) lands; see §1.2.1.
+> scene and the marker arithmetic. **G1 is unblocked**: **H2b** (the
+> follow-up slice that lets a library-only crate through the ring-3 gate) has
+> landed (`d62a35f`); see §1.2.1.
+>
+> **Second amendment (2026-12-04) — the fixes' own re-review.** A second
+> cross-model pass (`review-gpui-fixes.md`, MiniMax-M3.1-Flash) found the
+> first amendment's fixes **partially** closed and **introduced four new
+> defects of their own** — a broken §9 table row, a duplicated sentence, a
+> self-contradicting parenthetical and a stale "G1 is unblocked today". All
+> **sixteen** are closed in place; the record is **§17.1**. The API design,
+> the font decision, the geometry, the fail-closed matrix and the scene are
+> **again** confirmed unchanged.
 >
 > The amended §2.3 surface is **proven to compile**: it was transcribed
 > verbatim into a scratch crate (`#![cfg_attr(not(test), no_std)]`, one
@@ -112,8 +123,8 @@ shared-state entity handle, geometry and colour types — implemented over the
 **Is not:**
 
 - not upstream GPUI, not upstream-compatible, not a `wgpu` backend;
-- not a **new syscall** — G1–G5 need **none**; the live ABI stays **40
-  numbers `0..=39`** (`userlib/src/lib.rs:22-81`, 40 `pub const NR_*`;
+- not a **new syscall** — G1–G5 need **none**; the live ABI is **42
+  numbers `0..=41`** (`userlib/src/lib.rs:22-87`, 42 `pub const NR_*`;
   `docs/syscall-abi.md:1,10`);
 - not a **replacement** for the kernel's compositor, the VGA text service, the
   console, or the text mirror;
@@ -123,20 +134,20 @@ shared-state entity handle, geometry and colour types — implemented over the
 
 ## 1. Preconditions — what must land first, and what must **not** be assumed
 
-### 1.1 Already true at HEAD `db76389`
+### 1.1 Already true at HEAD `752af2b`
 
-> **Anchor note (the ONE HEAD this packet is written against: `db76389`).**
-> Every `file:line` in this packet was re-derived against **HEAD `db76389`
-> plus the current working tree**. The tree moved three times while the
-> packet was being written, and this note supersedes the two earlier ones:
+> **Anchor note (the ONE HEAD this packet is written against: `752af2b`).**
+> Every `file:line` in this packet was re-derived against **HEAD `752af2b`**
+> plus the current working tree. The tree moved while the packet was being
+> written, and this note supersedes every earlier one:
 > `f117668` → `8ea2572` (which closed
-> while the packet was being written: `f117668` → `8ea2572` (which closed
 > B3's F1 with `1a11e59`, pinned the plain lane's ring-3 neutrality with
 > `1997372`, and recorded D-15 with `b1d098b`) → `159fe7b` (which added the
 > **G** and **H2** stages to the brief stage map and published **H2**'s own
-> packet, `docs/agent-briefs/33-ual5-host-gate-ring3-builds.md`). The working
-> tree also carries **D1's page-cap raise** and concurrent edits to
-> `mmpolicy`, `xtask/src/desktop.rs` and `user/desktop/src/main.rs`.
+> packet, `docs/agent-briefs/33-ual5-host-gate-ring3-builds.md`) → `db76389`
+> (**H2**, the ring-3 host gate) → `d62a35f` (**H2b**, the library-only
+> gate entry) → `752af2b` (**D1b's review fix**, which added
+> `mmpolicy::KERNEL_STACK_BYTES` and moved the `mmpolicy` anchors **+5**).
 >
 > **The anchors that moved** are listed in §16.1. The one that moved
 > *materially* is `user/net/src/window.rs` — see §5.5. Every other anchor is
@@ -147,29 +158,38 @@ shared-state entity handle, geometry and colour types — implemented over the
 > (`6632252`). The anchors §1.2.1 and §16.1 cited were re-checked at that
 > HEAD; the line moves are recorded in §16.1 and the two §1.2 facts that the
 > landings changed are corrected in place. Nothing in this packet waited on
-> either landing — **G1 stays host-only and unblocked.**
+> either landing — **G1 stays host-only.**
 >
-> **Second amendment re-derivation (2026-12-04, the current one).** Three
-> more commits landed: **D1b** (`cd295cb`, the surface band's cumulative
-> bound), **H2** (`db76389`, the ring-3 host gate) and the docs trim
-> (`6c2a8d1`). **H2's landing changes this packet's host-gate chapter
-> materially** — §1.2.1, §7.2, §9 G1, O8 and §16.1 are rewritten against
-> the landed gate, and the review's three F2s are closed in place (the
-> review record is §17). The `mmpolicy` anchors moved **+7** (§16.1); the
-> marker vector moved **+6** (§16.1). **The API design, the font decision,
-> the signed-`Pixels` geometry, the fail-closed matrix, the scene and the
-> marker arithmetic are unchanged** — the reviewer re-derived and confirmed
-> all of them.
+> **Second amendment re-derivation (2026-12-04).** Three more commits
+> landed: **D1b** (`cd295cb`, the surface band's cumulative bound), **H2**
+> (`db76389`, the ring-3 host gate) and the docs trim (`6c2a8d1`). **H2's
+> landing changes this packet's host-gate chapter materially** — §1.2.1,
+> §7.2, §9 G1, O8 and §16.1 are rewritten against the landed gate, and the
+> review's three F2s are closed in place (the review record is §17). The
+> `mmpolicy` anchors moved **+7** (§16.1); the marker vector moved **+6**
+> (§16.1).
+>
+> **Third amendment re-derivation (2026-12-04, the current one).** Four more
+> commits landed: **UAL-6** (`2e32c44`, `dc2a7b8`, `07cc21e` — the ring-3
+> event service and numbers **40**/**41**), **H2b** (`d62a35f` — the
+> library-only gate entry, which **unblocks G1**), **D1b's review fix**
+> (`752af2b` — `mmpolicy::KERNEL_STACK_BYTES`, the `mmpolicy` anchors **+5**)
+> and the docs refresh (`5f533a0`). **The live ABI is now 42 numbers,
+> `0..=41`** — every "40 numbers `0..=39`" in this packet is corrected
+> below and in §13, §16 and §16.1. **The API design, the font decision, the
+> signed-`Pixels` geometry, the fail-closed matrix, the scene and the marker
+> arithmetic are unchanged** — every reviewer re-derived and confirmed all of
+> them.
 
 | Fact | Anchor |
 |---|---|
 | B1 (the compositor machinery), B2 (the three window syscalls), B2b (the ring-3 compositor install) and B3 (the ring-3 window proof) have landed. | `docs/roadmap.md:448` (UAL-5) |
-| The live ABI is **40 numbers `0..=39`**; the next free number is **40**. | `userlib/src/lib.rs:22-81`; `docs/syscall-abi.md:1,10` |
+| The live ABI is **42 numbers `0..=41`**; the next free number is **42**. | `userlib/src/lib.rs:22-87` (42 `pub const NR_*`); `docs/syscall-abi.md:1,10` |
 | `gfx_surface_create/map/read/unmap` = **33/34/35/36**; `gfx_window_create/present/destroy` = **37/38/39**; `key_read` = **30**. | `userlib/src/lib.rs:29,59-67` |
-| The `userlib` wrappers exist and are thin: `gfx_surface_*` at `userlib/src/lib.rs:482-513`, `gfx_window_*` at `:521-545`, `key_read` at `:214-216`. | — |
+| The `userlib` wrappers exist and are thin: `gfx_surface_*` at `userlib/src/lib.rs:488-520`, `gfx_window_*` at `:527-551`, `key_read` at `:220-222`. | — |
 | The compositor has the `UserBlit` pixel-source seam and the `Client::User(surface)` variant. | `kernel/src/gfx/compositor.rs:189-197`, `:203-208`; the blit arm at `:744-761` |
-| The client area's origin is **`(x + 2, y + 24)`**; the border is **2 px**; the title bar is **22 px**; the client's size is **exactly** the surface's size. | `mmpolicy/src/lib.rs:171,174,270-308` (the origin at `:288-292`) |
-| The smallest user client area is **76 × 34**; the title cap is **24 bytes**; there are **8** compositor windows (2 of them kernel clients). | `mmpolicy/src/lib.rs:168,177,181,185` |
+| The client area's origin is **`(x + 2, y + 24)`**; the border is **2 px**; the title bar is **22 px**; the client's size is **exactly** the surface's size. | `mmpolicy/src/lib.rs:180,184,186,282-320` (the origin at `:300-305`) |
+| The smallest user client area is **76 × 34**; the title cap is **24 bytes**; there are **8** compositor windows (2 of them kernel clients). | `mmpolicy/src/lib.rs:180,186,188,192` |
 | The surface is **32-bit, `0x00RRGGBB`**, and the kernel copies the user's bytes **verbatim** into the compositor's row — no channel swizzle. | `kernel/src/gfx/surface.rs:8-10`; `kernel/src/userland/gfx_surface.rs:455-493` |
 | A surface is at most **1280 × 800**; a process owns at most **2** live surfaces; the whole system at most **4**. | `kernel/src/userland/gfx_surface.rs:39-45`; `mmpolicy/src/lib.rs:97` |
 | The kernel's text rendering uses the **`font8x8`** crate, MIT, `default-features = false, features = ["unicode"]`. | `kernel/Cargo.toml:18`; `kernel/src/gfx/font.rs:100-109` |
@@ -177,9 +197,11 @@ shared-state entity handle, geometry and colour types — implemented over the
 
 ### 1.2 What G1–G3 need, in order
 
-- **G1** needs the tree above **plus H2b** (§1.2.1) — the one-line
-  amendment to the landed host gate that lets a **library-only** ring-3
-  crate through it. G1 is otherwise host-only.
+- **G1** needs the tree above **plus H2b** (§1.2.1) — the small follow-up
+  slice to the landed host gate that lets a **library-only** ring-3 crate
+  through it (a **type** change plus the builder's ELF check — **not** one
+  line). **H2b has landed** (`d62a35f`), so G1 is unblocked. G1 is otherwise
+  host-only.
 - **G2** needs **G1**, and the landed B2/B2b/B3.
 - **G3** needs **G2** *and* **B4** (the `desktoptest` screendump harness,
   packet `docs/agent-briefs/19-ual5-b4-pixel-assertions.md`). **B4 has
@@ -195,18 +217,18 @@ The **host-gate hole** (no ring-3 crate was compiled by `cargo xtask check`)
 had its own stage and its own packet: **H2**,
 `docs/agent-briefs/33-ual5-host-gate-ring3-builds.md`.
 
-**H2 has landed** (`db76389`, Kimi K3.1 Pro; cross-review in flight). The
-landed gate is:
+**H2b has landed** (`d62a35f`, Kimi K3.1 Pro). The landed gate is:
 
 | Piece | Where | What it does |
 |---|---|---|
 | `RING3_RUSTFLAGS` | `xtask/src/build.rs:7-12` | **one** `const` carrying the root config's three target rustflags (`target-cpu=x86-64`, `relocation-model=static`, `--cfg curve25519_dalek_backend="serial"`) **plus** `-C code-model=large` |
-| `build_ring3(root, crate_dir, binary, target_dir)` | `xtask/src/build.rs:44` | the shared builder; every ring-3 build goes through it |
-| `RING3_GATE_CRATES` | `xtask/src/build.rs:19-27` | the pinned list: seven `(crate_dir, binary_name)` entries |
-| `check_ring3_builds` | `xtask/src/build.rs:121-130` | runs the gate for every entry; **fails when a listed crate's ELF is absent** (`build.rs:72-79`) |
-| `check_ring3_format` | `xtask/src/build.rs:136-137` | per-crate `cargo fmt --check` (`user/git` is fmt-only excluded) |
+| `build_ring3(root, crate_dir, binary, target_dir)` | `xtask/src/build.rs:76` | the shared builder for a **binary**; every ring-3 binary build goes through it |
+| `build_ring3_library(root, crate_dir, target_dir)` | `xtask/src/build.rs:97` | the **library** builder: compile for `x86_64-unknown-none`, require the build to succeed, require **no** ELF |
+| `RING3_GATE_CRATES` | `xtask/src/build.rs:20-28` | the pinned list: seven `(&str, Option<&str>)` entries — `Some(binary)` for a binary, `None` for a library |
+| `check_ring3_builds` | `xtask/src/build.rs:151` | runs the gate for every entry; **fails when a listed binary's ELF is absent** (`build.rs:72-79`) |
+| `check_ring3_format` | `xtask/src/build.rs:117` | per-crate `cargo fmt --check` (`user/git` is fmt-only excluded) |
 | the pinned-list host test | `xtask/src/build.rs:1033-1095` | **auto-discovers** `user/*` and requires every crate with a `Cargo.toml` to be built or explicitly excluded (`BUILD_EXCLUSIONS` is pinned to exactly `{ "hello", "stdpal" }`) |
-| the `RUSTFLAGS` merge test | `xtask/src/build.rs:1155-1201` | asserts `RING3_RUSTFLAGS` carries exactly the root config's `--cfg` flags |
+| the `RUSTFLAGS` merge test | `xtask/src/build.rs:1276-1326` | asserts `RING3_RUSTFLAGS` carries exactly the root config's `--cfg` flags |
 
 **Consequences for this packet:**
 
@@ -216,28 +238,30 @@ landed gate is:
    in `RING3_GATE_CRATES` — `("gpui", None)` — and nothing else in that
    file. The **pinned-list host test needs no edit**: it auto-discovers
    `user/gpui` and fails until the entry exists (§9 G1).
-3. **The entry's shape depends on H2b**, below.
+3. **The entry's shape depends on H2b**, below — **which has landed**, so
+   `("gpui", None)` compiles as written.
 
-#### H2b — the gate must learn a library-only crate
+#### H2b — the gate must learn a library-only crate — **LANDED** (`d62a35f`)
 
-The landed gate's list is `(crate_dir, binary_name)` and `build_ring3`
-**fails when that binary does not exist**. `user/gpui` is a **library**
-(§6.3, §7.1, §9) — it produces an `.rlib`, not an ELF — so adding
-`("gpui", "…")` to the list as it stands makes `cargo xtask check` **red**
-with *"cargo succeeded but no ELF exists"*.
+The gate's list was `(crate_dir, binary_name)` and `build_ring3` **failed
+when that binary did not exist**. `user/gpui` is a **library** (§6.3, §7.1,
+§9) — it produces an `.rlib`, not an ELF — so adding `("gpui", "…")` to the
+list as it stood made `cargo xtask check` **red** with *"cargo succeeded but
+no ELF exists"*.
 
-**H2b is the operator's follow-up slice to the landed H2.** Its contract,
-which G1 depends on and must not re-implement:
+**H2b is the follow-up slice to the landed H2.** Its contract, which G1
+depends on and must not re-implement:
 
 > `RING3_GATE_CRATES` becomes `&[(&str, Option<&str>)]` — the crate
-> directory and the **optional** binary name. `Some(name)` is today's
+> directory and the **optional** binary name. `Some(name)` is H2's
 > behaviour (compile, then require that ELF). **`None` means a library:**
 > compile it for `x86_64-unknown-none`, require the build to succeed, and
 > require **no** ELF. The pinned-list host test keeps its auto-discovery
 > and its exact `BUILD_EXCLUSIONS` set.
 
-**G1 waits for H2b.** If H2b has not landed when G1 is cut, G1 lands with
-the manual gate (§7.2, H5–H8) and the list entry follows H2b's landing.
+**H2b has landed** (`d62a35f`). **G1 waits no longer** — the list entry is
+`("gpui", None)` exactly as §9 G1 states. (H2b's own cross-model review is
+recorded in `docs/agent-briefs/00-current-state.md`.)
 
 #### The kernel of the gate is H2's, not G1's
 
@@ -258,17 +282,21 @@ timeout**.
 
 ### 1.3 What must **not** be assumed
 
-- **Do not assume a working `std`.** D1 (the page-cap raise) has landed in
-  the working tree (`mmpolicy::MAX_LIVE_PAGES` 64 → 96) and D4 (the
-  mapping-backed allocator) is queued. **This milestone does not wait for
-  either** — see §6.
-- **Do not assume UAL-6 (the ring-3 event service).** It has **no** execution
-  packet yet; its numbers are settled (**40** `gfx_event_read`, **41**
-  `gfx_wait_event`) by decision **D-15**
-  (`docs/agent-briefs/91-decisions-ledger.md:204-238`). Until it lands, the
-  event source is a **polled `key_read()`** loop — see §5.
+- **Do not assume a working `std`.** D1 (the page-cap raise) has landed
+  (`78e8196`), D1b (the surface band's cumulative bound) has landed
+  (`cd295cb`) and D4 (the mapping-backed allocator) has landed
+  (`ab6869b`, **verified**). **This milestone does not wait for any of
+  them** — see §6.
 - **Do not assume UAL-7 (timers/frame pacing) or UAL-8 (threads/TLS).** The
   API is single-threaded and does not sleep; it paints on demand.
+- **UAL-6 (the ring-3 event service) has landed** (`2e32c44`, `dc2a7b8`,
+  `07cc21e`): `gfx_event_read` (**40**) and the bounded `gfx_wait_event`
+  (**41**) are live, and the live ABI is **42 numbers `0..=41`**. This
+  packet's `poll_event` nevertheless still polls **`key_read()`** — a
+  deliberate choice (§5.2, §5.3): UAL-6's event queue is exactly the future
+  `poll_event` was written to absorb, but G1 must not depend on a syscall
+  the packet's own scope does not touch. **Do not** rewrite `poll_event`
+  onto `gfx_event_read` in G1; §5.3 says why.
 - **Do not assume the QEMU framebuffer geometry.** `xtask/src/qemu.rs` pins
   **no** `-vga`/`gfxmode` (verified: `grep -in vga xtask/src/qemu.rs` finds
   **zero** hits; the lane's display args are only `-display`/`-device`). The
@@ -276,9 +304,18 @@ timeout**.
   depends on the geometry, so a window's safe placement is **not** a constant.
   G2 and G3 therefore use the **same geometry B4 already pinned** — a
   **200 × 150** client at desktop **(660, 420)** — and the **desktop** lane's
-  framebuffer-size gate (B4 §2.3: **≥ 864 × 596**, `xtask/src/desktop.rs:310-313`
-  and the gate at `:629-637`) is the precondition for **G3**. Do **not**
+  framebuffer-size gate (B4 §2.3: **≥ 864 × 600**, `xtask/src/desktop.rs:310-313`
+  and the gate at `:630-637`) is the precondition for **G3**. Do **not**
   invent a second placement.
+  **The gate's height was raised from 596 to 600** in the same commit that
+  corrected this packet, because the harness's old floor was **one row
+  looser** than the kernel's compositor floor (**600**, `kernel/src/gfx/mod.rs:60`
+  → `UnsupportedGeometry` at `:64`): a 864 × **596** screen passed the
+  harness gate and then failed **inside** the kernel — loudly
+  (`gfx: ring-3 compositor unavailable: UnsupportedGeometry` → the window
+  syscall answers `ENOSYS` → the desktop's `expect` prints `FATAL:`), never
+  as a false pass. That was B4's own **F3-1** (`review-b4.md:33`); the two
+  floors now agree at **600**.
   **G2's `smoke-user` lane has no framebuffer-size gate at all** — it
   asserts the serial marker chain only. If QEMU's framebuffer were ever
   smaller than the window needs, G2's window is refused with `EINVAL` and
@@ -924,7 +961,7 @@ comparison is strictly more robust and costs nothing new:
 - the **one-byte mutation** is R13's reviewer step: mutate one byte of
   `ASCII_8X8`, run `cargo test -p xtask`, and watch it go red. (This is the
   D3b lesson — that scanner **"passed an empty disassembly"**,
-  `docs/agent-briefs/26-std-d1-page-cap-raise.md:25,58`; see
+  `docs/agent-briefs/26-std-d1-page-cap-raise.md:47,80`; see
   `docs/roadmap.md:446`, UAL-3.) The guard's failure mode is equality
   itself: any one-byte drift breaks the byte-for-byte comparison.
 
@@ -1193,7 +1230,7 @@ resolves it as an ordinary path dependency. So `user/net` (G2) and
 list.
 
 **The target:** `x86_64-unknown-none` — the same target every ring-3 crate
-uses today (`xtask/src/build.rs:216-218`, `:258-260`). Not the `stdpal`
+uses today (`xtask/src/build.rs:57`, `:221`, `:236`, `:297`). Not the `stdpal`
 custom target: that target exists for the **`std`** port, and this crate
 does not use `std` (§6).
 
@@ -1201,7 +1238,7 @@ does not use `std` (§6).
 
 **The audit's command is wrong.** The audit recorded
 `cargo build --manifest-path user/net/Cargo.toml --release --target
-x86_64-unknown-none` → *exit 0, 23.1 s*. **At HEAD `159fe7b` that command
+x86_64-unknown-none` → *exit 0, 23.1 s*. **At HEAD `752af2b` that command
 FAILS TO LINK.** Measured:
 
 ```text
@@ -1216,12 +1253,12 @@ error: could not compile `user-net` (bin "user-net") due to 1 previous error
 deliberately does **not** set `code-model=large` for
 `x86_64-unknown-none`, because doing so globally changes the kernel's
 codegen and broke boot (`.cargo/config.toml:27-30`,
-`xtask/src/build.rs:146-152`). `xtask` therefore passes it **per
-invocation** through `RUSTFLAGS`.
+`xtask/src/build.rs:5-6` and `:406-408`). `xtask` therefore passes it
+**per invocation** through `RUSTFLAGS`.
 
 **H2 has landed** (`db76389`) and **de-duplicated that block**: there is now
 **one** constant, `RING3_RUSTFLAGS` (`xtask/src/build.rs:7-12`), and a host
-test (`build.rs:1155-1201`) asserts it carries exactly the root config's
+test (`build.rs:1276-1326`) asserts it carries exactly the root config's
 `--cfg` flags. **The six repeated blocks are gone**; any list of six
 `RUSTFLAGS` sites in this packet is stale.
 
@@ -1239,9 +1276,9 @@ cargo build --manifest-path user/gpui/Cargo.toml --release --target x86_64-unkno
 `RUSTFLAGS` **replaces** the config's `target.<triple>.rustflags` (cargo's
 precedence), so the config's **three** entries are restated in the string
 above — the `--cfg curve25519_dalek_backend="serial"` among them. (For
-`user/gpui`, which has no crypto dependency, the missing `--cfg` would be
-harmless; it is stated anyway, because the string must reproduce the
-config's effective rustflags, and H2's host test now pins exactly that.)
+`user/gpui`, which has no crypto dependency, the `--cfg` is **inert**; it is
+stated anyway, because the string must reproduce the config's effective
+rustflags, and H2's host test pins exactly that.)
 **Every packet that touches a ring-3 crate must carry this command** — the
 existing packets 18 and 19 do not, and their host gates therefore never
 compile the ring-3 code they change.
@@ -1387,20 +1424,17 @@ the difference between a bootable desktop ELF and a rejected one.
 ## 9. Sub-slices
 
 Each is one PR-sized, independently reviewable and revertible slice with its
-own acceptance gate. **G1 is unblocked today.**
+own acceptance gate. **G1 is unblocked once H2b lands** — and **H2b has
+landed** (`d62a35f`), so G1 is unblocked **now**; its only blocker was H2b
+(§1.2.1).
 
 | # | What lands | Depends on | Files | Acceptance gate | Size |
 |---|---|---|---|---|---|
-| **G1** | The `user/gpui` **library crate**: `geometry`, `color`, `canvas`, `font` (the 1024-byte table), `element`, `entity`, `app`, `window`. The **host unit tests** for the pure logic (the key classification via **`classify`**, geometry clipping incl. negative origins, the colour conversion, the canvas primitives at every corner, the glyph blit) and the **`xtask` font guard** (§3.6: a **direct byte comparison** of `ASCII_8X8` against `font8x8::legacy::BASIC_LEGACY` **and** `font8x8::BASIC_FONTS`). **Plus:** `user/gpui` added to **H2**'s pinned ring-3 list — **exactly one
-entry**, `("gpui", None)` in `RING3_GATE_CRATES` (`xtask/src/build.rs:19-27`),
-where `None` means "a library: compile it, expect no ELF" (§1.2.1's H2b
-contract). The **pinned-list host test needs no edit** — it auto-discovers
-`user/gpui` and fails until the entry exists. **G1 may not otherwise touch
-`xtask/src/build.rs`.** | **H2b** (§1.2.1) | `user/gpui/**` (new), `xtask/Cargo.toml` (+2 dev-deps: `font8x8`, `user-gpui`), `xtask/src/gpui_font_guard.rs` (new), `xtask/src/main.rs` (+1 `mod`), the root `Cargo.lock` (the two path/feature entries), `xtask/src/build.rs` (**one** list entry) | H1–H10 green. **No lane.** The host unit tests must cover: `classify` for `'A'`, a control byte, `0x80`→`Extended(0x80)` **raw** and `0x87`→`Extended(0x87)`, `0`→`None` and an out-of-ABI code→`None`; a rectangle that leaves the canvas on **every** side is clipped and writes nothing outside, **including a rectangle with a negative origin**; `draw_text` with a non-ASCII byte, a control byte and an over-long string; `glyph_row` for `'G'` returns the exact MSB-left row; `Rgba::to_rgb` matches `0x00RRGGBB`; the two §11 `Window::open` rows marked "no syscall is issued" (`BadGeometry` incl. zero/negative extents, `BadTitle`). **No host test may call a `userlib` wrapper** (§7.2). The font guard must be **non-vacuous** (a one-byte mutation fails it — R13's reviewer step). **G1 must not touch `xtask/src/build.rs` beyond the single `("gpui", None)` entry** — that file belongs to H2/H2b. | **M** (≈700 lines, of which 128 are the font table) |
-| **G2** | The **ring-3 proof** in `user/net`: a new `user/net/src/gpui.rs` that opens a 200 × 150 window at (660, 420), paints a fixed scene through the API, reads the surface's **physical frames** back and compares the exact pixels, presents (**the present must return** — the hang guard is the lane's own timeout, §5.5), destroys the window and prints **`USER_GPUI_OK`**. `user/net/Cargo.toml` gains `user-gpui = { path = "../gpui" }`. | **G1** | `user/net/Cargo.toml`, `user/net/Cargo.lock`, `user/net/src/gpui.rs` (new), `user/net/src/main.rs` (+1 `mod`, +1 call), `xtask/src/main.rs` (the marker list) | H1–H10 green. Operator lane: **`cargo xtask smoke-user`** → **36 → 37 markers** (37 → 38 vector entries — see R9), insert-only, `USER_GPUI_OK` **between** `USER_WINDOW_OK` and `USER_NET_OK`. The proof must compare, byte-exactly, against `gfx_surface_read`: the client background at byte offset **0**, the panel fill at **6432**, the `G` glyph's **background** pixel at **44 848** and its **foreground** pixel at **46 448** (see §10). **The read-back shape is binding:** the four offsets are asserted with **four per-pixel 4-byte reads** — one `gfx_surface_read` per offset into a 4-byte stack buffer (`gfx_surface_read` samples at most 64 KiB per call). **A whole-surface buffer is forbidden**: a 200 × 150 surface is 120 000 bytes, **7.3× the entire ring-3 stack** (`kernel/src/memory.rs:387` `USER_STACK_SIZE = 16 KiB`), and an overflow dies as a fault inside the lane, not as an assertion; row-chunked reads that fit the stack are the only alternative (B3's precedent: `user/net/src/window.rs:62-67` reads 16 bytes). The proof must also exercise **one `Window::open` internal refusal — then a successful open**: force the kernel to refuse inside `open` (the console-band case B3 proved: a frame intersecting the band → `Err(Refused(EINVAL))`, `kernel/src/userland/gfx_window.rs:186`), which forces the toolkit to **unmap and destroy** the created surface (§11), then open the real window — its create must succeed within the 2-surface budget, proving the cleanup (R3). The live-surface count must never exceed **2**, and every surface must be released before the next proof. **No in-guest elapsed-time assertion** (§5.5). | **M** |
+| **G1** | The `user/gpui` **library crate**: `geometry`, `color`, `canvas`, `font` (the 1024-byte table), `element`, `entity`, `app`, `window`. The **host unit tests** for the pure logic (the key classification via **`classify`**, geometry clipping incl. negative origins, the colour conversion, the canvas primitives at every corner, the glyph blit) and the **`xtask` font guard** (§3.6: a **direct byte comparison** of `ASCII_8X8` against `font8x8::legacy::BASIC_LEGACY` **and** `font8x8::BASIC_FONTS`). **Plus:** `user/gpui` added to **H2**'s pinned ring-3 list — **exactly one entry**, `("gpui", None)` in `RING3_GATE_CRATES` (`xtask/src/build.rs:20-28`), where `None` means "a library: compile it, expect no ELF" (§1.2.1's H2b contract, landed). The **pinned-list host test needs no edit** — it auto-discovers `user/gpui` and fails until the entry exists. **G1 may not otherwise touch `xtask/src/build.rs`.** | **H2b** (§1.2.1) — **LANDED** | `user/gpui/**` (new), `xtask/Cargo.toml` (+2 dev-deps: `font8x8`, `user-gpui`), `xtask/src/gpui_font_guard.rs` (new), `xtask/src/main.rs` (+1 `mod`), the root `Cargo.lock` (the two path/feature entries), `xtask/src/build.rs` (**one** list entry) | H1–H10 green. **No lane.** The host unit tests must cover: `classify` for `'A'`, a control byte, `0x80`→`Extended(0x80)` **raw** and `0x87`→`Extended(0x87)`, `0`→`None` and an out-of-ABI code→`None`; a rectangle that leaves the canvas on **every** side is clipped and writes nothing outside, **including a rectangle with a negative origin**; `draw_text` with a non-ASCII byte, a control byte and an over-long string; `glyph_row` for `'G'` returns the exact MSB-left row; `Rgba::to_rgb` matches `0x00RRGGBB`; the two §11 `Window::open` rows marked "no syscall is issued" (`BadGeometry` incl. zero/negative extents, `BadTitle`). **No host test may call a `userlib` wrapper** (§7.2). The font guard must be **non-vacuous** (a one-byte mutation fails it — R13's reviewer step). **G1 must not touch `xtask/src/build.rs` beyond the single `("gpui", None)` entry** — that file belongs to H2/H2b. | **M** (≈700 lines, of which 128 are the font table) |
+| **G2** | The **ring-3 proof** in `user/net`: a new `user/net/src/gpui.rs` that opens a 200 × 150 window at (660, 420), paints a fixed scene through the API, reads the surface's **physical frames** back and compares the exact pixels, presents (**the present must return** — the hang guard is the lane's own timeout, §5.5), destroys the window and prints **`USER_GPUI_OK`**. `user/net/Cargo.toml` gains `user-gpui = { path = "../gpui" }`. | **G1** | `user/net/Cargo.toml`, `user/net/Cargo.lock`, `user/net/src/gpui.rs` (new), `user/net/src/main.rs` (+1 `mod`, +1 call), `xtask/src/main.rs` (the marker list) | H1–H10 green. Operator lane: **`cargo xtask smoke-user`** → **37 → 38 markers** (39 → **40 vector entries** — see R9), insert-only, `USER_GPUI_OK` **between** `USER_WINDOW_OK` and `USER_NET_OK`. The proof must compare, byte-exactly, against `gfx_surface_read`: the client background at byte offset **0**, the panel fill at **6432**, the `G` glyph's **background** pixel at **44 848** and its **foreground** pixel at **46 448** (see §10). **The read-back shape is binding:** the four offsets are asserted with **four per-pixel 4-byte reads** — one `gfx_surface_read` per offset into a 4-byte stack buffer (`gfx_surface_read` samples at most 64 KiB per call). **A whole-surface buffer is forbidden**: a 200 × 150 surface is 120 000 bytes, **7.3× the entire ring-3 stack** (`kernel/src/memory.rs:387` `USER_STACK_SIZE = 16 KiB`), and an overflow dies as a fault inside the lane, not as an assertion; row-chunked reads that fit the stack are the only alternative (B3's precedent: `user/net/src/window.rs:62-67` reads 16 bytes). The proof must also exercise **one `Window::open` internal refusal — then a successful open**: force the kernel to refuse inside `open` (the console-band case B3 proved: a frame intersecting the band → `Err(Refused(EINVAL))`, `kernel/src/userland/gfx_window.rs:186`), which forces the toolkit to **unmap and destroy** the created surface (§11), then open the real window — its create must succeed within the 2-surface budget, proving the cleanup (R3). The live-surface count must never exceed **2**, and every surface must be released before the next proof. **No in-guest elapsed-time assertion** (§5.5). | **M** |
 | **G3** | The **screen-pixel proof**: the desktop **gains** the GPUI window (additive; the text tabs and their cell assertions are untouched) and `desktoptest` asserts the **screen** pixels from the PPM screendump. | **G2** *and* **B4** (the screendump harness — **landed**, `6632252`) | `user/desktop/Cargo.toml`, `user/desktop/Cargo.lock`, `user/desktop/src/**`, `xtask/src/desktop.rs` (the screendump + the PPM assertions + the framebuffer-size gate) | H1–H10 green. Operator lane: **`cargo xtask desktoptest`** → the existing 11 boot markers, the existing rendered-cell assertions **unchanged**, **plus** the four new PPM assertions (§10). `wmtest`'s nine PPM frames stay **byte-identical**. If the kernel refuses the desktop's window at boot (a grown band, geometry), the gate requires a **loud serial diagnostic line naming the refusal** (e.g. `gpui: window refused: <errno>` — the B2b/B3 loud-line precedent), never a silent skip; the four PPM assertions going red is the detection, the line is the diagnosis. | **M** |
 | **G4** | The **editor tab** renders through the GPUI API in the client area; its `desktoptest` assertions move from the VGA text buffer to PPM pixels. | **G3** | `user/desktop/src/editor.rs`, `user/desktop/src/main.rs`, `xtask/src/desktop.rs` | H1–H10 green. Operator lane: `desktoptest` green — the editor's **old** cell assertions are **removed in this same slice** (a deliberate, reviewed removal) and replaced by pixel assertions of the same content. | **M** |
-| **G5** | The **chat and terminal tabs** move into the GUI; the desktop stops calling `vga_*`; the remaining cell assertions are retired. | **G4** | `user/desktop/src/**`, `xtask/src/desktop.rs` | H1–H10 green. Operator lane: `desktoptest` green; `smoke-user` green at 37 markers; `wmtest`'s nine PPM frames byte-identical. | **M** |
+| **G5** | The **chat and terminal tabs** move into the GUI; the desktop stops calling `vga_*`; the remaining cell assertions are retired. | **G4** | `user/desktop/src/**`, `xtask/src/desktop.rs` | H1–H10 green. Operator lane: `desktoptest` green; `smoke-user` green at 38 markers; `wmtest`'s nine PPM frames byte-identical. | **M** |
 
 **Why not a separate primitives packet** (`32-ual10-shared-primitives.md`):
 the primitives (geometry, colour, canvas, font) have **no ring-3
@@ -1483,7 +1517,7 @@ errno is preserved verbatim*. No errno is ever collapsed into another
 - at most **2** live surfaces per process (`mmpolicy/src/lib.rs:97`) and at
   most **4** system-wide (`kernel/src/userland/gfx_surface.rs:42`);
 - at most **8** compositor windows including the two kernel clients
-  (`mmpolicy/src/lib.rs:168`);
+  (`mmpolicy/src/lib.rs:180`);
 - **the ring-3 stack is 16 KiB** (`kernel/src/memory.rs:387`,
   `USER_STACK_SIZE = 16 * 1024`) and `gfx_surface_read` samples **at most
   64 KiB per call** — so G2's read-back is **four per-pixel 4-byte reads**
@@ -1515,19 +1549,19 @@ never silently swallowed.
 | R6 | The whole-surface repaint is too slow at the maximum size. | Measure the present at 200 × 150 and at 1280 × 800; the packet **bounds** the default client size and defers 30 Hz pacing to UAL-7. |
 | R7 | The API starts **pretending** to be upstream GPUI (alpha blending, images, scrolling, sub-pixel text, `wgpu`). | Every unsupported feature is simply **absent** from the surface. The reviewer greps the crate's docs for the word "compatible" and for `wgpu`; the only permitted statement is the negative one. |
 | R8 | The API's **`no_std`-ness** silently breaks when `std` lands (a `std` type leaks into a public signature). | `cargo build --manifest-path user/gpui/Cargo.toml --release --target x86_64-unknown-none` (H8) must stay green, and the crate must not grow a `std` dependency. |
-| R9 | The marker chain is **reordered** instead of extended. | `xtask/src/main.rs:895-945` — the vector holds **37 entries but 36 `_OK` markers**: one entry (`gfx: ring-3 compositor installed`, B2b's install line) is asserted but is not an `_OK` marker. Counts below are **markers, not entries**: `USER_GPUI_OK` is **insert-only**, between entries `USER_WINDOW_OK` (32) and `USER_NET_OK` (33), taking the chain from 36 to **37 markers** (38 vector entries / 37 markers after G2) — nothing reordered, nothing removed. Anyone who counts the vector today and gets 37: that is the install line, not a miscount. |
+| R9 | The marker chain is **reordered** instead of extended. | `xtask/src/main.rs:902-955` — the vector holds **39 entries but 37 `_OK` markers**: two entries (`gfx: ring-3 compositor installed`, B2b's install line, and `USER_EVENT_WAITING`, UAL-6's wait marker) are asserted but are not `_OK` markers. Counts below are **markers, not entries**: `USER_GPUI_OK` is **insert-only**, between entries `USER_WINDOW_OK` (32) and `USER_NET_OK` (33), taking the chain from 37 to **38 markers** (40 vector entries / 38 markers after G2) — nothing reordered, nothing removed. Anyone who counts the vector today and gets 39: those are the two non-`_OK` entries, not a miscount. |
 | R10 | The migration **silently drops** an assertion. | Every removed `desktoptest` assertion is listed in the slice's commit message and replaced by a pixel assertion of the same content. G3 removes **none**. |
 | R11 | The `key_read` poll **steals** the kernel shell's keys. | The GPUI proof runs in the `smoke-user` process, which owns the console claim; the kernel's own consumers are unaffected (the same argument the UAL-6 packet makes). The proof reads **at most one** key. |
 | R12 | The crate's `unsafe` (the mapped-surface slice) is wrong. | Exactly **one** `unsafe` block, with a `SAFETY` comment naming the mapping's exact byte length, in the shape of `user/net/src/window.rs:44-48`. The reviewer checks the length against `size.width * size.height * 4`. Crate-wide the attribute is `#![deny(unsafe_code)]` with the single scoped allow — `forbid` cannot be scoped down (the `userlib/src/lib.rs:15-18` pattern). |
 | R13 | The API reintroduces a **vacuous** guard — an assertion that cannot fail. | The D3b ISA scanner "passed an empty disassembly"; B3's present-timeout guard "bounded nothing" (§5.5). Every new assertion must have a stated **mutation** that turns it red, and the slice's review must run that mutation. |
-| R14 | The API's **`no_std` claim** is not re-derived against the moved tree. | §1.1's anchor note records the HEAD the packet was written against (`159fe7b`) and which cited file moved; a slice that lands on a later HEAD must **re-derive every anchor it cites** and report the movement. |
+| R14 | The API's **`no_std` claim** is not re-derived against the moved tree. | §1.1's anchor note records the HEAD the packet was written against (`752af2b`) and which cited file moved; a slice that lands on a later HEAD must **re-derive every anchor it cites** and report the movement. |
 
 ---
 
 ## 13. The reviewer's attack list
 
 1. **Does any slice introduce a syscall number?** It must not. The live ABI
-   stays **40 numbers `0..=39`**; the ABI guard (`xtask/src/abi.rs`) must
+   is **42 numbers `0..=41`**; the ABI guard (`xtask/src/abi.rs`) must
    still pass with no change to `userlib/src/lib.rs` or
    `docs/syscall-abi.md`.
 2. **Does the ring-3 code compile with the right flags?** The plain
@@ -1576,7 +1610,7 @@ never silently swallowed.
     that cannot fail is worse than no guard (D3b's F2; B3's F1). The reviewer
     must run the mutation, not infer it.
 17. **Has any anchor moved since the packet was written?** §1.1 records the
-    HEAD (`159fe7b`) and the one cited file that moved
+    HEAD (`752af2b`) and the one cited file that moved
     (`user/net/src/window.rs`). A slice landing on a later HEAD must
     **re-derive every anchor it cites** and report the movement.
 
@@ -1603,7 +1637,7 @@ cargo build --manifest-path user/gpui/Cargo.toml --release --target x86_64-unkno
 `--cfg curve25519_dalek_backend="serial"`) plus `-C code-model=large`.
 `RUSTFLAGS` **replaces** the config's list, so the `--cfg` must be restated
 or the effective rustflags differ from the repository's — H2's host test
-(`build.rs:1155-1201`) now pins that equivalence.
+(`build.rs:1276-1326`) now pins that equivalence.
 
 **Do not run any Docker/QEMU lane** (`cargo xtask smoke*`, `desktoptest`,
 `wmtest`, `stdhello-test`) — reserved for the operator.
@@ -1612,7 +1646,7 @@ or the effective rustflags differ from the repository's — H2's host test
 
 | Lane | G2 | G3 | G4 | G5 |
 |---|---|---|---|---|
-| `cargo xtask smoke-user` | **37 markers** (36 → 37, insert-only) | 37 | 37 | 37 |
+| `cargo xtask smoke-user` | **38 markers** (37 → 38, insert-only) | 38 | 38 | 38 |
 | `cargo xtask desktoptest` | unchanged | **+4 PPM assertions**; the cell assertions unchanged | the editor's cell assertions replaced by pixel assertions | the remaining cell assertions retired |
 | `cargo xtask wmtest` | the nine PPM frames **byte-identical** | byte-identical | byte-identical | byte-identical |
 | `cargo xtask smoke` | unchanged (27 markers) | unchanged | unchanged | unchanged |
@@ -1652,20 +1686,20 @@ packet's reviewer must record which were taken.
 | O5 | **Whether the API exposes a `Window::set_title`.** | (a) no — the title is fixed at `open`; (b) yes, via a **new** syscall | **(a) no.** | There is no live `gfx_window_set_title`; inventing one would take a number from D-15's block, and the block is fully allocated (§3.3). A title change is a UAL-6-era feature, not a UAL-10 one. |
 | O6 | **Whether G2's proof lives in `user/net` or in a new ring-3 crate.** | (a) `user/net/src/gpui.rs`; (b) a new `user/gpui-proof` crate; (c) `user/desktop` | **DECIDED: (a) `user/net/src/gpui.rs` — accepted with its trade-off recorded (cross-model review, 2026-12-03).** | The deliberate trade-off: a **graphics** proof lives in a **network**-named crate. Accepted because `user/net` already carries the surface and window proofs (`user/net/src/{surface,window}.rs`), already owns the `smoke-user` marker chain, and is a **standalone workspace root with its own `Cargo.lock`** — so G2 adds one module and one marker with **no new ISO, no new GRUB module and no new lane**. (b) would add a second boot module for no proof gain; (c) would drag the desktop in before B4's screendump harness exists (which has since **landed**, `6632252`). |
 | O7 | **Whether the `xtask` font guard lives in `xtask` or in `user/gpui`'s own test — and by what mechanism.** | (a) `xtask`, parsing `user/gpui/src/font.rs` as text; (a′) `xtask`, a **direct Rust-level comparison** via two dev-dependencies; (b) a test inside `user/gpui` | **DECIDED: (a′) `xtask`, the direct comparison (operator direction, 2026-12-03) — §3.6 rewritten accordingly.** | The text-parsing mechanism was **brittle**: rustfmt can reformat the table and turn the guard falsely red. `xtask` dev-depends on `font8x8` (already in the root `Cargo.lock` via `kernel/Cargo.toml:18` — no new crate, no new download) **and** on `user-gpui` (path; created **by G1 itself**, so the dev-dependency is part of G1's own scope), and compares `user_gpui::font::ASCII_8X8` byte-for-byte against **both** tables. (b) stays rejected: `user/gpui`'s own test cannot reach `font8x8` without adding the **registry dependency** to a ring-3 crate that the milestone exists to avoid (§3.2). |
-| O8 | **Whether the host gate H5–H8 is wired into `cargo xtask check` or run by hand.** | (a) wired into `check`; (b) run manually per slice; (c) a new `cargo xtask check-ring3` subcommand | **Already decided: (a) — and it has landed.** | **H2 landed** (`db76389`): the ring-3 crates are wired into `check()`, the `RUSTFLAGS` block is de-duplicated into one `RING3_RUSTFLAGS` constant (`xtask/src/build.rs:7-12`), the list is pinned by a host test, and the gate goes red on an injected error. UAL-10's contribution is the **one** `RING3_GATE_CRATES` entry `("gpui", None)` (§1.2.1) — the list's shape change to `Option<&str>` is **H2b's**, the operator's follow-up, not UAL-10's. UAL-10 must **not** refactor `xtask/src/build.rs`. |
+| O8 | **Whether the host gate H5–H8 is wired into `cargo xtask check` or run by hand.** | (a) wired into `check`; (b) run manually per slice; (c) a new `cargo xtask check-ring3` subcommand | **Already decided: (a) — and it has landed.** | **H2 landed** (`db76389`) and **H2b landed** (`d62a35f`): the ring-3 crates are wired into `check()`, the `RUSTFLAGS` block is de-duplicated into one `RING3_RUSTFLAGS` constant (`xtask/src/build.rs:7-12`), the list is pinned by a host test, and the gate goes red on an injected error. UAL-10's contribution is the **one** `RING3_GATE_CRATES` entry `("gpui", None)` (§1.2.1) — the list's shape change to `Option<&str>` is **H2b's**, a separate follow-up slice that has already landed, not UAL-10's. UAL-10 must **not** refactor `xtask/src/build.rs`. |
 | O9 | **Whether G3's four PPM assertions are four separate checks or one composite.** | (a) four checks; (b) one composite check | **(a) four separate checks.** | `wmtest::assert_pixels` takes a list and reports the **first** failure with its coordinates (`xtask/src/wmtest.rs:353-359`); four entries give four named failure modes, and the four pixels prove four distinct things (origin, coordinate mapping, glyph background, glyph foreground). |
 | O10 | **Whether the migration stops at G5 or continues into a mouse-driven UI.** | (a) stop at G5; (b) continue into UAL-6's click-driven assertions | **(a) stop at G5.** | A click-driven UI needs the event queue (UAL-6) **and** a mouse in the `desktoptest` lane's device set; neither exists. Pulling UAL-6's numbers into UAL-10 would break the D-15 allocation and the milestone boundary. |
 
 **What is *not* an operator choice** (settled, do not relitigate): the live
-ABI stays at **40 numbers `0..=39`**; the D-15 block stays **40–60** with one
+ABI is **42 numbers `0..=41`**; the D-15 block stays **40–60** with one
 canonical table; the spatial partition (`80c5fde`) stands; the "no address
 reuse" rule stands; the fail-closed discipline stands; the cross-model
 review rule stands.
 
 ### 16.1 The anchor ledger — what moved, what did not
 
-Every `file:line` this packet cites, re-derived against **HEAD `db76389`
-plus the working tree** (the second amendment, 2026-12-04). "Moved" means
+Every `file:line` this packet cites, re-derived against **HEAD `752af2b`
+plus the working tree** (the third amendment, 2026-12-04). "Moved" means
 the *line numbers* shifted; "unchanged" means the cited content is still at
 the cited lines.
 
@@ -1677,14 +1711,15 @@ the cited lines.
 | `docs/roadmap.md:446` (UAL-3), `:448` (UAL-5) | **unchanged** | the UAL table's row numbers are stable; the table gained a row *after* UAL-9, so these did not shift |
 | `docs/agent-briefs/19-ual5-b4-pixel-assertions.md:46-50` | **unchanged** | the geometry B4 pinned |
 | `docs/agent-briefs/33-ual5-host-gate-ring3-builds.md` | **new (operator, 2026-12-03)** | **stage H2** — the host-gate hole; it owns `xtask/src/build.rs` and the wiring of the ring-3 crates into `check()` (§1.2.1) |
-| `xtask/src/build.rs:7-12` (`RING3_RUSTFLAGS`), `:19-27` (`RING3_GATE_CRATES`), `:44` (`build_ring3`), `:72-79` (the ELF check), `:121-130` (`check_ring3_builds`), `:1033-1095` (the pinned-list host test), `:1155-1201` (the `RUSTFLAGS` merge test) | **new (H2 landed, `db76389`)** | H2 de-duplicated the six repeated `RUSTFLAGS` blocks into **one** constant and wired the seven ring-3 crates into `check()`. **Any list of six `RUSTFLAGS` sites in this packet is stale** — §1.2.1, §7.2, O8 and §9 G1 are rewritten against the landed gate. |
-| `xtask/src/build.rs:164`, `:221`, `:263`, `:320`, `:387`, `:914` | **DELETED by H2 (`db76389`)** | the six repeated `RUSTFLAGS` blocks no longer exist; there is one constant at `:7-12`. Count them, don't trust either list — **there is one now.** |
+| `xtask/src/build.rs:7-12` (`RING3_RUSTFLAGS`), `:20-28` (`RING3_GATE_CRATES`), `:76` (`build_ring3`), `:97` (`build_ring3_library`), `:72-79` (the ELF check), `:117` (`check_ring3_format`), `:151` (`check_ring3_builds`), `:162` (`check`), `:166` + `:283` (the two call sites), `:1033-1095` (the pinned-list host test), `:1276-1326` (the `RUSTFLAGS` merge test) | **new (H2 landed, `db76389`; H2b landed, `d62a35f`)** | H2 de-duplicated the six repeated `RUSTFLAGS` blocks into **one** constant and wired the seven ring-3 crates into `check()`; **H2b** changed the list's type to `&[(&str, Option<&str>)]` and added the library builder. **Any list of six `RUSTFLAGS` sites in this packet is stale** — §1.2.1, §7.2, O8 and §9 G1 are rewritten against the landed gate. |
+| `xtask/src/build.rs:3-6` (the `RING3_RUSTFLAGS` scoping comment), `:406-408` | **new (H2 landed, `db76389`)** | the comment that says `code-model=large` is scoped to *this* target only |
+| the six per-invocation `RUSTFLAGS` blocks (pre-H2's `xtask/src/build.rs:164`, `:221`, `:263`, `:320`, `:387`, `:914`) | **DELETED by H2 (`db76389`)** | the six repeated `RUSTFLAGS` blocks no longer exist; there is one constant at `:7-12`. Count them, don't trust either list — **there is one now.** (Those line numbers are the **pre-H2** anchors; the same numbers now mean other code.) |
 | `docs/agent-briefs/30-ual6-8-input-timers-threads.md:80` (C6.3) | **corrected (was :36)** | UAL-6's click+key acceptance — C6.3 is at line **80**; the original `:36` was a write-time mis-derivation (the content was always correct) |
 | `docs/agent-briefs/26-std-d1-page-cap-raise.md:47,80` | **moved** (was `:25,58`) | the "passed an empty disassembly" lesson (D3b's F2); `cc4c9ce` rewrote the brief |
 | `userlib/src/lib.rs:14,18` | **unchanged** | `no_std` + `deny(unsafe_code)` |
-| `userlib/src/lib.rs:22-81` | **unchanged** | the 40 `NR_*` constants |
+| `userlib/src/lib.rs:22-87` | **moved** (was `:22-81`) | the **42** `NR_*` constants (UAL-6 added 40 and 41) |
 | `userlib/src/lib.rs:29`, `:59-67` | **unchanged** | `key_read`=30; surface 33–36; window 37–39 |
-| `userlib/src/lib.rs:214-216`, `:482-513`, `:521-545` | **unchanged** | the `key_read` / `gfx_surface_*` / `gfx_window_*` wrappers |
+| `userlib/src/lib.rs:220-222`, `:488-520`, `:527-551` | **moved** (was `:214-216`, `:482-513`, `:521-545`) | the `key_read` / `gfx_surface_*` / `gfx_window_*` wrappers — UAL-6 moved them **+4** |
 | `userlib/Cargo.toml:10` | **unchanged** | no dependencies |
 | `kernel/Cargo.toml:18` | **unchanged** | the `font8x8` dependency |
 | `kernel/src/gfx/surface.rs:8-10` | **unchanged** | `Color = u32`, `0x00RRGGBB` |
@@ -1698,14 +1733,14 @@ the cited lines.
 | `kernel/src/userland/gfx_surface.rs:455-493` | **unchanged** | the verbatim row copy |
 | `kernel/src/userland/gfx_window.rs:186` | **unchanged** | the console-band refusal |
 | `kernel/src/main.rs:475-478` | **unchanged** | the mouse init only under `wm` |
-| `mmpolicy/src/lib.rs:88` → **`:97`** | **moved (+9)** | `MAX_LIVE_SURFACES`; D1's page-cap raise shifted the file |
-| `mmpolicy/src/lib.rs:159` → **`:168`** → **`:175`** | **moved (+9, then +7)** | `MAX_WINDOWS`; D1b (`cd295cb`) shifted the file a further +7 |
-| `mmpolicy/src/lib.rs:162` → **`:171`** → **`:178`** | **moved (+9, then +7)** | `WINDOW_BORDER` |
-| `mmpolicy/src/lib.rs:165` → **`:174`** → **`:181`** | **moved (+9, then +7)** | `WINDOW_TITLE_HEIGHT` |
-| `mmpolicy/src/lib.rs:168` → **`:177`** → **`:184`** | **moved (+9, then +7)** | `WINDOW_TITLE_CAP` |
-| `mmpolicy/src/lib.rs:172,176` → **`:181,185`** → **`:188,192`** | **moved (+9, then +7)** | the minimum client area |
-| `mmpolicy/src/lib.rs:261-299` → **`:270-308`** → **`:277-315`** | **moved (+9, then +7)** | `client_frame` |
-| `mmpolicy/src/lib.rs:279-283` → **`:288-292`** → **`:295-300`** | **moved (+9, then +7)** | the client origin |
+| `mmpolicy/src/lib.rs:88` → **`:97`** → **`:102`** | **moved (+9, then +7, then +5)** | `MAX_LIVE_SURFACES`; D1's page-cap raise shifted the file, D1b (`cd295cb`) a further +7, and D1b's review fix (`752af2b`, which added `KERNEL_STACK_BYTES`) a further +5 |
+| `mmpolicy/src/lib.rs:159` → **`:168`** → **`:175`** → **`:180`** | **moved (+9, then +7, then +5)** | `MAX_WINDOWS` |
+| `mmpolicy/src/lib.rs:162` → **`:171`** → **`:178`** → **`:184`** | **moved (+9, then +7, then +5)** | `WINDOW_BORDER` |
+| `mmpolicy/src/lib.rs:165` → **`:174`** → **`:181`** → **`:186`** | **moved (+9, then +7, then +5)** | `WINDOW_TITLE_HEIGHT` |
+| `mmpolicy/src/lib.rs:168` → **`:177`** → **`:184`** → **`:188`** | **moved (+9, then +7, then +5)** | `WINDOW_TITLE_CAP` |
+| `mmpolicy/src/lib.rs:172,176` → **`:181,185`** → **`:188,192`** → **`:192,196`** | **moved (+9, then +7, then +5)** | the minimum client area |
+| `mmpolicy/src/lib.rs:261-299` → **`:270-308`** → **`:277-315`** → **`:282-320`** | **moved (+9, then +7, then +5)** | `client_frame` |
+| `mmpolicy/src/lib.rs:279-283` → **`:288-292`** → **`:295-300`** → **`:300-305`** | **moved (+9, then +7, then +5)** | the client origin |
 | `kernel/src/memory.rs:387` | **added (amendment)** | `USER_STACK_SIZE = 16 * 1024` — the ring-3 stack the G2 read-back rule is pinned against (F2-1; not cited before) |
 | `user/net/src/main.rs:20-21` | **unchanged** | `no_std` + `no_main` |
 | `user/net/src/main.rs:42-46` | **unchanged** | the seeded statics |
@@ -1719,11 +1754,11 @@ the cited lines.
 | `user/desktop/src/main.rs:124-131` → **`:125-132`** | **moved (+1)** | the console claim |
 | `user/desktop/src/main.rs:155-160` → **`:159-164`** | **moved (+4)** | the `key_read` poll |
 | `user/desktop/src/util.rs:160`, `:164`, `:174` | **unchanged** | `vga_clear`, `vga_flush`, `vga_put_cell` |
-| `xtask/src/build.rs:3-124` | **moved** | `check`; H2 added `check_ring3_format` + `check_ring3_builds` at `:136-137` |
-| `xtask/src/build.rs:146-152` | **unchanged** | the `code-model=large` scoping comment |
-| `xtask/src/build.rs:216-218`, `:258-260` | **unchanged** | the `x86_64-unknown-none` target |
-| `xtask/src/build.rs:221`, `:263` | **DELETED by H2** | the per-invocation `RUSTFLAGS` — now one constant at `:7-12` |
-| `xtask/src/main.rs:912-938` → **`:889-939`** → **`:895-945`** | **corrected, then moved (+6)** | the `smoke-user` marker vector: `vec![` at **895**, `];` at **945** — **37 entries / 36 `_OK` markers** (the `gfx: ring-3 compositor installed` install line is not a marker; see R9). The original `:912-938` covered only the middle of the vector |
+| `xtask/src/build.rs:162` (was `:132` at `5110078`, `:3-124` pre-H2) | **moved (+30 from H2b)** | `check`; H2 added `check_ring3_format` (called at `:166`) and `check_ring3_builds` (called at `:283`) |
+| `xtask/src/build.rs:3-6`, `:406-408` | **new (H2)** | the `code-model=large` scoping comment (the old `:146-152` is now the clippy package list) |
+| `xtask/src/build.rs:57`, `:221`, `:236`, `:297` | **moved** | the `x86_64-unknown-none` target flag (the old `:216-218` / `:258-260` are now other calls) |
+| the six per-invocation `RUSTFLAGS` blocks (pre-H2's `:164`, `:221`, `:263`, `:320`, `:387`, `:914`) | **DELETED by H2 (`db76389`)** | the per-invocation `RUSTFLAGS` — now one constant at `:7-12`. Count them, don't trust either list — **there is one now.** (Those line numbers are the **pre-H2** anchors; the same numbers now mean other code.) |
+| `xtask/src/main.rs:912-938` → **`:889-939`** → **`:895-945`** → **`:902-955`** | **corrected, then moved (+6, then +7)** | the `smoke-user` marker vector: `vec![` at **902**, `];` at **955** — **39 entries / 37 `_OK` markers** (the `gfx: ring-3 compositor installed` install line and `USER_EVENT_WAITING` are not `_OK` markers; see R9). The original `:912-938` covered only the middle of the vector |
 | `xtask/src/desktop.rs:205-258` | **unchanged** | `validate_user_elf` |
 | `xtask/src/desktop.rs:277-281` | **unchanged** | `vga_text_address` |
 | **`xtask/src/desktop.rs:539`** → **`:579`** | **moved (+40)** | the `pmemsave` command (concurrent desktop-lane edits) |
@@ -1754,28 +1789,31 @@ and D-13 for the **packet**, not for any slice).
 (349 lines).
 
 **Verdict: PASS-WITH-FIXES — F1 = 0, F2 = 3, F3 = 8.** Every F1/F2/F3 is
-closed **in this packet** by the amendments below. **No F1 exists**: the
-API design, the font decision and its guard, the signed-`Pixels` geometry,
-the fail-closed matrix, the scene, the marker arithmetic and the compile
-proof were all re-derived and confirmed.
+**addressed** in this packet by the amendments below — but the **first**
+amendment closed only **seven** of the eleven, and **three** of its fixes
+introduced a new problem. The second cross-model pass
+(`review-gpui-fixes.md`, §17.1) found **sixteen** further defects, all now
+closed. **No F1 exists**: the API design, the font decision and its guard,
+the signed-`Pixels` geometry, the fail-closed matrix, the scene, the marker
+arithmetic and the compile proof were all re-derived and confirmed.
 
 ### The three F2s — all closed
 
 | # | Finding | Closed by |
 |---|---|---|
-| **F2-1** | The host-gate chapter was written against a **pre-H2** tree: "the `RUSTFLAGS` string is repeated in **six** places", "`cargo xtask check` does **not** compile the ring-3 crates". **H2 landed** (`db76389`) and de-duplicated the block into one constant. | §1.2.1 is rewritten against the landed gate (`RING3_RUSTFLAGS` `:7-12`, `RING3_GATE_CRATES` `:19-27`, `build_ring3` `:44`, `check_ring3_builds` `:121-130`, the pinned-list test `:1033-1095`, the `RUSTFLAGS` merge test `:1155-1201`); §1.3's third bullet, §7.2's H1 row and the H5–H8 paragraph, O8 and §16.1's `build.rs` rows all follow. The six-site list is **deleted**, not re-pointed. |
-| **F2-2** | **G1's H1 gate could not go green as specified**: the landed list is `(crate, binary)` and `build_ring3` **fails when the ELF is absent**, but `user/gpui` is a **library** — adding it as specified makes `cargo xtask check` red with *"cargo succeeded but no ELF exists"*. | §1.2.1's **H2b** contract: the list becomes `&[(&str, Option<&str>)]` and `None` means "a library: compile it, expect no ELF". H2b is the **operator's** follow-up slice to the landed H2 — **not** G1's. §9 G1 now states the exact entry G1 adds: `("gpui", None)`. |
+| **F2-1** | The host-gate chapter was written against a **pre-H2** tree: "the `RUSTFLAGS` string is repeated in **six** places", "`cargo xtask check` does **not** compile the ring-3 crates". **H2 landed** (`db76389`) and de-duplicated the block into one constant. | §1.2.1 is rewritten against the landed gate (`RING3_RUSTFLAGS` `:7-12`, `RING3_GATE_CRATES` `:20-28`, `build_ring3` `:76`, `build_ring3_library` `:97`, `check_ring3_builds` `:151`, the pinned-list test `:1033-1095`, the `RUSTFLAGS` merge test `:1276-1326`); §1.3's third bullet, §7.2's H1 row and the H5–H8 paragraph, O8 and §16.1's `build.rs` rows all follow. The six-site list is **deleted**, not re-pointed. |
+| **F2-2** | **G1's H1 gate could not go green as specified**: the landed list is `(crate, binary)` and `build_ring3` **fails when the ELF is absent**, but `user/gpui` is a **library** — adding it as specified makes `cargo xtask check` red with *"cargo succeeded but no ELF exists"*. | §1.2.1's **H2b** contract: the list becomes `&[(&str, Option<&str>)]` and `None` means "a library: compile it, expect no ELF". H2b is a **follow-up slice** to the landed H2 — **not** G1's. §9 G1 now states the exact entry G1 adds: `("gpui", None)`. **H2b has landed** (`d62a35f`), so G1 is unblocked. |
 | **F2-3** | §9 G1 **contradicted itself** on `xtask/src/build.rs`: the Files column said "plus H2's pinned list + its host test" while the gate column said "**G1 must not touch** `xtask/src/build.rs`". "One line each" was also wrong — the pinned-list test is **auto-discovering** and needs no edit. | §9 G1's Files column now lists `xtask/src/build.rs` (**one** list entry) and drops "plus H2's pinned list + its host test"; the gate column says "**must not touch `xtask/src/build.rs` beyond the single `("gpui", None)` entry**". |
 
 ### The eight F3s — all closed
 
 | # | Finding | Closed by |
 |---|---|---|
-| **F3-1** | The packet named **three different HEADs** (`159fe7b`, `6632252`, `159fe7b`). | §1.1 now names **one** HEAD — `db76389` — and the two earlier amendment notes are superseded by the second one. §16.1's preamble follows. |
-| **F3-2** | §16.1's `mmpolicy` rows were stale by **+7** (D1b, `cd295cb`). | §16.1's eight `mmpolicy` rows carry the **+9 then +7** chain. Every **fact** was unchanged (8 windows / 2 px / 22 px / 24 bytes / 76×34 / `(x+2, y+24)`). |
-| **F3-3** | R9 and §16.1's marker-vector pointer was stale by **+6**; the **count claim was still true**. | R9 and §16.1 now point at `xtask/src/main.rs:895-945`; "37 entries / 36 `_OK` markers" is unchanged and re-confirmed. |
-| **F3-4** | §16.1 marked `26-std-d1-page-cap-raise.md:25,58` "unchanged"; it moved. | §16.1 now points at `:47,80` and the status is **moved**. |
-| **F3-5** | The mandatory `RUSTFLAGS` omitted the config's `--cfg` and the packet's "**two** flags" count was false (the config has **three**). | §7.2 and §14.1 now state **H2's `RING3_RUSTFLAGS` verbatim** — the config's three entries plus `-C code-model=large` — and drop the count claim in favour of naming the constant. |
+| **F3-1** | The packet named **three different HEADs** (`159fe7b`, `6632252`, `159fe7b`). | §1.1 now names **one** HEAD — `752af2b` — and the earlier amendment notes are superseded by the third one. §16.1's preamble follows. |
+| **F3-2** | §16.1's `mmpolicy` rows were stale by **+7** (D1b, `cd295cb`). | §16.1's eight `mmpolicy` rows carry the **+9 then +7** chain (seven rows; `MAX_LIVE_SURFACES` moved **+9** only), plus the **+5** from D1b's review fix. Every **fact** was unchanged (8 windows / 2 px / 22 px / 24 bytes / 76×34 / `(x+2, y+24)`). |
+| **F3-3** | R9 and §16.1's marker-vector pointer was stale by **+6**; the **count claim was still true**. | R9 and §16.1 now point at `xtask/src/main.rs:902-955`; the counts are re-derived there (**39 entries / 37 `_OK` markers** — see R9 and §17.1's N13). |
+| **F3-4** | §16.1 marked `26-std-d1-page-cap-raise.md:25,58` "unchanged"; it moved. | §16.1 now points at `:47,80` and the status is **moved**. §3.6's in-text citation follows (§17.1's N11). |
+| **F3-5** | The mandatory `RUSTFLAGS` omitted the config's `--cfg` and the packet's "**two** flags" count was false (the config has **three**). | §7.2 and §14.1 now state **H2's `RING3_RUSTFLAGS` verbatim** — the config's **three** flags plus `code-model=large` — naming the constant. |
 | **F3-6** | §5.2's "anything the kernel does not define returns `None`" contradicted the pinned `classify`, which accepts the whole control range. | §5.2's decision 2 now says the **whole ASCII control range** is accepted with the **raw byte preserved**, and names the five codes the kernel currently emits. |
 | **F3-7** | `user/net/src/window.rs:35-36` was cited for "reads 16 bytes"; the buffer is at `:62-67`. | §9 G2 and §16.1 now point at `:62-67` (and keep `:35-36` only as the *rationale comment*). |
 | **F3-8** | §1.3 attributed the framebuffer-size gate to "the lane"; it exists only in the **desktop** lane. | §1.3 now says "the **desktop** lane's framebuffer-size gate … is the precondition for **G3**" and states that G2's `smoke-user` lane has **no** such gate and fails loudly if the framebuffer is too small. |
@@ -1790,3 +1828,39 @@ wiring was not built end to end (the path-dependency-across-standalone-
 workspaces claim **was** confirmed in a scratch). The live
 `cargo xtask check` was not run (other agents' in-flight edits make it
 known-red — not a packet defect).
+
+### 17.1 The fixes' own re-review (2026-12-04) — sixteen findings
+
+**Reviewer:** MiniMax-M3.1-Flash, again, against the **first amendment's
+fixes**. **Report:**
+`/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/review-gpui-fixes.md`.
+**Verdict: PASS-WITH-FIXES** — no design defect; the eleven findings were
+**not all genuinely closed** (**4** CLOSED, **3** CLOSED-BUT-INTRODUCED-A-NEW-
+PROBLEM, **4** PARTIAL, **0** NOT CLOSED), and **16** new findings were filed
+(**4** of them introduced by the fixes themselves). **All sixteen are closed
+below.**
+
+| # | Finding | Closed by |
+|---|---|---|
+| **N1** | §16.1's `build.rs:3-124` row stated a **wrong fact** (introduced by the fix): `check` is at `:132`, and the two calls are at `:136` and `:253`, not `:136-137`. | §16.1's row is re-derived against the landed gate: `:162` for `check` (the `+30` from H2b), `:166` and `:283` for the two call sites. |
+| **N2** | §9's **G1 table row was split across six physical lines**, so the table did not render and G1's "Depends on / Files / Acceptance gate / Size" cells were empty — the packet's central scope definition was the row that broke (introduced by the fix). | §9's G1 row is back on **one physical line**. |
+| **N3** | §7.2's parenthetical said the `--cfg` was **missing** — it is in the string printed four lines above — so it contradicted the sentence it annotated (introduced by the fix). | The parenthetical now says the `--cfg` is **inert** for `user/gpui` but is stated anyway, because the string must reproduce the config's effective rustflags. |
+| **N4** | §1.1's anchor note had a **duplicated fragment** (`f117668` → `8ea2572` (which closed / while the packet was being written: …), introduced by the fix) and the sentence never closed. | §1.1's anchor note is rewritten as one sentence and now names the single HEAD `752af2b` and the full commit chain. |
+| **N5** | §9's preamble still said "**G1 is unblocked today**", contradicting the new H2b dependency (§1.2, §1.2.1, the G1 row's *Depends on* cell and the packet's own amendment note). | §9's preamble says "**G1 is unblocked once H2b lands** — and **H2b has landed** (`d62a35f`), so G1 is unblocked **now**". |
+| **N6** | H2b was called a "**one-line**" change; it is not — it is a **type** change plus the builder's ELF check (`+150/−29`). | §0's amendment note and §1.2 now call it "a small follow-up slice (a type change plus the builder's ELF check — **not** one line)". |
+| **N7** | The live-ABI claims were **false at the packet's own HEAD**: §0, §1.1, §13, §16 and §1.3 all said "40 numbers `0..=39`" / "the next free number is 40" / "UAL-6 has no execution packet yet", while `userlib` already carried **42** constants (UAL-6 landed *before* the fix commit — the amendment's commit enumeration simply forgot it). | Every one of those sites now says **42 numbers `0..=41`**; §1.1's anchor points at `userlib/src/lib.rs:22-87`; §1.3's UAL-6 bullet says UAL-6 **has landed** and keeps the packet's polled-`key_read` design as a **deliberate choice** (§5.2, §5.3). |
+| **N8** | §16.1's four `userlib` rows were stale — all moved **+4** with UAL-6 — and all were marked "unchanged". | §16.1 now carries `:22-87` (42 constants), `:220-222`, `:488-520` and `:527-551`, each marked **moved**. §1.1's wrapper row follows. |
+| **N9** | Three more §16.1 `xtask/src/build.rs` rows pointed at **unrelated code** (the old `:146-152` is now the clippy package list; the old `:216-218` / `:258-260` are now other calls). | §16.1 now names `:3-6` and `:406-408` for the scoping comment and `:221` / `:236` / `:297` for the target flag, and adds the two new rows the third amendment introduced. |
+| **N10** | §1.1's fact table and §11 still carried the pre-`+7` (now pre-`+5`) `mmpolicy` anchors. | §1.1's two rows and §11 now cite `:180,184,186,282-320` (the origin at `:300-305`) and `:180,186,188,192`; §16.1 records the full **+9 → +7 → +5** chain. |
+| **N11** | §3.6 still cited the pre-move `26-std-d1` anchor (`:25,58` — neither line is the "passed an empty disassembly" lesson, which lives at `:47` and `:80`). | §3.6 now cites `docs/agent-briefs/26-std-d1-page-cap-raise.md:47,80`. |
+| **N12** | The packet still named **three different HEADs**: `:1204`, `:1523` and `:1578-1579` all said `159fe7b`. | All three now say `752af2b`, the single HEAD named in §1.1. |
+| **N12b** | §1.3's framebuffer precondition did not record the **596-vs-600 gap**: the harness's floor (596) was **one row looser** than the kernel's compositor floor (600, `kernel/src/gfx/mod.rs:60`), so a 864 × 596 screen passed the harness gate and then failed **inside** the kernel — loudly (`UnsupportedGeometry` → `ENOSYS` → `FATAL:`), never as a false pass. That was B4's own **F3-1**. | §1.3 states the gap and says the gate was **raised from 596 to 600** in the same commit that corrected this packet, so the two floors now agree at **600**. The change itself is a one-line edit to `xtask/src/desktop.rs:312-313` plus its host-test fixtures. |
+| **N13** | The marker counts had **drifted** since the fix commit: UAL-6's lane markers landed, so the vector is now **39 entries / 37 `_OK` markers**, not 37 / 36. The **insert point is unchanged** (`USER_WINDOW_OK` = entry 32, `USER_NET_OK` = entry 33). | R9, §14.2, §16.1 and §9 G2 now carry the re-derived counts (**39 entries / 37 `_OK` markers**; G2's insert makes it **38 → 39 markers** and **40 → 41 vector entries** — see R9), and §16.1 re-points the vector at `xtask/src/main.rs:902-955`. |
+| **N14** | The merge-test anchor was **four lines short** (`:1155-1201`; the closing brace is at `:1205`). | All five citations now say `:1276-1326` (the test moved with H2b's rewrite). |
+| **N15** | §17 mis-described **two** of its own closures: the F3-5 row said the fix "drop[s] the count claim" when the packet says "**three**", and the F3-2 row said "eight `mmpolicy` rows carry the **+9 then +7** chain" when only **seven** do (`MAX_LIVE_SURFACES` moved **+9** only). | Both rows are reworded to match what the packet actually says. |
+| **N16** | §17 claimed "Every F1/F2/F3 is closed **in this packet**", which was **false** — four of the eleven were only partially closed and three closed-but-introduced-a-new-problem. | §17's verdict paragraph now says "**addressed**", states the **seven / three / four** breakdown, and points at this §17.1 — where all sixteen are closed. |
+
+**What the second reviewer could not verify:** no Docker/QEMU lane (operator-exclusive);
+the live `cargo xtask check` (other agents' in-flight edits); the end-to-end build of the
+`user/gpui` crate and its `xtask` dev-dependency wiring (the crate does not exist yet);
+and §7.3's compile proof (it was **reproduced by the source review**, not re-run).

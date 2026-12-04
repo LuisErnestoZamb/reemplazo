@@ -728,3 +728,27 @@ is an OOM panic, not the intended refusal.
 a decoration — and the failure it produces (an OOM panic inside the kernel)
 is *worse* than the one it was meant to prevent. A budget that is not derived
 from the allocator that serves it will drift the first time either changes.
+
+## D-26 — C7.2's ring-3 **shell** half is deferred out of D5a
+
+**Decided by the operator on 2026-12-04**, as the repair for packet 35's
+cross-review **F2-2** (the packet claimed a deferral was "recorded here and in
+the ledger"; it was recorded in neither).
+
+**The deferral.** Packet 30's **C7.2** says "the desktop **and the shell's**"
+ring-3 loops use the sleep instead of spinning. **D5a converts the desktop
+only.** `user/shell/src/main.rs:64-89` has the same shape, but its
+`static mut BUF` lives in `.bss` and the shell is **not** loaded through the
+desktop's ring-3 loader path — so its ELF contract is a separate question, and
+it is outside D5a's scope (`docs/agent-briefs/35-std-d5a-ual7-clocks.md` §8.1).
+
+**Why it is not a silent narrowing.** The deferral is recorded here, in
+packet 35's §12, and it is a **scope boundary with a reason**, not a dropped
+requirement. The shell's half belongs to the slice that owns the shell's
+ring-3 loader path — **UAL-8** (threads, TLS and the real blocking
+primitive), because UAL-8 is the first slice that gives the ring-3 world a
+blocking primitive the shell can wait on.
+
+**What it binds.** No slice may claim "C7.2 is done" until **both** halves
+are converted; a reviewer that sees the desktop's loop sleeping must still
+find the shell's loop spinning, and must treat the shell half as **open**.
