@@ -1,11 +1,27 @@
 # Stage D5a + UAL-7 — the three clocks (42, 43, 44)
 
-**Status:** ready to launch, **after the 2026-12-04 rewrite**. The first
-version of this packet was **cross-reviewed and FAILED** — 4 F1, 4 F2, 7 F3
-(`/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/review-brief-35.md`).
-Every finding is closed in this rewrite; §13 is the record.
+**Status:** ready to launch, **after the 2026-12-04 rewrite and the third
+cross-review's fixes**. The first version of this packet was **cross-reviewed
+and FAILED** — 4 F1, 4 F2, 7 F3
+(`/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/review-brief-35.md`);
+§13 is that record. The rewrite was **FAILED again** — 1 F1, 3 F2, 6 F3
+(`review-brief-35-r2.md`); §14 is that record. The **third** cross-review
+landed **PASS-WITH-FIXES — F1 × 0, F2 × 2, F3 × 8**
+(`review-brief-35-r3.md`): the **architecture holds** (both prior F1s are
+genuinely closed, and the reviewer proved the §6 seam compiles and reproduced
+§6.3's three negative claims exactly). What remained were **two F2s, both in
+the gate/STOP prose rather than in the design**, and **eight F3s**, mostly
+citation precision plus two operator-side documentation leftovers. **All ten
+are closed in this revision; §15 is the record.**
 
-**Author:** Kimi K3.1 Pro. **Reviewer:** a model that did not author it.
+**Author:** Kimi K3.1 Pro. **Reviewer:** MiniMax-M3.1-Flash (the third pass);
+a model that did not author it.
+
+**The slice's author and reviewer are not the packet's** (D-30, 2026-12-04):
+the **code** is authored by **GLM-5.3-Flash**, and the **reviewer of record**
+for a GLM-authored slice is **Kimi K3.1 Pro**. The line above names the
+*packet document's* author and reviewer. This packet is **not yet
+implemented** and **not yet re-reviewed**.
 
 This is the first slice of the **`std` port's S1 stage** and, at the same
 time, **UAL-7** (timers and frame pacing). The two are **the same work** —
@@ -240,7 +256,7 @@ its own failure modes:
 
 | Refinement | Why not now |
 |---|---|
-| **Read the PIT's live counter** (ports `0x40`/`0x41`) | The PIT is programmed in **mode 3** (`kernel/src/pit.rs:30`), whose counter is reloaded each period and decrements by **2** per input clock. Reconstructing sub-tick time from a reloading, ×2-decaying counter is racy and fiddly — the opposite of this repository's fail-closed discipline. |
+| **Read the PIT's live counter** (ports `0x40`/`0x41`) | The PIT is programmed in **mode 3** (the SAFETY comment at `kernel/src/pit.rs:29-30`), whose counter is reloaded each period and decrements by **2** per input clock. Reconstructing sub-tick time from a reloading, ×2-decaying counter is racy and fiddly — the opposite of this repository's fail-closed discipline. |
 | **`rdtsc`** | The TSC is already used in the kernel, but only as an **entropy** source (`kernel/src/entropy.rs:59,85,123-129`) — never as a clock. To be a clock it needs a **frequency calibration** against the PIT, a 64×64→128 multiply/divide in `no_std` (a runtime call), and a documented story about what happens if the calibration is wrong. The TSC's *invariance* on the target is not something this repository may assume silently. |
 | **Raise `pit::HZ`** | 100 → 1000 Hz would give 1 ms ticks, but it multiplies the interrupt rate by ten on a 2.16 GHz Core2 and changes the timing assumptions of the **whole** network stack (`kernel/src/clock.rs` documents smoltcp's 10 ms delayed-ACK tolerance). That is a wide blast radius for a clock slice. |
 
@@ -474,6 +490,17 @@ and `std/src/sys/time/mod.rs` exports only `Instant`, `SystemTime` and
 (`docs/std-port-plan.md:136` lists `sys/thread`'s `sleep` as a *separate*
 required backend; `:215` names `thread::sleep` as syscall 44's consumer).
 
+**The plan's row 44 is half-stale, and this slice must fix it.** The row's
+consumer cell names **two** consumers; the second is an `Instant`-based
+sleep method that **does not exist** in the pinned nightly (§1.4 — there is
+no such method on `std::time::Instant` at all), so the cell advertises a
+consumer that cannot exist. §8.1 therefore authorises **two** edits to
+`docs/std-port-plan.md`: the §4 table's **stage column** for row 44 (set to
+**D5a**), and row 44's **consumer cell**, which must be reduced to
+**`thread::sleep`** alone — the non-existent second consumer is **deleted**,
+not reworded. Do not "inherit" the stale cell by citing the plan as
+evidence: after this slice, the plan's row 44 and §6.1 must agree.
+
 So a slice that patched only `sys/time` would leave `thread::sleep` as
 `panic!("can't sleep")` — and the §9.1 host gate (which compiles and links)
 **would not see it**. The slice's headline `std` claim would be false while
@@ -510,6 +537,12 @@ order**, and `0005` deliberately layers on the S0 body `0001` introduced).
 `0006` may edit `sys/alloc/reemplazo.rs` — the **patch files** `0001`–`0005`
 are frozen, but the *series* is allowed to re-point the file `0005`
 introduced, exactly as `0005` re-pointed the file `0001` introduced.
+
+**`0006`'s upstream file set is exactly rows 1–7 of the table above**: it
+**creates** rows 1, 4 and 6, **edits** rows 2, 3 and 5, and **re-points**
+row 7. No patch in `0001`–`0005` touches `sys/mod.rs`, `sys/time/mod.rs` or
+`sys/thread/mod.rs` — `0006` is the patch that introduces those three
+edits, and §11 item 5 is scoped to the same seven-file boundary.
 
 ### 6.3 The seam — one definition, and how every backend reaches it
 
@@ -613,10 +646,25 @@ blind for every future cfg in `std`), and **do not** edit
 ### 6.4 What the backends must provide
 
 **`sys/time/reemplazo.rs`** — the `Instant` / `SystemTime` / `UNIX_EPOCH`
-surface, mirroring **`std/src/sys/time/unsupported.rs`'s exact API**
-(the template: `Instant(Duration)`, `SystemTime(Duration)`,
-`UNIX_EPOCH`, `checked_sub_instant`, `checked_add_duration`,
-`checked_sub_duration`, `SystemTime::MAX/MIN`, `sub_time`):
+surface, mirroring **`std/src/sys/time/unsupported.rs`'s exact API**.
+
+**Copy `unsupported.rs` verbatim and replace the three bodies** — the
+template's exact shape is `library/std/src/sys/time/unsupported.rs:1-49`,
+and it is the template's **derives** that matter as much as its items:
+
+- `#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]` on
+  **both** `Instant` and `SystemTime`
+  (`library/std/src/sys/time/unsupported.rs:3` and `:6`; the public wrappers
+  derive the same set — `library/std/src/time.rs:153` and `:246`). The
+  backend **must** implement all of them: `std::time` requires them, so a
+  backend written without the derive line **does not compile** — and §6.5
+  / §11 item 2 turn any new diagnostic into a **STOP**, so the omission
+  would halt the slice on a diagnostic the packet itself caused.
+- `Instant(Duration)`, `SystemTime(Duration)`, `UNIX_EPOCH`,
+  `checked_sub_instant`, `checked_add_duration`, `checked_sub_duration`,
+  `SystemTime::MAX/MIN`, `sub_time`.
+
+Only the three bodies change:
 
 - `Instant::now()` → `clock_monotonic` (42) → `Duration::from_nanos(ns)`.
 - `SystemTime::now()` → `clock_realtime` (43) → `Duration::from_nanos(epoch_ns)`.
@@ -627,7 +675,41 @@ surface, mirroring **`std/src/sys/time/unsupported.rs`'s exact API**
 - **chunk first**: split `dur` into pieces of at most `MAX_SLEEP_NS` (60 s);
 - for each piece: compute `deadline = clock_monotonic() + piece` via the
   seam, and call `clock_sleep` (44) with that **absolute** deadline;
-- repeat until the whole duration has elapsed.
+- repeat until the whole duration has elapsed — **the loop is spelled out
+  below**, because "until the duration has elapsed" has two possible
+  implementations and only one of them terminates.
+
+**The chunk loop is duration-consuming, and it terminates without the
+clock.** The loop is spelled out here so that the host harness cannot hang
+on it and so that "repeat until the whole duration has elapsed" has exactly
+one implementation:
+
+```text
+remaining = dur
+loop {
+    if remaining == ZERO          -> break            // no syscall (below)
+    piece    = min(remaining, MAX_SLEEP_NS)           // 60 s
+    base     = clock_monotonic()                      // a FRESH reading, every chunk
+    deadline = base + piece                           // absolute, in the monotonic epoch
+    clock_sleep(deadline)                             // 44
+    remaining = remaining - piece                     // <- the loop's termination
+}
+```
+
+- The loop decrements `remaining`; it does **not** re-read the clock to
+  decide whether it is finished. **Termination therefore does not depend on
+  the clock advancing** — a clock-driven loop would hang in a harness whose
+  fake `clock_sleep` does not move the fake clock, and that is exactly the
+  ambiguity this section removes.
+- `base` is a **fresh** reading **per chunk**. The backend's reading
+  precedes the kernel's own (`now_kernel ≥ now_backend`), so
+  `deadline − now_kernel ≤ MAX_SLEEP_NS` and §4.3's `>` test at step 2
+  never fires. A single `start` reading reused across chunks would break
+  that bound after an oversleep.
+- `base + piece` is a **checked** add; on overflow, **abort loudly**
+  (below). The total slept is **at least** `dur`, because the kernel's
+  contract is "never return before the deadline" and the sum of the pieces
+  is exactly `dur`.
 
 **The chunking comes first on purpose.** If the backend computed
 `deadline = now + dur` for the *whole* duration first, the kernel would
@@ -668,11 +750,20 @@ target_os = "reemplazo" => {
 ```
 
 Upstream's **generic** `sleep_until`
-(`std/src/sys/thread/mod.rs:154-168`) is compiled for this target (it is
-not in that file's exclusion list) and loops on `sleep(delay)`, so it works
-unchanged — and it is **unstable** to call
-(`std::thread::sleep_until`, `feature = "thread_sleep_until"`). The stable
-path is `std::thread::sleep`.
+(`std/src/sys/thread/mod.rs:154-169`, excluded for a list of operating
+systems at `:138-153` that does **not** include `target_os = "reemplazo"`)
+is compiled for this target and loops on `sleep(delay)`, so it works
+unchanged — **except** at the zero-delay boundary: the generic loop is
+`while let Some(delay) = deadline.checked_duration_since(Instant::now())`,
+and a `delay` of exactly **zero** means this slice's `dur == 0` →
+**no syscall at all** rule (§6.4) applies, so the loop re-reads
+`Instant::now()` and **busy-spins** until the next 10 ms tick instead of
+issuing a syscall. That is a short busy-spin at the boundary, and it is a
+**documented edge, not a defect**: the API is **unstable** to call
+(`std::thread::sleep_until`, `feature = "thread_sleep_until"`), so no
+stable program can reach it. The stable path is `std::thread::sleep`, and
+that one has **no** such edge (`sleep(ZERO)` returns immediately, with no
+syscall and no spin).
 
 ### 6.5 The `std` build's diagnostic count
 
@@ -719,11 +810,15 @@ must update **all** of:
 1. the **title**: `# Userland syscall ABI (live, numbers 0–44)` — the guard
    parses the optional `numbers MIN–MAX` range and checks it against the
    table's bounds. **The en dash is not optional**
-   (`abi.rs:683-692` panics on a malformed range);
+   (`doc_title_range`, `xtask/src/abi.rs:667-693` — the en-dash split and
+   its panic are at `:683-685`);
 2. the **prose summary**: the paragraph containing **"live surface is the"**
    must state **"the 45 numbers `0..=44`"** — the guard checks the stated
    count against the table's **row count** and the stated range against the
-   table's min/max (`abi.rs:1179-1261`). Because UAL-6 has landed
+   table's min/max (the three assertions are
+   `xtask/src/abi.rs:1271-1284`; the title check is invoked at `:1285` —
+   both inside the test `syscall_abi_doc_summary_line_matches_the_table`,
+   `xtask/src/abi.rs:1202-1286`). Because UAL-6 has landed
    (§1.3), the range is **contiguous** — 45 rows, min 0, max 44;
 3. the §4 table: three new rows, **42**, **43** and **44**, with the exact
    names `clock_monotonic`, `clock_realtime` and `clock_sleep`. The guard
@@ -756,7 +851,7 @@ must update **all** of:
 | `std` port | `user/stdpal/patches/0006-std-*-reemplazo-s1.patch` (new), `user/stdpal/README.md`, `user/stdpal/PATCHING.md`, `user/stdpal/STD-BUILD-LOG.md`, the **committed** host harness (§6.3's invariant; the D4 alloc harness's mount **must** change because D4's seam moved), the **new clock harness** `user/stdpal/clock-harness/` (new directory: `harness.rs` + `run.py`, a **separate** harness — not an extension of the D4 one — because it proves the **time/thread** backends, not the allocator), optionally `user/stdpal/examples/std-linked.rs` |
 | ring-3 proof | `user/desktop/src/main.rs` (+ its own files if you split them) |
 | lanes | `xtask/src/main.rs` (the `desktoptest`/`smoke-user` marker wiring **only**), `xtask/src/desktop.rs` (the new assertions **only**) |
-| plan tables | `docs/std-port-plan.md` (the §4 table's stage column), `docs/agent-briefs/20-std-port-s1.md`, `docs/agent-briefs/30-ual6-8-input-timers-threads.md` |
+| plan tables | `docs/std-port-plan.md` (the §4 table's **stage column** for row 44 — set it to **D5a** — **and** row 44's **consumer cell**, which must be reduced to `thread::sleep` alone; its second, `Instant`-based consumer names an API that does not exist in the pinned nightly, §1.4, and must be **deleted** — §6.1), `docs/agent-briefs/20-std-port-s1.md`, `docs/agent-briefs/30-ual6-8-input-timers-threads.md` |
 
 ### 8.2 Files this slice must **not** touch
 
@@ -821,7 +916,8 @@ dozens of `relocation R_X86_64_32S out of range` errors. Use **H2's**
 **three** target rustflags plus `-C code-model=large`. `RUSTFLAGS`
 **replaces** the config's list, so the `--cfg` must be restated or the
 effective rustflags differ from the repository's — H2's host test
-(`build.rs:1155-1201`) pins that equivalence.
+(`ring3_rustflags_merge_the_root_target_config`, `xtask/src/build.rs:1277-1327`
+— the `#[test]` attribute through the closing brace) pins that equivalence.
 
 **Never** use `-C target-cpu=native`; the baseline is x86-64-v1
 (SSSE3 ceiling).
@@ -853,8 +949,35 @@ bound **passes before the change too**. It is an **anti-spin** guard, not
 evidence of the sleep. The **load-bearing** assertion is §10 item 1's
 **measured sleep-not-early delta** — the elapsed time must be **≥** the
 requested duration — and §10 item 2's mutation proves the anti-spin guard
-is live by replacing `idle_syscall()` with a spin and watching the bound
-fail.
+is live by replacing the **desktop's** `clock_sleep(deadline)` call with a
+tight `clock_monotonic()` polling loop and watching the bound fail.
+
+**The witness and the mutation must live on the same layer.** The bound
+measures the **ring-3** loop's iteration count, so the mutation that makes
+it fail must be **in the ring-3 loop**. A **kernel-side** spin is the
+**wrong witness** for this bound, for two independent reasons:
+
+1. While the kernel spins, the ring-3 process is *inside* the syscall, so it
+   makes **fewer** ring-3 calls, not more. The desktop's poll count is
+   unchanged (or lower) over the same elapsed window, so the bound still
+   **passes**. A kernel-side spin cannot produce the claimed observable.
+2. The `int 0x80` path runs with **IF=0**
+   (`kernel/src/userland/syscall.rs:237-250`), and `idle_syscall()` is
+   `sti; hlt; cli` (`kernel/src/power.rs:68-75`) — the `sti` is what lets
+   IRQ0 fire. A bare `spin_loop()` in its place leaves **IF=0**, so
+   **IRQ0 never fires**, so `crate::pit::tick()` (`kernel/src/idt.rs:398`)
+   never runs, so `pit::ticks()` — and therefore `now_ns()` — is **frozen**.
+   §4.3's exit condition (`now_ns() >= deadline_ns`) can then never become
+   true and the kernel spins **forever** in ring 0 at 100 % CPU with
+   interrupts disabled. The operator's lane times out; it does not "watch
+   the bound fail".
+
+> **⛔ FORBIDDEN — the kernel-side spin mutation hangs the machine.**
+> Never write a bare `spin_loop()` where `idle_syscall()` belongs inside
+> `clock_sleep`. Even a `sti; spin_loop()` form is the **wrong witness**
+> (point 1 above): it does not change the ring-3 poll count, and it burns a
+> core, which is the thing this slice exists to stop. §10 item 2 states the
+> mutation that is actually legal.
 
 Do not describe the anti-spin bound as "proof that the sleep works"; it is
 a guard against a regression to a busy-loop.
@@ -880,6 +1003,48 @@ reason:
 5. **`sleep(ZERO)` issues a syscall** → the harness's no-syscall assertion
    fails.
 
+**The fake-clock contract — state it, then hold it.** The harness's fake
+kernel must model the real kernel's contract exactly enough that mutations
+1–5 are **non-vacuous**. The contract is:
+
+- the fake kernel keeps a **fake monotonic clock**, in **nanoseconds**,
+  starting at a fixed non-zero value;
+- `clock_monotonic` (**42**) returns the fake clock's **current** value;
+- `clock_realtime` (**43**) returns a fixed epoch value, independent of the
+  fake monotonic clock;
+- `clock_sleep(deadline)` (**44**) **advances the fake monotonic clock to
+  `deadline`** and returns `0` — that is the kernel's real promise ("never
+  return before the deadline", §2.3);
+- `clock_sleep(deadline)` with `deadline` beyond
+  `fake_now + MAX_SLEEP_NS` returns **`-EINVAL`** and does **not** advance
+  the clock — this is what makes mutation 2 observable;
+- `clock_sleep` with a **negative** deadline returns **`-EINVAL`**;
+- the fake kernel **counts** every syscall it receives, per number — this is
+  what makes mutation 5 observable.
+
+**Why the contract matters, and why the harness cannot hang.** §6.4's chunk
+loop is **duration-consuming** (it decrements a remainder; it does not
+re-read the clock to decide whether it is finished), so the backend's loop
+terminates **even if** the fake clock never advances. The harness must
+still assert the **total fake elapsed time** ≥ the requested duration
+after a `sleep`, and the fake clock advancing to the deadline is what makes
+that assertion meaningful. The harness must also bound every loop it
+drives (a per-deadline call cap, and a total wall-clock cap on the run) —
+a mutation that turns the loop into a clock-driven one must make the suite
+go **red on the cap**, never hang.
+
+**Each mutation has a named witness.** State the witness next to each
+mutation, so a reviewer can tell a *failing-for-the-right-reason* run from
+a *failing-for-another-reason* run:
+
+| # | mutation | witness |
+|---|---|---|
+| 1 | relative deadline | the fake kernel's recorded deadline ≠ the expected absolute deadline |
+| 2 | chunking dropped | the fake kernel returns `-EINVAL` for the over-cap deadline |
+| 3 | fabricated `0` | the harness's "the program aborted" assertion |
+| 4 | 42 ↔ 43 swapped | the fake kernel's per-number dispatch (42 must be monotonic, 43 must be epoch) |
+| 5 | `sleep(ZERO)` issues a syscall | the fake kernel's per-number syscall counter |
+
 ---
 
 ## 10. The reviewer's attack list
@@ -887,9 +1052,25 @@ reason:
 1. **The sleep returns no earlier than the deadline.** Measure it; do not
    reason about it.
 2. **The sleep does not burn CPU.** The anti-spin bound (§9.2) must fail
-   loudly if the sleep is replaced by a spin. Try the mutation: replace
-   `idle_syscall()` with a `spin_loop()` in `clock_sleep`, and the
-   desktop's poll count must blow past the bound.
+   loudly if the sleep is replaced by a spin. **The mutation is on the
+   ring-3 side** — the bound measures the ring-3 poll count, so the mutation
+   must be in the ring-3 loop. Replace the desktop's `clock_sleep(deadline)`
+   call with a tight `clock_monotonic()` polling loop (no sleep at all) and
+   the desktop's poll count must blow past the bound — by four orders of
+   magnitude, exactly as §9.2 predicts.
+   **A kernel-side spin mutation is forbidden** — it is the wrong layer
+   (the ring-3 process is *inside* the syscall while the kernel spins, so it
+   polls *less*, not more) and the bare form **hangs the kernel**: the
+   `int 0x80` path runs with IF=0, so without `idle_syscall()`'s `sti`
+   IRQ0 never fires, `pit::ticks()`/`now_ns()` freeze, and §4.3's exit
+   condition can never become true — an infinite ring-0 spin with
+   interrupts disabled. See §9.2's warning.
+   **If a kernel-side mutation is wanted**, take the **bounded** one:
+   make `clock_sleep` **return `0` immediately** instead of waiting for the
+   deadline (keep `idle_syscall()` and its `sti` exactly as they are). That
+   mutation returns at once — it cannot hang the machine — and it is
+   witnessed by **§10 item 1's sleep-not-early delta** (the elapsed time
+   comes back far below the requested duration).
 3. **The sleep is bounded.** A deadline beyond `MAX_SLEEP_NS` must be
    refused with `EINVAL`, and the `std` backend must **chunk** rather than
    refuse a long sleep.
@@ -947,9 +1128,17 @@ fires:
 4. The monotonic base cannot be derived from `pit::ticks()` without changing
    `pit::HZ` or the tick's atomic ordering — report it rather than changing
    the interrupt path (§3.1, §4.5).
-5. **The seam cannot be shared** without editing an upstream file the
-   patch series does not already own — report it. The series may re-point
-   `sys/alloc/reemplazo.rs` (§6.2), but nothing else.
+5. **The seam cannot be shared** without editing an upstream file **outside
+   the seven files in §6.2 (rows 1–7)** — report it. Within that set the
+   series may **create** rows 1, 4 and 6 (`sys/reemplazo.rs`,
+   `sys/time/reemplazo.rs`, `sys/thread/reemplazo.rs`), **re-point** row 7
+   (`sys/alloc/reemplazo.rs`, which patch `0006` may re-point exactly as
+   `0005` re-pointed what `0001` introduced), and **edit** rows 2, 3 and 5
+   (`sys/mod.rs`, `sys/time/mod.rs`, `sys/thread/mod.rs`) — **nothing else**.
+   (Those three edits are **required** by §6.2's design: the seam is
+   declared once in `sys/mod.rs`, and the two backends are mounted as
+   **children** of their own `sys` submodule. §11 item 10 uses the same
+   seven-file boundary.)
 6. **The mount invariant (§6.3) cannot be satisfied** in both harnesses —
    report it with the compiler's message.
 7. The RTC read cannot be reused from `kernel/src/rtc.rs` — report it rather
@@ -1011,7 +1200,7 @@ written.
 | **F1-4** | The scheduler cannot park a blocked task: `schedule` un-blocks it and PID0 is never a `Ready` candidate. | §4.3 (**D-22**): the kernel-side park, no scheduler change, no process switch, stated honestly; §11 item 3 makes "improving" it into a scheduler block a STOP. |
 | **F2-1** | `Process`'s deadline field lives in `process.rs`, outside the allowlist. | **Dissolved**: the design has **no per-process deadline field** — the deadline is a local in the syscall. §8.2 forbids touching `process.rs`. |
 | **F2-2** | The iteration-count bound passes **before** the change too (the old loop is already paced at ~100 Hz), so it does not prove what it claimed. | §12's deferral note and §9.2: the bound is labelled an **anti-spin** check, and the load-bearing assertion is the **measured** sleep-not-early delta. §4.3 states the duty-cycle claim's scope honestly. **The first rewrite labelled the bound without defining it — §14's F2-3 supplies the definition.** |
-| **F2-3** | `Instant::sleep_until` does not exist in the pinned nightly. | §1.4 states the fact (the real API is the **unstable** `std::thread::sleep_until`); §6.4 keeps the stable `thread::sleep` path as the one that matters. |
+| **F2-3** | `std::time::Instant` has **no** sleep method in the pinned nightly (neither a `sleep` nor a `sleep_until`). | §1.4 states the fact (the absolute-deadline API is the **unstable** `std::thread::sleep_until`); §6.4 keeps the stable `thread::sleep` path as the one that matters. |
 | **F2-4** | The packet silently halved packet 30's C7.2 without recording the deferral. | §12 records the deferral explicitly, with the reason and the scope boundary; the ledger record is **D-26** (§14's F2-2). |
 | **F3-1** | The ISA baseline was stale (D3b's 4906/86, not D4's 5211/87). | §6.6 carries D4's numbers **and** says the counts move as the backend grows; only the forbidden-set zeros are the gate. |
 | **F3-2** | The `rtc.rs` line citations were wrong. | §3.2 now cites `:48-86` for `now_epoch` (with `rtc::to_epoch` called at `:82`), `:49-58` for the UIP wait, and `UIP_SPINS` at `:43`. **The first rewrite cited `:79-84`, the century loop — §14's F3-1 corrects it.** |
@@ -1045,3 +1234,33 @@ that would have made it imprecise.
 | **F3-4** | §6.3 never stated the seam's **visibility** — which is the exact defect D-23 exists to remove (`E0603` on a private `unsafe fn`). | §6.3 states it: "`reemplazo_syscall` is `pub(crate) unsafe fn`. A *private* one is `E0603`." |
 | **F3-5** | §8.1 named no path for the **new clock harness**, so the scope was not self-contained. | §8.1's `std port` row names `user/stdpal/clock-harness/` (new: `harness.rs` + `run.py`, a **separate** harness — it proves the time/thread backends, not the allocator); §6.3 and §9.1 name the same path. |
 | **F3-6** | §6.4's bullet order implied computing `now + dur` **before** chunking — which the kernel would refuse with `EINVAL` for any `dur > 60 s`. | §6.4 now chunks **first**, with the reasoning ("each chunk's deadline is therefore never more than `MAX_SLEEP_NS` ahead of the kernel's own reading") and the `dur == 0` no-syscall rule. |
+
+---
+
+## 15. The third review's record — the gate/STOP prose and the citation drift
+
+**Report:** `/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/review-brief-35-r3.md`
+(375 lines). **Reviewer:** MiniMax-M3.1-Flash. **Verdict: PASS-WITH-FIXES —
+F1 × 0, F2 × 2, F3 × 8.**
+
+**There is no F1.** The reviewer *proved* the architecture rather than
+inferring it: the §6 seam compiles in the prescribed arrangement (exit 0),
+the inverted form reproduces as `E0432`, the crate-root mount reproduces as
+`E0433` with the exact wording the packet quotes, the same-scope `include!`
+reproduces as `E0428`, a private seam reproduces as `E0603`, `cfg_select!` is
+first-match, and the target has **no** `target_family` at all. **Do not
+churn the architecture** — the two remaining defects are in the **gate and
+STOP prose**, not in the design.
+
+| # | Finding | Closed by |
+|---|---|---|
+| **F2-1** | §10 item 2's mandated mutation was **kernel-side** (`idle_syscall()` → a spin) while §9.2's bound measures the **ring-3** poll count — so it could not produce the claimed observable. Worse, taken literally it **hangs the kernel**: the `int 0x80` path runs with IF=0, so without `idle_syscall()`'s `sti` IRQ0 never fires, `pit::ticks()`/`now_ns()` freeze, and §4.3's exit condition can never become true — an infinite ring-0 spin with interrupts disabled. | §9.2 now states the **two** reasons a kernel-side spin is the wrong witness and carries a **⛔ forbidden** warning; §10 item 2's mutation is moved to the **ring-3** layer (replace the desktop's `clock_sleep(deadline)` call with a tight `clock_monotonic()` polling loop), and a **bounded** kernel-side mutation is offered instead (make `clock_sleep` return `0` immediately, keeping `idle_syscall()` and its `sti` — witnessed by §10 item 1's sleep-not-early delta). The packet's gates are runnable as written. |
+| **F2-2** | §11 item 5's STOP condition **fired on the packet's own design**: §6.2 rows 2/3/5 require editing `sys/mod.rs`, `sys/time/mod.rs` and `sys/thread/mod.rs` — no patch in `0001`–`0005` touches any of them — while item 5 permitted only `sys/alloc/reemplazo.rs`. Item 10 already said "the seven files in §6.2", so the two STOP items contradicted each other. | §11 item 5 is now scoped to "an upstream file **outside the seven files in §6.2 (rows 1–7)**" and names exactly what is permitted inside that set (**create** rows 1/4/6, **re-point** row 7, **edit** rows 2/3/5). §6.2 now states `0006`'s upstream file set explicitly, and item 5 and item 10 use the same boundary. |
+| **F3-1** | `build.rs:1155-1201` cited the wrong test (it holds two unrelated ring-3 gate tests) — wrong from the packet's base commit, not drift. | §9.1 cites `ring3_rustflags_merge_the_root_target_config`, `xtask/src/build.rs:1277-1327`, by name and by range. |
+| **F3-2** | `abi.rs:1179-1261` does not contain the three assertions it names; they are at `:1271-1284` (the title check is invoked at `:1285`). | §7 item 2 now cites `xtask/src/abi.rs:1271-1284` and names the enclosing test `syscall_abi_doc_summary_line_matches_the_table` (`:1202-1286`). §7 item 1's title-parser citation is now `doc_title_range`, `xtask/src/abi.rs:667-693`. |
+| **F3-3** | §6.4's "exact API" list omitted the **derives** `std::time` requires — a backend written to the list alone **does not compile**, and §6.5 / §11 item 2 turn any new diagnostic into a **STOP**, so the packet would halt the slice on a diagnostic it caused. | §6.4 now says "copy `unsupported.rs` verbatim and replace the three bodies" and spells the derive line out (`library/std/src/sys/time/unsupported.rs:3` and `:6`; the public wrappers at `library/std/src/time.rs:153` and `:246`). |
+| **F3-4** | `docs/std-port-plan.md:215` still names a non-existent `Instant`-based sleep as syscall 44's second consumer, while the packet cited that very line as evidence — and §8.1 authorised only the plan's **stage column**. | §6.1 flags the row as half-stale; §8.1 now authorises **both** the row-44 **stage column** (→ **D5a**) and the row-44 **consumer cell** (reduced to `thread::sleep` alone; the non-existent second consumer is **deleted**). |
+| **F3-5** | §9.3 did not specify the harness's **fake-clock model**, and §6.4's "repeat until the whole duration has elapsed" had **two** implementations — clock-driven or duration-consuming — which together can hang the new harness. | §6.4 now spells the chunk loop out and mandates the **duration-consuming** form (the loop decrements a remainder; it does not re-read the clock to decide whether it is finished), with a **fresh** `clock_monotonic()` reading **per chunk**. §9.3 now states the fake-clock contract (advance to the deadline, `-EINVAL` beyond `now + MAX_SLEEP_NS`, `-EINVAL` for a negative deadline, a per-number syscall counter) and gives each mutation a **named witness** in a table. |
+| **F3-6** | The roadmap's UAL-7 row did not carry **D-26**'s deferred **shell** half of C7.2, so a roadmap-only reader would not learn that C7.2 is still half-open. | **Operator-side**: `docs/roadmap.md`'s UAL-7 row now records the deferral and points at D-26 and UAL-8. |
+| **F3-7** | The ledger's D-23 mount paragraph still carried r2's **rejected** `E0428` wording, so the ledger and the packet stated **different** mount rules for the same invariant. | **Operator-side**: `docs/agent-briefs/91-decisions-ledger.md`'s D-23 paragraph now states the packet's **two-rule** form (never `include!`d into the harness's crate root — that is the `E0428` case; every backend mounted at **depth ≥ 2** — that is `E0433`) and the seam's **`pub(crate)`** visibility. |
+| **F3-8** | §6.4's "works unchanged" for upstream's generic `sleep_until` was not exact at the **zero-delay** boundary: the generic loop re-reads `Instant::now()` and busy-spins until the next tick when the remaining delay is exactly zero, because this slice's `dur == 0` rule issues **no syscall**. | §6.4 now qualifies it: unchanged **except** at the zero-delay boundary, which is a short busy-spin; the API is **unstable**, so it is a documented edge, not a defect — and the stable path (`thread::sleep`) has no such edge. |
