@@ -47,10 +47,11 @@
 //! Advertisement ≤ [`AD_CAP`], report ≤ [`RESULT_CAP`], pack ≤
 //! [`PACK_CAP`] (enforced by the writer *before* it appends), one
 //! object ≤ 4 MiB, objects ≤ 10 000, request/body ≤ pack + 1 KiB of
-//! pkt-lines. Peak heap is the pack plus its POST copy (≈ 2 × 1 MiB on
-//! this repo) and one loose object at a time; the fetch's decoded pack
-//! has already been dropped when this runs (it is called from
-//! `kernel_main` *after* `git_fetch::fetch` returns). Every loop is
+//! pkt-lines. Peak heap has three pack-sized copies (the pack, request,
+//! and HTTP wire `Vec`s): ≈ 24 MiB at the 8 MiB cap, ≈ 0.8% of the
+//! target's 2.9 GB RAM, plus one loose object at a time. The fetch's
+//! decoded pack has already been dropped when this runs (it is called
+//! from `kernel_main` *after* `git_fetch::fetch` returns). Every loop is
 //! deadline-bounded and every protocol parse is checked.
 
 use crate::clock;
@@ -95,7 +96,7 @@ const AD_CAP: usize = 8 * 1024;
 const RESULT_CAP: usize = 4 * 1024;
 /// Pack cap: mirrored from `git_store::PUSH_PACK_CAP` (asserted below)
 /// and re-checked here before the POST so the two cannot drift.
-const PACK_CAP: usize = 2 * 1024 * 1024;
+const PACK_CAP: usize = 8 * 1024 * 1024;
 /// Whole-request cap: pack + command pkt-lines + small slack.
 const REQUEST_CAP: usize = PACK_CAP + 1024;
 /// The ref this proof pushes (git's default branch here; a real client

@@ -203,6 +203,11 @@ impl<'a> PackWriter<'a> {
         self.written
     }
 
+    /// Pack bytes appended so far, excluding any prefix the caller had in `out`.
+    pub fn pack_len(&self) -> usize {
+        self.out.len() - self.base
+    }
+
     /// Append the SHA-1 trailer; returns the pack length (header +
     /// objects + trailer), excluding any prefix the caller had in `out`.
     ///
@@ -498,6 +503,51 @@ mod tests {
         let pack = &out[prefix.len()..];
         assert_eq!(pack.len(), len);
         assert_eq!(decode(pack).expect("decodes").len(), 1);
+    }
+
+    #[test]
+    fn writer_pack_len_counts_only_appended_pack_bytes() {
+        let data = b"pack length includes exactly this object's encoded bytes";
+        let prefix = b"command pkt-lines\n";
+        let mut out = Vec::from(&prefix[..]);
+        let mut writer = PackWriter::new(&mut out, 1, EncodeLimits::default()).expect("starts");
+        assert_eq!(writer.pack_len(), 12, "the prefix is not pack bytes");
+        writer.object(Kind::Blob, data).expect("writes object");
+        let object_len =
+            header_len(data.len() as u64) + compress_to_vec_zlib(data, PACK_ZLIB_LEVEL).len();
+        assert_eq!(writer.pack_len() - 12, object_len);
+        assert_eq!(writer.pack_len(), 12 + object_len);
+        let pack_len = writer.finish().expect("finishes");
+        assert_eq!(pack_len, 12 + object_len + 20);
+        assert_eq!(out.len(), prefix.len() + pack_len);
+    }
+
+    #[test]
+    fn writer_pack_cap_boundary_is_exact() {
+        let data = b"the trailer is part of the exact pack-size boundary";
+        let object_len =
+            header_len(data.len() as u64) + compress_to_vec_zlib(data, PACK_ZLIB_LEVEL).len();
+        let exact_cap = 12 + object_len + 20;
+        let limits = EncodeLimits {
+            max_pack_bytes: exact_cap,
+            ..EncodeLimits::default()
+        };
+        let mut out = Vec::new();
+        let mut writer = PackWriter::new(&mut out, 1, limits).expect("starts");
+        writer.object(Kind::Blob, data).expect("object fits");
+        assert_eq!(writer.pack_len(), exact_cap - 20);
+        assert_eq!(writer.finish(), Ok(exact_cap));
+
+        let limits = EncodeLimits {
+            max_pack_bytes: exact_cap - 1,
+            ..EncodeLimits::default()
+        };
+        let mut out = Vec::new();
+        let mut writer = PackWriter::new(&mut out, 1, limits).expect("starts");
+        writer
+            .object(Kind::Blob, data)
+            .expect("only the trailer crosses the cap");
+        assert_eq!(writer.finish(), Err(EncodeError::PackTooLarge));
     }
 
     #[test]
