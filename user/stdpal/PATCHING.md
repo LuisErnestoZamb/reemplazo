@@ -10,10 +10,13 @@ patch series**, applied in C-locale lexical order:
 | `patches/0002-std-io-error-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/io/error` and the four-function `sys/io/error/reemplazo.rs` backend (**D2**) |
 | `patches/0003-std-thread-local-key-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/thread_local`'s key dispatch and the process-local `sys/thread_local/key/reemplazo.rs` backend (**D3**) |
 | `patches/0004-std-random-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/random` and its `sys/random/reemplazo.rs` backend — a fail-closed `fill_bytes` and an allocation-free `hashmap_random_keys` (**D3b**) |
+| `patches/0005-std-alloc-reemplazo-s1.patch` | the mapping-backed `sys/alloc/reemplazo` implementation over live `mmap`/`munmap`, with the cfg-gated host syscall seam (**D4**) |
 
-Each patch is independent of the others and touches a disjoint set of upstream
-files. The series grows one patch per `std`-port slice; the preparer itself
-never changed to accommodate it.
+Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
+on the S0 `sys/alloc/reemplazo.rs` body introduced by `0001`; it changes no
+other upstream file, so the sorted order is required. The series grows one
+patch per `std`-port slice; the preparer itself never changed to accommodate
+it.
 
 **`0004` also edits an upstream exclusion list.** Upstream's free
 `hashmap_random_keys` is gated by `#[cfg(not(any(...)))]`; `0004` adds
@@ -138,6 +141,29 @@ temporary staging gated on S2.
 The tracked target JSON now sets only this additional field for the S1
 single-threaded stage. This is temporary staging, not thread support and not a
 claim that synchronization or TLS is implemented. S2 must remove it when real
-threads, futexes, TLS, and synchronization land. The S0 allocator is likewise
-compile-only: every allocation returns null, so no alignment or ownership
-contract is fabricated; S1 must replace it before any runtime allocation claim.
+threads, futexes, TLS, and synchronization land.
+
+The allocator's compile-only state now exists only as the `0001` patch's S0
+baseline: applying `0005` replaces it with one mapping per nonzero allocation,
+using `page_round(layout.size())` for both `mmap` and `munmap`. Page alignment
+serves layout alignments through 4096; larger alignments return null because
+the live whole-mapping `munmap` cannot recover and trim an over-allocated base.
+Failed release aborts without unwinding, and `realloc` uses
+map-new/copy-min/unmap-old. This is a host-proved allocator plus a link proof,
+not a ring-3 runtime claim.
+
+The committed D4 regression harness is deliberately **not** part of
+`cargo xtask check`, because it needs the pinned nightly's generated `rust-src`.
+Run its complete test and mutation gate from this directory with:
+
+```sh
+python3 alloc-harness/run.py
+```
+
+The runner prepares the source, writes current cap constants under `target/`,
+compiles the exact generated `sys/alloc/reemplazo.rs` with
+`--cfg reemplazo_harness`, `--check-cfg=cfg(reemplazo_harness)`, and
+`--check-cfg=cfg(test)`, runs 17 tests, and then proves all seven required PAL
+mutations fail. It restores the generated PAL after the sweep. The `std` build
+uses the same cfg declaration through command-line `RUSTFLAGS`, never through
+`.cargo/config.toml` or an upstream lint allowance.

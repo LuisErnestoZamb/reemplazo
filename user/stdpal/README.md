@@ -761,3 +761,158 @@ was run. The S0 allocator still returns null, so the example's allocation-using
 body cannot run successfully yet; D4 is still required. `fill_bytes` still
 aborts intentionally until real OS entropy lands. Cross-model review remains
 required before D3b can be called verified.
+
+## 10. D4: the mapping-backed `std` allocator
+
+`patches/0005-std-alloc-reemplazo-s1.patch` replaces only the S0 bodies in
+`library/std/src/sys/alloc/reemplazo.rs`. It leaves the dispatch arm from
+`0001`, every file added by `0002`–`0004`, the target JSON, the preparer, the
+kernel, `userlib`, and the syscall ABI unchanged. The ordered series is now:
+
+| Patch | Role |
+| --- | --- |
+| `0001-std-alloc-reemplazo-s0.patch` | allocator dispatch and the always-null S0 substrate |
+| `0002-std-io-error-reemplazo-s1.patch` | I/O-error backend (D2) |
+| `0003-std-thread-local-key-reemplazo-s1.patch` | process-local TLS-key backend (D3) |
+| `0004-std-random-reemplazo-s1.patch` | fail-closed random backend and the first clean `std` link (D3b) |
+| `0005-std-alloc-reemplazo-s1.patch` | mapping-backed `alloc`, `alloc_zeroed`, `dealloc`, and `realloc` (D4) |
+
+### Mapping, length, and alignment contract
+
+Every nonzero allocation is one **distinct** anonymous mapping. Both `alloc`
+and `dealloc` use the same pure length function,
+`page_round(layout.size())`; the value passed to `mmap` is therefore already
+page-rounded, and the value passed to `munmap` is byte-identical to it. The
+mapping base itself is returned to the caller. This is deliberately **not**
+the exact-byte convention: the kernel records the requested length and only
+releases an exact base/length match, so exact-byte unmapping or an in-place
+shrink that changed the page count would make a later legal `dealloc` fail.
+
+The page-aligned base satisfies every power-of-two layout alignment through
+4096. Alignments above 4096 return null. This is a known capability gap, not
+arbitrary-alignment support: the live `munmap` cannot trim a sub-range, and an
+over-allocated mapping's base cannot be reconstructed from `(ptr, layout)`.
+The separate proposed `mem_map_aligned` syscall is **51** under D-15; D4 adds
+no syscall and does not implement that future work.
+
+`alloc_zeroed` relies explicitly on the kernel's zero-filled-frame `mmap`
+contract. A zero-sized allocation returns null defensively. A negative or zero
+syscall result becomes null; upstream's infallible allocation path then turns
+it into `AllocError` and a non-unwinding abort. A failed `munmap`, a double
+release, or an invalid release layout calls `crate::process::abort()` directly
+without formatting, allocating, or unwinding through `GlobalAlloc`.
+
+`realloc` uses **R1**: map new, copy `min(old_size, new_size)`, then release the
+old mapping with its original layout. There is no in-place shrink. Allocation
+failure leaves the old mapping live and byte-identical. The defensive
+`new_size == 0` case returns null without mapping or releasing anything. R1's
+transient cost is two live mappings (old plus new), which the harness includes
+in its peak accounting.
+
+### The testable syscall seam
+
+The PAL cannot use the repository's `userlib` crate. Both traps therefore go
+through one `unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64`.
+With `not(reemplazo_harness)`, it issues the live `int 0x80` ABI with syscall
+31 (`mmap`) or 32 (`munmap`). With `reemplazo_harness`, it calls the host's
+single `reemplazo_harness_syscall` symbol instead. The generated module imports
+`core::alloc::Layout` and `core::ptr`, so the host mounts that **exact file** in
+a submodule; the harness definition remains outside the mounted namespace,
+avoiding the same-scope `include!` name collision.
+
+The `std` build declares but does not set the cfg with
+`RUSTFLAGS="--check-cfg=cfg(reemplazo_harness)"`. It consequently compiles only
+the raw-assembly arm, and the linked artifact has no
+`reemplazo_harness_syscall` reference. The harness additionally sets the cfg
+and declares `cfg(test)`; the latter is required under `-D warnings` for the
+`#[test]` attribute-macro expansion on this pinned nightly.
+
+In a fresh physical clone, the BEFORE and AFTER `std` builds both exited **0**
+with **0 diagnostics and 0 warnings**. The real `std`-linked example also linked
+with exit **0** and no diagnostics. Its 46,768-byte artifact retains the same
+three extents (5 + 1 + 2 = **8 pages**) and passes the mandatory-cfg ISA scan:
+5,211 instructions, 87 unique mnemonics, zero SSE3/SSSE3, SSE4/POPCNT,
+AVX/AVX-512, `FORBIDDEN_OTHER`, or forbidden target features, and the same nine
+baseline-legal rep-bsf/bsr aliases. Empty input, four synthetic forbidden
+mnemonics, and a `bmi1` cfg each make the scanner exit **1**. Exact commands,
+the ELF dump, and all outputs are in `STD-BUILD-LOG.md`.
+
+### Post-D1 accounting
+
+The constants are re-read from `mmpolicy/src/lib.rs` and
+`kernel/src/memory.rs` by the harness runner on every invocation. The measured
+`std` ELF still charges 8 `PT_LOAD` pages plus 4 stack pages; three loader
+VMAs plus the stack take 4 VMA slots. The fake also reserves the two possible
+surface VMAs, a conservative 6 reserved VMAs in total.
+
+| Quantity | Post-D1 bound | D4 host measurement |
+| --- | ---: | ---: |
+| Mapping request at `size = 1`, `4095`, `4096` | page rounding | 1 page; rounded `mmap`/`munmap` length 4096 |
+| `size = 4097` | page rounding | 2 pages; rounded length 8192 |
+| Per-mapping maximum | 96 pages = **393,216 bytes** (384 KiB) | exactly 96 pages accepted; the next byte is `EINVAL` (`-1`) → null |
+| Live pages | **96** | loader 12 + acceptance-fixture peak 12 = **24** |
+| Live VMAs | **38** | 6 reserved + acceptance-fixture anonymous peak 8 = **14** |
+| R1 grow probe (8000 → 16000 bytes) | same page/VMA bounds | peak 12 + 2 + 4 = **18 pages**, 6 + 2 = **8 VMAs** |
+| Cumulative anonymous window | **1024 pages = 4,194,304 bytes** (4 MiB) | acceptance fixture **12 pages = 49,152 bytes** |
+| Derived parent-table frames | **5** | derived from the adjacent 4 MiB anonymous/surface spans |
+| Loader-owned kernel inventories | **128 pages / 64 table frames** | only the loader charges these: **12 pages** and conservatively about **7 table frames** |
+
+The acceptance fixture holds six one-page allocations while an 8000-byte
+allocation grows to 16000 bytes. Its R1 peak is therefore
+`12 loader + 6 small + 2 old + 4 new = 24` pages and
+`6 reserved + 6 small + 2 old/new = 14` VMAs. After every release it returns to
+12 pages and 6 reserved VMAs. Its cumulative consumption is
+`2 old + 6 small + 4 new = 12` pages.
+
+The cumulative window, not the live-page budget, is the runaway bound for a
+one-page allocate/free loop: **1024 complete cycles** consume all 4 MiB while
+the live charge returns to the 12 loader pages after every cycle. Mapping
+number 1025 receives `ENOMEM` (`-12`), the PAL returns null, and the explicit
+allocation-error child dies with `SIGABRT`; it neither hangs nor reports
+success. Equivalently, an eight-page-per-cycle workload survives 128 cycles.
+Freed VMA slots are reused, but freed addresses are never reused.
+
+`memory::map_user_page(` has exactly two call sites, both in
+`kernel/src/userland/load.rs` (the ELF extents and four-page stack). `sys_mmap`
+uses `prepare_current_leaf` + `write_entry_phys`, so anonymous D4 mappings do
+not enter `MAX_USER_PAGES`/`MAX_USER_TABLES`; those inventories bound only the
+loader charge above.
+
+### One-command host proof
+
+From `user/stdpal/`:
+
+```sh
+python3 alloc-harness/run.py
+```
+
+The runner invokes `prepare-sysroot.sh`, mechanically re-reads the caps,
+compiles the exact generated PAL, runs 17 tests, restores the generated file,
+and requires all seven mandated mutations to fail. Its underlying compile
+command is:
+
+```sh
+rustc --edition=2024 --test -D warnings \
+  --cfg reemplazo_harness \
+  '--check-cfg=cfg(reemplazo_harness)' \
+  '--check-cfg=cfg(test)' \
+  --target x86_64-apple-darwin \
+  -o target/alloc-harness/alloc-harness \
+  alloc-harness/harness.rs
+```
+
+The tests cover rounded length classes, every supported alignment and the
+over-page refusal, zeroed and zero-sized allocation, distinct/no-reused
+mappings, exact whole unmapping, R1 grow/shrink/copy/failure/zero-size behavior,
+per-mapping/live-page/VMA/window exhaustion, non-unwinding aborts, and the
+acceptance accounting. The mutation sweep removes the harness cfg, rounds down,
+drops the alignment check, uses exact-byte unmap, swallows `munmap` failure,
+returns a nonzero pointer for zero size, and returns a fresh pointer for
+zero-sized `realloc`. No mutation survives.
+
+This remains a host-proved allocator plus a patched-`std` build/link proof. It
+is not ring-3 execution, real-hardware validation, or cross-model verification.
+The operator owns `smoke-user` (36 milestones; 37 vector entries including the
+separate compositor log line), `stdhello-test`, and every other Docker/QEMU
+lane. D4 runs none of them and changes no expected marker or lane behavior.
+Cross-model review of this slice is **pending**.

@@ -649,3 +649,331 @@ cannot yet perform its allocations at runtime because the S0 allocator returns
 null; D4 remains necessary. `fill_bytes` intentionally aborts until the future
 kernel entropy syscall exists. The 8-page ELF and clean ISA scan are link-time
 facts only, not a claim that the binary has run.
+
+## D4: the mapping-backed allocator keeps the count at 0
+
+Recorded on 2026-12-03 with the same pinned toolchain. All D4 build, link, and
+harness measurements below were made in a fresh physical `git clone` at the
+post-D1 tree, not in the killed attempt's leftover output directories. The
+BEFORE source had `0001`–`0004`; AFTER adds only
+`0005-std-alloc-reemplazo-s1.patch`. These counts include every line beginning
+with `error` or `warning`, not merely a Cargo summary.
+
+### D4 BEFORE: D3b's clean baseline
+
+```sh
+RUST_SRC=$(./prepare-sysroot.sh)  # 0001-0004 only
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  CARGO_TARGET_DIR=target/stdpal/d4-before-target \
+  RUSTFLAGS="--check-cfg=cfg(reemplazo_harness)" \
+  cargo +nightly-2026-11-20 -Zjson-target-spec build --release \
+    -Z build-std=std,panic_abort \
+    -Z build-std-features=compiler-builtins-mem \
+    --target targets/x86_64-reemplazo-user.json
+```
+
+Exit **0**. Primary diagnostic list: **(empty)**. Warnings: **0**. Total:
+**0**.
+
+### D4 AFTER: `0005` and the raw syscall seam
+
+```sh
+RUST_SRC=$(./prepare-sysroot.sh)  # sorted 0001-0005 series
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  CARGO_TARGET_DIR=target/stdpal/d4-after-target \
+  RUSTFLAGS="--check-cfg=cfg(reemplazo_harness)" \
+  cargo +nightly-2026-11-20 -Zjson-target-spec build --release \
+    -Z build-std=std,panic_abort \
+    -Z build-std-features=compiler-builtins-mem \
+    --target targets/x86_64-reemplazo-user.json
+```
+
+Exit **0**. Primary diagnostic list: **(empty)**. Warnings: **0**. Total:
+**0**. The required cfg declaration reaches the `build-std` units through
+`RUSTFLAGS`; no repository build-configuration file or upstream lint allowance
+was needed, so STOP item 10 did not fire.
+
+| BEFORE item | AFTER state | Reason |
+| --- | --- | --- |
+| Successful patched-`std` build | **Still exit 0** | The four upstream allocator signatures remain intact. |
+| Diagnostics / warnings | **0 → 0** | The new module and its declared cfg introduce no diagnostic. |
+| S0 allocation behavior | **Replaced** | Nonzero layouts now use distinct zero-filled mappings; alignment above one page returns null. |
+| Harness symbol in target `std` | **Absent** | `reemplazo_harness` is declared but not set, selecting only `int 0x80`. |
+| ABI / kernel / default fixture | **Unchanged** | D4 adds no number and touches only the upstream allocator body. |
+
+The real opt-in link then ran with the same generated source:
+
+```sh
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  CARGO_TARGET_DIR=target/stdpal/d4-std-linked-target \
+  RUSTFLAGS="--check-cfg=cfg(reemplazo_harness)" \
+  cargo +nightly-2026-11-20 rustc --release --example std-linked \
+    -Z build-std=std,panic_abort \
+    -Z build-std-features=compiler-builtins-mem \
+    -- -C "link-arg=-T$PWD/examples/std-linked.ld"
+```
+
+Exit **0**, **0** diagnostics, **0** warnings. The artifact is
+`target/stdpal/d4-std-linked-target/x86_64-reemplazo-user/release/examples/std-linked`,
+**46,768 bytes** in this build root (SHA-256
+`d3ee6c3e3847a25150f700e8ec1244760bcd678db0f1ca0248c9a3ddf6f0bf18`; as
+before, this identifies one root and is not an accounting input).
+`llvm-readobj --file-headers --program-headers` exited **0** and measured:
+
+| Flags | File/memory bytes | Page-rounded virtual extent | Pages |
+| --- | ---: | --- | ---: |
+| `R-X` | 18,501 / 18,501 | `0x8000001000..0x8000006000` | 5 |
+| `R--` | 1,803 / 1,803 | `0x8000006000..0x8000007000` | 1 |
+| `RW-` | 6,272 / 6,272 | `0x8000007000..0x8000009000` | 2 |
+| **Total** | | | **8** |
+
+Thus D4's added code does not change D1's loader charge: 8 `PT_LOAD` pages + 4
+stack pages = **12**, with three loader VMAs + one stack VMA. Entry is
+`0x8000001ec0`; every `PT_LOAD` remains 4096-aligned.
+
+`llvm-nm` exited **0**, and its output contains no
+`reemplazo_harness_syscall`. The disassembly contains live `int 0x80` sites,
+including the PAL path; the target build did not bind the host fake.
+
+### D4 ISA gate and negative controls
+
+The final artifact was disassembled and scanned with the mandatory cfg:
+
+```sh
+SYSROOT=$(rustc +nightly-2026-11-20 --print sysroot)
+HOST=$(rustc +nightly-2026-11-20 --print host-tuple)
+LLVM_BIN="$SYSROOT/lib/rustlib/$HOST/bin"
+BIN=target/stdpal/d4-std-linked-target/x86_64-reemplazo-user/release/examples/std-linked
+"$LLVM_BIN/llvm-objdump" \
+  -d --no-show-raw-insn --x86-asm-syntax=intel "$BIN" \
+  > target/stdpal/d4-evidence/std-linked.disasm
+./target-cfg.sh target/stdpal/d4-evidence/target-cfg.txt
+python3 scan_isa.py \
+  target/stdpal/d4-evidence/std-linked.disasm \
+  target/stdpal/d4-evidence/target-cfg.txt
+```
+
+All three commands exited **0**. Actual scanner output:
+
+```text
+ISA_SCAN_OK instructions=5211 unique_mnemonics=87 sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0 forbidden_other=0 rep_bsf_bsr_aliases=9 forbidden_target_features=0 cfg_target_features=4
+```
+
+The nine aliases remain the previously reviewed `F3 0F BC`/`F3 0F BD`
+rep-bsf/bsr encodings, accepted only under the four-feature baseline cfg gate.
+No SSE3/SSSE3, SSE4/POPCNT, AVX/AVX-512, `FORBIDDEN_OTHER`, or forbidden target
+feature was found. Explicit negative controls against the same scanner and
+artifact all failed closed:
+
+| Control | Exit | Result |
+| --- | ---: | --- |
+| synthetic `popcnt`, `pcmpestrm`, `vmovdqa`, `palignr` | **1** | `ISA_SCAN_FAIL forbidden_mnemonics=4 forbidden_target_features=0 instructions=6` |
+| empty disassembly + valid baseline cfg | **1** | `ISA_SCAN_FAIL forbidden_mnemonics=0 forbidden_target_features=0 instructions=0` |
+| real disassembly + `target_feature="bmi1"` | **1** | `FORBIDDEN target_feature: bmi1`; `ISA_SCAN_FAIL forbidden_mnemonics=0 forbidden_target_features=1 instructions=5211` |
+
+`python3 -m unittest discover -s tests -v` also exited **0** with **17/17**
+scanner tests passing, including the combined alias+BMI refusal and the exact
+Rust/Python forbidden-set comparison.
+
+### D4 allocator harness: exact generated file and non-vacuity
+
+From `user/stdpal/`, the complete committed gate is:
+
+```sh
+python3 alloc-harness/run.py
+```
+
+The runner first executes `./prepare-sysroot.sh`, re-reads the current policy
+and kernel constants, and emits them under `target/alloc-harness/caps.rs`. It
+then compiles the exact generated `sys/alloc/reemplazo.rs`, mounted as a
+submodule, with this command (exit **0**):
+
+```sh
+rustc --edition=2024 --test -D warnings \
+  --cfg reemplazo_harness \
+  '--check-cfg=cfg(reemplazo_harness)' \
+  '--check-cfg=cfg(test)' \
+  --target x86_64-apple-darwin \
+  -o target/alloc-harness/alloc-harness \
+  alloc-harness/harness.rs
+```
+
+The explicit edition is additive to the packet's required flags. The generated
+PAL is not copied for the main proof. The harness's fake-kernel definition is
+outside the PAL submodule, so its `extern "C"` declaration and the definition
+do not collide. The fake enforces page-aligned monotonically advancing bases,
+zero-filled pages, exact base/requested-length/mapped-length release, the
+per-mapping cap, live pages, live VMAs, no address reuse, and the cumulative
+window.
+
+The full run exited **0** with **17 passed, 0 failed**. The tests are:
+
+```text
+abort_child
+acceptance_fixture_accounting
+alignment_coverage_and_refusal
+fake_kernel_requires_whole_exact_unmap
+fatal_refusals_abort_without_unwind
+length_classes_use_rounded_mmap_and_munmap
+live_page_cap_is_enomem
+mappings_are_distinct_and_addresses_never_reused
+over_budget_abort_is_loud
+per_mapping_cap_is_einval_not_enomem
+realloc_failure_preserves_old_block_and_charge
+realloc_grow_copy_release_and_peak
+realloc_shrink_never_reuses_old_mapping
+realloc_zero_is_defensive_and_preserves_old
+vma_cap_is_enomem_and_slots_are_reused
+window_is_the_cumulative_runaway_bound
+zero_size_and_zeroed_allocation
+```
+
+`abort_child` is a no-op without its private environment variable and otherwise
+runs only in a subprocess. `fatal_refusals_abort_without_unwind` requires
+`SIGABRT` for a failed release, a double release, and an invalid release layout;
+it never accepts an unwinding panic. `over_budget_abort_is_loud` drives the
+actual null → `handle_alloc_error` endpoint, requires `SIGABRT`, and asserts the
+child's text contains `memory allocation of 1 bytes failed`. Its successful
+parent-side proof prints:
+
+```text
+OVER_BUDGET errno=-12 pal=null abort=SIGABRT message=memory allocation of 1 bytes failed
+```
+
+On this 64-bit host, a valid `Layout` is capped at `isize::MAX`, so
+`size + 4095` cannot overflow `usize`; the invalid-release child uses an
+over-cap layout to reach the same checked fatal path without constructing an
+invalid `Layout` and invoking host UB.
+
+The runner then applies each mutation only to the disposable generated file,
+recompiles it with `-D warnings`, runs the intended test by exact name, and
+restores the original generated bytes in a `finally` block. Results:
+
+| Mutation | Intended probe | Observed result |
+| --- | --- | --- |
+| bind the PAL to the raw non-harness arm | rounded mmap/munmap | **SIGILL** (Python return `-4`; shell 132) |
+| round down | rounded mmap/munmap | exit **101**, test failed |
+| drop the `align > 4096` refusal | alignment coverage | exit **101**, test failed |
+| unmap exact bytes rather than rounded length | rounded mmap/munmap | **SIGABRT** (Python return `-6`; shell 134) |
+| ignore a failed `munmap` | non-unwinding fatal refusals | exit **101**, child exited 0 instead of aborting |
+| return non-null for zero size | zero-size/zeroed allocation | exit **101**, test failed |
+| return a fresh pointer for `realloc(..., 0)` | zero-size `realloc` preservation | exit **101**, test failed |
+
+Final line: `ALLOC_HARNESS_OK tests=17 mutations=7 survivors=0`.
+
+### D4 accounting and runaway proof
+
+The runner's cap extraction reported:
+
+```text
+CAPS page_size=4096 max_pages_per_mapping=96 max_mapping_bytes=393216 max_live_pages=96 max_live_vmas=38 max_window_span=4194304 max_table_frames_per_process=5 max_user_pages=128 max_user_tables=64
+```
+
+The mapping length is always `page_round(size)`. For sizes **1**, **4095**, and
+**4096**, both recorded requests are **4096** and the charge is **1 page**; for
+**4097**, both are **8192** and the charge is **2 pages**; at
+`MAX_MAPPING_BYTES = 393216`, both are **393216** and the charge is **96
+pages**. One byte above the per-mapping cap reaches the fake kernel's literal
+pre-rounding check and returns `EINVAL` (`-1`), not `ENOMEM`; the PAL returns
+null. The separate live-page probe admits loader 12 + anonymous 84 = 96 pages,
+then returns `ENOMEM` (`-12`) for one more page. The VMA probe fills four
+loader/stack + two surface + 32 anonymous = 38 slots, then returns `ENOMEM`;
+after release, a replacement reuses the slot but not its address.
+
+The acceptance fixture prints:
+
+```text
+ACCOUNTING loader_pages=12 reserved_vmas=6 fixture_peak_pages=24 fixture_peak_vmas=14 cumulative_pages=12 final_pages=12
+```
+
+It holds six one-page allocations while R1 grows 8000 bytes (2 pages) to 16000
+bytes (4 pages). The peak is `12 + 6 + 2 + 4 = 24` of 96 pages and
+`6 reserved + 6 small + 2 old/new = 14` of 38 VMAs. The independent R1 grow test
+without the six small mappings peaks at 18 pages and 8 VMAs. Failed growth
+leaves the old bytes, live pages, live VMAs, high-water mark, and cumulative
+charge unchanged. `realloc(..., 0)` returns null, performs no syscall, and
+leaves the old block live and byte-identical. Both same-page-count and
+cross-page-count shrinks allocate a distinct mapping; there is no in-place
+release-length trap.
+
+The cumulative-window proof prints:
+
+```text
+WINDOW cycles=1024 errno=-12 live_pages=12 cumulative_pages=1024 next_mapping=null
+```
+
+Exactly **1024** one-page allocate/free cycles succeed. Live pages return to 12
+after every cycle, while cumulative consumption reaches **1024 pages = 4 MiB**.
+The next `mmap` returns `ENOMEM` (`-12`), the PAL returns null, and the explicit
+allocation-error subprocess aborts with `SIGABRT`. This is the measured binding
+runaway bound; eight-page cycles equivalently survive 128 iterations.
+
+The allocator serves and tests alignments
+**1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096**, checking
+`pointer % align == 0` for each. **8192 and 16384 are refused with null**, with
+no `mmap` call and no charge; every larger-than-page alignment has the same
+code-path refusal. This is Option 1's stated gap. Over-allocation cannot fix it
+against exact whole-mapping `munmap`; proposed `mem_map_aligned` **51** is
+separate D-15 work and was not added.
+
+### D4 patch identity, preparation, and scope
+
+With `0001`–`0004` already applied to the generated tree, the real commands
+`git apply --directory=user/stdpal/target/stdpal/rust-src ...` produced:
+
+```text
+forward_check=0 apply=0 repeated_forward_check=1 reverse_check=0
+```
+
+`git apply --numstat` names exactly one upstream file:
+`library/std/src/sys/alloc/reemplazo.rs` (138 insertions, 19 deletions). The
+patch has no `sys/alloc/mod.rs` hunk and no other file. The preparer itself
+also applied the sorted series successfully.
+
+Using the exact tree-hash command at the top of this log, two preparations
+produced the identical generated-tree result:
+
+```text
+7ba27b9dfdb6283035589cf81ca33043eaf85a0f0a0aa15c7a216458d5c3295c files=3788
+```
+
+The installed toolchain library before and after was identically:
+
+```text
+2a0deaf50fb71878e7721a2ec8e8be9f2522293b512e5be4562dbd672fdde4fc files=3784
+```
+
+The `map_user_page(` grep has exactly two loader call sites,
+`kernel/src/userland/load.rs:105` and `:135` (plus its definition in
+`memory.rs`). D4's `sys_mmap` path bypasses that inventory through
+`prepare_current_leaf` + `write_entry_phys`. Only the loader's 12 pages and
+conservatively about 7 table frames count against 128/64; D4's anonymous
+mappings are governed by the post-D1 `mmpolicy` bounds and the derived five
+parent frames. STOP item 7 therefore does not fire.
+
+### D4 host-gate exits
+
+The required non-Docker gates ran against the shared live tree after the patch
+and harness were in place:
+
+| Gate | Exit | Observed result |
+| --- | ---: | --- |
+| `cargo test -p mmpolicy` | **0** | 78 policy + 4 `std_caps` + 1 doctest passed |
+| `cargo test -p xtask` | **0** | 62 bin + 8 `elf_hostile` tests passed |
+| `cargo xtask check` | **0** | host checks, tests, kernel clippy and cross-build passed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **101** | the documented pre-existing `user/hello`/kernel host-test unwinding and duplicate-`panic_impl` failures; no `stdpal`, harness, or `mmpolicy/src` diagnostic |
+| `cargo fmt --all -- --check` | **0** | unchanged |
+| `git diff --check` | **0** | no whitespace error |
+| `rustfmt --edition 2024 --check user/stdpal/alloc-harness/harness.rs` | **0** | harness formatting clean |
+| `python3 -m unittest discover -s tests -v` (from `user/stdpal`) | **0** | 17 scanner tests passed |
+
+No writing `cargo fmt` was run in the shared tree. Only the D4-owned harness
+was formatted directly. No Docker/QEMU command was invoked.
+
+D4 changes no kernel, `mmpolicy`, `userlib`, ABI documentation, target JSON,
+preparer, scanner, earlier patch, or Docker/QEMU lane. `stdhello-test`,
+`smoke-user` (36 milestones; 37 vector entries including the separate
+compositor line), and ring-3 execution of the linked example were **not run**;
+they are operator-only or later runtime work. Expected lane delta is **none**.
+This is an author measurement by Kimi K3.1 Pro; cross-model review is
+**pending**, so D4 is not yet called verified.
