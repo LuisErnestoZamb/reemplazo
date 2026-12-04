@@ -52,15 +52,14 @@
 //! [`plan_push`] reads `/.git/refs/heads/main` from a fresh mount and
 //! walks commit → trees → blob ids **from the volume** (nothing is
 //! trusted from the earlier in-memory fetch), returning an oid-sorted
-//! map capped at [`MAX_OBJECTS`]; [`write_push_pack`] then reads each
-//! loose object back — one at a time, so peak heap is one object plus
-//! the pack — and appends it to a `git-pack` [`PackWriter`] (full
-//! non-delta objects; `receive-pack` accepts that, delta encoding is
-//! deferred). The writer's trailer covers only the appended pack, so
-//! the caller can prepend the receive-pack command pkt-lines and POST
-//! one buffer (`kernel/src/git_push.rs`). A gitlink's commit is not in
-//! a shallow store, so it is not sent; the parent commit is the
-//! server's own head and is not sent either.
+//! map capped at [`MAX_OBJECTS`]. The push writer then reads each loose
+//! object back — one at a time — and emits a full non-delta pack through
+//! a fallible sink (`receive-pack` accepts full objects; delta encoding
+//! is deferred). A counting sink measures the exact `Content-Length`;
+//! the network sink repeats the same deterministic encoding without any
+//! pack-sized heap buffer (`kernel/src/git_push.rs`). A gitlink's commit
+//! is not in a shallow store, so it is not sent; the parent commit is
+//! the server's own head and is not sent either.
 //!
 //! # Bounds
 //!
@@ -74,7 +73,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ptr::addr_of_mut;
-use git_pack::{EncodeLimits, EntryMode, Kind as PackKind, PackWriter};
+use git_pack::{EncodeError, EncodeLimits, EntryMode, Kind as PackKind, PackWriter};
 use git_store::{
     IndexEntry, Kind as StoreKind, Mode, PathEntry, Signature, build_tree_hierarchy, decode_loose,
     decode_loose_with_limit, encode_commit, encode_head, encode_index, encode_loose, encode_ref,
@@ -94,13 +93,16 @@ const MAX_PUSH_OBJECTS: u32 = 10_000;
 /// G6 push: per-object content cap handed to `git-pack`'s writer (the
 /// fetch's own decoder cap).
 const MAX_PUSH_OBJECT: usize = 4 * 1024 * 1024;
-/// G6 push: pack-size cap. The current full-object graph measures
-/// 2,101,002 bytes with `git-pack`'s zlib-level-1 encoder: 3,850 bytes
-/// over the old 2 MiB cap. The 8 MiB cap is 3.99× that measurement,
-/// leaves room for repository growth, and can be re-derived by walking
-/// `origin/main^{tree}` through the same encoder. The POST body inherits
-/// this exact bound (see `git_push`).
-pub(crate) const PUSH_PACK_CAP: usize = 8 * 1024 * 1024;
+/// G6 push: the shared protocol cap imported from `git-pack` (the kernel and
+/// xtask use the same constant, not mirrored literals). The 425-object
+/// tree+blob graph measures **2,100,572 B** with the zlib-level-1 encoder:
+/// **3,420 B** over the old 2 MiB cap, with 6,288,036 B below this cap. The
+/// binary-safe re-derivation reads every object's raw bytes with
+/// `git cat-file --batch` and feeds those bytes to the same `PackWriter`;
+/// `git cat-file <type>` through a UTF-8 `String` is not a valid measurement.
+/// The 8 MiB cap is also asserted against the 16 MiB kernel heap in
+/// `git_push`; streaming means it is a protocol bound, not a pack allocation.
+pub(crate) const PUSH_PACK_CAP: usize = PackWriter::PUSH_PACK_CAP;
 /// Read-back buffer: one file at a time, comfortably over this repo's
 /// largest blob (235,628 bytes, ≈ 230 KiB). Anything larger is a hard
 /// failure, never a truncated "pass".
@@ -931,13 +933,43 @@ pub(crate) fn plan_push(drive: &ata::Drive) -> PushPlan {
     }
 }
 
-/// G6 second half: append a v2 pack of the plan's objects (full,
-/// non-delta — `receive-pack` accepts that; delta encoding is
-/// deferred) to `out`, one object read from disk at a time. Returns the
-/// pack length in bytes. `out` may already hold the receive-pack
-/// command pkt-lines: the writer's trailer covers only the appended
-/// pack.
-pub(crate) fn write_push_pack(drive: &ata::Drive, out: &mut Vec<u8>, plan: &PushPlan) -> usize {
+/// Measure the exact pack length through the real encoder and a counting
+/// sink. This first pass holds no pack: it exists so HTTP's `Content-Length`
+/// is known before the second pass sends head, command and pack separately.
+pub(crate) fn measure_push_pack(drive: &ata::Drive, plan: &PushPlan) -> usize {
+    let mut measured = 0usize;
+    let mut sink = |bytes: &[u8]| {
+        measured = measured
+            .checked_add(bytes.len())
+            .ok_or(EncodeError::SizeOverflow)?;
+        Ok(())
+    };
+    let len = write_push_pack(drive, &mut sink, plan);
+    if len != measured {
+        fatal("push: the counting sink and pack writer disagree on its length");
+    }
+    len
+}
+
+/// Stream the same deterministic pack to the caller's network sink. No pack or
+/// HTTP-envelope `Vec` is allocated; only one loose object and its deflate
+/// output are live beside the sink.
+pub(crate) fn stream_push_pack(
+    drive: &ata::Drive,
+    out: &mut dyn FnMut(&[u8]) -> Result<(), EncodeError>,
+    plan: &PushPlan,
+) -> usize {
+    write_push_pack(drive, out, plan)
+}
+
+/// G6 second half: emit a v2 pack of the plan's full, non-delta objects to a
+/// fallible sink, one object read from disk at a time. The cap is enforced
+/// before an over-limit object or trailer reaches the sink.
+fn write_push_pack(
+    drive: &ata::Drive,
+    out: &mut dyn FnMut(&[u8]) -> Result<(), EncodeError>,
+    plan: &PushPlan,
+) -> usize {
     let disk = GitDisk {
         drive,
         cache: RefCell::new(SectorCache::new()),
@@ -958,7 +990,7 @@ pub(crate) fn write_push_pack(drive: &ata::Drive, out: &mut Vec<u8>, plan: &Push
         max_object_size: MAX_PUSH_OBJECT,
         max_pack_bytes: PUSH_PACK_CAP,
     };
-    let mut writer = match PackWriter::new(out, count, limits) {
+    let mut writer = match PackWriter::new_sink(count, limits, out) {
         Ok(writer) => writer,
         Err(e) => {
             serial_println!("FATAL: git: store: push: pack header refused: {e:?}");

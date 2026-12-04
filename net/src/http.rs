@@ -590,19 +590,54 @@ pub fn build_get(buf: &mut [u8], host: &str, path: &str) -> Option<usize> {
     build_request(buf, host, path, &[])
 }
 
-/// Assemble `POST <path> HTTP/1.1` with `Host`, `Content-Type`,
-/// `Content-Length: <body.len()>`, the extra headers (each a complete
-/// `Name: value` line), `Connection: close` and the body after the
-/// blank line — returning the total length, `None` when `buf` is too
-/// small (never a partial request). Added for the AI client (A3):
-/// [`build_get`]/[`build_request`] stay byte-identical GETs (their
-/// tests pin that).
-pub fn build_post(
+fn decimal_len(mut value: usize) -> usize {
+    let mut len = 1usize;
+    while value >= 10 {
+        value /= 10;
+        len += 1;
+    }
+    len
+}
+
+/// Length of a POST head with a decimal `Content-Length` of `body_len`.
+fn post_head_len(
+    host: &str,
+    path: &str,
+    content_type: &str,
+    body_len: usize,
+    extra_headers: &[&str],
+) -> Option<usize> {
+    const METHOD_LEN: usize = b"POST ".len();
+    const MIDDLE_LEN: usize = b" HTTP/1.1\r\nHost: ".len();
+    const CT_LEN: usize = b"\r\nContent-Type: ".len();
+    const CL_LEN: usize = b"\r\nContent-Length: ".len();
+    const CONN_LEN: usize = b"\r\nConnection: close".len();
+    const END_LEN: usize = b"\r\n\r\n".len();
+    let mut total = METHOD_LEN
+        .checked_add(path.len())?
+        .checked_add(MIDDLE_LEN)?
+        .checked_add(host.len())?
+        .checked_add(CT_LEN)?
+        .checked_add(content_type.len())?
+        .checked_add(CL_LEN)?
+        .checked_add(decimal_len(body_len))?
+        .checked_add(CONN_LEN)?
+        .checked_add(END_LEN)?;
+    for header in extra_headers {
+        total = total.checked_add(2 + header.len())?; // CRLF + line
+    }
+    Some(total)
+}
+
+/// Assemble only a POST head. Sending the returned bytes followed by exactly
+/// `body_len` bytes is wire-identical to [`build_post`], but avoids copying a
+/// large body into an HTTP-envelope buffer.
+pub fn build_post_head(
     buf: &mut [u8],
     host: &str,
     path: &str,
     content_type: &str,
-    body: &[u8],
+    body_len: usize,
     extra_headers: &[&str],
 ) -> Option<usize> {
     const METHOD: &[u8] = b"POST ";
@@ -611,10 +646,12 @@ pub fn build_post(
     const CL: &[u8] = b"\r\nContent-Length: ";
     const CONN: &[u8] = b"\r\nConnection: close";
     const END: &[u8] = b"\r\n\r\n";
-    // Content-Length as decimal digits, written straight into the
-    // buffer (no alloc: this crate is `no_std` without `alloc`).
-    let mut digits = [0u8; 20]; // u64::MAX is 20 digits
-    let mut n = body.len();
+    let total = post_head_len(host, path, content_type, body_len, extra_headers)?;
+    let out = buf.get_mut(..total)?;
+    // Content-Length as decimal digits, written straight into the buffer (no
+    // alloc: this crate is `no_std` without `alloc`).
+    let mut digits = [0u8; 20]; // usize::MAX is at most 20 digits
+    let mut n = body_len;
     let mut nd = 0usize;
     loop {
         digits[nd] = b'0' + (n % 10) as u8;
@@ -624,22 +661,6 @@ pub fn build_post(
             break;
         }
     }
-    let mut total = METHOD
-        .len()
-        .checked_add(path.len())?
-        .checked_add(MIDDLE.len())?
-        .checked_add(host.len())?
-        .checked_add(CT.len())?
-        .checked_add(content_type.len())?
-        .checked_add(CL.len())?
-        .checked_add(nd)?
-        .checked_add(CONN.len())?
-        .checked_add(END.len())?
-        .checked_add(body.len())?;
-    for h in extra_headers {
-        total = total.checked_add(2 + h.len())?; // CRLF + line
-    }
-    let out = buf.get_mut(..total)?;
     let mut off = 0usize;
     for part in [
         METHOD,
@@ -659,16 +680,47 @@ pub fn build_post(
     }
     out[off..off + CONN.len()].copy_from_slice(CONN);
     off += CONN.len();
-    for h in extra_headers {
+    for header in extra_headers {
         out[off..off + 2].copy_from_slice(b"\r\n");
-        out[off + 2..off + 2 + h.len()].copy_from_slice(h.as_bytes());
-        off += 2 + h.len();
+        out[off + 2..off + 2 + header.len()].copy_from_slice(header.as_bytes());
+        off += 2 + header.len();
     }
     out[off..off + END.len()].copy_from_slice(END);
     off += END.len();
-    out[off..off + body.len()].copy_from_slice(body);
-    off += body.len();
     Some(off)
+}
+
+/// Assemble `POST <path> HTTP/1.1` with `Host`, `Content-Type`,
+/// `Content-Length: <body.len()>`, the extra headers (each a complete
+/// `Name: value` line), `Connection: close` and the body after the
+/// blank line — returning the total length, `None` when `buf` is too
+/// small (never a partial request). Added for the AI client (A3):
+/// [`build_get`]/[`build_request`] stay byte-identical GETs (their
+/// tests pin that). The head is the same bytes as [`build_post_head`].
+pub fn build_post(
+    buf: &mut [u8],
+    host: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[&str],
+) -> Option<usize> {
+    let head_len = post_head_len(host, path, content_type, body.len(), extra_headers)?;
+    let total = head_len.checked_add(body.len())?;
+    if buf.len() < total {
+        return None;
+    }
+    let written = build_post_head(
+        &mut buf[..head_len],
+        host,
+        path,
+        content_type,
+        body.len(),
+        extra_headers,
+    )?;
+    debug_assert_eq!(written, head_len);
+    buf[head_len..total].copy_from_slice(body);
+    Some(total)
 }
 
 /// Value of `name` (ASCII case-insensitive) in a **complete** raw
@@ -1091,6 +1143,50 @@ mod tests {
             + 4;
         assert_eq!(&req[head_end..], body);
         assert!(headers_complete(&req[..head_end]));
+    }
+
+    #[test]
+    fn build_post_head_then_body_is_byte_identical_to_build_post() {
+        for len in [0usize, 1, 9, 10, 99, 100, 1234] {
+            let body = vec![b'x'; len];
+            let extra = ["User-Agent: reemplazo-test/0.1"];
+            let mut combined = [0u8; 4096];
+            let combined_len = build_post(
+                &mut combined,
+                "example.com:8091",
+                "/git-receive-pack",
+                "application/x-git-receive-pack-request",
+                &body,
+                &extra,
+            )
+            .expect("combined request fits");
+
+            let mut split = [0u8; 4096];
+            let head_len = build_post_head(
+                &mut split,
+                "example.com:8091",
+                "/git-receive-pack",
+                "application/x-git-receive-pack-request",
+                body.len(),
+                &extra,
+            )
+            .expect("head-only request fits");
+            assert_eq!(head_len + body.len(), combined_len);
+            assert_eq!(
+                &split[..head_len],
+                &combined[..combined_len - body.len()],
+                "the split head changed the existing wire format for body length {len}"
+            );
+            split[head_len..combined_len].copy_from_slice(&body);
+            assert_eq!(&split[..combined_len], &combined[..combined_len]);
+            assert!(headers_complete(&split[..head_len]));
+        }
+
+        let mut tiny = [0u8; 16];
+        assert_eq!(
+            build_post_head(&mut tiny, "h", "/", "text/plain", 10, &[]),
+            None
+        );
     }
 
     #[test]

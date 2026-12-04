@@ -1761,12 +1761,10 @@ fn run_two_vm_ssh(root: &Path, iso_dir: &Path, server_disk: &Path, client_disk: 
     }
 
     if let Some(line) = client_halt.as_deref() {
-        let after = next_marker
-            .checked_sub(1)
-            .and_then(|index| SSH_CLIENT_MARKERS.get(index))
-            .copied()
-            .unwrap_or("boot");
-        eprintln!("smoke-ssh: FAIL — client guest halted after {after}: {line}");
+        eprintln!(
+            "smoke-ssh: FAIL — client {}",
+            guest_halt_diagnostic(&SSH_CLIENT_MARKERS, next_marker, line)
+        );
     } else if !client_ok {
         let missing = SSH_CLIENT_MARKERS[next_marker..].join(" + ");
         eprintln!("smoke-ssh: FAIL — client missing {missing} within {SSH_SMOKE_TIMEOUT:?}");
@@ -2299,12 +2297,10 @@ fn drive_vm_with_forbidden(
             eprintln!("{label}: FAIL — a mid-marker action failed");
         }
         if let Some(line) = guest_halt.as_deref() {
-            let after = next_marker
-                .checked_sub(1)
-                .and_then(|index| markers.get(index))
-                .copied()
-                .unwrap_or("boot");
-            eprintln!("{label}: FAIL — guest halted after {after}: {line}");
+            eprintln!(
+                "{label}: FAIL — {}",
+                guest_halt_diagnostic(markers, next_marker, line)
+            );
         } else if !markers_passed {
             let missing = markers[next_marker..].join(" + ");
             let budget = if keyboard && next_marker == markers.len() - 1 {
@@ -2325,14 +2321,52 @@ fn ignore_marker(_observed: usize) -> bool {
     true
 }
 
+/// Format a halt with both the last matched marker and the exact progress
+/// through the chain. The count keeps `after boot` and adjacent phases
+/// unambiguous in the 27-marker and two-VM lanes.
+fn guest_halt_diagnostic(markers: &[&str], next_marker: usize, line: &str) -> String {
+    let after = next_marker
+        .checked_sub(1)
+        .and_then(|index| markers.get(index))
+        .copied()
+        .unwrap_or("boot");
+    format!(
+        "guest halted after {after} ({next_marker}/{} markers matched): {line}",
+        markers.len()
+    )
+}
+
+/// Halt tokens emitted by the kernel and ring-3 apps. `PANIC:` includes the
+/// heap OOM path; `syscall:` covers `syscall: exit(…)`; `tcp:` covers
+/// `tcp: connect rejected`. `EXC:` is deliberately absent: the plain smoke's
+/// breakpoint exception resumes cleanly.
+const HALT_TOKENS: [&str; 4] = ["FATAL:", "PANIC:", "syscall:", "tcp:"];
+
+/// Match whole whitespace-delimited tokens, so a halt after a shell prompt or
+/// an unterminated ring-3 write is still seen without matching `USER_FAULT:`.
+/// A line explicitly labelled `diagnostic:` is quoted diagnostic prose, not a
+/// guest halt emission; its example tokens must not stop the lane.
+fn is_guest_halt(line: &str) -> bool {
+    let mut tokens = line.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    if first == "diagnostic:" {
+        return false;
+    }
+    core::iter::once(first)
+        .chain(tokens)
+        .any(|token| HALT_TOKENS.contains(&token))
+}
+
 /// Read serial lines until `*next_marker == target`, the guest halts, or
 /// `deadline` passes; every line is logged and kept for the failure dump.
 ///
 /// `Ok(true)` means the target was reached, `Ok(false)` means the deadline or
 /// channel EOF arrived first, and `Err(line)` means the guest printed a halt.
-/// Every kernel and ring-3 halt line starts with `FATAL:`. Matching that exact
-/// prefix catches the halt without rejecting a legitimate line that merely
-/// mentions the word, and deliberately has no `EXC:` arm: the plain smoke's
+/// The real halt emissions are `FATAL:`, `PANIC:`, `syscall: exit(…)` and
+/// `tcp: connect rejected`. Whole-token matching also catches one that lands
+/// mid-line; `EXC:` deliberately does not trip because the plain smoke's
 /// breakpoint exception resumes cleanly.
 ///
 /// `exact` requires the trimmed line to equal the expected marker
@@ -2358,7 +2392,7 @@ fn wait_for_markers(
             break; // VM exited or channel closed before the target
         };
         println!("smoke| {line}");
-        if line.starts_with("FATAL:") {
+        if is_guest_halt(&line) {
             collected.push(line.clone());
             return Err(line);
         }
@@ -2702,6 +2736,79 @@ mod tests {
         assert_eq!(outcome, Ok(true));
         assert_eq!(next_marker, 1);
         drop(tx);
+    }
+
+    fn assert_halt_line(line: &str) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(line.to_string()).unwrap();
+        let mut next_marker = 0;
+        let mut collected = Vec::new();
+        let outcome = wait_for_markers(
+            &rx,
+            &["BOOT_OK"],
+            &mut next_marker,
+            &mut collected,
+            1,
+            Instant::now() + Duration::from_millis(50),
+            false,
+            &mut ignore_marker,
+        );
+        assert_eq!(outcome, Err(line.to_string()));
+        assert_eq!(next_marker, 0);
+        assert_eq!(collected, vec![line.to_string()]);
+        drop(tx);
+    }
+
+    #[test]
+    fn marker_wait_panic_returns_early() {
+        assert_halt_line("PANIC: memory allocation of 8388608 bytes failed");
+    }
+
+    #[test]
+    fn marker_wait_syscall_exit_returns_early() {
+        assert_halt_line("syscall: exit(1) — no process scheduler yet");
+    }
+
+    #[test]
+    fn marker_wait_tcp_connect_rejection_returns_early() {
+        assert_halt_line("tcp: connect rejected: ConnectionRefused");
+    }
+
+    #[test]
+    fn marker_wait_fatal_prefix_is_a_halt_token() {
+        assert_halt_line("FATAL: git: push: refused");
+    }
+
+    #[test]
+    fn marker_wait_midline_halts_return_early() {
+        assert_halt_line("reemplazo> FATAL: git: store: push: pack object refused: PackTooLarge");
+        assert_halt_line("USER_NET_OK polls=3 PANIC: memory allocation failed");
+        assert_halt_line("USER_NET_OK polls=3 syscall: exit(1)");
+        assert_halt_line("USER_NET_OK polls=3 tcp: connect rejected: ConnectionRefused");
+    }
+
+    #[test]
+    fn halt_tokens_do_not_match_user_fault_or_quoted_prose() {
+        assert!(!is_guest_halt("USER_FAULT: page fault — killing task"));
+        assert!(!is_guest_halt(
+            "diagnostic: the words FATAL: and EXC: are quoted here"
+        ));
+        assert!(!is_guest_halt("diagnostic: \"PANIC:\" is quoted too"));
+        assert!(!is_guest_halt(
+            "EXC: breakpoint at rip=0x1234 — resumed cleanly"
+        ));
+    }
+
+    #[test]
+    fn guest_halt_diagnostic_reports_exact_marker_progress() {
+        assert_eq!(
+            guest_halt_diagnostic(&["BOOT_OK", "NET_OK", "TCP_OK"], 0, "PANIC: oom"),
+            "guest halted after boot (0/3 markers matched): PANIC: oom"
+        );
+        assert_eq!(
+            guest_halt_diagnostic(&["BOOT_OK", "NET_OK", "TCP_OK"], 2, "FATAL: no"),
+            "guest halted after NET_OK (2/3 markers matched): FATAL: no"
+        );
     }
 
     /// A failed mid-marker action stops before the next already-available

@@ -213,9 +213,11 @@ pub(crate) fn write_payload_mock(root: &Path, iso_dir: &Path) -> std::io::Result
 /// ACK server **appends** every POST request to
 /// `/iso/push-capture.bin`, which the host decodes after QEMU exits.
 /// Both loops run for six connections: `smoke-install` needs one pair and the
-/// remaining iterations are bounded retry headroom. `smoke-ssh` never calls
-/// this function: its two VMs boot ordinary key volumes, push nothing, and
-/// deliberately leave `:8090`/`:8091` closed.
+/// remaining iterations are bounded retry headroom. The container backend's
+/// `nc >> push-capture.bin` capture is deliberately **uncapped**; the derived
+/// `PUSH_CAPTURE_CAP` below belongs only to the host-QEMU backend. `smoke-ssh`
+/// never calls this function: its two VMs boot ordinary key volumes, push
+/// nothing, and deliberately leave `:8090`/`:8091` closed.
 pub(crate) fn push_mock_loop() -> String {
     "for i in 1 2 3 4 5 6; do \
      nc -l -s 127.0.0.1 -p 8090 < /iso/push-advertisement.txt > /dev/null 2>&1 || true; \
@@ -372,11 +374,12 @@ pub(crate) fn serve_chat_mock(root: &Path) {
     }
 }
 
-/// Whole-request capture ceiling: deliberately **above** the kernel's 8 MiB
-/// `PUSH_PACK_CAP`, with 1 MiB of slack for the HTTP head and receive-pack
+/// Host-QEMU whole-request capture ceiling: derived from the same `git-pack`
+/// constant the kernel imports, plus 1 MiB for the HTTP head and receive-pack
 /// pkt-lines. The observing mock must never be tighter than the contract it
-/// observes, or it would hide pushes the kernel is explicitly allowed to send.
-const PUSH_CAPTURE_CAP: usize = 9 * 1024 * 1024;
+/// observes. This bound does not apply to the deliberately uncapped container
+/// `nc` backend documented in [`push_mock_loop`].
+const PUSH_CAPTURE_CAP: usize = git_pack::PackWriter::PUSH_PACK_CAP + 1024 * 1024;
 
 #[derive(Debug)]
 struct CaptureOverflow {
@@ -560,11 +563,59 @@ mod tests {
 
     #[test]
     fn push_capture_cap_stays_above_kernel_pack_cap() {
-        const KERNEL_PUSH_PACK_CAP: usize = 8 * 1024 * 1024;
         const {
-            assert!(PUSH_CAPTURE_CAP > KERNEL_PUSH_PACK_CAP);
+            assert!(PUSH_CAPTURE_CAP > git_pack::PackWriter::PUSH_PACK_CAP);
         }
+        // Pin today's policy as well as the relationship: changing the shared
+        // constant cannot silently change both sides and leave this test green.
         assert_eq!(PUSH_CAPTURE_CAP, 9 * 1024 * 1024);
+        assert_eq!(git_pack::PackWriter::PUSH_PACK_CAP, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn push_pack_measurement_comment_is_binary_safe_and_corrected() {
+        let store = include_str!("../../kernel/src/git_store.rs");
+        for required in ["2,100,572 B", "3,420 B", "git cat-file --batch"] {
+            assert!(
+                store.contains(required),
+                "the binary-safe pack re-derivation lost {required}"
+            );
+        }
+        for stale in ["2,101,002", "3,850"] {
+            assert!(
+                !store.contains(stale),
+                "the lossy measurement artifact returned: {stale}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_push_capture_is_deliberately_uncapped() {
+        let script = push_mock_loop();
+        assert!(script.contains(">> /iso/push-capture.bin"));
+        let source = include_str!("mocks.rs");
+        assert!(source.contains("deliberately **uncapped**"));
+        assert!(source.contains("Host-QEMU whole-request capture ceiling"));
+    }
+
+    #[test]
+    fn kernel_push_streams_without_pack_sized_request_buffers() {
+        let push = include_str!("../../kernel/src/git_push.rs");
+        let store = include_str!("../../kernel/src/git_store.rs");
+        assert!(push.contains("crate::git_store::measure_push_pack"));
+        assert!(push.contains("crate::git_store::stream_push_pack"));
+        assert!(push.contains("http::build_post_head"));
+        assert!(store.contains("PackWriter::new_sink"));
+        for forbidden in [
+            "try_reserve_exact(REQUEST_CAP)",
+            "post_scratch(request.len())",
+            "http::build_post(&mut wire",
+        ] {
+            assert!(
+                !push.contains(forbidden),
+                "the push regressed to a pack-sized request/envelope allocation: {forbidden}"
+            );
+        }
     }
 
     /// Drive the actual bounded reader with a complete loopback POST. The
@@ -599,7 +650,15 @@ mod tests {
         let body = [0x00, 0xFF, 0x50, 0x41, 0x43, 0x4B, 0x00, 0x80];
         let request = post_request(&body);
         let (mut server, mut client) = connected_pair();
-        client.write_all(&request).unwrap();
+        // The kernel's streaming POST sends the head and body as two writes on
+        // one connection; the bounded reader must reassemble them exactly.
+        let head_end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("POST head terminator")
+            + 4;
+        client.write_all(&request[..head_end]).unwrap();
+        client.write_all(&request[head_end..]).unwrap();
         drop(client);
 
         let captured = read_http_request_capped(&mut server, PUSH_CAPTURE_CAP)
