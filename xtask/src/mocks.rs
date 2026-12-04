@@ -372,10 +372,48 @@ pub(crate) fn serve_chat_mock(root: &Path) {
     }
 }
 
+/// Whole-request capture ceiling: deliberately **above** the kernel's 8 MiB
+/// `PUSH_PACK_CAP`, with 1 MiB of slack for the HTTP head and receive-pack
+/// pkt-lines. The observing mock must never be tighter than the contract it
+/// observes, or it would hide pushes the kernel is explicitly allowed to send.
+const PUSH_CAPTURE_CAP: usize = 9 * 1024 * 1024;
+
+#[derive(Debug)]
+struct CaptureOverflow {
+    observed: usize,
+    cap: usize,
+}
+
+impl std::fmt::Display for CaptureOverflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "xtask push-mock: POST exceeded the capture cap ({} bytes > {} bytes) — \
+             the capture was dropped",
+            self.observed, self.cap
+        )
+    }
+}
+
 /// Read one HTTP request (head + `Content-Length` body) from a
-/// nonblocking stream, bounded in bytes and time.
+/// nonblocking stream, bounded in bytes and time. The request remains all or
+/// nothing; an oversized request is dropped loudly so the later missing-
+/// capture failure explains itself. The caller still sends `push_ack`.
 fn read_http_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    const CAP: usize = 4 * 1024 * 1024;
+    match read_http_request_capped(stream, PUSH_CAPTURE_CAP) {
+        Ok(request) => request,
+        Err(overflow) => {
+            eprintln!("{overflow}");
+            None
+        }
+    }
+}
+
+/// The bounded reader with its cap and overflow reason exposed to host tests.
+fn read_http_request_capped(
+    stream: &mut TcpStream,
+    cap: usize,
+) -> Result<Option<Vec<u8>>, CaptureOverflow> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut want: Option<usize> = None;
@@ -385,20 +423,27 @@ fn read_http_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > CAP {
-                    return None;
+                if buf.len() > cap {
+                    return Err(CaptureOverflow {
+                        observed: buf.len(),
+                        cap,
+                    });
                 }
                 if want.is_none()
                     && let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n")
                     && let Some(len) = header_content_length(&buf[..sep])
                 {
-                    want = Some(sep.checked_add(4)?.checked_add(len)?);
+                    let Some(total) = sep.checked_add(4).and_then(|head| head.checked_add(len))
+                    else {
+                        return Ok(None);
+                    };
+                    want = Some(total);
                 }
                 if let Some(total) = want
                     && buf.len() >= total
                 {
                     buf.truncate(total);
-                    return Some(buf);
+                    return Ok(Some(buf));
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -407,7 +452,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
             Err(_) => break,
         }
     }
-    None
+    Ok(None)
 }
 
 /// `Content-Length` from a complete HTTP head (the xtask mock's own
@@ -488,5 +533,80 @@ pub(crate) fn spawn_chat_mock(root: &Path) -> Option<Child> {
             eprintln!("xtask: cannot spawn chat-mock: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post_request(body: &[u8]) -> Vec<u8> {
+        let mut request = format!(
+            "POST /git-receive-pack HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        request
+    }
+
+    fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        (server, client)
+    }
+
+    #[test]
+    fn push_capture_cap_stays_above_kernel_pack_cap() {
+        const KERNEL_PUSH_PACK_CAP: usize = 8 * 1024 * 1024;
+        const {
+            assert!(PUSH_CAPTURE_CAP > KERNEL_PUSH_PACK_CAP);
+        }
+        assert_eq!(PUSH_CAPTURE_CAP, 9 * 1024 * 1024);
+    }
+
+    /// Drive the actual bounded reader with a complete loopback POST. The
+    /// refusal must carry both sizes into the diagnostic printed by the public
+    /// wrapper instead of degrading to an unexplained missing capture.
+    #[test]
+    fn oversized_push_post_is_refused_and_reports_sizes() {
+        const CAP: usize = 128;
+        let request = post_request(&[0xA5; 256]);
+        let (mut server, mut client) = connected_pair();
+        client.write_all(&request).unwrap();
+        drop(client);
+
+        let overflow = read_http_request_capped(&mut server, CAP)
+            .expect_err("a POST beyond the capture cap must be refused");
+
+        assert!(overflow.observed > CAP);
+        assert_eq!(overflow.cap, CAP);
+        assert_eq!(
+            overflow.to_string(),
+            format!(
+                "xtask push-mock: POST exceeded the capture cap ({} bytes > {CAP} bytes) — \
+                 the capture was dropped",
+                overflow.observed
+            )
+        );
+    }
+
+    /// A binary pack body below the ceiling is neither truncated nor altered.
+    #[test]
+    fn push_post_within_capture_cap_is_returned_byte_exact() {
+        let body = [0x00, 0xFF, 0x50, 0x41, 0x43, 0x4B, 0x00, 0x80];
+        let request = post_request(&body);
+        let (mut server, mut client) = connected_pair();
+        client.write_all(&request).unwrap();
+        drop(client);
+
+        let captured = read_http_request_capped(&mut server, PUSH_CAPTURE_CAP)
+            .expect("an in-cap POST must not overflow")
+            .expect("the complete in-cap POST must be returned");
+
+        assert_eq!(captured, request);
+        assert_eq!(&captured[captured.len() - body.len()..], &body);
     }
 }
