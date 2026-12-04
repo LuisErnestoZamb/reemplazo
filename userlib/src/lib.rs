@@ -65,6 +65,9 @@ pub const NR_GFX_SURFACE_UNMAP: u64 = 36;
 pub const NR_GFX_WINDOW_CREATE: u64 = 37;
 pub const NR_GFX_WINDOW_PRESENT: u64 = 38;
 pub const NR_GFX_WINDOW_DESTROY: u64 = 39;
+// UAL-6 — exclusive ring-3 keyboard/mouse events (mirrors
+// kernel/src/userland/gfx_event.rs).
+pub const NR_GFX_EVENT_READ: u64 = 40;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -542,6 +545,25 @@ pub fn gfx_window_present(window: i64) -> i64 {
 #[inline]
 pub fn gfx_window_destroy(window: i64) -> i64 {
     arch::syscall1(NR_GFX_WINDOW_DESTROY, window as u64)
+}
+
+// --- UAL-6: ring-3 input events --------------------------------------------
+
+/// Poll one 16-byte keyboard/mouse event record without waiting. Returns 16,
+/// `0` when no event is ready, or a negative errno. The first ring-3 input
+/// consumer owns the console's input token exclusively.
+#[inline]
+pub fn gfx_event_read(buf: &mut [u8]) -> i64 {
+    gfx_event_read_raw(buf.as_mut_ptr(), buf.len())
+}
+
+/// Raw-address form of [`gfx_event_read`]. The pointer is passed as an integer
+/// and is never dereferenced here; the kernel validates exactly the 16 bytes it
+/// writes. This permits fail-closed proofs without constructing an invalid
+/// Rust slice.
+#[inline]
+pub fn gfx_event_read_raw(buf: *mut u8, len: usize) -> i64 {
+    arch::syscall2(NR_GFX_EVENT_READ, buf as u64, len as u64)
 }
 
 // --- Hito 6: processes and IPC (kernel spawn.rs / ipc.rs) -----------------

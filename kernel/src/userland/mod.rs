@@ -18,6 +18,7 @@
 pub mod console;
 pub mod elf;
 pub mod fs;
+pub mod gfx_event;
 pub mod gfx_surface;
 pub mod gfx_window;
 pub mod ipc;
