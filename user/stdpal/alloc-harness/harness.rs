@@ -33,8 +33,6 @@ const LOADER_PAGES: usize = 12; // 8 PT_LOAD pages + 4 stack pages
 const LOADER_VMAS: usize = 4; // three PT_LOADs + one stack VMA
 const SURFACE_VMAS: usize = 2; // D1's conservative live-surface allowance
 const STD_RESERVED_VMAS: usize = LOADER_VMAS + SURFACE_VMAS;
-const NR_MMAP: u64 = 31;
-const NR_MUNMAP: u64 = 32;
 
 #[repr(align(4096))]
 struct Arena([u8; MAX_WINDOW_SPAN]);
@@ -354,7 +352,9 @@ fn alloc_zeroed(layout: Layout) -> *mut u8 {
 }
 
 fn dealloc(pointer: *mut u8, layout: Layout) {
-    // SAFETY: each call pairs a live pointer with its original layout.
+    // SAFETY: ordinary calls pair a live pointer with its original layout.
+    // Abort-only children deliberately pass a bad release tuple; the PAL aborts
+    // before dereferencing it, and no memory access follows in that process.
     unsafe { pal::dealloc(pointer, layout) }
 }
 
@@ -700,6 +700,7 @@ fn acceptance_fixture_accounting() {
     let final_state = snapshot();
     assert_eq!(final_state.live_pages, LOADER_PAGES);
     assert_eq!(final_state.live_vmas, STD_RESERVED_VMAS);
+    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, MAX_TABLE_FRAMES_REQUIRED);
     println!(
         "ACCOUNTING loader_pages={} reserved_vmas={} fixture_peak_pages={} fixture_peak_vmas={} cumulative_pages={} final_pages={}",
         LOADER_PAGES,
@@ -710,12 +711,13 @@ fn acceptance_fixture_accounting() {
         final_state.live_pages
     );
     println!(
-        "CAPS pages={} mapping_bytes={} vmas={} window_bytes={} table_frames={} user_pages={} user_tables={}",
+        "CAPS pages={} mapping_bytes={} vmas={} window_bytes={} table_frames={} table_frames_required={} table_frame_charge=not_modelled user_pages={} user_tables={}",
         MAX_LIVE_PAGES,
         MAX_MAPPING_BYTES,
         MAX_LIVE_VMAS,
         MAX_WINDOW_SPAN,
         MAX_TABLE_FRAMES_PER_PROCESS,
+        MAX_TABLE_FRAMES_REQUIRED,
         MAX_USER_PAGES,
         MAX_USER_TABLES
     );
@@ -723,7 +725,13 @@ fn acceptance_fixture_accounting() {
 
 #[test]
 fn fatal_refusals_abort_without_unwind() {
-    for case in ["failed_munmap", "double_dealloc", "invalid_dealloc_layout"] {
+    for case in [
+        "failed_munmap",
+        "double_dealloc",
+        "over_cap_release_length",
+        "invalid_dealloc_layout",
+        "null_release",
+    ] {
         assert_nonunwinding_abort(case);
     }
 }
@@ -768,14 +776,29 @@ fn abort_child() {
             dealloc(pointer, layout);
             dealloc(pointer, layout);
         }
+        "over_cap_release_length" => {
+            reset();
+            let pointer = alloc(layout(1, 1));
+            assert!(!pointer.is_null());
+            // This over-cap length reaches the kernel's munmap rejection; it is
+            // not the PAL's mapping_len == None refusal.
+            dealloc(pointer, layout(isize::MAX as usize, 1));
+        }
         "invalid_dealloc_layout" => {
             reset();
             let pointer = alloc(layout(1, 1));
             assert!(!pointer.is_null());
-            // A valid Layout cannot overflow page rounding on this 64-bit host
-            // (its size is capped at isize::MAX), so exercise the same fatal
-            // release-validation path with an over-cap length instead.
-            dealloc(pointer, layout(isize::MAX as usize, 1));
+            // A zero-sized release layout makes the PAL's mapping_len return
+            // None before any syscall. It is unreachable from a valid release.
+            dealloc(pointer, layout(0, 1));
+        }
+        "null_release" => {
+            reset();
+            // Distinguish the PAL's explicit null refusal from the fake's
+            // generic EINVAL rejection: a mutant that forwards null instead
+            // receives success here and makes the parent test fail loudly.
+            force_next_munmap(0);
+            dealloc(ptr::null_mut(), layout(1, 1));
         }
         "window_exhaustion" => {
             reset_std();

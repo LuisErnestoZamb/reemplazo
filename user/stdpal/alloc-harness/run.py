@@ -25,6 +25,9 @@ LOGS = OUT / "logs"
 PAL = STDPAL / "target/stdpal/rust-src/library/std/src/sys/alloc/reemplazo.rs"
 MM_POLICY = REPO / "mmpolicy/src/lib.rs"
 KERNEL_MEMORY = REPO / "kernel/src/memory.rs"
+KERNEL_SYSCALL = REPO / "kernel/src/userland/syscall.rs"
+TABLE_FRAME_CAP = "MAX_TABLE_FRAMES_PER_PROCESS"
+TABLE_FRAME_REQUIRED = "MAX_TABLE_FRAMES_REQUIRED"
 
 
 def run(command: list[str], log: Path, expected: int | None = 0) -> subprocess.CompletedProcess[str]:
@@ -71,36 +74,57 @@ def scaled_page_constant(source: str, name: str) -> tuple[int, int]:
     return int(match.group(1)), source.count("\n", 0, match.start()) + 1
 
 
-def max_pt_frames(span: int) -> int:
-    pt_span = 512 * 4096
-    if span == 0:
-        return 0
-    return (pt_span - 1 + span - 1) // pt_span + 1
+def table_frame_caps(host: str) -> tuple[int, int]:
+    """Read the compiled policy value and its independently calculated need."""
+    result = run(
+        [
+            "cargo",
+            "run",
+            "--quiet",
+            "--manifest-path",
+            str(REPO / "Cargo.toml"),
+            "-p",
+            "mmpolicy",
+            "--bin",
+            "stdpal-caps",
+            "--target",
+            host,
+        ],
+        LOGS / "mmpolicy-caps.log",
+    )
+    values: dict[str, int] = {}
+    for line in result.stdout.splitlines():
+        name, separator, value = line.partition("=")
+        if not separator or name not in {TABLE_FRAME_CAP, TABLE_FRAME_REQUIRED}:
+            raise RuntimeError(f"unexpected mmpolicy caps output: {line!r}")
+        if name in values or not value.isdecimal():
+            raise RuntimeError(f"invalid mmpolicy caps output: {line!r}")
+        values[name] = int(value)
+    if set(values) != {TABLE_FRAME_CAP, TABLE_FRAME_REQUIRED}:
+        raise RuntimeError(f"incomplete mmpolicy caps output: {result.stdout!r}")
+    cap = values[TABLE_FRAME_CAP]
+    required = values[TABLE_FRAME_REQUIRED]
+    if cap != required:
+        raise RuntimeError(
+            f"table-frame cap {cap} does not match the policy's required inventory {required}"
+        )
+    return cap, required
 
 
-def generate_caps() -> dict[str, int]:
+def generate_caps(host: str) -> dict[str, int]:
     policy = MM_POLICY.read_text(encoding="utf-8")
     memory = KERNEL_MEMORY.read_text(encoding="utf-8")
+    syscall = KERNEL_SYSCALL.read_text(encoding="utf-8")
     page_size, page_line = source_constant(policy, "PAGE_SIZE")
     pages_per_mapping, mapping_line = source_constant(policy, "MAX_PAGES_PER_MAPPING")
     live_pages, live_line = source_constant(policy, "MAX_LIVE_PAGES")
     live_vmas, vma_line = source_constant(policy, "MAX_LIVE_VMAS")
     window_pages, window_line = scaled_page_constant(policy, "MAX_WINDOW_SPAN")
-    surface_pages, _ = source_constant(policy, "MAX_SURFACE_PAGES_PER_PROCESS")
     user_pages, user_pages_line = source_constant(memory, "MAX_USER_PAGES")
     user_tables, user_tables_line = source_constant(memory, "MAX_USER_TABLES")
-
-    # MAX_TABLE_FRAMES_PER_PROCESS is derived, not a literal. Pin the current
-    # expression's inputs before reproducing max_pt_frames_for_span over their
-    # combined adjacent extent (mmpolicy/src/lib.rs:483-511).
-    for required in (
-        "pub const MAX_TABLE_FRAMES_PER_PROCESS",
-        "max_table_frames_for_adjacent_spans(",
-        "MAX_SURFACE_PAGES_PER_PROCESS as u64 * PAGE_SIZE",
-    ):
-        if required not in policy:
-            raise RuntimeError(f"table-frame derivation changed: missing {required!r}")
-    table_frames = max_pt_frames((window_pages + surface_pages) * page_size)
+    nr_mmap, nr_mmap_line = source_constant(syscall, "NR_MMAP")
+    nr_munmap, nr_munmap_line = source_constant(syscall, "NR_MUNMAP")
+    table_frames, table_frames_required = table_frame_caps(host)
 
     caps = {
         "PAGE_SIZE": page_size,
@@ -110,8 +134,11 @@ def generate_caps() -> dict[str, int]:
         "MAX_LIVE_VMAS": live_vmas,
         "MAX_WINDOW_SPAN": window_pages * page_size,
         "MAX_TABLE_FRAMES_PER_PROCESS": table_frames,
+        "MAX_TABLE_FRAMES_REQUIRED": table_frames_required,
         "MAX_USER_PAGES": user_pages,
         "MAX_USER_TABLES": user_tables,
+        "NR_MMAP": nr_mmap,
+        "NR_MUNMAP": nr_munmap,
     }
     lines = [
         "// Generated from the live tree by alloc-harness/run.py; do not edit.",
@@ -121,9 +148,12 @@ def generate_caps() -> dict[str, int]:
         f"const MAX_LIVE_PAGES: usize = {live_pages}; // mmpolicy/src/lib.rs:{live_line}",
         f"const MAX_LIVE_VMAS: usize = {live_vmas}; // mmpolicy/src/lib.rs:{vma_line}",
         f"const MAX_WINDOW_SPAN: usize = {window_pages * page_size}; // mmpolicy/src/lib.rs:{window_line}",
-        f"const MAX_TABLE_FRAMES_PER_PROCESS: usize = {table_frames}; // mmpolicy/src/lib.rs:483-511 (derived)",
+        f"const MAX_TABLE_FRAMES_PER_PROCESS: usize = {table_frames}; // compiled from mmpolicy",
+        f"const MAX_TABLE_FRAMES_REQUIRED: usize = {table_frames_required}; // mmpolicy::max_table_frames_for_adjacent_spans",
         f"const MAX_USER_PAGES: usize = {user_pages}; // kernel/src/memory.rs:{user_pages_line}",
         f"const MAX_USER_TABLES: usize = {user_tables}; // kernel/src/memory.rs:{user_tables_line}",
+        f"const NR_MMAP: u64 = {nr_mmap}; // kernel/src/userland/syscall.rs:{nr_mmap_line}",
+        f"const NR_MUNMAP: u64 = {nr_munmap}; // kernel/src/userland/syscall.rs:{nr_munmap_line}",
         "",
     ]
     OUT.mkdir(parents=True, exist_ok=True)
@@ -136,7 +166,24 @@ def generate_caps() -> dict[str, int]:
     return caps
 
 
-def compile_command(binary: Path, harness_cfg: bool = True) -> list[str]:
+def assert_pal_constants(source: str, caps: dict[str, int]) -> None:
+    for name, rust_type in (("PAGE_SIZE", "usize"), ("NR_MMAP", "u64"), ("NR_MUNMAP", "u64")):
+        declaration = f"const {name}: {rust_type} = {caps[name]};"
+        if source.count(declaration) != 1:
+            raise RuntimeError(
+                f"generated PAL does not contain exactly one live-tree declaration {declaration!r}"
+            )
+
+
+def host_triple() -> str:
+    result = run(["rustc", "-vV"], LOGS / "host.log")
+    hosts = [line.removeprefix("host: ") for line in result.stdout.splitlines() if line.startswith("host: ")]
+    if len(hosts) != 1 or not hosts[0].strip():
+        raise RuntimeError(f"cannot derive one rustc host triple: {result.stdout!r}")
+    return hosts[0].strip()
+
+
+def compile_command(binary: Path, host: str, harness_cfg: bool = True) -> list[str]:
     command = [
         "rustc",
         "--edition=2024",
@@ -150,7 +197,7 @@ def compile_command(binary: Path, harness_cfg: bool = True) -> list[str]:
         "--check-cfg=cfg(reemplazo_harness)",
         "--check-cfg=cfg(test)",
         "--target",
-        "x86_64-apple-darwin",
+        host,
         "-o",
         str(binary.relative_to(STDPAL)),
         "alloc-harness/harness.rs",
@@ -192,6 +239,11 @@ def mutations(original: str) -> list[tuple[str, str | None, str]]:
         "        // Mutation: deliberately swallow the failed release.\n"
         "    }",
     )
+    no_null_release_check = replace_once(
+        original,
+        "    if ptr.is_null() {\n        fatal();\n    }\n",
+        "    // Mutation: deliberately forward a null release to the fake kernel.\n",
+    )
     nonnull_zero = replace_once(
         original,
         "    if layout.size() == 0 {\n        return ptr::null_mut();\n    }",
@@ -213,6 +265,7 @@ def mutations(original: str) -> list[tuple[str, str | None, str]]:
         ("drop_alignment_check", no_alignment_check, "alignment_coverage_and_refusal"),
         ("exact_size_unmap", wrong_unmap, "length_classes_use_rounded_mmap_and_munmap"),
         ("ignore_munmap_result", ignored_munmap, "fatal_refusals_abort_without_unwind"),
+        ("drop_null_release_check", no_null_release_check, "fatal_refusals_abort_without_unwind"),
         ("nonnull_zero_size", nonnull_zero, "zero_size_and_zeroed_allocation"),
         ("fresh_pointer_realloc_zero", fresh_realloc_zero, "realloc_zero_is_defensive_and_preserves_old"),
     ]
@@ -226,13 +279,16 @@ def main() -> int:
         raise RuntimeError(f"preparer returned unexpected path: {prepared.stdout!r}")
     if not PAL.is_file():
         raise RuntimeError(f"generated PAL is missing: {PAL}")
-    generate_caps()
+    host = host_triple()
+    caps = generate_caps(host)
 
     original = PAL.read_text(encoding="utf-8")
+    assert_pal_constants(original, caps)
+    mutation_cases = mutations(original)
     try:
         binary = OUT / "alloc-harness"
-        compile_result = run(compile_command(binary), LOGS / "compile.log")
-        print(f"COMPILE exit={compile_result.returncode} command={shlex.join(compile_command(binary))}")
+        compile_result = run(compile_command(binary, host), LOGS / "compile.log")
+        print(f"COMPILE exit={compile_result.returncode} command={shlex.join(compile_command(binary, host))}")
         main_result = run(
             [str(binary), "--test-threads=1", "--nocapture"],
             LOGS / "tests.log",
@@ -241,11 +297,11 @@ def main() -> int:
         if "test result: ok. 17 passed;" not in main_result.stdout:
             raise RuntimeError("main harness did not run exactly 17 passing tests")
 
-        for name, mutated, test_name in mutations(original):
+        for name, mutated, test_name in mutation_cases:
             PAL.write_text(original if mutated is None else mutated, encoding="utf-8")
             mutant_binary = OUT / f"mutant-{name}"
             run(
-                compile_command(mutant_binary, harness_cfg=mutated is not None),
+                compile_command(mutant_binary, host, harness_cfg=mutated is not None),
                 LOGS / f"mutation-{name}-compile.log",
             )
             result = run(
@@ -269,7 +325,7 @@ def main() -> int:
 
     if PAL.read_text(encoding="utf-8") != original:
         raise RuntimeError("generated PAL was not restored after the mutation sweep")
-    print("ALLOC_HARNESS_OK tests=17 mutations=7 survivors=0")
+    print(f"ALLOC_HARNESS_OK tests=17 mutations={len(mutation_cases)} survivors=0")
     return 0
 
 
