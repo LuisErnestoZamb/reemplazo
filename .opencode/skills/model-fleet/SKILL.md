@@ -149,8 +149,25 @@ silently.
 | Visual QA | `openrouter/nvidia/nemotron-3.5-super-vl:free` (paid alt: `openrouter/nvidia/nemotron-3.5-super-vl`) | 0 (0.15→0.47) |
 | Research / audits / docs / second reviewer | `openrouter/minimax/minimax-m3.1-flash` | 0.075→0.30 |
 | Triage alternates | `openrouter/deepseek/deepseek-v4.1-flash-1017` · `openrouter/openai/gpt-oss-120b` · `openrouter/qwen/qwen3.8-flash` | →0.20 · →0.19 · →0.47 |
-| Triage alternate (Google open models) | `openrouter/google/gemma-4-26b-a4b-it:free` · `openrouter/google/gemma-4-31b-it:free` — paid backups also within whitelist: `openrouter/google/gemma-4-26b-a4b-it` (→0.30), `openrouter/google/gemma-4-31b-it` (→0.40) | 0 (paid →0.30 / →0.40) |
+| Triage alternate (Google open models) | `openrouter/google/gemma-4-26b-a4b-it:free` · `openrouter/google/gemma-4-31b-it:free` — paid backups also within whitelist: `openrouter/google/gemma-4-26b-a4b-it` (→0.30), `openrouter/google/gemma-4-31b-it` (→0.40) — **❌ verified failing upstream 2026-12-04, unavailable (see status below)** | 0 (paid →0.30 / →0.40) |
 | Safety-gate backup | `openrouter/meta-llama/llama-guard-4-12b` (purpose-built guard, paid — free routes are not used for gates) | 0.18→0.18 |
+
+**Operational status — verified by real dispatches on 2026-12-04 (no credits spent):**
+
+- ✅ **Working:** `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free` (orchestrator),
+  `openrouter/nvidia/nemotron-3.5-lightning:free` (triage) and
+  `openrouter/nvidia/nemotron-3.5-super-vl:free` (visual QA) — each answered a
+  real dispatch. **Level 2 today is these three routes only.**
+- ❌ **Failing upstream:** `openrouter/google/gemma-4-26b-a4b-it:free` and
+  `openrouter/google/gemma-4-31b-it:free` returned "Provider returned error"
+  after 11 retries each — treat as **unavailable** until OpenRouter's free
+  tier serves them again; do not retry past ~3 attempts before reporting.
+- 🔒 **Paid routes are currently inaccessible:** the OpenRouter account holds
+  no usable credits (a `openrouter/minimax/minimax-m3.1-flash` dispatch was
+  rejected: *"can only afford 66272 of 256000 tokens"*). Until the account is
+  topped up at `openrouter.ai/settings/credits`, a paid-route dispatch is
+  expected to fail on credits — report that by name (invariant 5) instead of
+  retrying.
 
 **Budget exceptions — binding fleet roles only, recorded in D-32:**
 
