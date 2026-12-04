@@ -1,7 +1,61 @@
 # Stage G — UAL-10: the GPUI-shaped ring-3 API
 
-**Status:** not started. The packet is written; nothing has landed. **G1 is
-unblocked today.**
+**Status:** not started. The packet is written and **amended** (2026-12-03,
+see the amendment record below); nothing has landed. **G1 is unblocked
+today.**
+
+> **Amendment record (2026-12-03) — cross-model review (1×F1, 1×F2, 12×F3)
+> plus the G1 author's five blocking contradictions, all closed here.**
+> Summary of what changed, so an implementer sees the deltas at a glance:
+>
+> 1. **`Pixels` is now a signed newtype over `i32`** (`pub struct
+>    Pixels(pub i32);`), and every geometry signature is typed in it
+>    (`Rect<Pixels>`, `Point<Pixels>`, `Size<Pixels>`). This closes the
+>    author's finding 1 (a unit-struct `Pixels` made `Bounds<Pixels>`
+>    carry no geometry — the §2.3 sketch failed with `E0308 ×3`), the
+>    author's finding 5 / review R2 gap (a negative-origin canvas test was
+>    inexpressible against `Rect<u32>`), and matches upstream GPUI's
+>    number-newtype shape. **§10's scene numbers are unchanged** — only
+>    the types they are written in changed.
+> 2. **`App` is constructible downstream** (`App::new()` + `Default`) —
+>    the author's finding 2 (`Application::run` took `&mut App` that only
+>    the crate could build).
+> 3. **`KeyEvent::Extended` carries the raw kernel code** `0x80..=0x87`
+>    (the documented representation wins; §5.2's `code - 0x80`
+>    re-encoding is deleted), and the classification is split into a
+>    **pure** `classify(i64)` so host tests never execute a syscall
+>    wrapper — the author's finding 3 and review F3-1.
+> 4. **`glyph_row` now implements its own contract** (control and
+>    non-ASCII → `?`) — the author's finding 4.
+> 5. **The G2 read-back shape is binding**: four per-pixel 4-byte reads;
+>    whole-surface buffers are forbidden (F2-1: 120 000 bytes is 7.3× the
+>    16 KiB ring-3 stack).
+> 6. **The xtask font guard is a direct byte comparison** via two xtask
+>    dev-dependencies (`user-gpui` + `font8x8`) — O7's source-parsing
+>    mechanism is replaced (rustfmt could turn it falsely red).
+> 7. Names/clippy: `Rgba::rgba` → **`from_rgba`** (the packet's own
+>    `-D warnings` gate trips `clippy::self_named_constructors`);
+>    `Application::new`/`App::new` gained `Default` impls;
+>    `AppContext::new` keeps its upstream name with two scoped allows.
+> 8. The empty `impl<'a, T> Clone for Entity<'a, T> {}` **does not
+>    compile** (E0046 — re-verified against the packet's own text); it now
+>    has a body.
+> 9. Citations re-derived (C6.3 at brief-30 **:80**; zero `vga` hits in
+>    `qemu.rs`; the marker vector at `xtask/src/main.rs:889-939`); the
+>    marker-count arithmetic is spelled out (37 entries / 36 markers → 38
+>    entries / 37 markers); §11 gains the ring-3 panic semantics; G2's
+>    gate gains a negative-open + reopen step; G3's gate gains a loud
+>    refusal diagnostic line.
+>
+> The amended §2.3 surface is **proven to compile**: it was transcribed
+> verbatim into a scratch crate (`#![cfg_attr(not(test), no_std)]`, one
+> path dependency on `userlib`, `#![forbid(unsafe_code)]`) — host `cargo
+> build` + `cargo test` (**31 tests**, none reaching a `userlib` wrapper)
+> exit 0, `cargo clippy --all-targets -- -D warnings` exit 0, and the
+> `x86_64-unknown-none` build with the §7.2 `RUSTFLAGS` exits 0; an
+> ELF-contract bin linked with those flags shows **exactly one writable
+> `PT_LOAD`** (`memsz == filesz`) and **no NOBITS section at all**
+> (objdump -p/-h; no llvm-readelf on this host). Details in §7.3.
 
 **Goal:** one line — *a `no_std` ring-3 widget toolkit, shaped after upstream
 GPUI's `Application` / `Window` / `Element` / `Context` / `Entity` surface,
@@ -72,6 +126,14 @@ shared-state entity handle, geometry and colour types — implemented over the
 > **The anchors that moved** are listed in §16.1. The one that moved
 > *materially* is `user/net/src/window.rs` — see §5.5. Every other anchor is
 > **unchanged in content**; some have only shifted by a few lines.
+>
+> **Amendment re-derivation (2026-12-03).** The tree has moved again since
+> this packet was written: **D1 landed** (`78e8196`) and **B4 landed**
+> (`6632252`), so HEAD is now `6632252`. The anchors §1.2.1 and §16.1 cite
+> were re-checked at that HEAD; the line moves are recorded in §16.1 and the
+> two §1.2 facts that the landings changed are corrected in place. Nothing
+> in this packet waited on either landing — **G1 stays host-only and
+> unblocked.**
 
 | Fact | Anchor |
 |---|---|
@@ -92,9 +154,10 @@ shared-state entity handle, geometry and colour types — implemented over the
 - **G1** needs **nothing** but the tree above. It is host-only.
 - **G2** needs **G1**, and the landed B2/B2b/B3.
 - **G3** needs **G2** *and* **B4** (the `desktoptest` screendump harness,
-  packet `docs/agent-briefs/19-ual5-b4-pixel-assertions.md`). B4 is the next
-  unblocked slice. **B4 must land before G3**, because a present-based proof
-  is not a pixel proof: B3 asserted **return codes**, not pixels.
+  packet `docs/agent-briefs/19-ual5-b4-pixel-assertions.md`). **B4 has
+  landed** (`6632252`), so that dependency is satisfied. It must land before
+  G3, because a present-based proof is not a pixel proof: B3 asserted
+  **return codes**, not pixels.
 - **G4** needs **G3**.
 - **G5** needs **G4**.
 
@@ -145,8 +208,9 @@ timeout**.
 - **Do not assume UAL-7 (timers/frame pacing) or UAL-8 (threads/TLS).** The
   API is single-threaded and does not sleep; it paints on demand.
 - **Do not assume the QEMU framebuffer geometry.** `xtask/src/qemu.rs` pins
-  **no** `-vga`/`gfxmode` (verified: the only `vga` hit in the file is a
-  comment about USB). The console band is `rows × 8 × scale` and the scale
+  **no** `-vga`/`gfxmode` (verified: `grep -in vga xtask/src/qemu.rs` finds
+  **zero** hits; the lane's display args are only `-display`/`-device`). The
+  console band is `rows × 8 × scale` and the scale
   depends on the geometry, so a window's safe placement is **not** a constant.
   G2 and G3 therefore use the **same geometry B4 already pinned** — a
   **200 × 150** client at desktop **(660, 420)** — and the lane's
@@ -188,14 +252,14 @@ user/gpui/
   Cargo.toml          # [workspace] + [lib]; one dependency: userlib
   Cargo.lock
   src/lib.rs          # #![cfg_attr(not(test), no_std)] + the re-exports
-  src/geometry.rs     # Pixels, Point<T>, Size<T>, Rect<T>, Bounds<T>
+  src/geometry.rs     # Pixels(i32), px(), Point<T>, Size<T>, Rect<T>, Bounds<T>
   src/color.rs        # Rgba
   src/canvas.rs       # Canvas<'a> — the software rasterizer
   src/font.rs         # ASCII_8X8 (1024 bytes) + glyph_row()
   src/element.rs      # ElementId, Element, View, PaintContext<'a>
   src/entity.rs       # EntityId, Entity<'a, T>, Context<'a>, EntityContext<'a, T>
   src/app.rs          # Application, AppContext, App
-  src/window.rs       # Window, WindowError, KeyEvent
+  src/window.rs       # Window, WindowError, KeyEvent, classify()
 ```
 
 The crate is a **library**, not a binary: it must not carry `#![no_main]`,
@@ -204,12 +268,51 @@ ring-3 program **and** a future `std`-linked program can link it.
 
 ### 2.3 The concrete types
 
+Every pixel-bearing quantity is `Pixels` — a **signed** newtype over `i32`.
+This block was transcribed **verbatim** into a scratch crate and compiled for
+the host and for `x86_64-unknown-none` (§7.3); it is implementable as written.
+
 ```rust
 // ---- geometry.rs -------------------------------------------------------
 
-/// The only unit in this subset: a device pixel.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Pixels;
+/// The only unit in this subset: one device pixel, **signed** — geometry may
+/// be expressed with negative origins (a rectangle reaching left of or above
+/// the canvas origin) and the canvas clips it. Shaped after upstream GPUI's
+/// `Pixels` (a number newtype); here the number is fixed to `i32`: no
+/// floats, no intrinsics — the x86-64-v1 ISA ceiling (`-C target-cpu=x86-64`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct Pixels(pub i32);
+
+/// Upstream GPUI's `px()` sugar.
+pub const fn px(value: i32) -> Pixels {
+    Pixels(value)
+}
+
+impl core::ops::Add for Pixels {
+    type Output = Pixels;
+    fn add(self, rhs: Pixels) -> Pixels { Pixels(self.0 + rhs.0) }
+}
+
+impl core::ops::Sub for Pixels {
+    type Output = Pixels;
+    fn sub(self, rhs: Pixels) -> Pixels { Pixels(self.0 - rhs.0) }
+}
+
+/// Scale a pixel quantity by an integer factor (a glyph cell's advance is
+/// `px(8) * scale`).
+impl core::ops::Mul<i32> for Pixels {
+    type Output = Pixels;
+    fn mul(self, rhs: i32) -> Pixels { Pixels(self.0 * rhs) }
+}
+
+/// Component-wise point translation — the one compound op an element's
+/// `paint` needs to place a child inside its bounds.
+impl core::ops::Add for Point<Pixels> {
+    type Output = Point<Pixels>;
+    fn add(self, rhs: Self) -> Self {
+        Point { x: self.x + rhs.x, y: self.y + rhs.y }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Point<T> { pub x: T, pub y: T }
@@ -221,14 +324,42 @@ pub struct Size<T> { pub width: T, pub height: T }
 pub struct Rect<T> { pub origin: Point<T>, pub size: Size<T> }
 
 /// Upstream GPUI spells the painted rectangle `Bounds<T>`. This subset has
-/// one rectangle type and aliases it.
+/// one rectangle type and aliases it. With `T = Pixels` a `Bounds` may carry
+/// negative origins; the canvas clips (see `Canvas` below).
 pub type Bounds<T> = Rect<T>;
 
-impl Rect<u32> {
-    pub fn right(self) -> u32;            // checked: saturating
-    pub fn bottom(self) -> u32;           // checked: saturating
-    pub fn contains(self, x: u32, y: u32) -> bool;
-    pub fn intersection(self, other: Self) -> Option<Self>;
+impl Rect<Pixels> {
+    /// `origin.x + size.width`, **saturating** — signed arithmetic never
+    /// wraps past `i32::MAX` (a hostile extent cannot turn into a negative
+    /// edge).
+    pub fn right(self) -> Pixels {
+        Pixels(self.origin.x.0.saturating_add(self.size.width.0))
+    }
+    /// `origin.y + size.height`, saturating.
+    pub fn bottom(self) -> Pixels {
+        Pixels(self.origin.y.0.saturating_add(self.size.height.0))
+    }
+    /// Inclusive left/top, **exclusive** right/bottom — the paint convention.
+    pub fn contains(self, x: Pixels, y: Pixels) -> bool {
+        x >= self.origin.x && x < self.right()
+            && y >= self.origin.y && y < self.bottom()
+    }
+    /// The overlap of two rectangles, or `None` when they are disjoint —
+    /// or when they merely touch on an edge (an empty overlap is no
+    /// rectangle). Signed throughout.
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let left = self.origin.x.max(other.origin.x);
+        let top = self.origin.y.max(other.origin.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        if right <= left || bottom <= top {
+            return None;
+        }
+        Some(Rect {
+            origin: Point { x: left, y: top },
+            size: Size { width: right - left, height: bottom - top },
+        })
+    }
 }
 
 // ---- color.rs ----------------------------------------------------------
@@ -239,7 +370,11 @@ pub struct Rgba { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
 
 impl Rgba {
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self;        // a = 0xFF
-    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self;
+    /// Build from four components. (`from_rgba`, not `rgba`: a constructor
+    /// with the same name as its type trips
+    /// `clippy::self_named_constructors` under the crate's `-D warnings`
+    /// gate. The asymmetry with `rgb` is deliberate and documented here.)
+    pub const fn from_rgba(r: u8, g: u8, b: u8, a: u8) -> Self;
     /// The native surface word: `0x00RRGGBB` (the kernel's `Color`).
     /// **Alpha is dropped** — the native surface has no blending channel.
     pub const fn to_rgb(self) -> u32;
@@ -261,7 +396,9 @@ pub enum ElementId {
 pub trait Element {
     /// The stable identity of this element.
     fn id(&self) -> ElementId;
-    /// Paint this element into `bounds` of the canvas.
+    /// Paint this element into `bounds` of the canvas. `bounds` carries the
+    /// element's rectangle in **client** coordinates — signed, so an element
+    /// placed at a negative origin clips (never wraps, never panics).
     fn paint(&self, cx: &mut PaintContext<'_>, bounds: Bounds<Pixels>);
 }
 
@@ -299,10 +436,21 @@ pub trait Context<'a> {
     fn state_mut(&self) -> core::cell::RefMut<'a, Self::State>;
 }
 
-/// The concrete per-entity context.
+/// The concrete per-entity context. Implements `Context`, so the seed
+/// closure of `AppContext::new` can read the new entity's identity and
+/// state.
 pub struct EntityContext<'a, T> {
     id: EntityId,
     state: &'a core::cell::RefCell<T>,
+}
+
+impl<'a, T: 'a> Context<'a> for EntityContext<'a, T> {
+    type State = T;
+    fn entity_id(&self) -> EntityId { self.id }
+    fn state(&self) -> core::cell::Ref<'a, Self::State> { self.state.borrow() }
+    fn state_mut(&self) -> core::cell::RefMut<'a, Self::State> {
+        self.state.borrow_mut()
+    }
 }
 
 /// A handle to shared mutable state. Shaped after upstream GPUI's
@@ -310,13 +458,19 @@ pub struct EntityContext<'a, T> {
 ///
 /// **Deviation:** upstream allocates the state in an arena and the handle is
 /// a `Copy` index into it. This subset has no allocator, so the storage is
-/// supplied by the caller and the handle borrows it.
+/// supplied by the caller and the handle borrows it. The storage is a stack
+/// `RefCell` (§8.3: the desktop's ELF contract rejects a `.bss` static).
 pub struct Entity<'a, T> {
     id: EntityId,
     state: &'a core::cell::RefCell<T>,
 }
 
-impl<'a, T> Clone for Entity<'a, T> {}
+// Manual impls (not derives): the handle is `Copy` **unconditionally** — it
+// borrows `&'a RefCell<T>`, which is `Copy` for every `T`, so a derive would
+// wrongly condition `Copy` on `T: Copy`.
+impl<'a, T> Clone for Entity<'a, T> {
+    fn clone(&self) -> Self { *self }
+}
 impl<'a, T> Copy for Entity<'a, T> {}
 
 impl<'a, T> Entity<'a, T> {
@@ -338,24 +492,47 @@ pub trait AppContext {
     /// context.
     ///
     /// **Deviation:** upstream allocates the slot from an arena; this subset
-    /// has no allocator, so the caller supplies the storage.
-    fn new<'a, T: Default>(
+    /// has no allocator, so the caller supplies the (already-initialized)
+    /// storage — hence no `T: Default` bound: the state exists before the
+    /// entity does.
+    ///
+    /// The `new` name is upstream's shape and is kept deliberately; the two
+    /// scoped allows are the packet's own decision (H7's `-D warnings` must
+    /// be reachable without G1 inventing a policy): this factory takes the
+    /// context by `&mut self` and returns the entity handle, not `Self`.
+    #[allow(clippy::wrong_self_convention, clippy::new_ret_no_self)]
+    fn new<'a, T>(
         &mut self,
         slot: &'a core::cell::RefCell<T>,
         seed: impl FnOnce(&mut EntityContext<'a, T>),
     ) -> Entity<'a, T>;
 }
 
-/// The concrete application context: hands out entity identities. Shaped
-/// after upstream GPUI's `App`.
+/// The concrete application context: hands out entity identities (starting
+/// at `1`). Shaped after upstream GPUI's `App`.
+///
+/// Constructible downstream — `App::new()` or `App::default()`. This
+/// constructor is the only way to build the `&mut App` that
+/// `Application::run` takes (`next_entity_id` is private by design).
 pub struct App {
     next_entity_id: u64,
 }
 
-impl AppContext for App { /* … */ }
+impl App {
+    pub fn new() -> Self;
+}
+impl Default for App {
+    fn default() -> Self;
+}
+
+impl AppContext for App { /* hands out `EntityId(self.next_entity_id)`, then increments */ }
 
 /// The entry point. Shaped after upstream GPUI's `Application`.
 pub struct Application;
+
+impl Default for Application {
+    fn default() -> Self;
+}
 
 impl Application {
     pub fn new() -> Self;
@@ -376,30 +553,46 @@ pub enum WindowError {
     /// no errno is ever collapsed into another.
     Refused(i64),
     /// The requested geometry is below the compositor's minimum client area
-    /// (76 × 34), above the surface budget (1280 × 800), or overflows.
+    /// (76 × 34 — zero or negative extents included), above the surface
+    /// budget (1280 × 800), or overflows.
     BadGeometry,
     /// The title is longer than 24 bytes or is not printable ASCII.
     BadTitle,
 }
 
-/// One input event.
+/// One input event. `#[non_exhaustive]` from day one: UAL-6 (numbers 40/41
+/// by D-15) will add mouse/resize/close variants, and a variant added to a
+/// `pub` enum breaks every downstream exhaustive `match` — the `_` arm
+/// downstream callers must carry is the seam (§5.3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum KeyEvent {
     /// A printable ASCII byte (`0x20..=0x7E`).
     Char(u8),
     /// A control byte (`0x00..=0x1F`, `0x7F`).
     Control(u8),
-    /// An extended key (the kernel's `KEY_UP`..`KEY_PGDN` range,
-    /// `0x80..=0x87`).
+    /// An extended key carrying the **raw kernel code** — exactly the live
+    /// `userlib::KEY_UP..KEY_PGDN` range, `0x80..=0x87`
+    /// (`userlib/src/lib.rs:200-207`), so a caller can match against
+    /// `userlib::KEY_UP` directly and nothing is lost to a re-encoding.
     Extended(u8),
 }
+
+/// Pure classification of one raw `key_read` code. **No syscall** — this is
+/// the host-testable seam; `Window::poll_event` is exactly
+/// `classify(userlib::key_read())` (§5.2).
+///
+/// Returns `None` for `KEY_NONE` (0) and for any code outside the live ABI
+/// (`1..=0x7F` ASCII, `0x80..=0x87` extended) — a code the kernel does not
+/// define never becomes an invented event (fail-closed, §11).
+pub fn classify(code: i64) -> Option<KeyEvent>;
 
 /// A window handle. Shaped after upstream GPUI's `Window`.
 pub struct Window {
     surface: i64,        // the gfx surface handle
     id: i64,             // the gfx window id
     title: [u8; 24],
-    size: Size<u32>,
+    size: Size<Pixels>,
     pixels: *mut u32,    // the mapped surface VA
     pixel_len: usize,
 }
@@ -408,10 +601,19 @@ impl Window {
     /// Open a window with a `size`-pixel client area at desktop `(x, y)`.
     /// The client area is **exactly** the surface; the compositor adds the
     /// 2-pixel border and the 22-pixel title bar.
-    pub fn open(x: i32, y: i32, size: Size<u32>, title: &str) -> Result<Self, WindowError>;
+    ///
+    /// The geometry pre-validation (§11's `BadGeometry`/`BadTitle` rows) is
+    /// **pure** and issues **no syscall** on refusal — host-testable.
+    pub fn open(
+        x: Pixels,
+        y: Pixels,
+        size: Size<Pixels>,
+        title: &str,
+    ) -> Result<Self, WindowError>;
 
     /// The client area's bounds, in client coordinates (the origin is
-    /// always `(0, 0)` — the surface *is* the client rectangle).
+    /// always `(0, 0)` — the surface *is* the client rectangle). Signed: an
+    /// element may paint at a negative origin and the canvas clips.
     pub fn bounds(&self) -> Bounds<Pixels>;
 
     /// Paint `root` into the window's surface. Shaped after upstream GPUI's
@@ -432,6 +634,11 @@ impl Window {
     /// Poll one event. Before UAL-6 lands this is the **polled**
     /// `key_read` syscall; the UAL-6 event queue replaces the
     /// implementation **without changing this signature**.
+    ///
+    /// Never call this from a host test: `userlib::key_read` executes a
+    /// real `int 0x80` on this host (`userlib/src/lib.rs:730-751`, no
+    /// `#[cfg]` gate) and the test process dies with a fault. Host tests
+    /// exercise `classify`.
     pub fn poll_event(&mut self) -> Option<KeyEvent>;
 
     /// Close the window: destroy the compositor window and release the
@@ -443,31 +650,41 @@ impl Window {
 
 /// A bounded software canvas over the mapped surface. Every primitive is
 /// bounds-checked: a rectangle that leaves the canvas is **clipped**,
-/// never wrapped, and never panics.
+/// never wrapped, and never panics. All geometry is signed (`Pixels`):
+/// hostile rectangles with negative origins are expressible and are
+/// clipped, which is exactly what §12/R2 falsifies with.
 pub struct Canvas<'a> {
     pixels: &'a mut [u32],
-    size: Size<u32>,
+    size: Size<Pixels>,
 }
 
 impl<'a> Canvas<'a> {
-    pub fn new(pixels: &'a mut [u32], size: Size<u32>) -> Self;
-    pub fn size(&self) -> Size<u32>;
+    /// Build a canvas over `pixels` with the given extent. A non-positive
+    /// extent makes the canvas **empty** (nothing paints, `pixel` returns
+    /// `None`) — geometry refusals never panic. A slice longer than the
+    /// extent's area is ignored; a shorter slice is fail-closed (writes
+    /// beyond it are skipped).
+    pub fn new(pixels: &'a mut [u32], size: Size<Pixels>) -> Self;
+    pub fn size(&self) -> Size<Pixels>;
     pub fn clear(&mut self, color: Rgba);
-    pub fn fill_rect(&mut self, rect: Rect<u32>, color: Rgba);
-    pub fn stroke_rect(&mut self, rect: Rect<u32>, color: Rgba);
+    pub fn fill_rect(&mut self, rect: Rect<Pixels>, color: Rgba);
+    /// The 1-px outline of `rect`, as clipped.
+    pub fn stroke_rect(&mut self, rect: Rect<Pixels>, color: Rgba);
     /// Draw `text` with the built-in 8×8 font at `origin`. Returns the
     /// number of pixels advanced. Non-ASCII and control bytes render as
     /// `?`, exactly as the kernel does
-    /// (`kernel/src/gfx/font.rs:124-128`).
+    /// (`kernel/src/gfx/font.rs:124-128`). The run is **truncated** at the
+    /// canvas edge and the advance counter stops. `scale` is clamped to
+    /// 1..=2.
     pub fn draw_text(
         &mut self,
-        origin: Point<u32>,
+        origin: Point<Pixels>,
         text: &str,
         fg: Rgba,
         bg: Rgba,
         scale: u32,
     ) -> u32;
-    pub fn pixel(&self, x: u32, y: u32) -> Option<u32>;
+    pub fn pixel(&self, x: Pixels, y: Pixels) -> Option<u32>;
 }
 ```
 
@@ -486,6 +703,7 @@ them may be "fixed" by pulling in upstream code.
 | 6 | `Application::run(window, cx)` | `Application::run(window, root, cx)` | one window, one root |
 | 7 | the window system is `gpui_platform` (Wayland/X11/wgpu) | the window system is the kernel's compositor (`gfx_window_*`) | D-1 |
 | 8 | upstream apps compile | **no upstream GPUI application compiles against this** | `docs/wm.md:42-45` |
+| 9 | `Pixels` is a floating-point number newtype (physical pixels, sub-pixel layout) | `Pixels` is a **signed `i32`** device pixel (`pub struct Pixels(pub i32)`) — whole pixels only, no floats | the x86-64-v1 ISA ceiling wants no FP in the paint path, and signed `i32` is what makes negative-origin clipping expressible (§2.3, §12/R2) |
 
 ---
 
@@ -573,10 +791,19 @@ different surfaces.
 
   ```rust
   /// One glyph row, MSB-left (the kernel's convention). Control and
-  /// non-ASCII code points become `?`.
+  /// non-ASCII code points become `?`, exactly as the kernel does
+  /// (`kernel/src/gfx/font.rs:124-128`: non-ASCII or ASCII-control
+  /// codepoints are normalized to `?` **before** the lookup — the
+  /// normalization lives in this function, so the contract is true of the
+  /// function itself, not of some canvas-side wrapper).
   pub fn glyph_row(ascii: u8, row: u8) -> u8 {
+      let normalized = if (0x20..=0x7E).contains(&ascii) {
+          ascii
+      } else {
+          b'?'
+      };
       let bits = ASCII_8X8
-          .get(usize::from(ascii))
+          .get(usize::from(normalized))
           .and_then(|glyph| glyph.get(usize::from(row)))
           .copied()
           .unwrap_or(0);
@@ -591,33 +818,46 @@ different surfaces.
   it is `(x + 2, y + 24)`. So a glyph at client `(cx, cy)` is at desktop
   `(x + 2 + cx, y + 24 + cy)`.
 
-### 3.6 The host-side font guard (G1)
+### 3.6 The host-side font guard (G1) — a **direct byte comparison**
 
-`xtask` gains `font8x8 = { version = "0.3.1", default-features = false,
-features = ["unicode"] }` as a **dev-dependency** and a new test module that
-parses `user/gpui/src/font.rs` and asserts that the 1024 bytes are
-**byte-identical** to `font8x8::legacy::BASIC_LEGACY`.
+`xtask` gains **two dev-dependencies** — `font8x8 = { version = "0.3.1",
+default-features = false, features = ["unicode"] }` and `user-gpui = { path
+= "../gpui" }` — and a new test module that compares
+`user_gpui::font::ASCII_8X8` **byte-for-byte, at the Rust level**, against
+**both** tables:
 
-- `font8x8` is **already in the root `Cargo.lock`** (via `kernel`), so this
-  adds **no new download** and **no new crate** — only one line to `xtask`'s
-  dependency list in the lock file.
-- The guard must compare against **both** tables, because the kernel uses
-  `BASIC_FONTS` while the copy is transcribed from `BASIC_LEGACY`:
-  1. `user/gpui`'s `ASCII_8X8` == `font8x8::legacy::BASIC_LEGACY` (the
-     transcription source), and
-  2. `font8x8::legacy::BASIC_LEGACY` == `font8x8::BASIC_FONTS` over
-     `U+0000..=U+007F` (the kernel's rendering source).
+1. `user/gpui`'s `ASCII_8X8` == `font8x8::legacy::BASIC_LEGACY` (the
+   transcription source), and
+2. `font8x8::legacy::BASIC_LEGACY` == `font8x8::BASIC_FONTS` over
+   `U+0000..=U+007F` (the kernel's rendering source; `BASIC_FONTS` is
+   re-exported at the crate root, `BASIC_LEGACY` is reached via
+   `font8x8::legacy`).
 
-  Step 2 is **measured** (0 differences over all 128 code points), so the
-  chain is closed today; but it is a property of the *crate*, not of the
-  repo, so the guard must **assert** it rather than assume it.
-- The test must be **non-vacuous**: a **zero-length / missing** table must
-  make it **fail**, exactly as the D3b ISA-scanner F2 taught this repo — that
-  scanner **"passed an empty disassembly"**
-  (`docs/agent-briefs/26-std-d1-page-cap-raise.md:25,58`; the same lesson is
-  recorded in `docs/roadmap.md:446`, UAL-3). The guard must reject a table
-  that is not exactly 128 × 8 bytes, and it must reject a table whose bytes
-  differ in **one** position.
+Step 2 is **measured** (0 differences over all 128 code points), so the
+chain is closed today; but it is a property of the *crate*, not of the
+repo, so the guard must **assert** it rather than assume it.
+
+Why a direct comparison and **not source parsing**: the original O7
+mechanism — xtask parses `user/gpui/src/font.rs` as text — is brittle
+(rustfmt can reformat the table and turn the guard falsely red). The direct
+comparison is strictly more robust and costs nothing new:
+
+- `font8x8` is **already in the root `Cargo.lock`** (via
+  `kernel/Cargo.toml:18`), so it is **no new download and no new crate**;
+- `user-gpui` is a **path** dependency, and it is created **by G1 itself** —
+  the dev-dependencies are part of G1's own scope, not a new crate or a new
+  download (the guard pulls `user-gpui` + `userlib` into `cargo test -p
+  xtask`'s host build, which the probe proves host-compiles, §7.3);
+- the **shape contract** (128 glyphs × 8 rows = 1024 bytes) is enforced by
+  the **type system**: `ASCII_8X8` is declared
+  `pub static ASCII_8X8: [[u8; 8]; 128]`, so a missing or short table is a
+  *compile error in `user/gpui` itself* — stronger than any parser check;
+- the **one-byte mutation** is R13's reviewer step: mutate one byte of
+  `ASCII_8X8`, run `cargo test -p xtask`, and watch it go red. (This is the
+  D3b lesson — that scanner **"passed an empty disassembly"**,
+  `docs/agent-briefs/26-std-d1-page-cap-raise.md:25,58`; see
+  `docs/roadmap.md:446`, UAL-3.) The guard's failure mode is equality
+  itself: any one-byte drift breaks the byte-for-byte comparison.
 
 ---
 
@@ -693,25 +933,48 @@ point. In G1–G5 it is implemented as:
 
 ```rust
 pub fn poll_event(&mut self) -> Option<KeyEvent> {
-    match userlib::key_read() {
-        0 => None,
-        code if code < 0x80 => Some(if (0x20..=0x7E).contains(&code) {
-            KeyEvent::Char(code as u8)
-        } else {
-            KeyEvent::Control(code as u8)
-        }),
-        code => Some(KeyEvent::Extended((code - 0x80) as u8)),
+    classify(userlib::key_read())
+}
+```
+
+with the classification split out as a **pure** function — no syscall — so
+the host unit tests exercise it directly and never touch a `userlib`
+wrapper:
+
+```rust
+/// Pure classification of one raw `key_read` code. **No syscall** — this is
+/// the host-testable seam.
+pub fn classify(code: i64) -> Option<KeyEvent> {
+    match code {
+        0 => None,                              // KEY_NONE
+        0x20..=0x7E => Some(KeyEvent::Char(code as u8)),
+        0x00..=0x1F | 0x7F => Some(KeyEvent::Control(code as u8)),
+        0x80..=0x87 => Some(KeyEvent::Extended(code as u8)), // the RAW kernel code
+        _ => None,                              // outside the live ABI: no invented event
     }
 }
 ```
+
+Two decisions are pinned here:
+
+1. **`Extended` carries the raw kernel code** (`0x80..=0x87`), exactly the
+   documented `userlib::KEY_UP..KEY_PGDN` values — the earlier draft of
+   this section subtracted `0x80` (producing `0..=7`), which contradicted
+   the enum's own documentation and discarded the ABI anchoring; the raw
+   form wins, and a caller matches against `userlib::KEY_UP` directly.
+2. **Codes outside the live ABI** (`> 0x87`, negatives, anything the kernel
+   does not define) return `None` — fail-closed, no invented event (§11).
 
 ### 5.3 What happens when UAL-6 lands
 
 UAL-6 owns **40** (`gfx_event_read`) and **41** (`gfx_wait_event`) by D-15.
 When it lands, `poll_event`'s **body** changes to read the event queue and
 its **signature does not**. The API is written so that this is a one-function
-change: no caller of `poll_event` may need to be touched, and no view may
-know where its events came from.
+change: no view may know where its events came from. **The callers' one
+honest cost:** `KeyEvent` cannot express mouse/resize/close, and adding
+variants to a `pub` enum breaks every downstream exhaustive `match` — so
+`KeyEvent` is `#[non_exhaustive]` **from day one** (§2.3): G3–G5 carry the
+`_` arm now, and UAL-6's new variants are additive rather than breaking.
 
 ### 5.4 What is explicitly *not* claimed
 
@@ -724,7 +987,7 @@ know where its events came from.
   the `wmtest` lane drives a mouse (`xtask/src/wmtest.rs:548-562`); the
   `smoke-user` and `desktoptest` lanes have none. A click-driven assertion
   is **UAL-6's** job, not this milestone's (its acceptance is
-  `docs/agent-briefs/30-ual6-8-input-timers-threads.md:36`, C6.3).
+  `docs/agent-briefs/30-ual6-8-input-timers-threads.md:80`, C6.3).
 - No **event coalescing**, no **redraw scheduling**. The caller decides when
   to repaint; `Window::draw` is explicit.
 
@@ -916,6 +1179,27 @@ H2 packet reaches the same conclusion by measurement** (§2 of
 | H9 | `git diff --check` | 0 |
 | H10 | `git status --porcelain` | show it; confirm only the listed files changed |
 
+**The H6 host-test prohibition — binding.** **No host test may call a
+`userlib` syscall wrapper.** On this x86_64 host every wrapper executes a
+real `int 0x80` (`userlib/src/lib.rs:730-751` — there is no `#[cfg]` gate in
+`userlib`), and a host test that reaches one **dies with a fault**, not an
+assertion failure. Host tests exercise **pure logic only**: `classify`,
+the geometry ops, the colour packing, the canvas primitives, `glyph_row`,
+and the two §11 rows of `Window::open` that are marked "no syscall is
+issued" (their pre-validation is pure and returns before the syscall
+section). The syscall-bound items (`open`'s tail, `draw`, `present`,
+`close`, `poll_event`, `Application::run`) are never reached by the suite.
+This is the same ruling D4's review made: a fused syscall+logic shape is a
+defect; the pure seam is split out (§5.2's `classify`).
+
+**The ISA ceiling, stated once here:** the API itself uses **no floats and
+no SIMD intrinsics** — all geometry is `i32` (`Pixels`), colours are `u8`
+component packing, and the paint path is integer arithmetic. The ceiling is
+therefore guarded twice: by the mandatory `RUSTFLAGS` string
+(`target-cpu=x86-64` = the x86-64-v1 baseline — **never**
+`-C target-cpu=native`), and by the one-dependency rule, which leaves no
+crate a path to smuggle intrinsics in.
+
 H5–H8 are the ones the repository does **not** run today: `cargo xtask
 check` (`xtask/src/build.rs:3-124`) lists only the root workspace's
 packages, and `Cargo.toml:3` does not contain `user/net`, `user/desktop`,
@@ -928,6 +1212,43 @@ repository** by wiring the crates into `check()` (§1.2.1).
 **The target directory must live outside the repository** (the command
 above uses `$TMP/opencode/…`), so a host gate never pollutes the working
 tree or the operator's `target/`.
+
+### 7.3 The amendment's compile proof (2026-12-03)
+
+The amended §2.3 surface was transcribed **verbatim** into a scratch crate
+outside the repository (`#![cfg_attr(not(test), no_std)]`, one path
+dependency on `userlib`, `#![forbid(unsafe_code)]` — the transcript carries
+no unsafe at all: R12's single mapping slice lives in the stubbed
+syscall-bound methods, and the real crate downgrades to the `userlib`
+pattern `deny(unsafe_code)` + one scoped allow). Results, all run to
+completion:
+
+| Check | Command (shape) | Result |
+|---|---|---|
+| host build | `cargo build` | **exit 0** |
+| host tests | `cargo test` | **exit 0 — 31 passed, 0 failed**; none reaches a `userlib` wrapper (pure logic only) |
+| host clippy | `cargo clippy --all-targets -- -D warnings` | **exit 0** |
+| cross build (lib) | `RUSTFLAGS="-C target-cpu=x86-64 -C relocation-model=static -C code-model=large" cargo build --release --target x86_64-unknown-none` | **exit 0** |
+| cross link (ELF) | same `RUSTFLAGS` + a feature-gated `elf_contract` bin mirroring `user/net`'s shape (seeded static, `_start`, `#[panic_handler]`) | **exit 0** — links |
+| cross clippy (H7 form) | `cargo clippy --release --target x86_64-unknown-none -- -D warnings` | **exit 0** |
+| ELF contract | `objdump -p` / `objdump -h` on the linked ELF (no `llvm-readelf` on this host; Apple's LLVM `objdump` reads ELF program/section headers) | **exactly one writable `PT_LOAD`** (`rw-`, 8 bytes), **every `PT_LOAD` has `memsz == filesz`**, and **no NOBITS/`.bss` section at all** — `.lrodata` 0x400 is the 1024-byte font, `.ldata` 0x8 is the seeded word |
+
+Two honest nuances the probe surfaced:
+
+- **The bare cross build also links (exit 0) for the transcript** — because
+  the probe's bin has no `user.ld` and rust-lld places it at the default
+  low base where the small code model works. The `RUSTFLAGS` are
+  load-bearing for the **real ring-3 bins**, which are linked at
+  `USER_BASE = 0x8000_0000_0000` via `user.ld` — exactly the failure the
+  cross-review measured on `user/net` (`R_X86_64_32S out of range`, §7.2
+  above). The flagged form is still the **mandatory** command (§14.1).
+- Clippy under `-D warnings` found **three** live traps, all resolved
+  **in the packet** so G1 does not invent a policy: `Rgba::rgba` →
+  `from_rgba` (`clippy::self_named_constructors`), `AppContext::new` keeps
+  its upstream name with two scoped allows
+  (`clippy::wrong_self_convention`, `clippy::new_ret_no_self` — the
+  factory takes `&mut self` and returns the handle, not `Self`), and
+  `Application`/`App` gained `Default` impls (`new_without_default`).
 
 ---
 
@@ -987,9 +1308,9 @@ own acceptance gate. **G1 is unblocked today.**
 
 | # | What lands | Depends on | Files | Acceptance gate | Size |
 |---|---|---|---|---|---|
-| **G1** | The `user/gpui` **library crate**: `geometry`, `color`, `canvas`, `font` (the 1024-byte table), `element`, `entity`, `app`, `window`. The **host unit tests** for the pure logic (geometry clipping, the colour conversion, the canvas primitives at every corner, the glyph blit) and the **`xtask` font guard** (the table is byte-identical to `font8x8::legacy::BASIC_LEGACY`, which is byte-identical to `font8x8::BASIC_FONTS`). **Plus:** `user/gpui` added to **H2**'s pinned ring-3 list and to its pinned-list host test (one line each; **after** H2 has landed — §1.2.1). | **nothing** | `user/gpui/**` (new), `xtask/Cargo.toml` (+1 dev-dep), `xtask/src/gpui_font_guard.rs` (new), `xtask/src/main.rs` (+1 `mod`), plus H2's pinned list + its host test | H1–H10 green. **No lane.** The host unit tests must cover: a rectangle that leaves the canvas on **every** side is clipped and writes nothing outside; `draw_text` with a non-ASCII byte, a control byte and an over-long string; `glyph_row` for `'G'` returns the exact MSB-left row; `Rgba::to_rgb` matches `0x00RRGGBB`. The font guard must be **non-vacuous** (a missing or short table fails). **G1 must not touch `xtask/src/build.rs`** — that file belongs to H2. | **M** (≈700 lines, of which 128 are the font table) |
-| **G2** | The **ring-3 proof** in `user/net`: a new `user/net/src/gpui.rs` that opens a 200 × 150 window at (660, 420), paints a fixed scene through the API, reads the surface's **physical frames** back and compares the exact pixels, presents (**the present must return** — the hang guard is the lane's own timeout, §5.5), destroys the window and prints **`USER_GPUI_OK`**. `user/net/Cargo.toml` gains `user-gpui = { path = "../gpui" }`. | **G1** | `user/net/Cargo.toml`, `user/net/Cargo.lock`, `user/net/src/gpui.rs` (new), `user/net/src/main.rs` (+1 `mod`, +1 call), `xtask/src/main.rs` (the marker list) | H1–H10 green. Operator lane: **`cargo xtask smoke-user`** → **36 → 37 markers**, insert-only, `USER_GPUI_OK` **between** `USER_WINDOW_OK` and `USER_NET_OK`. The proof must compare, byte-exactly, against `gfx_surface_read`: the client background at byte offset **0**, the panel fill at **6432**, the `G` glyph's **background** pixel at **44 848** and its **foreground** pixel at **46 448** (see §10). The live-surface count must never exceed **2**, and every surface must be released before the next proof. **No in-guest elapsed-time assertion** (§5.5). | **M** |
-| **G3** | The **screen-pixel proof**: the desktop **gains** the GPUI window (additive; the text tabs and their cell assertions are untouched) and `desktoptest` asserts the **screen** pixels from the PPM screendump. | **G2** *and* **B4** (the screendump harness) | `user/desktop/Cargo.toml`, `user/desktop/Cargo.lock`, `user/desktop/src/**`, `xtask/src/desktop.rs` (the screendump + the PPM assertions + the framebuffer-size gate) | H1–H10 green. Operator lane: **`cargo xtask desktoptest`** → the existing 11 boot markers, the existing rendered-cell assertions **unchanged**, **plus** the four new PPM assertions (§10). `wmtest`'s nine PPM frames stay **byte-identical**. | **M** |
+| **G1** | The `user/gpui` **library crate**: `geometry`, `color`, `canvas`, `font` (the 1024-byte table), `element`, `entity`, `app`, `window`. The **host unit tests** for the pure logic (the key classification via **`classify`**, geometry clipping incl. negative origins, the colour conversion, the canvas primitives at every corner, the glyph blit) and the **`xtask` font guard** (§3.6: a **direct byte comparison** of `ASCII_8X8` against `font8x8::legacy::BASIC_LEGACY` **and** `font8x8::BASIC_FONTS`). **Plus:** `user/gpui` added to **H2**'s pinned ring-3 list and to its pinned-list host test (one line each; **after** H2 has landed — §1.2.1). | **nothing** | `user/gpui/**` (new), `xtask/Cargo.toml` (+2 dev-deps: `font8x8`, `user-gpui`), `xtask/src/gpui_font_guard.rs` (new), `xtask/src/main.rs` (+1 `mod`), the root `Cargo.lock` (the two path/feature entries), plus H2's pinned list + its host test | H1–H10 green. **No lane.** The host unit tests must cover: `classify` for `'A'`, a control byte, `0x80`→`Extended(0x80)` **raw** and `0x87`→`Extended(0x87)`, `0`→`None` and an out-of-ABI code→`None`; a rectangle that leaves the canvas on **every** side is clipped and writes nothing outside, **including a rectangle with a negative origin**; `draw_text` with a non-ASCII byte, a control byte and an over-long string; `glyph_row` for `'G'` returns the exact MSB-left row; `Rgba::to_rgb` matches `0x00RRGGBB`; the two §11 `Window::open` rows marked "no syscall is issued" (`BadGeometry` incl. zero/negative extents, `BadTitle`). **No host test may call a `userlib` wrapper** (§7.2). The font guard must be **non-vacuous** (a one-byte mutation fails it — R13's reviewer step). **G1 must not touch `xtask/src/build.rs`** — that file belongs to H2. | **M** (≈700 lines, of which 128 are the font table) |
+| **G2** | The **ring-3 proof** in `user/net`: a new `user/net/src/gpui.rs` that opens a 200 × 150 window at (660, 420), paints a fixed scene through the API, reads the surface's **physical frames** back and compares the exact pixels, presents (**the present must return** — the hang guard is the lane's own timeout, §5.5), destroys the window and prints **`USER_GPUI_OK`**. `user/net/Cargo.toml` gains `user-gpui = { path = "../gpui" }`. | **G1** | `user/net/Cargo.toml`, `user/net/Cargo.lock`, `user/net/src/gpui.rs` (new), `user/net/src/main.rs` (+1 `mod`, +1 call), `xtask/src/main.rs` (the marker list) | H1–H10 green. Operator lane: **`cargo xtask smoke-user`** → **36 → 37 markers** (37 → 38 vector entries — see R9), insert-only, `USER_GPUI_OK` **between** `USER_WINDOW_OK` and `USER_NET_OK`. The proof must compare, byte-exactly, against `gfx_surface_read`: the client background at byte offset **0**, the panel fill at **6432**, the `G` glyph's **background** pixel at **44 848** and its **foreground** pixel at **46 448** (see §10). **The read-back shape is binding:** the four offsets are asserted with **four per-pixel 4-byte reads** — one `gfx_surface_read` per offset into a 4-byte stack buffer (`gfx_surface_read` samples at most 64 KiB per call). **A whole-surface buffer is forbidden**: a 200 × 150 surface is 120 000 bytes, **7.3× the entire ring-3 stack** (`kernel/src/memory.rs:387` `USER_STACK_SIZE = 16 KiB`), and an overflow dies as a fault inside the lane, not as an assertion; row-chunked reads that fit the stack are the only alternative (B3's precedent: `user/net/src/window.rs:35-36` reads 16 bytes). The proof must also exercise **one `Window::open` internal refusal — then a successful open**: force the kernel to refuse inside `open` (the console-band case B3 proved: a frame intersecting the band → `Err(Refused(EINVAL))`, `kernel/src/userland/gfx_window.rs:186`), which forces the toolkit to **unmap and destroy** the created surface (§11), then open the real window — its create must succeed within the 2-surface budget, proving the cleanup (R3). The live-surface count must never exceed **2**, and every surface must be released before the next proof. **No in-guest elapsed-time assertion** (§5.5). | **M** |
+| **G3** | The **screen-pixel proof**: the desktop **gains** the GPUI window (additive; the text tabs and their cell assertions are untouched) and `desktoptest` asserts the **screen** pixels from the PPM screendump. | **G2** *and* **B4** (the screendump harness — **landed**, `6632252`) | `user/desktop/Cargo.toml`, `user/desktop/Cargo.lock`, `user/desktop/src/**`, `xtask/src/desktop.rs` (the screendump + the PPM assertions + the framebuffer-size gate) | H1–H10 green. Operator lane: **`cargo xtask desktoptest`** → the existing 11 boot markers, the existing rendered-cell assertions **unchanged**, **plus** the four new PPM assertions (§10). `wmtest`'s nine PPM frames stay **byte-identical**. If the kernel refuses the desktop's window at boot (a grown band, geometry), the gate requires a **loud serial diagnostic line naming the refusal** (e.g. `gpui: window refused: <errno>` — the B2b/B3 loud-line precedent), never a silent skip; the four PPM assertions going red is the detection, the line is the diagnosis. | **M** |
 | **G4** | The **editor tab** renders through the GPUI API in the client area; its `desktoptest` assertions move from the VGA text buffer to PPM pixels. | **G3** | `user/desktop/src/editor.rs`, `user/desktop/src/main.rs`, `xtask/src/desktop.rs` | H1–H10 green. Operator lane: `desktoptest` green — the editor's **old** cell assertions are **removed in this same slice** (a deliberate, reviewed removal) and replaced by pixel assertions of the same content. | **M** |
 | **G5** | The **chat and terminal tabs** move into the GUI; the desktop stops calling `vga_*`; the remaining cell assertions are retired. | **G4** | `user/desktop/src/**`, `xtask/src/desktop.rs` | H1–H10 green. Operator lane: `desktoptest` green; `smoke-user` green at 37 markers; `wmtest`'s nine PPM frames byte-identical. | **M** |
 
@@ -1015,6 +1336,11 @@ One geometry, two proofs: the **surface's physical frames** (G2) and the
   The outer frame is `(660, 420, 204, 176)`; the **client rect is
   `(662, 444)` … `(862, 594)`** — the same geometry B4 pinned
   (`docs/agent-briefs/19-ual5-b4-pixel-assertions.md:46-50`).
+  **Every coordinate below is now a `Pixels` value** (§2.3's signed `i32`
+  newtype) — the amendment changed the types, **not the numbers**: the
+  four byte offsets and the screen coordinates recompute exactly as
+  written, and the proof's own offset arithmetic `(y*200+x)*4` is plain
+  integer math that never enters the API.
 - The scene:
 
 | Element | Client rect / origin | Colour |
@@ -1050,7 +1376,7 @@ errno is preserved verbatim*. No errno is ever collapsed into another
 
 | Call | Condition | Result | State after |
 |---|---|---|---|
-| `Window::open` | the client is smaller than 76 × 34, larger than 1280 × 800, or the byte length overflows | `Err(BadGeometry)` | **no syscall is issued** |
+| `Window::open` | the client is smaller than 76 × 34 (**zero or negative extents included** — `Pixels` is signed), larger than 1280 × 800, or the byte length overflows | `Err(BadGeometry)` | **no syscall is issued** (this row is host-testable — the pre-validation is pure) |
 | `Window::open` | the title is longer than 24 bytes or is not printable ASCII (`0x20..=0x7E`) | `Err(BadTitle)` | **no syscall is issued** |
 | `Window::open` | `gfx_surface_create` refuses (`EINVAL` / `ENOMEM` / `EPERM`) | `Err(Refused(errno))` | unchanged; no surface exists |
 | `Window::open` | `gfx_surface_map` refuses | `Err(Refused(errno))` | the surface is **unmapped and destroyed** |
@@ -1070,9 +1396,22 @@ errno is preserved verbatim*. No errno is ever collapsed into another
   most **4** system-wide (`kernel/src/userland/gfx_surface.rs:42`);
 - at most **8** compositor windows including the two kernel clients
   (`mmpolicy/src/lib.rs:168`);
+- **the ring-3 stack is 16 KiB** (`kernel/src/memory.rs:387`,
+  `USER_STACK_SIZE = 16 * 1024`) and `gfx_surface_read` samples **at most
+  64 KiB per call** — so G2's read-back is **four per-pixel 4-byte reads**
+  into a 4-byte stack buffer, and a whole-surface buffer (120 000 bytes at
+  proof size) is **forbidden**: it overflows the stack and dies as a fault
+  inside the lane, not as an assertion (§9 G2, where the rule is binding);
 - the GPUI proof must run **after** `user/net/src/window.rs` has released its
   surfaces, and must release its own before `main` returns;
 - the desktop's GPUI window must live **below** the console band.
+
+**Panic semantics (stated, because §11 relies on them):** a ring-3 panic
+does not unwind — the binary's own `#[panic_handler]` runs
+(`user/net/src/main.rs:198`; `user/desktop/src/main.rs:205`), which exits,
+and the lane observes the dead process as its timeout. So `Entity::update`'s
+double-borrow panic is fail-loud by construction: it is visible in the lane,
+never silently swallowed.
 
 ---
 
@@ -1080,18 +1419,18 @@ errno is preserved verbatim*. No errno is ever collapsed into another
 
 | # | Risk | Falsifier (machine-checkable) |
 |---|---|---|
-| R1 | The ring-3 font table **drifts** from the kernel's, so the same text looks different in the title bar and in the client area. | The G1 `xtask` guard compares all **1024** bytes against `font8x8::legacy::BASIC_LEGACY` **and** against `font8x8::BASIC_FONTS` (the table the kernel reads, `kernel/src/gfx/font.rs:100-109`); a one-byte change must turn `cargo test -p xtask` red. The guard must also fail on a missing or short table. |
-| R2 | A paint primitive writes **outside** the mapped surface. | The host unit tests paint at every corner and with hostile rectangles (negative origin, `u32::MAX` extent, zero size); the canvas must never index out of bounds. Run them under the host's debug assertions. |
+| R1 | The ring-3 font table **drifts** from the kernel's, so the same text looks different in the title bar and in the client area. | The G1 `xtask` guard (§3.6) compares all **1024** bytes **directly at the Rust level** — `user_gpui::font::ASCII_8X8` against `font8x8::legacy::BASIC_LEGACY` **and** against `font8x8::BASIC_FONTS` (the table the kernel reads, `kernel/src/gfx/font.rs:100-109`); a one-byte change must turn `cargo test -p xtask` red. The shape (128 × 8) is enforced by the type system; the guard must also fail on a one-byte mutation. |
+| R2 | A paint primitive writes **outside** the mapped surface. | The host unit tests paint at every corner and with hostile rectangles — **negative origins (expressible since the `Pixels` amendment: geometry is signed `i32`)**, saturating `i32::MAX` extents, zero size, disjoint and edge-touching intersections; the canvas must never index out of bounds. Run them under the host's debug assertions. |
 | R3 | A refusal path **leaks** the surface, so the second surface in the process fails with `ENOMEM`. | After every `Err` path, the proof creates a new surface successfully — the budget is 2, so a leak is immediately visible. |
 | R4 | The **present** hangs or takes unbounded time. | The hang guard is the **lane's own timeout** (`smoke-user` / `desktoptest` boot deadlines), exactly as B3 now relies on after `1a11e59` removed the vacuous in-guest check (`user/net/src/window.rs:73-102`). **Do not** reintroduce a `time()`-delta assertion — it is structurally incapable of failing. A real latency gate is UAL-7's `clock_monotonic` (**42**). |
 | R5 | Linking the library into the desktop **breaks the ELF contract** (a second writable `PT_LOAD` or a `.bss`). | `validate_user_elf` (`xtask/src/desktop.rs:205-258`) must still pass; the desktop's entity state must be a **stack** `RefCell`, never a zero-initialised `static`. |
 | R6 | The whole-surface repaint is too slow at the maximum size. | Measure the present at 200 × 150 and at 1280 × 800; the packet **bounds** the default client size and defers 30 Hz pacing to UAL-7. |
 | R7 | The API starts **pretending** to be upstream GPUI (alpha blending, images, scrolling, sub-pixel text, `wgpu`). | Every unsupported feature is simply **absent** from the surface. The reviewer greps the crate's docs for the word "compatible" and for `wgpu`; the only permitted statement is the negative one. |
 | R8 | The API's **`no_std`-ness** silently breaks when `std` lands (a `std` type leaks into a public signature). | `cargo build --manifest-path user/gpui/Cargo.toml --release --target x86_64-unknown-none` (H8) must stay green, and the crate must not grow a `std` dependency. |
-| R9 | The marker chain is **reordered** instead of extended. | `xtask/src/main.rs:912-938` — `USER_GPUI_OK` is **insert-only**, between `USER_WINDOW_OK` and `USER_NET_OK`; 36 → **37** markers, nothing reordered, nothing removed. |
+| R9 | The marker chain is **reordered** instead of extended. | `xtask/src/main.rs:889-939` — the vector holds **37 entries but 36 `_OK` markers**: one entry (`gfx: ring-3 compositor installed`, B2b's install line) is asserted but is not an `_OK` marker. Counts below are **markers, not entries**: `USER_GPUI_OK` is **insert-only**, between entries `USER_WINDOW_OK` (32) and `USER_NET_OK` (33), taking the chain from 36 to **37 markers** (38 vector entries / 37 markers after G2) — nothing reordered, nothing removed. Anyone who counts the vector today and gets 37: that is the install line, not a miscount. |
 | R10 | The migration **silently drops** an assertion. | Every removed `desktoptest` assertion is listed in the slice's commit message and replaced by a pixel assertion of the same content. G3 removes **none**. |
 | R11 | The `key_read` poll **steals** the kernel shell's keys. | The GPUI proof runs in the `smoke-user` process, which owns the console claim; the kernel's own consumers are unaffected (the same argument the UAL-6 packet makes). The proof reads **at most one** key. |
-| R12 | The crate's `unsafe` (the mapped-surface slice) is wrong. | Exactly **one** `unsafe` block, with a `SAFETY` comment naming the mapping's exact byte length, in the shape of `user/net/src/window.rs:44-48`. The reviewer checks the length against `size.width * size.height * 4`. |
+| R12 | The crate's `unsafe` (the mapped-surface slice) is wrong. | Exactly **one** `unsafe` block, with a `SAFETY` comment naming the mapping's exact byte length, in the shape of `user/net/src/window.rs:44-48`. The reviewer checks the length against `size.width * size.height * 4`. Crate-wide the attribute is `#![deny(unsafe_code)]` with the single scoped allow — `forbid` cannot be scoped down (the `userlib/src/lib.rs:15-18` pattern). |
 | R13 | The API reintroduces a **vacuous** guard — an assertion that cannot fail. | The D3b ISA scanner "passed an empty disassembly"; B3's present-timeout guard "bounded nothing" (§5.5). Every new assertion must have a stated **mutation** that turns it red, and the slice's review must run that mutation. |
 | R14 | The API's **`no_std` claim** is not re-derived against the moved tree. | §1.1's anchor note records the HEAD the packet was written against (`159fe7b`) and which cited file moved; a slice that lands on a later HEAD must **re-derive every anchor it cites** and report the movement. |
 
@@ -1108,11 +1447,13 @@ errno is preserved verbatim*. No errno is ever collapsed into another
    the reviewer must confirm the gate uses the `RUSTFLAGS` string of §7.2
    and that `code-model=large` is present.
 3. **Is the font table byte-identical to the kernel's?** Recompute the
-   1024 bytes against `font8x8::legacy::BASIC_LEGACY` **and** against
-   `font8x8::BASIC_FONTS`; the guard must be **non-vacuous** (an empty table
-   must fail) and must have a **one-byte mutation** that turns it red.
+   1024 bytes **directly at the Rust level** (§3.6's two dev-dependencies)
+   against `font8x8::legacy::BASIC_LEGACY` **and** against
+   `font8x8::BASIC_FONTS`; the guard must be **non-vacuous** (a one-byte
+   mutation must turn it red — R13's reviewer step runs it).
 4. **Do the canvas primitives clip rather than wrap?** Host tests at every
-   corner, with hostile rectangles.
+   corner, with hostile rectangles — including **negative origins**, which
+   the signed `Pixels` geometry now makes expressible (§2.3, R2).
 5. **Does any public item claim upstream compatibility?** Grep the crate's
    docs for "compatible", "upstream GPUI" and `wgpu`; only the negative
    statement is allowed.
@@ -1131,8 +1472,9 @@ errno is preserved verbatim*. No errno is ever collapsed into another
    were never checked.
 10. **Does the migration keep the lane's assertions meaningful?** No
     assertion may be dropped without a replacement in the same slice.
-11. **Is the marker chain insert-only?** 36 → 37, between
-    `USER_WINDOW_OK` and `USER_NET_OK`.
+11. **Is the marker chain insert-only?** 36 → **37** markers (37 → **38**
+    vector entries — one existing entry is not an `_OK` marker, see R9),
+    between `USER_WINDOW_OK` and `USER_NET_OK`.
 12. **Is the errno preserved?** No errno is collapsed; `WindowError::Refused`
     carries the kernel's value verbatim.
 13. **Is the crate `no_std`-clean?** No `std` dependency, no
@@ -1214,8 +1556,8 @@ packet's reviewer must record which were taken.
 | O3 | **Whether `Window::draw` takes `&dyn Element` or a closure.** | (a) `&dyn Element`; (b) `impl FnOnce(&mut PaintContext<'_>, Bounds<Pixels>)` | **(a) `&dyn Element`**, with a closure sugar on top. | The trait is what makes the **retained** tree (§4) possible; a closure-only API is immediate-mode by construction and would contradict (c). The closure is convenience, not the contract. |
 | O4 | **Where the entity's storage lives in the desktop.** | (a) a stack `RefCell` in `main`; (b) a seeded (non-zero) `static mut`; (c) a `.bss` static | **(a) a stack `RefCell` in `main`.** | §8.3: the desktop's ELF contract (`validate_user_elf`) rejects a second writable `PT_LOAD` and any non-empty `.bss`, and a zero-initialised static is exactly the `.bss` case. A stack local in a `-> !` `main` has the same lifetime with no ELF consequence. |
 | O5 | **Whether the API exposes a `Window::set_title`.** | (a) no — the title is fixed at `open`; (b) yes, via a **new** syscall | **(a) no.** | There is no live `gfx_window_set_title`; inventing one would take a number from D-15's block, and the block is fully allocated (§3.3). A title change is a UAL-6-era feature, not a UAL-10 one. |
-| O6 | **Whether G2's proof lives in `user/net` or in a new ring-3 crate.** | (a) `user/net/src/gpui.rs`; (b) a new `user/gpui-proof` crate; (c) `user/desktop` | **(a) `user/net/src/gpui.rs`.** | `user/net` already carries the surface and window proofs (`user/net/src/{surface,window}.rs`) and already owns the `smoke-user` marker chain, so G2 adds one module and one marker with **no new ISO, no new GRUB module and no new lane**. (b) would add a second boot module for no proof gain; (c) would drag the desktop in before B4's screendump harness exists. |
-| O7 | **Whether the `xtask` font guard lives in `xtask` or in `user/gpui`'s own test.** | (a) `xtask` (a dev-dependency on `font8x8`); (b) a test inside `user/gpui` | **(a) `xtask`.** | `user/gpui`'s own test cannot reach `font8x8` without adding the **registry dependency** the milestone exists to avoid (§3.2). `xtask` already depends on the crate transitively via `kernel`, so the guard adds **no new crate** and **no new download** — only one dev-dependency line. |
+| O6 | **Whether G2's proof lives in `user/net` or in a new ring-3 crate.** | (a) `user/net/src/gpui.rs`; (b) a new `user/gpui-proof` crate; (c) `user/desktop` | **DECIDED: (a) `user/net/src/gpui.rs` — accepted with its trade-off recorded (cross-model review, 2026-12-03).** | The deliberate trade-off: a **graphics** proof lives in a **network**-named crate. Accepted because `user/net` already carries the surface and window proofs (`user/net/src/{surface,window}.rs`), already owns the `smoke-user` marker chain, and is a **standalone workspace root with its own `Cargo.lock`** — so G2 adds one module and one marker with **no new ISO, no new GRUB module and no new lane**. (b) would add a second boot module for no proof gain; (c) would drag the desktop in before B4's screendump harness exists (which has since **landed**, `6632252`). |
+| O7 | **Whether the `xtask` font guard lives in `xtask` or in `user/gpui`'s own test — and by what mechanism.** | (a) `xtask`, parsing `user/gpui/src/font.rs` as text; (a′) `xtask`, a **direct Rust-level comparison** via two dev-dependencies; (b) a test inside `user/gpui` | **DECIDED: (a′) `xtask`, the direct comparison (operator direction, 2026-12-03) — §3.6 rewritten accordingly.** | The text-parsing mechanism was **brittle**: rustfmt can reformat the table and turn the guard falsely red. `xtask` dev-depends on `font8x8` (already in the root `Cargo.lock` via `kernel/Cargo.toml:18` — no new crate, no new download) **and** on `user-gpui` (path; created **by G1 itself**, so the dev-dependency is part of G1's own scope), and compares `user_gpui::font::ASCII_8X8` byte-for-byte against **both** tables. (b) stays rejected: `user/gpui`'s own test cannot reach `font8x8` without adding the **registry dependency** to a ring-3 crate that the milestone exists to avoid (§3.2). |
 | O8 | **Whether the host gate H5–H8 is wired into `cargo xtask check` or run by hand.** | (a) wired into `check`; (b) run manually per slice; (c) a new `cargo xtask check-ring3` subcommand | **Already decided: (a) — but by **H2**, not by this milestone.** | The operator has created **stage H2** with its own packet (`docs/agent-briefs/33-ual5-host-gate-ring3-builds.md`) that wires the ring-3 crates into `check()`, de-duplicates the six `RUSTFLAGS` blocks, pins the list with a host test and proves the gate goes red on an injected error. UAL-10's contribution is the **one-line addition of `user/gpui`** to that list and to its test (§1.2.1). UAL-10 must **not** refactor `xtask/src/build.rs`. |
 | O9 | **Whether G3's four PPM assertions are four separate checks or one composite.** | (a) four checks; (b) one composite check | **(a) four separate checks.** | `wmtest::assert_pixels` takes a list and reports the **first** failure with its coordinates (`xtask/src/wmtest.rs:353-359`); four entries give four named failure modes, and the four pixels prove four distinct things (origin, coordinate mapping, glyph background, glyph foreground). |
 | O10 | **Whether the migration stops at G5 or continues into a mouse-driven UI.** | (a) stop at G5; (b) continue into UAL-6's click-driven assertions | **(a) stop at G5.** | A click-driven UI needs the event queue (UAL-6) **and** a mouse in the `desktoptest` lane's device set; neither exists. Pulling UAL-6's numbers into UAL-10 would break the D-15 allocation and the milestone boundary. |
@@ -1240,8 +1582,8 @@ shifted; "unchanged" means the cited content is still at the cited lines.
 | `docs/roadmap.md:446` (UAL-3), `:448` (UAL-5) | **unchanged** | the UAL table's row numbers are stable; the table gained a row *after* UAL-9, so these did not shift |
 | `docs/agent-briefs/19-ual5-b4-pixel-assertions.md:46-50` | **unchanged** | the geometry B4 pinned |
 | `docs/agent-briefs/33-ual5-host-gate-ring3-builds.md` | **new (operator, 2026-12-03)** | **stage H2** — the host-gate hole; it owns `xtask/src/build.rs` and the wiring of the ring-3 crates into `check()` (§1.2.1) |
-| `xtask/src/build.rs:164`, `:221`, `:263`, `:320`, `:387`, `:914` | **unchanged** | the six repeated `RUSTFLAGS` blocks (H2 de-duplicates them) |
-| `docs/agent-briefs/30-ual6-8-input-timers-threads.md:36` (C6.3) | **unchanged** | UAL-6's click+key acceptance |
+| `xtask/src/build.rs:164`, `:221`, `:263`, `:320`, `:387`, `:914` | **re-derived 2026-12-03 at HEAD `6632252` — exact again** | the six repeated `RUSTFLAGS` blocks (H2 de-duplicates them). The cross-review's `163/220/262/319/386/913` were true at its HEAD (`7ccd51c`); the file moved +1 in between, and the packet's original numbers are correct at the amendment HEAD. Count them, don't trust either list. |
+| `docs/agent-briefs/30-ual6-8-input-timers-threads.md:80` (C6.3) | **corrected (was :36)** | UAL-6's click+key acceptance — C6.3 is at line **80**; the original `:36` was a write-time mis-derivation (the content was always correct) |
 | `docs/agent-briefs/26-std-d1-page-cap-raise.md:25,58` | **unchanged** | the "passed an empty disassembly" lesson (D3b's F2) |
 | `userlib/src/lib.rs:14,18` | **unchanged** | `no_std` + `deny(unsafe_code)` |
 | `userlib/src/lib.rs:22-81` | **unchanged** | the 40 `NR_*` constants |
@@ -1268,6 +1610,7 @@ shifted; "unchanged" means the cited content is still at the cited lines.
 | `mmpolicy/src/lib.rs:172,176` → **`:181,185`** | **moved (+9)** | the minimum client area |
 | `mmpolicy/src/lib.rs:261-299` → **`:270-308`** | **moved (+9)** | `client_frame` |
 | `mmpolicy/src/lib.rs:279-283` → **`:288-292`** | **moved (+9)** | the client origin |
+| `kernel/src/memory.rs:387` | **added (amendment)** | `USER_STACK_SIZE = 16 * 1024` — the ring-3 stack the G2 read-back rule is pinned against (F2-1; not cited before) |
 | `user/net/src/main.rs:20-21` | **unchanged** | `no_std` + `no_main` |
 | `user/net/src/main.rs:42-46` | **unchanged** | the seeded statics |
 | `user/net/Cargo.toml:10`, `user/desktop/Cargo.toml:9` | **unchanged** | the `[workspace]` tables |
@@ -1284,13 +1627,13 @@ shifted; "unchanged" means the cited content is still at the cited lines.
 | `xtask/src/build.rs:146-152` | **unchanged** | the `code-model=large` scoping comment |
 | `xtask/src/build.rs:216-218`, `:258-260` | **unchanged** | the `x86_64-unknown-none` target |
 | `xtask/src/build.rs:221`, `:263` | **unchanged** | the `RUSTFLAGS` |
-| `xtask/src/main.rs:912-938` | **unchanged** | the `smoke-user` marker list |
+| `xtask/src/main.rs:912-938` → **`:889-939`** | **corrected** | the `smoke-user` marker vector: `vec![` at **889**, `];` at **939** — **37 entries / 36 `_OK` markers** (the `gfx: ring-3 compositor installed` install line is not a marker; see R9). The original `:912-938` covered only the middle of the vector |
 | `xtask/src/desktop.rs:205-258` | **unchanged** | `validate_user_elf` |
 | `xtask/src/desktop.rs:277-281` | **unchanged** | `vga_text_address` |
 | **`xtask/src/desktop.rs:539`** → **`:579`** | **moved (+40)** | the `pmemsave` command (concurrent desktop-lane edits) |
 | `xtask/src/wmtest.rs:353-359` | **unchanged** | `assert_pixels` (now `pub(crate)`) |
 | `xtask/src/wmtest.rs:548-562` | **unchanged** | the HMP mouse driver |
-| `xtask/src/qemu.rs` | **unchanged** | **no** `-vga`/`gfxmode` is pinned |
+| `xtask/src/qemu.rs` | **unchanged** | **no** `-vga`/`gfxmode` is pinned — `grep -in vga xtask/src/qemu.rs` finds **zero** hits (§1.3's original "only a comment" parenthetical was wrong; the substance held) |
 | `xtask/src/abi.rs` | **unchanged** | the ABI guard |
 | `Cargo.toml:3` | **unchanged** | the root member list (no ring-3 crate except `user/hello`) |
 | `.cargo/config.toml:21-45`, `:27-30` | **unchanged** | the `RUSTFLAGS` config and the `code-model` note |
