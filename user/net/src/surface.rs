@@ -81,6 +81,24 @@ pub fn prove() {
         b"duplicate surface unmap",
     );
 
+    // D-27: a created-but-never-mapped surface has the same explicit release
+    // path. Retirement invalidates the generation, so both a duplicate release
+    // and a later map of the old handle fail closed.
+    let never_mapped = sys::gfx_surface_create(WIDTH as u64, HEIGHT as u64);
+    expect(never_mapped > 0, b"never-mapped surface create");
+    expect(
+        sys::gfx_surface_unmap(never_mapped) == 0,
+        b"never-mapped surface release",
+    );
+    expect(
+        sys::gfx_surface_unmap(never_mapped) == sys::EINVAL,
+        b"duplicate never-mapped surface release",
+    );
+    expect(
+        sys::gfx_surface_map(never_mapped) == sys::EINVAL,
+        b"released never-mapped surface mapped",
+    );
+
     // Surface pages did not consume the anonymous window or its page budget.
     let anonymous = match sys::mmap(4096) {
         Ok(pointer) => pointer,

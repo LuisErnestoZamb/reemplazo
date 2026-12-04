@@ -511,8 +511,10 @@ pub fn gfx_surface_read(handle: i64, offset: u64, buf: &mut [u8]) -> i64 {
     )
 }
 
-/// Unmap and destroy a mapped surface. Its handle and VA are both retired;
-/// later use is [`EINVAL`]. Returns `0` on success or a negative errno.
+/// Release a surface whether or not it was mapped. A mapped surface's handle
+/// and VA are both retired; a never-mapped surface's handle and frames are
+/// retired without a VA to clear. Later use of a stale handle is [`EINVAL`].
+/// Returns `0` on success or a negative errno.
 #[inline]
 pub fn gfx_surface_unmap(handle: i64) -> i64 {
     arch::syscall1(NR_GFX_SURFACE_UNMAP, handle as u64)

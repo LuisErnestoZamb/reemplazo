@@ -51,6 +51,7 @@ mod mocks;
 mod production;
 mod qemu;
 mod stdhello_test;
+mod surface_release_pins;
 mod ual6_pins;
 mod userland_guard;
 mod wmtest;
