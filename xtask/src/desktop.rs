@@ -309,8 +309,16 @@ const WINDOW_BORDER: i32 = 2;
 const WINDOW_CLIENT_TOP: i32 = 24;
 const WINDOW_FRAMEBUFFER_WIDTH: usize =
     (WINDOW_X + WINDOW_CLIENT_WIDTH + 2 * WINDOW_BORDER) as usize;
-const WINDOW_FRAMEBUFFER_HEIGHT: usize =
-    (WINDOW_Y + WINDOW_CLIENT_HEIGHT + WINDOW_CLIENT_TOP + WINDOW_BORDER) as usize;
+/// The **kernel's** compositor floor, not the window's own height.
+///
+/// The window's outer frame ends at row 596 (`WINDOW_Y + 176`), but the
+/// kernel refuses to install the ring-3 compositor on a framebuffer with
+/// fewer than **600** rows (`kernel/src/gfx/mod.rs:60` →
+/// `UnsupportedGeometry`). A harness floor of 596 would therefore admit a
+/// screen the kernel then rejects — loudly, but **after** the gate said
+/// yes. The gate must be the **stricter** of the two, or the precondition
+/// it states is a lie by one row.
+const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 const WINDOW_YELLOW: u32 = 0xFFFF00;
 const WINDOW_MAGENTA: u32 = 0xFF00FF;
 const WINDOW_GREEN: u32 = 0x00FF00;
@@ -1050,20 +1058,20 @@ mod tests {
     #[test]
     fn window_pixel_contract_is_exact_and_every_probe_is_live() {
         let exact = exact_window_probes();
-        let frame = window_fixture(864, 596, &exact);
+        let frame = window_fixture(864, 600, &exact);
         assert_window_pixels(&frame).expect("the exact ring-3 window frame");
 
         for (index, &(x, y, expected)) in exact.iter().enumerate() {
             let mut wrong = exact;
             wrong[index].2 = expected ^ 1;
-            let frame = window_fixture(864, 596, &wrong);
+            let frame = window_fixture(864, 600, &wrong);
             let error = assert_window_pixels(&frame).expect_err("wrong pixel must fail");
             assert!(error.contains(&format!("({x},{y})")), "{error}");
         }
 
         let mut title_is_client_yellow = exact.to_vec();
         title_is_client_yellow.push((662, 443, WINDOW_YELLOW));
-        let frame = window_fixture(864, 596, &title_is_client_yellow);
+        let frame = window_fixture(864, 600, &title_is_client_yellow);
         let error = assert_window_pixels(&frame).expect_err("negative title probe must fail");
         assert!(error.contains("negative assertion"), "{error}");
         assert!(error.contains("(662,443)"), "{error}");
@@ -1071,13 +1079,17 @@ mod tests {
 
     #[test]
     fn window_framebuffer_gate_refuses_every_undersized_geometry() {
-        for (width, height) in [(863, 596), (864, 595), (640, 480)] {
+        // The gate's floor is the **kernel's** compositor floor (600 rows),
+        // which is one row stricter than the window's own 596-row need.
+        // A 596-row screen passes the *window's* arithmetic and still fails
+        // inside the kernel, so the gate must refuse it too.
+        for (width, height) in [(863, 600), (864, 599), (864, 596), (640, 480)] {
             let frame = window_fixture(width, height, &[]);
             let error = require_window_framebuffer(&frame).expect_err("size gate must fail");
             assert!(error.contains("too small"), "{error}");
-            assert!(error.contains("864x596"), "{error}");
+            assert!(error.contains("864x600"), "{error}");
         }
-        let frame = window_fixture(864, 596, &exact_window_probes());
+        let frame = window_fixture(864, 600, &exact_window_probes());
         require_window_framebuffer(&frame).expect("the exact minimum geometry fits");
     }
 
