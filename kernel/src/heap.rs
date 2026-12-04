@@ -41,7 +41,7 @@ use linked_list_allocator::Heap;
 /// Heap size carved at boot. The smoke proof is KiB-scale; 16 MiB leaves
 /// headroom for the AI client/editor allocations and stays cheap against
 /// the 2.9 GB target (growable later via `Heap::extend` + more frames).
-const HEAP_BYTES: u64 = 16 << 20;
+pub(crate) const HEAP_BYTES: u64 = 16 << 20;
 
 /// The global heap: a plain [`Heap`] in an interrupt-aware spin cell.
 ///

@@ -21,11 +21,14 @@
 //!    flush-pkt, then the pack. **No side-band**: the reply is plain
 //!    pkt-lines, which is also what the fetch asks for
 //!    ([pack-protocol §Packfile Negotiation](https://git-scm.com/docs/pack-protocol)).
-//! 4. [`crate::git_store::write_push_pack`] appends the pack directly
-//!    after those bytes, one loose object at a time (full non-delta
+//! 4. [`crate::git_store::measure_push_pack`] runs the encoder through a
+//!    counting sink to obtain the exact HTTP body length, then
+//!    [`crate::git_store::stream_push_pack`] repeats that deterministic
+//!    encoding into the socket, one loose object at a time (full non-delta
 //!    objects — legal for `receive-pack`; delta encoding is deferred).
 //! 5. `POST /git-receive-pack` with
-//!    `application/x-git-receive-pack-request`; the reply must be
+//!    `application/x-git-receive-pack-request`; head, command and pack are
+//!    separate writes on one connection, and the reply must be
 //!    `application/x-git-receive-pack-result`, and its `report-status`
 //!    pkt-lines must be exactly `unpack ok`, `ok refs/heads/main`, flush
 //!    — anything else is a protocol violation and fatal.
@@ -45,20 +48,23 @@
 //! # Bounds
 //!
 //! Advertisement ≤ [`AD_CAP`], report ≤ [`RESULT_CAP`], pack ≤
-//! [`PACK_CAP`] (enforced by the writer *before* it appends), one
-//! object ≤ 4 MiB, objects ≤ 10 000, request/body ≤ pack + 1 KiB of
-//! pkt-lines. Peak heap has three pack-sized copies (the pack, request,
-//! and HTTP wire `Vec`s): ≈ 24 MiB at the 8 MiB cap, ≈ 0.8% of the
-//! target's 2.9 GB RAM, plus one loose object at a time. The fetch's
-//! decoded pack has already been dropped when this runs (it is called
-//! from `kernel_main` *after* `git_fetch::fetch` returns). Every loop is
-//! deadline-bounded and every protocol parse is checked.
+//! [`PACK_CAP`] (enforced before an over-limit object or trailer reaches
+//! the sink), one object ≤ 4 MiB, objects ≤ 10 000, request/body ≤ pack
+//! + 1 KiB of pkt-lines. The POST has **no pack-sized heap allocation**:
+//!
+//! Head and command use bounded storage and the pack streams through a
+//! fallible sink, leaving one loose object and its deflate output live.
+//! The 8 MiB cap is half the fixed 16 MiB kernel heap (asserted below),
+//! not a fraction of target RAM. The fetch's decoded pack has already
+//! been dropped when this runs (it is called from `kernel_main` *after*
+//! `git_fetch::fetch` returns). Every loop is deadline-bounded and every
+//! protocol parse is checked.
 
 use crate::clock;
 use crate::git::sanitize;
 use crate::netstack::Stack;
-use alloc::vec::Vec;
 use core::ptr::addr_of_mut;
+use git_pack::EncodeError;
 use git_pktline::{Pkt, Step, decode, encode_data, encode_flush};
 use net::http::{self, ResponseParser};
 use smoltcp::iface::SocketHandle;
@@ -94,9 +100,9 @@ const POST_LOCAL_PORT: u16 = 49169;
 const AD_CAP: usize = 8 * 1024;
 /// `report-status` body cap.
 const RESULT_CAP: usize = 4 * 1024;
-/// Pack cap: mirrored from `git_store::PUSH_PACK_CAP` (asserted below)
-/// and re-checked here before the POST so the two cannot drift.
-const PACK_CAP: usize = 8 * 1024 * 1024;
+/// Pack cap: the one shared `git-pack` constant, mirrored through `git_store`
+/// and re-checked here before the POST so the imports cannot drift.
+const PACK_CAP: usize = git_pack::PackWriter::PUSH_PACK_CAP;
 /// Whole-request cap: pack + command pkt-lines + small slack.
 const REQUEST_CAP: usize = PACK_CAP + 1024;
 /// The ref this proof pushes (git's default branch here; a real client
@@ -122,10 +128,16 @@ static mut STAGING: [u8; 4096] = [0; 4096];
 /// consumed one exchange at a time on a single core; IRQ0 never touches
 /// it.
 static mut BODY: [u8; AD_CAP] = [0; AD_CAP];
+/// POST head for the streaming push. It is far below `net::http::HEAD_CAP`,
+/// but using the shared cap keeps it off the 16 KiB boot stack and consistent
+/// with the parser's head bound.
+static mut POST_HEAD: [u8; http::HEAD_CAP] = [0; http::HEAD_CAP];
 
-// The pack bound the writer enforces must be this module's bound too:
-// a `const` assertion keeps the two crates from drifting.
+// The pack bound the writer enforces must be this module's bound too, and it
+// must stay within the fixed heap even though the streaming design uses the
+// cap as a protocol bound rather than a pack-sized allocation.
 const _: () = assert!(crate::git_store::PUSH_PACK_CAP == PACK_CAP);
+const _: () = assert!(PACK_CAP <= crate::heap::HEAP_BYTES as usize / 2);
 
 fn fatal(msg: &str) -> ! {
     serial_println!("FATAL: git: push: {msg}");
@@ -168,26 +180,25 @@ fn run(stack: &mut Stack, drive: &crate::ata::Drive) -> Result<(), &'static str>
         return Err("the advertised ref already equals the local commit");
     }
 
-    // 3. Command list + flush + pack, appended into one buffer (no
-    //    double copy of the pack: the writer starts at the flush's end).
-    let mut request: Vec<u8> = Vec::new();
-    request
-        .try_reserve_exact(REQUEST_CAP)
-        .map_err(|_| "request allocation refused")?;
-    push_command(&mut request, &old, &plan.local)?;
-    let pack_len = crate::git_store::write_push_pack(drive, &mut request, &plan);
-    if pack_len > PACK_CAP || request.len() > REQUEST_CAP {
+    // 3. Measure first: HTTP requires Content-Length before any body bytes.
+    //    The command lives in a bounded array; neither pass holds the pack.
+    let pack_len = crate::git_store::measure_push_pack(drive, &plan);
+    let mut command = [0u8; 1024];
+    let command_len = push_command(&mut command, &old, &plan.local)?;
+    let command = command.get(..command_len).ok_or("command truncated")?;
+    let body_len = command_len
+        .checked_add(pack_len)
+        .ok_or("request size overflow")?;
+    if pack_len > PACK_CAP || body_len > REQUEST_CAP {
         return Err("pack or request exceeds its bound");
     }
     serial_println!(
-        "git: push: pack {pack_len} bytes ({}, full objects, no deltas), request {} bytes",
-        plan.count(),
-        request.len()
+        "git: push: pack {pack_len} bytes ({}, full objects, no deltas), request body {body_len} bytes",
+        plan.count()
     );
 
-    // 4. POST it (plain HTTP: the request buffer is head + the body we
-    //    just built, so this is the one unavoidable pack copy).
-    push_pack_request(stack, &request)?;
+    // 4. POST head, command and pack on one connection (no envelope copy).
+    push_pack_request(stack, drive, &plan, command, pack_len)?;
 
     serial_println!(
         "git: push: {} object(s) in {pack_len} bytes accepted by the mock",
@@ -195,17 +206,6 @@ fn run(stack: &mut Stack, drive: &crate::ata::Drive) -> Result<(), &'static str>
     );
     serial_println!("GIT_PUSH_OK"); // machine-checked by `cargo xtask smoke-install`
     Ok(())
-}
-
-/// Build the HTTP POST wire bytes (head + body) into a fresh `Vec` whose
-/// capacity is the body plus 1 KiB of headroom — the head is < 200
-/// bytes, so [`http::build_post`] can never refuse this buffer.
-fn post_scratch(body_len: usize) -> Result<Vec<u8>, &'static str> {
-    let cap = body_len.checked_add(1024).ok_or("request size overflow")?;
-    let mut wire: Vec<u8> = Vec::new();
-    wire.try_reserve_exact(cap)
-        .map_err(|_| "request allocation refused")?;
-    Ok(wire)
 }
 
 /// Fetch and parse the v0 receive-pack advertisement; returns its `old`
@@ -229,24 +229,42 @@ fn advertisement(stack: &mut Stack) -> Result<[u8; 20], &'static str> {
     parse_advertisement(body)
 }
 
-/// Send the pack and read the `report-status` reply, asserting both
-/// lines. The `request` buffer already holds the pkt-lines **and** the
-/// pack; this builds the HTTP envelope once (the documented copy) and
-/// drives the socket.
-fn push_pack_request(stack: &mut Stack, request: &[u8]) -> Result<(), &'static str> {
+/// Send head, command and pack as separate writes on one connection, then
+/// read the `report-status` reply. The measured pack length is the exact HTTP
+/// `Content-Length`; a second encoding pass must reproduce it byte for byte.
+fn push_pack_request(
+    stack: &mut Stack,
+    drive: &crate::ata::Drive,
+    plan: &crate::git_store::PushPlan,
+    command: &[u8],
+    pack_len: usize,
+) -> Result<(), &'static str> {
+    let body_len = command
+        .len()
+        .checked_add(pack_len)
+        .ok_or("request size overflow")?;
     connect(stack, POST_PORT, POST_LOCAL_PORT)?;
     let handle = stack.tcp8_handle;
-    let mut wire = post_scratch(request.len())?;
-    let cap = request
-        .len()
-        .checked_add(1024)
-        .ok_or("request size overflow")?;
-    wire.resize(cap, 0);
-    let wire_len = http::build_post(&mut wire, POST_HOST, POST_PATH, REQ_CT, request, &[])
-        .ok_or("POST request does not fit its buffer")?;
-    wire.truncate(wire_len);
-    serial_println!("git: push: POST {wire_len} bytes to {POST_HOST}{POST_PATH}");
-    send_all(stack, handle, &wire)?;
+    // SAFETY: single-use static; the push is sequential and IRQ0 never touches
+    // the request head. `http::build_post_head` returns at most HEAD_CAP.
+    let head = unsafe { &mut *addr_of_mut!(POST_HEAD) };
+    let head_len = http::build_post_head(head, POST_HOST, POST_PATH, REQ_CT, body_len, &[])
+        .ok_or("POST head does not fit its buffer")?;
+    serial_println!(
+        "git: push: POST body {body_len} bytes to {POST_HOST}{POST_PATH} (head {head_len} bytes)"
+    );
+    send_all(stack, handle, &head[..head_len])?;
+    send_all(stack, handle, command)?;
+    let mut sink = |bytes: &[u8]| {
+        send_all(stack, handle, bytes).map_err(|error| {
+            serial_println!("git: push: pack send failed: {error}");
+            EncodeError::SinkFailed
+        })
+    };
+    let sent = crate::git_store::stream_push_pack(drive, &mut sink, plan);
+    if sent != pack_len {
+        return Err("the streamed pack length differs from its measurement");
+    }
     let (stored, _total) = read_response(stack, RESULT_CT, RESULT_CAP)?;
     close(stack, handle)?;
 
@@ -257,8 +275,8 @@ fn push_pack_request(stack: &mut Stack, request: &[u8]) -> Result<(), &'static s
 }
 
 /// Append the v0 command pkt-line and the flush that ends the command
-/// section.
-fn push_command(out: &mut Vec<u8>, old: &[u8; 20], new: &[u8; 20]) -> Result<(), &'static str> {
+/// section to a bounded caller buffer.
+fn push_command(out: &mut [u8], old: &[u8; 20], new: &[u8; 20]) -> Result<usize, &'static str> {
     let mut line = [0u8; 128];
     let old_hex = git_store::hex_oid(old);
     let new_hex = git_store::hex_oid(new);
@@ -282,11 +300,17 @@ fn push_command(out: &mut Vec<u8>, old: &[u8; 20], new: &[u8; 20]) -> Result<(),
     let mut pkt = [0u8; 160];
     let pkt_len = encode_data(line.get(..len).ok_or("command line truncated")?, &mut pkt)
         .ok_or("command pkt-line does not fit")?;
-    out.extend_from_slice(pkt.get(..pkt_len).ok_or("pkt-line truncated")?);
+    let pkt = pkt.get(..pkt_len).ok_or("pkt-line truncated")?;
     let mut flush = [0u8; 4];
     let flush_len = encode_flush(&mut flush).ok_or("flush does not fit")?;
-    out.extend_from_slice(flush.get(..flush_len).ok_or("flush truncated")?);
-    Ok(())
+    let flush = flush.get(..flush_len).ok_or("flush truncated")?;
+    let total = pkt_len
+        .checked_add(flush_len)
+        .ok_or("command size overflow")?;
+    let out = out.get_mut(..total).ok_or("command exceeds its buffer")?;
+    out[..pkt_len].copy_from_slice(pkt);
+    out[pkt_len..].copy_from_slice(flush);
+    Ok(total)
 }
 
 /// Parse the complete advertisement body (http-protocol + pack-protocol

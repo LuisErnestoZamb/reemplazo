@@ -24,12 +24,12 @@
 //!   future bulk caller use this. It sorts by object id, so the same
 //!   object set always produces byte-identical output (fixtures stay
 //!   stable) and independent of caller order.
-//! - [`PackWriter`] — the streaming API: the header is written once, then
-//!   [`PackWriter::object`] appends one object at a time. The kernel's
-//!   push uses it to append a pack **after** the receive-pack command
-//!   pkt-lines in one buffer, reading one loose object at a time from
-//!   disk — peak heap is the pack plus a single object, never the whole
-//!   repository re-encoded.
+//! - [`PackWriter`] — the incremental API: the header is written once, then
+//!   [`PackWriter::object`] emits one object at a time. [`PackWriter::new`]
+//!   appends to a `Vec` with checked reservations; [`PackWriter::new_sink`]
+//!   emits the same bytes to any fallible sink. The kernel uses a counting
+//!   sink and then its network sink, so it holds one loose object and its
+//!   deflate output, never the whole repository or a pack-sized buffer.
 //!
 //! # Bounds
 //!
@@ -75,6 +75,11 @@ pub enum EncodeError {
     ObjectTooLarge,
     /// The pack would exceed [`EncodeLimits::max_pack_bytes`].
     PackTooLarge,
+    /// A `Vec`-backed writer could not reserve its next append. This is an
+    /// ordinary error, never an infallible allocation panic.
+    AllocationFailed,
+    /// A streaming sink refused bytes (for example, a network write failed).
+    SinkFailed,
     /// [`PackWriter::object`] was called more times than the count the
     /// header declared.
     CountExceeded,
@@ -112,17 +117,72 @@ impl Default for EncodeLimits {
     }
 }
 
-/// Streaming pack writer: header first, then one [`Kind`] + content per
-/// call, then [`PackWriter::finish`] appends the SHA-1 trailer.
-///
-/// The pack is appended to `out` at the length it had when
-/// [`PackWriter::new`] was called; the trailer hashes only the appended
-/// bytes. That is what lets the kernel prepend the receive-pack command
-/// pkt-lines to the same buffer.
+/// Output for [`PackWriter`]. Both forms are fallible: a `Vec` reserves every
+/// append with `try_reserve_exact`, and a sink returns its own error instead
+/// of panicking. The sink form lets the kernel stream a push without holding a
+/// pack-sized buffer.
+enum PackOutput<'a> {
+    Vec(&'a mut Vec<u8>),
+    Sink(&'a mut dyn FnMut(&[u8]) -> Result<(), EncodeError>),
+}
+
+impl PackOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), EncodeError> {
+        match self {
+            PackOutput::Vec(out) => {
+                reserve_for_append(out, bytes.len())?;
+                out.extend_from_slice(bytes);
+                Ok(())
+            }
+            PackOutput::Sink(sink) => sink(bytes),
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Number of successful reserves before the next injected failure. The
+    /// thread-local keeps allocation-failure tests isolated under parallel test
+    /// execution; production builds contain no hook.
+    static FAIL_RESERVE_AFTER: core::cell::Cell<Option<usize>> = const {
+        core::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+fn injected_reserve_failure() -> bool {
+    FAIL_RESERVE_AFTER.with(|remaining| {
+        let Some(left) = remaining.get() else {
+            return false;
+        };
+        if left == 0 {
+            remaining.set(None);
+            true
+        } else {
+            remaining.set(Some(left - 1));
+            false
+        }
+    })
+}
+
+fn reserve_for_append(out: &mut Vec<u8>, additional: usize) -> Result<(), EncodeError> {
+    #[cfg(test)]
+    if injected_reserve_failure() {
+        return Err(EncodeError::AllocationFailed);
+    }
+    out.try_reserve_exact(additional)
+        .map_err(|_| EncodeError::AllocationFailed)
+}
+
+/// Streaming pack writer: header first, then one [`Kind`] + content per call,
+/// then [`PackWriter::finish`] appends the SHA-1 trailer. [`PackWriter::new`]
+/// appends to a `Vec` (a caller prefix is not hashed); [`PackWriter::new_sink`]
+/// emits the same pack bytes to a fallible sink. Both share one incremental
+/// hash and one exact pack-length counter.
 pub struct PackWriter<'a> {
-    out: &'a mut Vec<u8>,
-    /// First byte of the pack inside `out`.
-    base: usize,
+    out: PackOutput<'a>,
+    hasher: Sha1,
+    len: usize,
     limits: EncodeLimits,
     /// Object count written in the header.
     declared: u32,
@@ -131,14 +191,13 @@ pub struct PackWriter<'a> {
 }
 
 impl<'a> PackWriter<'a> {
-    /// Start a pack with `count` objects appended to `out`.
-    ///
-    /// # Errors
-    /// [`EncodeError::TooManyObjects`] when `count` exceeds the cap,
-    /// [`EncodeError::PackTooLarge`] when the fixed header + trailer
-    /// alone cannot fit.
-    pub fn new(
-        out: &'a mut Vec<u8>,
+    /// The push protocol's canonical pack cap, imported by both the kernel and
+    /// xtask. It is a protocol bound for sink writers and a heap-budget input
+    /// for callers that choose an in-memory pack.
+    pub const PUSH_PACK_CAP: usize = 8 * 1024 * 1024;
+
+    fn with_output(
+        out: PackOutput<'a>,
         count: u32,
         limits: EncodeLimits,
     ) -> Result<PackWriter<'a>, EncodeError> {
@@ -149,17 +208,54 @@ impl<'a> PackWriter<'a> {
         if fixed > limits.max_pack_bytes {
             return Err(EncodeError::PackTooLarge);
         }
-        let base = out.len();
-        out.extend_from_slice(&PACK_MAGIC);
-        out.extend_from_slice(&PACK_VERSION.to_be_bytes());
-        out.extend_from_slice(&count.to_be_bytes());
-        Ok(PackWriter {
+        let mut writer = PackWriter {
             out,
-            base,
+            hasher: Sha1::new(),
+            len: 0,
             limits,
             declared: count,
             written: 0,
-        })
+        };
+        writer.append(&PACK_MAGIC)?;
+        writer.append(&PACK_VERSION.to_be_bytes())?;
+        writer.append(&count.to_be_bytes())?;
+        Ok(writer)
+    }
+
+    /// Start a pack with `count` objects appended to `out`.
+    ///
+    /// # Errors
+    /// [`EncodeError::TooManyObjects`] when `count` exceeds the cap,
+    /// [`EncodeError::PackTooLarge`] when the fixed header + trailer alone
+    /// cannot fit, or [`EncodeError::AllocationFailed`] when an append cannot
+    /// reserve its output.
+    pub fn new(
+        out: &'a mut Vec<u8>,
+        count: u32,
+        limits: EncodeLimits,
+    ) -> Result<PackWriter<'a>, EncodeError> {
+        Self::with_output(PackOutput::Vec(out), count, limits)
+    }
+
+    /// Start a pack emitted piecewise to `sink`. The cap is checked before the
+    /// corresponding object or trailer is offered to the sink.
+    pub fn new_sink(
+        count: u32,
+        limits: EncodeLimits,
+        sink: &'a mut dyn FnMut(&[u8]) -> Result<(), EncodeError>,
+    ) -> Result<PackWriter<'a>, EncodeError> {
+        Self::with_output(PackOutput::Sink(sink), count, limits)
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), EncodeError> {
+        let new_len = self
+            .len
+            .checked_add(bytes.len())
+            .ok_or(EncodeError::SizeOverflow)?;
+        self.out.write(bytes)?;
+        self.hasher.update(bytes);
+        self.len = new_len;
+        Ok(())
     }
 
     /// Append one full (non-delta) object; returns its git object id.
@@ -167,7 +263,8 @@ impl<'a> PackWriter<'a> {
     /// # Errors
     /// [`EncodeError::CountExceeded`] past the declared count,
     /// [`EncodeError::ObjectTooLarge`], [`EncodeError::PackTooLarge`],
-    /// [`EncodeError::SizeOverflow`].
+    /// [`EncodeError::SizeOverflow`], [`EncodeError::AllocationFailed`] or
+    /// [`EncodeError::SinkFailed`].
     pub fn object(&mut self, kind: Kind, data: &[u8]) -> Result<[u8; 20], EncodeError> {
         if self.written >= self.declared {
             return Err(EncodeError::CountExceeded);
@@ -176,24 +273,23 @@ impl<'a> PackWriter<'a> {
             return Err(EncodeError::ObjectTooLarge);
         }
         let size = u64::try_from(data.len()).map_err(|_| EncodeError::SizeOverflow)?;
-        let header = header_len(size);
+        let header_len = header_len(size);
         let compressed = compress_to_vec_zlib(data, PACK_ZLIB_LEVEL);
-        // Check the bound before appending anything (see module docs).
-        let added = header
+        // Check the bound before appending anything from this object.
+        let added = header_len
             .checked_add(compressed.len())
             .ok_or(EncodeError::PackTooLarge)?;
         let pack_len = self
-            .out
-            .len()
-            .checked_sub(self.base)
-            .ok_or(EncodeError::PackTooLarge)?
+            .len
             .checked_add(added)
             .ok_or(EncodeError::PackTooLarge)?;
         if pack_len > self.limits.max_pack_bytes {
             return Err(EncodeError::PackTooLarge);
         }
-        push_header(self.out, kind.type_byte(), size);
-        self.out.extend_from_slice(&compressed);
+        let mut header = [0u8; 10];
+        let header = encode_header(&mut header, kind.type_byte(), size);
+        self.append(header)?;
+        self.append(&compressed)?;
         self.written = self.written.saturating_add(1);
         Ok(object_id(kind, data))
     }
@@ -203,36 +299,33 @@ impl<'a> PackWriter<'a> {
         self.written
     }
 
-    /// Pack bytes appended so far, excluding any prefix the caller had in `out`.
+    /// Pack bytes emitted so far, excluding any prefix the caller had in a
+    /// `Vec` output.
     pub fn pack_len(&self) -> usize {
-        self.out.len() - self.base
+        self.len
     }
 
-    /// Append the SHA-1 trailer; returns the pack length (header +
-    /// objects + trailer), excluding any prefix the caller had in `out`.
+    /// Append the SHA-1 trailer; returns the pack length (header + objects +
+    /// trailer), excluding any prefix the caller had in a `Vec` output.
     ///
     /// # Errors
-    /// [`EncodeError::CountMismatch`] when fewer objects were written
-    /// than the header declared, [`EncodeError::PackTooLarge`] when the
-    /// trailer pushes the pack over its cap.
+    /// [`EncodeError::CountMismatch`] when fewer objects were written than the
+    /// header declared, [`EncodeError::PackTooLarge`] when the trailer pushes
+    /// the pack over its cap, or an output reservation/sink error.
     pub fn finish(self) -> Result<usize, EncodeError> {
         if self.written != self.declared {
             return Err(EncodeError::CountMismatch);
         }
-        let len = self
-            .out
-            .len()
-            .checked_sub(self.base)
-            .ok_or(EncodeError::PackTooLarge)?;
-        let total = len.checked_add(20).ok_or(EncodeError::PackTooLarge)?;
+        let total = self.len.checked_add(20).ok_or(EncodeError::PackTooLarge)?;
         if total > self.limits.max_pack_bytes {
             return Err(EncodeError::PackTooLarge);
         }
-        // Hash exactly the pack bytes (the prefix is not ours).
-        let body = self.out.get(self.base..).ok_or(EncodeError::PackTooLarge)?;
-        let digest = Sha1::digest(body);
-        self.out.extend_from_slice(digest.as_slice());
-        Ok(self.out.len() - self.base)
+        let PackWriter {
+            mut out, hasher, ..
+        } = self;
+        let digest = hasher.finalize();
+        out.write(digest.as_slice())?;
+        Ok(total)
     }
 }
 
@@ -252,8 +345,8 @@ pub fn encode(
     encode_with_limits(objects, out, EncodeLimits::default())
 }
 
-/// [`encode`] under caller-supplied caps — the kernel's push uses a
-/// 2 MiB pack / 4 MiB object limit.
+/// [`encode`] under caller-supplied caps — the kernel's push uses
+/// [`PackWriter::PUSH_PACK_CAP`] and a 4 MiB object limit.
 pub fn encode_with_limits(
     objects: &[([u8; 20], Kind, &[u8])],
     out: &mut Vec<u8>,
@@ -310,16 +403,21 @@ fn header_len(size: u64) -> usize {
     len
 }
 
-/// Write `type_byte` + `size` as the pack's object header varint.
-fn push_header(out: &mut Vec<u8>, type_byte: u8, size: u64) {
+/// Encode `type_byte` + `size` as the pack's object header varint. A u64 size
+/// needs at most ten bytes (four payload bits followed by seven per byte).
+fn encode_header(out: &mut [u8; 10], type_byte: u8, size: u64) -> &[u8] {
     let mut byte = ((type_byte & 0x07) << 4) | (size & 0x0f) as u8;
     let mut rest = size >> 4;
+    let mut len = 0usize;
     while rest != 0 {
-        out.push(byte | 0x80);
+        out[len] = byte | 0x80;
+        len += 1;
         byte = (rest & 0x7f) as u8;
         rest >>= 7;
     }
-    out.push(byte);
+    out[len] = byte;
+    len += 1;
+    &out[..len]
 }
 
 #[cfg(test)]
@@ -551,6 +649,159 @@ mod tests {
     }
 
     #[test]
+    fn sink_writer_is_byte_identical_to_the_vec_writer() {
+        let objects = vec![
+            (
+                oid_of(Kind::Blob, b"alpha\0\xff"),
+                Kind::Blob,
+                &b"alpha\0\xff"[..],
+            ),
+            (
+                oid_of(Kind::Tree, b"100644 a\0aaaaaaaaaaaaaaaaaaaa"),
+                Kind::Tree,
+                &b"100644 a\0aaaaaaaaaaaaaaaaaaaa"[..],
+            ),
+        ];
+        let mut expected = Vec::new();
+        {
+            let mut writer = PackWriter::new(&mut expected, 2, EncodeLimits::default())
+                .expect("vec writer starts");
+            for &(oid, kind, data) in &objects {
+                assert_eq!(writer.object(kind, data), Ok(oid));
+            }
+            writer.finish().expect("vec writer finishes");
+        }
+
+        let mut streamed = Vec::new();
+        let mut sink = |bytes: &[u8]| {
+            streamed.extend_from_slice(bytes);
+            Ok(())
+        };
+        let mut writer = PackWriter::new_sink(2, EncodeLimits::default(), &mut sink)
+            .expect("sink writer starts");
+        for &(oid, kind, data) in &objects {
+            assert_eq!(writer.object(kind, data), Ok(oid));
+        }
+        assert_eq!(writer.finish(), Ok(expected.len()));
+        assert_eq!(streamed, expected);
+        assert_eq!(decode(&streamed).expect("stream decodes").len(), 2);
+    }
+
+    #[test]
+    fn sink_failures_are_returned_without_panicking() {
+        let mut sink = |_bytes: &[u8]| Err(EncodeError::SinkFailed);
+        assert_eq!(
+            PackWriter::new_sink(0, EncodeLimits::default(), &mut sink).err(),
+            Some(EncodeError::SinkFailed)
+        );
+
+        let mut calls = 0usize;
+        let mut sink = |_bytes: &[u8]| {
+            calls += 1;
+            if calls > 3 {
+                Err(EncodeError::SinkFailed)
+            } else {
+                Ok(())
+            }
+        };
+        let mut writer = PackWriter::new_sink(1, EncodeLimits::default(), &mut sink)
+            .expect("the three pack-header writes succeed");
+        assert_eq!(
+            writer.object(Kind::Blob, b"payload"),
+            Err(EncodeError::SinkFailed)
+        );
+    }
+
+    #[test]
+    fn sink_cap_refuses_an_object_before_emitting_its_bytes() {
+        let data = b"the streaming sink must not receive an over-cap object";
+        let object_len =
+            header_len(data.len() as u64) + compress_to_vec_zlib(data, PACK_ZLIB_LEVEL).len();
+        let limits = EncodeLimits {
+            max_pack_bytes: 12 + object_len - 1,
+            ..EncodeLimits::default()
+        };
+        let emitted = core::cell::Cell::new(0usize);
+        let mut sink = |bytes: &[u8]| {
+            emitted.set(emitted.get() + bytes.len());
+            Ok(())
+        };
+        let mut writer = PackWriter::new_sink(1, limits, &mut sink).expect("header fits");
+        assert_eq!(
+            writer.object(Kind::Blob, data),
+            Err(EncodeError::PackTooLarge)
+        );
+        assert_eq!(writer.pack_len(), 12);
+        assert_eq!(emitted.get(), 12, "only the pack header was emitted");
+        assert_eq!(writer.finish(), Err(EncodeError::CountMismatch));
+        assert_eq!(emitted.get(), 12, "no over-cap trailer was emitted");
+    }
+
+    #[test]
+    fn sink_cap_boundary_is_exact() {
+        let data = b"the sink trailer is part of the exact pack-size boundary";
+        let object_len =
+            header_len(data.len() as u64) + compress_to_vec_zlib(data, PACK_ZLIB_LEVEL).len();
+        let exact_cap = 12 + object_len + 20;
+        for (cap, expected) in [
+            (exact_cap, Ok(exact_cap)),
+            (exact_cap - 1, Err(EncodeError::PackTooLarge)),
+        ] {
+            let limits = EncodeLimits {
+                max_pack_bytes: cap,
+                ..EncodeLimits::default()
+            };
+            let mut streamed = Vec::new();
+            let mut sink = |bytes: &[u8]| {
+                streamed.extend_from_slice(bytes);
+                Ok(())
+            };
+            let mut writer = PackWriter::new_sink(1, limits, &mut sink).expect("header fits");
+            writer.object(Kind::Blob, data).expect("object fits");
+            assert_eq!(writer.finish(), expected);
+            if expected.is_ok() {
+                assert_eq!(streamed.len(), exact_cap);
+                assert_eq!(decode(&streamed).expect("exact-cap pack decodes").len(), 1);
+            } else {
+                assert_eq!(streamed.len(), exact_cap - 20);
+            }
+        }
+    }
+
+    #[test]
+    fn vec_allocation_failures_are_errors_at_every_append_phase() {
+        for successful_reserves in 0..3 {
+            FAIL_RESERVE_AFTER.with(|remaining| remaining.set(Some(successful_reserves)));
+            let mut out = Vec::new();
+            assert_eq!(
+                PackWriter::new(&mut out, 0, EncodeLimits::default()).err(),
+                Some(EncodeError::AllocationFailed),
+                "pack-header reserve {successful_reserves} did not fail cleanly"
+            );
+        }
+
+        for successful_reserves in 0..2 {
+            let mut out = Vec::new();
+            let mut writer = PackWriter::new(&mut out, 1, EncodeLimits::default())
+                .expect("pack header reserves before fault injection");
+            FAIL_RESERVE_AFTER.with(|remaining| remaining.set(Some(successful_reserves)));
+            assert_eq!(
+                writer.object(Kind::Blob, b"payload"),
+                Err(EncodeError::AllocationFailed),
+                "object reserve {successful_reserves} did not fail cleanly"
+            );
+        }
+
+        let mut out = Vec::new();
+        let mut writer = PackWriter::new(&mut out, 1, EncodeLimits::default())
+            .expect("pack header reserves before fault injection");
+        writer.object(Kind::Blob, b"payload").expect("object fits");
+        FAIL_RESERVE_AFTER.with(|remaining| remaining.set(Some(0)));
+        assert_eq!(writer.finish(), Err(EncodeError::AllocationFailed));
+        FAIL_RESERVE_AFTER.with(|remaining| remaining.set(None));
+    }
+
+    #[test]
     fn writer_refuses_more_objects_than_declared() {
         let mut out = Vec::new();
         let mut writer = PackWriter::new(&mut out, 1, EncodeLimits::default()).expect("starts");
@@ -676,9 +927,9 @@ mod tests {
     #[test]
     fn header_len_matches_the_written_varint() {
         for size in [0u64, 15, 16, 2047, 2048, 1 << 40] {
-            let mut out = Vec::new();
-            push_header(&mut out, 3, size);
-            assert_eq!(out.len(), header_len(size), "size {size}");
+            let mut out = [0u8; 10];
+            let written = encode_header(&mut out, 3, size);
+            assert_eq!(written.len(), header_len(size), "size {size}");
         }
     }
 }
