@@ -117,9 +117,30 @@ host gate, the allocator fit and the ring-3 event service is **unproven**. The
 `std` rebuild itself, the demand-model probe script, the exact LLVM stack
 frames and real hardware are likewise unverified.
 
-## Operator evidence (current tree, at `3f8da09`)
+## Operator evidence (the nine-lane matrix at `3f8da09`; the UAL-6 lane at `f60d9b4`)
 
-**All nine lanes are GREEN, 0 leftover containers.** The install lane — which
+**UAL-6's runtime proof — GREEN (operator, at `f60d9b4`).** The slice's
+QEMU lane had never been run; it is now. In an isolated clone of the
+committed tree (`…/T/opencode/lane-ual6`, `CARGO_TARGET_DIR` outside the
+repository, `<clone>/target` symlinked to it):
+
+```
+smoke| USER_NET_OK polls=0
+smoke| USER_EVENT_WAITING
+smoke-user: marker action sendkey a
+smoke| USER_EVENT_OK
+smoke-user: PASS — kernel reached … USER_EVENT_WAITING + USER_EVENT_OK + …
+EXIT=0
+```
+
+`cargo xtask smoke-user` **exit 0**, the full chain including the two new
+markers, **zero** `FATAL:`/`PANIC:` lines, **no leftover container**. The
+**mid-marker** action really did drive the QEMU monitor's `sendkey a`
+between `USER_EVENT_WAITING` and `USER_EVENT_OK`, so the ring-3 wait, the
+16-byte record and the kernel's encoder are proven **in the guest**. Log:
+`…/T/opencode/lane-logs-ual6/smoke-user.log`.
+
+**The nine-lane matrix, all GREEN, 0 leftover containers.** The install lane — which
 had failed **three times, identically** — now passes its **full** chain.
 
 | Lane | Result | Time |
