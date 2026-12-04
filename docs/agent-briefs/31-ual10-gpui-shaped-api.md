@@ -928,7 +928,11 @@ different surfaces.
 
 `xtask` gains **two dev-dependencies** — `font8x8 = { version = "0.3.1",
 default-features = false, features = ["unicode"] }` and `user-gpui = { path
-= "../gpui" }` — and a new test module that compares
+= "../user/gpui" }` — and a new test module that compares
+
+> **Factual path correction during G1:** this path is resolved from `xtask/`,
+> so it must be `../user/gpui`. The earlier `../gpui` did not resolve. (G2's
+> `user/net` dependency remains `../gpui`, correct relative to `user/net/`.)
 `user_gpui::font::ASCII_8X8` **byte-for-byte, at the Rust level**, against
 **both** tables:
 

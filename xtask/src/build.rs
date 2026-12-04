@@ -25,6 +25,7 @@ const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
     ("git", Some("user-git")),
     ("desktop", Some("user-desktop")),
     ("stdhello", Some("user-stdhello")),
+    ("gpui", None),
 ];
 
 /// Pre-existing formatting drift that H2 may not repair because `user/**` is

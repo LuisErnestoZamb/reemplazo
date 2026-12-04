@@ -46,6 +46,7 @@ mod desktop;
 mod disk;
 mod exit_guard;
 mod git;
+mod gpui_font_guard;
 mod log;
 mod mocks;
 mod production;

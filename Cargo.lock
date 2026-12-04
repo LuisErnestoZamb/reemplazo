@@ -1542,6 +1542,13 @@ name = "usbwire"
 version = "0.1.0"
 
 [[package]]
+name = "user-gpui"
+version = "0.1.0"
+dependencies = [
+ "userlib",
+]
+
+[[package]]
 name = "user-hello"
 version = "0.1.0"
 
@@ -1598,11 +1605,13 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "fat",
+ "font8x8",
  "git-pack",
  "git-pktline",
  "git-store",
  "gptwire",
  "ssh-wire",
+ "user-gpui",
 ]
 
 [[package]]
