@@ -1384,6 +1384,15 @@ fn surface_layout_accepts_a_consistent_mapped_surface() {
             height: 34,
         })
     );
+    // A pixel length that is an exact multiple of PAGE_SIZE must still round to
+    // one page — the rounding clause is what makes that true.
+    assert_eq!(
+        checked_surface_info(32, 32, 4096, 1, true),
+        Ok(SurfaceInfo {
+            width: 32,
+            height: 32
+        })
+    );
 }
 
 #[test]
