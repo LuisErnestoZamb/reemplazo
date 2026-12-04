@@ -1496,12 +1496,28 @@ matching `wmtest::assert_pixels`'s `u32` expectation
 errno is preserved verbatim*. No errno is ever collapsed into another
 (B2's cross-review F3 list flagged exactly that shape).
 
+> **The two "destroyed" rows depend on a substrate amendment — D-27.**
+> `gfx_surface_create` (**33**) publishes the registry slot **before** the
+> surface is mapped (`kernel/src/userland/gfx_surface.rs:296-316`), and
+> `gfx_surface_unmap` (**36**) used to refuse a slot that was not mapped
+> (`:548-550`) — so a surface that was created and **never** mapped could not
+> be released at all (only its owner's death freed it). The GPUI toolkit
+> needs exactly that release: the map-refusal row below has no other way out
+> (a surface whose map failed can never be mapped afterwards, so B3's
+> map-as-cleanup workaround is unavailable). **D-27** decides that
+> `gfx_surface_unmap` releases the surface **whether or not it was mapped**:
+> the not-mapped branch **retires** the slot and returns **0**. A **stale**
+> handle still returns **`EINVAL`** and a foreign one **`EPERM`**; the mapped
+> path is untouched; 36's errno set is unchanged. The amendment's
+> execution brief is **`docs/agent-briefs/39-gfx-surface-release-before-map.md`**
+> and it lands **before** G1, as its own commit.
+
 | Call | Condition | Result | State after |
 |---|---|---|---|
 | `Window::open` | the client is smaller than 76 × 34 (**zero or negative extents included** — `Pixels` is signed), larger than 1280 × 800, or the byte length overflows | `Err(BadGeometry)` | **no syscall is issued** (this row is host-testable — the pre-validation is pure) |
 | `Window::open` | the title is longer than 24 bytes or is not printable ASCII (`0x20..=0x7E`) | `Err(BadTitle)` | **no syscall is issued** |
 | `Window::open` | `gfx_surface_create` refuses (`EINVAL` / `ENOMEM` / `EPERM`) | `Err(Refused(errno))` | unchanged; no surface exists |
-| `Window::open` | `gfx_surface_map` refuses | `Err(Refused(errno))` | the surface is **unmapped and destroyed** |
+| `Window::open` | `gfx_surface_map` refuses | `Err(Refused(errno))` | the surface is **unmapped and destroyed** — the cleanup calls `gfx_surface_unmap`, which retires a never-mapped surface (**D-27**) |
 | `Window::open` | `gfx_window_create` refuses (bad geometry, the frame does not fit, the frame intersects the console band, the title does not fit the bar, no free slot) | `Err(Refused(errno))` | the surface is **unmapped and destroyed**; **no window exists** |
 | `Canvas::*` | a rectangle leaves the canvas on any side | the rectangle is **clipped** | nothing is written outside the canvas; no panic |
 | `Canvas::draw_text` | a non-ASCII or control byte | the byte renders as `?` | no out-of-bounds glyph lookup |
