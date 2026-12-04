@@ -36,17 +36,17 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 const PAGE_SIZE: usize = 4096;
 const TOKEN: &[u8] = b"gpui-std-future ";
 
-/// The kernel's documented per-mapping cap (`mmpolicy::MAX_MAPPING_BYTES`):
-/// `MAX_PAGES_PER_MAPPING` (64) pages of `PAGE_SIZE` bytes. The kernel
-/// checks the **requested** length against that cap *before* rounding it
-/// up to a page multiple, so one byte over the cap is `EINVAL` — never
+/// The kernel's per-mapping cap comes directly from the policy crate, so this
+/// hostile probe cannot drift when `MAX_PAGES_PER_MAPPING` changes. The kernel
+/// checks the **requested** length against `MAX_MAPPING_BYTES` *before* rounding
+/// it up to a page multiple, so one byte over the cap is `EINVAL` — never
 /// `ENOMEM`.
 ///
 /// The errno values themselves come from `userlib` (`EINVAL = -1`,
 /// `EFAULT = -2`), which mirrors `kernel/src/userland/syscall.rs`; the
 /// kernel asserts at compile time that the pure policy crate
 /// (`mmpolicy::Errno`) produces exactly the same numbers.
-const MAX_MAPPING_BYTES: usize = 64 * PAGE_SIZE;
+const MAX_MAPPING_BYTES: usize = mmpolicy::MAX_MAPPING_BYTES as usize;
 
 /// A page-aligned address that can never name a live mapping: it is far
 /// below the user region (`USER_BASE = 0x0000_0080_0000_0000`) and outside

@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "mmpolicy"
+version = "0.1.0"
+
+[[package]]
 name = "user-stdhello"
 version = "0.1.0"
 dependencies = [
+ "mmpolicy",
  "userlib",
 ]
 

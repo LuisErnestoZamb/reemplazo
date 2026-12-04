@@ -10,6 +10,7 @@ publish = false
 [workspace]
 
 [dependencies]
+mmpolicy = { path = "../../mmpolicy" }
 userlib = { path = "../../userlib" }
 
 [profile.release]
