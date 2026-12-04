@@ -1,9 +1,18 @@
 # Stage D — the real `std` runtime (S1 … S4)
 
-**Status:** not started. S0 shipped (`c794430`): a reproducible patched
-`rust-src` substrate, the `singlethread` probe resolved, the diagnostics
-11 → 4 with no new diagnostic. S0's review fixes are stage A2 (the scripts'
-N1/N2 landed in `18bbaf9`; the GLM re-review landed **PASS**).
+**Status:** **D2, D3 and D3b landed and verified; D1 is in flight; D4 is
+next.** S0 shipped (`c794430`): a reproducible patched `rust-src` substrate,
+the `singlethread` probe resolved, the diagnostics 11 → 4 with no new
+diagnostic. S0's review fixes are stage A2 (the scripts' N1/N2 landed in
+`18bbaf9`; the GLM re-review landed **PASS**). D2 (`60c175b`, GLM **PASS**),
+D3 (`998249c`, GLM **PASS**) and D3b (`7a5628d` + `f117668`, GLM **PASS**)
+took the diagnostic count **4 → 1 → 2 → 0** and the build now **exits 0**.
+**D1** (the page-cap raise) is in flight — see
+`26-std-d1-page-cap-raise.md` — and **D4** (the mapping-backed
+`GlobalAlloc`) is gated on it; D4's packet is
+`28-std-d4-mapping-allocator.md`, cross-reviewed twice with both original F2s
+closed. The per-sub-stage state is tracked in
+`docs/agent-briefs/00-current-state.md`.
 
 **The proposed syscall numbers are settled by decision D-15**
 (`docs/agent-briefs/91-decisions-ledger.md`), which publishes **one** reserved
