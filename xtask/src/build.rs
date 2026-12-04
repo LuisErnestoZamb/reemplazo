@@ -1,9 +1,139 @@
 use super::*;
 
+/// Rustflags for every ring-3 cargo invocation. The first three flags mirror
+/// `.cargo/config.toml`'s effective target rustflags (the environment variable
+/// replaces, rather than extends, that config); `code-model=large` is scoped to
+/// ring 3 because its ELFs are linked at USER_BASE = 0x8000_0000_0000.
+const RING3_RUSTFLAGS: &str = concat!(
+    "-C target-cpu=x86-64 ",
+    "-C relocation-model=static ",
+    "--cfg curve25519_dalek_backend=\"serial\" ",
+    "-C code-model=large"
+);
+
+/// Standalone ring-3 workspaces compiled by the host gate, as
+/// `(directory, binary)`. `user/hello` is already covered by the root
+/// workspace's cross-clippy pass; `user/stdpal` has its own nightly/sysroot
+/// toolchain contract. The host test at the end of this file pins both
+/// exclusions against the actual `user/` directory.
+const RING3_GATE_CRATES: &[(&str, &str)] = &[
+    ("shell", "user-shell"),
+    ("edit", "user-edit"),
+    ("logger", "user-logger"),
+    ("net", "user-net"),
+    ("git", "user-git"),
+    ("desktop", "user-desktop"),
+    ("stdhello", "user-stdhello"),
+];
+
+/// Pre-existing formatting drift that H2 may not repair because `user/**` is
+/// outside its file scope. This is formatting-only: `user/git` remains in
+/// [`RING3_GATE_CRATES`] and is compiled by every host check.
+const RING3_FMT_EXCLUSIONS: &[(&str, &str)] = &[(
+    "git",
+    "pre-existing rustfmt drift; user/** is outside H2's editable scope",
+)];
+
+fn ring3_elf_path(target_dir: &Path, binary: &str) -> PathBuf {
+    target_dir.join("x86_64-unknown-none/release").join(binary)
+}
+
+/// Build one ring-3 crate and return the artifact that cargo actually produced.
+/// `target_dir` is explicit because `user/hello` belongs to the root workspace
+/// while every standalone crate must use its own crate-local target directory.
+fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) -> Option<PathBuf> {
+    let manifest = root.join("user").join(crate_dir).join("Cargo.toml");
+    if !manifest.is_file() {
+        eprintln!(
+            "xtask ring-3 crate user/{crate_dir}: missing manifest {}",
+            manifest.display()
+        );
+        return None;
+    }
+    let status = Command::new("cargo")
+        .args(["build", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--release", "--target", "x86_64-unknown-none"])
+        .env("RUSTFLAGS", RING3_RUSTFLAGS)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .current_dir(root)
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!("xtask ring-3 crate user/{crate_dir}: cargo build failed with {status}");
+            return None;
+        }
+        Err(error) => {
+            eprintln!("xtask ring-3 crate user/{crate_dir}: cannot run cargo: {error}");
+            return None;
+        }
+    }
+    let elf = ring3_elf_path(target_dir, binary);
+    if !elf.is_file() {
+        eprintln!(
+            "xtask ring-3 crate user/{crate_dir}: cargo succeeded but no ELF exists at {}",
+            elf.display()
+        );
+        return None;
+    }
+    println!(
+        "xtask ring-3 crate user/{crate_dir}: built {}",
+        elf.display()
+    );
+    Some(elf)
+}
+
+fn check_ring3_format(root: &Path) -> bool {
+    for &(crate_dir, _) in RING3_GATE_CRATES {
+        if let Some((_, reason)) = RING3_FMT_EXCLUSIONS
+            .iter()
+            .find(|(excluded, _)| *excluded == crate_dir)
+        {
+            println!("xtask check: ring-3 crate user/{crate_dir}: fmt excluded: {reason}");
+            continue;
+        }
+        let directory = root.join("user").join(crate_dir);
+        match Command::new("cargo")
+            .args(["fmt", "--check"])
+            .current_dir(&directory)
+            .status()
+        {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                eprintln!(
+                    "xtask check: ring-3 crate user/{crate_dir}: cargo fmt --check failed with {status}"
+                );
+                return false;
+            }
+            Err(error) => {
+                eprintln!(
+                    "xtask check: ring-3 crate user/{crate_dir}: cannot run cargo fmt in {}: {error}",
+                    directory.display()
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_ring3_builds(root: &Path) -> bool {
+    for &(crate_dir, binary) in RING3_GATE_CRATES {
+        let target_dir = root.join("user").join(crate_dir).join("target");
+        if build_ring3(root, crate_dir, binary, &target_dir).is_none() {
+            eprintln!("xtask check: ring-3 crate user/{crate_dir}: build failed");
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn check(root: &Path) -> bool {
     // Host crates (xtask, mbi, net, …) and kernel are linted separately: the
     // kernel is no_std and only valid for x86_64-unknown-none, never host.
     sh(root, "cargo", &["fmt", "--all", "--check"])
+        && check_ring3_format(root)
         && sh(
             root,
             "cargo",
@@ -120,6 +250,7 @@ pub(crate) fn check(root: &Path) -> bool {
                 "git-store",
             ],
         )
+        && check_ring3_builds(root)
         && build_kernel(root)
 }
 
@@ -144,39 +275,12 @@ pub(crate) fn build_kernel(root: &Path) -> bool {
 /// config; this command deliberately does not touch the existing
 /// `iso()`/`smoke*` paths, so their ISOs stay byte-identical.
 pub(crate) fn build_user(root: &Path) -> bool {
-    // The user ELF is linked at USER_BASE = 0x8000_0000_0000 (512 GiB),
-    // outside the small code model's signed-32-bit absolute relocation
-    // range. `code-model=large` is scoped to THIS cargo invocation via
-    // RUSTFLAGS — setting it in the global .cargo/config.toml changed the
-    // kernel's codegen (2.4 -> 3.6 MiB) and broke boot. Keep the two
-    // targets strictly separate.
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "-p",
-            "user-hello",
-            "--release",
-            "--target",
-            "x86_64-unknown-none",
-        ])
-        .env(
-            "RUSTFLAGS",
-            "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
-        )
-        .current_dir(root)
-        .status();
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            eprintln!("xtask user: cargo build failed with {s}");
-            return false;
-        }
-        Err(e) => {
-            eprintln!("xtask user: cannot run cargo: {e}");
-            return false;
-        }
-    }
-    let elf = root.join("target/x86_64-unknown-none/release/user-hello");
+    // The root member deliberately keeps the root target directory. The shared
+    // invocation owns the large code model: setting it globally changed the
+    // kernel's codegen (2.4 -> 3.6 MiB) and broke boot.
+    let Some(elf) = build_ring3(root, "hello", "user-hello", &root.join("target")) else {
+        return false;
+    };
     let boot = root.join("target/iso-root/boot");
     if let Err(e) = std::fs::create_dir_all(&boot) {
         eprintln!("xtask user: cannot create {}: {e}", boot.display());
@@ -195,88 +299,27 @@ pub(crate) fn build_user(root: &Path) -> bool {
     true
 }
 
-/// Hito 5: cross-compile `user-net` (its own tiny workspace, so the root
-/// member list stays owned by the integrator) and leave the ELF at
-/// `target/x86_64-unknown-none/release/user-net`. `stage_net_module`
-/// then copies it into the ISO under the multiboot module name `hello`,
-/// which is the one name the kernel's U1 loader captures today. This ELF
-/// carries the hito-3 console preamble and the hito-4 FS/editor proofs as
-/// well as the new network proof, so the existing
+/// Hito 5: cross-compile `user-net` in its own tiny workspace and target
+/// directory. `stage_net_module` copies the returned ELF into the ISO under
+/// the multiboot module name `hello`, the one name the kernel's U1 loader
+/// captures today. This ELF carries the hito-3 console preamble and the
+/// hito-4 FS/editor proofs as well as the network proof, so the existing
 /// `USER_CONSOLE_OK`/`USER_SHELL_OK`/`USER_FS_OK`/`USER_EDITOR_OK` markers
-/// keep working. Same `code-model=large` scoping rule as `build_user` —
-/// never set it globally.
-fn build_user_net(root: &Path) -> bool {
-    let manifest = root.join("user/net/Cargo.toml");
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "--manifest-path",
-            &manifest.to_string_lossy(),
-            "--release",
-            "--target",
-            "x86_64-unknown-none",
-        ])
-        .env(
-            "RUSTFLAGS",
-            "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
-        )
-        .env("CARGO_TARGET_DIR", root.join("target"))
-        .current_dir(root)
-        .status();
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            eprintln!("xtask user-net: cargo build failed with {s}");
-            return false;
-        }
-        Err(e) => {
-            eprintln!("xtask user-net: cannot run cargo: {e}");
-            return false;
-        }
-    }
-    let elf = root.join("target/x86_64-unknown-none/release/user-net");
-    if !elf.is_file() {
-        eprintln!("xtask user-net: no ELF at {}", elf.display());
-        return false;
-    }
-    println!("xtask user-net: built {}", elf.display());
-    true
+/// keep working.
+fn build_user_net(root: &Path) -> Option<PathBuf> {
+    build_ring3(root, "net", "user-net", &root.join("user/net/target"))
 }
 
 /// Build the committed four-tab desktop in its own workspace. Its target dir
 /// is deliberately crate-local (the demo staging rule), and its ELF is
 /// validated before it can become a boot module.
 fn build_user_desktop(root: &Path) -> Option<PathBuf> {
-    let manifest = root.join("user/desktop/Cargo.toml");
-    let target_dir = root.join("user/desktop/target");
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "--manifest-path",
-            &manifest.to_string_lossy(),
-            "--release",
-            "--target",
-            "x86_64-unknown-none",
-        ])
-        .env(
-            "RUSTFLAGS",
-            "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
-        )
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .current_dir(root)
-        .status();
-    match status {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("xtask desktop: cargo build failed with {status}");
-            return None;
-        }
-        Err(e) => {
-            eprintln!("xtask desktop: cannot run cargo: {e}");
-            return None;
-        }
-    }
-    let elf = target_dir.join("x86_64-unknown-none/release/user-desktop");
+    let elf = build_ring3(
+        root,
+        "desktop",
+        "user-desktop",
+        &root.join("user/desktop/target"),
+    )?;
     let bytes = match std::fs::read(&elf) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -304,36 +347,7 @@ fn build_user_desktop(root: &Path) -> Option<PathBuf> {
 /// seeded-static contract: exactly one writable, fully file-backed PT_LOAD
 /// and no non-empty NOBITS/.bss section for the U1 loader to trip over.
 fn build_user_git(root: &Path) -> Option<PathBuf> {
-    let manifest = root.join("user/git/Cargo.toml");
-    let target_dir = root.join("user/git/target");
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "--manifest-path",
-            &manifest.to_string_lossy(),
-            "--release",
-            "--target",
-            "x86_64-unknown-none",
-        ])
-        .env(
-            "RUSTFLAGS",
-            "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
-        )
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .current_dir(root)
-        .status();
-    match status {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("xtask user-git: cargo build failed with {status}");
-            return None;
-        }
-        Err(e) => {
-            eprintln!("xtask user-git: cannot run cargo: {e}");
-            return None;
-        }
-    }
-    let elf = target_dir.join("x86_64-unknown-none/release/user-git");
+    let elf = build_ring3(root, "git", "user-git", &root.join("user/git/target"))?;
     let bytes = match std::fs::read(&elf) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -371,36 +385,12 @@ fn build_user_git(root: &Path) -> Option<PathBuf> {
 /// That is the same shape the kernel's loader (`kernel/src/userland/elf.rs`)
 /// accepts, so no kernel change is needed to boot it.
 fn build_user_stdhello(root: &Path) -> Option<PathBuf> {
-    let manifest = root.join("user/stdhello/Cargo.toml");
-    let target_dir = root.join("user/stdhello/target");
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "--manifest-path",
-            &manifest.to_string_lossy(),
-            "--release",
-            "--target",
-            "x86_64-unknown-none",
-        ])
-        .env(
-            "RUSTFLAGS",
-            "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
-        )
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .current_dir(root)
-        .status();
-    match status {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("xtask stdhello: cargo build failed with {status}");
-            return None;
-        }
-        Err(e) => {
-            eprintln!("xtask stdhello: cannot run cargo: {e}");
-            return None;
-        }
-    }
-    let elf = target_dir.join("x86_64-unknown-none/release/user-stdhello");
+    let elf = build_ring3(
+        root,
+        "stdhello",
+        "user-stdhello",
+        &root.join("user/stdhello/target"),
+    )?;
     let bytes = match std::fs::read(&elf) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -426,7 +416,7 @@ fn build_user_stdhello(root: &Path) -> Option<PathBuf> {
 /// Where the ALLOC_P0 ELF is built. The lane's ISA scan reads this exact
 /// file, so the scanned bytes are the bytes that get staged.
 pub(crate) fn stdhello_elf_path(root: &Path) -> PathBuf {
-    root.join("user/stdhello/target/x86_64-unknown-none/release/user-stdhello")
+    ring3_elf_path(&root.join("user/stdhello/target"), "user-stdhello")
 }
 
 /// Hito 5 counterpart of [`stage_hello_module`]: stage the `user-net` ELF
@@ -434,13 +424,12 @@ pub(crate) fn stdhello_elf_path(root: &Path) -> PathBuf {
 /// Reuses the existing capture path in `kernel/src/userland/module.rs`, so
 /// no kernel loader change is needed to run the network process. The
 /// module carries U3/U4 proofs too because U1 still has one capture slot.
-fn stage_net_module(root: &Path, iso_root: &Path, cfg_path: &Path) {
-    let relative = root.join("target/x86_64-unknown-none/release/user-net");
-    let bytes = match std::fs::read(&relative) {
+fn stage_net_module(elf: &Path, iso_root: &Path, cfg_path: &Path) -> bool {
+    let bytes = match std::fs::read(elf) {
         Ok(bytes) => bytes,
         Err(e) => {
-            eprintln!("xtask user-net: cannot read {}: {e}", relative.display());
-            return;
+            eprintln!("xtask user-net: cannot read {}: {e}", elf.display());
+            return false;
         }
     };
     if bytes.len() as u64 > HELLO_MODULE_CAP {
@@ -448,30 +437,36 @@ fn stage_net_module(root: &Path, iso_root: &Path, cfg_path: &Path) {
             "xtask user-net: ELF is {} B, above the {HELLO_MODULE_CAP} B module cap",
             bytes.len()
         );
-        return;
+        return false;
     }
     if let Err(e) = std::fs::write(iso_root.join("boot/hello.elf"), bytes) {
         eprintln!("xtask user-net: cannot write boot/hello.elf: {e}");
-        return;
+        return false;
     }
     let cfg = match std::fs::read_to_string(cfg_path) {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("xtask user-edit: cannot read {}: {e}", cfg_path.display());
-            return;
+            eprintln!("xtask user-net: cannot read {}: {e}", cfg_path.display());
+            return false;
         }
     };
     if cfg.contains("module2 /boot/hello.elf hello") {
-        return;
+        return true;
     }
     let cfg = cfg.replacen(
         "    boot\n",
         "    module2 /boot/hello.elf hello\n    boot\n",
         1,
     );
+    if !cfg.contains("module2 /boot/hello.elf hello") {
+        eprintln!("xtask user-net: base grub.cfg has no boot insertion point");
+        return false;
+    }
     if let Err(e) = std::fs::write(cfg_path, cfg) {
         eprintln!("xtask user-net: cannot write {}: {e}", cfg_path.display());
+        return false;
     }
+    true
 }
 
 /// The early config embedded **inside `core.img`** (`grub-mkimage -c`)
@@ -569,28 +564,24 @@ pub(crate) fn iso_stdhello(root: &Path) -> bool {
 /// (`kernel/src/userland/module.rs::HELLO_MODULE_CAP`). Keep both in sync.
 const HELLO_MODULE_CAP: u64 = 4 * 1024 * 1024;
 
-/// Where the userland agent's build puts the first user ELF. The first hit
-/// wins; `target/iso-root/hello.elf` lets a caller pre-stage the binary
-/// without owning `user/hello/`.
+/// Pre-staged fallbacks for the integrator's legacy `hello` path. The real
+/// cargo artifact is deliberately absent: its path comes from [`build_ring3`]
+/// instead of being recomputed here.
 // Retained for `xtask user` / the integrator: hito 3's smoke-user stages
 // the shell instead, but the U1 hello path is still a supported build.
 #[allow(dead_code)]
 const HELLO_SOURCES: &[&str] = &[
-    // The real cargo artifact (built by `xtask user` / `iso_inner`).
-    "target/x86_64-unknown-none/release/user-hello",
-    "user/hello/target/x86_64-unknown-none/release/hello",
-    "user/hello/target/x86_64-unknown-none/release/hello.elf",
     "user/hello/hello.elf",
     "target/iso-root/boot/hello.elf",
     "target/iso-root/hello.elf",
 ];
 
-/// First existing path for the userland `hello` build, if any.
+/// First existing path for the userland `hello` build, preferring the artifact
+/// returned by the shared builder over the legacy pre-staged fallbacks.
 #[allow(dead_code)]
-fn hello_source(root: &Path) -> Option<std::path::PathBuf> {
-    HELLO_SOURCES
-        .iter()
-        .map(|src| root.join(src))
+fn hello_source(root: &Path, built: &Path) -> Option<std::path::PathBuf> {
+    std::iter::once(built.to_path_buf())
+        .chain(HELLO_SOURCES.iter().map(|src| root.join(src)))
         .find(|path| path.is_file())
 }
 
@@ -599,8 +590,8 @@ fn hello_source(root: &Path) -> Option<std::path::PathBuf> {
 /// kernel before its frame allocator exists). Missing binary → silent
 /// no-op; present but too large → loud ISO-build failure.
 #[allow(dead_code)]
-fn stage_hello_module(root: &Path, iso_root: &Path, cfg_path: &Path) {
-    let Some(relative) = hello_source(root) else {
+fn stage_hello_module(root: &Path, built: &Path, iso_root: &Path, cfg_path: &Path) {
+    let Some(relative) = hello_source(root, built) else {
         eprintln!("xtask: no user hello ELF found; skipping ELF_OK module");
         return;
     };
@@ -681,9 +672,14 @@ fn iso_inner_ex(
     // existing `hello` module name (the U1 loader's one capture slot). Its
     // ELF also carries the hito-3 console and hito-4 FS/editor proofs, so
     // every earlier marker group stays in the chain.
-    if user_mode && !build_user_net(root) {
-        return false;
-    }
+    let net_elf = if user_mode {
+        match build_user_net(root) {
+            Some(elf) => Some(elf),
+            None => return false,
+        }
+    } else {
+        None
+    };
     let desktop_elf = if desktop {
         match build_user_desktop(root) {
             Some(elf) => Some(elf),
@@ -783,8 +779,10 @@ fn iso_inner_ex(
     // a silent no-op, so diskless/installed-system boots keep their marker
     // chains. With the ELF present the kernel's ELF_OK proof runs after
     // SHELL_OK (the module is captured before `memory::init`).
-    if user_mode {
-        stage_net_module(root, &iso_root, &boot_dir.join("grub.cfg"));
+    if let Some(elf) = net_elf
+        && !stage_net_module(&elf, &iso_root, &boot_dir.join("grub.cfg"))
+    {
+        return false;
     }
     if let Some(elf) = git_elf {
         if let Err(e) = std::fs::copy(&elf, iso_root.join("boot/hello.elf")) {
@@ -898,29 +896,11 @@ fn iso_inner_ex(
             } else {
                 ("edit", "user-edit")
             };
-            let manifest = root.join(format!("user/{crate_dir}/Cargo.toml"));
             let target_dir = root.join(format!("user/{crate_dir}/target"));
-            let status = Command::new("cargo")
-                .args([
-                    "build",
-                    "--manifest-path",
-                    &manifest.to_string_lossy(),
-                    "--release",
-                    "--target",
-                    "x86_64-unknown-none",
-                ])
-                .env(
-                    "RUSTFLAGS",
-                    "-C target-cpu=x86-64 -C relocation-model=static -C code-model=large",
-                )
-                .env("CARGO_TARGET_DIR", &target_dir)
-                .current_dir(root)
-                .status();
-            if !matches!(status, Ok(s) if s.success()) {
+            let Some(elf) = build_ring3(root, crate_dir, binary, &target_dir) else {
                 eprintln!("demo: cannot build user-{crate_dir}");
                 return false;
-            }
-            let elf = target_dir.join("x86_64-unknown-none/release").join(binary);
+            };
             match std::fs::read(&elf) {
                 Ok(bytes) => {
                     let _ = std::fs::write(iso_root.join("boot/hello.elf"), bytes);
@@ -1031,4 +1011,196 @@ fn iso_inner_ex(
             "/work",
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    const BUILD_EXCLUSIONS: &[(&str, &str)] = &[
+        (
+            "hello",
+            "root workspace member; already covered by the user-hello cross-clippy pass",
+        ),
+        (
+            "stdpal",
+            "separate pinned-nightly and patched-sysroot toolchain contract",
+        ),
+    ];
+
+    #[test]
+    fn ring3_gate_list_matches_the_tree_and_pins_every_exclusion() {
+        let root = crate::repo_root();
+        let entries = std::fs::read_dir(root.join("user"))
+            .expect("ring-3 gate must be able to enumerate user/");
+        let mut discovered = BTreeSet::new();
+        for entry in entries {
+            let entry = entry.expect("ring-3 gate must be able to read a user/ entry");
+            let manifest = entry.path().join("Cargo.toml");
+            if manifest.is_file() {
+                discovered.insert(
+                    entry
+                        .file_name()
+                        .into_string()
+                        .expect("ring-3 crate directory names must be UTF-8"),
+                );
+            }
+        }
+        assert!(!discovered.is_empty(), "no ring-3 crates discovered");
+
+        let excluded: BTreeSet<&str> = BUILD_EXCLUSIONS
+            .iter()
+            .map(|(name, reason)| {
+                assert!(!reason.is_empty(), "{name} needs an exclusion reason");
+                *name
+            })
+            .collect();
+        assert_eq!(
+            excluded,
+            BTreeSet::from(["hello", "stdpal"]),
+            "the deliberate ring-3 build exclusions changed"
+        );
+        let covered: BTreeSet<&str> = RING3_GATE_CRATES.iter().map(|(name, _)| *name).collect();
+        assert!(
+            covered.is_disjoint(&excluded),
+            "a crate cannot be both built and excluded: covered={covered:?} excluded={excluded:?}"
+        );
+        let expected: BTreeSet<&str> = discovered
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !excluded.contains(name))
+            .collect();
+        assert_eq!(
+            covered, expected,
+            "ring-3 host-gate list drifted; every user/* crate must be built or explicitly excluded"
+        );
+
+        let fmt_excluded: BTreeSet<&str> = RING3_FMT_EXCLUSIONS
+            .iter()
+            .map(|(name, reason)| {
+                assert!(!reason.is_empty(), "{name} needs a fmt exclusion reason");
+                *name
+            })
+            .collect();
+        assert_eq!(
+            fmt_excluded,
+            BTreeSet::from(["git"]),
+            "the pre-existing user/git formatting drift is the only fmt exclusion"
+        );
+        assert!(
+            fmt_excluded.is_subset(&covered),
+            "a formatting exclusion must not exclude the crate from compilation"
+        );
+    }
+
+    /// Extract ordinary and literal TOML strings while ignoring comments. This
+    /// is deliberately small, but every malformed string or unsupported escape
+    /// is an error: a config the guard cannot read must never be skipped.
+    fn quoted_strings(text: &str) -> Result<Vec<String>, String> {
+        let mut strings = Vec::new();
+        let mut chars = text.chars().peekable();
+        let mut comment = false;
+        while let Some(ch) = chars.next() {
+            if comment {
+                if ch == '\n' {
+                    comment = false;
+                }
+                continue;
+            }
+            match ch {
+                '#' => comment = true,
+                quote @ ('"' | '\'') => {
+                    let mut value = String::new();
+                    loop {
+                        match chars.next() {
+                            Some(ch) if ch == quote => break,
+                            Some('\\') if quote == '"' => match chars.next() {
+                                Some('"') => value.push('"'),
+                                Some('\\') => value.push('\\'),
+                                Some('n') => value.push('\n'),
+                                Some('r') => value.push('\r'),
+                                Some('t') => value.push('\t'),
+                                Some(other) => {
+                                    return Err(format!("unsupported TOML escape \\{other}"));
+                                }
+                                None => return Err("unterminated TOML escape".into()),
+                            },
+                            Some(ch) => value.push(ch),
+                            None => return Err("unterminated TOML string".into()),
+                        }
+                    }
+                    strings.push(value);
+                }
+                _ => {}
+            }
+        }
+        Ok(strings)
+    }
+
+    fn flag_values<'a>(tokens: &'a [String], flag: &str) -> Result<Vec<&'a str>, String> {
+        tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, token)| token.as_str() == flag)
+            .map(|(index, _)| {
+                tokens
+                    .get(index + 1)
+                    .map(String::as_str)
+                    .ok_or_else(|| format!("{flag} has no value"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ring3_rustflags_merge_the_root_target_config() {
+        let path = crate::repo_root().join(".cargo/config.toml");
+        let config = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        assert!(
+            config.contains("[target.x86_64-unknown-none]"),
+            "the x86_64-unknown-none rustflags section is missing"
+        );
+        let config_tokens = quoted_strings(&config)
+            .unwrap_or_else(|error| panic!("cannot parse {}: {error}", path.display()));
+        assert!(
+            !config_tokens.is_empty(),
+            "no TOML strings found in {}",
+            path.display()
+        );
+        let helper_tokens: Vec<String> = RING3_RUSTFLAGS
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+
+        let raw_cfg_count = config.matches("--cfg").count();
+        let parsed_cfg_count = config_tokens
+            .iter()
+            .filter(|token| token.as_str() == "--cfg")
+            .count();
+        assert_eq!(
+            raw_cfg_count, parsed_cfg_count,
+            "an unparsable --cfg declaration is a failure, never a skip"
+        );
+        let config_cfgs =
+            flag_values(&config_tokens, "--cfg").expect("every config --cfg must have a value");
+        let helper_cfgs =
+            flag_values(&helper_tokens, "--cfg").expect("every helper --cfg must have a value");
+        assert_eq!(
+            helper_cfgs, config_cfgs,
+            "RING3_RUSTFLAGS must carry exactly the root config's --cfg flags"
+        );
+
+        let mut expected_c =
+            flag_values(&config_tokens, "-C").expect("every config -C must have a value");
+        expected_c.push("code-model=large");
+        let helper_c =
+            flag_values(&helper_tokens, "-C").expect("every helper -C must have a value");
+        assert_eq!(
+            helper_c, expected_c,
+            "RING3_RUSTFLAGS must be the root config's -C flags plus code-model=large"
+        );
+        assert!(helper_c.contains(&"target-cpu=x86-64"));
+        assert!(helper_c.contains(&"relocation-model=static"));
+    }
 }
