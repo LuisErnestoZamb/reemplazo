@@ -51,6 +51,7 @@ mod mocks;
 mod production;
 mod qemu;
 mod stdhello_test;
+mod ual6_pins;
 mod userland_guard;
 mod wmtest;
 
@@ -2459,31 +2460,134 @@ fn perform_marker_action(
 ) -> bool {
     match action {
         MarkerAction::SendKey(key) => {
-            let addr = ("127.0.0.1", monitor_port(root));
-            let mut stream = loop {
-                match TcpStream::connect(addr) {
-                    Ok(stream) => break stream,
-                    Err(error) if Instant::now() < deadline => {
-                        println!("smoke| monitor {} not ready ({error}); retrying", addr.1);
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "{label}: cannot reach QEMU monitor for sendkey {key} at {}:{}: {error}",
-                            addr.0, addr.1
-                        );
-                        return false;
-                    }
-                }
-            };
-            if let Err(error) = writeln!(stream, "sendkey {key}") {
-                eprintln!("{label}: monitor write failed for sendkey {key}: {error}");
-                return false;
-            }
-            println!("{label}: marker action sendkey {key}");
-            true
+            send_key_via_monitor(("127.0.0.1", monitor_port(root)), label, key, deadline)
         }
     }
+}
+
+/// HMP's answer shape: the banner and a `(qemu) ` prompt on connect, then —
+/// after one command — whatever that command printed, then the prompt again.
+/// `sendkey` prints nothing when QEMU accepts it, so the bytes between the
+/// command and the next prompt are the whole reply: anything there (besides
+/// the echoed command itself) is QEMU's rejection text. Reading the reply is
+/// what turns a rejected `sendkey` into an immediate, named failure instead of
+/// a lane timeout several seconds later with no cause on record (UAL-6 F3-6).
+const MONITOR_PROMPT: &str = "(qemu)";
+
+/// HMP answers immediately; a window this wide is still negligible against
+/// the lanes' 30–60 s boot deadlines but keeps a wedged monitor from hanging
+/// the action.
+const MONITOR_REPLY_WINDOW: Duration = Duration::from_secs(3);
+
+/// One `read` at a time; the window above bounds the total wait.
+const MONITOR_READ_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// What the monitor sent after a command: the text before its next `(qemu) `
+/// prompt (the prompt itself excluded), a window timeout, or an early close.
+enum MonitorReply {
+    Prompt(String),
+    TimedOut,
+    Closed,
+}
+
+/// Read from `stream` until the next [`MONITOR_PROMPT`] or the bounded reply
+/// window (also capped by the lane `deadline`). The text **before** the prompt
+/// is returned, so the caller never mistakes the prompt for output.
+fn read_monitor_reply(stream: &mut TcpStream, deadline: Instant) -> MonitorReply {
+    let limit = (Instant::now() + MONITOR_REPLY_WINDOW).min(deadline);
+    let _ = stream.set_read_timeout(Some(MONITOR_READ_TIMEOUT));
+    let mut reply = Vec::new();
+    let mut chunk = [0u8; 512];
+    while Instant::now() < limit {
+        match stream.read(&mut chunk) {
+            Ok(0) => return MonitorReply::Closed,
+            Ok(n) => {
+                reply.extend_from_slice(&chunk[..n]);
+                if let Some(at) = reply
+                    .windows(MONITOR_PROMPT.len())
+                    .position(|window| window == MONITOR_PROMPT.as_bytes())
+                {
+                    return MonitorReply::Prompt(
+                        String::from_utf8_lossy(&reply[..at]).into_owned(),
+                    );
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return MonitorReply::Closed,
+        }
+    }
+    MonitorReply::TimedOut
+}
+
+/// Type `sendkey {key}` into QEMU's HMP monitor at `addr` and read its reply
+/// (see [`read_monitor_reply`]). Silent on success; a rejection — or a monitor
+/// that never answers — is a loud, named failure that stops the lane.
+fn send_key_via_monitor(addr: (&str, u16), label: &str, key: &str, deadline: Instant) -> bool {
+    let command = format!("sendkey {key}");
+    let mut stream = loop {
+        match TcpStream::connect(addr) {
+            Ok(stream) => break stream,
+            Err(error) if Instant::now() < deadline => {
+                println!("smoke| monitor {} not ready ({error}); retrying", addr.1);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => {
+                eprintln!(
+                    "{label}: cannot reach QEMU monitor for {command} at {}:{}: {error}",
+                    addr.0, addr.1
+                );
+                return false;
+            }
+        }
+    };
+    // Consume the banner and its prompt first, so the reply scan below only
+    // ever sees this command's own output. A monitor that never prompts is
+    // broken — fail the lane here rather than read its banner as a rejection.
+    match read_monitor_reply(&mut stream, deadline) {
+        MonitorReply::Prompt(_) => {}
+        MonitorReply::TimedOut => {
+            eprintln!("{label}: QEMU monitor never showed its prompt for {command}");
+            return false;
+        }
+        MonitorReply::Closed => {
+            eprintln!(
+                "{label}: QEMU monitor closed the connection before its prompt for {command}"
+            );
+            return false;
+        }
+    }
+    if let Err(error) = writeln!(stream, "{command}") {
+        eprintln!("{label}: monitor write failed for {command}: {error}");
+        return false;
+    }
+    match read_monitor_reply(&mut stream, deadline) {
+        MonitorReply::Prompt(reply) => {
+            // HMP over a raw socket echoes the command line back; strip it so
+            // only the command's own output decides acceptance.
+            let output = reply.replace(command.as_str(), "");
+            if !output.trim().is_empty() {
+                eprintln!(
+                    "{label}: QEMU monitor rejected {command}: {}",
+                    output.trim()
+                );
+                return false;
+            }
+        }
+        MonitorReply::TimedOut => {
+            eprintln!("{label}: QEMU monitor never answered {command}");
+            return false;
+        }
+        MonitorReply::Closed => {
+            eprintln!("{label}: QEMU monitor closed the connection before answering {command}");
+            return false;
+        }
+    }
+    println!("{label}: marker action {command}");
+    true
 }
 
 /// Connect to QEMU's HMP monitor (bounded retry — it may not be
@@ -2937,5 +3041,62 @@ mod tests {
         assert_eq!(next_marker, 1);
         assert_eq!(collected, vec!["USER_EVENT_WAITING".to_string()]);
         drop(tx);
+    }
+
+    /// F3-6: `perform_marker_action` must read the monitor's reply, so a
+    /// rejected `sendkey` is diagnosed immediately instead of failing the lane
+    /// seconds later as a timeout with no cause. The fake monitor answers
+    /// exactly like QEMU's HMP: banner + prompt on connect, then the command's
+    /// own output (nothing when accepted) and the next prompt.
+    #[test]
+    fn marker_action_reads_the_monitor_reply_and_reports_a_rejection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let addr = listener.local_addr().expect("the listener's address");
+        let ip = addr.ip().to_string();
+        let port = addr.port();
+        let server = std::thread::spawn(move || {
+            // Two sequential connections: one accepted sendkey, one rejected.
+            for (command, rejection) in [
+                ("sendkey a", ""),
+                ("sendkey bogus", "unknown key name 'bogus'"),
+            ] {
+                let (mut stream, _) = listener.accept().expect("the action connects");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("a read timeout on the fake monitor");
+                use std::io::Write as _;
+                stream
+                    .write_all(b"QEMU 8.2.0 monitor - type 'help' for more information\n(qemu) ")
+                    .expect("write the banner");
+                let mut line = String::new();
+                std::io::BufRead::read_line(
+                    &mut std::io::BufReader::new(stream.try_clone().expect("clone the socket")),
+                    &mut line,
+                )
+                .expect("read the sendkey line");
+                assert_eq!(
+                    line.trim(),
+                    command,
+                    "the action must send the exact sendkey line"
+                );
+                stream
+                    .write_all(format!("{rejection}\n(qemu) ").as_bytes())
+                    .expect("write the reply");
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(send_key_via_monitor(
+            (ip.as_str(), port),
+            "test",
+            "a",
+            deadline
+        ));
+        assert!(!send_key_via_monitor(
+            (ip.as_str(), port),
+            "test",
+            "bogus",
+            deadline
+        ));
+        server.join().expect("the fake monitor thread");
     }
 }

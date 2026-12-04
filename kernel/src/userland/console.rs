@@ -273,17 +273,19 @@ fn sys_key_read() -> i64 {
         };
     }
     match crate::keyboard::next_event() {
-        Some(event) => encode_key(event),
+        Some(event) => encode_key(event).map_or(0, i64::from),
         None => 0,
     }
 }
 
-/// [`crate::keyboard::Key`] → the [`NR_KEY_READ`] wire encoding.
-fn encode_key(key: crate::keyboard::Key) -> i64 {
+/// [`crate::keyboard::Key`] → the [`NR_KEY_READ`] wire encoding. Non-ASCII
+/// input returns `None`: `key_read` maps that to `0`, while the event service
+/// counts and refuses it before queueing.
+pub(in crate::userland) fn encode_key(key: crate::keyboard::Key) -> Option<u32> {
     use crate::keyboard::Key;
-    match key {
+    let code = match key {
         Key::Char(c) if c.is_ascii() => c as u8 as i64,
-        Key::Char(_) => 0, // non-ASCII input is dropped, never mangled
+        Key::Char(_) => return None,
         Key::Enter => 0x0D,
         Key::Backspace => 0x08,
         Key::Tab => 0x09,
@@ -297,7 +299,8 @@ fn encode_key(key: crate::keyboard::Key) -> i64 {
         Key::End => KEY_EXT_BASE + 5,
         Key::PageUp => KEY_EXT_BASE + 6,
         Key::PageDown => KEY_EXT_BASE + 7,
-    }
+    };
+    Some(code as u32)
 }
 
 fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
