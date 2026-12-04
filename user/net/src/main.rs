@@ -24,6 +24,7 @@ use userlib as sys;
 
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
+mod events;
 mod legacy;
 mod surface;
 mod window;
@@ -96,6 +97,7 @@ pub extern "C" fn main() -> ! {
     surface::prove();
     window::prove();
     net_proof();
+    events::prove();
     sys::exit(0)
 }
 
