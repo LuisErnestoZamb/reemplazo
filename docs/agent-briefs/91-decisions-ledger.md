@@ -313,3 +313,40 @@ still goes to Kimi first; a non-Kimi author is only acceptable for a change
 that adds no behaviour. The cross-model review requirement (D-13) is never
 waived: the reviewer must still be a model that did not author the change,
 and the slice is still **not verified** until the review lands.
+
+## D-17 — UAL-10's ten open choices are taken, as the packet recommends
+
+**Decided by the operator on 2026-12-03**, from §16 of
+`docs/agent-briefs/31-ual10-gpui-shaped-api.md` (the GPUI-shaped ring-3 API
+packet; author MiniMax-M3.1-Flash, the documentation lane).
+
+**All ten recommendations are taken.** They are settled; do not relitigate
+them, and the packet's reviewer must record which were taken.
+
+| # | Choice | **Taken** |
+|---|---|---|
+| O1 | the default client size | **no default** — the caller always passes one. A default is a policy the compositor, not the toolkit, should own, and the proof's 200 × 150 is a **test** geometry. |
+| O2 | the font's cell | **8 × 8 with a `scale` of 1..=2**, clamped. The kernel's text mirror already supports a 2× scale (`kernel/src/gfx/font.rs:129-141`), so the client can match it at no extra `.rodata` cost; above 2× the bitmap turns to mush on a GMA950 panel. |
+| O3 | `Window::draw`'s parameter | **`&dyn Element`**, with a closure sugar on top. The trait is what makes the **retained** tree possible; a closure-only API is immediate-mode by construction and would contradict §4. |
+| O4 | where the entity's storage lives in the desktop | a **stack `RefCell` in `main`**. The desktop's ELF contract (`validate_user_elf`) rejects a second writable `PT_LOAD` and any non-empty `.bss`, and a zero-initialised static is exactly the `.bss` case. A stack local in a `-> !` `main` has the same lifetime with no ELF consequence. |
+| O5 | whether the API exposes `Window::set_title` | **no.** There is no live `gfx_window_set_title`; inventing one would take a number from D-15's block, and the block is fully allocated. A title change is a UAL-6-era feature. |
+| O6 | where G2's proof lives | **`user/net/src/gpui.rs`.** `user/net` already carries the surface and window proofs and already owns the `smoke-user` marker chain, so G2 adds one module and one marker with **no new ISO, no new GRUB module and no new lane**. |
+| O7 | where the `xtask` font guard lives | **`xtask`**, as a dev-dependency on `font8x8`. `user/gpui`'s own test cannot reach `font8x8` without adding the **registry dependency** the milestone exists to avoid. |
+| O8 | how the host gate is wired | **already H2's job** (`docs/agent-briefs/33-ual5-host-gate-ring3-builds.md`) — wire the ring-3 crates into `check()`. UAL-10 contributes the **one-line addition of `user/gpui`** to H2's pinned list and to its test, and **must not** refactor `xtask/src/build.rs`. |
+| O9 | G3's PPM assertions | **four separate checks.** `wmtest::assert_pixels` takes a list and reports the **first** failure with its coordinates; four entries give four named failure modes, and the four pixels prove four distinct things (origin, coordinate mapping, glyph background, glyph foreground). |
+| O10 | whether the migration continues past G5 | **stop at G5.** A click-driven UI needs the event queue (UAL-6) **and** a mouse in the `desktoptest` lane's device set; neither exists. Pulling UAL-6's numbers into UAL-10 would break the D-15 allocation and the milestone boundary. |
+
+**One correction to O7's wording, made by the operator against the tree.**
+The packet says "`xtask` already depends on the crate transitively via
+`kernel`". `xtask/Cargo.toml` has **no** dependency on `kernel` — the kernel is
+cross-**built**, never linked as a library. The claim that matters is
+narrower and **true**: `font8x8 0.3.1` is already in the root `Cargo.lock`
+(via `kernel/Cargo.toml:18`), so a dev-dependency on it from `xtask` adds **no
+new crate** and **no new download** — only one dev-dependency line. The
+**decision is unchanged**; only the justification is restated.
+
+**What is not an operator choice** (settled, do not relitigate): the live ABI
+stays **40 numbers `0..=39`**; the D-15 block stays **40–60** with one
+canonical table; the spatial partition (`80c5fde`) stands; the "no address
+reuse" rule stands; the fail-closed discipline stands; the cross-model review
+rule stands.
