@@ -300,6 +300,21 @@ const MONITOR_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const TAB_ATTR: u8 = 0x70;
 const INACTIVE_TAB_ATTR: u8 = 0x1f;
 const TAB_STARTS: [usize; 3] = [0, 9, 20];
+const WINDOW_MARKER: &str = "DESKTOP_WINDOW_OK";
+const WINDOW_X: i32 = 660;
+const WINDOW_Y: i32 = 420;
+const WINDOW_CLIENT_WIDTH: i32 = 200;
+const WINDOW_CLIENT_HEIGHT: i32 = 150;
+const WINDOW_BORDER: i32 = 2;
+const WINDOW_CLIENT_TOP: i32 = 24;
+const WINDOW_FRAMEBUFFER_WIDTH: usize =
+    (WINDOW_X + WINDOW_CLIENT_WIDTH + 2 * WINDOW_BORDER) as usize;
+const WINDOW_FRAMEBUFFER_HEIGHT: usize =
+    (WINDOW_Y + WINDOW_CLIENT_HEIGHT + WINDOW_CLIENT_TOP + WINDOW_BORDER) as usize;
+const WINDOW_YELLOW: u32 = 0xFFFF00;
+const WINDOW_MAGENTA: u32 = 0xFF00FF;
+const WINDOW_GREEN: u32 = 0x00FF00;
+const WINDOW_BORDER_COLOR: u32 = 0x9CB2C5;
 
 struct Hmp {
     stream: TcpStream,
@@ -462,6 +477,7 @@ struct Observer {
     lines: Vec<String>,
     graphics: bool,
     saved: bool,
+    window_marker: bool,
     fatal: bool,
 }
 
@@ -472,6 +488,7 @@ impl Observer {
             lines: Vec::new(),
             graphics: false,
             saved: false,
+            window_marker: false,
             fatal: false,
         }
     }
@@ -480,6 +497,7 @@ impl Observer {
         println!("desktoptest| {line}");
         self.graphics |= line.starts_with("fb:") && line.contains("x32");
         self.saved |= line.contains("desktop: saved /NOTES.TXT readback=ok");
+        self.window_marker |= line.trim_end() == WINDOW_MARKER;
         self.fatal |= line.contains("FATAL") || line.contains("EXC:") || line.contains("PANIC");
         self.lines.push(line);
     }
@@ -507,6 +525,28 @@ impl Observer {
         }
         self.drain();
         next == BOOT_MARKERS.len() && self.graphics && !self.fatal
+    }
+
+    fn wait_window_marker(&mut self, deadline: Instant) -> Result<(), String> {
+        while !self.window_marker {
+            if self.fatal {
+                return Err("fatal marker before the ring-3 window serial marker".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(line) => self.record(line),
+                Err(_) => {
+                    return Err(format!(
+                        "window pixels are present, but the exact serial marker {WINDOW_MARKER:?} did not arrive"
+                    ));
+                }
+            }
+        }
+        self.drain();
+        if self.fatal {
+            return Err("fatal marker with the ring-3 window serial marker".into());
+        }
+        Ok(())
     }
 }
 
@@ -559,6 +599,121 @@ fn wait_screen(
     }
 }
 
+fn capture_window(
+    hmp: &mut Hmp,
+    dump_host: &Path,
+    dump_monitor: &str,
+) -> Result<wmtest::Ppm, String> {
+    match std::fs::remove_file(dump_host) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot remove stale window capture {}: {e}",
+                dump_host.display()
+            ));
+        }
+    }
+    let reply = hmp
+        .command(&format!("screendump {dump_monitor}"))
+        .map_err(|e| format!("HMP screendump failed: {e}"))?;
+    let bytes = std::fs::read(dump_host).map_err(|e| {
+        format!(
+            "cannot read window capture {}: {e}; HMP reply: {reply:?}",
+            dump_host.display()
+        )
+    })?;
+    wmtest::Ppm::parse(&bytes).map_err(|e| format!("invalid window screendump: {e}"))
+}
+
+fn require_window_framebuffer(frame: &wmtest::Ppm) -> Result<(), String> {
+    if frame.width < WINDOW_FRAMEBUFFER_WIDTH || frame.height < WINDOW_FRAMEBUFFER_HEIGHT {
+        return Err(format!(
+            "framebuffer {}x{} is too small for the ring-3 window; need at least {}x{}",
+            frame.width, frame.height, WINDOW_FRAMEBUFFER_WIDTH, WINDOW_FRAMEBUFFER_HEIGHT
+        ));
+    }
+    Ok(())
+}
+
+fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
+    require_window_framebuffer(frame)?;
+    let client_x = WINDOW_X + WINDOW_BORDER;
+    let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
+    wmtest::assert_pixels(
+        frame,
+        &[
+            (client_x, client_y, WINDOW_MAGENTA),
+            (
+                client_x + WINDOW_CLIENT_WIDTH - 1,
+                client_y + WINDOW_CLIENT_HEIGHT - 1,
+                WINDOW_GREEN,
+            ),
+            (700, 500, WINDOW_YELLOW),
+            (
+                client_x + WINDOW_CLIENT_WIDTH,
+                client_y,
+                WINDOW_BORDER_COLOR,
+            ),
+        ],
+    )?;
+    let title_x = client_x;
+    let title_y = client_y - 1;
+    match frame.pixel(title_x, title_y) {
+        Some(WINDOW_YELLOW) => Err(format!(
+            "pixel ({title_x},{title_y}) negative assertion failed: title bar must not be #{WINDOW_YELLOW:06X}"
+        )),
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "pixel ({title_x},{title_y}) negative assertion is out of bounds"
+        )),
+    }
+}
+
+fn wait_window_pixels(
+    hmp: &mut Hmp,
+    observer: &mut Observer,
+    dump_host: &Path,
+    dump_monitor: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut last = String::from("no captured window frame");
+    loop {
+        observer.drain();
+        if observer.fatal {
+            return Err("ring-3 window: fatal kernel/user marker in serial log".into());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "ring-3 window: timed out waiting for the five pixel assertions; last result: {last}"
+            ));
+        }
+        match capture_window(hmp, dump_host, dump_monitor) {
+            Ok(frame) => {
+                // Geometry cannot become valid by polling. Refuse it directly
+                // and loudly rather than letting pixel probes degrade into a
+                // timeout or, worse, skipping the contract on a small screen.
+                require_window_framebuffer(&frame)
+                    .map_err(|e| format!("ring-3 window framebuffer gate: {e}"))?;
+                match assert_window_pixels(&frame) {
+                    Ok(()) => {
+                        println!(
+                            "desktoptest: ring-3 window: five pixel assertions passed at {}x{}",
+                            frame.width, frame.height
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            Err(e) => last = e,
+        }
+        // This is only the poll interval. Success always requires fresh pixel
+        // evidence from HMP; no fixed delay can substitute for a present.
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn bounded_deadline(session: Instant, step: Duration) -> Instant {
     session.min(Instant::now() + step)
 }
@@ -571,6 +726,8 @@ fn interactions(
     iso_dir: &Path,
     dump_host: &Path,
     dump_monitor: &str,
+    window_dump_host: &Path,
+    window_dump_monitor: &str,
     text_address: u64,
     session_deadline: Instant,
 ) -> Result<(), String> {
@@ -693,6 +850,18 @@ fn interactions(
         None,
         KEY_STEP_TIMEOUT,
     )?;
+
+    // B4 is deliberately last: all established chat/editor/terminal checks
+    // above are unchanged, and the serial marker is required only after the
+    // real framebuffer has proved the window's exact pixels.
+    wait_window_pixels(
+        hmp,
+        observer,
+        window_dump_host,
+        window_dump_monitor,
+        bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
+    )?;
+    observer.wait_window_marker(bounded_deadline(session_deadline, KEY_STEP_TIMEOUT))?;
     Ok(())
 }
 
@@ -701,6 +870,7 @@ fn drive_desktop(
     root: &Path,
     iso_dir: &Path,
     dump_monitor: String,
+    window_dump_monitor: String,
     text_address: u64,
     (prog, args, container, mut mock): Invocation,
 ) -> Result<(), String> {
@@ -735,6 +905,7 @@ fn drive_desktop(
     let mut observer = Observer::new(rx);
     let session_deadline = Instant::now() + SESSION_TIMEOUT;
     let dump_host = iso_dir.join("desktop-vga.bin");
+    let window_dump_host = iso_dir.join("desktop-window.ppm");
     let verdict = (|| {
         if !observer.wait_boot(bounded_deadline(session_deadline, BOOT_TIMEOUT)) {
             return Err(
@@ -743,6 +914,17 @@ fn drive_desktop(
         }
         let mut hmp = Hmp::connect(root, bounded_deadline(session_deadline, KEY_STEP_TIMEOUT))
             .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
+        // Check the real PPM geometry before any interactive step. In
+        // particular, an undersized screen is a loud harness refusal, never a
+        // skipped assertion or a later EINVAL mistaken for a compositor bug.
+        let geometry = capture_window(&mut hmp, &window_dump_host, &window_dump_monitor)
+            .map_err(|e| format!("initial framebuffer capture: {e}"))?;
+        require_window_framebuffer(&geometry)
+            .map_err(|e| format!("ring-3 window framebuffer gate: {e}"))?;
+        println!(
+            "desktoptest: ring-3 window framebuffer gate passed at {}x{}",
+            geometry.width, geometry.height
+        );
         interactions(
             &mut hmp,
             &mut serial,
@@ -750,6 +932,8 @@ fn drive_desktop(
             iso_dir,
             &dump_host,
             &dump_monitor,
+            &window_dump_host,
+            &window_dump_monitor,
             text_address,
             session_deadline,
         )?;
@@ -791,16 +975,21 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
     let iso_dir = root.join("target/iso-root");
     let iso_path = iso_dir.join("os.iso");
     let host_backend = host_qemu();
-    let dump_monitor = if host_backend {
-        let path = iso_dir.join("desktop-vga.bin");
-        let text = path.display().to_string();
-        if text.chars().any(char::is_whitespace) {
-            eprintln!("desktoptest: HMP pmemsave path contains whitespace: {text}");
-            return false;
+    let (dump_monitor, window_dump_monitor) = if host_backend {
+        let vga = iso_dir.join("desktop-vga.bin").display().to_string();
+        let window = iso_dir.join("desktop-window.ppm").display().to_string();
+        for text in [&vga, &window] {
+            if text.chars().any(char::is_whitespace) {
+                eprintln!("desktoptest: HMP capture path contains whitespace: {text}");
+                return false;
+            }
         }
-        text
+        (vga, window)
     } else {
-        "/iso/desktop-vga.bin".into()
+        (
+            "/iso/desktop-vga.bin".into(),
+            "/iso/desktop-window.ppm".into(),
+        )
     };
     let Some(invocation) = qemu_invocation(
         root,
@@ -811,10 +1000,17 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
     ) else {
         return false;
     };
-    match drive_desktop(root, &iso_dir, dump_monitor, text_address, invocation) {
+    match drive_desktop(
+        root,
+        &iso_dir,
+        dump_monitor,
+        window_dump_monitor,
+        text_address,
+        invocation,
+    ) {
         Ok(()) => {
             println!(
-                "desktoptest: PASS — chat/editor/terminal rendered; NOTES.TXT saved, shortened, and read back"
+                "desktoptest: PASS — chat/editor/terminal rendered; NOTES.TXT saved, shortened, and read back; ring-3 window pixels exact"
             );
             true
         }
@@ -828,6 +1024,62 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window_fixture(width: usize, height: usize, probes: &[(i32, i32, u32)]) -> wmtest::Ppm {
+        let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+        let mut raster = vec![0u8; width * height * 3];
+        for &(x, y, rgb) in probes {
+            let at = (y as usize * width + x as usize) * 3;
+            raster[at] = (rgb >> 16) as u8;
+            raster[at + 1] = (rgb >> 8) as u8;
+            raster[at + 2] = rgb as u8;
+        }
+        bytes.extend(raster);
+        wmtest::Ppm::parse(&bytes).expect("valid window fixture")
+    }
+
+    fn exact_window_probes() -> [(i32, i32, u32); 4] {
+        [
+            (662, 444, WINDOW_MAGENTA),
+            (861, 593, WINDOW_GREEN),
+            (700, 500, WINDOW_YELLOW),
+            (862, 444, WINDOW_BORDER_COLOR),
+        ]
+    }
+
+    #[test]
+    fn window_pixel_contract_is_exact_and_every_probe_is_live() {
+        let exact = exact_window_probes();
+        let frame = window_fixture(864, 596, &exact);
+        assert_window_pixels(&frame).expect("the exact ring-3 window frame");
+
+        for (index, &(x, y, expected)) in exact.iter().enumerate() {
+            let mut wrong = exact;
+            wrong[index].2 = expected ^ 1;
+            let frame = window_fixture(864, 596, &wrong);
+            let error = assert_window_pixels(&frame).expect_err("wrong pixel must fail");
+            assert!(error.contains(&format!("({x},{y})")), "{error}");
+        }
+
+        let mut title_is_client_yellow = exact.to_vec();
+        title_is_client_yellow.push((662, 443, WINDOW_YELLOW));
+        let frame = window_fixture(864, 596, &title_is_client_yellow);
+        let error = assert_window_pixels(&frame).expect_err("negative title probe must fail");
+        assert!(error.contains("negative assertion"), "{error}");
+        assert!(error.contains("(662,443)"), "{error}");
+    }
+
+    #[test]
+    fn window_framebuffer_gate_refuses_every_undersized_geometry() {
+        for (width, height) in [(863, 596), (864, 595), (640, 480)] {
+            let frame = window_fixture(width, height, &[]);
+            let error = require_window_framebuffer(&frame).expect_err("size gate must fail");
+            assert!(error.contains("too small"), "{error}");
+            assert!(error.contains("864x596"), "{error}");
+        }
+        let frame = window_fixture(864, 596, &exact_window_probes());
+        require_window_framebuffer(&frame).expect("the exact minimum geometry fits");
+    }
 
     #[test]
     fn snapshot_normalizes_cells_and_checks_tab_attributes() {
