@@ -752,3 +752,70 @@ blocking primitive the shell can wait on.
 **What it binds.** No slice may claim "C7.2 is done" until **both** halves
 are converted; a reviewer that sees the desktop's loop sleeping must still
 find the shell's loop spinning, and must treat the shell half as **open**.
+
+## D-27 — A surface can be released **before** it is mapped
+
+**Decided by the operator on 2026-12-04**, as the repair for a substrate gap
+that **G1's author found by trying to implement the GPUI packet** — and that
+**neither of the packet's two cross-review passes had caught**.
+
+**The gap.** `gfx_surface_create` (**33**) allocates the physical frames and
+**publishes** the registry slot (`used = true`, `mapped = false`,
+`kernel/src/userland/gfx_surface.rs:296-316`). `gfx_surface_unmap` (**36**)
+refuses with `EINVAL` when the slot is not mapped (`:548-550`). So a surface
+that was created and **never** mapped is a **live, owned** surface that
+consumes a slot, its frames, the per-process page budget and the global page
+budget — and there is **no** operation that can release it. The only thing
+that ever frees it is its owner's death (`prune_dead` → `retire`, `:192-198`).
+
+The repository already knows: **B3's ring-3 proof works around it**
+(`user/net/src/window.rs:126-140` — *"Refuse it while never mapped; only then
+map it as cleanup, which makes the existing unmap operation able to release
+the slot"*). That workaround maps a surface **solely** so that the existing
+unmap can release it.
+
+**Why the GPUI packet cannot work around it.** The GPUI packet's §11
+fail-closed matrix requires that, when `gfx_surface_map` **refuses**, the
+toolkit's `Window::open` returns `Err(Refused(errno))` with the surface
+**"unmapped and destroyed"**. But the refusal *is* the map failure — so the
+surface can **never** be mapped afterwards, and B3's workaround is
+**unavailable in exactly the case that needs it**. The alternatives are worse:
+leaking the slot until the process exits, or a **new** syscall. The packet's
+contract is therefore **not implementable** against the live ABI, and G1's
+author stopped rather than inventing a workaround.
+
+**The decision.** **`gfx_surface_unmap` (36) releases the surface whether or
+not it was mapped.** Concretely, in `sys_unmap`, the `!entry.mapped` branch
+**retires the slot** (freeing its frames, advancing the generation, clearing
+the handle) and returns **0**, instead of returning `EINVAL`.
+
+**Why this and not the alternatives.**
+
+- **Not `gfx_surface_map` retiring on failure.** That would make a map
+  failure **destructive**, destroying the surface's retry-after-a-transient-
+  failure path for no gain.
+- **Not a new syscall.** D-15's block is **40–60** and is fully allocated;
+  this needs no number.
+- **Not "the toolkit leaks it".** A leak is a fail-closed violation, and the
+  surface registry's budget (`MAX_SURFACES` = 4) would be exhausted by
+  repeated refusals.
+
+**Why it preserves every existing contract.**
+
+- A **stale** handle (already retired) still returns **`EINVAL`** — the slot
+  is `!used`, so `find` fails before the new branch is reached. B3's
+  duplicate-unmap proof (`user/net/src/surface.rs:79-82`) is **unchanged**.
+- A **mapped** surface is unaffected: the PTEs are cleared and the VMA
+  dropped by `mm::unmap_surface` **first**, and only then is the slot
+  retired — so the frames are freed **exactly once** and the registry stays
+  the **sole** freer (UAL-4b's rule, `docs/agent-briefs/30-…`).
+- The handle is invalidated by the generation bump, so a stale use **after**
+  the release fails closed (`EINVAL`).
+- **No new errno.** 36's ABI row keeps `EINVAL` and `EPERM`; only the
+  **condition** under which it fires narrows (from "not mapped" to "not a
+  live, owned handle").
+
+**What it binds.** The GPUI packet's §11 cleanup contract becomes
+**implementable**, and G1 may proceed. The amendment lands **before** G1, as
+its own commit, with a machine-checkable pin; the ABI doc's row 36 and its
+§7 prose must state the never-mapped case.
