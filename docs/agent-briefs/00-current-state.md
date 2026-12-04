@@ -46,8 +46,8 @@ reviewed it. These are open:
 | Commit | Author | Reviewer | What the review must attack |
 |---|---|---|---|
 | `1997372` | Kimi K3.1 Pro | GLM-5.3-Flash | B2b's deferred F3s: is the plain lane's forbidden-output check fail-closed and correctly wired at **every** `boot_assert` call site; does the new `AlreadyInstalled` serial line cause a false positive; does the new host test really pin the install's order and every outcome arm (non-vacuity proof); does `kernel/src/main.rs`'s new `AlreadyInstalled` assertion hold (a successful `wm` proof really leaves the compositor installed — otherwise the `wm` lane would **halt**)? |
-| `9fff4e2` | Kimi K3.1 Pro | MiniMax-M3.1-Flash | B2's residual-F2 pin: are the three new `mmpolicy` assertions non-vacuous and correctly ordered (the signature is `checked_surface_info(width, height, bytes, pages, …)` — a mis-ordered call that still returns `Invalid` would be vacuous); is the arithmetic in the comments right; do the author's three named mutations each turn the suite red, and is there a **survivor** he did not name? |
 | the **GPUI packet** (`31-…`, `55c814e`) | MiniMax-M3.1-Flash | GLM-5.3-Flash | the packet before **G1** starts — five slices will be built from it. Attack: does the API fit the substrate (no syscall, no allocation, no `String`/`Vec`/`Box`, no second writable `PT_LOAD`, no `.bss`)?; the 1024-byte font transcribed verbatim from `font8x8`, and does it match what the **kernel's** text mirror draws?; does `#![cfg_attr(not(test), no_std)]` + `userlib` really give host tests *and* a clean cross-target build?; is `poll_event`'s signature genuinely UAL-6-compatible (key, mouse, resize, close)?; are G1–G5's gates **non-vacuous**, and are G3's four PPM assertions independent?; is `smoke-user` 36 → 37 really insert-only?; does the packet forbid reintroducing B3's dead `< 100 ms` guard?; re-derive **15+ citations**; and any **disagreement** with D-17's ten choices. |
+| the **H2 packet** (`33-…`) | operator (MiniMax-M3.1-Flash) | MiniMax-M3.1-Flash | the packet before the host-gate slice starts — it owns `xtask/src/build.rs`, the shared build path every other gate goes through. Attack: does the mechanism actually close the hole (an **injected** compile error must turn the gate **red**)?; the `RUSTFLAGS` duplication — is it actually removed, or does the packet add a seventh copy?; is the **byte-identical** ELF claim true (before/after SHA-256, and why they differ if they do)?; can **one** builder handle all seven heterogeneous crates?; is the hole able to **silently reopen** (a scratch-copy proof is a one-time proof, not a regression)?; does `cargo fmt --all -- --check` cover the standalone crates too, or only the build half?; and the gate's cost (time, disk, the six per-crate `Cargo.lock`s). |
 
 **D4's packet** was cross-reviewed twice by GLM-5.3-Flash: round 1
 PASS-WITH-FIXES (two F2, six F3 — all fixed), round 2 PASS-WITH-FIXES with
@@ -71,6 +71,24 @@ markers" is the boot-phase target while the vector holds 37 entries; brief 19
 calls the nine PPMs "committed" when they are git-ignored `target/` evidence;
 the comment could name `SMOKE_TIMEOUT`; and the shared live checkout's
 in-flight files can fail workspace-wide gates independently of any slice.
+
+**B2's residual-F2 pin (`9fff4e2`) is verified** (MiniMax-M3.1-Flash, PASS —
+0 F1, 0 F2, 5 F3). The review ran **22 mutants** against the pinned clauses:
+the three the author named all turn the suite **red** (101), and the parent
+(`fc45164`) leaves all three **green** (73 passed) while each turns a hostile
+descriptor into `Ok(SurfaceInfo{..})` — a real fail-open defect, now closed.
+The strongest evidence is a **differential**: nine one-clause weakening
+variants × **7 286 976** tuples → **zero** fail-open. The five F3 are
+observations: (1) the page-cap pin is **one-sided** — `pages == 1000` (the
+1280×800 full-screen surface) is unpinned by any host test, and no lane
+creates one (the proofs use 64×64, 96×64, 200×150); (2) the test hard-codes
+`1024001/4096004/1001` instead of deriving from
+`MAX_SURFACE_PAGES_PER_MAPPING`/`PAGE_SIZE`; (3) three clauses share one
+`#[test]`, so a combined regression could mask two of them; (4) a
+**pre-existing** kernel observation — `MAX_TABLE_FRAMES_PER_PROCESS = 4` can
+make a 1000-page surface unmappable (PT-only allocation, frames never freed;
+fail-closed) — which is **exactly** what **D1** is fixing; (5) the
+page-rounding `checked_add` guard is subsumed by `required_pages == 0`.
 
 ## Operator evidence (current tree)
 
@@ -144,7 +162,8 @@ Briefs 18, 19 and 90 carry it.
 ## Next moves, in order
 
 1. Collect **D1** and **B4**; run the operator's lane matrix again.
-2. Cross-review **D1**, **B4**, `1997372`, `9fff4e2` and the **GPUI packet**.
+2. Cross-review **D1**, **B4**, `1997372` and the **GPUI packet** (the **H2**
+   packet's review is in flight).
 3. Launch **D4** (the mapping-backed `GlobalAlloc`, packet
    `28-std-d4-mapping-allocator.md`) — the `std` runtime's next blocker.
 4. Launch **G1** (the GPUI-shaped API) once its packet's review lands.
@@ -178,7 +197,7 @@ One line each. The **detail** is in the commit messages and in
 | `f117668` | fix(std): make the ISA scanner fail closed on post-v1 input (D3b's F2-1) | Kimi — GLM, **PASS** → **D3b verified** |
 | `8cf4ae5` | feat(userland): the ring-3 window proof (UAL-5's B3 — `USER_WINDOW_OK`) | Kimi — MiniMax, **NOT VERIFIED (one F1)**; the F1 is closed by `1a11e59`, which is now **PASS** → **B3 verified** |
 | `80c5fde` | fix(gfx): split the panel between the text console and the compositor (B2b's F2-1) | Kimi — GLM, **PASS** → **B2c verified** |
-| `9fff4e2` | fix(mmpolicy): pin the surface-layout overflow and page-cap clauses (B2's residual F2) | Kimi — **review open** |
+| `9fff4e2` | fix(mmpolicy): pin the surface-layout overflow and page-cap clauses (B2's residual F2) | Kimi — MiniMax-M3.1-Flash, **PASS** (0 F1, 0 F2, 5 F3) → **B2 verified** |
 | `7a5628d` | feat(std): the upstream `std` random backend (D3b — `sys/random/reemplazo`) | Kimi — GLM, PASS-WITH-FIXES; the one F2 closed by `f117668` |
 | `fc45164` | fix(ual-5): close B2's two F2s — the live ABI sentence and the dead tests | Kimi — MiniMax, PASS-WITH-FIXES; the residual F2 closed by `9fff4e2` |
 | `2ad9807` | feat(ual-5): install the compositor on the ring-3 path (B2b) | Kimi — MiniMax, PASS-WITH-FIXES; the one F2 closed by `80c5fde` |
