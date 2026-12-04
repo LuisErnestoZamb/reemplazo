@@ -997,3 +997,59 @@ corrected to **39 entries / 37 `_OK` markers**, the clear's placement covers
 `ReadbackMismatch` early returns included), and the commit contract gains the
 author, the reviewer (pending) and the explicit "no Docker/QEMU lane was
 run" statement.
+
+## D-30 — the code/review roles are **swapped**: GLM writes the code, Kimi reviews
+
+**Decided by the operator on 2026-12-04**, at the user's explicit direction
+("let's do a switch for coming tasks, everything that is done by kimi go to
+GLM and vice versa"), confirmed as **"GLM codes, Kimi reviews"**.
+
+### The new routing
+
+| Role | Model | ID |
+|---|---|---|
+| **Code author** | **GLM-5.3-Flash** | `nvidia/z-ai/glm-5.3-flash` |
+| **Reviewer of record** (for a GLM-authored slice) | **Kimi K3.1 Pro** | `nvidia/moonshotai/kimi-k3.1-pro` |
+| **Second review model**, plus research, analysis, audits and documentation (including code-bearing briefs) | **MiniMax-M3.1-Flash** | `nvidia/minimaxai/minimax-m3.1-flash` |
+| **Last fallback**, for code *and* review | **Laguna XS 2.1** | `nvidia/poolside/laguna-xs-2.1` |
+
+**Fallback order for code:** GLM -> Laguna. **Fallback order for reviews:** Kimi
+-> MiniMax -> Laguna. Kimi is **no longer** in the code-authoring chain.
+
+**Concurrency.** At most **two Kimi** agents at a time (unchanged). GLM and
+MiniMax have no cap.
+
+### Why
+
+**The provider reality.** Kimi's provider was **saturated** on 2026-12-04: the
+UAL-6 slice failed **three** consecutive times (a router `max_wait_ms` stall,
+then "Service temporarily overloaded", then "Service temporarily overloaded"),
+the G1 resume failed with **HTTP 429 "Too Many Requests"** on its first
+attempt, and the D1b F1 fix failed with "Service temporarily overloaded".
+Meanwhile GLM completed the UAL-6 slice cleanly. The swap is therefore both a
+**routing decision** and a **capacity decision**: the model that is actually
+healthy is the one that writes the code.
+
+**The cross-model requirement is unchanged and still satisfiable.** A
+GLM-authored slice is reviewed by **Kimi** -- a different model. The rule that
+a slice is not "verified" until a model other than its author has reviewed it
+is untouched. The only thing that changed is **which** different model.
+
+### What it binds
+
+- Every **new** slice's code is authored by **GLM-5.3-Flash**; the commit
+  message records the author.
+- Every **new** slice's cross-review is performed by **Kimi K3.1 Pro** (with
+  **MiniMax-M3.1-Flash** as the second review model and Laguna as the last
+  fallback).
+- A **failure** is still **retried, never silently replaced**: the successor
+  judges the interrupted attempt's **untrusted draft** against the packet
+  rather than inheriting it, and the author/reviewer change is recorded in the
+  milestone report.
+- **In-flight slices keep their original author.** A slice already authored
+  by Kimi (D1, D4, D1b, H2, H2b, UAL-6, the install-lane fix) is reviewed by
+  **MiniMax** -- the model that is healthy and that has already reviewed most
+  of them -- and a slice already authored by GLM (the GPUI packet, the B2d
+  packet rewrite) is reviewed by **Kimi**.
+- `AGENTS.md`'s *Model routing and review policy* section is rewritten to
+  match, so the durable instructions and this ledger agree.
