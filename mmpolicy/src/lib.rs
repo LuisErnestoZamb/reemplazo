@@ -70,6 +70,11 @@
 /// asserts that equality at compile time.
 pub const PAGE_SIZE: u64 = 4096;
 
+/// Bytes in one process's ring-0 stack. Must match the kernel's
+/// `KERNEL_STACK_SIZE`; the kernel asserts that equality at compile time so
+/// host-side call-chain budgets use the real denominator.
+pub const KERNEL_STACK_BYTES: usize = 16 * 1024;
+
 /// Maximum number of simultaneously live mappings (VMAs) per process.
 ///
 /// D1's bound is four measured loader/stack VMAs, two surface VMAs, and four

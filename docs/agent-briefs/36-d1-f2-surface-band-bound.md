@@ -1,8 +1,73 @@
 # Stage D1b — bound the surface band's cumulative span (D1's F2-1)
 
-**Status:** not started. One slice, one review. **Author:** Kimi K3.1 Pro
-(or GLM-5.3-Flash if the Kimi provider is degraded — see `AGENTS.md` § Model
-routing). **Reviewer:** a model that did not author it.
+**Status:** D1b landed as `cd295cb` (author Kimi K3.1 Pro). MiniMax-M3.1-Flash
+returned **PASS-WITH-FIXES — 0 F1 / 1 F2 / 3 F3**. The review-fix slice below
+closes F2-1, F3-1 and F3-2; **its own cross-model review is still required**.
+F3-3 is a pre-existing scanner issue outside this slice.
+
+## Review-fix addendum — measured call chains and source pins
+
+D1b's delivered **4,336 B / 26.46 %** stack claim was false: it took a maximum
+of per-function local sums rather than summing a call chain. The independent
+pre-fix LLVM measurement was **6,904 B / 42.138672 %**, so **STOP 6 fired and
+is reported here**. The old figure is superseded; D1's historical figures below
+remain quoted only as the defects that prompted this work.
+
+The fix keeps `ProcessMm::initialize`'s stack-local `VmaSet` (and therefore its
+publish-only-after-validation guarantee), moves `sys_mmap`'s `frames`/`ptes`
+arrays into static scratch under `IrqGuard`, and moves only the surface dry-run
+`VmaSet` snapshot into that scratch. The real `mm.vmas` is still changed only by
+the final successful insertion. Every scratch borrow is on the single boot core
+with IF=0; vector `0x80` is an interrupt gate, and the scheduler/surface callers
+also hold IF=0 guards.
+
+Post-fix `objdump -d --demangle` frames (Apple LLVM 15, release
+`x86_64-unknown-none`; frame = prologue pushes + `subq $N, %rsp`):
+
+| function | bytes |
+|---|---:|
+| `sys_mmap` | 264 |
+| `ProcessMm::initialize` | 2,744 |
+| `elf::parse` | 792 |
+| `dispatch_gfx_surface` | 168 |
+| `sys_munmap` | 3,240 |
+| `teardown_pid` | 3,176 |
+| `dispatch_inner` | 440 |
+| `syscall_hook` | 40 |
+| `interrupt_dispatch` | 168 |
+
+The analytic CPU + `isr_common` entry cost is **184 B** (40 B CPU ring-3 frame +
+136 B stub/error/vector/GPR pushes + 8 B call return address), so total syscall
+entry overhead is **440 + 40 + 168 + 184 = 832 B**.
+
+| real chain | leaf frames | + entry | total | % of 16,384 B | free stack | below 4,915 B STOP threshold |
+|---|---:|---:|---:|---:|---:|---:|
+| `sys_mmap → initialize → elf::parse` | 264 + 2,744 + 792 = 3,800 | 832 | **4,632 B** | **28.271484 %** | 11,752 B | **283 B** |
+| `dispatch_gfx_surface → initialize → elf::parse` | 168 + 2,744 + 792 = 3,704 | 832 | **4,536 B** | **27.685547 %** | 11,848 B | 379 B |
+| `sys_munmap` | 3,240 | 832 | **4,072 B** | **24.853516 %** | 12,312 B | 843 B |
+| `teardown_pid` | 3,176 | 832 | **4,008 B** | **24.462891 %** | 12,376 B | 907 B |
+
+**STOP 6 does not fire after the fix.** The worst measured path is 4,632 B,
+below 30 % with the breakdown above. This is a static release-frame bound, not
+a runtime stack-watermark measurement; no Docker/QEMU lane was run.
+
+The host test deliberately uses a separate, conservative source-level chain
+model (including the 832 B entry): mmap 4,152 B, surface 4,152 B, munmap 5,168 B,
+teardown 5,168 B. Its 5,168 B conservative maximum is not presented as an LLVM
+measurement. Exact chain/entry assertions and kernel-source structural pins make
+dropping `elf::parse`, dropping entry overhead, or moving the arrays back onto
+the stack fail the suite.
+
+F3-1 now pins `allocate_table`'s construction sites: slot exhaustion is
+`TableLimit`, allocator failure is `NoFrames`. F3-2 keeps the normalized
+projection as one string per physical source line and matches within a line;
+the ten existing classifier call sites retain their single-line behaviour, and
+the production syscall guard still uses `parse_constants` unchanged.
+
+**Known pre-existing issue, deliberately not fixed:** D3b's ISA scanner is
+objdump-dependent. GNU renders `F3 0F BC` as allowed `repz bsfq`; Apple/LLVM
+renders `tzcntq`, which the current forbidden-other list rejects. The ISA build
+flags and target code generation baseline were not changed by this slice.
 
 ## 0. What this is
 

@@ -8,9 +8,9 @@
 
 use core::mem::size_of;
 use mmpolicy::{
-    Errno, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
-    MAX_SURFACE_SPAN_BYTES, MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest,
-    PAGE_SIZE, RegionKind, UnmapRequest, VmaSet, max_pt_frames_for_span,
+    Errno, KERNEL_STACK_BYTES, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES,
+    MAX_PAGES_PER_MAPPING, MAX_SURFACE_SPAN_BYTES, MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN,
+    MappingRequest, PAGE_SIZE, RegionKind, UnmapRequest, VmaSet, max_pt_frames_for_span,
     max_table_frames_for_adjacent_spans, table_frame_inventory_admits,
 };
 
@@ -22,7 +22,6 @@ const STD_LOADER_PAGES: usize = 12;
 const STD_LOADER_VMAS: usize = 4;
 const STD_PEAK_ANONYMOUS: usize = 8;
 const WORKLOAD_CYCLES: u64 = 96;
-const KERNEL_STACK_BYTES: usize = 16 * 1024;
 
 fn std_vm_set() -> VmaSet {
     let mut vmas = VmaSet::new(STD_BRK_END, STD_BRK_END + MAX_WINDOW_SPAN);
@@ -262,22 +261,55 @@ fn table_frame_bound_covers_unaligned_window_and_surface_and_fails_beyond_it() {
 }
 
 #[test]
-fn worst_kernel_path_stack_budget_counts_vma_copies_and_mapping_arrays() {
-    // This is the conservative source-level accounting, not a claim about one
-    // LLVM frame layout. `Frame` is a u64 newtype without a niche, so these
-    // host mirrors have exactly the kernel arrays' element sizes.
+fn worst_kernel_path_stack_budget_sums_real_call_chains() {
+    // Conservative source-level accounting composes every real call chain; it
+    // is not a maximum over unrelated per-function sums. `Frame` is a u64
+    // newtype without a niche, so these host mirrors have exactly the kernel
+    // arrays' element sizes. The release-frame measurements for elf::parse and
+    // the syscall entry are explicit terms rather than hidden in a percentage.
     const VMA_BYTES: usize = size_of::<VmaSet>();
     const FRAMES_BYTES: usize = size_of::<Option<u64>>() * MAX_PAGES_PER_MAPPING;
     const PTES_BYTES: usize = size_of::<u64>() * MAX_PAGES_PER_MAPPING;
     const RELEASES_BYTES: usize = size_of::<Option<(u64, u64, u64)>>() * MAX_PAGES_PER_MAPPING;
-    const MMAP_PATH_BYTES: usize = VMA_BYTES + FRAMES_BYTES + PTES_BYTES;
-    const SURFACE_MAP_PATH_BYTES: usize = 2 * VMA_BYTES;
-    const MUNMAP_PATH_BYTES: usize = VMA_BYTES + RELEASES_BYTES;
-    const TEARDOWN_PATH_BYTES: usize = VMA_BYTES + RELEASES_BYTES;
-    const WORST_PATH_BYTES: usize = if MUNMAP_PATH_BYTES > MMAP_PATH_BYTES {
-        MUNMAP_PATH_BYTES
+    const INITIALIZE_BYTES: usize = VMA_BYTES;
+    const ELF_PARSE_BYTES: usize = 792;
+    const DISPATCH_INNER_BYTES: usize = 440;
+    const SYSCALL_HOOK_BYTES: usize = 40;
+    const INTERRUPT_DISPATCH_BYTES: usize = 168;
+    const CPU_AND_ISR_ENTRY_BYTES: usize = 184;
+    const SYSCALL_ENTRY_BYTES: usize = DISPATCH_INNER_BYTES
+        + SYSCALL_HOOK_BYTES
+        + INTERRUPT_DISPATCH_BYTES
+        + CPU_AND_ISR_ENTRY_BYTES;
+
+    // sys_mmap's arrays and map_surface's dry-run snapshot are static scratch
+    // under IF=0. Each path still publishes one VmaSet by value. initialize
+    // deliberately retains its own stack VmaSet: publishing it only after
+    // complete validation is what preserves no-partial-state-on-failure.
+    const MMAP_LOCAL_BYTES: usize = VMA_BYTES;
+    const SURFACE_MAP_LOCAL_BYTES: usize = VMA_BYTES;
+    const MUNMAP_LOCAL_BYTES: usize = VMA_BYTES + RELEASES_BYTES;
+    const TEARDOWN_LOCAL_BYTES: usize = VMA_BYTES + RELEASES_BYTES;
+    const MMAP_CHAIN_BYTES: usize =
+        MMAP_LOCAL_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES + SYSCALL_ENTRY_BYTES;
+    const SURFACE_CHAIN_BYTES: usize =
+        SURFACE_MAP_LOCAL_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES + SYSCALL_ENTRY_BYTES;
+    const MUNMAP_CHAIN_BYTES: usize = MUNMAP_LOCAL_BYTES + SYSCALL_ENTRY_BYTES;
+    const TEARDOWN_CHAIN_BYTES: usize = TEARDOWN_LOCAL_BYTES + SYSCALL_ENTRY_BYTES;
+    const WORST_MAP_CHAIN_BYTES: usize = if MMAP_CHAIN_BYTES > SURFACE_CHAIN_BYTES {
+        MMAP_CHAIN_BYTES
     } else {
-        MMAP_PATH_BYTES
+        SURFACE_CHAIN_BYTES
+    };
+    const WORST_RELEASE_CHAIN_BYTES: usize = if MUNMAP_CHAIN_BYTES > TEARDOWN_CHAIN_BYTES {
+        MUNMAP_CHAIN_BYTES
+    } else {
+        TEARDOWN_CHAIN_BYTES
+    };
+    const WORST_PATH_BYTES: usize = if WORST_MAP_CHAIN_BYTES > WORST_RELEASE_CHAIN_BYTES {
+        WORST_MAP_CHAIN_BYTES
+    } else {
+        WORST_RELEASE_CHAIN_BYTES
     };
 
     assert_eq!(size_of::<mmpolicy::Region>(), 32);
@@ -285,22 +317,53 @@ fn worst_kernel_path_stack_budget_counts_vma_copies_and_mapping_arrays() {
     assert_eq!(VMA_BYTES, 1264);
     const { assert!(VMA_BYTES <= 8 * 1024) };
 
-    // sys_mmap owns frames [Option<Frame>; 96] and ptes [u64; 96].
+    // These are size checks even though the mmap arrays are now static: moving
+    // either array back into sys_mmap must not silently invalidate the chain
+    // accounting. The source assertions below make that structural mutation
+    // fail here rather than relying on an optional objdump installation.
     assert_eq!(FRAMES_BYTES, 1536);
     assert_eq!(PTES_BYTES, 768);
-    assert_eq!(MMAP_PATH_BYTES, 3568);
+    let kernel_mm = include_str!("../../kernel/src/userland/mm.rs");
+    for required in [
+        "static MM_SCRATCH: MmScratchCell",
+        "mmap_frames: [Option<Frame>; MAX_PAGES_PER_MAPPING]",
+        "mmap_ptes: [u64; MAX_PAGES_PER_MAPPING]",
+        "surface_policy_check: VmaSet",
+    ] {
+        assert!(
+            kernel_mm.contains(required),
+            "kernel mm scratch declaration is missing: {required}"
+        );
+    }
+    for forbidden in [
+        "let mut frames = [None; MAX_PAGES_PER_MAPPING];",
+        "let mut ptes = [0u64; MAX_PAGES_PER_MAPPING];",
+        "let mut policy_check = mm.vmas;",
+    ] {
+        assert!(
+            !kernel_mm.contains(forbidden),
+            "large mm scratch returned to the kernel stack: {forbidden}"
+        );
+    }
 
-    // map_surface has the dry-run VmaSet snapshot plus publish's by-value
-    // set_vmas argument. Its 1000-entry PTE capture is static, not stack data.
-    assert_eq!(SURFACE_MAP_PATH_BYTES, 2528);
+    assert_eq!(SYSCALL_ENTRY_BYTES, 832);
+    assert_eq!(INITIALIZE_BYTES, 1264);
+    assert_eq!(ELF_PARSE_BYTES, 792);
+    assert_eq!(MMAP_LOCAL_BYTES, 1264);
+    assert_eq!(SURFACE_MAP_LOCAL_BYTES, 1264);
+    assert_eq!(MMAP_CHAIN_BYTES, 1264 + 1264 + 792 + 832);
+    assert_eq!(SURFACE_CHAIN_BYTES, 1264 + 1264 + 792 + 832);
 
-    // sys_munmap's releases and teardown_pid's captured are both
-    // [Option<(Frame, u64, u64)>; 96]. Each also publishes one VmaSet by value.
+    // sys_munmap's releases and teardown_pid's captured remain stack arrays.
+    // Their conservative chains are therefore the source-level worst case,
+    // even though the independently measured LLVM peak is the mmap chain.
     assert_eq!(RELEASES_BYTES, 3072);
-    assert_eq!(MUNMAP_PATH_BYTES, 4336);
-    assert_eq!(TEARDOWN_PATH_BYTES, 4336);
-    assert_eq!(WORST_PATH_BYTES, 4336);
-    assert_eq!(WORST_PATH_BYTES * 100 / KERNEL_STACK_BYTES, 26);
-    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 12_048);
-    const { assert!(WORST_PATH_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
+    assert_eq!(MUNMAP_CHAIN_BYTES, 4336 + 832);
+    assert_eq!(TEARDOWN_CHAIN_BYTES, 4336 + 832);
+    assert_eq!(WORST_PATH_BYTES, 5168);
+    assert_eq!(WORST_PATH_BYTES * 100 / KERNEL_STACK_BYTES, 31);
+    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 11_216);
+    const { assert!(MMAP_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
+    const { assert!(SURFACE_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
+    const { assert!(WORST_PATH_BYTES <= KERNEL_STACK_BYTES) };
 }

@@ -28,12 +28,12 @@
 use core::cell::UnsafeCell;
 
 use mmpolicy::{
-    Errno, MAX_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_MAPPING, MAX_TABLE_FRAMES_PER_PROCESS,
-    MappingRequest, PAGE_SIZE, RegionKind, UnmapRequest, VmaSet,
+    Errno, KERNEL_STACK_BYTES, MAX_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_MAPPING,
+    MAX_TABLE_FRAMES_PER_PROCESS, MappingRequest, PAGE_SIZE, RegionKind, UnmapRequest, VmaSet,
 };
 
 use crate::memory::{self, FRAME_SIZE, Frame, USER_BASE, USER_END, USER_PAGE_RW};
-use crate::userland::process::MAX_PROCS;
+use crate::userland::process::{KERNEL_STACK_SIZE, MAX_PROCS};
 use crate::userland::sched;
 use crate::userland::userptr;
 
@@ -42,6 +42,9 @@ use super::{EFAULT, ENOMEM};
 /// The allocation policy rounds, aligns, and counts pages with its own page
 /// size: it must be the kernel's page size.
 const _: () = assert!(PAGE_SIZE == FRAME_SIZE);
+
+/// Host-side stack budgets and the PCB allocator must use one denominator.
+const _: () = assert!(KERNEL_STACK_BYTES == KERNEL_STACK_SIZE);
 
 /// The policy's errno values are the kernel's errno values: the syscall ABI
 /// must not drift now that the policy lives in its own crate.
@@ -251,6 +254,30 @@ struct SurfacePtes(UnsafeCell<[u64; MAX_SURFACE_PAGES_PER_MAPPING]>);
 unsafe impl Sync for SurfacePtes {}
 
 static SURFACE_PTES: SurfacePtes = SurfacePtes(UnsafeCell::new([0; MAX_SURFACE_PAGES_PER_MAPPING]));
+
+/// Scratch storage that would otherwise consume the deepest mm call chains'
+/// stack frames. The anonymous arrays hold one in-flight mmap; the policy
+/// snapshot is only the surface dry run, never the process's published state.
+struct MmScratch {
+    mmap_frames: [Option<Frame>; MAX_PAGES_PER_MAPPING],
+    mmap_ptes: [u64; MAX_PAGES_PER_MAPPING],
+    surface_policy_check: VmaSet,
+}
+
+struct MmScratchCell(UnsafeCell<MmScratch>);
+
+// SAFETY: every access is inside an mm::IrqGuard critical section on the single
+// boot core. IF=0 excludes IRQs and context switches, sys_mmap and map_surface
+// cannot overlap, and no scratch reference escapes its guard. The real VmaSet
+// remains in ProcessMm: a dry-run failure touches only scratch, and sys_mmap
+// publishes no VMA until its commit succeeds.
+unsafe impl Sync for MmScratchCell {}
+
+static MM_SCRATCH: MmScratchCell = MmScratchCell(UnsafeCell::new(MmScratch {
+    mmap_frames: [None; MAX_PAGES_PER_MAPPING],
+    mmap_ptes: [0; MAX_PAGES_PER_MAPPING],
+    surface_policy_check: VmaSet::new(0, 0),
+}));
 
 /// Save IF and mask interrupts, restoring the previous state on drop.
 struct IrqGuard {
@@ -524,12 +551,18 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
             page = next_page;
         }
 
-        let mut frames = [None; MAX_PAGES_PER_MAPPING];
-        for slot in frames.iter_mut().take(pages) {
+        // SAFETY: this closure runs under IrqGuard on the single boot core, so
+        // no other mmap or surface dry run can borrow MM_SCRATCH. The reference
+        // stays inside this closure; clearing both arrays discards only the
+        // previous completed operation's scratch, never live process state.
+        let scratch = unsafe { &mut *MM_SCRATCH.0.get() };
+        scratch.mmap_frames.fill(None);
+        scratch.mmap_ptes.fill(0);
+        for slot in scratch.mmap_frames.iter_mut().take(pages) {
             match memory::alloc_zeroed() {
                 Some(frame) => *slot = Some(frame),
                 None => {
-                    free_frames(&frames);
+                    free_frames(&scratch.mmap_frames);
                     return ENOMEM;
                 }
             }
@@ -539,27 +572,26 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         // all data frames. Any empty parents already created stay linked but
         // are all in this process's bounded table inventory; none is freed or
         // left untracked, including the inventory-exhaustion error path.
-        let mut ptes = [0u64; MAX_PAGES_PER_MAPPING];
         for index in 0..pages {
             let Some(page) = (index as u64)
                 .checked_mul(FRAME_SIZE)
                 .and_then(|delta| start.checked_add(delta))
             else {
-                free_frames(&frames);
+                free_frames(&scratch.mmap_frames);
                 return EFAULT;
             };
-            let Some(pte) = ptes.get_mut(index) else {
-                free_frames(&frames);
+            let Some(pte) = scratch.mmap_ptes.get_mut(index) else {
+                free_frames(&scratch.mmap_frames);
                 return EFAULT;
             };
             match mm.prepare_current_leaf(root, page) {
                 Ok(address) if address != 0 => *pte = address,
                 Ok(_) | Err(PrepareError::InvalidTables | PrepareError::AlreadyMapped) => {
-                    free_frames(&frames);
+                    free_frames(&scratch.mmap_frames);
                     return EFAULT;
                 }
                 Err(PrepareError::NoFrames | PrepareError::TableLimit) => {
-                    free_frames(&frames);
+                    free_frames(&scratch.mmap_frames);
                     return ENOMEM;
                 }
             }
@@ -570,10 +602,10 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         // can become visible to ring 3 again.
         for index in 0..pages {
             let (Some(frame), Some(pte)) = (
-                frames.get(index).copied().flatten(),
-                ptes.get(index).copied(),
+                scratch.mmap_frames.get(index).copied().flatten(),
+                scratch.mmap_ptes.get(index).copied(),
             ) else {
-                rollback_committed(start, index, &ptes, &frames);
+                rollback_committed(start, index, &scratch.mmap_ptes, &scratch.mmap_frames);
                 return EFAULT;
             };
             write_entry_phys(pte, frame.start_phys() | LEAF_FLAGS);
@@ -583,7 +615,7 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
             {
                 invalidate(page);
             } else {
-                rollback_committed(start, index + 1, &ptes, &frames);
+                rollback_committed(start, index + 1, &scratch.mmap_ptes, &scratch.mmap_frames);
                 return EFAULT;
             }
         }
@@ -598,9 +630,9 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
                 (index as u64)
                     .checked_mul(FRAME_SIZE)
                     .and_then(|delta| start.checked_add(delta)),
-                frames.get(index).copied().flatten(),
+                scratch.mmap_frames.get(index).copied().flatten(),
             ) else {
-                rollback_committed(start, pages, &ptes, &frames);
+                rollback_committed(start, pages, &scratch.mmap_ptes, &scratch.mmap_frames);
                 return EFAULT;
             };
             let valid = walk_current_leaf(root, page, true)
@@ -608,7 +640,7 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
                 && memory::current_user_page_flags(page)
                     .is_some_and(|flags| flags & USER_PAGE_RW != 0);
             if !valid {
-                rollback_committed(start, pages, &ptes, &frames);
+                rollback_committed(start, pages, &scratch.mmap_ptes, &scratch.mmap_frames);
                 return EFAULT;
             }
         }
@@ -618,7 +650,7 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         // here; if it ever did, the pages committed above are rolled back
         // exactly like any other failure.
         if let Err(errno) = mm.vmas.reserve(plan) {
-            rollback_committed(start, pages, &ptes, &frames);
+            rollback_committed(start, pages, &scratch.mmap_ptes, &scratch.mmap_frames);
             return errno.code();
         }
         mm.publish();
@@ -766,7 +798,12 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
         // and length from the one policy-owned cursor, so the dry run and real
         // insertion refuse identically. The later insertion must succeed;
         // should that invariant ever break, the PTE rollback below is exact.
-        let mut policy_check = mm.vmas;
+        // SAFETY: the same single-core IF=0 exclusion as sys_mmap applies. This
+        // is only a scratch snapshot: a failed dry run cannot modify mm.vmas,
+        // and the reference ends before the real insertion below.
+        let scratch = unsafe { &mut *MM_SCRATCH.0.get() };
+        let policy_check = &mut scratch.surface_policy_check;
+        *policy_check = mm.vmas;
         policy_check
             .insert_surface(start, mapped_len)
             .map_err(|errno| errno.code())?;
