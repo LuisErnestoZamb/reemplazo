@@ -48,7 +48,7 @@ pub fn prove() {
     let waited = sys::gfx_wait_event(&mut record, 100);
     let elapsed = sys::time().saturating_sub(started);
     expect(
-        waited == 0 && elapsed >= 100 && elapsed < 2_000,
+        waited == 0 && (100..2_000).contains(&elapsed),
         b"event wait timeout/elapsed",
     );
 

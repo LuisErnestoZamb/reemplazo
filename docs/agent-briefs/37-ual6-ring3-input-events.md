@@ -1,10 +1,18 @@
 # Stage UAL-6 — a ring-3 input event service (`gfx_event_read` 40, `gfx_wait_event` 41)
 
-**Status:** ready to launch. **Small enough for one Kimi slot, and it is the
-prerequisite for UAL-10's GPUI-shaped toolkit** (the GPUI packet's
-`Window::poll_event` keeps its signature; only its **body** changes).
+**Status:** implemented and reviewed **PASS-WITH-FIXES**; the scoped review
+fixes are applied and require a fresh cross-model review before the slice is
+called verified. F3-6 lands with this slice: `perform_marker_action` now
+reads the monitor's reply and diagnoses a rejected `sendkey` immediately
+(`send_key_via_monitor`, pinned by
+`marker_action_reads_the_monitor_reply_and_reports_a_rejection`).
+**This is the prerequisite for UAL-10's GPUI-shaped toolkit** (the
+GPUI packet's `Window::poll_event` keeps its signature; only its **body**
+changes).
 
-**Author:** Kimi K3.1 Pro. **Reviewer:** a model that did not author it.
+**Author:** Kimi K3.1 Pro. **Reviewer of record:** MiniMax-M3.1-Flash.
+**Process rule:** publish the packet before the first code commit and re-derive
+its gate numbers against the tree the slice lands on.
 
 **Goal:** a ring-3 process can read keyboard and mouse events from the
 kernel, without stealing them from the kernel's own shell, and can **wait**
@@ -109,9 +117,11 @@ refusal in `dropped()`. That is the policy this slice adopts, unchanged:
   never silently overwritten;
 - the refusal is **counted**;
 - the refusal is **loud, once per boot**: one serial line
-  `gfx: event queue overflow (dropped events refused)` — **not** one line
-  per attempt. (This is B2d's F3-3 lesson: an unbounded diagnostic is a
-  log-spam vector on a 120 GB / 2.9 GB target.)
+  `gfx: event queue overflow (dropped events refused, dropped=N)` — **not** one
+  line per attempt. `N` is the service's running combined refusal count (queue
+  overflow plus non-ASCII), read through its `dropped()` accessor. (This is
+  B2d's F3-3 lesson: an unbounded diagnostic is a log-spam vector on a
+  120 GB / 2.9 GB target.)
 
 The same one-line-per-boot rule applies to the **non-ASCII key** case
 (§3.2).
@@ -384,10 +394,20 @@ enum MarkerAction { SendKey(&'static str) }     // "a", "ret", "esc", ...
 - an action that fails (the monitor is unreachable, the write fails) is
   **loud**: it prints the error and **fails the lane**. It is never a
   silent skip.
+- the action **reads the monitor's reply** after writing the command
+  (F3-6): a `sendkey` QEMU **rejects** — any output between the command and
+  the monitor's next `(qemu)` prompt — is reported immediately with the
+  rejection text and **fails the lane**, instead of surfacing seconds later
+  as a lane timeout with no cause. On success the reply is empty and the
+  action stays silent.
 
 The marker list for `smoke-user` gains **two** entries, in this order:
 `USER_EVENT_WAITING` then `USER_EVENT_OK`, between `USER_NET_OK` and
-`USER_RETURN_OK`. The chain goes from **36** markers to **38**.
+`USER_RETURN_OK`. Re-derived from the landed `xtask/src/main.rs` list, the chain
+goes from **37 entries / 36 `_OK` markers** to **39 entries / 37 `_OK`
+markers**. The two non-`_OK` entries are B2b's
+`gfx: ring-3 compositor installed` install line and UAL-6's
+`USER_EVENT_WAITING`.
 
 **The action index must be computed, not hard-coded**: derive it from the
 marker list (`markers.iter().position(|m| *m == "USER_EVENT_WAITING")`)
@@ -398,9 +418,9 @@ then pass or fail for the wrong reason.
 ### 5.4 The `smoke-user` chain must otherwise be unchanged
 
 - the plain `smoke` chain: **27** markers, unchanged;
-- `smoke-user`: **38** markers, the **two** new ones in the documented
-  position, and **exactly one** `gfx: window intersects the console band`
-  immediately before `USER_WINDOW_OK` (B2b's invariant);
+- `smoke-user`: **39 entries / 37 `_OK` markers**, the **two** new entries in
+  the documented position, and **exactly one** `gfx: window intersects the
+  console band` immediately before `USER_WINDOW_OK` (B2b's invariant);
 - **zero** `gfx: ring-3 compositor` lines in the plain `smoke` lane
   (B2b's neutrality invariant);
 - the `wmtest` lane's nine PPM frames: **byte-identical**.
@@ -482,10 +502,14 @@ increasing in file order**, so this is mandatory, not cosmetic.
 | 6 | `cargo clippy --workspace --all-targets -- -D warnings` | **101, pre-existing** (`user/hello`) — do not fix it |
 | 7 | the **ABI drift guard** | green — the kernel, `userlib` and the doc agree on **42** numbers `0..=41` |
 | 8 | the **plain `smoke`** chain | **27** markers, unchanged; **zero** `gfx: ring-3 compositor` lines |
-| 9 | the **`smoke-user`** chain | **38** markers; `USER_EVENT_WAITING` then `USER_EVENT_OK` between `USER_NET_OK` and `USER_RETURN_OK`; exactly **one** `gfx: window intersects the console band` |
+| 9 | the **`smoke-user`** chain | **39 entries / 37 `_OK` markers** (37 entries / 36 `_OK` markers before UAL-6); `USER_EVENT_WAITING` then `USER_EVENT_OK` between `USER_NET_OK` and `USER_RETURN_OK`; exactly **one** `gfx: window intersects the console band` |
 | 10 | the **`wmtest`** PPM frames | **nine**, byte-identical (SHA-256) |
 | 11 | the **overflow** mutation | in a scratch copy, fill the queue and show the **refusal** (the old event survives, the count rises, and **one** line per boot is printed) |
-| 12 | the **timeout** mutation | in a scratch copy, make the wait return immediately and show the ring-3 proof's `elapsed >= 100 ms` assertion goes **red** |
+| 12 | the **timeout** mutation — **CLOSED by the operator's QEMU lane** | in an isolated `ce336ce` clone, computing the deadline as *now* made `cargo xtask smoke-user` exit **1** with `FATAL: unet: event wait timeout/elapsed`, and `USER_EVENT_WAITING` was never printed; the unmutated control exited **0** with the full 39-entry chain. Evidence: `/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/lane-logs-ual6-timeout/` (`smoke-user-mutated.log`, `smoke-user-control.log`) |
+
+**F2-1 closure record.** MiniMax-M3.1-Flash found gate 12's original host-model
+evidence unauditable. The operator's real-guest mutation/control pair above is
+the replacement evidence; the author and reviewer ran no Docker/QEMU lane.
 
 **Do NOT run any Docker/QEMU lane** (`cargo xtask smoke*`, `desktoptest`,
 `wmtest`, `stdhello-test`). The operator owns those exclusively; the

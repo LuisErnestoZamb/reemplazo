@@ -32,6 +32,7 @@ const FLAG_BUTTON_STATE_CHANGE: u8 = 2;
 struct EventState {
     queue: EventQueue,
     previous_buttons: u32,
+    owner_pid: Option<u32>,
     overflow_reported: bool,
     non_ascii_dropped: u32,
     non_ascii_reported: bool,
@@ -42,10 +43,16 @@ impl EventState {
         Self {
             queue: EventQueue::new(),
             previous_buttons: 0,
+            owner_pid: None,
             overflow_reported: false,
             non_ascii_dropped: 0,
             non_ascii_reported: false,
         }
+    }
+
+    /// Total refused events, including both queue overflow and non-ASCII keys.
+    pub(in crate::userland) fn dropped(&self) -> u32 {
+        self.queue.dropped().saturating_add(self.non_ascii_dropped)
     }
 }
 
@@ -96,56 +103,46 @@ fn with_state<R>(f: impl FnOnce(&mut EventState) -> R) -> R {
     IrqGuard::new().with_state(f)
 }
 
-/// Clear only the owner's unread events. Drop counters and their once-per-boot
-/// diagnostic latches remain global for the whole boot.
-pub(in crate::userland) fn release_pid(_pid: u32) {
+/// Clear only the recorded console owner's unread events. Drop counters and
+/// their once-per-boot diagnostic latches remain global for the whole boot.
+pub(in crate::userland) fn release_pid(pid: u32) {
     with_state(|state| {
-        for _ in 0..EVENT_QUEUE_CAP {
-            if state.queue.pop().is_none() {
-                break;
+        if state.owner_pid == Some(pid) {
+            for _ in 0..EVENT_QUEUE_CAP {
+                if state.queue.pop().is_none() {
+                    break;
+                }
             }
+            state.previous_buttons = 0;
+            state.owner_pid = None;
         }
-        state.previous_buttons = 0;
     });
 }
 
-/// The exact `console::encode_key` vocabulary. Non-ASCII characters return
-/// `None`; the pump counts and refuses them before they enter the queue.
-fn encode_key(key: Key) -> Option<u32> {
-    use crate::userland::console::KEY_EXT_BASE;
-
-    let code = match key {
-        Key::Char(c) if c.is_ascii() => c as u8 as i64,
-        Key::Char(_) => return None,
-        Key::Enter => 0x0D,
-        Key::Backspace => 0x08,
-        Key::Tab => 0x09,
-        Key::Esc => 0x1B,
-        Key::Delete => 0x7F,
-        Key::Up => KEY_EXT_BASE,
-        Key::Down => KEY_EXT_BASE + 1,
-        Key::Left => KEY_EXT_BASE + 2,
-        Key::Right => KEY_EXT_BASE + 3,
-        Key::Home => KEY_EXT_BASE + 4,
-        Key::End => KEY_EXT_BASE + 5,
-        Key::PageUp => KEY_EXT_BASE + 6,
-        Key::PageDown => KEY_EXT_BASE + 7,
-    };
-    Some(code as u32)
+fn drop_non_ascii(state: &mut EventState) {
+    state.non_ascii_dropped = state.non_ascii_dropped.saturating_add(1);
+    if !state.non_ascii_reported {
+        state.non_ascii_reported = true;
+        serial_println!(
+            "gfx: non-ASCII key event dropped (not delivered, dropped={})",
+            state.dropped()
+        );
+    }
 }
 
 fn push_event(state: &mut EventState, event: Event) {
-    if matches!(event, Event::Key(Key::Char(c)) if !c.is_ascii()) {
-        state.non_ascii_dropped = state.non_ascii_dropped.saturating_add(1);
-        if !state.non_ascii_reported {
-            state.non_ascii_reported = true;
-            serial_println!("gfx: non-ASCII key event dropped (not delivered)");
-        }
+    if let Event::Key(key) = event
+        && console::encode_key(key).is_none()
+    {
+        drop_non_ascii(state);
         return;
     }
     if !state.queue.push(event) && !state.overflow_reported {
         state.overflow_reported = true;
-        serial_println!("gfx: event queue overflow (dropped events refused)");
+        serial_println!(
+            "gfx: event queue overflow (dropped events refused, dropped={})",
+            state.dropped()
+        );
     }
 }
 
@@ -183,8 +180,14 @@ fn encode_mouse(event: MouseEvent, previous_buttons: &mut u32) -> [u8; EVENT_REC
     record
 }
 
-fn encode_key_event(key: Key) -> Option<[u8; EVENT_RECORD_LEN]> {
-    let code = encode_key(key)?;
+fn encode_key_event(state: &mut EventState, key: Key) -> Option<[u8; EVENT_RECORD_LEN]> {
+    let code = match console::encode_key(key) {
+        Some(code) => code,
+        None => {
+            drop_non_ascii(state);
+            return None;
+        }
+    };
     let mut record = [0u8; EVENT_RECORD_LEN];
     record[0] = EVENT_KEY;
     record[4..8].copy_from_slice(&code.to_le_bytes());
@@ -197,7 +200,7 @@ fn next_record() -> Option<[u8; EVENT_RECORD_LEN]> {
     with_state(|state| {
         pump(state);
         match state.queue.pop()? {
-            Event::Key(key) => encode_key_event(key),
+            Event::Key(key) => encode_key_event(state, key),
             Event::Mouse(mouse) => Some(encode_mouse(mouse, &mut state.previous_buttons)),
         }
     })
@@ -208,6 +211,9 @@ fn validate_request(buf: u64, len: u64) -> Result<(), i64> {
     if perm != 0 {
         return Err(perm);
     }
+    // Mirror the console token after its claim succeeds; release_pid checks
+    // this recorded pid independently instead of trusting every caller.
+    with_state(|state| state.owner_pid = console::owner());
     if len < EVENT_RECORD_LEN as u64 || len > userptr::MAX_IO_LEN as u64 {
         return Err(EINVAL);
     }

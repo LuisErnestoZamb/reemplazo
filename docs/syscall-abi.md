@@ -238,14 +238,18 @@ the table above records.
   bytes 12–15 are `c` (zero for a key, or the mouse button bitmask: left 1,
   right 2, middle 4). Key codes are exactly `key_read`'s vocabulary: ASCII and
   control bytes `0x01..=0x7F`, then Up, Down, Left, Right, Home, End, PageUp
-  and PageDown as `0x80..=0x87`. Non-ASCII characters are counted and refused,
-  never mangled. The first ring-3 consumer claims the existing console input
-  token; a foreign consumer gets `EPERM` before it can pump either decoder.
-  Owner teardown drains every queued event and resets the delivered button
-  baseline, so the next owner inherits no stale input. The queue holds 64
-  events; a full queue refuses the new event and increments its drop counter
-  rather than overwriting an older event. Overflow and non-ASCII refusal each
-  print at most one serial diagnostic per boot.
+  and PageDown as `0x80..=0x87`, produced by the same `console::encode_key` as
+  `key_read`. Non-ASCII characters are counted and refused, never mangled. The
+  first ring-3 consumer claims the existing console input token; a foreign
+  consumer gets `EPERM` before it can pump either decoder. The service records
+  that token's owner pid, and owner teardown drains every queued event and
+  resets the delivered button baseline only when the release pid matches, so
+  the next owner inherits no stale input and a foreign release cannot drain the
+  queue. The queue holds 64 events; a full queue refuses the new event and
+  increments its drop counter rather than overwriting an older event. Overflow
+  and non-ASCII refusal each print at most one serial diagnostic per boot; both
+  diagnostics read the service's `dropped()` accessor and report its running
+  combined count of queue-overflow and non-ASCII refusals.
   `gfx_wait_event` uses an absolute `now_ms() + timeout_ms` deadline, saturating
   on addition. It pumps and pops before checking that deadline, so a zero
   timeout is exactly one non-blocking poll. A timeout above 60,000 ms is
