@@ -78,10 +78,16 @@ const TOOLS_IMAGE: &str = "reemplazo-tools";
 /// proved too tight the day the kernel crossed 2 MiB; 60 s keeps the
 /// failure mode honest (the guest is still *working*, not hung — every
 /// poll/socket wait has its own bound).
-/// Budget for the installer chain. Dominated by real network fetches
-/// (GitHub ls-remote/fetch/push), which vary well past 60 s on a slow
-/// link — the text-mode baseline needs the same headroom as graphics.
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(90);
+/// Budget for the installer chain; its cost grows with the repository's
+/// file count. Measured guest phases on the current tree were ≈ 55 s for
+/// boot + network + git fetch (a 1,644,690-byte pack over TLS), ≈ 34 s for
+/// checkout (333 files / 94 dirs), ≈ 11 s for the store (426 loose objects,
+/// the index, and 95 rebuilt trees), ≈ 3 s for fresh-mount verification, and
+/// ≈ 4 s to encode the push pack before the refusal at 108.1 s. The push
+/// POST, network installer, host `git index-pack --strict`, and second QEMU
+/// boot still follow. 300 s leaves headroom; each poll/socket wait retains
+/// its own deadline, so a genuinely hung guest still fails loudly.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// ([`KEYBOARD_PHASE_TIMEOUT`]) because it starts only once the shell
 /// is up.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
