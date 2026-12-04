@@ -2336,14 +2336,40 @@ fn guest_halt_diagnostic(markers: &[&str], next_marker: usize, line: &str) -> St
     )
 }
 
-/// Halt tokens emitted by the kernel and ring-3 apps. `PANIC:` includes the
-/// heap OOM path; `syscall:` covers `syscall: exit(…)`; `tcp:` covers
-/// `tcp: connect rejected`. `EXC:` is deliberately absent: the plain smoke's
-/// breakpoint exception resumes cleanly.
-const HALT_TOKENS: [&str; 4] = ["FATAL:", "PANIC:", "syscall:", "tcp:"];
+/// Halt signatures emitted by the kernel and the ring-3 apps, matched as
+/// **substrings** of a serial line.
+///
+/// * `FATAL:` — the kernel's deliberate-failure prefix (`fatal()` helpers) and
+///   the ring-3 apps' own failure writes (`user/net`, `user/edit`, …).
+/// * `PANIC:` — the kernel's panic handler (`kernel/src/main.rs`), which is
+///   also the heap's out-of-memory signature.
+/// * `tcp: connect rejected` — the refused-connect halt
+///   (`kernel/src/netstack.rs`).
+/// * `syscall: exit(…)` **plus** `no process scheduler yet` — the bare
+///   `exit` syscall's fail-closed halt (`kernel/src/userland/syscall.rs`).
+///
+/// The `tcp:` and `syscall:` **prefixes** are not signatures on their own:
+/// the same prefixes carry routine lines on the success path of the boot
+/// chain's TCP proof (`tcp: connected to …`, `tcp: <status line>`,
+/// `tcp: connection closed cleanly …`) and of every ring-3 process's normal
+/// exit (`syscall: exit(…) -> back to idle`). Only the phrase discriminates,
+/// so a bare `tcp:` / `syscall:` token would abort a *green* lane.
+///
+/// `EXC:` is deliberately absent: the plain smoke's breakpoint exception
+/// resumes cleanly. `USER_FAULT:` is deliberately absent too: it kills the
+/// *task*, not the guest.
+const HALT_SIGNATURES: [&str; 3] = ["FATAL:", "PANIC:", "tcp: connect rejected"];
 
-/// Match whole whitespace-delimited tokens, so a halt after a shell prompt or
-/// an unterminated ring-3 write is still seen without matching `USER_FAULT:`.
+/// The two halves of the halting ring-3 `exit`. The routine exit shares the
+/// `syscall: exit(` prefix and differs only in the suffix.
+const HALT_SYSCALL_SIGNATURE: [&str; 2] = ["syscall: exit(", "no process scheduler yet"];
+
+/// Match a halt **anywhere** in the line. The shell's prompt and the ring-3
+/// `write` syscall both print without a newline, so a halt can land
+/// mid-line — `reemplazo> FATAL: …` or, when the preceding ring-3 write left
+/// no trailing separator, `USER_NET_OK polls=3FATAL: …`. A whole-token or
+/// whole-line match would miss the second shape.
+///
 /// A line explicitly labelled `diagnostic:` is quoted diagnostic prose, not a
 /// guest halt emission; its example tokens must not stop the lane.
 fn is_guest_halt(line: &str) -> bool {
@@ -2354,9 +2380,15 @@ fn is_guest_halt(line: &str) -> bool {
     if first == "diagnostic:" {
         return false;
     }
-    core::iter::once(first)
-        .chain(tokens)
-        .any(|token| HALT_TOKENS.contains(&token))
+    if HALT_SIGNATURES
+        .iter()
+        .any(|signature| line.contains(signature))
+    {
+        return true;
+    }
+    HALT_SYSCALL_SIGNATURE
+        .iter()
+        .all(|part| line.contains(part))
 }
 
 /// Read serial lines until `*next_marker == target`, the guest halts, or
@@ -2364,10 +2396,12 @@ fn is_guest_halt(line: &str) -> bool {
 ///
 /// `Ok(true)` means the target was reached, `Ok(false)` means the deadline or
 /// channel EOF arrived first, and `Err(line)` means the guest printed a halt.
-/// The real halt emissions are `FATAL:`, `PANIC:`, `syscall: exit(…)` and
-/// `tcp: connect rejected`. Whole-token matching also catches one that lands
-/// mid-line; `EXC:` deliberately does not trip because the plain smoke's
-/// breakpoint exception resumes cleanly.
+/// The real halt emissions are `FATAL:`, `PANIC:`, `syscall: exit(…) — no
+/// process scheduler yet` and `tcp: connect rejected`; the routine lines that
+/// share their prefixes (`tcp: connected to …`, `syscall: exit(…) -> back to
+/// idle`) are not halts. The match is a substring match, so a halt that lands
+/// mid-line is still seen; `EXC:` deliberately does not trip because the
+/// plain smoke's breakpoint exception resumes cleanly.
 ///
 /// `exact` requires the trimmed line to equal the expected marker
 /// instead of merely containing it — used for `KEYBOARD_OK`, which must
@@ -2783,8 +2817,66 @@ mod tests {
     fn marker_wait_midline_halts_return_early() {
         assert_halt_line("reemplazo> FATAL: git: store: push: pack object refused: PackTooLarge");
         assert_halt_line("USER_NET_OK polls=3 PANIC: memory allocation failed");
-        assert_halt_line("USER_NET_OK polls=3 syscall: exit(1)");
+        // The **halting** ring-3 exit carries the `— no process scheduler
+        // yet` suffix; the routine one says `-> back to idle` and is pinned
+        // as a non-halt in `routine_tcp_and_syscall_lines_are_not_halts`.
+        assert_halt_line("USER_NET_OK polls=3 syscall: exit(1) — no process scheduler yet");
         assert_halt_line("USER_NET_OK polls=3 tcp: connect rejected: ConnectionRefused");
+    }
+
+    /// The ring-3 `write` syscall prints **without a newline**, so the next
+    /// kernel emission is concatenated onto it with no separator at all. A
+    /// whole-token or whole-line match misses that shape; a substring match
+    /// catches it.
+    #[test]
+    fn marker_wait_unterminated_ring3_write_halts_return_early() {
+        assert_halt_line("USER_NET_OK polls=3FATAL: unet: recv errno 5");
+        assert_halt_line("USER_NET_OK polls=3PANIC: memory allocation failed");
+        assert_halt_line("USER_NET_OK polls=3tcp: connect rejected: ConnectionRefused");
+        assert_halt_line("USER_NET_OK polls=3syscall: exit(1) — no process scheduler yet");
+    }
+
+    /// The routine lines that share the `tcp:` and `syscall:` prefixes with
+    /// the two halting emissions. Every one of them is on the **success**
+    /// path of a lane — the boot chain's `TCP_OK` proof and every ring-3
+    /// process's normal exit — so classifying them as halts aborts a green
+    /// lane. This is the regression the bare `tcp:` / `syscall:` tokens
+    /// introduced.
+    #[test]
+    fn routine_tcp_and_syscall_lines_are_not_halts() {
+        for routine in [
+            "tcp: connected to 140.82.113.4:80",
+            "tcp: connected to 140.82.112.3:80",
+            "tcp: HTTP/1.1 200 OK",
+            "tcp: (status line contains non-printable bytes)",
+            "tcp: connection closed cleanly (TimeWait)",
+            "tcp: connection closed cleanly (Closed)",
+            "syscall: exit(0) -> back to idle",
+            "syscall: exit(1) -> back to idle",
+        ] {
+            assert!(
+                !is_guest_halt(routine),
+                "the routine line {routine} was classified as a guest halt"
+            );
+        }
+    }
+
+    /// The exhaustive list of the guest's halting emissions (re-derived from
+    /// the kernel and the ring-3 apps): the two prefixes and the two phrases.
+    #[test]
+    fn every_halting_emission_is_a_halt() {
+        for halting in [
+            "FATAL: git: push: refused",
+            "FATAL: unet: recv errno 5",
+            "PANIC: memory allocation of 8388608 bytes failed",
+            "tcp: connect rejected: ConnectionRefused",
+            "syscall: exit(1) — no process scheduler yet",
+        ] {
+            assert!(
+                is_guest_halt(halting),
+                "the halting line {halting} was not classified as a guest halt"
+            );
+        }
     }
 
     #[test]
@@ -2796,6 +2888,9 @@ mod tests {
         assert!(!is_guest_halt("diagnostic: \"PANIC:\" is quoted too"));
         assert!(!is_guest_halt(
             "EXC: breakpoint at rip=0x1234 — resumed cleanly"
+        ));
+        assert!(!is_guest_halt(
+            "EXC: unexpected IRQ 33 (all but IRQ0 masked)"
         ));
     }
 
