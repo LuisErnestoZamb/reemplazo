@@ -69,6 +69,8 @@ pub const NR_GFX_WINDOW_DESTROY: u64 = 39;
 // kernel/src/userland/gfx_event.rs).
 pub const NR_GFX_EVENT_READ: u64 = 40;
 pub const NR_GFX_WAIT_EVENT: u64 = 41;
+/// Fixed size of one ring-3 keyboard/mouse event record.
+pub const EVENT_RECORD_LEN: usize = 16;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -550,6 +552,51 @@ pub fn gfx_window_destroy(window: i64) -> i64 {
 
 // --- UAL-6: ring-3 input events --------------------------------------------
 
+/// Decoded form of the kernel's fixed 16-byte event record. `a` and `b` are
+/// signed so mouse deltas keep their sign; a key uses only `a`. `c` carries
+/// the mouse button bitmask (left 1, right 2, middle 4), or zero for a key.
+/// The two reserved wire bytes at offsets 2–3 are checked and not retained.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventRecord {
+    pub kind: u8,
+    pub flags: u8,
+    pub a: i32,
+    pub b: i32,
+    pub c: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<EventRecord>() == EVENT_RECORD_LEN);
+
+impl EventRecord {
+    /// Decode one complete little-endian record. Returns `None` for a short
+    /// slice, nonzero reserved bytes, an unknown kind, malformed flags, an
+    /// invalid key code/payload, or unknown mouse button bits. No input length
+    /// or field can cause an out-of-bounds read.
+    pub fn from_bytes(bytes: &[u8]) -> Option<EventRecord> {
+        if bytes.len() < EVENT_RECORD_LEN || bytes[2] != 0 || bytes[3] != 0 {
+            return None;
+        }
+        let kind = bytes[0];
+        let flags = bytes[1];
+        let a = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let b = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let c = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let valid = match kind {
+            1 => flags == 0 && (1..=0x87).contains(&a) && b == 0 && c == 0,
+            2 => flags & !0x03 == 0 && c & !0x07 == 0,
+            _ => false,
+        };
+        valid.then_some(EventRecord {
+            kind,
+            flags,
+            a,
+            b,
+            c,
+        })
+    }
+}
+
 /// Poll one 16-byte keyboard/mouse event record without waiting. Returns 16,
 /// `0` when no event is ready, or a negative errno. The first ring-3 input
 /// consumer owns the console's input token exclusively.
@@ -786,5 +833,61 @@ mod arch {
             );
         }
         ret
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EVENT_RECORD_LEN, EventRecord};
+
+    fn record(kind: u8, flags: u8, a: i32, b: i32, c: u32) -> [u8; EVENT_RECORD_LEN] {
+        let mut bytes = [0u8; EVENT_RECORD_LEN];
+        bytes[0] = kind;
+        bytes[1] = flags;
+        bytes[4..8].copy_from_slice(&a.to_le_bytes());
+        bytes[8..12].copy_from_slice(&b.to_le_bytes());
+        bytes[12..16].copy_from_slice(&c.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn event_record_decodes_key_and_signed_mouse_fields() {
+        let key = EventRecord::from_bytes(&record(1, 0, 0x80, 0, 0));
+        assert_eq!(
+            key,
+            Some(EventRecord {
+                kind: 1,
+                flags: 0,
+                a: 0x80,
+                b: 0,
+                c: 0,
+            })
+        );
+        let mouse = EventRecord::from_bytes(&record(2, 3, -7, 11, 5));
+        assert_eq!(
+            mouse,
+            Some(EventRecord {
+                kind: 2,
+                flags: 3,
+                a: -7,
+                b: 11,
+                c: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn event_record_refuses_truncation_and_malformed_fields() {
+        assert_eq!(EventRecord::from_bytes(&[0; EVENT_RECORD_LEN - 1]), None);
+        assert_eq!(EventRecord::from_bytes(&record(0, 0, 0, 0, 0)), None);
+        assert_eq!(EventRecord::from_bytes(&record(1, 1, 0x61, 0, 0)), None);
+        assert_eq!(EventRecord::from_bytes(&record(1, 0, 0, 0, 0)), None);
+        assert_eq!(EventRecord::from_bytes(&record(1, 0, 0x88, 0, 0)), None);
+        assert_eq!(EventRecord::from_bytes(&record(1, 0, 0x61, 1, 0)), None);
+        assert_eq!(EventRecord::from_bytes(&record(2, 4, 0, 0, 0)), None);
+        assert_eq!(EventRecord::from_bytes(&record(2, 0, 0, 0, 8)), None);
+        let mut reserved = record(1, 0, 0x61, 0, 0);
+        reserved[2] = 1;
+        assert_eq!(EventRecord::from_bytes(&reserved), None);
     }
 }

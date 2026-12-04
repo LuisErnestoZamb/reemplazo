@@ -891,6 +891,13 @@ fn shelltest(root: &Path) -> bool {
     ok
 }
 
+/// An action fired immediately after its marker index is observed, before the
+/// next marker is awaited. Key names are QEMU HMP `QKeyCode` values.
+#[derive(Clone, Copy, Debug)]
+enum MarkerAction {
+    SendKey(&'static str),
+}
+
 fn smoke_user(root: &Path) -> bool {
     let markers: Vec<&str> = vec![
         "BOOT_OK",
@@ -938,11 +945,22 @@ fn smoke_user(root: &Path) -> bool {
         // posts to the chat mock over syscalls 16-19 and compares the reply
         // before calling exit(0).
         "USER_NET_OK",
+        // UAL-6: an empty-queue bounded wait, then a real HMP `a` key.
+        "USER_EVENT_WAITING",
+        "USER_EVENT_OK",
         "USER_RETURN_OK",
         "SCHED_RR_OK",
         "USER_YIELD_OK",
         "USER_FAULT_OK",
     ];
+    let Some(waiting_index) = markers
+        .iter()
+        .position(|marker| *marker == "USER_EVENT_WAITING")
+    else {
+        eprintln!("smoke-user: USER_EVENT_WAITING is missing from the marker list");
+        return false;
+    };
+    let actions = [(waiting_index, MarkerAction::SendKey("a"))];
     if !iso_inner(root, false, true, false, false) {
         return false;
     }
@@ -951,6 +969,7 @@ fn smoke_user(root: &Path) -> bool {
         "smoke-user",
         &markers,
         &[],
+        &actions,
         SMOKE_TIMEOUT,
         &[],
         &[],
@@ -1002,6 +1021,7 @@ fn smoke(root: &Path) -> bool {
         "smoke",
         &markers,
         &["gfx: ring-3 compositor"],
+        &[],
         SMOKE_TIMEOUT,
         &[],
         &[],
@@ -1103,6 +1123,7 @@ fn smoke_install(root: &Path) -> bool {
             "GIT_PUSH_OK",
             "NETINST_OK",
         ],
+        &[],
         &[],
         INSTALL_TIMEOUT,
         &disks,
@@ -1652,6 +1673,7 @@ fn run_two_vm_ssh(root: &Path, iso_dir: &Path, server_disk: &Path, client_disk: 
         SSH_CLIENT_MARKERS.len(),
         Instant::now() + SSH_SMOKE_TIMEOUT,
         false,
+        &mut ignore_marker,
     ) {
         Ok(ok) => (ok, None),
         Err(line) => (false, Some(line)),
@@ -2059,11 +2081,23 @@ fn boot_assert(
     label: &str,
     markers: &[&str],
     forbidden: &[&str],
+    actions: &[(usize, MarkerAction)],
     timeout: Duration,
     disks: &[&Path],
     ahci_disks: &[&Path],
     keyboard: bool,
 ) -> bool {
+    let boot_target = if keyboard {
+        markers.len() - 1
+    } else {
+        markers.len()
+    };
+    if let Some((index, _)) = actions.iter().find(|(index, _)| *index >= boot_target) {
+        eprintln!(
+            "{label}: marker action index {index} is outside the boot-phase marker range 0..{boot_target}"
+        );
+        return false;
+    }
     let iso_path = root.join("target/iso-root/os.iso");
     let Some(invocation) = qemu_invocation(
         root,
@@ -2075,7 +2109,7 @@ fn boot_assert(
         return false;
     };
     drive_vm_with_forbidden(
-        root, label, markers, forbidden, timeout, keyboard, invocation,
+        root, label, markers, forbidden, actions, timeout, keyboard, invocation,
     )
 }
 
@@ -2115,7 +2149,16 @@ fn drive_vm(
     keyboard: bool,
     invocation: Invocation,
 ) -> bool {
-    drive_vm_with_forbidden(root, label, markers, &[], timeout, keyboard, invocation)
+    drive_vm_with_forbidden(
+        root,
+        label,
+        markers,
+        &[],
+        &[],
+        timeout,
+        keyboard,
+        invocation,
+    )
 }
 
 /// `drive_vm` with a forbidden-substring check over every collected line.
@@ -2124,11 +2167,13 @@ fn drive_vm(
 /// if it regressed, would happen during boot — long before `KEYBOARD_OK` — so
 /// the check covers the neutrality case it exists for without claiming total
 /// post-marker coverage.
+#[allow(clippy::too_many_arguments)]
 fn drive_vm_with_forbidden(
     root: &Path,
     label: &str,
     markers: &[&str],
     forbidden: &[&str],
+    actions: &[(usize, MarkerAction)],
     timeout: Duration,
     keyboard: bool,
     (prog, args, container, mut mock): Invocation,
@@ -2187,6 +2232,16 @@ fn drive_vm_with_forbidden(
         markers.len()
     };
     let boot_deadline = Instant::now() + timeout;
+    let mut action_failed = false;
+    let mut on_boot_marker = |observed: usize| {
+        for (index, action) in actions {
+            if *index == observed && !perform_marker_action(root, label, *action, boot_deadline) {
+                action_failed = true;
+                return false;
+            }
+        }
+        true
+    };
     let boot_result = wait_for_markers(
         &rx,
         markers,
@@ -2195,6 +2250,7 @@ fn drive_vm_with_forbidden(
         boot_target,
         boot_deadline,
         false,
+        &mut on_boot_marker,
     );
     let boot_ok = matches!(&boot_result, Ok(true));
     let mut guest_halt = boot_result.err();
@@ -2205,6 +2261,7 @@ fn drive_vm_with_forbidden(
     // does not count).
     let phase_deadline = Instant::now() + KEYBOARD_PHASE_TIMEOUT;
     if keyboard && boot_ok && type_echo_command(root, phase_deadline) {
+        let mut no_marker_action = |_| true;
         let keyboard_result = wait_for_markers(
             &rx,
             markers,
@@ -2213,6 +2270,7 @@ fn drive_vm_with_forbidden(
             markers.len(),
             phase_deadline,
             true,
+            &mut no_marker_action,
         );
         if let Err(line) = keyboard_result {
             guest_halt = Some(line);
@@ -2227,7 +2285,8 @@ fn drive_vm_with_forbidden(
             .map(|needle| (needle, line))
     });
     let markers_passed = next_marker == markers.len();
-    let passed = markers_passed && forbidden_hit.is_none() && guest_halt.is_none();
+    let passed =
+        markers_passed && !action_failed && forbidden_hit.is_none() && guest_halt.is_none();
     stop_vm(&mut child, container.as_deref(), &mut mock);
 
     if let Some((needle, line)) = forbidden_hit {
@@ -2236,6 +2295,9 @@ fn drive_vm_with_forbidden(
     if passed {
         println!("{label}: PASS — kernel reached {}", markers.join(" + "));
     } else {
+        if action_failed {
+            eprintln!("{label}: FAIL — a mid-marker action failed");
+        }
         if let Some(line) = guest_halt.as_deref() {
             let after = next_marker
                 .checked_sub(1)
@@ -2259,6 +2321,10 @@ fn drive_vm_with_forbidden(
     passed
 }
 
+fn ignore_marker(_observed: usize) -> bool {
+    true
+}
+
 /// Read serial lines until `*next_marker == target`, the guest halts, or
 /// `deadline` passes; every line is logged and kept for the failure dump.
 ///
@@ -2273,7 +2339,9 @@ fn drive_vm_with_forbidden(
 /// instead of merely containing it — used for `KEYBOARD_OK`, which must
 /// be the shell's `echo` *output*: the typed characters `echo
 /// KEYBOARD_OK` also appear in the input echo, and that alone proves
-/// only decoding, not builtin execution.
+/// only decoding, not builtin execution. `on_marker` runs synchronously after
+/// each observed marker and may fail the whole lane (the mid-marker HMP action).
+#[allow(clippy::too_many_arguments)]
 fn wait_for_markers(
     rx: &mpsc::Receiver<String>,
     markers: &[&str],
@@ -2282,6 +2350,7 @@ fn wait_for_markers(
     target: usize,
     deadline: Instant,
     exact: bool,
+    on_marker: &mut dyn FnMut(usize) -> bool,
 ) -> Result<bool, String> {
     while *next_marker < target {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2300,11 +2369,53 @@ fn wait_for_markers(
             line.contains(expected)
         };
         if matched {
+            let observed = *next_marker;
             *next_marker += 1;
+            if !on_marker(observed) {
+                collected.push(line);
+                return Ok(false);
+            }
         }
         collected.push(line);
     }
     Ok(*next_marker == target)
+}
+
+/// Execute one action in the same boot deadline as the marker wait. Failure is
+/// deliberately loud and makes `drive_vm_with_forbidden` stop and fail the lane.
+fn perform_marker_action(
+    root: &Path,
+    label: &str,
+    action: MarkerAction,
+    deadline: Instant,
+) -> bool {
+    match action {
+        MarkerAction::SendKey(key) => {
+            let addr = ("127.0.0.1", monitor_port(root));
+            let mut stream = loop {
+                match TcpStream::connect(addr) {
+                    Ok(stream) => break stream,
+                    Err(error) if Instant::now() < deadline => {
+                        println!("smoke| monitor {} not ready ({error}); retrying", addr.1);
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "{label}: cannot reach QEMU monitor for sendkey {key} at {}:{}: {error}",
+                            addr.0, addr.1
+                        );
+                        return false;
+                    }
+                }
+            };
+            if let Err(error) = writeln!(stream, "sendkey {key}") {
+                eprintln!("{label}: monitor write failed for sendkey {key}: {error}");
+                return false;
+            }
+            println!("{label}: marker action sendkey {key}");
+            true
+        }
+    }
 }
 
 /// Connect to QEMU's HMP monitor (bounded retry — it may not be
@@ -2501,6 +2612,7 @@ mod tests {
             2,
             Instant::now() + Duration::from_secs(30),
             false,
+            &mut ignore_marker,
         );
 
         assert_eq!(outcome, Err(fatal.to_string()));
@@ -2531,6 +2643,7 @@ mod tests {
             1,
             Instant::now() + Duration::from_secs(1),
             false,
+            &mut ignore_marker,
         );
 
         assert_eq!(outcome, Ok(true));
@@ -2555,6 +2668,7 @@ mod tests {
             1,
             Instant::now() - Duration::from_secs(1),
             false,
+            &mut ignore_marker,
         );
 
         assert_eq!(outcome, Ok(false));
@@ -2582,10 +2696,44 @@ mod tests {
             1,
             Instant::now() + Duration::from_secs(1),
             false,
+            &mut ignore_marker,
         );
 
         assert_eq!(outcome, Ok(true));
         assert_eq!(next_marker, 1);
+        drop(tx);
+    }
+
+    /// A failed mid-marker action stops before the next already-available
+    /// marker is consumed; it can never degrade into a silent skip.
+    #[test]
+    fn marker_wait_action_failure_stops_before_the_next_marker() {
+        let (tx, rx) = mpsc::channel();
+        tx.send("USER_EVENT_WAITING".to_string()).unwrap();
+        tx.send("USER_EVENT_OK".to_string()).unwrap();
+        let mut next_marker = 0;
+        let mut collected = Vec::new();
+        let mut observed = Vec::new();
+        let mut fail_first = |index| {
+            observed.push(index);
+            false
+        };
+
+        let outcome = wait_for_markers(
+            &rx,
+            &["USER_EVENT_WAITING", "USER_EVENT_OK"],
+            &mut next_marker,
+            &mut collected,
+            2,
+            Instant::now() + Duration::from_secs(1),
+            false,
+            &mut fail_first,
+        );
+
+        assert_eq!(outcome, Ok(false));
+        assert_eq!(observed, vec![0]);
+        assert_eq!(next_marker, 1);
+        assert_eq!(collected, vec!["USER_EVENT_WAITING".to_string()]);
         drop(tx);
     }
 }

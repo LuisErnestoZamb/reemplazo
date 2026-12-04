@@ -340,10 +340,11 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `gfx_surface_map`, `gfx_surface_read`, `gfx_surface_unmap`, `gfx_window_create`,
 `gfx_window_present`, `gfx_window_destroy`, `gfx_event_read`,
 `gfx_event_read_raw`, `gfx_wait_event`, `gfx_wait_event_raw`, `spawn`, `waitpid`,
-`kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Three decoding helpers sit beside them and
+`kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Four decoding helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
-`dirent_name` (one `Readdir` record's name) and `ipc_handle` (the opaque inbox
-handle for a pid).
+`dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
+handle for a pid), and `EventRecord::from_bytes` (one fixed event record,
+including kind/flags/reserved-field validation).
 
 The raw `int $0x80` wrapper is the crate's only `unsafe` code, isolated in a
 private `arch` module; the crate root is `#![deny(unsafe_code)]` (`forbid` cannot
