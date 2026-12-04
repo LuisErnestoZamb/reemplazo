@@ -66,8 +66,8 @@
 //!
 //! Object count ≤ [`MAX_OBJECTS`], tree entries ≤ [`MAX_TREE_ENTRIES`],
 //! depth ≤ [`MAX_DEPTH`], path ≤ [`PATH_CAP`], one read-back file ≤
-//! [`READ_CAP`] (the largest blob in this repo is ~160 KiB). Every
-//! limit is checked before the allocation or the write it bounds.
+//! [`READ_CAP`] (this repo's largest blob is 235,628 bytes, ≈ 230 KiB).
+//! Every limit is checked before the allocation or the write it bounds.
 
 use crate::ata;
 use alloc::collections::BTreeMap;
@@ -94,12 +94,15 @@ const MAX_PUSH_OBJECTS: u32 = 10_000;
 /// G6 push: per-object content cap handed to `git-pack`'s writer (the
 /// fetch's own decoder cap).
 const MAX_PUSH_OBJECT: usize = 4 * 1024 * 1024;
-/// G6 push: pack-size cap. This repo's local commit + tree + 123 blobs
-/// compress to well under 1 MiB; 2 MiB leaves headroom and is the exact
-/// bound the POST body inherits (see `git_push`).
-pub(crate) const PUSH_PACK_CAP: usize = 2 * 1024 * 1024;
+/// G6 push: pack-size cap. The current full-object graph measures
+/// 2,101,002 bytes with `git-pack`'s zlib-level-1 encoder: 3,850 bytes
+/// over the old 2 MiB cap. The 8 MiB cap is 3.99× that measurement,
+/// leaves room for repository growth, and can be re-derived by walking
+/// `origin/main^{tree}` through the same encoder. The POST body inherits
+/// this exact bound (see `git_push`).
+pub(crate) const PUSH_PACK_CAP: usize = 8 * 1024 * 1024;
 /// Read-back buffer: one file at a time, comfortably over this repo's
-/// largest compressed blob (~160 KiB). Anything larger is a hard
+/// largest blob (235,628 bytes, ≈ 230 KiB). Anything larger is a hard
 /// failure, never a truncated "pass".
 const READ_CAP: usize = 512 * 1024;
 /// The local commit's message (ends in LF, as git writes it).
@@ -972,7 +975,10 @@ pub(crate) fn write_push_pack(drive: &ata::Drive, out: &mut Vec<u8>, plan: &Push
             Ok(id) if id == oid => {}
             Ok(_) => fatal("push: encoder produced a different object id"),
             Err(e) => {
-                serial_println!("FATAL: git: store: push: pack object refused: {e:?}");
+                let pack_len = writer.pack_len();
+                serial_println!(
+                    "FATAL: git: store: push: pack object refused: {e:?} (pack {pack_len} bytes so far, cap {PUSH_PACK_CAP} bytes)"
+                );
                 crate::halt()
             }
         }
