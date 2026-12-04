@@ -12,18 +12,19 @@ const RING3_RUSTFLAGS: &str = concat!(
 );
 
 /// Standalone ring-3 workspaces compiled by the host gate, as
-/// `(directory, binary)`. `user/hello` is already covered by the root
-/// workspace's cross-clippy pass; `user/stdpal` has its own nightly/sysroot
-/// toolchain contract. The host test at the end of this file pins both
-/// exclusions against the actual `user/` directory.
-const RING3_GATE_CRATES: &[(&str, &str)] = &[
-    ("shell", "user-shell"),
-    ("edit", "user-edit"),
-    ("logger", "user-logger"),
-    ("net", "user-net"),
-    ("git", "user-git"),
-    ("desktop", "user-desktop"),
-    ("stdhello", "user-stdhello"),
+/// `(directory, optional binary)`. `Some(binary)` requires that ELF; `None`
+/// is a library-only crate and requires no ELF. `user/hello` is already
+/// covered by the root workspace's cross-clippy pass; `user/stdpal` has its
+/// own nightly/sysroot toolchain contract. The host test at the end of this
+/// file pins both exclusions against the actual `user/` directory.
+const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
+    ("shell", Some("user-shell")),
+    ("edit", Some("user-edit")),
+    ("logger", Some("user-logger")),
+    ("net", Some("user-net")),
+    ("git", Some("user-git")),
+    ("desktop", Some("user-desktop")),
+    ("stdhello", Some("user-stdhello")),
 ];
 
 /// Pre-existing formatting drift that H2 may not repair because `user/**` is
@@ -38,17 +39,17 @@ fn ring3_elf_path(target_dir: &Path, binary: &str) -> PathBuf {
     target_dir.join("x86_64-unknown-none/release").join(binary)
 }
 
-/// Build one ring-3 crate and return the artifact that cargo actually produced.
-/// `target_dir` is explicit because `user/hello` belongs to the root workspace
-/// while every standalone crate must use its own crate-local target directory.
-fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) -> Option<PathBuf> {
+/// Run the shared ring-3 cargo invocation. `target_dir` is explicit because
+/// `user/hello` belongs to the root workspace while every standalone crate
+/// must use its own crate-local target directory.
+fn run_ring3_build(root: &Path, crate_dir: &str, target_dir: &Path) -> bool {
     let manifest = root.join("user").join(crate_dir).join("Cargo.toml");
     if !manifest.is_file() {
         eprintln!(
             "xtask ring-3 crate user/{crate_dir}: missing manifest {}",
             manifest.display()
         );
-        return None;
+        return false;
     }
     let status = Command::new("cargo")
         .args(["build", "--manifest-path"])
@@ -59,15 +60,22 @@ fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) ->
         .current_dir(root)
         .status();
     match status {
-        Ok(status) if status.success() => {}
+        Ok(status) if status.success() => true,
         Ok(status) => {
             eprintln!("xtask ring-3 crate user/{crate_dir}: cargo build failed with {status}");
-            return None;
+            false
         }
         Err(error) => {
             eprintln!("xtask ring-3 crate user/{crate_dir}: cannot run cargo: {error}");
-            return None;
+            false
         }
+    }
+}
+
+/// Build one ring-3 binary and return the artifact that cargo actually produced.
+fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) -> Option<PathBuf> {
+    if !run_ring3_build(root, crate_dir, target_dir) {
+        return None;
     }
     let elf = ring3_elf_path(target_dir, binary);
     if !elf.is_file() {
@@ -82,6 +90,28 @@ fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) ->
         elf.display()
     );
     Some(elf)
+}
+
+/// Build a library-only ring-3 crate. Successful compilation is the complete
+/// artifact contract: unlike [`build_ring3`], no ELF is demanded.
+fn build_ring3_library(root: &Path, crate_dir: &str, target_dir: &Path) -> bool {
+    if !run_ring3_build(root, crate_dir, target_dir) {
+        return false;
+    }
+    println!("xtask ring-3 crate user/{crate_dir}: built library (no ELF required)");
+    true
+}
+
+fn build_ring3_gate_crate(
+    root: &Path,
+    crate_dir: &str,
+    binary: Option<&str>,
+    target_dir: &Path,
+) -> bool {
+    match binary {
+        Some(binary) => build_ring3(root, crate_dir, binary, target_dir).is_some(),
+        None => build_ring3_library(root, crate_dir, target_dir),
+    }
 }
 
 fn check_ring3_format(root: &Path) -> bool {
@@ -121,7 +151,7 @@ fn check_ring3_format(root: &Path) -> bool {
 fn check_ring3_builds(root: &Path) -> bool {
     for &(crate_dir, binary) in RING3_GATE_CRATES {
         let target_dir = root.join("user").join(crate_dir).join("target");
-        if build_ring3(root, crate_dir, binary, &target_dir).is_none() {
+        if !build_ring3_gate_crate(root, crate_dir, binary, &target_dir) {
             eprintln!("xtask check: ring-3 crate user/{crate_dir}: build failed");
             return false;
         }
@@ -1029,6 +1059,42 @@ mod tests {
         ),
     ];
 
+    fn ring3_gate_coverage_matches(
+        discovered: &BTreeSet<String>,
+        excluded: &BTreeSet<&str>,
+    ) -> bool {
+        let covered: BTreeSet<&str> = RING3_GATE_CRATES.iter().map(|(name, _)| *name).collect();
+        let expected: BTreeSet<&str> = discovered
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !excluded.contains(name))
+            .collect();
+        covered == expected
+    }
+
+    fn scratch_ring3_library(test_name: &str) -> (PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("reemplazo-h2b-{test_name}-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).expect("stale H2b scratch crate must be removable");
+        }
+        let crate_dir = root.join("user/scratch");
+        std::fs::create_dir_all(crate_dir.join("src"))
+            .expect("H2b scratch crate source directory must be creatable");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"h2b-scratch\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n",
+        )
+        .expect("H2b scratch manifest must be writable");
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "#![no_std]\n\npub const H2B_PROOF: u8 = 1;\n",
+        )
+        .expect("H2b scratch library must be writable");
+        let target_dir = crate_dir.join("target");
+        (root, target_dir)
+    }
+
     #[test]
     fn ring3_gate_list_matches_the_tree_and_pins_every_exclusion() {
         let root = crate::repo_root();
@@ -1066,14 +1132,9 @@ mod tests {
             covered.is_disjoint(&excluded),
             "a crate cannot be both built and excluded: covered={covered:?} excluded={excluded:?}"
         );
-        let expected: BTreeSet<&str> = discovered
-            .iter()
-            .map(String::as_str)
-            .filter(|name| !excluded.contains(name))
-            .collect();
-        assert_eq!(
-            covered, expected,
-            "ring-3 host-gate list drifted; every user/* crate must be built or explicitly excluded"
+        assert!(
+            ring3_gate_coverage_matches(&discovered, &excluded),
+            "ring-3 host-gate list drifted; every user/* crate must be built or explicitly excluded: covered={covered:?} discovered={discovered:?}"
         );
 
         let fmt_excluded: BTreeSet<&str> = RING3_FMT_EXCLUSIONS
@@ -1092,6 +1153,66 @@ mod tests {
             fmt_excluded.is_subset(&covered),
             "a formatting exclusion must not exclude the crate from compilation"
         );
+    }
+
+    #[test]
+    fn ring3_gate_list_rejects_an_unlisted_crate_and_keeps_exact_exclusions() {
+        let excluded: BTreeSet<&str> = BUILD_EXCLUSIONS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            excluded,
+            BTreeSet::from(["hello", "stdpal"]),
+            "the deliberate ring-3 build exclusions changed"
+        );
+        let covered: BTreeSet<&str> = RING3_GATE_CRATES.iter().map(|(name, _)| *name).collect();
+        let mut discovered: BTreeSet<String> = covered
+            .iter()
+            .chain(excluded.iter())
+            .map(|name| (*name).to_owned())
+            .collect();
+        assert!(
+            ring3_gate_coverage_matches(&discovered, &excluded),
+            "the exact covered-plus-excluded set must be accepted"
+        );
+
+        discovered.insert("h2b-unlisted".to_owned());
+        assert!(
+            !ring3_gate_coverage_matches(&discovered, &excluded),
+            "an unlisted ring-3 crate must fail coverage"
+        );
+    }
+
+    #[test]
+    fn ring3_library_entry_compiles_without_demanding_an_elf() {
+        let (root, target_dir) = scratch_ring3_library("library");
+        let built = build_ring3_gate_crate(&root, "scratch", None, &target_dir);
+        let release = target_dir.join("x86_64-unknown-none/release");
+        let rlib_exists = std::fs::read_dir(release)
+            .map(|entries| {
+                entries.filter_map(Result::ok).any(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .is_some_and(|extension| extension == "rlib")
+                })
+            })
+            .unwrap_or(false);
+        let no_elf = !ring3_elf_path(&target_dir, "h2b-scratch").exists();
+        std::fs::remove_dir_all(&root).expect("H2b library scratch crate must be removable");
+
+        assert!(built, "a library entry must not require an ELF");
+        assert!(rlib_exists, "the library fixture must really compile");
+        assert!(no_elf, "the fixture must remain library-only");
+    }
+
+    #[test]
+    fn ring3_binary_entry_still_demands_an_elf() {
+        let (root, target_dir) = scratch_ring3_library("binary");
+        let built = build_ring3_gate_crate(&root, "scratch", Some("h2b-scratch"), &target_dir);
+        let no_elf = !ring3_elf_path(&target_dir, "h2b-scratch").exists();
+        std::fs::remove_dir_all(&root).expect("H2b binary scratch crate must be removable");
+
+        assert!(!built, "a binary entry must fail when its ELF is absent");
+        assert!(no_elf, "the missing-ELF fixture must not create an ELF");
     }
 
     /// Extract ordinary and literal TOML strings while ignoring comments. This
