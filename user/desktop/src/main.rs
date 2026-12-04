@@ -15,6 +15,7 @@ mod editor;
 mod http;
 mod terminal;
 mod util;
+mod window;
 
 use util::{ATTR_INVERSE, ATTR_TITLE, Screen};
 
@@ -132,6 +133,9 @@ pub extern "C" fn main() -> ! {
     chat::init();
     editor::init();
     terminal::init();
+    // B4's final startup phase: the surface and window deliberately stay live
+    // so desktoptest can prove their exact pixels after the interactive checks.
+    window::present();
 
     let started = sys::time().max(0);
     let mut last_activity = started;

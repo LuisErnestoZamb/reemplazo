@@ -178,14 +178,14 @@ impl Observer {
     }
 }
 
-struct Ppm {
-    width: usize,
-    height: usize,
+pub(crate) struct Ppm {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
     pixels: Vec<u32>,
 }
 
 impl Ppm {
-    fn parse(bytes: &[u8]) -> Result<Self, String> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         fn token<'a>(bytes: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
             loop {
                 while bytes.get(*at).is_some_and(u8::is_ascii_whitespace) {
@@ -258,7 +258,7 @@ impl Ppm {
         })
     }
 
-    fn pixel(&self, x: i32, y: i32) -> Option<u32> {
+    pub(crate) fn pixel(&self, x: i32, y: i32) -> Option<u32> {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return None;
         }
@@ -350,7 +350,7 @@ fn assert_cursor(frame: &Ppm, expected: (i32, i32)) -> Result<(), String> {
     }
 }
 
-fn assert_pixels(frame: &Ppm, checks: &[(i32, i32, u32)]) -> Result<(), String> {
+pub(crate) fn assert_pixels(frame: &Ppm, checks: &[(i32, i32, u32)]) -> Result<(), String> {
     for &(x, y, expected) in checks {
         let actual = frame.pixel(x, y);
         if actual != Some(expected) {
