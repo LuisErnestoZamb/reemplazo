@@ -1,23 +1,23 @@
-# Buenas prácticas de Rust (aplicadas a sistemas)
+# Rust best practices (applied to systems)
 
-Contenido: [Proyecto y toolchain](#proyecto-y-toolchain) · [Tipos](#diseño-con-tipos) · [Ownership](#ownership-y-préstamos) · [Errores](#manejo-de-errores) · [Traits](#traits-y-genéricos) · [unsafe](#unsafe) · [Concurrencia](#concurrencia) · [no_std](#no_std-y-bare-metal) · [Cargo](#cargo-y-perfiles) · [Compilación](#tiempos-de-compilación) · [Checklist](#checklist-rápido)
+Contents: [Project and toolchain](#project-and-toolchain) · [Types](#type-driven-design) · [Ownership](#ownership-and-borrowing) · [Errors](#error-handling) · [Traits](#traits-and-generics) · [unsafe](#unsafe) · [Concurrency](#concurrency) · [no_std](#no_std-and-bare-metal) · [Cargo](#cargo-and-profiles) · [Compilation](#build-times) · [Checklist](#quick-checklist)
 
-## Proyecto y toolchain
+## Project and toolchain
 
-`rust-toolchain.toml` en la raíz, para que todos (y el CI) usen lo mismo:
+`rust-toolchain.toml` at the root, so everyone (and CI) uses the same:
 
 ```toml
 [toolchain]
-channel = "stable"   # o "nightly-AAAA-MM-DD" fijado si necesitas features inestables
+channel = "stable"   # or a pinned "nightly-AAAA-MM-DD" if you need unstable features
 components = ["rustfmt", "clippy", "rust-src", "llvm-tools"]
 targets = ["x86_64-unknown-none"]
 ```
 
-- Usa la edición vigente (2024 o posterior). Sus defaults endurecen cosas útiles: `unsafe_op_in_unsafe_fn` avisa, las referencias a `static mut` se deniegan y `extern`/`no_mangle` requieren `unsafe(...)`.
-- Prefiere los targets *built-in* `x86_64-unknown-none`, `aarch64-unknown-none` y `riscv64gc-unknown-none-elf` (ya vienen con `core` precompilado y con la configuración adecuada para kernel). Un target JSON propio + `-Zbuild-std` solo si necesitas flags que los built-in no ofrecen; eso te ata a *nightly*.
-- Estructura de workspace recomendada: crates de **lógica pura** (`no_std`, sin `unsafe`, testeables en host) separados del crate del **kernel** (hardware, `unsafe`) y de `xtask`.
+- Use the current edition (2024 or later). Its defaults harden useful things: `unsafe_op_in_unsafe_fn` warns, references to `static mut` are denied, and `extern`/`no_mangle` require `unsafe(...)`.
+- Prefer the *built-in* targets `x86_64-unknown-none`, `aarch64-unknown-none`, and `riscv64gc-unknown-none-elf` (they come with `core` precompiled and the right kernel configuration). A custom JSON target + `-Zbuild-std` only if you need flags the built-ins do not offer; that ties you to *nightly*.
+- Recommended workspace structure: **pure logic** crates (`no_std`, no `unsafe`, host-testable) separate from the **kernel** crate (hardware, `unsafe`) and `xtask`.
 
-Lints compartidos en el `Cargo.toml` raíz (cada crate hereda con `[lints] workspace = true`):
+Shared lints in the root `Cargo.toml` (each crate inherits with `[lints] workspace = true`):
 
 ```toml
 [workspace]
@@ -37,62 +37,62 @@ indexing_slicing = "warn"
 cast_possible_truncation = "warn"
 ```
 
-En los crates de lógica pura añade `#![forbid(unsafe_code)]`. Ajusta los lints `pedantic` que molesten, pero con un `allow` justificado, no a ciegas.
+In pure-logic crates add `#![forbid(unsafe_code)]`. Tune the `pedantic` lints that get in the way, but with a justified `allow`, not blindly.
 
-Cuidado con `build.target` en un `.cargo/config.toml` global: fuerza el target bare-metal también a los tests del host. Pon la configuración de target en `kernel/.cargo/config.toml` o pásalo explícitamente desde `xtask` con `--target`.
+Careful with `build.target` in a global `.cargo/config.toml`: it forces the bare-metal target onto host tests too. Put the target configuration in `kernel/.cargo/config.toml` or pass it explicitly from `xtask` with `--target`.
 
-## Diseño con tipos
+## Type-driven design
 
-- **Newtypes** para todo lo que se pueda confundir: `PhysAddr(u64)`, `VirtAddr(u64)`, `Pid(u32)`, `Irq(u8)`. Con `#[repr(transparent)]` si cruzan una frontera ABI.
-- **Enums en lugar de banderas booleanas** y de "estados + campos opcionales": `enum TaskState { Ready, Running { cpu: CpuId }, Blocked(WaitReason), Zombie(ExitCode) }`.
-- **Typestate** cuando el orden de operaciones importa y su violación es un bug grave (`Device<Uninit>` → `Device<Ready>`).
-- **`match` exhaustivo sin `_`** para enums internos: añadir una variante provoca error de compilación en cada punto que debe decidir.
-- **Constructores que validan** (`TryFrom`, `new() -> Result`); los campos privados mantienen el invariante.
-- **`bitflags`** para registros y permisos; `NonZeroU32`/`NonNull<T>` para aprovechar *niche optimization* y expresar "nunca cero/nulo".
-- `#[must_use]` en tipos y funciones cuyo resultado no debe ignorarse (`Result` ya lo lleva). `#[non_exhaustive]` en enums/structs públicos que evolucionarán.
-- `#[repr(C)]` para cualquier struct cuyo layout importe (hardware, ABI, formato en disco); nunca confíes en el layout por defecto de Rust.
+- **Newtypes** for everything that can be confused: `PhysAddr(u64)`, `VirtAddr(u64)`, `Pid(u32)`, `Irq(u8)`. With `#[repr(transparent)]` if they cross an ABI boundary.
+- **Enums instead of boolean flags** and of "state + optional fields": `enum TaskState { Ready, Running { cpu: CpuId }, Blocked(WaitReason), Zombie(ExitCode) }`.
+- **Typestate** when the order of operations matters and violating it is a serious bug (`Device<Uninit>` → `Device<Ready>`).
+- **Exhaustive `match` without `_`** for internal enums: adding a variant causes a compile error at every point that must decide.
+- **Constructors that validate** (`TryFrom`, `new() -> Result`); private fields maintain the invariant.
+- **`bitflags`** for registers and permissions; `NonZeroU32`/`NonNull<T>` to exploit *niche optimization* and express "never zero/null".
+- `#[must_use]` on types and functions whose result must not be ignored (`Result` already has it). `#[non_exhaustive]` on public enums/structs that will evolve.
+- `#[repr(C)]` for any struct whose layout matters (hardware, ABI, on-disk format); never trust Rust's default layout.
 
-## Ownership y préstamos
+## Ownership and borrowing
 
-- Pasa referencias (`&T`, `&mut T`, `&[T]`, `&str`) en lugar de propiedad cuando no necesitas poseer; acepta `impl AsRef<[T]>`/`impl Into<X>` solo cuando mejore de verdad el sitio de llamada.
-- No uses `.clone()` para silenciar al *borrow checker*: suele indicar un problema de diseño (estructura de datos, alcance del préstamo). Reestructura primero: divide el struct en campos prestables por separado, usa índices/*handles* en lugar de referencias entrelazadas, reduce el alcance del préstamo.
-- Mutabilidad interior (`Cell`, `RefCell`, `Mutex`) solo donde el modelo lo exige y documentando el invariante.
-- `Arc`/`Rc` para propiedad compartida real; en grafos (tareas, VMAs, inodos) piensa en quién es el dueño y usa `Weak` para romper ciclos.
-- `Cow` y `Box<[T]>`/`Box<str>` cuando evitan copias o capacidad sobrante.
+- Pass references (`&T`, `&mut T`, `&[T]`, `&str`) instead of ownership when you do not need to own; accept `impl AsRef<[T]>`/`impl Into<X>` only when it genuinely improves the call site.
+- Do not use `.clone()` to silence the *borrow checker*: it usually indicates a design problem (data structure, borrow scope). Restructure first: split the struct into separately borrowable fields, use indexes/*handles* instead of entangled references, reduce the borrow scope.
+- Interior mutability (`Cell`, `RefCell`, `Mutex`) only where the model requires it, documenting the invariant.
+- `Arc`/`Rc` for real shared ownership; in graphs (tasks, VMAs, inodes) think about who the owner is and use `Weak` to break cycles.
+- `Cow` and `Box<[T]>`/`Box<str>` when they avoid copies or spare capacity.
 
-## Manejo de errores
+## Error handling
 
-- Funciones fallibles devuelven `Result<T, E>`; `Option` solo para ausencia legítima.
-- Librerías: tipos de error propios (`enum KernelError`) con `thiserror` (`default-features = false` para `no_std` en la versión actual) o implementación manual de `Display`/`Error`. Aplicaciones/`xtask`: `anyhow` con contexto.
-- Los `panic!`/`unwrap`/`expect` son para **bugs** (invariantes rotos), nunca para entrada externa. `expect("invariante: <por qué no puede fallar>")` si de verdad es imposible.
-- En el kernel, define un conjunto cerrado de códigos de error que se mapea de forma estable al ABI de syscalls (estilo errno).
-- Asignaciones que pueden fallar en rutas críticas: `Vec::try_reserve`, `try_*` y devolver `ENOMEM`, en vez de abortar.
-- Mantén contexto al propagar (qué operación, qué recurso) para que un log sea suficiente para diagnosticar.
+- Fallible functions return `Result<T, E>`; `Option` only for legitimate absence.
+- Libraries: own error types (`enum KernelError`) with `thiserror` (`default-features = false` for `no_std` in the current version) or a manual `Display`/`Error` implementation. Applications/`xtask`: `anyhow` with context.
+- `panic!`/`unwrap`/`expect` are for **bugs** (broken invariants), never for external input. `expect("invariant: <why it cannot fail>")` when it really is impossible.
+- In the kernel, define a closed set of error codes that maps stably to the syscall ABI (errno style).
+- Allocations that can fail on critical paths: `Vec::try_reserve`, `try_*`, and return `ENOMEM` instead of aborting.
+- Keep context when propagating (which operation, which resource) so a log line is enough to diagnose.
 
-## Traits y genéricos
+## Traits and generics
 
-- **Despacho estático por defecto** (`impl Trait`, genéricos). `dyn Trait` cuando necesitas heterogeneidad, reducir tamaño de código o romper dependencias en tiempo de ejecución (drivers, filesystems).
-- Un **HAL por trait** (`trait Console`, `trait BlockDevice`, `trait FrameSource`) permite sustituir el hardware por dobles en tests del host.
-- *Sealed traits* para impedir implementaciones externas cuando el trait es parte de un contrato interno.
-- Evita APIs sobre-genéricas: cada parámetro genérico es monomorfización (tiempo de compilación y tamaño de binario) y complejidad en mensajes de error.
-- `Send`/`Sync` son contratos, no etiquetas: nunca los implementes con `unsafe impl` sin una justificación escrita del invariante (por ejemplo, "protegido por el lock X").
-- `async` en el kernel solo si el diseño lo justifica (drivers con muchos estados de espera); exige un ejecutor propio y cuidado con `Waker` e interrupciones.
-- Macros: declarativas primero y con moderación; las procedurales encarecen la compilación y esconden el control de flujo.
+- **Static dispatch by default** (`impl Trait`, generics). `dyn Trait` when you need heterogeneity, to reduce code size, or to break runtime dependencies (drivers, filesystems).
+- A **HAL via traits** (`trait Console`, `trait BlockDevice`, `trait FrameSource`) lets you substitute hardware with doubles in host tests.
+- *Sealed traits* to prevent external implementations when the trait is part of an internal contract.
+- Avoid over-generic APIs: every generic parameter is monomorphization (compile time and binary size) and complexity in error messages.
+- `Send`/`Sync` are contracts, not labels: never implement them with `unsafe impl` without a written justification of the invariant (for example, "protected by lock X").
+- `async` in the kernel only if the design justifies it (drivers with many wait states); requires its own executor and care with `Waker` and interrupts.
+- Macros: declarative first and in moderation; procedural macros slow compilation and hide control flow.
 
 ## `unsafe`
 
-**Modelo mental.** `unsafe` no desactiva el compilador: promete que tú has comprobado lo que él no puede. Un bloque `unsafe` correcto puede envolverse en una API segura *sin condiciones*; si no puede, la función debe ser `unsafe fn` y documentar su contrato.
+**Mental model.** `unsafe` does not disable the compiler: it promises that you have checked what it cannot. A correct `unsafe` block can be wrapped in a *safe* API unconditionally; if it cannot, the function must be an `unsafe fn` and document its contract.
 
-**Patrón canónico:**
+**Canonical pattern:**
 
 ```rust
-/// Lee el registro de estado del dispositivo.
+/// Reads the device status register.
 ///
 /// # Safety
-/// `base` debe ser la dirección virtual de la región MMIO del dispositivo,
-/// mapeada como no cacheable y vigente durante toda la llamada.
+/// `base` must be the virtual address of the device's MMIO region,
+/// mapped as non-cacheable and valid for the whole call.
 unsafe fn read_status(base: *const u32) -> u32 {
-    // SAFETY: por el contrato de la función, `base` apunta a MMIO válido y alineado.
+    // SAFETY: by the function's contract, `base` points to valid, aligned MMIO.
     unsafe { core::ptr::read_volatile(base.add(STATUS_OFFSET / 4)) }
 }
 
@@ -100,89 +100,89 @@ pub struct Uart { base: NonNull<u32> }
 
 impl Uart {
     /// # Safety
-    /// `base` debe apuntar a la región MMIO de una UART y ser de uso exclusivo de este `Uart`.
+    /// `base` must point to a UART's MMIO region and be for the exclusive use of this `Uart`.
     pub unsafe fn new(base: NonNull<u32>) -> Self { Self { base } }
 
     pub fn status(&self) -> u32 {
-        // SAFETY: `new` exige que `base` sea válido y exclusivo; `&self` impide accesos concurrentes mutables.
+        // SAFETY: `new` requires `base` to be valid and exclusive; `&self` prevents concurrent mutable access.
         unsafe { read_status(self.base.as_ptr()) }
     }
 }
 ```
 
-**Reglas:**
-- Reduce la superficie: bloques `unsafe` mínimos, módulo propio con la API segura alrededor. Lo ideal es que la revisión de seguridad de memoria se limite a unos pocos archivos.
-- Una `unsafe` = un invariante explicado. Si no sabes escribir el `SAFETY`, no sabes que es correcto.
-- Prefiere crates auditados a `transmute` casero: `zerocopy`/`bytemuck` para reinterpretar bytes, `volatile`/`tock-registers` para registros, `bitflags`, `x86_64`, `uart_16550`, `spin`/`lock_api`.
-- `MaybeUninit<T>` para memoria sin inicializar; nunca `mem::uninitialized`/`zeroed` para tipos que no admiten el patrón de ceros.
+**Rules:**
+- Minimize the surface: minimal `unsafe` blocks, an own module with the safe API around them. Ideally the memory-safety review is limited to a few files.
+- One `unsafe` = one explained invariant. If you cannot write the `SAFETY`, you do not know it is correct.
+- Prefer audited crates to homemade `transmute`: `zerocopy`/`bytemuck` for byte reinterpretation, `volatile`/`tock-registers` for registers, `bitflags`, `x86_64`, `uart_16550`, `spin`/`lock_api`.
+- `MaybeUninit<T>` for uninitialized memory; never `mem::uninitialized`/`zeroed` for types that do not allow the all-zeros pattern.
 
-**Fuentes clásicas de comportamiento indefinido (UB)** — revísalas en cada `unsafe`:
-- Dos `&mut` (o `&mut` y `&`) al mismo dato vivos a la vez (violación de aliasing), incluso "solo por un instante".
-- Referencias desalineadas, nulas, colgantes o a campos de `repr(packed)` (usa `&raw const`/`addr_of!` y `read_unaligned`).
-- Valores inválidos: un `bool` ≠ 0/1, un `enum` con discriminante inexistente, referencias nulas, `char` fuera de rango.
-- Datos sin sincronizar entre hilos/CPUs/handlers (carrera de datos).
-- Lectura de memoria sin inicializar; lectura/escritura fuera de límites; uso tras liberar.
-- Referencias a MMIO: genera lecturas "espurias" y reordenaciones; usa punteros con `read_volatile`/`write_volatile`.
-- Extender lifetimes con `transmute` o punteros crudos más allá de lo que garantiza el dueño.
-- Código de ensamblador (`asm!`) que rompe lo que declara (clobbers, `nomem`, `preserves_flags`, `nostack`): declara con exactitud.
+**Classic sources of undefined behavior (UB)** — review them in every `unsafe`:
+- Two `&mut` (or `&mut` and `&`) to the same data alive at the same time (aliasing violation), even "just for an instant".
+- Misaligned, null, dangling references or references to `repr(packed)` fields (use `&raw const`/`addr_of!` and `read_unaligned`).
+- Invalid values: a `bool` ≠ 0/1, an `enum` with a nonexistent discriminant, null references, out-of-range `char`.
+- Data unsynchronized across threads/CPUs/handlers (data race).
+- Reading uninitialized memory; out-of-bounds read/write; use after free.
+- References to MMIO: they generate "spurious" reads and reorderings; use pointers with `read_volatile`/`write_volatile`.
+- Extending lifetimes with `transmute` or raw pointers beyond what the owner guarantees.
+- Assembly code (`asm!`) that breaks what it declares (clobbers, `nomem`, `preserves_flags`, `nostack`): declare accurately.
 
-**Herramientas:** `cargo miri test` (detecta muchos UB en la lógica pura), `loom` (explora interleavings), `cargo careful`, `cargo-fuzz`, y revisión humana específica de cada `unsafe`.
+**Tools:** `cargo miri test` (catches much UB in pure logic), `loom` (explores interleavings), `cargo careful`, `cargo-fuzz`, and specific human review of each `unsafe`.
 
-**Estado global:** nada de `static mut`. Alternativas: `static FOO: Mutex<T>`, `spin::Once`/`spin::Lazy` para inicialización única compartida (`core::cell::OnceCell` no es `Sync`), atómicos para contadores/flags, o estructuras per-CPU. Si necesitas inicialización diferida, documenta el orden de boot que la garantiza.
+**Global state:** no `static mut`. Alternatives: `static FOO: Mutex<T>`, `spin::Once`/`spin::Lazy` for shared one-time initialization (`core::cell::OnceCell` is not `Sync`), atomics for counters/flags, or per-CPU structures. If you need deferred initialization, document the boot order that guarantees it.
 
-## Concurrencia
+## Concurrency
 
-- Comprende los ámbitos de concurrencia del kernel: **otra CPU**, **un handler de IRQ en la misma CPU**, **preempción por el scheduler**. Cada dato compartido debe estar protegido contra los que le apliquen.
-- **Spinlock con IRQs:** si un lock puede tomarse desde un handler, el código normal debe deshabilitar interrupciones mientras lo tiene (si no, deadlock en la misma CPU). Implementa un `SpinLock` IRQ-safe sobre `lock_api` y guarda/restaura el estado de IRQ en el *guard*.
-- **Orden de locks** documentado (p. ej. `scheduler → task → mm`). Nunca tomes dos locks del mismo nivel sin un criterio de orden (p. ej. por dirección).
-- **No dormir con spinlock**, no llamar a código que pueda dormir o reasignar con locks de IRQ tomados.
-- **Atómicos:** `Relaxed` para contadores estadísticos independientes; `Acquire`/`Release` para publicar/consumir datos a través de una bandera o un lock; `SeqCst` por defecto si dudas, y solo se relaja con una razón escrita. Prueba lo no trivial con `loom`.
-- **Estructuras sin lock** (colas SPSC/MPSC, contadores per-CPU, RCU) solo cuando la medición muestre contención; cuidado con ABA y con la reclamación de memoria.
-- Mantén secciones críticas **cortas**; mueve el trabajo pesado fuera (copiar datos, asignar, loguear).
+- Understand the kernel's concurrency scopes: **another CPU**, **an IRQ handler on the same CPU**, **scheduler preemption**. Each shared data structure must be protected against whichever apply.
+- **Spinlock with IRQs:** if a lock can be taken from a handler, normal code must disable interrupts while holding it (otherwise, deadlock on the same CPU). Implement an IRQ-safe `SpinLock` over `lock_api` and save/restore IRQ state in the *guard*.
+- **Lock ordering** documented (e.g. `scheduler → task → mm`). Never take two locks of the same level without an ordering rule (e.g. by address).
+- **Never sleep with a spinlock**, never call code that may sleep or reallocate with IRQ locks held.
+- **Atomics:** `Relaxed` for independent statistical counters; `Acquire`/`Release` to publish/consume data through a flag or a lock; `SeqCst` by default when in doubt, and relaxed only with a written reason. Test non-trivial cases with `loom`.
+- **Lock-free structures** (SPSC/MPSC queues, per-CPU counters, RCU) only when measurement shows contention; watch out for ABA and memory reclamation.
+- Keep critical sections **short**; move heavy work out (copying data, allocating, logging).
 
-## `no_std` y bare-metal
+## `no_std` and bare-metal
 
-- Capas: `core` (siempre) → `alloc` (cuando existe heap) → `std` (nunca en kernel). Los crates reutilizables declaran `#![no_std]` y activan `std`/`alloc` por *features* aditivas.
-- `#[panic_handler]` propio que escriba al puerto serie con ubicación y detenga la CPU (`hlt`/`wfi` en bucle). Usa `panic = "abort"`; con eso `eh_personality` no es necesario.
-- `#[global_allocator]` solo después de tener PMM + paginación; antes de eso, usa estructuras estáticas o un *bump allocator* de arranque.
-- Si el enlazador pide `memcpy`/`memset`/`memcmp`: habilita `compiler-builtins-mem` en `build-std-features` o provee implementaciones propias (cuidado: el optimizador puede convertir tu bucle de copia en una llamada recursiva a `memcpy`; márcalo con la técnica adecuada o impleméntalo con `asm!`/`rep movsb`).
-- Evita punto flotante y SIMD en el kernel salvo que guardes/restaures su estado; los targets `*-unknown-none` de x86_64 ya compilan sin SSE (soft-float) por eso.
-- `static` con tamaño fijo para estructuras de arranque; `heapless`/`arrayvec` para colecciones sin heap.
-- Funciones desnudas (`#[unsafe(naked)]` + `naked_asm!`, estables en versiones recientes) o `global_asm!` para entradas de interrupción/syscall y cambio de contexto: son pequeñas y están bajo revisión estricta.
-- El stack del kernel es pequeño y fijo: nada de arrays grandes en pila, recursión no acotada ni `Box::new([0; N])` que construya primero en pila.
+- Layers: `core` (always) → `alloc` (when a heap exists) → `std` (never in the kernel). Reusable crates declare `#![no_std]` and enable `std`/`alloc` through additive *features*.
+- Your own `#[panic_handler]` that writes to the serial port with location and halts the CPU (`hlt`/`wfi` loop). Use `panic = "abort"`; with that, `eh_personality` is unnecessary.
+- `#[global_allocator]` only after having PMM + paging; before that, use static structures or a boot-time *bump allocator*.
+- If the linker asks for `memcpy`/`memset`/`memcmp`: enable `compiler-builtins-mem` in `build-std-features` or provide your own implementations (careful: the optimizer can turn your copy loop into a recursive call to `memcpy`; mark it with the right technique or implement it with `asm!`/`rep movsb`).
+- Avoid floating point and SIMD in the kernel unless you save/restore their state; the x86_64 `*-unknown-none` targets already compile without SSE (soft-float) for that reason.
+- Fixed-size `static`s for boot structures; `heapless`/`arrayvec` for collections without a heap.
+- Naked functions (`#[unsafe(naked)]` + `naked_asm!`, stable in recent versions) or `global_asm!` for interrupt/syscall entry and context switch: they are small and under strict review.
+- The kernel stack is small and fixed: no large on-stack arrays, no unbounded recursion, no `Box::new([0; N])` that builds on the stack first.
 
-## Cargo y perfiles
+## Cargo and profiles
 
 ```toml
 [profile.dev]
 panic = "abort"
-opt-level = 1          # opt-level 0 suele ser demasiado lento/voluminoso para un kernel
+opt-level = 1          # opt-level 0 is usually too slow/bulky for a kernel
 
 [profile.release]
-opt-level = 3          # "s"/"z" si el tamaño manda
+opt-level = 3          # "s"/"z" if size matters
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-debug = "line-tables-only"   # símbolos útiles sin coste en runtime
+debug = "line-tables-only"   # useful symbols at no runtime cost
 ```
 
-- `Cargo.lock` versionado en binarios y en el workspace del SO.
-- Features **aditivas** (activar una nunca debe romper); `default-features = false` en dependencias del kernel.
-- `cargo tree -d` para detectar duplicados; `cargo udeps`/`cargo machete` para dependencias sin uso; `cargo deny` para política.
-- Para análisis de rendimiento y backtraces: `-C force-frame-pointers=yes`.
+- `Cargo.lock` versioned in binaries and in the OS workspace.
+- **Additive** features (enabling one must never break); `default-features = false` on kernel dependencies.
+- `cargo tree -d` to detect duplicates; `cargo udeps`/`cargo machete` for unused dependencies; `cargo deny` for policy.
+- For performance analysis and backtraces: `-C force-frame-pointers=yes`.
 
-## Tiempos de compilación
+## Build times
 
-- Divide en crates pequeños (la compilación incremental y el paralelismo funcionan por crate).
-- `cargo check` en el bucle interno; `cargo build --timings` para encontrar cuellos de botella; `cargo llvm-lines` para ver monomorfización excesiva.
-- Enlazador rápido (`lld`/`mold`) y `sccache` en CI.
+- Split into small crates (incremental compilation and parallelism work per crate).
+- `cargo check` in the inner loop; `cargo build --timings` to find bottlenecks; `cargo llvm-lines` to see excessive monomorphization.
+- Fast linker (`lld`/`mold`) and `sccache` in CI.
 
-## Checklist rápido
+## Quick checklist
 
-- [ ] ¿Algún `unwrap`/índice/aritmética sin comprobar sobre datos no confiables?
-- [ ] ¿Cada `unsafe` tiene `SAFETY` y la superficie es mínima?
-- [ ] ¿Tipos distintos para direcciones físicas/virtuales/usuario?
-- [ ] ¿Errores con contexto y mapeados al ABI?
-- [ ] ¿Orden de locks respetado y sin dormir con spinlocks?
-- [ ] ¿Sin `static mut`, sin referencias a MMIO ni a campos `packed`?
-- [ ] ¿`clippy -D warnings`, `fmt`, tests y `miri` en verde?
+- [ ] Any `unwrap`/index/unchecked arithmetic on untrusted data?
+- [ ] Does every `unsafe` have a `SAFETY` and is the surface minimal?
+- [ ] Distinct types for physical/virtual/user addresses?
+- [ ] Errors with context and mapped to the ABI?
+- [ ] Lock order respected and no sleeping with spinlocks?
+- [ ] No `static mut`, no references to MMIO or `packed` fields?
+- [ ] `clippy -D warnings`, `fmt`, tests, and `miri` green?
