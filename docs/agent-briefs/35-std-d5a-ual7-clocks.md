@@ -1,12 +1,17 @@
 # Stage D5a + UAL-7 — the three clocks (42, 43, 44)
 
-**Status:** not started. One slice, two roadmap rows, one review.
+**Status:** ready to launch, **after the 2026-12-04 rewrite**. The first
+version of this packet was **cross-reviewed and FAILED** — 4 F1, 4 F2, 7 F3
+(`/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/review-brief-35.md`).
+Every finding is closed in this rewrite; §13 is the record.
+
+**Author:** Kimi K3.1 Pro. **Reviewer:** a model that did not author it.
 
 This is the first slice of the **`std` port's S1 stage** and, at the same
 time, **UAL-7** (timers and frame pacing). The two are **the same work** —
-see `30-ual6-8-input-timers-threads.md` §"Read this before scheduling
-anything" and decision **D-15** (`91-decisions-ledger.md`), which publishes
-**one** canonical table for the whole reserved block **40–60**.
+see `30-ual6-8-input-timers-threads.md` and decision **D-15**
+(`91-decisions-ledger.md`), which publishes **one** canonical table for the
+whole reserved block **40–60**.
 
 > **Read this first: D5 is SPLIT.** The `std` plan's stage **S1** is ten
 > numbers (**42–51**). Ten syscalls across four surfaces is not one
@@ -25,7 +30,14 @@ anything" and decision **D-15** (`91-decisions-ledger.md`), which publishes
 > 4 KiB), not runnability.
 >
 > **The order is settled by D-18:**
-> **D4 → D5a + UAL-7 → UAL-6 → D6 + UAL-8 → D5b → D7 + UAL-9.**
+> **D4 → D5a + UAL-7 → UAL-6 → D6 + UAL-8 → D5b → D7/UAL-9.**
+>
+> **D-24 (operator, 2026-12-04): the first two steps swap.** UAL-6
+> (**40**, **41**) is landing **before** this slice, because UAL-10's
+> GPUI-shaped toolkit needs it and UAL-6 has no dependency on the clock.
+> The two are independent, so the swap changes nothing about the work — but
+> it changes the **ABI's shape** at the moment this slice lands, so it is
+> recorded here (§7).
 
 ---
 
@@ -39,64 +51,89 @@ anything" and decision **D-15** (`91-decisions-ledger.md`), which publishes
 
 …landed in the kernel, mirrored in `userlib`, documented in
 `docs/syscall-abi.md`, wired into the patched upstream `std` as a
-`sys/time/reemplazo` backend, and proved from **two directions** in one
-change: the `std` side (`Instant::now`, `SystemTime::now`, `thread::sleep`)
-and the ring-3 side (the desktop's frame-pacing loop stops busy-polling).
+`sys/time` **and** a `sys/thread` backend, and proved from **two
+directions** in one change: the `std` side (`Instant::now`,
+`SystemTime::now`, `thread::sleep`) against a host harness, and the ring-3
+side (the desktop's frame-pacing loop stops polling).
 
 **It is not** the rest of S1. `random_bytes` (**45**) is D5b. So are the
 file operations, `proc_args` and `mem_map_aligned`. **Do not** implement
 them here, and **do not** take their numbers.
 
-**It is not** UAL-6 (`gfx_event_read`/`gfx_wait_event`, numbers **40**/**41**)
-and **not** UAL-8 (threads/TLS, **52**–**57**). Those are the next slices.
+**It is not** UAL-8 (threads/TLS, **52**–**57**) or D7/UAL-9 (spawn /
+wait-any / pipes, **58**–**60**).
 
 **It is not** a change to the live ABI's *existing* numbers: the live ABI
-stays **40 numbers, `0..=39`**; this slice adds **42**, **43**, **44** and
-leaves **40**/**41** for UAL-6. The block **40–60** is D-15's; take the
-number from that table, never invent one.
+keeps every number it has and this slice adds **42**, **43**, **44**. The
+block **40–60** is D-15's; take the number from that table, never invent
+one.
 
 ---
 
 ## 1. Preconditions — what must land first
 
-### 1.1 D1 — landed
+### 1.1 D1 and D1b — landed
 
 `78e8196` ("feat(std): raise user mapping caps for real std workloads (D1)")
 raised `MAX_LIVE_PAGES` to **96**, `MAX_PAGES_PER_MAPPING` to **96**,
-`MAX_LIVE_VMAS` to **38** and `MAX_WINDOW_SPAN` to **4 MiB**, and derived
-`MAX_TABLE_FRAMES_PER_PROCESS` from a host-testable `mmpolicy` predicate.
-`size_of::<VmaSet>()` is **1256 bytes**.
+`MAX_LIVE_VMAS` to **38** and `MAX_WINDOW_SPAN` to **4 MiB**.
 
-### 1.2 D4 — the mapping-backed `GlobalAlloc`
+`cd295cb` ("fix(mmpolicy): bound the surface band's cumulative span (D1b)")
+closed D1's cross-review F2-1: the surface band's **cumulative** span is
+now bounded by `MAX_SURFACE_SPAN_BYTES = 16 MiB` with a monotone high-water
+mark, and `MAX_TABLE_FRAMES_PER_PROCESS` is re-derived to **11**.
 
-**D5a's `std` proof requires D4.** A `std`-linked program cannot *run*
-without a real allocator, so the `std`-side gate of this slice ("the patched
-`std` builds, links and its `Instant`/`SystemTime`/`sleep` behave against
-the live syscalls") is only meaningful once D4 has landed. The **kernel**,
-**`userlib`** and **ring-3 frame-pacing** parts do not depend on D4 — but
-**do not split the slice** to get them landed early: the `std` proof is what
-makes the clock's contract meaningful, and a slice whose headline claim is
-unproved is not reviewable.
+**This slice touches neither.** The clock needs no new mapping and no new
+cap.
 
-**If D4 has not landed, STOP and report.** Do not pick the `std` proof's
-shape around a stub allocator.
+### 1.2 D4 — the mapping-backed `GlobalAlloc` — landed
 
-### 1.3 What must **not** be assumed
+`ab6869b`. **D5a's `std` proof requires D4**: a `std`-linked program cannot
+*run* without a real allocator. The **kernel**, **`userlib`** and
+**ring-3 frame-pacing** parts do not depend on D4 — but **do not split the
+slice** to get them landed early: the `std` proof is what makes the clock's
+contract meaningful.
+
+**If D4 has not landed, STOP and report.**
+
+### 1.3 UAL-6 — landed (D-24)
+
+**40** (`gfx_event_read`) and **41** (`gfx_wait_event`) are live before this
+slice lands. That makes the post-D5a ABI **contiguous**: **45 numbers,
+`0..=44`**. §7's doc update depends on that.
+
+### 1.4 What must **not** be assumed
 
 - **Not** that the live `time()` (number **3**) is a nanosecond clock. It is
   **milliseconds**: `kernel/src/userland/syscall.rs:244-248` returns
   `crate::clock::now_ms()`, and `kernel/src/clock.rs:23-25` computes
   `pit::ticks() * 1000 / pit::HZ`. `pit::HZ` is **100** (`kernel/src/pit.rs:14`),
   so the tick granularity is **10 ms**.
-- **Not** that the CMOS RTC has sub-second resolution. It does not (see §3.3).
-- **Not** that `sched::block`/`sched::unblock` are wired. They exist with
-  **no callers** — `kernel/src/userland/sched.rs:461-484`, documented as
-  *"Cooperative block/unblock (**reserved for wait/sleep syscalls**)"*.
-  This slice is their first caller.
-- **Not** that `sys_yield` is a sleep. `userlib/src/lib.rs:155-163` says it
-  plainly: *"If no peer is runnable, the kernel may idle until the next PIT
-  tick (≤10 ms) instead of returning immediately."* A `yield` in a loop is a
-  **poll**, not a sleep — that distinction is the whole point of this slice.
+- **Not** that the CMOS RTC has sub-second resolution. It does not (§3.3).
+- **Not** that `std::thread::sleep` routes through `std`'s **time** backend.
+  It routes through **`sys/thread`**: `std/src/thread/functions.rs:292` →
+  `std/src/sys/thread/mod.rs:129-135` (the `_` arm) → `sys/thread/unsupported.rs:44-46`,
+  whose body is `panic!("can't sleep")`. **This is F1-1 of the failed
+  review, and §6 is built around it.**
+- **Not** that `std::time::Instant` has a sleep method. In the pinned
+  nightly it has **none** (`grep -n "pub fn sleep\|pub fn sleep_until"
+  std/src/time.rs` → no match). The absolute-deadline API is
+  `std::thread::sleep_until` — **`#[unstable(feature = "thread_sleep_until",
+  issue = "113752")]`** (`std/src/thread/functions.rs:393-396`) — so it is
+  **not** reachable from a stable program.
+- **Not** that the scheduler can park a blocked task. `sched::block` /
+  `sched::unblock` exist with **no callers** (`kernel/src/userland/sched.rs:461-484`),
+  and the scheduler **cannot** park one today: `schedule` forces the old
+  pid back to `Running` when nobody else is ready
+  (`kernel/src/userland/sched.rs:536-543`), and PID0 is never a `Ready`
+  candidate (`sched.rs:332-349`, `:589-600`). This is F1-4 of the failed
+  review, and §4.3 is built around it.
+- **Not** that the PIT tick reaches the scheduler while a syscall is in
+  flight. `pit::on_tick` returns early for a **ring-0** frame
+  (`kernel/src/pit.rs:65-68`), and a syscall frame *is* ring 0. The tick
+  **counter** still advances (`kernel/src/idt.rs:398` calls `pit::tick()`
+  *before* `pit::on_tick`'s gate) — that is the fact §4.3 depends on. This
+  is F1-3 of the failed review.
 
 ---
 
@@ -131,19 +168,21 @@ All three numbers come from **D-15**'s canonical table
   silent zero.
 - If the RTC is unavailable, return a negative errno. **Never** return `0`
   (that is 1970-01-01, and "the clock is broken" must not look like a date).
-- The nanosecond part is **0** — see §3.3. The contract says "Unix epoch
-  seconds plus nanoseconds"; the sum is what is returned, and today the
-  fractional part is always zero.
+- The nanosecond part is **0** — see §3.3.
 
 ### 2.3 `clock_sleep` (44)
 
 - The argument is an **absolute monotonic deadline in nanoseconds**, not a
-  duration. `std`'s `thread::sleep(d)` computes `Instant::now() + d` and
-  calls this; `Instant::sleep_until(t)` calls it with `t` directly. An
-  absolute deadline does not accumulate drift over repeated sleeps.
+  duration. `std`'s `thread::sleep(d)` computes `now + d` and calls this;
+  `std::thread::sleep_until(deadline)` (**unstable**) calls it with the
+  deadline directly. An absolute deadline does not accumulate drift over
+  repeated sleeps.
 - **A deadline already in the past returns `0` immediately** — it is not an
-  error. `Instant::sleep_until(past)` must be a no-op.
+  error.
 - A **negative** deadline is `EINVAL`.
+- **A deadline more than `MAX_SLEEP_NS` (60 s) beyond the current reading is
+  `EINVAL`.** See §2.5 — this bound is the slice's protection against a
+  ring-3 process parking the whole kernel for hours.
 - The call **must not return before the deadline** (it may return later —
   oversleep is permitted and expected at a 10 ms granularity). A sleep that
   returns early is a contract violation, and the `std` side must prove it
@@ -162,7 +201,24 @@ Use the kernel's existing values (`kernel/src/userland/syscall.rs:50-55`):
   counter). If it ever can, that is a bug, not an errno.
 - `clock_realtime` — `EINVAL` when the RTC is unavailable or the epoch
   overflows `i64`.
-- `clock_sleep` — `EINVAL` for a negative deadline.
+- `clock_sleep` — `EINVAL` for a negative deadline or a deadline beyond the
+  cap.
+
+### 2.5 `MAX_SLEEP_NS` — why the sleep needs a bound
+
+§4.3 parks the **whole kernel** in the syscall. A ring-3 process that asks
+for a deadline 292 years away would therefore park the machine for 292
+years — a **one-instruction denial of service**, and the process cannot even
+be killed while it sleeps.
+
+**Decision: `MAX_SLEEP_NS = 60_000_000_000` (60 s).** A deadline further
+than 60 s ahead is refused with `EINVAL`.
+
+The **`std` side must not turn this into a refused sleep**: upstream's
+`thread::sleep(d)` promises to sleep *at least* `d`, so the backend
+**chunks** a long duration into ≤ 60 s pieces and loops (§6.4). A
+one-hour sleep is therefore 60 chunks, each an absolute deadline — no
+drift, no refusal.
 
 ---
 
@@ -199,9 +255,10 @@ a quiet change to this one.
 ### 3.2 `clock_realtime`: read the CMOS, compose the epoch
 
 `kernel/src/rtc.rs` already provides `now_epoch() -> Option<u64>`
-(`kernel/src/rtc.rs:81-83` → `rtc::to_epoch`), and it handles the CMOS
-update-in-progress handshake (`kernel/src/rtc.rs:63-82`). **Reuse it** — do
-not read the CMOS ports a second way.
+(`kernel/src/rtc.rs:79-84` → `rtc::to_epoch`), and it handles the CMOS
+update-in-progress handshake (`kernel/src/rtc.rs:49-58`, bounded by
+`UIP_SPINS = 1_000_000` at `:43`). **Reuse it** — do not read the CMOS
+ports a second way.
 
 - Return `epoch_seconds * 1_000_000_000` as `i64`, with **checked**
   arithmetic. On overflow or an unavailable RTC: `EINVAL`.
@@ -227,9 +284,9 @@ permits (`SystemTime` documents no resolution guarantee) — and
 `clock_monotonic` and `clock_sleep` **share** the monotonic base. A
 `clock_sleep` deadline is in the **same** units and the **same** epoch as
 `clock_monotonic` — a deadline of `T` means "when `clock_monotonic()`
-returns ≥ `T`". This is the invariant the `std` PAL's `Instant::sleep_until`
-depends on, and it must be **stated in the kernel's doc comment** so a
-future reader cannot re-base one of them.
+returns ≥ `T`". This is the invariant the `std` PAL depends on, and it must
+be **stated in the kernel's doc comment** so a future reader cannot re-base
+one of them.
 
 ---
 
@@ -252,58 +309,102 @@ pub const NR_CLOCK_SLEEP: u64 = 44;
 and the matching arms in `dispatch_inner` (the `match nr` at
 `kernel/src/userland/syscall.rs:101`).
 
-**`clock_sleep` is the one arm that cannot return the incoming frame** — it
-must hand back the **next runnable process's** frame, exactly like the
-`NR_YIELD` arm (`kernel/src/userland/syscall.rs:104` returns
-`(0, sys_yield(ptr))`). The dispatch already has the machinery: `dispatch`
-and `dispatch_resume` (`:75-93`) both route through `dispatch_inner`, and
-the `int 0x80` hook installs the returned frame. Follow the `NR_YIELD` arm's
-shape.
+**`clock_sleep` returns the incoming frame** — it does **not** hand back
+another process's frame. §4.3 explains why, and why the scheduler's shape
+cannot be used here.
 
-### 4.2 The sleep deadline lives in the scheduler's `Process`
+### 4.2 The monotonic base lives in **one** place
 
-`sched::block(pid)` and `sched::unblock(pid)`
-(`kernel/src/userland/sched.rs:461-484`) set and clear `State::Blocked`.
-They carry **no deadline**. This slice adds one:
+**One** place owns the monotonic base. The natural home is
+`kernel/src/clock.rs` (which already owns `now_ms()`), beside it:
 
-- a **deadline field** on the scheduler's `Process` (nanoseconds, monotonic),
-  plus the API the syscall needs — e.g. `sleep_until(pid, deadline_ns) ->
-  bool` that records the deadline **and** blocks in one atomic step, and
-  `wake_expired(now_ns) -> usize` that unblocks every expired sleeper.
-- **Fail closed:** `sleep_until` must refuse (`false`) if the process is not
-  `Running`/`Ready`, exactly as `block` does, and it must **not** leave a
-  stale deadline behind on a refused call.
+```rust
+/// Whole **nanoseconds** since boot — the same PIT tick base as
+/// [`now_ms`], at nanosecond resolution. `clock_monotonic` (42) and
+/// `clock_sleep` (44) both use it, so a sleep deadline and a monotonic
+/// reading are in the same units and the same epoch.
+pub fn now_ns() -> u64 { /* pit::ticks() * 10_000_000, saturating */ }
+```
 
-### 4.3 The wake-up: the **tick hook** unblocks expired sleepers
+Use **`saturating_mul`**: a `u64` of nanoseconds is ~584 years, but
+`saturating` costs nothing and makes the overflow behaviour explicit
+instead of wrapping to a time in the past.
 
-`kernel/src/pit.rs:59` is the scheduler seam for IRQ0, and
-`kernel/src/userland/sched.rs:861` (`sched::on_tick`) is its implementation.
+**Do not** add a second monotonic base in `kernel/src/userland/`. **Do not**
+change `pit::HZ`, and **do not** change the tick's atomic ordering
+(`Relaxed` is sufficient for a counter that only ever increases — see
+§4.5).
 
-**The deadline scan must be a separate pass**, *before* the preemption
-logic — and it must run **even when the current pid is 0 or the scheduler is
-not active**, because a sleeper can be blocked while PID0 is the current
-task. `on_tick` today returns early when `pid == 0 || !SCHED_ACTIVE`
-(`kernel/src/userland/sched.rs:866-868`); a deadline scan placed after that
-early return would **never fire** in exactly the case it exists for. This is
-the single most likely way to get this slice wrong — a sleep that never
-wakes, and a lane that times out instead of failing.
+### 4.3 The parking design — the kernel-side bounded wait
 
-`wake_expired` compares each blocked process's deadline against the current
-monotonic reading and unblocks the expired ones. At a 10 ms tick, a sleeper
-wakes **within one tick** of its deadline — i.e. it oversleeps by **< 10 ms**,
-which the contract permits.
+> **D-22 (operator, 2026-12-04).** `clock_sleep` parks the **current**
+> context **inside the syscall** and returns the **incoming** frame. It
+> does **not** mark the task `Blocked`, does **not** switch to another
+> process, and touches **no** scheduler code.
+
+The shape, in one loop:
+
+```text
+1. if deadline_ns < 0                       -> EINVAL
+2. if deadline_ns > now_ns() + MAX_SLEEP_NS -> EINVAL       (§2.5)
+3. loop {
+       if now_ns() >= deadline_ns           -> return 0
+       idle_syscall()                       // sti; hlt; cli — ≤ 10 ms
+   }
+```
+
+**Why this and not the scheduler.** The failed review established two
+facts, both verified against the live tree:
+
+- `pit::on_tick` **ignores a ring-0 frame** (`kernel/src/pit.rs:65-68`), and
+  a syscall frame *is* ring 0 — so a deadline scan placed in
+  `sched::on_tick` would **never fire** while the sleeper is inside the
+  syscall. (F1-3.)
+- `schedule` **forces the old pid back to `Running`** when nobody else is
+  ready (`kernel/src/userland/sched.rs:536-543`), and PID0 is never a
+  `Ready` candidate — so "hand back the next runnable process's frame" has
+  **no** next runnable process, and a `Blocked` task is resumed
+  immediately. (F1-4.)
+
+Wiring the scheduler's `Blocked` state properly needs a waiter registry, a
+tick-side wakeup above the ring-0 gate, and a fix for the "no other
+runnable task" case. That is a **large, IRQ-context** change and it belongs
+to **UAL-8** (threads), which needs a real blocking primitive anyway.
+
+**What the design buys, stated honestly:**
+
+- The CPU is **halted** between polls (`power::idle_syscall` is
+  `sti; hlt; cli`), so the waiting process does **not** burn a core. This
+  is the same mechanism `sys_yield` already uses
+  (`kernel/src/userland/syscall.rs:237-250`), with the same safety
+  argument: the `int 0x80` path runs in ring 0 with IF=0 and no live
+  scheduler borrow, and IRQ0's handler does not reschedule a ring-0 frame.
+- The deadline is honoured: the loop exits only when the reading is **≥**
+  the deadline, so the sleep **never returns early**.
+- The **tick counter advances while the process waits** —
+  `kernel/src/idt.rs:398` calls `pit::tick()` **before** `pit::on_tick`'s
+  ring-0 check — so the deadline really does move forward.
+- **No other process runs during the sleep.** The sleep is a kernel-side
+  park, not a scheduler handoff. On this target there is at most one
+  ring-3 process in the lanes, so the difference is invisible today; it is
+  recorded because it is a real limitation.
+- The sleep is **bounded** by `MAX_SLEEP_NS` (§2.5), so it cannot park the
+  machine indefinitely.
+
+> **Do not "improve" the wait into a scheduler block** without solving
+> both facts above first. That is the exact trap the failed review
+> identified, and §11's STOP item 3 fires if you try.
 
 ### 4.4 The sleep must not burn CPU
 
 The repository's constraint is explicit: the idle guest must not sit in a
-100 % CPU busy-loop (fan noise). A sleeping task must therefore **block**,
+100 % CPU busy-loop (fan noise). A sleeping task must therefore **halt**,
 not spin:
 
-- The task calls `sleep_until` → it is marked `Blocked` → the scheduler
-  picks the next runnable task.
-- With no other runnable task, the kernel idles via the existing path
-  (`idle_syscall` → `sti` + `hlt`), waking on the next IRQ0 tick
-  (≤ 10 ms). The CPU is halted for essentially the whole sleep.
+- The CPU is halted by `idle_syscall()` for the whole wait, waking on the
+  next IRQ0 tick (≤ 10 ms). It is **not** a `spin_loop()`.
+- The loop **re-reads the clock after every wake**, so the deadline is
+  honoured exactly; it never spins on a stale reading.
 
 **This is the whole point of the slice**, and it is why `clock_sleep` is a
 kernel syscall and not a userland `clock_monotonic` + `yield` loop.
@@ -342,69 +443,173 @@ Do not change `time()`'s unit — that would silently break every caller
 
 ---
 
-## 6. The `std` side — a `sys/time/reemplazo` backend
+## 6. The `std` side — a `sys/time` backend **and** a `sys/thread` backend
 
-The plan's inventory (`docs/std-port-plan.md:137`) records the gap:
+### 6.1 Why two backends, not one
 
-> `sys/time` | `sys/time/mod.rs:1-43` | `unsupported` (`:39-42`) | `Instant`,
-> `SystemTime`, `UNIX_EPOCH`
+**F1-1 of the failed review.** `std::thread::sleep` does **not** route
+through `std`'s time backend. Upstream:
 
-So this slice creates the backend the plan asks for, following the shape of
-the three that already landed:
+```text
+std/src/thread/functions.rs:292   pub fn sleep(dur: Duration) { imp::sleep(dur) }
+std/src/sys/thread/mod.rs:129-135  the `_` arm → mod unsupported; pub use unsupported::{…, sleep, …}
+std/src/sys/thread/unsupported.rs:44-46   pub fn sleep(_dur: Duration) { panic!("can't sleep"); }
+```
 
-| backend | landed by | patch |
+and `std/src/sys/time/mod.rs` exports only `Instant`, `SystemTime` and
+`UNIX_EPOCH` — **no sleep at all**. The plan says the same
+(`docs/std-port-plan.md:136` lists `sys/thread`'s `sleep` as a *separate*
+required backend; `:215` names `thread::sleep` as syscall 44's consumer).
+
+So a slice that patched only `sys/time` would leave `thread::sleep` as
+`panic!("can't sleep")` — and the §9.1 host gate (which compiles and links)
+**would not see it**. The slice's headline `std` claim would be false while
+every gate was green.
+
+### 6.2 The upstream file list — five files, one seam
+
+| # | Upstream file | What it holds |
 |---|---|---|
-| `sys/io/error/reemplazo` | D2 | `user/stdpal/patches/0002-…` |
-| `sys/thread_local/key/reemplazo` | D3 | `0003-…` |
-| `sys/random/reemplazo` | D3b | `0004-…` |
-| `sys/alloc/reemplazo` | D4 | `0005-…` |
-| **`sys/time/reemplazo`** | **D5a (this slice)** | **`0006-…`** |
+| 1 | `library/std/src/sys/reemplazo.rs` | **NEW** — the **one** syscall seam (§6.3) |
+| 2 | `library/std/src/sys/mod.rs` | **EDIT** — `#[cfg(target_os = "reemplazo")] mod reemplazo;` (declares the seam **once**) |
+| 3 | `library/std/src/sys/time/mod.rs` | **EDIT** — the `target_os = "reemplazo"` arm → `use super::reemplazo as imp;` |
+| 4 | `library/std/src/sys/time/reemplazo.rs` | **NEW** — `Instant`, `SystemTime`, `UNIX_EPOCH` |
+| 5 | `library/std/src/sys/thread/mod.rs` | **EDIT** — the `target_os = "reemplazo"` arm → `pub use super::reemplazo::sleep;` |
+| 6 | `library/std/src/sys/thread/reemplazo.rs` | **NEW** — `sleep(dur)` |
 
-The patch number is **0006** because D4's `0005` takes that number. If D4
-has not landed, this is a STOP (§1.2).
+**plus one edit to D4's file:**
 
-### 6.1 The `reemplazo_syscall` seam
+| 7 | `library/std/src/sys/alloc/reemplazo.rs` | **EDIT** — D4's private seam is replaced by a call into the shared seam (F1-2, §6.3) |
 
-The PAL's syscall seam is `reemplazo_syscall` (introduced by D4's packet,
-`28-std-d4-mapping-allocator.md` §5.4). The time backend must reach the
-kernel **through the same seam** — not by inventing a second one, and not by
-calling the `userlib` crate (the patched `std` cannot depend on a workspace
-crate; it is built for `x86_64-unknown-none` from a patched `rust-src`).
+**`cfg_select!` selects the FIRST matching arm.** The new arms must be
+placed **before** the `_` fallback arm in files 3 and 5. The
+`target_os = "reemplazo"` arm in `sys/alloc/mod.rs` (D4's `0001`) sits
+**after** the `any(target_family = "unix", …)` arm and works, because this
+target's family is **not** `unix` — the `std` build has **0 diagnostics**,
+which proves the `reemplazo` arm is the one selected.
 
-The seam's shape must extend to carry a **number plus up to two `u64`
-arguments** — `clock_sleep` takes one. If D4's seam only carries "no
-arguments", widen it; if it already carries arguments, use them. **Do not
-add a second seam.**
+**The patch number is `0006`**, because D4's `0005` takes that number
+(`user/stdpal/PATCHING.md`: the series is applied in **C-locale lexical
+order**, and `0005` deliberately layers on the S0 body `0001` introduced).
+`0006` may edit `sys/alloc/reemplazo.rs` — the **patch files** `0001`–`0005`
+are frozen, but the *series* is allowed to re-point the file `0005`
+introduced, exactly as `0005` re-pointed the file `0001` introduced.
 
-**The seam's mount rule** (from D4's packet, and it still holds): the
-`reemplazo_syscall` definition must live **outside** the mounted namespace
-— in a **submodule** or via `#[path]` with the definition elsewhere. A
-same-scope `include!` is **E0428**: the PAL's
-`unsafe extern "C" { fn reemplazo_harness_syscall }` collides with the
-harness's own definition.
+### 6.3 The seam — one definition, and how every backend reaches it
 
-### 6.2 What the backend must provide
+**F1-2 of the failed review.** D4's seam is
+`unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64` in
+`library/std/src/sys/alloc/reemplazo.rs` (`patches/0005-…:52-71`), and it
+is **private** — a sibling module cannot name it (`E0603`; the reviewer
+reproduced it with `rustc`). The failed packet's instruction ("use the
+existing seam; do not add a second seam") therefore could not compile, and
+its STOP conditions did not cover the blocker it actually had.
 
-- `Instant::now()` → `clock_monotonic` (42).
-- `SystemTime::now()` → `clock_realtime` (43).
-- `thread::sleep(d)` → `clock_sleep(Instant::now() + d)` (44).
-- `UNIX_EPOCH` → the epoch origin, as `std` defines it.
+**Decision (D-23): one shared seam module, `library/std/src/sys/reemplazo.rs`.**
 
-**Fail closed:** if a clock call returns a negative errno, the backend must
-**not** fabricate a value. `Instant::now()`'s upstream contract has no
-error channel, so the honest behaviour is to **abort loudly** (the same
-shape D3b's random backend uses when there is no entropy syscall: *"must
-fail **loudly**"*, `20-std-port-s1.md`). A silent `0` would make a broken
-clock look like 1970.
+- It holds **exactly one** copy of the `int 0x80` trampoline and of the
+  `reemplazo_harness_syscall` extern declaration — the same body D4's
+  `0005` introduced, lifted out of the alloc backend.
+- It is declared **once**, in `library/std/src/sys/mod.rs`, under
+  `#[cfg(target_os = "reemplazo")]`.
+- **Every** backend reaches it through the **same relative path**:
+  `super::super::reemplazo::reemplazo_syscall` — from
+  `std::sys::alloc::reemplazo`, `std::sys::time::reemplazo` and
+  `std::sys::thread::reemplazo`, `super::super` is `std::sys` in all three
+  cases.
+- D4's alloc backend loses its private copy and calls the shared one. Its
+  **behaviour** does not change: same numbers, same arguments, same
+  abort-on-failed-release path.
 
-### 6.3 The `std` build's diagnostic count
+**The mount rule.** The seam's definition must live **outside** the mounted
+namespace, or the PAL's `unsafe extern "C" { fn reemplazo_harness_syscall }`
+collides with the harness's own definition (**E0428**). The harness mounts
+the files it needs with `#[path]`; the harness's definition of
+`replacement_harness_syscall` stays at the harness's crate root.
 
-The `std` build's baseline is **0 diagnostics, exit 0** (D3b's result), and
-**the diagnostic count is the progress metric — it must go down, never
-sideways or up.** Adding `sys/time/reemplazo` should not *create* a
-diagnostic; if it does, record it verbatim and **STOP** (D4's STOP item 8).
+**The invariant the mount must satisfy — state it, then satisfy it:**
 
-### 6.4 The build substrate (do not re-derive these)
+> In the **real** tree and in **every** harness, the path
+> `super::super::reemplazo` from inside a mounted backend resolves to the
+> **same** seam module — the one that holds the single `int 0x80`
+> trampoline.
+
+The author must find the `#[path]` arrangement that satisfies it and prove
+it (the D4 alloc harness **and** the new clock harness must both compile
+and pass). **The invariant, not the spelling, is the contract.**
+
+**`reemplazo_harness` stays as it is.** The `std` build declares but does
+not set the cfg, via
+`RUSTFLAGS="--check-cfg=cfg(reemplazo_harness)"`; the harness sets it and
+declares `cfg(test)`. Do **not** silence `unexpected_cfgs` with
+`#[allow(unexpected_cfgs)]` inside the generated file (that makes the lint
+blind for every future cfg in `std`), and **do not** edit
+`user/stdpal/.cargo/config.toml`.
+
+### 6.4 What the backends must provide
+
+**`sys/time/reemplazo.rs`** — the `Instant` / `SystemTime` / `UNIX_EPOCH`
+surface, mirroring **`std/src/sys/time/unsupported.rs`'s exact API**
+(the template: `Instant(Duration)`, `SystemTime(Duration)`,
+`UNIX_EPOCH`, `checked_sub_instant`, `checked_add_duration`,
+`checked_sub_duration`, `SystemTime::MAX/MIN`, `sub_time`):
+
+- `Instant::now()` → `clock_monotonic` (42) → `Duration::from_nanos(ns)`.
+- `SystemTime::now()` → `clock_realtime` (43) → `Duration::from_nanos(epoch_ns)`.
+- `UNIX_EPOCH` → `SystemTime(Duration::from_secs(0))`.
+
+**`sys/thread/reemplazo.rs`** — `sleep(dur: Duration)`:
+
+- compute `now` via the seam (`clock_monotonic`) and `deadline = now + dur`;
+- call `clock_sleep` (44) with the **absolute** deadline;
+- **chunk** a duration longer than `MAX_SLEEP_NS` into ≤ 60 s pieces and
+  loop (§2.5), so a long sleep is never refused;
+- `dur == 0` → **no syscall at all** (upstream's `sleep(ZERO)` must not
+  park the kernel).
+
+**Both backends fail loudly.** A clock call has no error channel upstream
+(`Instant::now()` cannot return an error), so a negative errno must
+**abort loudly** through `crate::process::abort()` — the same shape D3b's
+random backend uses. A silent `0` would make a broken clock look like
+1970. (`crate::process::abort()` is what D4's alloc backend already calls;
+the harness already provides a `process` shim.)
+
+**The `Duration` type.** `std::time::Duration` **is**
+`core::time::Duration` (`std/src/time.rs:35`: `pub use core::time::Duration;`).
+The backends must therefore write **`use core::time::Duration;`**, not
+`use crate::time::Duration;` — `crate::time` does not exist in the host
+harness, and `core::time::Duration` is the *same type*, so the real build
+is unaffected.
+
+**`sys/thread/mod.rs`'s arm exports `sleep` from the new backend and keeps
+the rest from `unsupported`** — exactly the `hermit` /
+`solid_asp3` shape upstream uses:
+
+```rust
+target_os = "reemplazo" => {
+    pub use super::reemplazo::sleep;
+    #[expect(dead_code)]
+    mod unsupported;
+    pub use unsupported::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, current_os_id, set_name, yield_now};
+}
+```
+
+Upstream's **generic** `sleep_until`
+(`std/src/sys/thread/mod.rs:154-168`) is compiled for this target (it is
+not in that file's exclusion list) and loops on `sleep(delay)`, so it works
+unchanged — and it is **unstable** to call
+(`std::thread::sleep_until`, `feature = "thread_sleep_until"`). The stable
+path is `std::thread::sleep`.
+
+### 6.5 The `std` build's diagnostic count
+
+The `std` build's baseline is **0 diagnostics, exit 0** (D4's result), and
+the diagnostic count is the progress metric — it must **remain 0**. It
+cannot go down (it is already at the floor); it must not go **up**.
+Adding the two backends and the shared seam should not *create* a
+diagnostic; if it does, record it verbatim and **STOP** (§11 item 2).
+
+### 6.6 The build substrate (do not re-derive these)
 
 - `user/stdpal/prepare-sysroot.sh` refuses to run **outside a git checkout**
   and refuses a destination whose *physical* parent is outside the repo. A
@@ -422,74 +627,47 @@ diagnostic; if it does, record it verbatim and **STOP** (D4's STOP item 8).
   roots → three SHA-256s; only a 26-character crate-disambiguator differs).
   Size from the **page-rounded extents, never a hash**.
 - The `std` build's ISA scan (`user/stdpal/scan_isa.py`, the **two-argument**
-  form) must stay clean: the baseline is
-  `ISA_SCAN_OK instructions=4906 unique_mnemonics=86 sse3_ssse3=0
+  form) must stay clean. D4's baseline is
+  `ISA_SCAN_OK instructions=5211 unique_mnemonics=87 sse3_ssse3=0
   sse4_popcnt=0 avx_avx512=0 forbidden_other=0 rep_bsf_bsr_aliases=9
   forbidden_target_features=0 cfg_target_features=4`.
+  **The counts move as the backend grows** — this slice adds code, so
+  `instructions` and `unique_mnemonics` will change. **Only the
+  forbidden-set zeros are the gate.**
 
 ---
 
-## 7. UAL-7's ring-3 proof — the frame-pacing gate
+## 7. The ABI change (`docs/syscall-abi.md`)
 
-UAL-7's promise is *"timers and frame pacing"*. Its proof is the **same**
-slice's userland work, not a second implementation
-(`30-ual6-8-input-timers-threads.md`).
+The document is **one contract with the code**, and the ABI drift guard
+(`xtask/src/abi.rs`) fails closed when the three sides disagree. One change
+must update **all** of:
 
-### 7.1 The target: the desktop's idle loop
-
-`user/desktop/src/main.rs:145-164` is the loop to convert:
-
-```rust
-let key = sys::key_read();
-if key == sys::KEY_NONE {
-    idle_polls = idle_polls.saturating_add(1);
-    let _ = sys::yield_now();
-    continue;
-}
-```
-
-That is a **poll**: it spins on the key port and yields between attempts. It
-is exactly what `clock_sleep` exists to replace. After this slice, the idle
-path **sleeps until a monotonic deadline** instead.
-
-**Constraint:** the desktop app is a **standalone workspace**
-(`user/desktop/Cargo.toml`) with its own `Cargo.lock` and its own
-`user.ld`/`start.S` link args in `build.rs`. It also has the **strict ring-3
-ELF contract**: `validate_user_elf` rejects a **second writable `PT_LOAD`**
-and any non-empty **`.bss`**. A sleep call adds **no** static mutable
-state — keep the deadline in a **stack local**.
-
-### 7.2 The proof must be **quantitative**, not a vibe
-
-"it sleeps now" is not a proof. The gate must **measure**:
-
-1. **The sleep does not return early.** The app reads `clock_monotonic`
-   before and after a sleep and the lane asserts the delta is **≥** the
-   requested duration. This is the `std`-side contract of `thread::sleep`
-   as well, and it is checkable from the host.
-2. **The loop is not busy-polling.** The app counts its iterations over a
-   **fixed wall-clock window** and prints the count. A busy-poll loop
-   iterates in the **hundreds of thousands**; a sleeping loop iterates at
-   most ~**100** per second (one per 10 ms tick). The lane asserts the
-   count is **within a bound** — e.g. ≤ 200 iterations for a 1-second
-   window. That number is a **bound**, not a tautology: the assertion fails
-   loudly if the sleep is replaced by a spin.
-3. **The frame-pacing behaviour is preserved.** The interactive checks
-   (`desktoptest`'s tab switching, editor save/read-back, terminal echo)
-   must still pass **with** the sleep in place. A sleep that is too long
-   would make the app feel dead; a sleep that is too short would not be a
-   sleep. The lane's existing interactive proof covers the first.
-
-**The iteration-count bound is the strongest of the three** and must be in
-the lane, not only in the app's own output.
-
-### 7.3 Where the app's proof lives
-
-D-17/O6 settled that the GPUI-shaped ring-3 proof lives in
-`user/net/src/gpui.rs`. **This is not that proof.** UAL-7's frame-pacing
-proof belongs to the **desktop**, whose loop is the thing being fixed. Do
-not create `user/gpui` in this slice — it is G1's deliverable
-(`31-ual10-gpui-shaped-api.md` §9), and H2 owns adding it to the host gate.
+1. the **title**: `# Userland syscall ABI (live, numbers 0–44)` — the guard
+   parses the optional `numbers MIN–MAX` range and checks it against the
+   table's bounds. **The en dash is not optional**
+   (`abi.rs:683-692` panics on a malformed range);
+2. the **prose summary**: the paragraph containing **"live surface is the"**
+   must state **"the 45 numbers `0..=44`"** — the guard checks the stated
+   count against the table's **row count** and the stated range against the
+   table's min/max (`abi.rs:1179-1261`). Because UAL-6 has landed
+   (§1.3), the range is **contiguous** — 45 rows, min 0, max 44;
+3. the §4 table: three new rows, **42**, **43** and **44**, with the exact
+   names `clock_monotonic`, `clock_realtime` and `clock_sleep`. The guard
+   derives the docs name from the `userlib` constant name, so the two sides
+   must use the **same** name. The rows go **after** the row for **41**
+   (UAL-6) — the table's numbers must be **strictly increasing in file
+   order**;
+4. the §3 dispatch chain: add the three links;
+5. §4's "every number from 0 to N is listed; there are no gaps" sentence —
+   it must match the new table;
+6. §5's errno table: the new failures are `EINVAL`, already listed;
+7. §7's `userlib` list: add the three wrappers;
+8. a **new §4 note** for rows 42–44: the **10 ms** resolution, the
+   **zero** fractional second of `clock_realtime`, the **absolute**
+   deadline of `clock_sleep`, the **60 s** cap, and the fact that the sleep
+   is a **kernel-side park** (no other process runs during it);
+9. §10's "What remains" table: the live range row.
 
 ---
 
@@ -499,20 +677,24 @@ not create `user/gpui` in this slice — it is G1's deliverable
 
 | Surface | Files |
 |---|---|
-| kernel | `kernel/src/userland/syscall.rs`, `kernel/src/userland/sched.rs`, `kernel/src/clock.rs` (or a new `kernel/src/userland/clock.rs` — your call, but **one** place owns the monotonic base) |
+| kernel | `kernel/src/userland/syscall.rs`, `kernel/src/clock.rs` |
 | mirror | `userlib/src/lib.rs` |
 | ABI docs | `docs/syscall-abi.md` |
-| `std` port | `user/stdpal/patches/0006-std-time-reemplazo-s1.patch` (new), `user/stdpal/README.md`, `user/stdpal/PATCHING.md`, `user/stdpal/STD-BUILD-LOG.md`, the committed host harness (path and form are yours, per D4's §5.4), optionally `user/stdpal/examples/std-linked.rs` |
+| `std` port | `user/stdpal/patches/0006-std-*-reemplazo-s1.patch` (new), `user/stdpal/README.md`, `user/stdpal/PATCHING.md`, `user/stdpal/STD-BUILD-LOG.md`, the **committed** host harness (§6.3's invariant; the D4 alloc harness's mount **must** change because D4's seam moved), optionally `user/stdpal/examples/std-linked.rs` |
 | ring-3 proof | `user/desktop/src/main.rs` (+ its own files if you split them) |
 | lanes | `xtask/src/main.rs` (the `desktoptest`/`smoke-user` marker wiring **only**), `xtask/src/desktop.rs` (the new assertions **only**) |
 | plan tables | `docs/std-port-plan.md` (the §4 table's stage column), `docs/agent-briefs/20-std-port-s1.md`, `docs/agent-briefs/30-ual6-8-input-timers-threads.md` |
 
 ### 8.2 Files this slice must **not** touch
 
+- `kernel/src/userland/sched.rs`, `kernel/src/userland/process.rs`,
+  `kernel/src/pit.rs`, `kernel/src/idt.rs` — the parking design touches
+  **none** of them (§4.3), and touching them is a scope change.
 - `kernel/src/memory.rs`, `kernel/src/userland/mm.rs`, `mmpolicy/**` — D1's.
 - `kernel/src/git_store.rs`, `kernel/src/git_push.rs`, `git-pack/**` — the
   install-lane slice's.
-- `user/stdpal/patches/0001`–`0005`, `user/stdpal/prepare-sysroot.sh`,
+- `user/stdpal/patches/0001`–`0005` (the **files** are frozen; `0006` may
+  re-point the file `0005` introduced), `user/stdpal/prepare-sysroot.sh`,
   `user/stdpal/scan_isa.py`, `user/stdpal/tests/test_scan_isa.py`,
   `user/stdpal/targets/x86_64-reemplazo-user.json` — the substrate's.
 - `user/stdpal/.cargo/config.toml` — load-bearing; **never** edit it.
@@ -526,12 +708,9 @@ not create `user/gpui` in this slice — it is G1's deliverable
 
 ### 8.3 The shared tree
 
-The live tree is a **shared, moving workspace**. Other agents are landing
-in `kernel/src/git_store.rs`, `kernel/src/git_push.rs`,
-`git-pack/src/write.rs`, `xtask/src/main.rs`, `mmpolicy/tests/policy.rs`
-and `docs/agent-briefs/31-ual10-gpui-shaped-api.md`. **Leave them alone.**
-Never run a **writing** `cargo fmt` in the live tree — use
-`rustfmt --edition 2024 <file>` on your own files only.
+The live tree is a **shared, moving workspace**. Leave every other
+agent's files alone. Never run a **writing** `cargo fmt` in the live tree —
+use `rustfmt --edition 2024 <file>` on your own files only.
 
 **Never run any Docker/QEMU lane** (`cargo xtask smoke*`, `desktoptest`,
 `wmtest`, `stdhello-test`) — the operator owns those exclusively.
@@ -551,47 +730,66 @@ Never run a **writing** `cargo fmt` in the live tree — use
 | `git diff --check` | 0 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **101** — pre-existing, the untouched `user/hello` crate's host-test `no_std` unwinding / duplicate `panic_impl`. Reproduce it on the parent and say so. **Do not fix it as a side effect.** |
 | the `std` build (§6) | exit 0, **0 diagnostics** |
-| the ISA scan + its five negative controls | clean (the baseline in §6.4) |
-| the host harness (§6.1) | exit 0, with the harness's own mutation proof |
+| the ISA scan + its five negative controls | clean (the forbidden-set zeros — §6.6) |
+| the **D4 alloc harness** (`python3 alloc-harness/run.py`) | exit 0, **17/17 tests**, **0 survivors** — its mount changed, so its evidence must be regenerated |
+| the **new clock harness** | exit 0, with its own mutation proof (§9.3) |
 
 **The ring-3 host build needs explicit `RUSTFLAGS`:**
 
 ```sh
 CARGO_TARGET_DIR="$TMP/opencode/target-d5a" \
-RUSTFLAGS="-C target-cpu=x86-64 -C relocation-model=static -C code-model=large" \
+RUSTFLAGS="-C target-cpu=x86-64 -C relocation-model=static --cfg curve25519_dalek_backend=\"serial\" -C code-model=large" \
 cargo build --manifest-path user/desktop/Cargo.toml --release --target x86_64-unknown-none
 ```
 
 The `RUSTFLAGS` are **not optional** — the bare form fails at link with
-dozens of `relocation R_X86_64_32S out of range` errors (the code model is
-deliberately scoped to the xtask cargo invocation at
-`xtask/src/build.rs:219-222`). **Prove both** forms and report both exit
-codes. **Never** use `-C target-cpu=native`; the baseline is x86-64-v1
+dozens of `relocation R_X86_64_32S out of range` errors. Use **H2's**
+`RING3_RUSTFLAGS` verbatim (`xtask/src/build.rs:7-12`): the root config's
+**three** target rustflags plus `-C code-model=large`. `RUSTFLAGS`
+**replaces** the config's list, so the `--cfg` must be restated or the
+effective rustflags differ from the repository's — H2's host test
+(`build.rs:1155-1201`) pins that equivalence.
+
+**Never** use `-C target-cpu=native`; the baseline is x86-64-v1
 (SSSE3 ceiling).
 
 ### 9.2 The operator's lanes (the acceptance)
 
-- `cargo xtask desktoptest` — the frame-pacing gate: the iteration-count
-  bound, the sleep-not-early assertion, and the unchanged interactive
-  checks.
+- `cargo xtask desktoptest` — the frame-pacing gate: the sleep-not-early
+  assertion, the anti-spin bound, and the unchanged interactive checks.
 - `cargo xtask smoke-user` — the ring-3 chain still passes with the sleep in
   place.
 - `cargo xtask smoke` — the plain lane is untouched.
-- `cargo xtask stdhello-test` — if D4 changed the `std` link, it must still
+- `cargo xtask stdhello-test` — if the `std` link changed, it must still
   link.
+
+### 9.3 The clock harness's mutation proofs — mandatory
+
+The harness is what makes the `std` side's claims real. It must prove, by
+**mutation**, that each of these turns the suite **red** for the intended
+reason:
+
+1. **`sleep` computes a *relative* deadline** instead of an absolute one →
+   the harness's absolute-deadline assertion fails;
+2. **`sleep` drops the chunking** (a 120 s duration becomes one 120 s
+   deadline) → the harness's cap assertion fails;
+3. **`Instant::now()` fabricates `0`** on a negative errno instead of
+   aborting → the harness's fail-loud assertion fails;
+4. **the syscall numbers are swapped** (42 ↔ 43) → the harness fails;
+5. **`sleep(ZERO)` issues a syscall** → the harness's no-syscall assertion
+   fails.
 
 ---
 
 ## 10. The reviewer's attack list
 
-1. **The wake-up can actually fire.** Prove the deadline scan runs even when
-   the current pid is **0** and even when `SCHED_ACTIVE` is **false**
-   (§4.3). A sleep that never wakes is the worst outcome of this slice and
-   it is *silent* — the lane would time out, not fail.
-2. **The sleep returns no earlier than the deadline.** Measure it; do not
+1. **The sleep returns no earlier than the deadline.** Measure it; do not
    reason about it.
-3. **The sleep does not burn CPU.** The iteration-count bound (§7.2) must
-   fail loudly if the sleep is replaced by a spin. Try the mutation.
+2. **The sleep does not burn CPU.** The anti-spin bound (§11 of UAL-7)
+   must fail loudly if the sleep is replaced by a spin. Try the mutation.
+3. **The sleep is bounded.** A deadline beyond `MAX_SLEEP_NS` must be
+   refused with `EINVAL`, and the `std` backend must **chunk** rather than
+   refuse a long sleep.
 4. **The time base is shared.** `clock_sleep`'s deadline and
    `clock_monotonic`'s reading must be in the same units and the same
    epoch. Check the constants, not the prose.
@@ -609,14 +807,25 @@ codes. **Never** use `-C target-cpu=native`; the baseline is x86-64-v1
    and now gets nanoseconds (or vice versa) is a silent corruption.
 9. **The `std` backend fails loudly**, and the `std` build's diagnostic
    count did not go **up**.
-10. **The seam was not duplicated** and the mount rule was honoured (no
-    E0428).
-11. **The ISA scan is clean** and the negative controls still fail.
-12. **The desktop's ELF contract still holds** — exactly one writable
+10. **There is exactly ONE seam.** Grep the patched tree for
+    `int 0x80` and for `reemplazo_syscall`: there must be **one**
+    definition, in `std/src/sys/reemplazo.rs`, and **three** callers. The
+    D4 alloc backend must still work — the D4 harness must pass 17/17.
+11. **The mount invariant holds** in the real tree **and** in **both**
+    harnesses (§6.3): `super::super::reemplazo` resolves to the same seam
+    module in each. No `E0428`, no `E0603`.
+12. **`thread::sleep` really reaches `clock_sleep`.** Trace it: upstream's
+    `std/src/thread/functions.rs:292` → the `reemplazo` arm of
+    `sys/thread/mod.rs` → `sys/thread/reemplazo.rs` → syscall 44. The
+    `sys/time` backend alone is **not** enough.
+13. **`Instant::now` / `SystemTime::now` really reach 42 / 43.** Trace
+    them through `std/src/time.rs`.
+14. **The ISA scan is clean** and the negative controls still fail.
+15. **The desktop's ELF contract still holds** — exactly one writable
     `PT_LOAD`, `memsz == filesz`, no non-empty `.bss` (check with
     `readelf -lW` / `readelf -SW` on the built ELF). A sleep deadline kept
     in a **static mut** would break this.
-13. **The slice stayed in scope** — no number outside **42**/**43**/**44**,
+16. **The slice stayed in scope** — no number outside **42**/**43**/**44**,
     and `"singlethread": true` is still there.
 
 ---
@@ -629,29 +838,26 @@ fires:
 1. **D4 has not landed** (§1.2).
 2. The `std` build's diagnostic count goes **up** after the patch — record it
    verbatim; a new diagnostic is not this slice's to fix.
-3. The `reemplazo_syscall` seam cannot be widened to carry a syscall number
-   and an argument **without** a repository-file change outside §8.1 —
-   report it. **Do not** silence `unexpected_cfgs` with
-   `#[allow(unexpected_cfgs)]` inside the generated file (that makes the lint
-   blind for every future cfg in `std`), and **do not** edit
-   `user/stdpal/.cargo/config.toml`.
+3. **The wait cannot be made bounded without touching the scheduler's
+   `Blocked` state** — report it. That is a scope change, not a detail
+   (§4.3). Do **not** "improve" the wait into a scheduler block.
 4. The monotonic base cannot be derived from `pit::ticks()` without changing
    `pit::HZ` or the tick's atomic ordering — report it rather than changing
    the interrupt path (§3.1, §4.5).
-5. The scheduler cannot carry a per-process sleep deadline without
-   restructuring `Process` beyond a field and two functions — report it.
-6. The RTC read cannot be reused from `kernel/src/rtc.rs` — report it rather
+5. **The seam cannot be shared** without editing an upstream file the
+   patch series does not already own — report it. The series may re-point
+   `sys/alloc/reemplazo.rs` (§6.2), but nothing else.
+6. **The mount invariant (§6.3) cannot be satisfied** in both harnesses —
+   report it with the compiler's message.
+7. The RTC read cannot be reused from `kernel/src/rtc.rs` — report it rather
    than adding a second CMOS reader.
-7. A `clock_sleep` that cannot avoid burning CPU without a **blocked** task
-   state — report it. Do not fall back to a userland `yield` loop and call
-   it a sleep.
 8. The kernel's `Process` struct or the `VmaSet` copy grows enough to
    threaten the 16 KiB per-PID kernel stack (D1 measured `VmaSet` at **1256
-   bytes**, 7.7 % of the stack) — report the new size.
+   bytes**) — report the new size. (This slice should not touch either.)
 9. The desktop's ELF contract cannot be preserved with the sleep in place
    (a second writable `PT_LOAD` or a non-empty `.bss` appears) — report it.
 10. The `std` backend cannot be made to fail loudly without changing
-    upstream `std` outside the one new module — report it.
+    upstream `std` outside the six files in §6.2 — report it.
 
 ---
 
@@ -664,11 +870,46 @@ fires:
   of which must **retire D4's alignment restriction** (D4's allocator
   refuses alignments above 4 KiB because the live `mmap`/`munmap` cannot
   trim a sub-range).
-- **UAL-6** — the unified ring-3 input service (**40**, **41**), the
-  prerequisite for click-driven UI and for the GPUI packet's
-  `Window::poll_event` to swap its **body** without changing its signature.
 - **D6 + UAL-8** — threads, TLS base publication and the futex (**52**–
-  **57**), including the removal of `"singlethread": true`.
+  **57**), including the removal of `"singlethread": true`. **UAL-8 also
+  owns the real blocking primitive** that this slice's kernel-side park
+  (§4.3) deliberately does not use.
 - **D7 + UAL-9** — the generalised spawn / wait-any / pipes (**58**–**60**).
+- **C7.2's ring-3 *shell* half is deferred.** Packet 30's C7.2 says "the
+  desktop **and the shell's** ring-3 loops use the sleep instead of
+  spinning". This slice converts the **desktop** only.
+  `user/shell/src/main.rs:64-89` has the same shape, but its `static mut
+  BUF` lives in `.bss` and the shell is **not** loaded through the
+  desktop's ring-3 loader path — so its ELF contract is a separate question
+  and it is **not** in §8.1's scope. The deferral is recorded here and in
+  the ledger; it is **not** a silent narrowing.
 - A **ring-3 `std` lane** — no lane runs a `std`-linked binary in ring 3
   yet. D5a plus UAL-8 are what make one possible.
+
+---
+
+## 13. The failed review's record — how each finding is closed
+
+**Report:** `/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/review-brief-35.md`
+(660 lines). **Reviewer:** MiniMax-M3.1-Flash. **Verdict: FAIL — F1 × 4,
+F2 × 4, F3 × 7.** The failures were **architectural**, not factual: the
+packet's facts were exact, but the slice could not have been implemented as
+written.
+
+| # | Finding | Closed by |
+|---|---|---|
+| **F1-1** | `thread::sleep` never reaches `clock_sleep`: upstream routes it through `sys/thread`, whose `_` arm panics `"can't sleep"`. | §6.1 states the routing with the verbatim upstream lines; §6.2's file list adds `sys/thread/mod.rs` + `sys/thread/reemplazo.rs`; §6.4 gives the `sleep` contract; §10's attack items 12–13 make the trace a review gate. |
+| **F1-2** | `reemplazo_syscall` is module-private (`E0603`); the packet's "use the existing seam" branch cannot compile, and its STOP conditions did not cover the blocker. | §6.3 (**D-23**): one shared seam module `std/src/sys/reemplazo.rs`, declared once, reached by all three backends through `super::super::reemplazo`; §6.2 allows `0006` to re-point D4's alloc backend; §11 item 5 is the new STOP condition. |
+| **F1-3** | The wake-up cannot fire: the only live tick→scheduler path is gated by `pit::on_tick`'s ring-0 check. | §4.3's design **does not use the tick hook at all**: the wait loop re-reads the clock itself, and §4.3 states the fact that the tick **counter** advances (`idt.rs:398`) while the park is in progress. §8.2 forbids touching `pit.rs` / `idt.rs` / `sched.rs`. |
+| **F1-4** | The scheduler cannot park a blocked task: `schedule` un-blocks it and PID0 is never a `Ready` candidate. | §4.3 (**D-22**): the kernel-side park, no scheduler change, no process switch, stated honestly; §11 item 3 makes "improving" it into a scheduler block a STOP. |
+| **F2-1** | `Process`'s deadline field lives in `process.rs`, outside the allowlist. | **Dissolved**: the design has **no per-process deadline field** — the deadline is a local in the syscall. §8.2 forbids touching `process.rs`. |
+| **F2-2** | The iteration-count bound passes **before** the change too (the old loop is already paced at ~100 Hz), so it does not prove what it claimed. | §12's deferral note and §9.2: the bound is labelled an **anti-spin** check, and the load-bearing assertion is the **measured** sleep-not-early delta. §4.3 states the duty-cycle claim's scope honestly. |
+| **F2-3** | `Instant::sleep_until` does not exist in the pinned nightly. | §1.4 states the fact (the real API is the **unstable** `std::thread::sleep_until`); §6.4 keeps the stable `thread::sleep` path as the one that matters. |
+| **F2-4** | The packet silently halved packet 30's C7.2 without recording the deferral. | §12 records the deferral explicitly, with the reason and the scope boundary. |
+| **F3-1** | The ISA baseline was stale (D3b's 4906/86, not D4's 5211/87). | §6.6 carries D4's numbers **and** says the counts move as the backend grows; only the forbidden-set zeros are the gate. |
+| **F3-2** | The `rtc.rs` line citations were wrong. | §3.2 now cites `:79-84` for `now_epoch` and `:49-58` for the UIP wait, with `UIP_SPINS` at `:43`. |
+| **F3-3** | The ABI doc's **title** and **prose** were not mentioned. | §7 items 1–2 spell out the en-dash title, the "live surface is the" paragraph, and the guard's checks. |
+| **F3-4** | "the diagnostic count must go **down**" was vacuous at a baseline of 0. | §6.5: it must **remain 0**. |
+| **F3-5** | §1.2 overclaimed that the `std` proof runs "against the live syscalls". | §0 says the `std` side is proved **against a host harness** and the ring-3 side against the lanes; §6.3/§9.1 make the harness the `std`-side gate. |
+| **F3-6** | The attack list missed the outer gate. | §10's list no longer has a tick-hook item at all (the design does not use one); §4.3 states the ring-0 gate as the reason the design avoids it. |
+| **F3-7** | After the slice the ABI would be non-contiguous, and no guard notices. | **Dissolved by D-24**: UAL-6 (40/41) lands **first**, so the post-D5a ABI is **contiguous** — 45 numbers, `0..=44`. §1.3 and §7 items 1–3 state it. |
