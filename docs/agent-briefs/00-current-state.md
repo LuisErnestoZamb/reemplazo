@@ -21,6 +21,21 @@ it should have to re-derive.
 
 **Kimi concurrency: two agents active** (D1 and B4) — the cap.
 
+**The Kimi queue, in order** (each waits for a slot; each is independent of
+the others' file scopes):
+
+1. **D4** — the mapping-backed `GlobalAlloc` (packet
+   `28-std-d4-mapping-allocator.md`, cross-reviewed twice; both original F2s
+   closed). **Blocked on D1 landing** — the packet's STOP item 1 says "do not
+   pick numbers".
+2. **G1** — the GPUI-shaped ring-3 API (packet
+   `31-ual10-gpui-shaped-api.md`, still being written).
+3. **H2** — the host gate (packet `33-ual5-host-gate-ring3-builds.md`).
+4. **B2d** — B2c's three F3 follow-ups (packet
+   `34-ual5-b2c-f3-followups.md`): the `wm` panel handoff, the
+   `fb`/`mmpolicy` glyph-scale drift, and the once-per-boot band-refusal
+   diagnostic.
+
 ## Open reviews — landed, verdict not yet recorded
 
 A landed slice is **not** verified until a model other than its author has
@@ -128,9 +143,9 @@ Briefs 18, 19 and 90 carry it.
 1. Collect **D1** and **B4**; run the operator's lane matrix again.
 2. Cross-review **D1**, **B4**, `1997372` and `9fff4e2`.
 3. Launch **D4** (the mapping-backed `GlobalAlloc`, packet
-   `28-std-d4-mapping-allocator.md`).
+   `28-std-d4-mapping-allocator.md`) — the `std` runtime's next blocker.
 4. Land the **UAL-10 roadmap row** and launch **G1** (the GPUI-shaped API).
-5. Launch **H2** (the host gate) when a Kimi slot frees.
+5. Launch **H2** (the host gate) and **B2d** (B2c's F3 follow-ups).
 6. Then **D5** + UAL-7 merged, then **UAL-6** (numbers 40/41 per D-15), then
    D6/UAL-8.
 7. Refresh `docs/roadmap.md`'s "What remains" table, this ledger, and
