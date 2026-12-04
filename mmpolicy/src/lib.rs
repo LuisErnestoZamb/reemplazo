@@ -71,14 +71,23 @@
 pub const PAGE_SIZE: u64 = 4096;
 
 /// Maximum number of simultaneously live mappings (VMAs) per process.
-pub const MAX_LIVE_VMAS: usize = 16;
+///
+/// D1's bound is four measured loader/stack VMAs, two surface VMAs, and four
+/// times the eight-mapping peak of the D4-shaped `std` allocation probe.
+pub const MAX_LIVE_VMAS: usize = 38;
 
 /// Maximum number of pages in one mapping.
-pub const MAX_PAGES_PER_MAPPING: usize = 64;
+///
+/// This matches [`MAX_LIVE_PAGES`] so one mapping can use the whole bounded
+/// live-page budget. `MAX_MAPPING_BYTES` is derived from this value.
+pub const MAX_PAGES_PER_MAPPING: usize = 96;
 
 /// Maximum number of live pages across all of a process's non-surface mappings.
+///
+/// D1's arithmetic is 12 target loader/stack pages + the 76 - 8 host/target
+/// `PT_LOAD` difference + two eight-page chat/editor workload working sets.
 /// Surface frames use the independent budget below and never change this count.
-pub const MAX_LIVE_PAGES: usize = 64;
+pub const MAX_LIVE_PAGES: usize = 96;
 
 /// Maximum number of *requested* bytes in one anonymous mapping.
 pub const MAX_MAPPING_BYTES: u64 = MAX_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
@@ -436,7 +445,81 @@ pub fn checked_surface_info(
 /// Upper bound on the distance between the loader's highest mapping and the
 /// end of the allocation window. Addresses are never reused, so the window is
 /// a one-way high-water mark, not a free-space map.
-pub const MAX_WINDOW_SPAN: u64 = 256 * PAGE_SIZE;
+///
+/// D1's workload is 48 chat turns plus 48 editor saves. Each of those 96 cycles
+/// is conservatively charged at the measured eight-page peak, and 4/3 headroom
+/// yields 1024 pages = 4 MiB. The next mapping past that cumulative span fails.
+pub const MAX_WINDOW_SPAN: u64 = 1024 * PAGE_SIZE;
+
+/// Bytes of virtual address space covered by one 512-entry page table (2 MiB).
+pub const PT_SPAN_BYTES: u64 = 512 * PAGE_SIZE;
+
+/// Maximum PT frames intersected by a nonempty byte span in any alignment.
+///
+/// Place the first byte at a PT's final byte to maximise the count. The result
+/// is exact for aligned and unaligned spans: one byte needs one PT, an exactly
+/// 2 MiB span can need two, and an exactly 4 MiB span can need three. Overflow
+/// returns `None` rather than wrapping into an apparently small inventory.
+pub const fn max_pt_frames_for_span(span_bytes: u64) -> Option<usize> {
+    if span_bytes == 0 {
+        return Some(0);
+    }
+    let Some(worst_last) = (PT_SPAN_BYTES - 1).checked_add(span_bytes - 1) else {
+        return None;
+    };
+    let frames = worst_last / PT_SPAN_BYTES + 1;
+    if frames > usize::MAX as u64 {
+        None
+    } else {
+        Some(frames as usize)
+    }
+}
+
+/// Maximum distinct PT frames needed by two adjacent, nonempty spans.
+///
+/// The anonymous window and the surface band share this shape. Computing their
+/// combined span accounts for the one boundary PT they can share instead of
+/// adding both worst cases and charging that boundary twice.
+pub const fn max_table_frames_for_adjacent_spans(
+    first_span_bytes: u64,
+    second_span_bytes: u64,
+) -> Option<usize> {
+    if first_span_bytes == 0 {
+        return max_pt_frames_for_span(second_span_bytes);
+    }
+    if second_span_bytes == 0 {
+        return max_pt_frames_for_span(first_span_bytes);
+    }
+    let Some(combined) = first_span_bytes.checked_add(second_span_bytes) else {
+        return None;
+    };
+    max_pt_frames_for_span(combined)
+}
+
+/// Parent-frame inventory shared by the anonymous window and surface band.
+///
+/// Each range is at most 4 MiB. Worst-case alignment intersects three PTs per
+/// range, and adjacent ranges share one boundary PT: 3 + 3 - 1 = 5. The loader
+/// already owns root/PDPT/PD; parent frames created here are cumulative and are
+/// never reclaimed by `munmap` or process drain.
+pub const MAX_TABLE_FRAMES_PER_PROCESS: usize = match max_table_frames_for_adjacent_spans(
+    MAX_WINDOW_SPAN,
+    MAX_SURFACE_PAGES_PER_PROCESS as u64 * PAGE_SIZE,
+) {
+    Some(frames) => frames,
+    None => usize::MAX,
+};
+
+/// Does the bounded parent-frame inventory admit these adjacent spans?
+///
+/// This is a host-testable model of the kernel array's fail-closed capacity
+/// check. A larger layout or overflowing arithmetic is refused, never truncated.
+pub const fn table_frame_inventory_admits(window_span_bytes: u64, surface_span_bytes: u64) -> bool {
+    match max_table_frames_for_adjacent_spans(window_span_bytes, surface_span_bytes) {
+        Some(required) => required <= MAX_TABLE_FRAMES_PER_PROCESS,
+        None => false,
+    }
+}
 
 /// Why a mapping request or an unmap request was refused.
 ///
@@ -959,8 +1042,9 @@ impl VmaSet {
 
     /// Insert one loader- or stack-owned VMA into the unified list.
     ///
-    /// Fixed mappings share the same 16-VMA/64-page process budget as anonymous
-    /// mappings and the same 64-page per-extent bound. They must be page
+    /// Fixed mappings share the same [`MAX_LIVE_VMAS`]/[`MAX_LIVE_PAGES`]
+    /// process budget and the same [`MAX_PAGES_PER_MAPPING`] per-extent bound.
+    /// They must be page
     /// extents, may not overlap any live VMA or the future anonymous allocation
     /// window, and never advance the no-address-reuse high-water mark. Failure
     /// is atomic: no slot or counter changes unless every check has passed.

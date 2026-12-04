@@ -28,8 +28,8 @@
 use core::cell::UnsafeCell;
 
 use mmpolicy::{
-    Errno, MAX_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_MAPPING, MappingRequest, PAGE_SIZE,
-    RegionKind, UnmapRequest, VmaSet,
+    Errno, MAX_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_MAPPING, MAX_TABLE_FRAMES_PER_PROCESS,
+    MappingRequest, PAGE_SIZE, RegionKind, UnmapRequest, VmaSet,
 };
 
 use crate::memory::{self, FRAME_SIZE, Frame, USER_BASE, USER_END, USER_PAGE_RW};
@@ -78,11 +78,13 @@ const PT_HUGE: u64 = 1 << 7;
 const PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const LEAF_FLAGS: u64 = PT_PRESENT | PT_USER | PT_RW;
 
-/// Maximum parent frames mmap can add inside one process's allocation window.
-/// The whole user region shares one PDPT and PD, and the policy's at-most-1-MiB
-/// window can intersect at most two 2-MiB PTs. Thus the defensive worst case
-/// is one newly allocated frame at each of those levels plus two PT frames.
-const MAX_TABLE_FRAMES_PER_PROCESS: usize = 4;
+/// `mmpolicy` owns the parent-frame inventory bound used by `table_frames`.
+/// The adjacent 4 MiB anonymous window and 4 MiB surface band each intersect
+/// at most three 2 MiB PTs in worst-case alignment and share one boundary PT:
+/// 3 + 3 - 1 = 5. The loader owns root/PDPT/PD; parents allocated here are
+/// cumulative because munmap and process drain never free them. Keeping the
+/// arithmetic in `mmpolicy` lets host tests prove the array cannot drift small.
+/// `allocate_table` fails with TableLimit/ENOMEM before a sixth frame is added.
 
 #[derive(Clone, Copy)]
 struct ProcessMm {
