@@ -1,125 +1,125 @@
-# Mejores prácticas de ingeniería de software
+# Software engineering best practices
 
-Contenido: [Proceso](#proceso) · [Arquitectura](#arquitectura-y-diseño) · [Código limpio](#código-limpio) · [Git](#control-de-versiones) · [Revisión](#revisión-de-código) · [Testing](#testing) · [CI/CD](#cicd-y-reproducibilidad) · [Seguridad](#seguridad) · [Documentación](#documentación) · [Observabilidad](#observabilidad) · [Deuda técnica](#deuda-técnica) · [Dependencias](#dependencias-y-licencias)
+Contents: [Process](#process) · [Architecture](#architecture-and-design) · [Clean code](#clean-code) · [Git](#version-control) · [Review](#code-review) · [Testing](#testing) · [CI/CD](#cicd-and-reproducibility) · [Security](#security) · [Documentation](#documentation) · [Observability](#observability) · [Technical debt](#technical-debt) · [Dependencies](#dependencies-and-licenses)
 
-## Proceso
+## Process
 
-- **Define "hecho" antes de empezar.** Cada tarea tiene un criterio de aceptación observable ("el kernel imprime X por serial y sale con código 0"), no una descripción de actividad.
-- **Riesgos primero.** Si hay una incógnita grande (¿funciona el boot en UEFI?, ¿cuánto cuesta este lock?), haz un *spike* de tiempo acotado y descártalo o intégralo. No construyas encima de una suposición sin probar.
-- **Incrementos verticales.** Entrega una rebanada delgada que atraviese todas las capas y funcione, y engrósala después. Es preferible un allocator ingenuo integrado y probado que uno brillante aislado.
-- **Time-boxing.** Si una tarea supera con holgura su estimación, para y replantea (¿descomponer?, ¿falta información?).
-- **Decisiones registradas.** Todo lo difícil de revertir (arquitectura, ABI, formato de disco, modelo de concurrencia) va a un ADR (plantilla abajo).
+- **Define "done" before starting.** Every task has an observable acceptance criterion ("the kernel prints X on serial and exits with code 0"), not an activity description.
+- **Risks first.** If there is a big unknown (does UEFI boot work?, how much does this lock cost?), do a time-boxed *spike* and either discard it or integrate it. Do not build on an untested assumption.
+- **Vertical increments.** Deliver a thin slice that goes through all the layers and works, then thicken it. A naive, integrated, tested allocator beats a brilliant isolated one.
+- **Time-boxing.** If a task blows well past its estimate, stop and reassess (decompose? missing information?).
+- **Decisions recorded.** Everything hard to reverse (architecture, ABI, on-disk format, concurrency model) goes into an ADR (template below).
 
 ```markdown
-# ADR-NNNN: <título corto>
-- Estado: propuesta | aceptada | reemplazada por ADR-XXXX
-- Fecha: AAAA-MM-DD
+# ADR-NNNN: <short title>
+- Status: proposed | accepted | superseded by ADR-XXXX
+- Date: YYYY-MM-DD
 
-## Contexto
-Qué problema hay y qué fuerzas actúan (requisitos, restricciones).
+## Context
+What the problem is and what forces are at work (requirements, constraints).
 
-## Decisión
-Qué se decide, en una o dos frases claras.
+## Decision
+What is decided, in one or two clear sentences.
 
-## Alternativas consideradas
-Cada una con su pro y su contra.
+## Alternatives considered
+Each with its pro and con.
 
-## Consecuencias
-Positivas, negativas y deuda que se asume.
+## Consequences
+Positive, negative, and debt that is assumed.
 ```
 
-## Arquitectura y diseño
+## Architecture and design
 
-- **Separación de responsabilidades.** Cada módulo tiene una razón para cambiar. Interfaces estrechas, detalles ocultos; las dependencias apuntan hacia el núcleo estable (dominio), nunca desde él hacia los detalles (hardware, formato, red).
-- **Núcleo funcional, frontera imperativa.** La lógica (algoritmos de asignación, planificación, parsing, VFS) se escribe como código puro y determinista, testeable en el host. El efecto (registros, MMIO, I/O) se queda en una capa fina detrás de un `trait`. Esto es lo que hace posible probar un kernel con `cargo test`.
-- **Composición sobre herencia.** En Rust: structs + traits pequeños. Un trait por capacidad, no un trait "dios".
-- **SOLID, aplicado con criterio.** SRP y DIP (depender de traits) rinden mucho; no crees un trait por cada struct "por si acaso".
-- **KISS, YAGNI.** No construyas extensibilidad que nadie ha pedido. La regla de tres: abstrae al ver el tercer caso, no el primero.
-- **DRY con cuidado.** Duplicar dos veces es más barato que una abstracción equivocada. Sí unifica *conocimiento* (constantes, formatos, reglas de negocio) duplicado.
-- **Invariantes en la construcción.** Un valor construido debe ser válido (`new()` que devuelve `Result`, tipos con rango). Así el resto del código no revalida.
-- **Diseño de APIs.** Pequeñas, difíciles de usar mal, con nombres que dicen la intención. Sigue las *Rust API Guidelines* (nombres, conversiones `From/Into/AsRef`, `#[must_use]`, `Debug` en todo, errores con tipo propio).
-- **Fronteras explícitas.** Dibuja las fronteras de confianza (usuario ↔ kernel, kernel ↔ dispositivo, red ↔ host) y valida en cada una.
-- **Evolución.** Las interfaces públicas (ABI de syscalls, formatos en disco, protocolos) se versionan desde el principio; cambiar su semántica después es carísimo.
+- **Separation of concerns.** Every module has a reason to change. Narrow interfaces, hidden details; dependencies point toward the stable core (domain), never from it toward the details (hardware, format, network).
+- **Functional core, imperative shell.** The logic (allocation algorithms, scheduling, parsing, VFS) is written as pure, deterministic code, testable on the host. The effect (registers, MMIO, I/O) stays in a thin layer behind a `trait`. This is what makes it possible to test a kernel with `cargo test`.
+- **Composition over inheritance.** In Rust: structs + small traits. One trait per capability, not a "god" trait.
+- **SOLID, applied with judgment.** SRP and DIP (depend on traits) pay off a lot; do not create a trait per struct "just in case".
+- **KISS, YAGNI.** Do not build extensibility nobody asked for. Rule of three: abstract when you see the third case, not the first.
+- **Careful DRY.** Duplicating twice is cheaper than a wrong abstraction. Do unify duplicated *knowledge* (constants, formats, business rules).
+- **Invariants at construction.** A constructed value must be valid (`new()` returning `Result`, ranged types). Then the rest of the code does not re-validate.
+- **API design.** Small, hard to misuse, with names that state intent. Follow the *Rust API Guidelines* (naming, `From/Into/AsRef` conversions, `#[must_use]`, `Debug` on everything, typed errors).
+- **Explicit boundaries.** Draw the trust boundaries (user ↔ kernel, kernel ↔ device, network ↔ host) and validate at each one.
+- **Evolution.** Public interfaces (syscall ABI, on-disk formats, protocols) are versioned from the start; changing their semantics later is extremely expensive.
 
-## Código limpio
+## Clean code
 
-- **Nombres** que revelan intención y respetan el dominio (`frame_allocator`, no `mgr2`). Una función que necesita "y" en su nombre hace dos cosas.
-- **Funciones pequeñas** y de un solo nivel de abstracción; pocos parámetros (si pasan de cuatro, agrúpalos en un tipo con nombre).
-- **Sin números mágicos.** Constantes con nombre, y para registros/bits, el nombre de la especificación más la referencia a la sección.
-- **Comentarios que explican el porqué**, no el qué: restricciones, invariantes, referencias a specs, trampas. Código muerto o comentado se borra (Git lo guarda).
-- **Errores explícitos.** Nada de fallos silenciosos; propaga con contexto.
-- **Estado global mínimo.** Si es inevitable (tabla de IRQ, per-CPU), encapsúlalo detrás de una API con lock y documenta su inicialización.
-- **Regla del boy scout y "tidy first".** Deja el código algo mejor de lo que lo encontraste, pero en commits separados del cambio funcional.
+- **Names** that reveal intent and respect the domain (`frame_allocator`, not `mgr2`). A function that needs "and" in its name does two things.
+- **Small functions** at a single abstraction level; few parameters (if more than four, group them in a named type).
+- **No magic numbers.** Named constants, and for registers/bits, the specification's name plus the section reference.
+- **Comments that explain why**, not what: constraints, invariants, spec references, pitfalls. Dead or commented-out code gets deleted (Git keeps it).
+- **Explicit errors.** No silent failures; propagate with context.
+- **Minimal global state.** If unavoidable (IRQ table, per-CPU), encapsulate it behind a locked API and document its initialization.
+- **Boy scout rule and "tidy first".** Leave the code a bit better than you found it, but in commits separate from the functional change.
 
-## Control de versiones
+## Version control
 
-- **Commits atómicos y bisectables:** cada commit compila y pasa tests. Un cambio lógico por commit.
-- **Mensajes con [Conventional Commits](https://www.conventionalcommits.org):** `feat(mm): add buddy frame allocator`, `fix(irq): send EOI after spurious vector`, `perf(sched): per-cpu runqueue`, `refactor`, `test`, `docs`, `build`, `ci`. El cuerpo explica el *porqué*.
-- **Ramas cortas** (trunk-based): integra a menudo; usa *feature flags* o cfg para trabajo incompleto en lugar de ramas largas.
-- **PRs pequeños** (idealmente < 400 líneas de diff real). Descripción: contexto, qué cambia, cómo se probó, riesgos.
-- **Versionado semántico** para crates publicados, *tags* en hitos del SO y `CHANGELOG.md` mantenido (Keep a Changelog).
-- No se commitean artefactos de build, imágenes de disco ni secretos; `.gitignore` desde el primer día.
+- **Atomic, bisectable commits:** every commit compiles and passes tests. One logical change per commit.
+- **Messages with [Conventional Commits](https://www.conventionalcommits.org):** `feat(mm): add buddy frame allocator`, `fix(irq): send EOI after spurious vector`, `perf(sched): per-cpu runqueue`, `refactor`, `test`, `docs`, `build`, `ci`. The body explains the *why*.
+- **Short branches** (trunk-based): integrate often; use *feature flags* or cfg for incomplete work instead of long branches.
+- **Small PRs** (ideally < 400 lines of actual diff). Description: context, what changes, how it was tested, risks.
+- **Semantic versioning** for published crates, *tags* on OS milestones, and a maintained `CHANGELOG.md` (Keep a Changelog).
+- No build artifacts, disk images, or secrets are committed; `.gitignore` from day one.
 
-## Revisión de código
+## Code review
 
-Revisa en este orden: (1) ¿resuelve el problema correcto?, (2) ¿es correcto (invariantes, concurrencia, errores, `unsafe`)?, (3) ¿está probado?, (4) ¿es legible y mantenible?, (5) ¿rendimiento y seguridad dentro del presupuesto?, (6) estilo (lo hacen las herramientas, no las personas). Los comentarios distinguen *bloqueante* de *sugerencia*. Lista concreta en `checklists.md`.
+Review in this order: (1) does it solve the right problem?, (2) is it correct (invariants, concurrency, errors, `unsafe`)?, (3) is it tested?, (4) is it readable and maintainable?, (5) are performance and security within budget?, (6) style (tools do that, not people). Comments distinguish *blocking* from *suggestion*. Concrete list in `checklists.md`.
 
 ## Testing
 
-- **Pirámide:** muchos tests unitarios rápidos y deterministas en el host; menos de integración (QEMU); pocos de extremo a extremo.
-- **Un bug = un test de regresión** que falle antes de la corrección.
-- **Property-based testing** (`proptest`) para algoritmos con invariantes (allocators, parsers, estructuras de datos). **Fuzzing** (`cargo-fuzz`) para todo lo que parsea entrada no confiable.
-- **Tests deterministas:** sin dependencia de tiempo real ni de orden de ejecución; semillas fijas y registradas.
-- **Dobles de prueba vía traits** para hardware (un `FakeFrameSource`, un `MockDisk`).
-- **Cobertura como señal, no como objetivo.** Un 100 % sin aserciones no vale nada; prioriza ramas de error y límites.
-- Detalles de kernel en `testing-debugging.md`.
+- **Pyramid:** many fast, deterministic unit tests on the host; fewer integration tests (QEMU); few end-to-end tests.
+- **A bug = a regression test** that fails before the fix.
+- **Property-based testing** (`proptest`) for algorithms with invariants (allocators, parsers, data structures). **Fuzzing** (`cargo-fuzz`) for anything that parses untrusted input.
+- **Deterministic tests:** no real-time or execution-order dependence; fixed, recorded seeds.
+- **Test doubles via traits** for hardware (a `FakeFrameSource`, a `MockDisk`).
+- **Coverage as a signal, not a goal.** 100% without assertions is worth nothing; prioritize error branches and boundaries.
+- Kernel details in `testing-debugging.md`.
 
-## CI/CD y reproducibilidad
+## CI/CD and reproducibility
 
-Pipeline mínimo en cada push/PR, en este orden (falla rápido):
+Minimal pipeline on every push/PR, in this order (fail fast):
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. Compilación de todos los targets (host y bare-metal)
-4. Tests del host (`cargo test` o `cargo nextest`) y `cargo miri test` sobre los crates con `unsafe` en lógica pura
-5. Smoke/integración en QEMU headless con *timeout*
-6. `cargo deny check` y `cargo audit`
-7. `cargo doc --no-deps` con `RUSTDOCFLAGS="-D warnings"`
+3. Build all targets (host and bare-metal)
+4. Host tests (`cargo test` or `cargo nextest`) and `cargo miri test` on the crates with `unsafe` in pure logic
+5. Smoke/integration in headless QEMU with a *timeout*
+6. `cargo deny check` and `cargo audit`
+7. `cargo doc --no-deps` with `RUSTDOCFLAGS="-D warnings"`
 
-Reproducibilidad: `rust-toolchain.toml` fijo, `Cargo.lock` versionado, versiones de QEMU/OVMF/Limine documentadas, imágenes generadas por `xtask` y no a mano. Cachea `target/` y el registro de Cargo en CI.
+Reproducibility: pinned `rust-toolchain.toml`, versioned `Cargo.lock`, documented QEMU/OVMF/Limine versions, images built by `xtask` and not by hand. Cache `target/` and the Cargo registry in CI.
 
-## Seguridad
+## Security
 
-- **Modelado de amenazas ligero** al diseñar cada frontera: ¿quién controla esta entrada?, ¿qué pasa si es hostil?, ¿qué activo se pierde? (STRIDE como guía).
-- **Mínimo privilegio y defensa en profundidad:** aislamiento de espacios de direcciones, W^X/NX, SMEP/SMAP (o PAN/PXN en ARM, SUM en RISC-V), guard pages, KASLR, validación en todas las fronteras.
-- **Memoria segura por construcción:** Rust elimina clases enteras de bugs, pero no el `unsafe`, la lógica ni la concurrencia; esos siguen siendo tu responsabilidad.
-- **Entrada hostil:** longitudes con `checked_add/mul`, copia única de argumentos (evita TOCTOU), límites de recursos (memoria, descriptores, tamaño de mensaje).
-- **Cadena de suministro:** `cargo deny` (licencias, fuentes, duplicados), `cargo audit` (RustSec), `cargo vet` en proyectos serios; fija versiones y revisa los cambios al actualizar.
-- **Secretos:** nunca en el repo ni en logs; comparaciones de secretos en tiempo constante; borra claves de memoria (`zeroize`).
-- **Divulgación responsable:** `SECURITY.md` con canal de contacto.
+- **Lightweight threat modeling** when designing each boundary: who controls this input?, what if it is hostile?, what asset is lost? (STRIDE as a guide).
+- **Least privilege and defense in depth:** address-space isolation, W^X/NX, SMEP/SMAP (or PAN/PXN on ARM, SUM on RISC-V), guard pages, KASLR, validation at every boundary.
+- **Memory safety by construction:** Rust eliminates entire classes of bugs, but not `unsafe`, logic, or concurrency; those remain your responsibility.
+- **Hostile input:** lengths with `checked_add/mul`, single copy of arguments (avoids TOCTOU), resource limits (memory, descriptors, message size).
+- **Supply chain:** `cargo deny` (licenses, sources, duplicates), `cargo audit` (RustSec), `cargo vet` in serious projects; pin versions and review changes when upgrading.
+- **Secrets:** never in the repo or logs; constant-time secret comparisons; wipe keys from memory (`zeroize`).
+- **Responsible disclosure:** `SECURITY.md` with a contact channel.
 
-## Documentación
+## Documentation
 
-- `README`: qué es, por qué existe, cómo compilar y ejecutar en tres comandos.
-- `docs/architecture.md`: mapa de subsistemas y dependencias; `docs/adr/`: decisiones; `docs/roadmap.md`: hitos y estado.
-- **rustdoc** en toda API pública, con ejemplos que son *doctests*; secciones `# Safety`, `# Panics`, `# Errors` donde aplique.
-- Documenta invariantes y contratos junto al código; los diagramas viven en texto (Mermaid/ASCII) para versionarse.
-- La documentación se actualiza en el mismo PR que el cambio.
+- `README`: what it is, why it exists, how to build and run in three commands.
+- `docs/architecture.md`: subsystem and dependency map; `docs/adr/`: decisions; `docs/roadmap.md`: milestones and status.
+- **rustdoc** on every public API, with examples that are *doctests*; `# Safety`, `# Panics`, `# Errors` sections where applicable.
+- Document invariants and contracts next to the code; diagrams live in text (Mermaid/ASCII) so they can be versioned.
+- Documentation is updated in the same PR as the change.
 
-## Observabilidad
+## Observability
 
-- Logging con niveles (`error/warn/info/debug/trace`) mediante el crate `log` (compatible con `no_std`); cada subsistema con su *target*. En kernel, el sumidero por defecto es el puerto serie.
-- Contadores y estadísticas expuestos (fallos de página, cambios de contexto, IRQs por vector) para detectar anomalías y medir.
-- Los `panic` incluyen ubicación, registros relevantes y, si es posible, *backtrace* por frame pointers.
-- Evita logs en rutas calientes y dentro de handlers de IRQ (o usa un buffer circular sin bloqueo).
+- Logging with levels (`error/warn/info/debug/trace`) via the `log` crate (`no_std` compatible); each subsystem with its own *target*. In the kernel, the default sink is the serial port.
+- Counters and statistics exposed (page faults, context switches, IRQs per vector) to detect anomalies and measure.
+- `panic`s include location, relevant registers, and, if possible, a *backtrace* via frame pointers.
+- Avoid logging on hot paths and inside IRQ handlers (or use a non-blocking ring buffer).
 
-## Deuda técnica
+## Technical debt
 
-- Marca la deuda: `// TODO(#123): ...` con *issue* asociado; sin issue no hay TODO.
-- Reserva tiempo regular para pagarla; refactoriza con tests en verde antes y después.
-- Anota en el ADR la deuda que se acepta conscientemente ("lock global hasta M9").
+- Mark the debt: `// TODO(#123): ...` with an associated *issue*; no issue, no TODO.
+- Reserve regular time to pay it; refactor with tests green before and after.
+- Record consciously accepted debt in the ADR ("global lock until M9").
 
-## Dependencias y licencias
+## Dependencies and licenses
 
-- Antes de añadir un crate: ¿está mantenido?, ¿tiene `unsafe` sensible?, ¿soporta `no_std` y `default-features = false`?, ¿su licencia es compatible?, ¿cuánto añade al árbol (`cargo tree`)?
-- Prefiere crates pequeños y centrados; evita dependencias pesadas para resolver 20 líneas.
-- Features de Cargo siempre aditivas; fija MSRV si publicas crates.
+- Before adding a crate: is it maintained?, does it have concerning `unsafe`?, does it support `no_std` and `default-features = false`?, is its license compatible?, how much does it add to the tree (`cargo tree`)?
+- Prefer small, focused crates; avoid heavy dependencies to solve 20 lines.
+- Cargo features always additive; pin the MSRV if you publish crates.

@@ -1,87 +1,87 @@
 # Checklists
 
-Úsalas como lista de verificación al revisar o cerrar trabajo. Marca solo lo que hayas comprobado de verdad; lo que no aplique, descártalo explícitamente.
+Use them as a checklist when reviewing or closing work. Check only what you have actually verified; explicitly discard what does not apply.
 
-## Cambio general (antes de proponer o fusionar)
+## General change (before proposing or merging)
 
-- [ ] Resuelve el problema pedido y nada más (sin cambios ajenos mezclados).
-- [ ] Compila sin warnings para todos los targets relevantes.
-- [ ] `cargo fmt --check` y `cargo clippy --workspace --all-targets -- -D warnings` pasan.
-- [ ] Hay tests nuevos o actualizados que fallarían sin el cambio; los tests existentes pasan.
-- [ ] Si toca el kernel: smoke test en QEMU ejecutado (salida adjunta o descrita).
-- [ ] Errores manejados; sin `unwrap`/`expect`/índices sobre datos externos.
-- [ ] Documentación y `docs/roadmap.md` actualizados; ADR si hay decisión importante.
-- [ ] Mensaje de commit con Conventional Commits y explicación del porqué; commit atómico.
-- [ ] Sin secretos, artefactos de build ni imágenes en el diff.
+- [ ] Solves the requested problem and nothing else (no unrelated changes mixed in).
+- [ ] Compiles without warnings for all relevant targets.
+- [ ] `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
+- [ ] There are new or updated tests that would fail without the change; existing tests pass.
+- [ ] If the kernel is touched: QEMU smoke test executed (output attached or described).
+- [ ] Errors handled; no `unwrap`/`expect`/indexing on external data.
+- [ ] Documentation and `docs/roadmap.md` updated; ADR if there is an important decision.
+- [ ] Conventional Commits message explaining the why; atomic commit.
+- [ ] No secrets, build artifacts, or images in the diff.
 
-## Revisión de `unsafe`
+## `unsafe` review
 
-- [ ] ¿Es imprescindible? ¿Existe una alternativa segura o un crate auditado?
-- [ ] El bloque es lo más pequeño posible y está en un módulo/crate acotado.
-- [ ] Cada bloque tiene `// SAFETY:` con las precondiciones **concretas** y por qué se cumplen aquí.
-- [ ] Cada `unsafe fn`/`unsafe trait` documenta `# Safety` (qué debe garantizar quien llama o implementa).
-- [ ] Sin riesgo de aliasing (`&mut` duplicados), referencias desalineadas, nulas o colgantes.
-- [ ] Sin lectura de memoria sin inicializar; valores válidos para su tipo (bool, enum, referencias).
-- [ ] Accesos a MMIO mediante `read_volatile`/`write_volatile` y punteros, no referencias.
-- [ ] `repr(C)`/`repr(transparent)` donde el layout importa; campos `packed` tratados con `&raw`/`read_unaligned`.
-- [ ] `Send`/`Sync` implementados a mano solo con justificación escrita del invariante.
-- [ ] `asm!` declara bien operandos, *clobbers* y opciones (`nomem`, `nostack`, `preserves_flags`).
-- [ ] Probado con `miri` (si es lógica pura) y con un test que ejercita los límites.
+- [ ] Is it indispensable? Is there a safe alternative or an audited crate?
+- [ ] The block is as small as possible and lives in a bounded module/crate.
+- [ ] Every block has `// SAFETY:` with the **concrete** preconditions and why they hold here.
+- [ ] Every `unsafe fn`/`unsafe trait` documents `# Safety` (what the caller or implementer must guarantee).
+- [ ] No aliasing risk (duplicate `&mut`), no misaligned, null, or dangling references.
+- [ ] No reads of uninitialized memory; values valid for their type (bool, enum, references).
+- [ ] MMIO accesses via `read_volatile`/`write_volatile` and pointers, not references.
+- [ ] `repr(C)`/`repr(transparent)` where layout matters; `packed` fields handled with `&raw`/`read_unaligned`.
+- [ ] `Send`/`Sync` implemented by hand only with a written justification of the invariant.
+- [ ] `asm!` declares operands, *clobbers*, and options (`nomem`, `nostack`, `preserves_flags`) correctly.
+- [ ] Tested with `miri` (if it is pure logic) and with a test exercising the boundaries.
 
-## Concurrencia y kernel
+## Concurrency and kernel
 
-- [ ] Para cada dato compartido: ¿quién lo protege frente a otras CPUs, a handlers de IRQ y a la preempción?
-- [ ] Locks con IRQ deshabilitadas si se comparten con un handler; orden de locks respetado y documentado.
-- [ ] Sin dormir, asignar ni loguear en exceso dentro de un handler de IRQ.
-- [ ] Sin spinlocks tomados al llamar a código que puede dormir o replanificar.
-- [ ] Orden de memoria de los atómicos justificado; estructuras sin lock probadas con `loom`.
-- [ ] Recursos liberados en todas las rutas de error (`Drop`/guards) y en la terminación del proceso.
-- [ ] El cambio de pila/contexto conserva el estado completo; guard pages intactas.
+- [ ] For each piece of shared data: what protects it from other CPUs, IRQ handlers, and preemption?
+- [ ] Locks taken with IRQs disabled if shared with a handler; lock ordering respected and documented.
+- [ ] No sleeping, allocating, or excessive logging inside an IRQ handler.
+- [ ] No spinlocks held when calling code that may sleep or reschedule.
+- [ ] Atomic memory ordering justified; lock-free structures tested with `loom`.
+- [ ] Resources released on all error paths (`Drop`/guards) and at process termination.
+- [ ] Context switch preserves full state; guard pages intact.
 
-## Nueva syscall
+## New syscall
 
-- [ ] Contrato documentado: argumentos, retorno, errores, efectos, límites de recursos.
-- [ ] Todos los punteros de usuario pasan por `copy_*_user`; rangos con `checked_add`; una sola copia de los argumentos.
-- [ ] Longitudes y contadores acotados (sin asignaciones controladas sin límite por el usuario).
-- [ ] Comprobación de permisos/capabilities antes de actuar.
-- [ ] Comportamiento definido ante señales, cancelación, proceso muriendo y recursos agotados.
-- [ ] No filtra memoria ni punteros del kernel (inicializa buffers de salida; limpia registros).
-- [ ] Tests con entradas válidas **y hostiles**; incluida en el fuzzer de syscalls.
-- [ ] ABI versionado: número de syscall asignado y registrado.
+- [ ] Documented contract: arguments, return values, errors, effects, resource limits.
+- [ ] All user pointers go through `copy_*_user`; ranges use `checked_add`; arguments copied exactly once.
+- [ ] Lengths and counters bounded (no user-controlled unbounded allocations).
+- [ ] Permission/capability check before acting.
+- [ ] Defined behavior on signals, cancellation, dying process, and exhausted resources.
+- [ ] Leaks no kernel memory or pointers (output buffers initialized; registers cleared).
+- [ ] Tests with valid **and hostile** inputs; included in the syscall fuzzer.
+- [ ] Versioned ABI: syscall number assigned and recorded.
 
-## Nuevo driver
+## New driver
 
-- [ ] Especificación del dispositivo leída; secciones citadas en comentarios.
-- [ ] MMIO/puertos encapsulados con wrappers tipados; todo el `unsafe` en una capa fina.
-- [ ] Propiedad exclusiva de BARs/IRQs/DMA; `Drop` libera y deshabilita el dispositivo.
-- [ ] DMA con direcciones físicas, alineación y barreras correctas; buffers no reutilizados antes de finalizar.
-- [ ] Handler de IRQ mínimo; EOI/ack correcto; trabajo pesado diferido.
-- [ ] Manejo de errores, timeouts y reinicio del dispositivo; sin esperas activas infinitas.
-- [ ] Probado en QEMU con el dispositivo emulado y, si es posible, en otro entorno.
-- [ ] Entrada del dispositivo (descriptores, longitudes) tratada como no confiable.
+- [ ] Device specification read; sections cited in comments.
+- [ ] MMIO/ports wrapped with typed wrappers; all `unsafe` in a thin layer.
+- [ ] Exclusive ownership of BARs/IRQs/DMA; `Drop` releases and disables the device.
+- [ ] DMA with physical addresses, correct alignment and barriers; buffers not reused before completion.
+- [ ] Minimal IRQ handler; correct EOI/ack; heavy work deferred.
+- [ ] Error handling, timeouts, and device reset; no infinite busy-waits.
+- [ ] Tested in QEMU with the emulated device and, if possible, in another environment.
+- [ ] Device input (descriptors, lengths) treated as untrusted.
 
-## Cambio de rendimiento
+## Performance change
 
-- [ ] Objetivo y métrica definidos; línea base guardada (entorno, comando, resultados con dispersión).
-- [ ] Perfil que identifica el cuello de botella real.
-- [ ] Un solo cambio medido; resultado antes/después en el mismo entorno (no solo QEMU TCG).
-- [ ] Tests de corrección siguen verdes; sin `unsafe` nuevo sin justificación escrita.
-- [ ] Benchmark añadido al repositorio/CI para evitar regresiones.
-- [ ] Compromisos (memoria, latencia, complejidad) anotados en el commit o ADR.
+- [ ] Goal and metric defined; baseline saved (environment, command, results with spread).
+- [ ] Profile identifying the real bottleneck.
+- [ ] One measured change; before/after results in the same environment (not just QEMU TCG).
+- [ ] Correctness tests stay green; no new `unsafe` without written justification.
+- [ ] Benchmark added to the repo/CI to prevent regressions.
+- [ ] Trade-offs (memory, latency, complexity) noted in the commit or ADR.
 
-## Cierre de hito del SO
+## OS milestone closure
 
-- [ ] La "definición de hecho" del hito se cumple y se demuestra con un comando (`cargo xtask test`/`run`).
-- [ ] El kernel arranca limpio desde cero con la imagen generada por `xtask`.
-- [ ] CI en verde, incluido el smoke test de QEMU.
-- [ ] Sin `TODO` sin issue; deuda conocida anotada en `docs/roadmap.md`.
-- [ ] `docs/architecture.md` y ADRs al día; *tag* del hito creado.
-- [ ] Siguiente hito planificado con su definición de hecho.
+- [ ] The milestone's "definition of done" is met and demonstrated with a command (`cargo xtask test`/`run`).
+- [ ] The kernel boots cleanly from scratch with the image built by `xtask`.
+- [ ] CI green, including the QEMU smoke test.
+- [ ] No `TODO` without an issue; known debt noted in `docs/roadmap.md`.
+- [ ] `docs/architecture.md` and ADRs up to date; milestone *tag* created.
+- [ ] Next milestone planned with its definition of done.
 
-## Antes de publicar una versión
+## Before publishing a release
 
-- [ ] `cargo deny check` y `cargo audit` limpios (o excepciones documentadas).
-- [ ] Fuzzers y estrés ejecutados durante un tiempo razonable sin hallazgos abiertos.
-- [ ] `CHANGELOG.md` y versión actualizados; licencias de dependencias revisadas.
-- [ ] Instrucciones de compilación y ejecución verificadas en una máquina limpia.
-- [ ] `SECURITY.md` con el canal de contacto para vulnerabilidades.
+- [ ] `cargo deny check` and `cargo audit` clean (or exceptions documented).
+- [ ] Fuzzers and stress tests run for a reasonable time with no open findings.
+- [ ] `CHANGELOG.md` and version updated; dependency licenses reviewed.
+- [ ] Build and run instructions verified on a clean machine.
+- [ ] `SECURITY.md` with the contact channel for vulnerabilities.

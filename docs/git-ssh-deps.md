@@ -1,7 +1,7 @@
 # Dependency evaluation: `git` and `ssh` (no_std, pre-heap)
 
 - **Date:** 2026-11-21 · research only, no code changed.
-- **Basis:** `AGENTS.md` (deliverables: *git clone/commit/fetch/push vs GitHub over ssh or https*, *ssh client + server*; GitHub rejects legacy sha1 `ssh-rsa`) and `.opencode/skills/rust-os-dev/SKILL.md` §"Dependencias": use known, battle-tested crates; from-scratch only when **(a)** no known crate supports what we need (no_std/alloc/target/feature/license) or **(b)** our own version gives a worthwhile memory/CPU/RAM win — and record the reason. No hand-rolled crypto, ever.
+- **Basis:** `AGENTS.md` (deliverables: *git clone/commit/fetch/push vs GitHub over ssh or https*, *ssh client + server*; GitHub rejects legacy sha1 `ssh-rsa`) and `.opencode/skills/rust-os-dev/SKILL.md` §"Dependencies": use known, battle-tested crates; from-scratch only when **(a)** no known crate supports what we need (no_std/alloc/target/feature/license) or **(b)** our own version gives a worthwhile memory/CPU/RAM win — and record the reason. No hand-rolled crypto, ever.
 - **Target constraints:** `x86_64-unknown-none`, no_std, **no allocator yet**, x86-64-v1 only (no SSE4+/AVX), 2.9 GB RAM, 5400 rpm disk, Core2 Duo. Toolchain pinned `1.98.1`.
 - **Method:** every claim below was verified on 2026-11-21 by fetching the cited URL (docs.rs / crates.io API / crate source on GitHub / rustsec advisory-db / git-scm.com / github.blog). Commands are in the [Appendix](#appendix-verification-log).
 

@@ -1,46 +1,46 @@
-# Estrategia para crear un sistema operativo desde cero
+# Strategy for building an operating system from scratch
 
-Contenido: [Antes de escribir código](#antes-de-escribir-código) · [Modelos de kernel](#modelos-de-kernel) · [Estrategia general](#estrategia-general) · [Estructura del repo](#estructura-del-repositorio) · [Roadmap por hitos](#roadmap-por-hitos) · [Hardware real](#de-qemu-a-hardware-real) · [Trampas clásicas](#trampas-clásicas) · [Recursos](#recursos-de-referencia)
+Contents: [Before writing code](#before-writing-code) · [Kernel models](#kernel-models) · [General strategy](#general-strategy) · [Repository structure](#repository-structure) · [Milestone roadmap](#milestone-roadmap) · [Real hardware](#from-qemu-to-real-hardware) · [Classic pitfalls](#classic-pitfalls) · [Resources](#reference-resources)
 
-## Antes de escribir código
+## Before writing code
 
-Responde (con el usuario) y registra las respuestas en `docs/adr/` o `docs/vision.md`. Cambiar estas decisiones después es lo más caro del proyecto.
+Answer (with the user) and record the answers in `docs/adr/` or `docs/vision.md`. Changing these decisions later is the most expensive thing in the project.
 
-1. **Objetivo:** ¿aprender, investigar una idea, o construir algo usable? Define el criterio de éxito de la versión 0.1 (p. ej. "arranca en QEMU, ejecuta una shell desde un initrd y lee un FS").
-2. **No-objetivos:** qué queda fuera explícitamente (GUI, compatibilidad Linux, red, multiusuario...). Protege el alcance.
-3. **Arquitectura(s) objetivo** y plataforma (QEMU `q35`/`virt` primero). Diseña desde el principio con `arch/` separado, aunque empieces con una sola.
-4. **Modelo de kernel** (siguiente sección) y **ABI de usuario** (POSIX parcial, API propia basada en *capabilities*, compatibilidad con el ABI de Linux).
-5. **Modelo de seguridad:** ¿usuarios y permisos?, ¿*capabilities*?, ¿aislamiento entre procesos y con drivers?
-6. **Lenguajes:** Rust para casi todo; ensamblador mínimo (`global_asm!`/`naked_asm!`) para entradas de excepción, cambio de contexto y arranque. C solo si portas una libc.
-7. **Licencia** del proyecto y compatibilidad con las dependencias.
+1. **Goal:** learn, research an idea, or build something usable? Define the success criterion for version 0.1 (e.g. "boots in QEMU, runs a shell from an initrd and reads an FS").
+2. **Non-goals:** what is explicitly out of scope (GUI, Linux compatibility, networking, multi-user...). Protect the scope.
+3. **Target architecture(s)** and platform (QEMU `q35`/`virt` first). Design from the start with a separate `arch/`, even if you start with only one.
+4. **Kernel model** (next section) and **user ABI** (partial POSIX, own capability-based API, Linux ABI compatibility).
+5. **Security model:** users and permissions? *Capabilities*? Process isolation and from drivers?
+6. **Languages:** Rust for almost everything; minimal assembly (`global_asm!`/`naked_asm!`) for exception entries, context switch, and boot. C only if you port a libc.
+7. **License** of the project and compatibility with dependencies.
 
-## Modelos de kernel
+## Kernel models
 
-| Modelo | Ventajas | Inconvenientes | Para quién |
+| Model | Advantages | Drawbacks | For whom |
 |---|---|---|---|
-| **Monolítico** (drivers y FS en el kernel) | Más simple y rápido (llamadas directas), menos IPC | Un fallo de driver tumba el sistema; superficie de ataque grande | Aprendizaje y primeros hitos; la mayoría de proyectos |
-| **Microkernel** (drivers/FS en espacio de usuario) | Aislamiento, kernel pequeño y verificable, reinicio de servicios | IPC en el camino crítico (diseño y rendimiento exigentes) | Seguridad/robustez como prioridad (ejemplos: seL4, Redox, Hubris) |
-| **Híbrido/modular** | Equilibrio, carga de módulos | Complejidad de ABI interna | Sistemas que evolucionan |
-| **Unikernel / *library OS*** | Mínimo, una sola aplicación, muy rápido | Sin multiusuario ni aislamiento interno | Nubes, aplicaciones dedicadas (ejemplo: Hermit) |
-| **Single address space intralingüístico** | Aislamiento por el sistema de tipos, cambios de contexto baratos | Investigación, depende de la corrección del compilador | Investigación (ejemplo: Theseus) |
-| **Framekernel** | Pequeño núcleo `unsafe` de confianza + servicios en Rust seguro | Diseño específico | Kernels compatibles con Linux en Rust (ejemplo: Asterinas) |
+| **Monolithic** (drivers and FS in the kernel) | Simpler and faster (direct calls), less IPC | A driver fault crashes the system; large attack surface | Learning and first milestones; most projects |
+| **Microkernel** (drivers/FS in user space) | Isolation, small verifiable kernel, service restart | IPC on the critical path (demanding design and performance) | Security/robustness as the priority (examples: seL4, Redox, Hubris) |
+| **Hybrid/modular** | Balance, loadable modules | Internal ABI complexity | Systems that evolve |
+| **Unikernel / *library OS*** | Minimal, single application, very fast | No multi-user, no internal isolation | Clouds, dedicated applications (example: Hermit) |
+| **Intralinguistic single address space** | Isolation via the type system, cheap context switches | Research, depends on compiler correctness | Research (example: Theseus) |
+| **Framekernel** | Small trusted `unsafe` core + services in safe Rust | Specific design | Linux-compatible kernels in Rust (example: Asterinas) |
 
-**Recomendación por defecto:** empieza monolítico pero con **fronteras de módulo limpias** (traits para FS, dispositivos de bloque, red) y una capa de syscalls estable. Así puedes mover un servicio a espacio de usuario más adelante sin reescribirlo. Si eliges microkernel, diseña el IPC (mensajes, *capabilities*, memoria compartida) en el primer hito de procesos, no al final.
+**Default recommendation:** start monolithic but with **clean module boundaries** (traits for FS, block devices, networking) and a stable syscall layer. That way you can move a service to user space later without rewriting it. If you choose a microkernel, design the IPC (messages, *capabilities*, shared memory) in the first process milestone, not at the end.
 
-## Estrategia general
+## General strategy
 
-- **Siempre arrancable.** Tras cada commit, `cargo xtask run` debe arrancar y llegar al punto del hito. Un kernel que no arranca no se puede depurar por bisección.
-- **Rebanadas verticales.** Cada hito entrega algo observable (salida por serial, test en QEMU) y un test automático, no solo código.
-- **Primero el diagnóstico.** Serial + logger + panic con contexto antes que memoria, antes que interrupciones. Sin visibilidad, cada bug es una caja negra.
-- **Lo simple primero, lo rápido después de medir.** Bitmap antes que buddy, round-robin antes que prioridades, un lock grande antes que muchos, siempre documentando que es temporal.
-- **Lógica pura en crates testeables en host.** Allocators, parsers (ELF, FAT, tar), VFS, planificador (política) y estructuras de datos se desarrollan con `cargo test` + `proptest` + `miri`; el kernel solo los integra.
-- **Aísla la arquitectura.** Todo lo específico (registros, tablas de páginas, IRQ, cambio de contexto) vive en `arch/<nombre>/` tras traits/funciones con interfaz común.
-- **Una cosa por hito, no avances sin cumplir la "definición de hecho"**: la deuda en un kernel se compone con interés (un bug de paginación aparece tres hitos después como corrupción aleatoria).
-- **Lee la especificación antes de implementar** cada mecanismo de hardware; anota la sección en el código.
-- **Decisiones grandes → ADR**; **riesgos grandes → spike** antes de comprometer diseño.
-- **Mantén un `docs/roadmap.md` vivo:** estado de cada hito, deuda conocida y próximos pasos.
+- **Always bootable.** After every commit, `cargo xtask run` must boot and reach the milestone point. A kernel that does not boot cannot be debugged by bisection.
+- **Vertical slices.** Every milestone delivers something observable (serial output, a QEMU test) and an automated test, not just code.
+- **Diagnostics first.** Serial + logger + panic with context before memory, before interrupts. Without visibility, every bug is a black box.
+- **Simple first, fast after measuring.** Bitmap before buddy, round-robin before priorities, one big lock before many, always documenting that it is temporary.
+- **Pure logic in host-testable crates.** Allocators, parsers (ELF, FAT, tar), VFS, scheduler (policy), and data structures are developed with `cargo test` + `proptest` + `miri`; the kernel only integrates them.
+- **Isolate the architecture.** Everything architecture-specific (registers, page tables, IRQ, context switch) lives in `arch/<name>/` behind traits/functions with a common interface.
+- **One thing per milestone; do not move on without meeting the "definition of done"**: debt in a kernel compounds with interest (a pagination bug shows up three milestones later as random corruption).
+- **Read the specification before implementing** each hardware mechanism; note the section in the code.
+- **Big decisions → ADR**; **big risks → spike** before committing to a design.
+- **Keep a living `docs/roadmap.md`:** status of each milestone, known debt, and next steps.
 
-## Estructura del repositorio
+## Repository structure
 
 ```
 myos/
@@ -48,75 +48,75 @@ myos/
 ├── rust-toolchain.toml
 ├── xtask/                     # build, image, run, test, debug, fmt/lint
 ├── kernel/
-│   ├── .cargo/config.toml     # target + flags del kernel
+│   ├── .cargo/config.toml     # target + kernel flags
 │   ├── linker.ld
 │   └── src/
-│       ├── main.rs            # entrada y orden de inicialización
+│       ├── main.rs            # entry point and initialization order
 │       ├── arch/{x86_64,riscv64,aarch64}/   # boot, cpu, mmu, irq, context, syscall
 │       ├── mm/                # pmm, vmm, heap, address_space
-│       ├── sched/             # tareas, runqueues, wait queues, timers
-│       ├── sync/              # spinlock IRQ-safe, mutex, per-cpu
+│       ├── sched/             # tasks, runqueues, wait queues, timers
+│       ├── sync/              # IRQ-safe spinlock, mutex, per-cpu
 │       ├── syscall/
 │       ├── ipc/
 │       ├── fs/                # vfs, tmpfs, initramfs, fat/ext2
 │       ├── drivers/           # serial, pci, virtio, framebuffer, ...
 │       └── net/
-├── crates/                    # lógica pura (no_std, testeable en host)
+├── crates/                    # pure logic (no_std, host-testable)
 │   ├── frame-alloc/  elf-loader/  vfs-core/  sched-policy/  ...
-├── userland/                  # init, shell, utilidades, libc/runtime propio
+├── userland/                  # init, shell, utilities, own libc/runtime
 ├── docs/                      # architecture.md, roadmap.md, adr/, hardware.md
-└── tests/                     # integración QEMU, imágenes de prueba, fuzz/
+└── tests/                     # QEMU integration, test images, fuzz/
 ```
 
-## Roadmap por hitos
+## Milestone roadmap
 
-Cada hito tiene un criterio de "hecho" **verificable por un comando**. Detalle técnico de cada subsistema en `kernel-subsystems.md`.
+Every milestone has a **command-verifiable** "done" criterion. Technical detail for each subsystem in `kernel-subsystems.md`.
 
-| Hito | Entregable | Hecho cuando... | Trampas habituales |
+| Milestone | Deliverable | Done when... | Common pitfalls |
 |---|---|---|---|
-| **M0 · Hola, mundo** | Workspace, target, linker script, punto de entrada, serial, `xtask run` | Imprime un banner por serial y sale con código 0 (debug-exit); el CI lo ejecuta | Linker script/dirección de carga equivocada; sin flush de la UART |
-| **M1 · Diagnóstico** | `log`, `panic_handler` con ubicación y backtrace, aserciones | Un `panic!` intencional imprime contexto y detiene la CPU; un test lo comprueba | Panic dentro del panic handler; logs que usan heap antes de tenerlo |
-| **M2 · Memoria física** | Mapa de memoria del bootloader, allocator de frames (bitmap → buddy) | Alloc/free de N frames sin fugas ni solapes; proptest en host + test en QEMU | Contar memoria reservada/ACPI como libre; frames del propio kernel/bootloader |
-| **M3 · Paginación y heap** | Tablas propias, W^X, `map/unmap/translate`, `#[global_allocator]` | `Box` y `Vec` funcionan; page fault capturado en una guard page; kernel mapeado con permisos mínimos | Flags NX/USER; olvidar `invlpg`/`sfence.vma`; heap que depende de sí mismo |
-| **M4 · Excepciones e IRQ** | IDT/vectores, double fault con pila propia, controlador de interrupciones, timer | Tick periódico; división por cero y page fault imprimen diagnóstico sin triple fault | EOI olvidado; PIC sin deshabilitar; pila insuficiente en handlers |
-| **M5 · Tareas y scheduler** | Hilos del kernel, cambio de contexto, round-robin preemptivo, sleep/wake, mutex/semáforo/wait queue | 3 hilos alternan con la salida esperada; stress sin deadlock (1 CPU) | *Lost wakeup*; cambio de contexto con IRQs mal habilitadas; liberar la pila en uso |
-| **M6 · Usuario y syscalls** | Espacios de direcciones por proceso, cargador ELF, `write/exit/mmap/spawn`, validación de punteros | `init` en userland imprime y termina; un programa hostil (punteros al kernel, tamaños enormes) no tumba el kernel | Entrada de syscall sin cambiar pila; no limpiar registros al volver; páginas del kernel visibles al usuario |
-| **M7 · VFS, initramfs, TTY, shell** | Capa VFS, tmpfs, initramfs (tar/cpio), consola/TTY, shell mínima | La shell lista y ejecuta programas del initrd | Rutas con `..`/enlaces; contadores de referencia de inodos |
-| **M8 · Bus y almacenamiento** | ACPI/FDT, PCI(e), virtio-blk, FS real (FAT/ext2) | Escribir un archivo, reiniciar la VM y leerlo | DMA con dirección virtual; BAR sin dimensionar; imágenes de FS hostiles (fuzz) |
-| **M9 · SMP** | Arranque de CPUs secundarias, per-CPU, locks SMP, TLB shootdown, balanceo | `-smp 4` estable en un stress de varios minutos | Orden de inicialización; carreras en el arranque de APs; shootdown incompleto |
-| **M10 · Red, gráficos, entrada** | virtio-net + `smoltcp`, framebuffer/virtio-gpu, teclado/ratón | `ping` y una conexión TCP de prueba; consola gráfica | Buffers DMA reutilizados antes de tiempo; ajuste de ventanas/colas |
-| **M11 · Compatibilidad y userland** | libc (relibc/mlibc o propia), runtime Rust (`std` para tu target) y port de software | Se compila y ejecuta un programa C y uno Rust con `std` | ABI inestable; semántica POSIX sutil (señales, `fork`, `mmap`) |
-| **M12 · Endurecimiento y hardware real** | Hardening, fuzzing de syscalls y parsers, gestión de energía, arranque en hardware | Pasa fuzz/stress de larga duración; arranca en máquina real | Quirks de firmware ACPI/UEFI; timing; cachés y atributos de memoria |
+| **M0 · Hello, world** | Workspace, target, linker script, entry point, serial, `xtask run` | Prints a banner on serial and exits with code 0 (debug-exit); CI runs it | Wrong linker script/load address; no UART flush |
+| **M1 · Diagnostics** | `log`, `panic_handler` with location and backtrace, assertions | An intentional `panic!` prints context and halts the CPU; a test checks it | Panic inside the panic handler; logs using the heap before it exists |
+| **M2 · Physical memory** | Bootloader memory map, frame allocator (bitmap → buddy) | Alloc/free of N frames with no leaks or overlaps; proptest on host + QEMU test | Counting reserved/ACPI memory as free; frames of the kernel/bootloader itself |
+| **M3 · Paging and heap** | Own tables, W^X, `map/unmap/translate`, `#[global_allocator]` | `Box` and `Vec` work; page fault caught on a guard page; kernel mapped with minimal permissions | NX/USER flags; forgetting `invlpg`/`sfence.vma`; heap that depends on itself |
+| **M4 · Exceptions and IRQ** | IDT/vectors, double fault with own stack, interrupt controller, timer | Periodic tick; division by zero and page fault print diagnostics without triple fault | Forgotten EOI; PIC not disabled; insufficient stack in handlers |
+| **M5 · Tasks and scheduler** | Kernel threads, context switch, preemptive round-robin, sleep/wake, mutex/semaphore/wait queue | 3 threads alternate with expected output; stress without deadlock (1 CPU) | *Lost wakeup*; context switch with IRQs misconfigured; freeing the stack in use |
+| **M6 · User and syscalls** | Per-process address spaces, ELF loader, `write/exit/mmap/spawn`, pointer validation | `init` in userland prints and exits; a hostile program (kernel pointers, huge sizes) does not crash the kernel | Syscall entry without stack switch; not clearing registers on return; kernel pages visible to user |
+| **M7 · VFS, initramfs, TTY, shell** | VFS layer, tmpfs, initramfs (tar/cpio), console/TTY, minimal shell | The shell lists and runs programs from the initrd | Paths with `..`/symlinks; inode reference counts |
+| **M8 · Bus and storage** | ACPI/FDT, PCI(e), virtio-blk, real FS (FAT/ext2) | Write a file, restart the VM, and read it back | DMA with a virtual address; unsized BAR; hostile FS images (fuzz) |
+| **M9 · SMP** | Secondary CPU bring-up, per-CPU, SMP locks, TLB shootdown, balancing | `-smp 4` stable under a minutes-long stress test | Initialization order; races in AP bring-up; incomplete shootdown |
+| **M10 · Network, graphics, input** | virtio-net + `smoltcp`, framebuffer/virtio-gpu, keyboard/mouse | `ping` and a test TCP connection; graphical console | DMA buffers reused too early; window/queue tuning |
+| **M11 · Compatibility and userland** | libc (relibc/mlibc or own), Rust runtime (`std` for your target) and software ports | A C program and a Rust `std` program build and run | Unstable ABI; subtle POSIX semantics (signals, `fork`, `mmap`) |
+| **M12 · Hardening and real hardware** | Hardening, syscall and parser fuzzing, power management, boot on hardware | Long-duration fuzz/stress passes; boots on a real machine | ACPI/UEFI firmware quirks; timing; real cache and memory attributes |
 
-Para cada hito: crea una rama o serie de commits pequeños, escribe primero el test o el escenario de aceptación, implementa, verifica con `xtask test`, actualiza `docs/roadmap.md` y registra la deuda.
+For each milestone: create a branch or a series of small commits, write the test or acceptance scenario first, implement, verify with `xtask test`, update `docs/roadmap.md`, and record the debt.
 
-## De QEMU a hardware real
+## From QEMU to real hardware
 
-1. Mantén QEMU como entorno principal hasta M9–M10. Usa KVM para tiempos; consulta `performance.md`.
-2. Antes de hardware: serial en un adaptador USB-UART o consola de depuración; sin serial, un fallo temprano es invisible.
-3. Prueba primero en máquinas virtuales de otros hipervisores (VirtualBox/Hyper-V/VMware) y con distintas configuraciones de QEMU (`-cpu`, `-smp`, `-m`) para destapar suposiciones.
-4. Escribe la imagen en una **memoria USB concreta y confirmada por el usuario**; el agente nunca elige un dispositivo de bloque por su cuenta.
-5. Espera diferencias: tablas ACPI con peculiaridades, mapa de memoria con huecos, caché y orden de memoria reales, relojes imprecisos, dispositivos que exigen secuencias exactas.
+1. Keep QEMU as the primary environment until M9–M10. Use KVM for timings; see `performance.md`.
+2. Before real hardware: serial on a USB-UART adapter or debug console; without serial, an early failure is invisible.
+3. First test on other hypervisors' VMs (VirtualBox/Hyper-V/VMware) and with different QEMU configurations (`-cpu`, `-smp`, `-m`) to expose assumptions.
+4. Write the image to a **specific USB stick confirmed by the user**; the agent never picks a block device on its own.
+5. Expect differences: ACPI tables with quirks, memory maps with holes, real cache and memory ordering, imprecise clocks, devices that require exact sequences.
 
-## Trampas clásicas
+## Classic pitfalls
 
-- **Triple fault / reinicio en bucle:** mira la última excepción (`-d int -no-reboot`); causas típicas: pila inválida, IDT/GDT mal cargados, falta de pila IST para double fault, `#PF` dentro del handler.
-- **Alineación de pila ABI** (16 bytes en x86_64 antes de un `call`) y *red zone*: el kernel debe compilarse sin red zone (los targets `*-unknown-none` x86_64 ya lo hacen).
-- **SSE/FPU en el kernel** sin guardar su estado, o sin habilitarlo para usuario.
-- **Direcciones canónicas** (x86_64) y mezcla de direcciones físicas/virtuales (usa newtypes).
-- **Caché de TLB obsoleta** tras cambiar mapeos; en SMP requiere *shootdown*.
-- **Carreras entre IRQ y código normal** por locks sin deshabilitar interrupciones.
-- **Memoria no inicializada y `static` con dependencias de orden** (inicialización global).
-- **Orden de memoria en MMIO** y *write combining*/atributos de caché incorrectos para dispositivos.
-- **Confiar en el mapa de memoria del firmware** sin excluir lo que el bootloader aún usa (tablas de página, módulos, framebuffer).
-- **Overflow de pila del kernel** por arrays grandes o recursión; usa pilas con *guard page*.
+- **Triple fault / reboot loop:** look at the last exception (`-d int -no-reboot`); typical causes: invalid stack, badly loaded IDT/GDT, missing IST stack for double fault, `#PF` inside the handler.
+- **ABI stack alignment** (16 bytes on x86_64 before a `call`) and the *red zone*: the kernel must be compiled without the red zone (the x86_64 `*-unknown-none` targets already are).
+- **SSE/FPU in the kernel** without saving its state, or without enabling it for user mode.
+- **Canonical addresses** (x86_64) and mixing physical/virtual addresses (use newtypes).
+- **Stale TLB entries** after changing mappings; on SMP this requires *shootdown*.
+- **Races between IRQ and normal code** from locks taken without disabling interrupts.
+- **Uninitialized memory and `static`s with initialization-order dependencies** (global initialization).
+- **MMIO memory ordering** and wrong *write combining*/cache attributes for devices.
+- **Trusting the firmware memory map** without excluding what the bootloader still uses (page tables, modules, framebuffer).
+- **Kernel stack overflow** from large arrays or recursion; use stacks with *guard pages*.
 
-## Recursos de referencia
+## Reference resources
 
-Úsalos para confirmar detalles en lugar de recordarlos:
+Use them to confirm details instead of remembering them:
 
-- **Manuales de arquitectura:** Intel SDM, AMD APM, Arm Architecture Reference Manual, RISC-V Unprivileged/Privileged ISA, SBI spec.
-- **Firmware y buses:** UEFI y ACPI specs, PCI/PCIe, virtio spec (OASIS), documentación de Limine (`PROTOCOL.md`).
-- **Comunidad:** OSDev Wiki (wiki.osdev.org), *Writing an OS in Rust* (os.phil-opp.com), rCore tutorial (RISC-V), xv6, *Operating Systems: Three Easy Pieces* (OSTEP), *The Rustonomicon*.
-- **Proyectos de referencia en Rust:** Redox OS, Theseus, Tock (embebido), Hubris (Oxide), Asterinas, Hermit, y los crates de `rust-osdev` (`x86_64`, `bootloader`, `uart_16550`, `acpi`, `uefi`), `virtio-drivers`, `smoltcp`, `fatfs`, `linked_list_allocator`/`talc`.
-- **Consejo de uso:** lee código ajeno para aprender el diseño, pero reescribe y entiende cada línea `unsafe`; respeta las licencias al copiar.
+- **Architecture manuals:** Intel SDM, AMD APM, Arm Architecture Reference Manual, RISC-V Unprivileged/Privileged ISA, SBI spec.
+- **Firmware and buses:** UEFI and ACPI specs, PCI/PCIe, virtio spec (OASIS), Limine documentation (`PROTOCOL.md`).
+- **Community:** OSDev Wiki (wiki.osdev.org), *Writing an OS in Rust* (os.phil-opp.com), rCore tutorial (RISC-V), xv6, *Operating Systems: Three Easy Pieces* (OSTEP), *The Rustonomicon*.
+- **Rust reference projects:** Redox OS, Theseus, Tock (embedded), Hubris (Oxide), Asterinas, Hermit, and the `rust-osdev` crates (`x86_64`, `bootloader`, `uart_16550`, `acpi`, `uefi`), `virtio-drivers`, `smoltcp`, `fatfs`, `linked_list_allocator`/`talc`.
+- **Usage tip:** read other people's code to learn the design, but rewrite and understand every `unsafe` line; respect licenses when copying.

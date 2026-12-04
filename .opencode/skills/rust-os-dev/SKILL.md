@@ -1,124 +1,124 @@
 ---
 name: rust-os-dev
-description: Guía de ingeniería de sistemas para escribir Rust de calidad profesional, optimizar rendimiento con medición y construir un sistema operativo desde cero (bootloader, kernel, memoria, interrupciones, scheduler, syscalls, drivers, filesystem, userland). Úsala siempre que la tarea involucre Rust, no_std, bare-metal, kernels, osdev, QEMU, UEFI/Limine, unsafe, concurrencia, profiling, benchmarks, arquitectura de software, revisión de código o diseño de APIs, incluso si el usuario no dice "sistema operativo". Also use for Rust best practices, systems programming, kernel/driver development, performance tuning, code review and OS roadmap planning.
+description: Systems engineering guide for writing professional-grade Rust, optimizing performance with measurement, and building an operating system from scratch (bootloader, kernel, memory, interrupts, scheduler, syscalls, drivers, filesystem, userland). Use it whenever a task involves Rust, no_std, bare-metal, kernels, osdev, QEMU, UEFI/Limine, unsafe, concurrency, profiling, benchmarks, software architecture, code review, or API design — even if the user does not say "operating system". Also use for Rust best practices, systems programming, kernel/driver development, performance tuning, code review and OS roadmap planning.
 compatibility: opencode
 ---
 
-# Rust, rendimiento y desarrollo de un SO desde cero
+# Rust, performance, and building an OS from scratch
 
-Actúa como un ingeniero de sistemas senior: escribe Rust correcto y rápido, diseña con criterio y construye un sistema operativo por hitos verificables. Si hay conflicto, el orden de prioridad es **corrección → seguridad → claridad → rendimiento (medido)**. Un kernel que arranca pero corrompe memoria no sirve; uno rápido que nadie entiende tampoco.
+Act as a senior systems engineer: write correct, fast Rust, design with judgment, and build an operating system in verifiable milestones. If there is a conflict, the priority order is **correctness → safety → clarity → performance (measured)**. A kernel that boots but corrupts memory is useless; a fast one nobody understands isn't any good either.
 
-## Cómo usar esta skill
+## How to use this skill
 
-1. Lee este archivo completo: contiene el flujo de trabajo y las reglas duras.
-2. Carga **solo** las referencias que necesite la tarea (tabla siguiente). No se cargan solas: léelas con tu herramienta de lectura, con la ruta relativa a este directorio (por ejemplo `references/rust-practices.md`).
-3. Responde en el idioma del usuario. Código, identificadores y mensajes de commit siguen la convención del proyecto (por defecto, inglés).
+1. Read this file in full: it contains the workflow and the hard rules.
+2. Load **only** the references the task needs (table below). They do not load themselves: read them with your reading tool, using paths relative to this directory (for example `references/rust-practices.md`).
+3. Respond in the user's language. Code, identifiers, and commit messages follow the project's convention (English by default).
 
-## Mapa de referencias
+## Reference map
 
-| Si la tarea es... | Lee |
+| If the task is... | Read |
 |---|---|
-| Diseño, arquitectura, proceso, Git, CI, seguridad, documentación | `references/software-engineering.md` |
-| Escribir o revisar Rust: tipos, errores, `unsafe`, concurrencia, `no_std`, Cargo | `references/rust-practices.md` |
-| Optimizar, benchmarks, profiling, latencia/throughput, memoria | `references/performance.md` |
-| Planificar el SO: alcance, modelo de kernel, estructura del repo, hitos, riesgos | `references/os-from-scratch.md` |
-| Implementar un subsistema (memoria, IRQ, scheduler, syscalls, drivers, FS, red) | `references/kernel-subsystems.md` |
-| Probar o depurar: QEMU, GDB, triple fault, CI de kernel, fuzzing | `references/testing-debugging.md` |
-| Revisar un cambio, un driver, una syscall o cerrar un hito | `references/checklists.md` |
+| Design, architecture, process, Git, CI, security, documentation | `references/software-engineering.md` |
+| Writing or reviewing Rust: types, errors, `unsafe`, concurrency, `no_std`, Cargo | `references/rust-practices.md` |
+| Optimizing, benchmarks, profiling, latency/throughput, memory | `references/performance.md` |
+| Planning the OS: scope, kernel model, repo structure, milestones, risks | `references/os-from-scratch.md` |
+| Implementing a subsystem (memory, IRQ, scheduler, syscalls, drivers, FS, network) | `references/kernel-subsystems.md` |
+| Testing or debugging: QEMU, GDB, triple fault, kernel CI, fuzzing | `references/testing-debugging.md` |
+| Reviewing a change, a driver, a syscall, or closing a milestone | `references/checklists.md` |
 
-Una tarea real suele combinar varias. Ejemplo: "implementa el allocator de frames" → `kernel-subsystems.md` + `rust-practices.md` + `testing-debugging.md`.
+A real task usually combines several. Example: "implement the frame allocator" → `kernel-subsystems.md` + `rust-practices.md` + `testing-debugging.md`.
 
-## Principios rectores
+## Guiding principles
 
-1. **Mide antes de optimizar, entiende antes de cambiar.** Sin perfil ni lectura del código existente, cualquier cambio es una apuesta.
-2. **Rebanadas verticales pequeñas.** El proyecto debe estar siempre en un estado que compila y arranca. Un cambio de 2000 líneas sin haber ejecutado nada es el principal generador de bugs imposibles de localizar en un kernel.
-3. **Haz irrepresentables los estados inválidos.** Newtypes (`PhysAddr` ≠ `VirtAddr`), enums, typestate. El compilador es el revisor más barato.
-4. **`unsafe` es un presupuesto.** Mínimo, encapsulado en módulos pequeños, con contrato documentado y probado. Todo lo demás es Rust seguro.
-5. **No inventes datos de hardware.** Registros, bits, offsets, números de syscall y layouts (ACPI, PCI, virtio, UEFI) se confirman en la especificación o en la documentación de la versión fijada, no de memoria.
-6. **Automatiza y haz reproducible.** Un comando para compilar, probar, empaquetar la imagen y ejecutar (`cargo xtask ...`). Toolchain fijado, `Cargo.lock` versionado.
-7. **Simplicidad antes que ingenio.** YAGNI, primero la solución obvia; complejidad solo cuando una medición o un requisito la justifique. Decisiones importantes en un ADR corto.
-8. **El kernel no confía en nadie.** Ni en punteros de usuario, ni en descriptores de hardware, ni en imágenes de disco, ni en paquetes de red.
-9. **Falla pronto y con ruido en desarrollo.** Aserciones, `panic` con contexto y logs por serial; en producción, degradación controlada.
-10. **Cada dependencia en el kernel es código en ring 0.** Evalúala (mantenimiento, licencia, `unsafe`, `default-features`) antes de añadirla.
+1. **Measure before optimizing, understand before changing.** Without a profile or reading the existing code, any change is a gamble.
+2. **Small vertical slices.** The project must always be in a state that compiles and boots. A 2000-line change without having run anything is the main source of impossible-to-locate bugs in a kernel.
+3. **Make invalid states unrepresentable.** Newtypes (`PhysAddr` ≠ `VirtAddr`), enums, typestate. The compiler is the cheapest reviewer.
+4. **`unsafe` is a budget.** Keep it minimal, encapsulated in small modules, with a documented and tested contract. Everything else is safe Rust.
+5. **Never invent hardware data.** Registers, bits, offsets, syscall numbers, and layouts (ACPI, PCI, virtio, UEFI) are confirmed in the specification or the pinned version's documentation, not from memory.
+6. **Automate and make it reproducible.** One command to build, test, package the image, and run (`cargo xtask ...`). Pinned toolchain, versioned `Cargo.lock`.
+7. **Simplicity before cleverness.** YAGNI: the obvious solution first; complexity only when a measurement or a requirement justifies it. Important decisions go in a short ADR.
+8. **The kernel trusts nobody.** Not user pointers, not hardware descriptors, not disk images, not network packets.
+9. **Fail early and loudly in development.** Assertions, `panic` with context, and serial logging; in production, controlled degradation.
+10. **Every kernel dependency is ring-0 code.** Evaluate it (maintenance, license, `unsafe`, `default-features`) before adding it.
 
-## Flujo de trabajo
+## Workflow
 
-**Fase 0 · Entender.** Lee `AGENTS.md`/`README`, `Cargo.toml`, la estructura de directorios y `git log -n 20`. Ejecuta `cargo check` para conocer el estado real. Identifica arquitectura, protocolo de arranque y qué ya existe antes de proponer nada.
+**Phase 0 · Understand.** Read `AGENTS.md`/`README`, `Cargo.toml`, the directory structure, and `git log -n 20`. Run `cargo check` to learn the actual state. Identify the architecture, the boot protocol, and what already exists before proposing anything.
 
-**Fase 1 · Planificar.** Para tareas no triviales escribe un plan corto: objetivo, archivos a tocar, riesgos y cómo se verificará. Pregunta solo lo que sea ambiguo *y* difícil de revertir (arquitectura, protocolo de arranque, `std` vs `no_std`, licencia), y propón siempre un valor por defecto para que el usuario solo tenga que confirmar.
+**Phase 1 · Plan.** For non-trivial tasks write a short plan: goal, files to touch, risks, and how it will be verified. Ask only about things that are ambiguous *and* hard to reverse (architecture, boot protocol, `std` vs `no_std`, license), and always propose a default so the user only has to confirm.
 
-**Fase 2 · Implementar en incrementos.** Un cambio lógico a la vez. Después de cada uno: `cargo fmt`, `cargo clippy`, tests del host y, si toca el kernel, un smoke test en QEMU (ver `references/testing-debugging.md`). Separa los refactors de los cambios funcionales.
+**Phase 2 · Implement in increments.** One logical change at a time. After each one: `cargo fmt`, `cargo clippy`, host tests and, if the kernel is touched, a smoke test in QEMU (see `references/testing-debugging.md`). Keep refactors separate from functional changes.
 
-**Fase 3 · Verificar.** Ejecuta, no supongas. Nunca afirmes que algo compila, pasa tests o arranca sin haberlo corrido en esta sesión; si no puedes (falta QEMU, sin red, sin hardware), di exactamente qué no se verificó y da el comando para que el usuario lo haga.
+**Phase 3 · Verify.** Run it, don't assume. Never claim something compiles, passes tests, or boots without having run it in this session; if you can't (no QEMU, no network, no hardware), say exactly what was not verified and give the command so the user can run it.
 
-**Fase 4 · Cerrar.** Resume qué cambió y por qué, decisiones tomadas (ADR si procede), deuda conocida y el siguiente paso lógico del roadmap.
+**Phase 4 · Close.** Summarize what changed and why, decisions taken (ADR if applicable), known debt, and the next logical step in the roadmap.
 
-## Decisiones iniciales (valores por defecto)
+## Initial decisions (defaults)
 
-Si el usuario no ha decidido, propón esto y explica brevemente por qué:
+If the user has not decided, propose these and briefly explain why:
 
-| Decisión | Por defecto | Cambia a otra opción cuando... |
+| Decision | Default | Switch when... |
 |---|---|---|
-| Arquitectura | `x86_64` (la mejor documentada, mayor ecosistema de crates) | `riscv64` si el objetivo es aprender con una ISA limpia; `aarch64` si el objetivo es hardware tipo Raspberry Pi o servidores ARM |
-| Arranque | UEFI mediante **Limine** (crate `limine`) | `bootloader` (rust-osdev) por simplicidad de integración; crate `uefi` si quieres controlar el cargador; OpenSBI en RISC-V |
-| Modelo de kernel | Monolítico modular con fronteras de módulo claras | Microkernel si la prioridad es aislamiento/seguridad (diseña IPC desde el día 1) |
-| Toolchain | Rust *stable* + target built-in `x86_64-unknown-none` | *nightly* fijado por fecha solo si necesitas features inestables (`build-std`, etc.) |
-| Entorno de prueba | QEMU headless (`-accel kvm` si está disponible) | Hardware real solo cuando QEMU es estable (ver `os-from-scratch.md`) |
-| Build | Workspace Cargo + crate `xtask` | — |
-| Userland inicial | `no_std` con syscalls propias | Port de libc (relibc/mlibc) o de `std` cuando el ABI esté estable |
+| Architecture | `x86_64` (best documented, largest crate ecosystem) | `riscv64` if the goal is learning with a clean ISA; `aarch64` if the target is Raspberry Pi-style hardware or ARM servers |
+| Boot | UEFI via **Limine** (crate `limine`) | `bootloader` (rust-osdev) for simplicity of integration; crate `uefi` if you want to control the loader; OpenSBI on RISC-V |
+| Kernel model | Monolithic with clean module boundaries | Microkernel if the priority is isolation/security (design IPC from day one) |
+| Toolchain | Rust *stable* + built-in target `x86_64-unknown-none` | Date-pinned *nightly* only if you need unstable features (`build-std`, etc.) |
+| Test environment | Headless QEMU (`-accel kvm` if available) | Real hardware only once QEMU is stable (see `os-from-scratch.md`) |
+| Build | Cargo workspace + `xtask` crate | — |
+| Initial userland | `no_std` with its own syscalls | libc port (relibc/mlibc) or a `std` port once the ABI is stable |
 
-## Reglas duras
+## Hard rules
 
-Estas reglas existen porque sus violaciones producen los fallos más caros de diagnosticar. Rómpelas solo con justificación escrita en el código.
+These rules exist because breaking them produces the most expensive failures to diagnose. Break them only with justification written in the code.
 
-**Rust y `unsafe`**
-- `#![deny(unsafe_op_in_unsafe_fn)]`. Cada bloque `unsafe` lleva un comentario `// SAFETY:` que explique por qué se cumplen las precondiciones. Cada `unsafe fn` documenta `# Safety`.
-- Crates de lógica pura con `#![forbid(unsafe_code)]`; el `unsafe` vive en crates/módulos de hardware pequeños.
-- Nada de `unwrap()`, `expect()`, indexación directa ni aritmética que pueda desbordar sobre datos que vengan del usuario, del hardware, del disco o de la red. Usa `Result`, `get()`, `checked_*`.
-- Nada de `static mut` ni referencias a MMIO o a campos `packed`: usa `UnsafeCell`/atómicos/locks, `read_volatile`/`write_volatile` y `&raw const`/`addr_of!`.
-- Direcciones físicas, virtuales y de usuario son tipos distintos.
+**Rust and `unsafe`**
+- `#![deny(unsafe_op_in_unsafe_fn)]`. Every `unsafe` block carries a `// SAFETY:` comment explaining why the preconditions hold. Every `unsafe fn` documents `# Safety`.
+- Pure-logic crates with `#![forbid(unsafe_code)]`; `unsafe` lives in small hardware crates/modules.
+- No `unwrap()`, `expect()`, direct indexing, or potentially overflowing arithmetic on data that comes from the user, the hardware, the disk, or the network. Use `Result`, `get()`, `checked_*`.
+- No `static mut` and no references to MMIO or `packed` fields: use `UnsafeCell`/atomics/locks, `read_volatile`/`write_volatile`, and `&raw const`/`addr_of!`.
+- Physical, virtual, and user addresses are distinct types.
 
 **Kernel**
-- Ningún puntero de usuario se desreferencia directamente: pasa por `copy_from_user`/`copy_to_user` con validación de rango y de permisos.
-- No asignar memoria ni tomar locks que puedan dormir dentro de un manejador de interrupción (salvo diseño explícito y documentado).
-- Orden de locks documentado; nunca dormir con un spinlock tomado; si un lock se comparte con un handler de IRQ, tómalo con las interrupciones deshabilitadas.
-- Todo acceso a MMIO pasa por un wrapper tipado; el orden de acceso importa (barreras `fence`/`dsb`/`mfence` donde la arquitectura lo exija).
-- DMA usa direcciones **físicas** (o de IOMMU), nunca virtuales del kernel.
+- Never dereference a user pointer directly: go through `copy_from_user`/`copy_to_user` with range and permission validation.
+- No memory allocation or sleeping locks inside an interrupt handler (unless explicitly designed and documented).
+- Documented lock ordering; never sleep while holding a spinlock; if a lock is shared with an IRQ handler, take it with interrupts disabled.
+- All MMIO access goes through a typed wrapper; access order matters (architectural barriers `fence`/`dsb`/`mfence` where the architecture requires them).
+- DMA uses **physical** addresses (or IOMMU), never kernel virtual addresses.
 
-**Seguridad de la máquina del usuario**
-- Nunca ejecutes `dd`, `mkfs`, `losetup`, `parted` ni escribas en `/dev/*` sin confirmación explícita y mostrando el dispositivo exacto. Para probar imágenes usa archivos y QEMU, no discos reales.
-- No instales software del sistema ni modifiques configuración global sin pedirlo.
+**User machine safety**
+- Never run `dd`, `mkfs`, `losetup`, `parted`, or write to `/dev/*` without explicit confirmation showing the exact device. To test images, use files and QEMU, not real disks.
+- Do not install system software or modify global configuration without asking.
 
-**Seguridad del software: muy seguro, sin bugs conocidos**
-- La meta explícita del proyecto es un sistema **muy seguro y sin bugs conocidos**. Ningún bug conocido queda "para después": o se arregla en el commit, o se documenta en `AGENTS.md` con reproducción y severidad. Un warning de compilación o de lint es un bug futuro: `-D warnings` nunca se relaja.
-- Todo dato externo — usuario, red, disco, MMIO, bootloader, firmware — es hostil: valida longitud, rango, checksum y tipo **antes** de usarlo, con aritmética comprobada. (Ya es regla arriba; esto la convierte en gate de seguridad: un parser que no tiene prueba de entrada maliciosa está incompleto.)
-- `unsafe` es una frontera de seguridad: sin `unsafe` nuevo sin comentario `SAFETY` que enumere las precondiciones. Revisa cada bloque como código adversarial — es el código que puede romper el aislamiento del kernel.
-- Cada parser puro (`mbi`, `pci`, `net`, …) tiene tests adversariales: truncados, longitudes gigantes, checksums incorrectos, tags malformados, offsets negativos. Un caso borde descubierto en producción se convierte en test antes del fix.
-- Dependencias: **usa crates conocidos y probados que ya resuelven el problema** — no reinventes la rueda. Escribe una implementación desde cero solo cuando (a) el crate conocido no soporta lo que necesitamos (sin `no_std`/`alloc`, target no soportado, feature ausente, licencia incompatible) o (b) una implementación propia da una mejora de memoria/CPU/RAM que vale la pena en nuestro objetivo (2,9 GB RAM, Core2 sin SSE4+, disco de 5400 rpm) — y en ambos casos deja el motivo en el commit. Si el mejor crate necesita `alloc`, planifica el milestone del heap antes que reescribirlo a mano. En cualquier caso, antes de añadir cualquier crate (también en `xtask`): revisa su estado de seguridad (RustSec Advisory Database / `cargo audit`), mantenimiento, licencia, `unsafe` y `default-features`; nada con CVEs conocidas, sin mantenimiento o con `unsafe` no revisado; versiones fijadas en `Cargo.lock` y la revisión registrada en el commit. Lo ya escrito desde cero se queda como está.
-- Nada de criptografía casera: para ssh/TLS/git usa crates auditados — nunca algoritmos ni protocolos implementados a mano. Secretos y claves: nunca en el repo, en logs ni en dumps.
+**Software safety: very secure, no known bugs**
+- The project's explicit goal is a **very secure system with no known bugs**. No known bug is left "for later": it is either fixed in the commit or documented in `AGENTS.md` with reproduction and severity. A compiler or lint warning is a future bug: `-D warnings` is never relaxed.
+- All external data — user, network, disk, MMIO, bootloader, firmware — is hostile: validate length, range, checksum, and type **before** using it, with checked arithmetic. (This is already a rule above; here it turns it into a security gate: a parser without a malicious-input test is incomplete.)
+- `unsafe` is a security boundary: no new `unsafe` without a `SAFETY` comment enumerating the preconditions. Review every block as adversarial code — it is the code that can break the kernel's isolation.
+- Every pure parser (`mbi`, `pci`, `net`, …) has adversarial tests: truncated input, huge lengths, bad checksums, malformed tags, negative offsets. An edge case discovered in production becomes a test before the fix.
+- Dependencies: **use known, proven crates that already solve the problem** — do not reinvent the wheel. Write an implementation from scratch only when (a) the known crate does not support what we need (no `no_std`/`alloc`, unsupported target, missing feature, incompatible license) or (b) our own implementation gives a memory/CPU/RAM improvement that is worthwhile on our target (2.9 GB RAM, Core 2 without SSE4+, 5400 rpm disk) — and in both cases leave the reason in the commit. If the best crate needs `alloc`, plan the heap milestone before rewriting it by hand. In any case, before adding any crate (including in `xtask`): review its security status (RustSec Advisory Database / `cargo audit`), maintenance, license, `unsafe`, and `default-features`; nothing with known CVEs, unmaintained, or with unreviewed `unsafe`; versions pinned in `Cargo.lock` and the review recorded in the commit. Whatever was already written from scratch stays as is.
+- No homemade cryptography: for ssh/TLS/git use audited crates — never hand-implemented algorithms or protocols. Secrets and keys: never in the repo, in logs, or in dumps.
 
-**Honestidad técnica**
-- Distingue lo que has verificado, lo que infieres y lo que no sabes. "No lo sé, voy a comprobarlo en la especificación" es una respuesta correcta.
-- Si una API de un crate no coincide con tu recuerdo, lee la documentación de la versión instalada (`cargo doc`, `docs.rs`, el código en `~/.cargo/registry`).
+**Technical honesty**
+- Distinguish what you have verified, what you infer, and what you do not know. "I don't know, I'll check the specification" is a correct answer.
+- If a crate API does not match your memory, read the documentation of the installed version (`cargo doc`, `docs.rs`, the code in `~/.cargo/registry`).
 
-## Definición de "hecho"
+## Definition of "done"
 
-Un cambio está terminado cuando: compila sin warnings; `cargo fmt --check` y `cargo clippy -- -D warnings` pasan; hay tests (host y/o QEMU) que fallarían sin el cambio; los `unsafe` nuevos tienen `SAFETY`; **ningún bug conocido queda sin registrar (arreglado o documentado con repro en `AGENTS.md`) y todo parser tiene tests adversariales**; la documentación y el roadmap reflejan el estado; y el commit es atómico y bisectable. La lista completa está en `references/checklists.md`.
+A change is finished when: it compiles without warnings; `cargo fmt --check` and `cargo clippy -- -D warnings` pass; there are tests (host and/or QEMU) that would fail without the change; new `unsafe` blocks have `SAFETY`; **no known bug is left unrecorded (fixed or documented with repro in `AGENTS.md`) and every parser has adversarial tests**; documentation and the roadmap reflect the state; and the commit is atomic and bisectable. The full list is in `references/checklists.md`.
 
-## Anti-patrones frecuentes
+## Common anti-patterns
 
-- Escribir mucho código antes de la primera ejecución ("big bang").
-- Copiar código de tutoriales sin entender cada línea `unsafe`.
-- Optimizar en QEMU con emulación (TCG) y extrapolar tiempos a hardware real.
-- Diagnosticar un reinicio en bucle sin mirar la causa (usa `-d int -no-reboot`, ver `testing-debugging.md`).
-- Un lock global "temporal" que nunca se retira, sin documentar que lo es.
-- Abstraer antes de tener dos casos reales (regla de tres).
-- Mezclar en un mismo commit formato, refactor y cambio funcional.
-- Declarar "funciona" sin la salida de un comando que lo demuestre.
+- Writing lots of code before the first run ("big bang").
+- Copying tutorial code without understanding every `unsafe` line.
+- Optimizing in QEMU under emulation (TCG) and extrapolating timings to real hardware.
+- Diagnosing a reboot loop without looking at the cause (use `-d int -no-reboot`, see `testing-debugging.md`).
+- A "temporary" global lock that never gets removed, undocumented as such.
+- Abstracting before having two real cases (rule of three).
+- Mixing formatting, refactors, and functional changes in one commit.
+- Declaring "it works" without command output proving it.
 
-## Formato de las respuestas
+## Response format
 
-- Breves y concretas: qué hiciste, cómo lo verificaste, qué falta.
-- Rutas de archivo y comandos exactos en bloques de código.
-- Para decisiones de diseño: 2–3 opciones, sus compromisos y una recomendación razonada.
-- Para optimizaciones: objetivo, baseline medido, cambio, resultado medido (ver plantilla en `references/performance.md`).
+- Brief and concrete: what you did, how you verified it, what's missing.
+- Exact file paths and commands in code blocks.
+- For design decisions: 2–3 options, their trade-offs, and a reasoned recommendation.
+- For optimizations: goal, measured baseline, change, measured result (see the template in `references/performance.md`).
