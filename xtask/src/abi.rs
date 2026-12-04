@@ -38,7 +38,7 @@ mod tests {
         line: usize,
     }
 
-    fn read_repo_file(root: &Path, relative: &str) -> String {
+    pub(super) fn read_repo_file(root: &Path, relative: &str) -> String {
         std::fs::read_to_string(root.join(relative))
             .unwrap_or_else(|error| panic!("failed to read {relative}: {error}"))
     }
@@ -787,10 +787,21 @@ mod tests {
             .find(|(known_number, _, _)| *known_number == number)
     }
 
+    /// Normalise one source file with comment state carried across lines. The
+    /// literal-blanked, single-space projection is shared by the syscall guard
+    /// and the kernel-mm source pins, so neither develops a second parser.
+    pub(super) fn normalized_source_without_literals(source: &str) -> String {
+        let mut normalizer = CodeNormalizer::default();
+        source
+            .lines()
+            .map(|line| normalizer.normalize_line(line).without_literals)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn normalized_search_projection(source: &str) -> String {
-        CodeNormalizer::default()
-            .normalize_line(source)
-            .without_literals
+        normalized_source_without_literals(source)
     }
 
     #[test]
@@ -1294,6 +1305,92 @@ mod tests {
         assert_eq!(
             detected, expected,
             "kernel NR_* cross-module name collisions changed. Left is detected, right is KNOWN_KERNEL_NAME_COLLISIONS. Fix a new collision or record it deliberately; do not import an NR_* name without checking its module and number."
+        );
+    }
+}
+
+/// D1b F3-4: host-side pins for the kernel half of the policy contract. Keep
+/// this test module last: xtask clippy rejects non-test items after test mods.
+#[cfg(test)]
+mod mm_source {
+    use super::tests::{normalized_source_without_literals, read_repo_file};
+    use crate::repo_root;
+
+    const KERNEL_MM: &str = "kernel/src/userland/mm.rs";
+
+    fn only_tail<'a>(source: &'a str, marker: &str) -> &'a str {
+        let mut occurrences = source.match_indices(marker);
+        let Some((start, _)) = occurrences.next() else {
+            panic!("{KERNEL_MM}: required source marker is missing: `{marker}`")
+        };
+        assert!(
+            occurrences.next().is_none(),
+            "{KERNEL_MM}: required source marker is ambiguous: `{marker}`"
+        );
+        &source[start..]
+    }
+
+    #[test]
+    fn kernel_mm_table_inventory_and_prepare_error_contract_is_pinned() {
+        let root = repo_root();
+        let raw = read_repo_file(&root, KERNEL_MM);
+        let source = normalized_source_without_literals(&raw);
+        assert!(
+            !source.is_empty(),
+            "{KERNEL_MM}: parser produced an empty source projection"
+        );
+
+        // M17: a literal array length bypasses the policy-derived inventory.
+        // Missing, duplicated or differently typed declarations fail closed.
+        let declaration = "table_frames: [u64; ";
+        let tail = only_tail(&source, declaration);
+        let length = tail[declaration.len()..]
+            .split_once(']')
+            .unwrap_or_else(|| panic!("{KERNEL_MM}: unterminated table_frames array declaration"))
+            .0;
+        assert_eq!(
+            length, "MAX_TABLE_FRAMES_PER_PROCESS",
+            "{KERNEL_MM}: table_frames must use the policy-derived length, not a literal"
+        );
+
+        // M21: TableLimit and NoFrames are distinct failure causes. Renaming
+        // either one onto the other must not survive as equivalent behaviour.
+        let enum_marker = "enum PrepareError {";
+        let enum_tail = only_tail(&source, enum_marker);
+        let enum_body = enum_tail[enum_marker.len()..]
+            .split_once('}')
+            .unwrap_or_else(|| panic!("{KERNEL_MM}: unterminated PrepareError enum"))
+            .0;
+        let variants = enum_body
+            .split(',')
+            .map(str::trim)
+            .filter(|variant| !variant.is_empty())
+            .collect::<Vec<_>>();
+        for required in ["NoFrames", "TableLimit"] {
+            assert_eq!(
+                variants
+                    .iter()
+                    .filter(|variant| **variant == required)
+                    .count(),
+                1,
+                "{KERNEL_MM}: PrepareError must declare {required} exactly once and distinctly; variants={variants:?}"
+            );
+        }
+
+        // Pin the behaviour as well as the names: both causes map to ENOMEM on
+        // the anonymous mmap path and on the surface preparation path.
+        let mmap_arm = "Err(PrepareError::NoFrames | PrepareError::TableLimit) => { free_frames(&frames); return ENOMEM; }";
+        assert_eq!(
+            source.matches(mmap_arm).count(),
+            1,
+            "{KERNEL_MM}: sys_mmap must map NoFrames and TableLimit to ENOMEM exactly once"
+        );
+        let surface_arm =
+            "Err(PrepareError::NoFrames | PrepareError::TableLimit) => { return Err(ENOMEM); }";
+        assert_eq!(
+            source.matches(surface_arm).count(),
+            1,
+            "{KERNEL_MM}: map_surface must map NoFrames and TableLimit to ENOMEM exactly once"
         );
     }
 }

@@ -806,7 +806,7 @@ fn drain_rejects_live_pages_underflow_without_wrapping() {
 #[test]
 fn surface_insert_release_round_trip_preserves_anonymous_accounting() {
     let mut vmas = set(16);
-    let base = USER_END;
+    let base = vmas.limit();
     let region = vmas
         .insert_surface(base, 4 * PAGE_SIZE)
         .expect("surface inserted");
@@ -839,20 +839,20 @@ fn surface_insert_release_round_trip_preserves_anonymous_accounting() {
 fn full_screen_surface_exceeds_anonymous_cap_but_fits_surface_cap() {
     let mut vmas = set(64);
     const { assert!(MAX_SURFACE_PAGES_PER_MAPPING > MAX_LIVE_PAGES) };
-    vmas.insert_surface(USER_END, MAX_SURFACE_MAPPING_BYTES)
+    vmas.insert_surface(vmas.limit(), MAX_SURFACE_MAPPING_BYTES)
         .expect("1280x800x4 surface accepted");
     assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_MAPPING);
     assert_eq!(vmas.live_pages(), 0);
 
     vmas.insert_surface(
-        USER_END + MAX_SURFACE_MAPPING_BYTES,
+        vmas.surface_next(),
         (MAX_SURFACE_PAGES_PER_PROCESS - MAX_SURFACE_PAGES_PER_MAPPING) as u64 * PAGE_SIZE,
     )
     .expect("the remaining per-process surface pages are usable");
     assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_PROCESS);
     let before = vmas;
     assert_eq!(
-        vmas.insert_surface(USER_END + 2 * MAX_SURFACE_MAPPING_BYTES, PAGE_SIZE),
+        vmas.insert_surface(vmas.surface_next(), PAGE_SIZE),
         Err(Errno::NoMemory),
         "the independent per-process surface budget is enforced"
     );
@@ -864,7 +864,7 @@ fn inserting_a_surface_does_not_change_live_pages() {
     let mut vmas = set(64);
     reserve(&mut vmas, 3);
     let before_pages = vmas.live_pages();
-    vmas.insert_surface(USER_END, (MAX_LIVE_PAGES as u64 + 1) * PAGE_SIZE)
+    vmas.insert_surface(vmas.limit(), (MAX_LIVE_PAGES as u64 + 1) * PAGE_SIZE)
         .expect("surface pages do not consume the smaller anonymous budget");
     assert_eq!(vmas.live_pages(), before_pages);
     assert_eq!(vmas.surface_pages(), MAX_LIVE_PAGES + 1);
@@ -873,7 +873,7 @@ fn inserting_a_surface_does_not_change_live_pages() {
 #[test]
 fn anonymous_cap_still_applies_after_a_large_surface_is_inserted() {
     let mut vmas = set(MAX_LIVE_PAGES as u64);
-    vmas.insert_surface(USER_END, MAX_SURFACE_MAPPING_BYTES)
+    vmas.insert_surface(vmas.limit(), MAX_SURFACE_MAPPING_BYTES)
         .expect("large surface inserted");
     reserve(&mut vmas, MAX_LIVE_PAGES as u64);
     assert_eq!(vmas.live_pages(), MAX_LIVE_PAGES);
@@ -900,7 +900,7 @@ fn surface_insert_requires_a_shared_vma_slot() {
     }
     let before = vmas;
     assert_eq!(
-        vmas.insert_surface(USER_END + MAX_LIVE_VMAS as u64 * PAGE_SIZE, PAGE_SIZE,),
+        vmas.insert_surface(vmas.limit(), PAGE_SIZE),
         Err(Errno::NoMemory)
     );
     assert_eq!(vmas, before, "slot exhaustion cannot change a counter");
@@ -964,7 +964,7 @@ fn every_failed_surface_insert_leaves_the_set_identical() {
 fn anonymous_drain_skips_surface_vmas() {
     let mut vmas = set(16);
     let anonymous = reserve(&mut vmas, 1);
-    let surface = USER_END;
+    let surface = vmas.limit();
     vmas.insert_surface(surface, 2 * PAGE_SIZE)
         .expect("surface inserted");
 

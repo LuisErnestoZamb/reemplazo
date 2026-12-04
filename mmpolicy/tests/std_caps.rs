@@ -9,7 +9,7 @@
 use core::mem::size_of;
 use mmpolicy::{
     Errno, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
-    MAX_SURFACE_PAGES_PER_PROCESS, MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest,
+    MAX_SURFACE_SPAN_BYTES, MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest,
     PAGE_SIZE, RegionKind, UnmapRequest, VmaSet, max_pt_frames_for_span,
     max_table_frames_for_adjacent_spans, table_frame_inventory_admits,
 };
@@ -201,58 +201,106 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
 #[test]
 fn table_frame_bound_covers_unaligned_window_and_surface_and_fails_beyond_it() {
     const PT_SPAN: u64 = 512 * PAGE_SIZE;
-    const SURFACE_BYTES: u64 = MAX_SURFACE_PAGES_PER_PROCESS as u64 * PAGE_SIZE;
+    const SURFACE_BYTES: u64 = MAX_SURFACE_SPAN_BYTES;
 
+    assert_eq!(SURFACE_BYTES, 16 * 1024 * 1024);
     assert_eq!(max_pt_frames_for_span(0), Some(0));
     assert_eq!(max_pt_frames_for_span(1), Some(1));
     assert_eq!(max_pt_frames_for_span(PAGE_SIZE), Some(2));
     assert_eq!(max_pt_frames_for_span(PT_SPAN), Some(2));
     assert_eq!(max_pt_frames_for_span(4 * 1024 * 1024), Some(3));
+    assert_eq!(max_pt_frames_for_span(SURFACE_BYTES), Some(9));
+    assert_eq!(
+        max_pt_frames_for_span(MAX_WINDOW_SPAN + SURFACE_BYTES),
+        Some(11)
+    );
     assert_eq!(max_pt_frames_for_span(u64::MAX), None);
 
-    // Start in a PT's last page. The 4 MiB window touches PT 0,1,2; the
-    // adjacent 4 MiB surface band touches PT 2,3,4. They share PT 2, so the
-    // exact worst case is 3 + 3 - 1 = 5 distinct PTs, not 2 + 2 and not 6.
+    // The kernel starts mappings on page boundaries. Put the window's first
+    // page in a PT's last page, its worst aligned position. The 4 MiB window
+    // touches PT 0,1,2; the adjacent 16 MiB surface band touches PT 2 through
+    // PT 10. They share PT 2, so the exact worst case is 3 + 9 - 1 = 11.
     let start = PT_SPAN - PAGE_SIZE;
     let window_last = (start + MAX_WINDOW_SPAN - 1) / PT_SPAN;
     let surface_start = start + MAX_WINDOW_SPAN;
     let surface_last = (surface_start + SURFACE_BYTES - 1) / PT_SPAN;
     assert_eq!((start / PT_SPAN, window_last), (0, 2));
-    assert_eq!((surface_start / PT_SPAN, surface_last), (2, 4));
-    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 3 + 3 - 1);
-    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 5);
+    assert_eq!((surface_start / PT_SPAN, surface_last), (2, 10));
+    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 3 + 9 - 1);
+    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 11);
     assert_eq!(
         max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, SURFACE_BYTES),
-        Some(5)
+        Some(11)
     );
     assert!(table_frame_inventory_admits(MAX_WINDOW_SPAN, SURFACE_BYTES));
 
-    // Six MiB of window plus the same surface band needs six PTs in this
-    // alignment. The predicate fails closed and the kernel's sixth array slot
-    // does not exist; allocate_table would return TableLimit/ENOMEM instead.
+    // The conservative any-byte-alignment helper charges a twelfth PT for one
+    // page beyond the cumulative band. The predicate also refuses even one byte
+    // beyond the policy bound, although that byte alone would not increase the
+    // generic worst-alignment PT count. No policy-admitted layout can exhaust
+    // the array.
     assert_eq!(
-        max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN + PT_SPAN, SURFACE_BYTES),
-        Some(6)
+        max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, SURFACE_BYTES + PAGE_SIZE),
+        Some(12)
     );
     assert!(!table_frame_inventory_admits(
-        MAX_WINDOW_SPAN + PT_SPAN,
-        SURFACE_BYTES
+        MAX_WINDOW_SPAN,
+        SURFACE_BYTES + PAGE_SIZE
+    ));
+    assert!(!table_frame_inventory_admits(
+        MAX_WINDOW_SPAN,
+        SURFACE_BYTES + 1
     ));
     assert!(!table_frame_inventory_admits(u64::MAX, SURFACE_BYTES));
 
     // The loader owns root + PDPT + PD + low PT + stack PT. If its low PT is
-    // also the first PT above, the physical total is 5 + 4 = 9. Budgeting all
-    // five policy PTs as new gives a conservative 5 + 5 = 10. Both fit 64.
-    assert_eq!(5 + (MAX_TABLE_FRAMES_PER_PROCESS - 1), 9);
+    // also the first PT above, the physical total is 5 + 10 = 15. Budgeting
+    // all eleven policy PTs as new gives a conservative 5 + 11 = 16. Both fit
+    // the separate 64-table allocator bound.
+    assert_eq!(5 + (MAX_TABLE_FRAMES_PER_PROCESS - 1), 15);
     const { assert!(5 + MAX_TABLE_FRAMES_PER_PROCESS <= 64) };
 }
 
 #[test]
-fn vma_set_snapshot_uses_a_small_fraction_of_the_kernel_stack() {
+fn worst_kernel_path_stack_budget_counts_vma_copies_and_mapping_arrays() {
+    // This is the conservative source-level accounting, not a claim about one
+    // LLVM frame layout. `Frame` is a u64 newtype without a niche, so these
+    // host mirrors have exactly the kernel arrays' element sizes.
+    const VMA_BYTES: usize = size_of::<VmaSet>();
+    const FRAMES_BYTES: usize = size_of::<Option<u64>>() * MAX_PAGES_PER_MAPPING;
+    const PTES_BYTES: usize = size_of::<u64>() * MAX_PAGES_PER_MAPPING;
+    const RELEASES_BYTES: usize = size_of::<Option<(u64, u64, u64)>>() * MAX_PAGES_PER_MAPPING;
+    const MMAP_PATH_BYTES: usize = VMA_BYTES + FRAMES_BYTES + PTES_BYTES;
+    const SURFACE_MAP_PATH_BYTES: usize = 2 * VMA_BYTES;
+    const MUNMAP_PATH_BYTES: usize = VMA_BYTES + RELEASES_BYTES;
+    const TEARDOWN_PATH_BYTES: usize = VMA_BYTES + RELEASES_BYTES;
+    const WORST_PATH_BYTES: usize = if MUNMAP_PATH_BYTES > MMAP_PATH_BYTES {
+        MUNMAP_PATH_BYTES
+    } else {
+        MMAP_PATH_BYTES
+    };
+
     assert_eq!(size_of::<mmpolicy::Region>(), 32);
-    assert_eq!(size_of::<VmaSet>(), 40 + 38 * 32);
-    assert_eq!(size_of::<VmaSet>(), 1256);
-    assert_eq!(size_of::<VmaSet>() * 100 / KERNEL_STACK_BYTES, 7);
-    assert_eq!(KERNEL_STACK_BYTES - size_of::<VmaSet>(), 15_128);
-    assert!(size_of::<VmaSet>() * 2 < KERNEL_STACK_BYTES);
+    assert_eq!(VMA_BYTES, 48 + 38 * 32);
+    assert_eq!(VMA_BYTES, 1264);
+    const { assert!(VMA_BYTES <= 8 * 1024) };
+
+    // sys_mmap owns frames [Option<Frame>; 96] and ptes [u64; 96].
+    assert_eq!(FRAMES_BYTES, 1536);
+    assert_eq!(PTES_BYTES, 768);
+    assert_eq!(MMAP_PATH_BYTES, 3568);
+
+    // map_surface has the dry-run VmaSet snapshot plus publish's by-value
+    // set_vmas argument. Its 1000-entry PTE capture is static, not stack data.
+    assert_eq!(SURFACE_MAP_PATH_BYTES, 2528);
+
+    // sys_munmap's releases and teardown_pid's captured are both
+    // [Option<(Frame, u64, u64)>; 96]. Each also publishes one VmaSet by value.
+    assert_eq!(RELEASES_BYTES, 3072);
+    assert_eq!(MUNMAP_PATH_BYTES, 4336);
+    assert_eq!(TEARDOWN_PATH_BYTES, 4336);
+    assert_eq!(WORST_PATH_BYTES, 4336);
+    assert_eq!(WORST_PATH_BYTES * 100 / KERNEL_STACK_BYTES, 26);
+    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 12_048);
+    const { assert!(WORST_PATH_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
 }
