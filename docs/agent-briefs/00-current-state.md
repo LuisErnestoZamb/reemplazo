@@ -1,6 +1,6 @@
 # Current state — the ledger
 
-**Snapshot:** 2026-12-04, branch `main`, HEAD `5a26bb8`.
+**Snapshot:** 2026-12-04, branch `main`, HEAD `45f9c24`.
 Keep this file short. It is the first thing an agent reads and the last thing
 it should have to re-derive.
 
@@ -19,10 +19,20 @@ it should have to re-derive.
 
 | Item | Owner | What it is doing |
 |---|---|---|
-| **UAL-6** | Kimi K3.1 Pro | The ring-3 input-event service. Packet: `37-ual6-ring3-input-events.md`. **Three commits**: `2e32c44` (the event service + `gfx_event_read`, **40**), `dc2a7b8` (the bounded `gfx_wait_event`, **41**) — both landed — and the third (`userlib`'s mirror + the `EventRecord` decoder, the `xtask` mid-marker `sendkey` action, the ABI doc, the packet file) is **in the tree, uncommitted**. |
+| **UAL-6** | Kimi K3.1 Pro | **LANDED** — three commits: `2e32c44` (the event service + `gfx_event_read`, **40**), `dc2a7b8` (the bounded `gfx_wait_event`, **41**), `07cc21e` (the `userlib` mirror + the `EventRecord` decoder, the `xtask` mid-marker `sendkey` action, the ABI doc). The packet is published as `45f9c24`. **The cross-review is still open** — see below. |
 | **H2b** | Kimi K3.1 Pro | The one-line-shape follow-up to the landed H2: `RING3_GATE_CRATES` becomes `&[(&str, Option<&str>)]` so the gate accepts a **library-only** ring-3 crate (`None` ⇒ compile, expect no ELF). **G1 cannot start until this lands** — the pinned-list host test auto-discovers `user/gpui` and the gate must not demand an ELF from a library. |
+| **D1b's review fix** | Kimi K3.1 Pro | Close the D1b cross-review's **F2-1** (the stack-budget figure is a max over per-function sums, not a chain sum; the real worst path is **≈6,904 B ≈ 42.1 %** of the 16 KiB per-PID stack, so the packet's **STOP 6** should have fired), plus **F3-1** (the `PrepareError` pin does not pin *which* cause is reported *where* — probe P1 survives) and **F3-2** (the source projection is line-agnostic). |
 
-**Kimi concurrency: two agents active** (UAL-6, H2b) — the cap.
+**Kimi concurrency: two agents active** (H2b, D1b's review fix) — the cap.
+
+**A history incident, recovered.** The UAL-6 author ran `git commit --amend`
+while the operator's ledger commit landed in between, which folded that
+commit into the slice's commit (`249ed95`). The operator moved `main` back
+atomically (`git update-ref refs/heads/main 07cc21e 249ed95`, **no** working
+tree or index surgery) and re-landed the ledger refresh as `1caed9a`; the
+slice's three commits are unchanged, and the packet plus the ABI doc's
+live-number row landed as `45f9c24`. **Lesson for every agent: never
+`git commit --amend` on a shared branch** — add a new commit instead.
 
 **The Kimi queue, in order** (each waits for a slot; each is independent of the
 others' file scopes):
@@ -33,15 +43,18 @@ others' file scopes):
    the `wm` panel handoff, the `fb`/`mmpolicy` glyph-scale drift, and the
    once-per-boot band-refusal diagnostic.
 3. **The install-lane review's fixes** — **F2-2** (the 8 MiB pack cap is
-   **unreachable**: the pack is written *into* the request, so the path needs
-   ≈16.78 MiB against a **fixed 16 MiB heap** at `kernel/src/heap.rs:44`;
-   the observed symptom is `"request allocation refused"`, not
-   `PackTooLarge`) in `kernel/src/git_push.rs` + `kernel/src/heap.rs`, and
-   **F2-3** (one shared cap constant between `xtask/src/mocks.rs` and the
+   **unreachable**: the pack is written *into* the request, so the path holds
+   **two** pack-sized copies against a **fixed 16 MiB heap** at
+   `kernel/src/heap.rs:44`; the observed symptom is `"request allocation
+   refused"`, not `PackTooLarge`) in `kernel/src/git_push.rs` + `kernel/src/heap.rs`,
+   and **F2-3** (one shared cap constant between `xtask/src/mocks.rs` and the
    kernel, so the mock's guard is non-vacuous). **F2-1** (the lane collector
    must abort on `PANIC:`, `syscall: exit(` and `tcp: connect rejected`, not
-   only on `FATAL:`) is in `xtask/src/main.rs` — **sequence it after UAL-6's
-   third commit**, which owns that file.
+   only on `FATAL:`) is in `xtask/src/main.rs`. **The operator's decision is
+   D-25**: do **not** grow the heap; remove the second copy (stream the POST
+   head and body separately), stop reserving the whole cap for a small pack,
+   tie the cap to `HEAP_BYTES` by a compile-time assertion, and share the
+   constant via `mmpolicy` (D-12).
 4. **D5a + UAL-7** — the three clocks (packet `35-std-d5a-ual7-clocks.md`,
    rewritten). Gated on the rewrite's review.
 5. **D6 + UAL-8** — threads, TLS base publication and the futex (**52**–**57**),
@@ -56,10 +69,10 @@ reviewed it. These are open:
 
 | Commit | Author | Reviewer | What the review must attack |
 |---|---|---|---|
-| `cd295cb` (**D1b**) | Kimi K3.1 Pro | MiniMax-M3.1-Flash | D1's F2-1 fix: the surface band's **cumulative** span is bounded at **16 MiB** by a monotone high-water mark on `VmaSet`; `release_surface` must **not** rewind it; `MAX_TABLE_FRAMES_PER_PROCESS` re-derived to **11**; **one** source of truth (the duplicate `ProcessMm.surface_next` deleted). Attack: can the band still be exhausted by a legitimate sequence?; is the high-water mark monotone under **every** release path?; is the re-derived inventory right for **all 512** page alignments?; does the kernel's copy really reconcile into the `VmaSet`?; are the seven mutation proofs non-vacuous? |
+| `cd295cb` (**D1b**) | Kimi K3.1 Pro | MiniMax-M3.1-Flash — **PASS-WITH-FIXES, 0 F1 / 1 F2 / 3 F3** | The verdict **landed**; the **fix is in flight** (Kimi, above). The review **cleared** the bound, the monotone high-water mark, the one-source-of-truth reconciliation, the inventory re-derivation (11), all 7 named mutations dying and the crate shape. **F2-1**: the stack-budget figure is a max over per-function sums, not a chain sum — the real worst path is **≈6,904 B ≈ 42.1 %** of the 16 KiB per-PID stack (`sys_mmap` 2,536 + `initialize` 2,744 + `elf::parse` 792 + entry 832), so **STOP 6 should have fired**; the delivered claim (4,336 B / 26.46 %) is false for the code D1b touched. **F3-1**: the `PrepareError` pin does not pin *which* cause is reported *where* (probe P1 survives). **F3-2**: the source projection joins lines with `" "`, so a needle can match across two lines. **F3-3** (the ISA scanner's objdump-dependence) is pre-existing and out of scope. |
 | `db76389` (**H2**) | Kimi K3.1 Pro | MiniMax-M3.1-Flash | The ring-3 host gate. Attack: do the crate-local target dirs make the before/after byte comparison **like-for-like**, and is the staged ISO ELF still byte-identical?; does `RING3_RUSTFLAGS` **append** rather than replace the config's flags, and does the `--cfg` survive?; can the pinned list silently omit a new crate?; is the `user/git` fmt exclusion exact?; are there remaining hard-coded ring-3 artifact paths (`xtask/src/desktop.rs`, `wmtest.rs`, `main.rs`)?; is `user/<crate>/target/` gitignored (untracked build output would break the "never `git add -A`" discipline)?; does a newly built ELF pass the ISA scan?; the warm/cold cost claim. |
 | `b30ae5b` (**D4's harness F2 fix**) | Kimi K3.1 Pro | MiniMax-M3.1-Flash | The D4 review's F2 + six F3s. The F2: `run.py` **re-derived** `MAX_TABLE_FRAMES_PER_PROCESS` from a pinned source literal, and D1b changed that derivation ⇒ D4's advertised gate went **red** on current `main`. The fix reads the **compiled** cap through a new host-only `mmpolicy/src/bin/stdpal-caps.rs`. Attack: is the probe genuinely reading the **compiled** constant (not re-deriving it)?; is the comparison non-vacuous (mutate the cap ⇒ red)?; does the new binary break `mmpolicy`'s `no_std` / `forbid(unsafe_code)` / no-deps contract, or the root workspace's build surface?; are the over-cap munmap rejection and the `mapping_len == None` refusal now **distinctly** exercised?; is the null-release case non-vacuous?; does the fake assert the kernel's `min(brk_end+4MiB, stack_base, user_end)` precondition, the overlap preflight and the parent-table-frame charge?; are `PAGE_SIZE`/`NR_MMAP`/`NR_MUNMAP` re-read from the **authoritative** sources?; is the host triple derived?; is the `std` build still at **0 diagnostics**? |
-| `2e32c44` + `dc2a7b8` (**UAL-6a/b**) | Kimi K3.1 Pro | *unassigned* | The ring-3 event service and the bounded wait. Attack: the **16-byte** wire format and its three-way agreement (kernel ↔ `userlib` ↔ `docs/syscall-abi.md`); is `gfx_event_read` genuinely **non-blocking** and does `gfx_wait_event` honour the relative `timeout_ms` (0 = don't wait, > 60 000 = `EINVAL`)?; does the overflow **refuse** rather than overwrite, and is the once-per-boot report correct?; is ownership exclusive via the console's `claim_or_check` token (a second consumer ⇒ `EPERM`)?; does the bounded poll use `power::idle_syscall()` safely (ring 0, IF=0, no live scheduler borrow)?; does the **marker chain** stay 36 → **38** markers, with the mid-marker `sendkey` action derived from the marker list and **loud** on failure? |
+| `2e32c44` + `dc2a7b8` + `07cc21e` (**UAL-6a/b/c**) | Kimi K3.1 Pro | *unassigned* | The ring-3 event service and the bounded wait. Attack: the **16-byte** wire format and its three-way agreement (kernel ↔ `userlib` ↔ `docs/syscall-abi.md`); is `gfx_event_read` genuinely **non-blocking** and does `gfx_wait_event` honour the relative `timeout_ms` (0 = don't wait, > 60 000 = `EINVAL`)?; does the overflow **refuse** rather than overwrite, and is the once-per-boot report correct?; is ownership exclusive via the console's `claim_or_check` token (a second consumer ⇒ `EPERM`)?; does the bounded poll use `power::idle_syscall()` safely (ring 0, IF=0, no live scheduler borrow)?; does the **marker chain** stay 36 → **38** markers, with the mid-marker `sendkey` action derived from the marker list and **loud** on failure?; the two new `*_raw` wrappers — do they ever dereference the caller's pointer in `userlib`?; the ABI doc's §8 "Live code" row (42 numbers, `0..=41`). |
 | the **install-lane fix slice** (**5** commits: `b8c002d`, `8b516c2`, `2d3eab8`, `edf38a9`, `3f8da09`) | Kimi K3.1 Pro | MiniMax-M3.1-Flash — **PASS-WITH-FIXES, 3 F2 + 4 F3** | The verdict **landed**; the **fixes have not been applied**. F2-1: the collector matches only `FATAL:`, but `PANIC:`, `syscall: exit(` and `tcp: connect rejected` also halt — each burned the whole deadline, and the doc claim "every halt line starts with `FATAL:`" is false. F2-2: the pack-cap justification uses the **wrong denominator** (the pack is written *into* the request ⇒ two copies, and the binding limit is the **fixed 16 MiB heap**, not 24 MiB) ⇒ the 8 MiB cap is currently **unreachable** and the symptom is `"request allocation refused"`, not `PackTooLarge`. F2-3: the mock-cap guard is **vacuous** — `xtask/src/mocks.rs` hardcodes the kernel's 8 MiB; raising **both** caps to 16 MiB left the suite green. Fix: one shared constant both sides import. |
 | the **GPUI packet** (`31-…`, amended at `5397caa`, fixes at `5a26bb8`) | GLM-5.3-Flash | MiniMax-M3.1-Flash — **PASS-WITH-FIXES, 3 F2 + 8 F3** | The verdict **landed**; the fixes are **applied in `5a26bb8`** and a **verification** of the fixes is in flight. The F2s: the host-gate chapter was written against a **pre-H2** tree (it claimed six repeated `RUSTFLAGS` blocks and that `cargo xtask check` does not compile the ring-3 crates); G1's H1 gate could not go green as specified (the landed list demands an ELF and `user/gpui` is a **library**); G1's binding gate **contradicted itself** on `xtask/src/build.rs`. |
 
@@ -261,6 +274,11 @@ here.
 - **D-21** — the surface band's **cumulative** span is bounded at **16 MiB** by
   a **monotone high-water mark**; `release_surface` must **not** rewind it.
   `MAX_TABLE_FRAMES_PER_PROCESS` = **11**.
+- **D-25** — the git push path must fit the **16 MiB** kernel heap: the heap
+  does **not** grow to accommodate a feature; remove the second pack-sized
+  copy, stop reserving the whole cap for a small pack, tie the cap to
+  `HEAP_BYTES` by a compile-time assertion, and share the constant via
+  `mmpolicy` (D-12).
 - **D-20** (`91-decisions-ledger.md`) — **GLM-5.3-Flash is the FIRST code
   fallback** when Kimi does not respond. MiniMax-M3.1-Flash is the
   **review-side** model (and stays primary for research, analysis, audits and

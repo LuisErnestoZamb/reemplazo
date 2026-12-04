@@ -682,3 +682,49 @@ deliverable — so the first two steps **swap**.
 (`xtask/src/abi.rs` parses both), so the shape of the ABI at the moment a
 slice lands is a **contract**, not a cosmetic detail. Recording the order
 flip keeps the next slice's doc update from being wrong.
+
+---
+
+## D-25 — The git push path must fit the kernel heap it runs in; the heap does not grow to accommodate it
+
+**Decided by the operator on 2026-12-04**, as the repair for the install-lane
+cross-review's **F2-2** and **F2-3**.
+
+**The facts.** The push path's peak is **two** pack-sized copies — the
+`request` buffer (which holds the command pkt-lines, the flush and the pack)
+and the HTTP envelope `wire` buffer — not three: the pack is written **into**
+`request` (`kernel/src/git_push.rs:171-178`). The request buffer currently
+reserves the **whole** `REQUEST_CAP` (8 MiB + 1 KiB) up front, so a
+2,100,572-byte pack holds **8 MiB** of reservation. The binding limit is the
+kernel's **fixed 16 MiB heap** (`kernel/src/heap.rs:44`), so at the 8 MiB cap
+the path needs ≈16.78 MiB and the cap is **unreachable**: the boundary symptom
+is an OOM panic, not the intended refusal.
+
+**The decision.**
+
+1. **Do not grow the heap to accommodate the feature.** The 16 MiB heap is a
+   deliberate, documented choice; a feature must fit the budget it was given.
+2. **Remove the second copy.** The POST **head** is built separately (a
+   static buffer, `net::http::HEAD_CAP` = 8 KiB) and sent, then the body is
+   sent — two writes on one TCP connection, **one** pack-sized allocation. If
+   `net::http` has no head-only builder, **add one**; do **not** hand-roll the
+   HTTP format outside `net::http`.
+3. **Do not reserve the whole cap for a small pack.** The request buffer's
+   capacity must be close to what it uses, and every growth must be a
+   **checked** `try_reserve_exact` so an OOM is a clean error, never a panic.
+4. **The cap must be reachable and derived.** `PUSH_PACK_CAP` must be tied to
+   `HEAP_BYTES` by a compile-time assertion, so the two cannot drift and the
+   cap's boundary case produces the **intended refusal**, not an OOM panic.
+5. **One shared constant, imported by both sides** (D-12: host-testable
+   kernel-side policy belongs in `mmpolicy`). The host test must compare the
+   push mock's capture ceiling against that **shared** constant — not against
+   a hardcoded literal, which is what made the guard vacuous: raising the
+   kernel's cap to 16 MiB left the suite green because the test compared
+   8 MiB against 8 MiB.
+6. **The stale comment must be corrected.** "Three pack-sized copies … ≈24 MiB
+   … ≈0.8 %" is wrong twice over (there are two, and 2 × 8 MiB is 16 MiB).
+
+**Why it matters:** a cap that cannot be reached is not a safety limit, it is
+a decoration — and the failure it produces (an OOM panic inside the kernel)
+is *worse* than the one it was meant to prevent. A budget that is not derived
+from the allocator that serves it will drift the first time either changes.
