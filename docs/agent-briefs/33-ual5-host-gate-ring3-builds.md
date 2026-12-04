@@ -1,9 +1,16 @@
 # Stage H2 — close the host-gate hole: compile every ring-3 crate in `cargo xtask check`
 
 **Status:** ready to launch. **Independent of every slice in flight** — it
-touches `xtask/src/build.rs` and `xtask/src/**` only, and no other agent owns
-those files today (B4 owns `xtask/src/desktop.rs` and `xtask/src/wmtest.rs`;
-the B2b F3s slice already landed and touched `xtask/src/main.rs`).
+touches `xtask/src/build.rs` and **one new** file in `xtask/src/`, and no
+other agent owns those today.
+
+**File-scope collision warning.** B4 (the pixel proof, in flight) owns
+`xtask/src/desktop.rs` and `xtask/src/wmtest.rs`. **This slice must not touch
+either file**, and must not add a module to `xtask/src/main.rs`'s module list
+if that would require editing a line B4 also edits. If a new host test needs
+to be registered in `xtask/src/main.rs`, check `git diff` first: if B4 has an
+uncommitted change in that file, put the test **inside an existing module**
+(`xtask/src/build.rs` has none of B4's changes) instead.
 
 **Author:** Kimi K3.1 Pro. **Reviewer:** a model that did not author it.
 
@@ -223,8 +230,10 @@ operator will run the full matrix after you land.
 ## 8. Files you may touch, and no others
 
 - `xtask/src/build.rs`
-- `xtask/src/**` for the new host test (put it where the other xtask tests
-  live — find them and follow their convention)
+- **one new** file in `xtask/src/` for the host test, registered from an
+  existing module if `xtask/src/main.rs` is busy (see the collision warning
+  at the top — B4 owns `xtask/src/desktop.rs` and `xtask/src/wmtest.rs`, and
+  **those two are off limits**).
 
 **Not** `kernel/**`, **not** `user/**` (the ring-3 crates are **built**, not
 edited — except for the injected-error test, which happens in a **scratch
