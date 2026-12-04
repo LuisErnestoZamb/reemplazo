@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–39)
+# Userland syscall ABI (live, numbers 0–40)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 40 numbers `0..=39`.
+whole live surface is the 41 numbers `0..=40`.
 
 ## 1. Mechanism
 
@@ -65,6 +65,7 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → log::dispatch_log          (28, 29)
           → gfx_surface::dispatch_gfx_surface (33 … 36)
           → gfx_window::dispatch_gfx_window   (37 … 39)
+          → gfx_event::dispatch_gfx_event     (40)
           → ENOSYS (-38)
 ```
 
@@ -74,7 +75,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-Every number from `0` to `39` is listed; there are no gaps and no unlisted
+Every number from `0` to `40` is listed; there are no gaps and no unlisted
 numbers. "Failure" lists the errno values the handler can actually return.
 
 | # | Name | Args (SysV order) | Success | Failure |
@@ -119,6 +120,7 @@ numbers. "Failure" lists the errno values the handler can actually return.
 | 37 | `gfx_window_create` | `surface: i64, x: i32, y: i32, title: *const u8, title_len: u64` | opaque window id | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM`, `-38` `ENOSYS` |
 | 38 | `gfx_window_present` | `window: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM`, `-38` `ENOSYS` |
 | 39 | `gfx_window_destroy` | `window: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM`, `-38` `ENOSYS` |
+| 40 | `gfx_event_read` | `buf: *mut u8, len: u64` | `16` (one record), or `0` when nothing is waiting | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -222,6 +224,26 @@ the table above records.
   re-presents the remaining scene. A stale surface makes present fail with
   `EINVAL` while leaving the window alive for destroy. Window calls also prune
   dead owners' windows and surfaces before validating the request.
+- **40 `gfx_event_read`** polls the keyboard and mouse decoders once, then pops
+  at most one event without sleeping. A successful call writes exactly one
+  fixed 16-byte record and returns `16`; an empty queue returns `0`. `len` must
+  be at least 16 and at most the 64 KiB user-I/O cap, but the pointer proof is
+  for exactly the 16 bytes written, never for `len`. The record is
+  little-endian: byte 0 is `kind` (1 key, 2 mouse); byte 1 is `flags` (bit 0
+  mouse overflow, bit 1 mouse button-state change, zero for a key); bytes 2–3
+  are reserved and zero; bytes 4–7 are `a` (key code, or mouse `dx` as `i32`);
+  bytes 8–11 are `b` (zero for a key, or mouse `dy` as `i32`, positive down);
+  bytes 12–15 are `c` (zero for a key, or the mouse button bitmask: left 1,
+  right 2, middle 4). Key codes are exactly `key_read`'s vocabulary: ASCII and
+  control bytes `0x01..=0x7F`, then Up, Down, Left, Right, Home, End, PageUp
+  and PageDown as `0x80..=0x87`. Non-ASCII characters are counted and refused,
+  never mangled. The first ring-3 consumer claims the existing console input
+  token; a foreign consumer gets `EPERM` before it can pump either decoder.
+  Owner teardown drains every queued event and resets the delivered button
+  baseline, so the next owner inherits no stale input. The queue holds 64
+  events; a full queue refuses the new event and increments its drop counter
+  rather than overwriting an older event. Overflow and non-ASCII refusal each
+  print at most one serial diagnostic per boot.
 
 ## 5. Errno values
 
@@ -304,7 +326,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `fs_stat`, `fs_readdir`, `dns_resolve`, `sock_connect`, `sock_send`, `sock_recv`,
 `sock_close`, `tls_upgrade`, `mmap`, `munmap`, `gfx_surface_create`,
 `gfx_surface_map`, `gfx_surface_read`, `gfx_surface_unmap`, `gfx_window_create`,
-`gfx_window_present`, `gfx_window_destroy`, `spawn`, `waitpid`,
+`gfx_window_present`, `gfx_window_destroy`, `gfx_event_read`,
+`gfx_event_read_raw`, `spawn`, `waitpid`,
 `kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Three decoding helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name) and `ipc_handle` (the opaque inbox
@@ -348,7 +371,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=39` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=40` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

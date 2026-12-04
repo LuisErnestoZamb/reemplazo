@@ -80,7 +80,12 @@ pub fn release_owner() {
 /// ownership. A spawned child does not inherit its parent's token; if it
 /// claimed an unowned console, termination makes that console claimable again.
 pub fn release_pid(pid: u32) {
-    let _ = OWNER.compare_exchange(pid, NO_OWNER, Ordering::Relaxed, Ordering::Relaxed);
+    if OWNER
+        .compare_exchange(pid, NO_OWNER, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        super::gfx_event::release_pid(pid);
+    }
 }
 
 /// Current owner, if one has been published or has claimed by first use.
@@ -96,7 +101,7 @@ pub fn owner() -> Option<u32> {
 /// Hito 1's `enter_user` leaves `current_pid` at the idle PID0, so this is
 /// the bridge that makes the proof self-contained; a real multi-process
 /// tree should publish ownership from the PCB instead.
-fn claim_or_check() -> i64 {
+pub(in crate::userland) fn claim_or_check() -> i64 {
     let me = super::sched::current_pid();
     match OWNER.load(Ordering::Relaxed) {
         NO_OWNER => {
