@@ -1,6 +1,6 @@
 # Current state — the ledger
 
-**Snapshot:** 2026-12-03, branch `main`, HEAD `25a5c22`.
+**Snapshot:** 2026-12-03, branch `main`, HEAD `55c814e`.
 Keep this file short. It is the first thing an agent reads and the last thing
 it should have to re-derive.
 
@@ -17,7 +17,7 @@ it should have to re-derive.
 |---|---|---|
 | **D1 — the cap raise** | Kimi K3.1 Pro | raising four `mmpolicy` constants: `MAX_LIVE_PAGES` / `MAX_PAGES_PER_MAPPING` from the measured `std`-linked ELF (the **extents**, never the hash), and `MAX_LIVE_VMAS` / `MAX_WINDOW_SPAN` from an explicit **demand model** (D4's shape is one `mmap` per allocation with **no address reuse**, so the 16-VMA cap and the never-moving 1 MiB high-water window are the two bounds that make a `std` program abort). **Scope expanded** by the operator: `user/stdhello` (its hard-coded `MAX_MAPPING_BYTES` probe must **derive** from `mmpolicy` instead) and `kernel/src/userland/mm.rs` (the **cumulative** `MAX_TABLE_FRAMES_PER_PROCESS = 4` inventory, whose justification is explicitly tied to the **1 MiB** window, must move with the 4 MiB window and become **host-testable** in `mmpolicy`). The operator's finding: the table-frame array is **cumulative** (`table_count` never decreases; `reset_live` preserves it), and `map_surface` shares the same inventory — so the true worst case is **5–6**, not the 4 the agent first claimed. The agent's measurement: the `std`-linked ELF is **46 232 bytes**, **5 + 1 + 2 = 8** page-rounded `PT_LOAD` pages, **span 8** (the older fixture's span 7 shared a page), loader charge **12** pages. |
 | **B4 — the pixel proof** | Kimi K3.1 Pro | the `desktoptest` PPM assertions: the desktop app's final phase creates a 200×150 surface, fills it yellow, marks the top-left magenta and the bottom-right green, creates the window at (660, 420) and presents it; the harness gains an HMP `screendump`, a `wait_window_pixels` step, a **loud** framebuffer-size gate (≥ 864×596) and the five assertions — one of which is **negative**. Packet: `19-ual5-b4-pixel-assertions.md`. |
-| **★ the GPUI-shaped ring-3 API** | MiniMax-M3.1-Flash | the roadmap critical-path audit found that the user's headline GUI deliverable has **no roadmap row at all**. The execution packet is written (`31-ual10-gpui-shaped-api.md`, 1127 lines); the **UAL-10 roadmap row** is still owed. Must settle: the API shape (App/Window/Context/Element/Entity/Bounds/Color); where the 8×8 PSF font lives (prefer embedding it in the ring-3 crate, with its byte size); immediate-mode vs retained (the compositor is retained; `present` pushes a whole frame); how the text-mode desktop app migrates; the event loop (UAL-6 owns 40/41; a polled `key_read` loop is acceptable for a first slice); the `std` dependency (prefer the shape unblocked today); and the crate's location/build (a new standalone workspace, e.g. `user/gpui/`, plus the host-side compile gate). |
+| **★ the GPUI-shaped ring-3 API** | MiniMax-M3.1-Flash | the roadmap critical-path audit found that the user's headline GUI deliverable had **no roadmap row at all**. The execution packet is **written and committed** (`31-ual10-gpui-shaped-api.md`, 1304 lines; `55c814e`), together with the **UAL-10 roadmap row** and **D-17** (the packet's ten open choices, all taken as recommended). The packet settles the seven questions: the API shape (GPUI's *documented* surface, "shaped after, not compatible"), the font (a **1024-byte static** transcribed verbatim from `font8x8`, host-guarded), retained state with an immediate paint pass, a staged desktop migration, a polled `key_read()` until UAL-6, **no `std`** (one dependency: `userlib`), and a new standalone crate `user/gpui/`. **No new syscall.** G1 (the library + host unit tests + the `xtask` font guard) is **unblocked today** and needs no lane. The packet is **under cross-review** by GLM-5.3-Flash before G1 starts — five slices will be built from it. |
 
 **Kimi concurrency: two agents active** (D1 and B4) — the cap.
 
@@ -29,7 +29,9 @@ the others' file scopes):
    closed). **Blocked on D1 landing** — the packet's STOP item 1 says "do not
    pick numbers".
 2. **G1** — the GPUI-shaped ring-3 API (packet
-   `31-ual10-gpui-shaped-api.md`, still being written).
+   `31-ual10-gpui-shaped-api.md`, committed `55c814e`; G1 itself is the
+   library + host unit tests + the `xtask` font guard, **unblocked today**
+   and needing no lane). **Start it after the packet's cross-review lands.**
 3. **H2** — the host gate (packet `33-ual5-host-gate-ring3-builds.md`).
 4. **B2d** — B2c's three F3 follow-ups (packet
    `34-ual5-b2c-f3-followups.md`): the `wm` panel handoff, the
@@ -45,6 +47,7 @@ reviewed it. These are open:
 |---|---|---|---|
 | `1997372` | Kimi K3.1 Pro | GLM-5.3-Flash | B2b's deferred F3s: is the plain lane's forbidden-output check fail-closed and correctly wired at **every** `boot_assert` call site; does the new `AlreadyInstalled` serial line cause a false positive; does the new host test really pin the install's order and every outcome arm (non-vacuity proof); does `kernel/src/main.rs`'s new `AlreadyInstalled` assertion hold (a successful `wm` proof really leaves the compositor installed — otherwise the `wm` lane would **halt**)? |
 | `9fff4e2` | Kimi K3.1 Pro | MiniMax-M3.1-Flash | B2's residual-F2 pin: are the three new `mmpolicy` assertions non-vacuous and correctly ordered (the signature is `checked_surface_info(width, height, bytes, pages, …)` — a mis-ordered call that still returns `Invalid` would be vacuous); is the arithmetic in the comments right; do the author's three named mutations each turn the suite red, and is there a **survivor** he did not name? |
+| the **GPUI packet** (`31-…`, `55c814e`) | MiniMax-M3.1-Flash | GLM-5.3-Flash | the packet before **G1** starts — five slices will be built from it. Attack: does the API fit the substrate (no syscall, no allocation, no `String`/`Vec`/`Box`, no second writable `PT_LOAD`, no `.bss`)?; the 1024-byte font transcribed verbatim from `font8x8`, and does it match what the **kernel's** text mirror draws?; does `#![cfg_attr(not(test), no_std)]` + `userlib` really give host tests *and* a clean cross-target build?; is `poll_event`'s signature genuinely UAL-6-compatible (key, mouse, resize, close)?; are G1–G5's gates **non-vacuous**, and are G3's four PPM assertions independent?; is `smoke-user` 36 → 37 really insert-only?; does the packet forbid reintroducing B3's dead `< 100 ms` guard?; re-derive **15+ citations**; and any **disagreement** with D-17's ten choices. |
 
 **D4's packet** was cross-reviewed twice by GLM-5.3-Flash: round 1
 PASS-WITH-FIXES (two F2, six F3 — all fixed), round 2 PASS-WITH-FIXES with
@@ -141,10 +144,10 @@ Briefs 18, 19 and 90 carry it.
 ## Next moves, in order
 
 1. Collect **D1** and **B4**; run the operator's lane matrix again.
-2. Cross-review **D1**, **B4**, `1997372` and `9fff4e2`.
+2. Cross-review **D1**, **B4**, `1997372`, `9fff4e2` and the **GPUI packet**.
 3. Launch **D4** (the mapping-backed `GlobalAlloc`, packet
    `28-std-d4-mapping-allocator.md`) — the `std` runtime's next blocker.
-4. Land the **UAL-10 roadmap row** and launch **G1** (the GPUI-shaped API).
+4. Launch **G1** (the GPUI-shaped API) once its packet's review lands.
 5. Launch **H2** (the host gate) and **B2d** (B2c's F3 follow-ups).
 6. Then **D5** + UAL-7 merged, then **UAL-6** (numbers 40/41 per D-15), then
    D6/UAL-8.
@@ -159,6 +162,13 @@ One line each. The **detail** is in the commit messages and in
 
 | Commit | What it is | Author / reviewer |
 |---|---|---|
+| `55c814e` | docs: land the GPUI-shaped ring-3 API packet (UAL-10) and take its ten choices (D-17) | operator |
+| `d0ee27d` | docs: record the Kimi queue and the next-move order in the ledger | operator |
+| `8de4c9d` | docs: open the B2c F3 follow-up packet (panel handoff, scale drift, refusal spam) | operator |
+| `159fe7b` | docs: add the G (UAL-10) and H2 stages to the brief stage map | operator |
+| `82b7784` | docs: sharpen the H2 packet's file scope against B4's two `xtask` files | operator |
+| `dc405d8` | docs: record B3's F1 fix as verified (GLM-5.3-Flash, PASS) | operator |
+| `3c936a5` | docs: make the ledger carry only open work, and rule compaction accordingly | operator |
 | `25a5c22` | docs: correct the verification matrix's marker count and record the H2 hole | operator |
 | `bfde2d0` | docs: apply the D4 packet's round-2 review and open the H2 host-gate packet | operator |
 | `8ea2572` | docs: record the F1 fix, the B2b F3s landing and the routing exception (D-16) | operator |
