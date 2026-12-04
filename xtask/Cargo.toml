@@ -36,3 +36,10 @@ gptwire = { path = "../gptwire" }
 git-pktline = { path = "../git-pktline" }
 git-pack = { path = "../git-pack" }
 git-store = { path = "../git-store" }
+
+[dev-dependencies]
+# G1's font guard compares the embedded 1024 bytes directly against both
+# font8x8 tables. font8x8 is already locked through the kernel; user-gpui is a
+# path-only ring-3 library whose sole dependency is userlib.
+font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
+user-gpui = { path = "../user/gpui" }
