@@ -68,6 +68,7 @@ pub const NR_GFX_WINDOW_DESTROY: u64 = 39;
 // UAL-6 — exclusive ring-3 keyboard/mouse events (mirrors
 // kernel/src/userland/gfx_event.rs).
 pub const NR_GFX_EVENT_READ: u64 = 40;
+pub const NR_GFX_WAIT_EVENT: u64 = 41;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -564,6 +565,21 @@ pub fn gfx_event_read(buf: &mut [u8]) -> i64 {
 #[inline]
 pub fn gfx_event_read_raw(buf: *mut u8, len: usize) -> i64 {
     arch::syscall2(NR_GFX_EVENT_READ, buf as u64, len as u64)
+}
+
+/// Wait up to `timeout_ms` for one 16-byte event record. Returns 16, `0` on
+/// timeout, or a negative errno. Zero means poll once without waiting; values
+/// above 60,000 ms are `EINVAL`. The kernel halts between 10 ms PIT polls.
+#[inline]
+pub fn gfx_wait_event(buf: &mut [u8], timeout_ms: u64) -> i64 {
+    gfx_wait_event_raw(buf.as_mut_ptr(), buf.len(), timeout_ms)
+}
+
+/// Raw-address form of [`gfx_wait_event`], with the same no-invalid-slice
+/// guarantee as [`gfx_event_read_raw`].
+#[inline]
+pub fn gfx_wait_event_raw(buf: *mut u8, len: usize, timeout_ms: u64) -> i64 {
+    arch::syscall3(NR_GFX_WAIT_EVENT, buf as u64, len as u64, timeout_ms)
 }
 
 // --- Hito 6: processes and IPC (kernel spawn.rs / ipc.rs) -----------------
