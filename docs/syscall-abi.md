@@ -116,7 +116,7 @@ numbers. "Failure" lists the errno values the handler can actually return.
 | 33 | `gfx_surface_create` | `width: u64, height: u64` | opaque surface handle | `-1` `EINVAL`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 34 | `gfx_surface_map` | `handle: i64` | page-aligned user VA of the first pixel | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 35 | `gfx_surface_read` | `handle: i64, offset: u64, buf: *mut u8, len: u64` | bytes copied | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 36 | `gfx_surface_unmap` | `handle: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
+| 36 | `gfx_surface_unmap` | `handle: i64` | `0` (mapped or never mapped) | `-1` `EINVAL`, `-13` `EPERM` |
 | 37 | `gfx_window_create` | `surface: i64, x: i32, y: i32, title: *const u8, title_len: u64` | opaque window id | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM`, `-38` `ENOSYS` |
 | 38 | `gfx_window_present` | `window: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM`, `-38` `ENOSYS` |
 | 39 | `gfx_window_destroy` | `window: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM`, `-38` `ENOSYS` |
@@ -208,9 +208,12 @@ the table above records.
   frames through the 4 GiB supervisor identity map, so no user VA is retained by
   the kernel and the same mechanism can run under a foreign CR3. Its fourth
   argument (`len`) is in **r10**, like every other fourth syscall argument.
-  `gfx_surface_unmap` clears the PTEs and VMA before retiring the handle and
-  freeing the frames exactly once; a second unmap or any stale-handle use is
-  `EINVAL`. Process teardown likewise clears surface PTEs without freeing their
+  `gfx_surface_unmap` releases a live owned surface whether or not it was
+  mapped. For a mapped surface it clears the PTEs and VMA before retiring the
+  handle and freeing the frames exactly once; a never-mapped surface has no
+  PTEs or VMA to clear and is retired directly. In either case a second unmap
+  or any later stale-handle use is `EINVAL`, while a live foreign handle is
+  `EPERM`. Process teardown likewise clears surface PTEs without freeing their
   frames, and the registry lazily prunes the dead owner's frames on the next
   surface or window call (`kernel/src/userland/gfx_surface.rs`,
   `kernel/src/userland/mm.rs`).

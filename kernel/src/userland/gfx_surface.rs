@@ -33,7 +33,8 @@ pub const NR_GFX_SURFACE_CREATE: u64 = 33;
 pub const NR_GFX_SURFACE_MAP: u64 = 34;
 /// `gfx_surface_read(handle: i64, offset: u64, buf: *mut u8, len: u64)` (35).
 pub const NR_GFX_SURFACE_READ: u64 = 35;
-/// `gfx_surface_unmap(handle: i64) -> 0` (36).
+/// `gfx_surface_unmap(handle: i64) -> 0` (36): release a live owned surface
+/// whether or not it was mapped; a stale handle remains `EINVAL`.
 pub const NR_GFX_SURFACE_UNMAP: u64 = 36;
 
 const MAX_WIDTH: u64 = 1280;
@@ -532,6 +533,10 @@ fn sys_read(handle: i64, offset: u64, buf: u64, len: u64) -> i64 {
     })
 }
 
+/// Release a live owned surface whether or not it was mapped. The mapped path
+/// clears its PTEs and VMA before retiring the handle and freeing the frames;
+/// the never-mapped path has no PTEs to clear. Both paths retire exactly once,
+/// so a stale handle still fails in `find` with `EINVAL`.
 fn sys_unmap(handle: i64) -> i64 {
     let irq = IrqGuard::new();
     irq.with_state(|state| {
@@ -546,7 +551,11 @@ fn sys_unmap(handle: i64) -> i64 {
         };
         let entry = &mut state.entries[index];
         if !entry.mapped {
-            return EINVAL;
+            // A surface that was created but never mapped holds a registry slot,
+            // its frames and the page budgets, and no other operation can release
+            // it. Retire it here so the owner has exactly one release path.
+            retire(entry);
+            return 0;
         }
         // mm clears and invalidates every captured PTE before this registry
         // free. On any refusal it changes nothing, so the handle remains live.
