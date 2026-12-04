@@ -647,9 +647,18 @@ compile).
 
 **The invariant the mount must satisfy** (stated, then proved): in the real
 tree **and** in **every** host harness, `super::super::reemplazo` resolves to
-the **same** seam module. The seam's definition must live **outside** the
-mounted namespace, or the PAL's `extern` declaration collides with the
-harness's own definition (`E0428`).
+the **same** seam module. Two rules, and they are **not** the same rule.
+**The seam is never `include!`d** into the harness's crate-root scope — a
+same-scope `include!` of the PAL's `unsafe extern "C" { fn
+reemplazo_harness_syscall }` is the **`E0428`** case; `#[path]` module
+mounting is **not** that case (the D4 alloc harness already mounts the PAL
+in a submodule and keeps its own definition at the crate root, so there is
+no `E0428` today). And because every backend reaches the seam through
+`super::super::reemplazo`, **every backend must be mounted at depth ≥ 2** —
+a backend mounted at the **crate root** is **`E0433`** (*"this `super` would
+go above the crate root"*). The seam's `reemplazo_syscall` is **`pub(crate)
+unsafe fn`**: a *private* one is **`E0603`** — the failure D-23 exists to
+remove — so every backend can name the one seam.
 
 **Why it matters:** a patched `std` accumulates backends, and a seam that
 lives inside one of them is a seam the next backend cannot reach. One
@@ -1053,3 +1062,53 @@ is untouched. The only thing that changed is **which** different model.
   packet rewrite) is reviewed by **Kimi**.
 - `AGENTS.md`'s *Model routing and review policy* section is rewritten to
   match, so the durable instructions and this ledger agree.
+
+## D-31 — the review fallback chain includes **GLM**; the author is never the reviewer
+
+**Decided by the operator on 2026-12-04**, at the user's direction ("if the
+Kimi fails, use GLM"), extending **D-30**.
+
+### The chains
+
+| Role | Order |
+|---|---|
+| **Code author** | **GLM-5.3-Flash -> Laguna XS 2.1** (unchanged by D-30) |
+| **Cross-review** | **Kimi K3.1 Pro -> GLM-5.3-Flash -> MiniMax-M3.1-Flash -> Laguna XS 2.1** |
+
+**The invariant that does not move:** a model **never** reviews its own work
+(D-13). So when a **GLM-authored** slice's Kimi review fails, **GLM is
+ineligible** and the review falls through to **MiniMax-M3.1-Flash**; GLM may
+review a slice authored by Kimi, MiniMax or Laguna — and that is exactly the
+case for the **install-lane fix slice**, whose two commits were authored by
+**Kimi K3.1 Pro** (`3bdb765`) and **MiniMax-M3.1-Flash** (`4a1e653`), so its
+reviewer may be **GLM** or Laguna but not Kimi and not MiniMax.
+
+**Why.** Kimi's provider is saturated, so a review that waits for Kimi can
+stall a slice for minutes with nothing to show. GLM is healthy and is now the
+**code** author, so it is also the most productive **review** fallback for
+slices it did not write.
+
+**What it binds.** The **author** and the **reviewer** of every slice are
+recorded in the milestone report; a failed attempt is still **retried, never
+silently replaced**; and the chain step that actually ran is the one recorded.
+
+**The reporting rule (operator, same turn).** Whenever an agent fails with a
+provider error — HTTP **429 "Too Many Requests"**, **"Service temporarily
+overloaded"**, a router **`max_wait_ms`** stall, or an **"OpenAI Chat stream
+ended without finish_reason"** — the operator must **say which model failed**,
+by name and with its exact ID, in the same turn the failure is observed. A
+silent retry hides the only signal that tells the operator whether to keep
+waiting, to switch models, or to reduce concurrency. The failure, the model,
+and the fallback actually taken are all recorded in the milestone report.
+
+**The failures observed on 2026-12-04, by model:**
+
+| Model | ID | Failure |
+|---|---|---|
+| **Kimi K3.1 Pro** | `nvidia/moonshotai/kimi-k3.1-pro` | HTTP **429 "Too Many Requests"** (the G1 resume), **"Service temporarily overloaded"** (the UAL-6 slice ×2, the D1b F1 fix), a router **`max_wait_ms`** stall |
+| **GLM-5.3-Flash** | `nvidia/z-ai/glm-5.3-flash` | **"OpenAI Chat stream ended without finish_reason"** (the D6 + UAL-8 packet — the **first** attempt) |
+| **MiniMax-M3.1-Flash** | `nvidia/minimaxai/minimax-m3.1-flash` | **"OpenAI Chat stream ended without finish_reason"** (the H2 review-fix packet — the first attempt; and the install-lane review — the first attempt) |
+
+All three were **retried on the same model** (the rule), and the two
+MiniMax/GLM retries are in flight. Kimi recovered and is serving the **UAL-6
+fixes review** and the **G1 review** now.
