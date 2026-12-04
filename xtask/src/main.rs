@@ -2525,6 +2525,81 @@ fn read_monitor_reply(stream: &mut TcpStream, deadline: Instant) -> MonitorReply
     MonitorReply::TimedOut
 }
 
+/// Remove ANSI CSI sequences — QEMU's readline decorates its HMP echo with
+/// them (`\x1b[K` erase-to-end, `\x1b[D` cursor-left, one burst per typed
+/// character). Anything that is not `ESC [` … final byte is left in place, so
+/// an unknown escape shape still fails the echo check below instead of being
+/// silently swallowed.
+fn strip_ansi_csi(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut plain = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == 0x1b && bytes.get(at + 1) == Some(&b'[') {
+            at += 2;
+            while at < bytes.len() && !(0x40..=0x7e).contains(&bytes[at]) {
+                at += 1;
+            }
+            at += 1; // the sequence's final byte
+        } else {
+            plain.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&plain).into_owned()
+}
+
+/// Is `echo` the echo of `command`? QEMU's HMP readline answers every typed
+/// character by redrawing the whole line, so the ANSI-stripped echo of
+/// `sendkey a` is the chain `s` + `se` + … + `sendkey a` — increasing
+/// prefixes of the command, each one character longer — and it may stop
+/// short of the full command when the final redraw races past the reply
+/// window. A monitor may also not echo at all (empty). Every redraw step
+/// must add exactly one character: a chain that jumps or diverges is an echo
+/// shape we do not recognize and fails closed.
+fn is_monitor_echo(echo: &str, command: &str) -> bool {
+    if echo.is_empty() {
+        return true; // a monitor that does not echo
+    }
+    let command = command.as_bytes();
+    let echo = echo.as_bytes();
+    let mut at = 0;
+    for len in 1..=command.len() {
+        if !echo[at..].starts_with(&command[..len]) {
+            return false;
+        }
+        at += len;
+        if at == echo.len() {
+            return true; // a truncated chain stops at a redraw boundary
+        }
+    }
+    false // longer than the complete chain: not this command's echo
+}
+
+/// Classify the bytes a monitor sent between our command and its next
+/// [`MONITOR_PROMPT`]. `Ok(())` — the reply is only the command's echo (QEMU
+/// accepted it; the guest's own `USER_EVENT` marker, not this reply, remains
+/// the authoritative success signal — this read only makes failures fast).
+/// `Err` — the reply carries QEMU's rejection text (returned ANSI-stripped),
+/// or its echo is neither empty nor the command's redraw chain (fail closed).
+fn monitor_reply_verdict(reply: &str, command: &str) -> Result<(), String> {
+    let plain = strip_ansi_csi(reply);
+    let mut lines = plain.lines();
+    let echo = lines.next().unwrap_or("");
+    let output: Vec<&str> = lines
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if !output.is_empty() {
+        return Err(output.join(" | "));
+    }
+    if is_monitor_echo(echo, command) {
+        Ok(())
+    } else {
+        Err(format!("unrecognized echo {echo:?}"))
+    }
+}
+
 /// Type `sendkey {key}` into QEMU's HMP monitor at `addr` and read its reply
 /// (see [`read_monitor_reply`]). Silent on success; a rejection — or a monitor
 /// that never answers — is a loud, named failure that stops the lane.
@@ -2568,14 +2643,12 @@ fn send_key_via_monitor(addr: (&str, u16), label: &str, key: &str, deadline: Ins
     }
     match read_monitor_reply(&mut stream, deadline) {
         MonitorReply::Prompt(reply) => {
-            // HMP over a raw socket echoes the command line back; strip it so
-            // only the command's own output decides acceptance.
-            let output = reply.replace(command.as_str(), "");
-            if !output.trim().is_empty() {
-                eprintln!(
-                    "{label}: QEMU monitor rejected {command}: {}",
-                    output.trim()
-                );
+            // The echo is ANSI-decorated and fragmented — QEMU redraws the
+            // whole line after every character, so a plain `replace` never
+            // matches the raw bytes; classify the reply structurally instead
+            // (see `monitor_reply_verdict`).
+            if let Err(reason) = monitor_reply_verdict(&reply, &command) {
+                eprintln!("{label}: QEMU monitor rejected {command}: {reason}");
                 return false;
             }
         }
@@ -3049,19 +3122,106 @@ mod tests {
     /// rejected `sendkey` is diagnosed immediately instead of failing the lane
     /// seconds later as a timeout with no cause. The fake monitor answers
     /// exactly like QEMU's HMP: banner + prompt on connect, then the command's
-    /// own output (nothing when accepted) and the next prompt.
+    /// echo and the next prompt — plus the command's own output when rejected.
+    ///
+    /// The fixtures are the operator-measured QEMU 10.0.13 HMP bytes. The
+    /// readline echoes every keystroke by **redrawing the whole line** — for
+    /// `sendkey a` the ANSI-stripped echo is `s` + `se` + … + `sendkey a`
+    /// (increasing prefixes of the command concatenated), with a `\x1b[K`
+    /// erase and one `\x1b[D` cursor-return per redrawn character between
+    /// redraws — so the command's bytes never appear contiguously except in
+    /// the final redraw, and the final redraw can arrive after the reply
+    /// window (the chain stays truncated). A rejection adds its error on its
+    /// own line **after** the echo. A reply whose echo is neither empty nor a
+    /// prefix chain, or anything beyond the echo, must fail loudly.
     #[test]
     fn marker_action_reads_the_monitor_reply_and_reports_a_rejection() {
+        // QEMU's measured per-redraw decoration: the whole line redrawn, then
+        // `\x1b[K`, then one `\x1b[D` per redrawn character (cursor back to
+        // column 1), then a final `\x1b[K` + CRLF before the prompt/output.
+        fn hmp_echo(redraws: &[&str]) -> Vec<u8> {
+            let mut raw = Vec::new();
+            for redraw in redraws {
+                raw.extend_from_slice(redraw.as_bytes());
+                raw.extend_from_slice(b"\x1b[K");
+                for _ in 0..redraw.len() {
+                    raw.extend_from_slice(b"\x1b[D");
+                }
+            }
+            raw.extend_from_slice(b"\x1b[K\r\n");
+            raw
+        }
+        // `sendkey a`: the exact bytes the RED lane captured — the read window
+        // closed before the final redraw, so the chain stops at `sendkey`.
+        const LANE_SUCCESS_ECHO: &[u8] = b"s\x1b[K\x1b[Dse\x1b[K\x1b[D\x1b[Dsen\x1b[K\x1b[D\x1b[D\x1b[Dsend\x1b[K\x1b[D\x1b[D\x1b[D\x1b[Dsendk\x1b[K\x1b[D\x1b[D\x1b[D\x1b[D\x1b[Dsendke\x1b[K\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x1b[Dsendkey\x1b[K\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x1b[K";
+        // The same echo rendered completely: one whole-line redraw per typed
+        // character (the probe's success capture, ANSI-stripped, is exactly
+        // `ssesensendsendksendkesendkeysendkey sendkey a`).
+        let full_success_echo = hmp_echo(&[
+            "s",
+            "se",
+            "sen",
+            "send",
+            "sendk",
+            "sendke",
+            "sendkey",
+            "sendkey ",
+            "sendkey a",
+        ]);
+        // `sendkey bogus` rejected, as the probe captured it (ANSI-stripped:
+        // `ssesensendsendksendkesendkeysendkey sendkey bogus` — the redraws
+        // jump from the 8-char prefix straight to the whole line) followed by
+        // the error on its own line.
+        let full_rejection_echo = hmp_echo(&[
+            "s",
+            "se",
+            "sen",
+            "send",
+            "sendk",
+            "sendke",
+            "sendkey",
+            "sendkey ",
+            "sendkey bogus",
+        ]);
+        let mut rejection_reply = full_rejection_echo;
+        rejection_reply.extend_from_slice(b"invalid parameter: bogus\r\n");
+        // The fixtures strip to exactly the operator's measured bytes.
+        assert_eq!(
+            strip_ansi_csi(&String::from_utf8_lossy(&full_success_echo)).trim_end(),
+            "ssesensendsendksendkesendkeysendkey sendkey a"
+        );
+        assert_eq!(
+            strip_ansi_csi(&String::from_utf8_lossy(&rejection_reply)).trim_end(),
+            "ssesensendsendksendkesendkeysendkey sendkey bogus\r\ninvalid parameter: bogus"
+        );
+        assert_eq!(
+            strip_ansi_csi(&String::from_utf8_lossy(LANE_SUCCESS_ECHO)),
+            "ssesensendsendksendkesendkey"
+        );
+        let with_prompt = |mut body: Vec<u8>| -> Vec<u8> {
+            body.extend_from_slice(b"(qemu) ");
+            body
+        };
+        // Five sequential connections: the lane's truncated echo (accepted),
+        // the complete echo (accepted), a monitor that does not echo
+        // (accepted), the real rejection (rejected), and a reply that is
+        // neither echo nor known error shape (rejected — fail closed).
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "sendkey a",
+                with_prompt([LANE_SUCCESS_ECHO, b"\r\n".as_slice()].concat()),
+            ),
+            ("sendkey a", with_prompt(full_success_echo)),
+            ("sendkey a", with_prompt(b"\r\n".to_vec())),
+            ("sendkey bogus", with_prompt(rejection_reply)),
+            ("sendkey a", with_prompt(b"monitor says no\r\n".to_vec())),
+        ];
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
         let addr = listener.local_addr().expect("the listener's address");
         let ip = addr.ip().to_string();
         let port = addr.port();
         let server = std::thread::spawn(move || {
-            // Two sequential connections: one accepted sendkey, one rejected.
-            for (command, rejection) in [
-                ("sendkey a", ""),
-                ("sendkey bogus", "unknown key name 'bogus'"),
-            ] {
+            for (command, reply) in cases {
                 let (mut stream, _) = listener.accept().expect("the action connects");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
@@ -3081,12 +3241,22 @@ mod tests {
                     command,
                     "the action must send the exact sendkey line"
                 );
-                stream
-                    .write_all(format!("{rejection}\n(qemu) ").as_bytes())
-                    .expect("write the reply");
+                stream.write_all(&reply).expect("write the reply");
             }
         });
         let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(send_key_via_monitor(
+            (ip.as_str(), port),
+            "test",
+            "a",
+            deadline
+        ));
+        assert!(send_key_via_monitor(
+            (ip.as_str(), port),
+            "test",
+            "a",
+            deadline
+        ));
         assert!(send_key_via_monitor(
             (ip.as_str(), port),
             "test",
@@ -3097,6 +3267,12 @@ mod tests {
             (ip.as_str(), port),
             "test",
             "bogus",
+            deadline
+        ));
+        assert!(!send_key_via_monitor(
+            (ip.as_str(), port),
+            "test",
+            "a",
             deadline
         ));
         server.join().expect("the fake monitor thread");
