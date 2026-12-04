@@ -63,6 +63,28 @@ roadmap/ledger updates.
    bound, not `mmpolicy`'s, is the binding one, and the plan's §6.3 point 1
    (`docs/std-port-plan.md:461-465` at HEAD `f117668`; `:470-474` in the
    working tree) is unmet. Report it.
+
+   **The operator's derivation — check this in one step, it should hold.**
+   Those two constants live in `memory::UserPageTable` and are filled by
+   `map_user_page` (`kernel/src/memory.rs:554`), whose **only** callers are
+   the **loader** — the ELF's page-rounded `PT_LOAD` extents
+   (`kernel/src/userland/load.rs:105`) and the 4-page user stack
+   (`:135`). The `sys_mmap` path that D4's allocator actually uses maps
+   through `prepare_current_leaf` + `write_entry_phys`
+   (`kernel/src/userland/mm.rs:941-959`) and therefore **bypasses
+   `memory::map_user_page` and `record_page` entirely** — the loader's
+   `PCB.frames` never records an `mmap` frame. So the kernel's inventories
+   bound **only** the loader's charge: the measured `std`-linked ELF's **8**
+   `PT_LOAD` pages plus the **4** stack pages = **12** pages against
+   `MAX_USER_PAGES = 128`, and about **7** table frames against
+   `MAX_USER_TABLES = 64` (root + PDPT + PD + PT for the ELF, plus a second
+   PDPT/PD/PT for the stack — `USER_BASE` and `USER_END` differ by 1 GiB, so
+   they land in **different PDPT entries**: PDPT index 0 vs 1). Both are far
+   below their caps, so after D1 the **binding** bound is `mmpolicy`'s, and
+   item 7 does **not** fire. **Confirm it in the tree** (a grep for
+   `map_user_page(` is enough — it must show exactly the two `load.rs` call
+   sites) and say so in your report; if it does **not** hold, item 7 fires
+   and you must stop and report.
 8. **The `std` build's diagnostic count goes up** after the patch. A new
    diagnostic is not D4's to fix; record it verbatim and report it.
 9. **The `std`-linked binary turns out to be runnable in ring 3 and the
