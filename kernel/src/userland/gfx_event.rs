@@ -18,8 +18,11 @@ use super::userptr;
 
 /// `gfx_event_read(buf: *mut u8, len: u64) -> i64` (40).
 pub const NR_GFX_EVENT_READ: u64 = 40;
+/// `gfx_wait_event(buf: *mut u8, len: u64, timeout_ms: u64) -> i64` (41).
+pub const NR_GFX_WAIT_EVENT: u64 = 41;
 
 const EVENT_RECORD_LEN: usize = 16;
+const MAX_WAIT_MS: u64 = 60_000;
 const INPUT_POLLS_PER_PASS: usize = 16;
 const EVENT_KEY: u8 = 1;
 const EVENT_MOUSE: u8 = 2;
@@ -231,11 +234,35 @@ fn sys_event_read(buf: u64, len: u64) -> i64 {
     }
 }
 
+fn sys_wait_event(buf: u64, len: u64, timeout_ms: u64) -> i64 {
+    if let Err(errno) = validate_request(buf, len) {
+        return errno;
+    }
+    if timeout_ms > MAX_WAIT_MS {
+        return EINVAL;
+    }
+    let deadline = crate::clock::now_ms().saturating_add(timeout_ms);
+    loop {
+        if let Some(record) = next_record() {
+            return copy_record(buf, &record);
+        }
+        if crate::clock::now_ms() >= deadline {
+            return 0;
+        }
+        // SAFETY: this is the int 0x80 path with IF=0 after the PIT/PIC/IDT
+        // were armed. next_record's IRQ guard and mutable state borrow have
+        // both been dropped, no scheduler borrow is live, and IRQ0 cannot
+        // preempt this ring-0 frame. idle_syscall restores IF=0 on return.
+        unsafe { crate::power::idle_syscall() };
+    }
+}
+
 /// Dispatch one ring-3 event syscall. `None` preserves the final ENOSYS
 /// fallthrough for every number this service does not own.
 pub fn dispatch_gfx_event(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_GFX_EVENT_READ => sys_event_read(args[0], args[1]),
+        NR_GFX_WAIT_EVENT => sys_wait_event(args[0], args[1], args[2]),
         _ => return None,
     };
     Some(ret)
