@@ -30,13 +30,29 @@ reviewed it. These are open:
 |---|---|---|---|
 | `1997372` | Kimi K3.1 Pro | GLM-5.3-Flash | B2b's deferred F3s: is the plain lane's forbidden-output check fail-closed and correctly wired at **every** `boot_assert` call site; does the new `AlreadyInstalled` serial line cause a false positive; does the new host test really pin the install's order and every outcome arm (non-vacuity proof); does `kernel/src/main.rs`'s new `AlreadyInstalled` assertion hold (a successful `wm` proof really leaves the compositor installed — otherwise the `wm` lane would **halt**)? |
 | `9fff4e2` | Kimi K3.1 Pro | MiniMax-M3.1-Flash | B2's residual-F2 pin: are the three new `mmpolicy` assertions non-vacuous and correctly ordered (the signature is `checked_surface_info(width, height, bytes, pages, …)` — a mis-ordered call that still returns `Invalid` would be vacuous); is the arithmetic in the comments right; do the author's three named mutations each turn the suite red, and is there a **survivor** he did not name? |
-| `1a11e59` | operator (MiniMax-M3.1-Flash) | MiniMax-M3.1-Flash | B3's F1 fix: is the "always 0" claim complete (any path that could deliver an IRQ0 between the two readings?); did the removal lose a **second, live** clause; is the lane timeout really the hang guard; was a cheaper already-existing guard available; is the routing exception (D-16) honestly recorded? |
 
 **D4's packet** was cross-reviewed twice by GLM-5.3-Flash: round 1
 PASS-WITH-FIXES (two F2, six F3 — all fixed), round 2 PASS-WITH-FIXES with
 **both** original F2 closed and **one** new F2 (§5.4's mandated `rustc --test`
 line needed `--check-cfg=cfg(test)`) plus two F3 — **all three applied** in
 `bfde2d0`. The packet is ready to execute once **D1 lands**.
+
+**B3's F1 fix (`1a11e59`) is verified** (GLM-5.3-Flash, PASS — 0 F1, 0 F2,
+4 F3). The reviewer independently re-derived the whole chain and confirmed the
+operator's finding: `time()` is PIT-tick-derived, the tick counter's **only**
+advancer is the IRQ0 arm, and **IF is never 1 in the measurement span** — the
+user frame's `rflags = 0x2`, `USER_INTERRUPT_GATE = 0xEE` is an interrupt gate
+(so the CPU clears IF), **no code anywhere writes `frame.rflags`**, every
+`IrqGuard` restores the entry IF, and the only ring-0 `sti` on a syscall path
+is `idle_syscall`, reachable only from `sys_yield` — which the present never
+calls. The old guard was load-bearing for nothing (it could neither fail on a
+hang nor false-fail), and every other assertion in the ten-step proof
+survived. The lane's `wait_for_markers` really does enforce the timeout, so a
+hung present fails the lane. The four F3 are prose/environment only: "36
+markers" is the boot-phase target while the vector holds 37 entries; brief 19
+calls the nine PPMs "committed" when they are git-ignored `target/` evidence;
+the comment could name `SMOKE_TIMEOUT`; and the shared live checkout's
+in-flight files can fail workspace-wide gates independently of any slice.
 
 ## Operator evidence (current tree)
 
@@ -110,7 +126,7 @@ Briefs 18, 19 and 90 carry it.
 ## Next moves, in order
 
 1. Collect **D1** and **B4**; run the operator's lane matrix again.
-2. Cross-review **D1**, **B4**, `1997372`, `9fff4e2`, `1a11e59`.
+2. Cross-review **D1**, **B4**, `1997372` and `9fff4e2`.
 3. Launch **D4** (the mapping-backed `GlobalAlloc`, packet
    `28-std-d4-mapping-allocator.md`).
 4. Land the **UAL-10 roadmap row** and launch **G1** (the GPUI-shaped API).
@@ -133,9 +149,9 @@ One line each. The **detail** is in the commit messages and in
 | `8ea2572` | docs: record the F1 fix, the B2b F3s landing and the routing exception (D-16) | operator |
 | `1997372` | test(gfx): pin the plain lane's ring-3 neutrality and install outcomes (B2b's deferred F3s) | Kimi — **review open** |
 | `b1d098b` | docs: record D-15, the D3b PASS verdict, B3's F1 and the D4 packet | operator |
-| `1a11e59` | fix(userland): remove the vacuous present-timeout guard (B3's F1) | operator (MiniMax) — **review open** |
+| `1a11e59` | fix(userland): remove the vacuous present-timeout guard (B3's F1) | operator (MiniMax) — GLM, **PASS** (0 F1, 0 F2, 4 F3) → **B3 verified** |
 | `f117668` | fix(std): make the ISA scanner fail closed on post-v1 input (D3b's F2-1) | Kimi — GLM, **PASS** → **D3b verified** |
-| `8cf4ae5` | feat(userland): the ring-3 window proof (UAL-5's B3 — `USER_WINDOW_OK`) | Kimi — MiniMax, **NOT VERIFIED (one F1)**; the F1 is closed by `1a11e59` |
+| `8cf4ae5` | feat(userland): the ring-3 window proof (UAL-5's B3 — `USER_WINDOW_OK`) | Kimi — MiniMax, **NOT VERIFIED (one F1)**; the F1 is closed by `1a11e59`, which is now **PASS** → **B3 verified** |
 | `80c5fde` | fix(gfx): split the panel between the text console and the compositor (B2b's F2-1) | Kimi — GLM, **PASS** → **B2c verified** |
 | `9fff4e2` | fix(mmpolicy): pin the surface-layout overflow and page-cap clauses (B2's residual F2) | Kimi — **review open** |
 | `7a5628d` | feat(std): the upstream `std` random backend (D3b — `sys/random/reemplazo`) | Kimi — GLM, PASS-WITH-FIXES; the one F2 closed by `f117668` |
