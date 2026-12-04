@@ -799,8 +799,9 @@ no syscall and does not implement that future work.
 contract. A zero-sized allocation returns null defensively. A negative or zero
 syscall result becomes null; upstream's infallible allocation path then turns
 it into `AllocError` and a non-unwinding abort. A failed `munmap`, a double
-release, or an invalid release layout calls `crate::process::abort()` directly
-without formatting, allocating, or unwinding through `GlobalAlloc`.
+release, a null release, or an invalid release layout calls
+`crate::process::abort()` directly without formatting, allocating, or unwinding
+through `GlobalAlloc`.
 
 `realloc` uses **R1**: map new, copy `min(old_size, new_size)`, then release the
 old mapping with its original layout. There is no in-place shrink. Allocation
@@ -839,8 +840,13 @@ the ELF dump, and all outputs are in `STD-BUILD-LOG.md`.
 
 ### Post-D1 accounting
 
-The constants are re-read from `mmpolicy/src/lib.rs` and
-`kernel/src/memory.rs` by the harness runner on every invocation. The measured
+The constants are re-read from `mmpolicy/src/lib.rs`,
+`kernel/src/memory.rs`, and `kernel/src/userland/syscall.rs` on every
+invocation. The runner also executes the dependency-free host-only
+`mmpolicy` binary `stdpal-caps`, which prints the compiled parent-frame cap and
+the inventory required by `max_table_frames_for_adjacent_spans`; the harness
+refuses to run if they differ. The generated PAL's `PAGE_SIZE`, `NR_MMAP`, and
+`NR_MUNMAP` declarations must exactly match these live-tree values. The measured
 `std` ELF still charges 8 `PT_LOAD` pages plus 4 stack pages; three loader
 VMAs plus the stack take 4 VMA slots. The fake also reserves the two possible
 surface VMAs, a conservative 6 reserved VMAs in total.
@@ -854,7 +860,7 @@ surface VMAs, a conservative 6 reserved VMAs in total.
 | Live VMAs | **38** | 6 reserved + acceptance-fixture anonymous peak 8 = **14** |
 | R1 grow probe (8000 → 16000 bytes) | same page/VMA bounds | peak 12 + 2 + 4 = **18 pages**, 6 + 2 = **8 VMAs** |
 | Cumulative anonymous window | **1024 pages = 4,194,304 bytes** (4 MiB) | acceptance fixture **12 pages = 49,152 bytes** |
-| Derived parent-table frames | **5** | derived from the adjacent 4 MiB anonymous/surface spans |
+| Parent-table-frame inventory | **11 required / 11 cap** | read from the compiled policy; the adjacent 4 MiB anonymous + 16 MiB surface spans require 11 |
 | Loader-owned kernel inventories | **128 pages / 64 table frames** | only the loader charges these: **12 pages** and conservatively about **7 table frames** |
 
 The acceptance fixture holds six one-page allocations while an 8000-byte
@@ -876,7 +882,10 @@ Freed VMA slots are reused, but freed addresses are never reused.
 `kernel/src/userland/load.rs` (the ELF extents and four-page stack). `sys_mmap`
 uses `prepare_current_leaf` + `write_entry_phys`, so anonymous D4 mappings do
 not enter `MAX_USER_PAGES`/`MAX_USER_TABLES`; those inventories bound only the
-loader charge above.
+loader charge above. The fake does **not** model the parent-table-frame charge
+or the overlap preflight; its `CAPS` line says `table_frame_charge=not_modelled`.
+The parent-frame bound itself is pinned by `mmpolicy`'s host tests and by the
+compiled cap-versus-required check above.
 
 ### One-command host proof
 
@@ -888,8 +897,9 @@ python3 alloc-harness/run.py
 
 The runner invokes `prepare-sysroot.sh`, mechanically re-reads the caps,
 compiles the exact generated PAL, runs 17 tests, restores the generated file,
-and requires all seven mandated mutations to fail. Its underlying compile
-command is:
+and requires all eight mutations to fail. It derives the compilation target
+from `rustc -vV` (`x86_64-apple-darwin` on the measured host). Its underlying
+compile command is:
 
 ```sh
 rustc --edition=2024 --test -D warnings \
@@ -905,10 +915,14 @@ The tests cover rounded length classes, every supported alignment and the
 over-page refusal, zeroed and zero-sized allocation, distinct/no-reused
 mappings, exact whole unmapping, R1 grow/shrink/copy/failure/zero-size behavior,
 per-mapping/live-page/VMA/window exhaustion, non-unwinding aborts, and the
-acceptance accounting. The mutation sweep removes the harness cfg, rounds down,
-drops the alignment check, uses exact-byte unmap, swallows `munmap` failure,
-returns a nonzero pointer for zero size, and returns a fresh pointer for
-zero-sized `realloc`. No mutation survives.
+acceptance accounting. The fatal cases distinguish over-cap kernel rejection,
+the `mapping_len == None` refusal, and the pre-syscall null-release refusal.
+The mutation sweep removes the harness cfg, rounds down, drops the alignment
+check, uses exact-byte unmap, swallows `munmap` failure, drops the null-release
+check, returns a nonzero pointer for zero size, and returns a fresh pointer for
+zero-sized `realloc`. No mutation survives. The null-check mutant is killed by
+a child that would otherwise receive a deliberately forced successful fake
+`munmap`, so the case cannot pass through the generic `EINVAL` path by accident.
 
 This remains a host-proved allocator plus a patched-`std` build/link proof. It
 is not ring-3 execution, real-hardware validation, or cross-model verification.
