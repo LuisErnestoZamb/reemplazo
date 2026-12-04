@@ -131,11 +131,21 @@ Briefs 18, 19 and 90 carry it.
   `cargo xtask check` compiles **none** of, so a ring-3 compile error surfaces
   only as a failed boot in the operator's lane. Packet: `33-ual5-host-gate-ring3-builds.md`.
 - **The kernel's own inventories** may bind before `mmpolicy`'s:
-  `kernel/src/memory.rs` has `MAX_USER_TABLES = 64` and `MAX_USER_PAGES = 128`
-  (the latter does **not** bind — `sys_mmap` bypasses
-  `memory::map_user_page`/`record_page`); `kernel/src/userland/mm.rs` has
-  `MAX_TABLE_FRAMES_PER_PROCESS = 4`, whose stated premise is the at-most-1-MiB
-  window — **D1 must move it**.
+  `kernel/src/memory.rs` has `MAX_USER_TABLES = 64` and `MAX_USER_PAGES = 128`.
+  **The operator has resolved this: they do not bind.** They are filled by
+  `memory::map_user_page`, whose only callers are the **loader**
+  (`kernel/src/userland/load.rs:105` for the ELF's page-rounded `PT_LOAD`
+  extents, `:135` for the 4-page stack), while `sys_mmap` — the path D4's
+  allocator uses — maps through `prepare_current_leaf` + `write_entry_phys`
+  and **bypasses `map_user_page`/`record_page` entirely**
+  (`kernel/src/userland/mm.rs:941-959`). The loader's charge is **8 + 4 =
+  12** pages against the 128 cap and about **7** table frames against the 64
+  cap (`USER_BASE` and `USER_END` differ by 1 GiB, so they land in
+  **different PDPT entries** — 0 vs 1). D4's STOP item 7 therefore does **not**
+  fire after D1; the derivation is recorded in the D4 packet.
+  `kernel/src/userland/mm.rs`'s `MAX_TABLE_FRAMES_PER_PROCESS = 4` **does**
+  bind, and its stated premise is the at-most-1-MiB window — **D1 must move
+  it** (it is inside D1's authorised scope).
 - **Stage C vs stage D duplicate syscall requests** — UAL-7 (clocks) duplicates
   D5 and UAL-8 (threads/TLS) duplicates D6. D-15 assigns them the **same**
   numbers, but the two briefs still read as separate stages.
