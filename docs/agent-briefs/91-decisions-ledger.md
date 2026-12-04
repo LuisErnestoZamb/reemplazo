@@ -819,3 +819,93 @@ the handle) and returns **0**, instead of returning `EINVAL`.
 **implementable**, and G1 may proceed. The amendment lands **before** G1, as
 its own commit, with a machine-checkable pin; the ABI doc's row 36 and its
 §7 prose must state the never-mapped case.
+
+## D-28 — the nested `user/gpui` workspace is excluded from the root, and two concurrent slices' shared files are split by the operator
+
+**Decided by the operator on 2026-12-04**, as the repair for two **STOPs**
+that fired together: the G1 author (Kimi) and the UAL-6 review-fix author
+(Kimi) both stopped with their work complete and uncommitted, because a
+concurrent slice had made the repository's **mandatory** check red.
+
+### 1. The root workspace excludes `user/gpui`
+
+**The fact.** `user/gpui` is a **standalone workspace root** — exactly like
+`user/net` and `user/desktop` — because the ring-3 crates build on their own
+`Cargo.lock` for the `x86_64-unknown-none` target. G1 needs `xtask` to
+dev-depend on it **by path** (the packet's §3.6 font guard compares the
+embedded 1024 bytes against the real `font8x8` crate). Cargo **refuses** a
+path dependency that points into a nested workspace root:
+
+```
+error: multiple workspace roots found in the same workspace:
+  …/user/gpui
+  …
+```
+
+**The decision.** The root `Cargo.toml` gains
+`exclude = ["user/gpui"]`. That is cargo's documented remedy, and the G1
+author verified it in a scratch manifest probe before the operator applied it
+(the probe exited 0). The nested workspace stays **standalone**; the root
+workspace simply stops claiming it. The root `Cargo.lock` then carries the
+`user-gpui` and `font8x8` entries for `xtask`'s dev-dependency — which is
+correct, because the **root** lockfile is what resolves a path dependency.
+
+**What it binds.** `user/gpui` is **never** a member of the root workspace;
+it stays a standalone workspace root, exactly like the other ring-3 crates.
+Its own `Cargo.lock` continues to exist for its standalone builds.
+
+### 2. The operator's deviation, recorded
+
+The one-line `Cargo.toml` change was applied by the **operator**, not by an
+author agent, because it blocked the **mandatory** check (`cargo xtask check`)
+for **every** agent, not just the one that needed it. It is the D-16 shape
+(the operator acts when the work is verification-critical), extended to a
+build-configuration line rather than a removal or a comment. It is **carried
+in the G1 slice's commit**, authored and cross-reviewed as part of that
+slice, and the deviation is recorded **in that commit's body** and here.
+
+### 3. Two concurrent slices' shared files are split by the operator
+
+**The fact.** Three slices needed the same two files at the same time:
+
+| File | D-27 (the surface amendment) | UAL-6's review fixes | G1 (the font guard) |
+|---|---|---|---|
+| `xtask/src/main.rs` | `mod surface_release_pins;` | `mod ual6_pins;` | `mod gpui_font_guard;` |
+| `docs/syscall-abi.md` | the row-36 table row + the §7 `gfx_surface_unmap` prose | the §8 event-service prose | — |
+
+A path-limited commit takes the **whole** working-tree file, so whichever
+slice committed first would have **swept** the other slices' hunks into its
+commit — which the shared-tree rules forbid.
+
+**The decision.** The operator performed the split, **while every agent was
+stopped**, by removing **only** the other slices' hunks from the shared files
+and **saving** them for their owners:
+
+- the D-27 hunks were extracted as a patch
+  (`…/T/opencode/d27-abi.patch`) and reverse-applied, and the two foreign
+  `mod` lines were removed from `xtask/src/main.rs`;
+- the UAL-6 agent was relaunched with a clean tree and committed its **seven**
+  files, each showing **only** its own change;
+- the D-27/G1 agent is relaunched **after** that, restores its own hunks, and
+  commits them as its own.
+
+**Why the operator and not the agents.** Both agents were stopped with their
+work complete; neither could commit without contaminating another slice, and
+neither could proceed because the mandatory check was red. The split was
+**deterministic** (the three ABI hunks and the three `mod` lines are
+separable), it touched **no** logic, and **every removed hunk was restored by
+its own owner in its own commit**.
+
+**What it binds.** A slice's commit contains **only** that slice's changes to
+a shared file. No commit may carry another slice's hunk. If two slices need
+the same file again, the same protocol applies — and the **cheaper** remedy
+is to sequence them rather than to split, because the split costs the
+operator a manual patch surgery.
+
+### 4. The protocol this replaces
+
+**Never** let two agents edit the same file concurrently when both will need
+to commit it. Sequence them: the first slice commits, the second slice
+re-reads the file and commits its own delta on top. If a slice is already
+blocked with its work done, the operator's split is the fallback — never a
+contaminated commit.
