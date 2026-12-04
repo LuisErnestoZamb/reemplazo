@@ -21,6 +21,50 @@ already proposed** — the two tracks must never allocate the same syscall
 twice. The `std` plan's block therefore shifted by **+2** (40–58 → 42–60),
 which is the same kind of move the repository has already made twice.
 
+**Read this before scheduling anything: UAL-7 and UAL-8 are NOT separate work
+from the `std` port's D5 and D6 — they are the SAME work.** The numbers are
+identical because the work is identical:
+
+| This brief | The `std` port's brief | Same syscall numbers |
+|---|---|---|
+| **UAL-7** (timers and frame pacing) | **D5** (clocks, entropy, fs seek/truncate/unlink/rename, argv/envp, aligned mapping) | **42**, **43**, **44** (`clock_monotonic`, `clock_realtime`, `clock_sleep`) |
+| **UAL-8** (threads and TLS) | **D6** (S2: threads, TLS base publication, futex) | **52**, **53**, **54**, **55**, **56**, **57** |
+
+**Do not implement either pair twice.** One slice implements each set of
+numbers, in the kernel, the `userlib` mirror, `docs/syscall-abi.md` and the
+`std` plan's table **in the same change** (the ABI drift guard
+`xtask/src/abi.rs` fails closed when those three disagree). The `std`-side
+gate and the UAL-side gate then assert the **same** behaviour from the two
+directions:
+
+- **UAL-7 + D5** land as **one** slice: the three clocks land in the kernel
+  and the `userlib` mirror together, and the `std` port's `Instant::now`,
+  `SystemTime::now` and `thread::sleep` are proved against them. The
+  ring-3 frame-pacing gate (the loop sleeps instead of busy-polling) is the
+  **same** slice's userland proof, not a second implementation.
+- **UAL-8 + D6** land as **one** slice: `thread_create`/`thread_join`/
+  `thread_exit`/`tls_set`/`futex_wait`/`futex_wake` land together, the
+  scheduler publishes each thread's FS base instead of zeroing it, and the
+  `std` port's two-thread `Mutex`/`Condvar` test and the GPUI prerequisite
+  are the **same** slice's proofs.
+
+**The two obligations that ride on these slices and must not be lost:**
+
+1. **UAL-8 removes the `"singlethread": true` diagnostic workaround** from
+   `user/stdpal/targets/x86_64-reemplazo-user.json` — it is a workaround
+   that cleared four `no_threads` errors, **not** thread support. It must go
+   in the same slice that lands the real threads, or the `std` build keeps
+   pretending it is single-threaded.
+2. **UAL-6 is the only part of this brief with no `std`-port twin.** It is
+   pure GUI input (numbers **40**, **41**) and it is the prerequisite for
+   UAL-10's click-driven UI — and it is also what lets the GPUI packet's
+   `Window::poll_event` swap its **body** (a polled `key_read()`) for the
+   real queue, without changing its signature.
+
+**The order is settled:** **UAL-7 + D5** → **UAL-6** → **UAL-8 + D6** →
+then **D7** (the `std` port's generalised spawn / wait-any / pipes, numbers
+**58–60**) and **UAL-9**.
+
 ## UAL-6 — unified ring-3 input
 
 **Goal:** a kernel-owned event service. Today the polled keyboard/mouse
