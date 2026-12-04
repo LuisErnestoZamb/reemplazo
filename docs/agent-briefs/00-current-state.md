@@ -1,6 +1,6 @@
 # Current state — the ledger
 
-**Snapshot:** 2026-12-03, branch `main`, HEAD `3f8da09`.
+**Snapshot:** 2026-12-04, branch `main`, HEAD `5397caa`.
 Keep this file short. It is the first thing an agent reads and the last thing
 it should have to re-derive.
 
@@ -10,48 +10,34 @@ it should have to re-derive.
 > re-explained here. An item is **not** finished until a model other than its
 > author has reviewed it, so a landed-but-unreviewed slice stays under
 > *Open reviews*. (Rule: `AGENTS.md` § Workflow.)
+>
+> **The same rule governs compaction.** A compaction summary carries only the
+> open work below; finished, gate-green, cross-reviewed slices are **excluded**
+> from it, because they are already in the git history and in this file.
 
 ## Open work — in flight
 
 | Item | Owner | What it is doing |
 |---|---|---|
-| **The GPUI packet amendment** | GLM-5.3-Flash | `docs/agent-briefs/31-ual10-gpui-shaped-api.md` must be made **implementable**. The packet's cross-review found **1 F1 + 1 F2 + 12 F3s**, and the **G1 author stopped before writing a line of code** on **5 further blocking contradictions**. The F1: `Pixels` is a **unit struct**, so `Bounds<Pixels>` carries no geometry (the sketch does not compile — `E0308 ×3`). Direction: make `Pixels` a **signed** numeric newtype over `i32`, which closes the geometry defect **and** the inexpressible negative-origin test. Also: `App` must be constructible (`App::new()`/`Default`); `KeyEvent::Extended`'s two representations (`0x80..=0x87` vs `0..=7`) reconciled; `glyph_row`'s contract vs its implementation reconciled (control/non-ASCII → `?`); the G2 read-back shape pinned against the **16 KiB** ring-3 stack (no whole-surface buffers); the font guard switched from brittle source-parsing to a **direct byte comparison** against `font8x8`; the marker-count clause (36 → 37 markers, vec 37 → 38 entries); the citation errors; clippy-safe names. The amended §2.3 must be **compiled** for host **and** `x86_64-unknown-none` (with the mandatory `RUSTFLAGS`), clippy-clean, and ELF-contract-clean (one writable `PT_LOAD`, no `.bss`). |
+| **D1b** — D1's F2-1 | Kimi K3.1 Pro | Bound the surface band's **cumulative** span at **16 MiB** (`MAX_SURFACE_SPAN_BYTES`) with a monotone high-water mark on `VmaSet`; re-derive the table-frame inventory to **11**; reconcile `mm.surface_next` into **one** source of truth; close D1's remaining F3s. Packet: `36-d1-f2-surface-band-bound.md`. |
+| **H2** — the ring-3 host gate | Kimi K3.1 Pro | Compile all seven standalone ring-3 crates inside `cargo xtask check`, with one shared builder and a pinned host test. Packet: `33-ual5-host-gate-ring3-builds.md`. **The first attempt died on a provider timeout with a partial draft in the tree; it was retried, not replaced.** |
 
-**Kimi concurrency: two agents active** (**D1b** and **H2**) — the cap.
-The **install-lane fix slice** is landed (all **five** commits) and under
-cross-review.
+**Kimi concurrency: two agents active** (D1b, H2) — the cap.
 
-**The Kimi queue, in order** (each waits for a slot; each is independent of
-the others' file scopes):
+**The Kimi queue, in order** (each waits for a slot; each is independent of the
+others' file scopes):
 
-1. **D1b — D1's F2-1** (the surface band's cumulative span) — the D1 review
-   landed **PASS-WITH-FIXES** (0 F1, **2 F2**, 4 F3). See the *D1's review*
-   note below. **F2-1 is a real bug** (the cumulative surface band is never
-   reclaimed, so repeated full-screen map/unmap cycles wedge the process) and
-   needs kernel code. **The packet is written**:
-   `36-d1-f2-surface-band-bound.md` — the bound is **16 MiB**
-   (`MAX_SURFACE_SPAN_BYTES`, 4 full-screen lifetimes), enforced **in
-   `mmpolicy`** by a monotone high-water mark on `VmaSet`; the inventory is
-   re-derived to **11** PT frames; the kernel's `mm.surface_next` must be
-   reconciled into **one** source of truth; and D1's three remaining F3s
-   (the wrong stack-margin figure, the unpinned kernel-side array length, the
-   unpinned `TableLimit`/`NoFrames` variants) are closed in the same slice.
-   **F2-2 is closed by D-19** (the operator ratified the `MAX_LIVE_VMAS`
-   16 → 38 raise).
-2. **G1** — the GPUI-shaped ring-3 API (packet `31-…`, **being amended** now).
-   G1 itself is the library + host unit tests + the `xtask` font guard,
-   **unblocked today** and needing no lane. **Start it once the amendment lands
-   and the amended packet has a fresh review.**
-3. **H2** — the host gate (packet `33-ual5-host-gate-ring3-builds.md`).
-   **Its review landed and all six findings are applied to the packet** (its
-   §11 carries the record). It owns `xtask/src/build.rs`; UAL-10 adds only the
-   one-line `user/gpui` entry to H2's pinned list, and **H2** wires it.
-4. **B2d** — B2c's three F3 follow-ups (packet `34-ual5-b2c-f3-followups.md`):
+1. **G1** — the GPUI-shaped ring-3 API (packet `31-…`). The packet's
+   **amendment landed** (`5397caa`): the F1, the F2, the five G1 author
+   contradictions and the twelve F3s are closed, and the amended §2.3
+   compiles for host and target with 31 host tests green and a clean ELF
+   contract. **G1 starts only after that packet has a fresh review by a model
+   that is not GLM.**
+2. **B2d** — B2c's three F3 follow-ups (packet `34-ual5-b2c-f3-followups.md`):
    the `wm` panel handoff, the `fb`/`mmpolicy` glyph-scale drift, and the
    once-per-boot band-refusal diagnostic.
-5. **D5a + UAL-7** — the three clocks (packet `35-std-d5a-ual7-clocks.md`,
-   opened 2026-12-03). **Gated on D4** (STOP item 1): the `std`-side proof
-   needs a real allocator. The order is settled by **D-18**:
+3. **D5a + UAL-7** — the three clocks (packet `35-std-d5a-ual7-clocks.md`).
+   Gated on D4 (landed). The order is settled by **D-18**:
    **D4 → D5a + UAL-7 → UAL-6 → D6 + UAL-8 → D5b → D7 + UAL-9.**
 
 ## Open reviews — landed, verdict not yet recorded
@@ -61,108 +47,32 @@ reviewed it. These are open:
 
 | Commit | Author | Reviewer | What the review must attack |
 |---|---|---|---|
-| `78e8196` (**D1**) | Kimi K3.1 Pro | MiniMax-M3.1-Flash | **review landed — PASS-WITH-FIXES (0 F1, 2 F2, 4 F3). See the *D1's review* note below. The two F2s are open.** |
-| `ab6869b` (**D4**) | Kimi K3.1 Pro | *unassigned* | the mapping-backed `GlobalAlloc` for the patched `std`. Attack: does every allocation really become a **distinct mapping** at `page_round(layout.size())`, and does `dealloc` release **exactly** that base and length (a wrong release length is a silent corruption)?; is the `align > 4096` refusal **loud** and is the declared cost (no arbitrary alignment) **honest**?; is `realloc`'s R1 (map-new/copy-min/unmap-old) correct for **shrink**, **grow** and **zero**, and does a failed growth preserve the old block **byte-identically**?; do the **abort** paths (null release, double release, invalid layout) really avoid allocating and unwinding?; does the harness's accounting **match the kernel's real rules** (the caps are re-read from `mmpolicy` and `kernel/src/memory.rs` — prove they cannot drift)?; are the **seven mutations** non-vacuous and is the **zero-survivor** claim real?; is the patch **upstream-clean** (only `sys/alloc/reemplazo.rs`, the other 3,788 generated files byte-identical)?; and does the `std` build really stay at **0 diagnostics** after the patch? |
-| `6632252` (**B4**) | Kimi K3.1 Pro | *unassigned* | the five pixel assertions: are they **independent**, and is assertion 5's **negative** form (`(662,443)` must **not** be `0xFFFF00`) really catching the `y+22` vs `y+24` client-origin drift?; is the `wait_window_pixels` polling step genuinely **evidence-driven** (no fixed sleep can produce success)?; is the ≥ **864×596** framebuffer gate **loud** and checked at the right moments?; does the 200×150 surface's read-back stay inside the **16 KiB** ring-3 stack? |
-| the **H2 packet** (`33-…`) | operator (MiniMax-M3.1-Flash) | MiniMax-M3.1-Flash | **review landed — PASS-WITH-FIXES (2 F1, 2 F2, 4 F3). All six are now applied to the packet; see the packet's §11.** |
-| the **install-lane fix slice** (**5** commits: `b8c002d`, `8b516c2`, `2d3eab8`, `edf38a9`, `3f8da09`) | Kimi K3.1 Pro | MiniMax-M3.1-Flash | **review in flight.** The pack-cap raise (is 8 MiB justified, and do the two mirrored constants really stay equal?); the `PackWriter` length accessor (is it the same quantity the writer's own cap check uses — excluding the caller's prefix?); the **push mock's capture ceiling** (`xtask/src/mocks.rs` capped the POST at **4 MiB**, *below* the kernel's new 8 MiB — the mock must be the **more permissive** side, and the overflow must be loud, not a silent drop); the `INSTALL_TIMEOUT` value against the measured breakdown; the **fail-fast** change (**does it abort on `EXC:`? can a legitimate line contain "FATAL"? is `stop_vm` still reached on the fatal path?**); and the `mmpolicy` page-rounding pin (does it really kill both survivors?). | the pack-cap raise (is 8 MiB justified, and do the two mirrored constants really stay equal?); the `PackWriter` length accessor (is it the same quantity the writer's own cap check uses — excluding the caller's prefix?); the **push mock's capture ceiling** (`xtask/src/mocks.rs` caps the POST at **4 MiB**, *below* the kernel's new 8 MiB — the mock must be the **more permissive** side, and the overflow must be loud, not a silent drop); the `INSTALL_TIMEOUT` value against the measured breakdown; the **fail-fast** change (**does it abort on `EXC:`? can a legitimate line contain "FATAL"? is `stop_vm` still reached on the fatal path?**); and the `mmpolicy` page-rounding pin (does it really kill both survivors?). |
-| the **GPUI packet** (`31-…`, `55c814e`) | GLM-5.3-Flash (review **and** amendment) | *unassigned — must not be GLM* | the packet before **G1** starts — five slices will be built from it. Attack: does the amended API fit the substrate (no syscall, no allocation, no `String`/`Vec`/`Box`, no second writable `PT_LOAD`, no `.bss`)?; the 1024-byte font transcribed verbatim from `font8x8`, and does it match what the **kernel's** text mirror draws?; is the host-test seam truly free of `userlib` syscall wrappers (they are a **real `int 0x80`** on this x86_64 host and fault)?; is `poll_event`'s signature genuinely UAL-6-compatible?; are G1–G5's gates **non-vacuous**, and are G3's four PPM assertions independent?; does the packet forbid reintroducing B3's dead `< 100 ms` guard?; re-derive **15+ citations**; and any **disagreement** with D-17's ten choices. |
-| the **H2 packet** (`33-…`) | operator (MiniMax-M3.1-Flash) | MiniMax-M3.1-Flash | the packet before the host-gate slice starts — it owns `xtask/src/build.rs`, the shared build path every other gate goes through. Attack: does the mechanism actually close the hole (an **injected** compile error must turn the gate **red**)?; the `RUSTFLAGS` duplication — is it actually removed, or does the packet add a seventh copy?; is the **byte-identical** ELF claim true (before/after SHA-256, and why they differ if they do)?; can **one** builder handle all seven heterogeneous crates?; is the hole able to **silently reopen** (a scratch-copy proof is a one-time proof, not a regression)?; does `cargo fmt --all -- --check` cover the standalone crates too, or only the build half?; and the gate's cost (time, disk, the six per-crate `Cargo.lock`s). |
+| `ab6869b` (**D4**) | Kimi K3.1 Pro | MiniMax-M3.1-Flash | the mapping-backed `GlobalAlloc` for the patched `std`. Attack: does every allocation really become a **distinct mapping** at `page_round(layout.size())`, and does `dealloc` release **exactly** that base and length (a wrong release length is a silent corruption)?; is the `align > 4096` refusal **loud** and is the declared cost (no arbitrary alignment) **honest**?; is `realloc`'s R1 (map-new/copy-min/unmap-old) correct for **shrink**, **grow** and **zero**, and does a failed growth preserve the old block **byte-identically**?; do the **abort** paths (null release, double release, invalid layout) really avoid allocating and unwinding?; does the harness's accounting **match the kernel's real rules** (the caps are re-read from `mmpolicy` and `kernel/src/memory.rs` — prove they cannot drift)?; are the **seven mutations** non-vacuous and is the **zero-survivor** claim real?; is the patch **upstream-clean** (only `sys/alloc/reemplazo.rs`, the other 3,788 generated files byte-identical)?; and does the `std` build really stay at **0 diagnostics** after the patch? |
+| the **install-lane fix slice** (**5** commits: `b8c002d`, `8b516c2`, `2d3eab8`, `edf38a9`, `3f8da09`) | Kimi K3.1 Pro | MiniMax-M3.1-Flash | the pack-cap raise (is 8 MiB justified, and do the two mirrored constants really stay equal?); the `PackWriter` length accessor (is it the same quantity the writer's own cap check uses — excluding the caller's prefix?); the **push mock's capture ceiling** (`xtask/src/mocks.rs` capped the POST at **4 MiB**, *below* the kernel's new 8 MiB — the mock must be the **more permissive** side, and the overflow must be loud, not a silent drop); the `INSTALL_TIMEOUT` value against the measured breakdown; the **fail-fast** change (**does it abort on `EXC:`? can a legitimate line contain "FATAL"? is `stop_vm` still reached on the fatal path?**); and the `mmpolicy` page-rounding pin (does it really kill both survivors?). |
+| the **GPUI packet** (`31-…`, amended at `5397caa`) | GLM-5.3-Flash | *unassigned — must not be GLM* | the packet before **G1** starts — five slices will be built from it. Attack: does the amended API fit the substrate (no syscall, no allocation, no `String`/`Vec`/`Box`, no second writable `PT_LOAD`, no `.bss`)?; the 1024-byte font transcribed verbatim from `font8x8`, and does it match what the **kernel's** text mirror draws?; is the host-test seam truly free of `userlib` syscall wrappers (they are a **real `int 0x80`** on this x86_64 host and fault)?; is `poll_event`'s signature genuinely UAL-6-compatible?; are G1–G5's gates **non-vacuous**, and are G3's four PPM assertions independent?; does the packet forbid reintroducing B3's dead `< 100 ms` guard?; re-derive **15+ citations**; and any **disagreement** with D-17's ten choices. |
+| the **D5a + UAL-7 packet** (`35-…`) | operator | MiniMax-M3.1-Flash | the packet before that slice starts. Attack: the upstream `std` facts (does `Instant` actually route through `sys/time`? if not, the packet's headline claim is false as specified); the PIT time base and the 10 ms resolution's honesty; `clock_realtime`'s UTC-vs-local decision and the CMOS UIP bit; the sleep's rounding and the scheduler's real `Blocked` path; the tick hook's IRQ-safety; the ABI guard's contiguity requirement and the doc's title range; and the packet's internal scope consistency. |
 
-**H2's packet review landed: MiniMax-M3.1-Flash, PASS-WITH-FIXES** — 2 F1,
-2 F2, 4 F3. The mechanism was **proven to work** by a reviewer-side
-prototype (an injected compile error turns the gate red with the crate's
-name in the message; a list mutation turns the pinned test red). The two
-F1s were **both** about the refactor silently changing what a lane stages —
-the kind of break **no host gate can catch**, because the packet forbids
-the author from running the QEMU lane: `build_user_net` builds into the
-**root** `target/` while `stage_net_module` reads the ELF from its own
-literal (so the ISO would ship **without** `boot/hello.elf` while GRUB still
-names it), and `build_user` (the `user/hello` site) is excluded from
-`check()`, so a break there is **invisible to every gate and lane**. Both are
-now in the packet's file scope, the helper takes the target dir as a
-parameter, and `stage_net_module` must propagate its failure. The F2s: the
-byte protocol was **impossible for `user/shell`** (there is no "before") and
-**all seven** ELFs are path-dependent, so the comparison must happen in
-**one absolute path** (§3.5); and the new code tripped the gate's own
-`-D warnings` (a test-only const is `dead_code`; a mid-file test module
-trips `clippy::items_after_test_module`). **All six findings are applied**
-to the packet (its §11 carries the full record).
+**B4's review landed: MiniMax-M3.1-Flash, PASS** — 0 F1, 0 F2, 6 F3. The
+reviewer re-derived every geometry number from the kernel source **and** from
+real QEMU framebuffer dumps, ran **15** mutations against the real
+`assert_window_pixels` (no survivors), and reproduced every host gate. One F3
+is worth acting on: the harness's framebuffer gate accepts height **596** while
+the kernel's compositor refuses **< 600** (`kernel/src/gfx/mod.rs:60`), so a
+596-row screen passes the gate and then fails later with a misleading
+`ENOSYS`. One-line fix in `xtask/src/desktop.rs`; the other five F3s are
+observations.
 
 **D1's review landed: MiniMax-M3.1-Flash, PASS-WITH-FIXES** — 0 F1, **2 F2**,
-4 F3. The reviewer re-derived the measurement from the author's artefact
-(46,232 B ⇒ 5+1+2 pages ⇒ sum/span/distinct = **8/8/8**, loader charge **12**
-pages) and confirmed the **loader table frames = 5** (root + 1 PDPT + 1 PD +
-2 PTs) — correcting an earlier operator claim of "~7 frames" in `81df906`
-(a 1 GiB delta is **one** PDPT, so the ELF and the stack share `PDPT[0]` and
-differ at `PD[0]` vs `PD[511]`). All four of D1's stated arithmetic chains
-recompute exactly (96 / 38 / 1024 / 5); the demand model is **conservative**
-(579 charged against 768 real for a 96-cycle use); the ISA scan and its five
-negative controls reproduce identically; all five author-named mutations and
-**13 unnamed** mutations turn the suite red (no survivor) except three: M13
-and M21 are **equivalent-code** survivors, and **M17 is a real gap** (see
-F3-4). `9fff4e2`'s twenty pins still hold (they were generalised, not
-relaxed).
-
-| # | Sev | Finding | The fix |
-|---|---|---|---|
-| **F2-1** | F2 | **`MAX_TABLE_FRAMES_PER_PROCESS = 5` is derived from a false premise.** `mmpolicy/src/lib.rs:499-504` claims *"each range is at most 4 MiB"*, but the kernel's surface band is bounded by `stack_base` (~1 GiB), not 4 MiB — `mm.rs:752-763` shows `mm.surface_next` only **advances**, and `mmpolicy/src/lib.rs:1169-1171`'s `release_surface` returns the *live* budget but never **rewinds** the band. The reviewer's host model of the exact kernel rules: **three** full-screen (1,000-page) map/unmap cycles exhaust the 5-frame inventory ⇒ `allocate_table` → `TableLimit` → `ENOMEM`, and the burned frames are **never reclaimed** ⇒ the process is **permanently wedged** while the policy still admits the request. No shipped app triggers it (the desktop uses 3 of 5; `user/net` adds 0) — but it is a real defect. | Bound the **cumulative** band in `VmaSet::insert_surface` (`base + len ≤ limit + MAX_SURFACE_PAGES_PER_PROCESS*PAGE_SIZE` → `Errno::NoMemory`) Re-derive the inventory from it and add a host test that proves the **policy-level refusal**. **Packet: `36-d1-f2-surface-band-bound.md` (to be opened).** |
-| **F2-2** | F2 | **`MAX_LIVE_VMAS` 16 → 38 contradicts the packet.** `docs/agent-briefs/26-…:109` says *"not changed by D1"*, `:171` says *"the 16-VMA limit … stay[s]"*, and the reviewer's own checklist `:224` assumes it. (The `MAX_WINDOW_SPAN` 1 MiB → 4 MiB change **is** permitted with justification, which D1 gives.) | **Operator ratification — D-19.** The raise is **ratified**: the measurement supports it (a measured peak of **14** concurrent VMAs against a cap of **38**) and it fits the stack budget (the reviewer's own worst path is **4,328 B = 26.4 %** of the 16 KiB stack). Brief 26 carries the operator amendment. |
-| **F3-1** | F3 | The commit's *"1,256/16,384 = 7.67 %, leaving 15,128 bytes (92.33 %) margin"* **omits** the arrays sized by the raised `MAX_PAGES_PER_MAPPING` (`frames` 1,536 B, `ptes` 768 B, `releases`/`captured` 3,072 B each) and the extra `VmaSet` copies (`mm.rs:768`, `:146`→`set_vmas`). The real worst path (`sys_munmap`) is **4,328 B = 26.4 %** (73.6 % margin — still safe). | `mmpolicy/tests/std_caps.rs:250-258` enshrines the **wrong** number. Fix the figure and the test. |
-| **F3-2** | F3 | The commit says `cargo test -p xtask → 62 bin + 8`; the tree has **60 bin + 8**. | The commit is immutable; record the correction here. |
-| **F3-3** | F3 | The hashbrown *"allocate the replacement **before releasing the old**"* citation (`raw.rs:977-1017`, `:1547-1598`) points at the allocation, not the **ordering** — the ordering is `raw.rs:2905`/`2961`. | Re-cite. |
-| **F3-4** | F3 | Mutations **M17** (the kernel re-hardcodes `table_frames: [u64; 4]`) and **M21** (`TableLimit` → `NoFrames`) **survive** — the **kernel** side of the new constant is unpinned. | One `xtask` **source-level** test that reads the kernel's table-frame declaration. |
+4 F3. **F2-1 is open** (closed by D1b). **F2-2 is closed by D-19** (the
+operator ratified the `MAX_LIVE_VMAS` 16 → 38 raise). The three open F3s are
+closed by D1b too.
 
 **Not verified:** no Docker/QEMU lane was run by either the author or the
-reviewer ⇒ the **runtime** behaviour of the raised caps (loader fit, D4
-allocator fit, ring-3 `EINVAL`, kernel `ENOMEM`-on-table-exhaustion) is
+reviewer of D1 or D4 ⇒ the **runtime** behaviour of the raised caps (loader fit,
+D4 allocator fit, ring-3 `EINVAL`, kernel `ENOMEM`-on-table-exhaustion) is
 **unproven**. The `std` rebuild itself, the demand-model probe script, the
 exact LLVM stack frames (the reviewer's numbers are conservative source-level
 sums) and real hardware are likewise unverified.
-
-**The `1997372` review landed: GLM-5.3-Flash, PASS** (0 F1, 0 F2, 4 F3) — the
-plain lane's forbidden-output check is fail-closed and correctly wired at
-**every** `boot_assert` call site; the `AlreadyInstalled` serial line cannot
-false-positive (the only install call sites run before the prompt, and the
-plain lane stages no `hello` module, so it can never legitimately print the
-string); the host test really pins the install's order and every outcome arm
-(all four of the reviewer's own mutations turn the suite red for the intended
-reason); and `kernel/src/main.rs`'s assertion holds — `COMPOSITOR` is written
-exactly once behind `assert!((*slot).is_none())` and never unset. The four F3
-are observations (the forbidden-list wiring and `main.rs`'s wm arm are not
-source-pinned; the textual proxy can false-*fail* on a reformat but never
-false-pass; and the `smoke-user` keyboard phase can be satisfied by the
-kernel's queued `USER_FAULT_OK` rather than the typed echo — lane hygiene,
-out of scope).
-
-**D4's packet** was cross-reviewed twice by GLM-5.3-Flash: round 1
-PASS-WITH-FIXES (two F2, six F3 — all fixed), round 2 PASS-WITH-FIXES with
-**both** original F2 closed and **one** new F2 (§5.4's mandated `rustc --test`
-line needed `--check-cfg=cfg(test)`) plus two F3 — **all three applied** in
-`bfde2d0`. The packet is ready to execute.
-
-**B3's F1 fix (`1a11e59`) is verified** (GLM-5.3-Flash, PASS — 0 F1, 0 F2,
-4 F3). The reviewer independently re-derived the whole chain and confirmed the
-operator's finding: `time()` is PIT-tick-derived, the tick counter's **only**
-advancer is the IRQ0 arm, and **IF is never 1 in the measurement span** — the
-user frame's `rflags = 0x2`, `USER_INTERRUPT_GATE = 0xEE` is an interrupt gate
-(so the CPU clears IF), **no code anywhere writes `frame.rflags`**, every
-`IrqGuard` restores the entry IF, and the only ring-0 `sti` on a syscall path
-is `idle_syscall`, reachable only from `sys_yield` — which the present never
-calls. The old guard was load-bearing for nothing (it could neither fail on a
-hang nor false-fail), and every other assertion in the ten-step proof
-survived. The lane's `wait_for_markers` really does enforce the timeout, so a
-hung present fails the lane. The four F3 are prose/environment only.
-
-**B2's residual-F2 pin (`9fff4e2`) is verified** (MiniMax-M3.1-Flash, PASS —
-0 F1, 0 F2, 5 F3) — with **one residual F2-1** later found by a second
-reviewer and **not yet closed**: the page-rounding clause is still unpinned.
-Two one-line mutations (`checked_add(PAGE_SIZE - 1)` → `+PAGE_SIZE` and →
-`+PAGE_SIZE+1`) leave the whole suite green while **widening** the policy's
-accept set by one page; they bite on `pixel_len ≡ 0 (mod 4096)` — the *common*
-case (32×32×4, and **96×64×4 = B3's own proof surface**). The third case
-cannot catch them (`4096004 mod 4096 = 4`, and it is refused at the cap before
-the rounding runs). **The fix is in flight** with the install-lane slice.
 
 ## Operator evidence (current tree, at `3f8da09`)
 
@@ -222,11 +132,9 @@ allowed to send.
   before it can *run* — there is still no ring-3 `std` lane. Real OS entropy
   needs D5b's `random_bytes`. `thread_local!` needs D4 **and** UAL-8's
   thread-exit path, and TLS destructors never run until UAL-8 exists.
-- **A `std`-linked binary cannot *run* in ring 3 yet** — it needs stdio, a
-  clock, `std::rt` and the TLS-destructor path; no ring-3 `std` lane exists.
 - **Host-gate hole (H2)** — seven ring-3 crates are standalone workspaces that
   `cargo xtask check` compiles **none** of, so a ring-3 compile error surfaces
-  only as a failed boot in the operator's lane. Packet: `33-ual5-host-gate-ring3-builds.md`.
+  only as a failed boot in the operator's lane. **In flight.**
 - **Stage C vs stage D duplicate syscall requests** — UAL-7 (clocks) duplicates
   D5 and UAL-8 (threads/TLS) duplicates D6. D-15 assigns them the **same**
   numbers, but the two briefs still read as separate stages.
@@ -254,23 +162,20 @@ allowed to send.
 
 ## Next moves, in order
 
-1. Collect the install-lane slice's last **two** commits and re-run
-   `cargo xtask smoke-install` — it should now pass and, with the fail-fast
-   collector, fail in ~110 s instead of ~613 s if anything else breaks. Then
-   re-run the whole lane matrix.
-2. Cross-review **D4** (`ab6869b`), **B4** (`6632252`), the **install-lane
-   slice** and the **GPUI packet amendment** — each by a model that did not
-   author it.
-3. Launch **D1b** (D1's F2-1) from packet `36-d1-f2-surface-band-bound.md`.
-4. Collect the **GPUI packet amendment**; give it a **fresh** review by a model
-   that is **not** GLM; then launch **G1** (the GPUI-shaped API) — the
-   headline GUI deliverable, host-only, no lane.
-5. Launch **H2** (the host gate — its packet is corrected) and **B2d**.
-6. Then **D5a + UAL-7 merged**, then **UAL-6** (numbers 40/41 per D-15), then
-   **D6 + UAL-8 merged** (which must also remove `"singlethread": true`),
-   then **D5b**, then D7/UAL-9.
-7. Refresh `docs/roadmap.md`'s "What remains" table, this ledger, and
+1. Collect the **D1b** and **H2** slices; apply each confirmed F1/F2
+   surgically, pinned by a machine-checkable test.
+2. Collect the **D4**, **install-lane** and **GPUI-packet** reviews; apply the
+   confirmed findings.
+3. Give the amended GPUI packet (`5397caa`) a **fresh** review by a model that
+   is **not** GLM, then launch **G1** — the headline GUI deliverable, host-only,
+   no lane.
+4. Apply B4's **F3-1** (the framebuffer gate's 596 vs the compositor's 600).
+5. Launch **B2d**, then **D5a + UAL-7 merged**, then **UAL-6** (numbers 40/41
+   per D-15), then **D6 + UAL-8 merged** (which must also remove
+   `"singlethread": true`), then **D5b**, then D7/UAL-9.
+6. Refresh `docs/roadmap.md`'s "What remains" table, this ledger, and
    `docs/agent-briefs/README.md`'s stage map in one docs commit.
+7. Push the local commits to `origin/main` once the reviews land.
 
 ## Landed and verified
 
@@ -280,23 +185,23 @@ One line each. The **detail** is in the commit messages and in
 
 | Commit | What it is | Author / reviewer |
 |---|---|---|
-| `55c814e` | docs: land the GPUI-shaped ring-3 API packet (UAL-10) and take its ten choices (D-17) | operator |
-| `d0ee27d` | docs: record the Kimi queue and the next-move order in the ledger | operator |
-| `8de4c9d` | docs: open the B2c F3 follow-up packet (panel handoff, scale drift, refusal spam) | operator |
-| `159fe7b` | docs: add the G (UAL-10) and H2 stages to the brief stage map | operator |
-| `82b7784` | docs: sharpen the H2 packet's file scope against B4's two `xtask` files | operator |
-| `dc405d8` | docs: record B3's F1 fix as verified (GLM-5.3-Flash, PASS) | operator |
-| `3c936a5` | docs: make the ledger carry only open work, and rule compaction accordingly | operator |
-| `25a5c22` | docs: correct the verification matrix's marker count and record the H2 hole | operator |
-| `bfde2d0` | docs: apply the D4 packet's round-2 review and open the H2 host-gate packet | operator |
-| `8ea2572` | docs: record the F1 fix, the B2b F3s landing and the routing exception (D-16) | operator |
+| `5397caa` | docs: close the UAL-10 packet's blocking contradictions (review + G1 author) | GLM-5.3-Flash — **review still open** |
+| `3c5e840` | docs: record the install lane's PASS and the nine-lane green matrix | operator |
+| `3f8da09` | build: keep the push mock's capture ceiling above the kernel's pack cap | Kimi — **review still open** |
+| `edf38a9` | build: fail the lane fast on a guest `FATAL:` instead of waiting out the budget | Kimi — **review still open** |
+| `8b516c2` | build: give the install lane a 300 s budget against the measured breakdown | Kimi — **review still open** |
+| `b8c002d` | build: raise the push pack cap to 8 MiB (the measured pack is 2,101,002 B) | Kimi — **review still open** |
+| `2d3eab8` | test(mmpolicy): pin the page-rounding clause (the two surviving mutants) | Kimi — **review still open** |
+| `ab6869b` | feat(std): a mapping-backed `GlobalAlloc` for the patched std (D4) | Kimi — **review still open** |
+| `cc4c9ce` | docs: open the D5a, D1b and H2 packets; record the D-20 routing change | operator |
+| `78e8196` | feat(std): raise user mapping caps for real std workloads (D1) | Kimi — MiniMax, PASS-WITH-FIXES; the two F2s open |
+| `6632252` | feat(desktop): assert the ring-3 window's exact pixels (UAL-5's B4) | Kimi — MiniMax, **PASS** (0 F1, 0 F2, 6 F3) → **B4 verified** |
 | `1997372` | test(gfx): pin the plain lane's ring-3 neutrality and install outcomes (B2b's deferred F3s) | Kimi — GLM, **PASS** (0 F1, 0 F2, 4 F3) |
-| `b1d098b` | docs: record D-15, the D3b PASS verdict, B3's F1 and the D4 packet | operator |
-| `1a11e59` | fix(userland): remove the vacuous present-timeout guard (B3's F1) | operator (MiniMax) — GLM, **PASS** (0 F1, 0 F2, 4 F3) → **B3 verified** |
+| `1a11e59` | fix(userland): remove the vacuous present-timeout guard (B3's F1) | operator (MiniMax) — GLM, **PASS** → **B3 verified** |
 | `f117668` | fix(std): make the ISA scanner fail closed on post-v1 input (D3b's F2-1) | Kimi — GLM, **PASS** → **D3b verified** |
-| `8cf4ae5` | feat(userland): the ring-3 window proof (UAL-5's B3 — `USER_WINDOW_OK`) | Kimi — MiniMax, **NOT VERIFIED (one F1)**; the F1 is closed by `1a11e59`, which is now **PASS** → **B3 verified** |
+| `8cf4ae5` | feat(userland): the ring-3 window proof (UAL-5's B3 — `USER_WINDOW_OK`) | Kimi — MiniMax; the F1 closed by `1a11e59` → **B3 verified** |
 | `80c5fde` | fix(gfx): split the panel between the text console and the compositor (B2b's F2-1) | Kimi — GLM, **PASS** → **B2c verified** |
-| `9fff4e2` | fix(mmpolicy): pin the surface-layout overflow and page-cap clauses (B2's residual F2) | Kimi — MiniMax-M3.1-Flash, **PASS** (0 F1, 0 F2, 5 F3) → **B2 verified**; its residual **F2-1** (page-rounding) is open — fix in flight |
+| `9fff4e2` | fix(mmpolicy): pin the surface-layout overflow and page-cap clauses (B2's residual F2) | Kimi — MiniMax, **PASS** → **B2 verified**; its residual page-rounding F2 is closed by `2d3eab8` |
 | `7a5628d` | feat(std): the upstream `std` random backend (D3b — `sys/random/reemplazo`) | Kimi — GLM, PASS-WITH-FIXES; the one F2 closed by `f117668` |
 | `fc45164` | fix(ual-5): close B2's two F2s — the live ABI sentence and the dead tests | Kimi — MiniMax, PASS-WITH-FIXES; the residual F2 closed by `9fff4e2` |
 | `2ad9807` | feat(ual-5): install the compositor on the ring-3 path (B2b) | Kimi — MiniMax, PASS-WITH-FIXES; the one F2 closed by `80c5fde` |
@@ -323,12 +228,19 @@ here.
 
 ## Settled decisions
 
-- **D-15** (`91-decisions-ledger.md`) — one reserved syscall block, **40–60**,
-  one canonical table. UAL-6 takes **40**/**41** (`gfx_event_read` /
-  `gfx_wait_event`); the `std` plan's block shifts **+2** (40–58 → 42–60),
-  leaving `random_bytes` at **45** and `mem_map_aligned` at **51**. The live
-  numbers `0..=39` do not move. **The renumbering is applied** across
-  `docs/std-port-plan.md`, briefs 20 and 30 and the roadmap's UAL-3 row.
+- **D-20** (`91-decisions-ledger.md`) — **GLM-5.3-Flash is the FIRST code
+  fallback** when Kimi does not respond. MiniMax-M3.1-Flash is the
+  **review-side** model (and stays primary for research, analysis, audits and
+  reviews). A failed Kimi attempt is still **retried**, never silently
+  replaced; the successor judges the interrupted attempt's **untrusted draft**
+  against the packet rather than inheriting it. The cross-model requirement is
+  unchanged — a GLM-authored slice needs a reviewer that is **not** GLM.
+  Laguna XS 2.1 remains the last fallback. The Kimi concurrency cap of two
+  applies to **Kimi** agents specifically.
+- **D-15** — one reserved syscall block, **40–60**, one canonical table. UAL-6
+  takes **40**/**41** (`gfx_event_read` / `gfx_wait_event`); the `std` plan's
+  block shifts **+2** (40–58 → 42–60), leaving `random_bytes` at **45** and
+  `mem_map_aligned` at **51**. The live numbers `0..=39` do not move.
 - **D-16** — a routing exception is recorded, not silently applied: when the
   Kimi concurrency cap blocks a verification-critical fix and the change is a
   *surgical removal* or a *comment*, the operator may author it and have a
@@ -341,5 +253,5 @@ here.
 - **D-2** — `std` is upstream `std`, patched — never reimplemented.
 - **D-13** — every slice needs a review by a model that did not author it;
   the reviewer is recorded.
-- **D-14** — the model-routing chain: Kimi → MiniMax → GLM → Laguna XS 2.1
-  (the last fallback), at most two Kimi agents at once.
+- **D-14** — the model-routing chain: Kimi → GLM → Laguna XS 2.1 (the last
+  fallback), at most two Kimi agents at once.
