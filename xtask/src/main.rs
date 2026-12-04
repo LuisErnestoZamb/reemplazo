@@ -1644,7 +1644,7 @@ fn run_two_vm_ssh(root: &Path, iso_dir: &Path, server_disk: &Path, client_disk: 
 
     let mut next_marker = 0usize;
     let mut collected: Vec<String> = Vec::new();
-    let client_ok = wait_for_markers(
+    let (client_ok, client_halt) = match wait_for_markers(
         &rx,
         &SSH_CLIENT_MARKERS,
         &mut next_marker,
@@ -1652,7 +1652,10 @@ fn run_two_vm_ssh(root: &Path, iso_dir: &Path, server_disk: &Path, client_disk: 
         SSH_CLIENT_MARKERS.len(),
         Instant::now() + SSH_SMOKE_TIMEOUT,
         false,
-    );
+    ) {
+        Ok(ok) => (ok, None),
+        Err(line) => (false, Some(line)),
+    };
 
     // OpenSSH interop phase — while the container (and VM1's sshd,
     // now opening its second accept window) is still alive. The real
@@ -1735,7 +1738,14 @@ fn run_two_vm_ssh(root: &Path, iso_dir: &Path, server_disk: &Path, client_disk: 
         return true;
     }
 
-    if !client_ok {
+    if let Some(line) = client_halt.as_deref() {
+        let after = next_marker
+            .checked_sub(1)
+            .and_then(|index| SSH_CLIENT_MARKERS.get(index))
+            .copied()
+            .unwrap_or("boot");
+        eprintln!("smoke-ssh: FAIL — client guest halted after {after}: {line}");
+    } else if !client_ok {
         let missing = SSH_CLIENT_MARKERS[next_marker..].join(" + ");
         eprintln!("smoke-ssh: FAIL — client missing {missing} within {SSH_SMOKE_TIMEOUT:?}");
     }
@@ -2177,7 +2187,7 @@ fn drive_vm_with_forbidden(
         markers.len()
     };
     let boot_deadline = Instant::now() + timeout;
-    let boot_ok = wait_for_markers(
+    let boot_result = wait_for_markers(
         &rx,
         markers,
         &mut next_marker,
@@ -2186,6 +2196,8 @@ fn drive_vm_with_forbidden(
         boot_deadline,
         false,
     );
+    let boot_ok = matches!(&boot_result, Ok(true));
+    let mut guest_halt = boot_result.err();
 
     // Phase 2 (keyboard smoke only): type the command through QEMU's
     // monitor, then require the exact KEYBOARD_OK line the shell's
@@ -2193,7 +2205,7 @@ fn drive_vm_with_forbidden(
     // does not count).
     let phase_deadline = Instant::now() + KEYBOARD_PHASE_TIMEOUT;
     if keyboard && boot_ok && type_echo_command(root, phase_deadline) {
-        wait_for_markers(
+        let keyboard_result = wait_for_markers(
             &rx,
             markers,
             &mut next_marker,
@@ -2202,6 +2214,9 @@ fn drive_vm_with_forbidden(
             phase_deadline,
             true,
         );
+        if let Err(line) = keyboard_result {
+            guest_halt = Some(line);
+        }
     }
 
     let forbidden_hit = collected.iter().find_map(|line| {
@@ -2212,7 +2227,7 @@ fn drive_vm_with_forbidden(
             .map(|needle| (needle, line))
     });
     let markers_passed = next_marker == markers.len();
-    let passed = markers_passed && forbidden_hit.is_none();
+    let passed = markers_passed && forbidden_hit.is_none() && guest_halt.is_none();
     stop_vm(&mut child, container.as_deref(), &mut mock);
 
     if let Some((needle, line)) = forbidden_hit {
@@ -2221,7 +2236,14 @@ fn drive_vm_with_forbidden(
     if passed {
         println!("{label}: PASS — kernel reached {}", markers.join(" + "));
     } else {
-        if !markers_passed {
+        if let Some(line) = guest_halt.as_deref() {
+            let after = next_marker
+                .checked_sub(1)
+                .and_then(|index| markers.get(index))
+                .copied()
+                .unwrap_or("boot");
+            eprintln!("{label}: FAIL — guest halted after {after}: {line}");
+        } else if !markers_passed {
             let missing = markers[next_marker..].join(" + ");
             let budget = if keyboard && next_marker == markers.len() - 1 {
                 format!("within {KEYBOARD_PHASE_TIMEOUT:?} of SHELL_OK")
@@ -2237,8 +2259,15 @@ fn drive_vm_with_forbidden(
     passed
 }
 
-/// Read serial lines until `*next_marker == target` or `deadline`
-/// passes; every line is logged and kept for the failure dump.
+/// Read serial lines until `*next_marker == target`, the guest halts, or
+/// `deadline` passes; every line is logged and kept for the failure dump.
+///
+/// `Ok(true)` means the target was reached, `Ok(false)` means the deadline or
+/// channel EOF arrived first, and `Err(line)` means the guest printed a halt.
+/// Every kernel and ring-3 halt line starts with `FATAL:`. Matching that exact
+/// prefix catches the halt without rejecting a legitimate line that merely
+/// mentions the word, and deliberately has no `EXC:` arm: the plain smoke's
+/// breakpoint exception resumes cleanly.
 ///
 /// `exact` requires the trimmed line to equal the expected marker
 /// instead of merely containing it — used for `KEYBOARD_OK`, which must
@@ -2253,13 +2282,17 @@ fn wait_for_markers(
     target: usize,
     deadline: Instant,
     exact: bool,
-) -> bool {
+) -> Result<bool, String> {
     while *next_marker < target {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Ok(line) = rx.recv_timeout(remaining) else {
             break; // VM exited or channel closed before the target
         };
         println!("smoke| {line}");
+        if line.starts_with("FATAL:") {
+            collected.push(line.clone());
+            return Err(line);
+        }
         let expected = markers[*next_marker];
         let matched = if exact {
             line.trim() == expected
@@ -2271,7 +2304,7 @@ fn wait_for_markers(
         }
         collected.push(line);
     }
-    *next_marker == target
+    Ok(*next_marker == target)
 }
 
 /// Connect to QEMU's HMP monitor (bounded retry — it may not be
@@ -2446,5 +2479,113 @@ mod tests {
         ];
         let serial = allowed.join("\n");
         assert_eq!(forbidden_ssh_serial_marker(&serial), None);
+    }
+
+    /// A preloaded halt line must end the wait while its sender is still open:
+    /// waiting for channel EOF or the 30-second deadline would fail this test.
+    #[test]
+    fn marker_wait_fatal_returns_early_and_preserves_serial() {
+        let (tx, rx) = mpsc::channel();
+        let fatal = "FATAL: git: store: push: pack object refused: PackTooLarge";
+        tx.send("BOOT_OK".to_string()).unwrap();
+        tx.send(fatal.to_string()).unwrap();
+        let mut next_marker = 0;
+        let mut collected = Vec::new();
+        let started = Instant::now();
+
+        let outcome = wait_for_markers(
+            &rx,
+            &["BOOT_OK", "NET_OK"],
+            &mut next_marker,
+            &mut collected,
+            2,
+            Instant::now() + Duration::from_secs(30),
+            false,
+        );
+
+        assert_eq!(outcome, Err(fatal.to_string()));
+        assert_eq!(next_marker, 1);
+        assert_eq!(collected, vec!["BOOT_OK".to_string(), fatal.to_string()]);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the halt was only noticed at the deadline"
+        );
+        drop(tx);
+    }
+
+    /// The plain lane's breakpoint proof is a resumed exception, not a halt.
+    #[test]
+    fn marker_wait_resumed_exception_does_not_trip_halt() {
+        let (tx, rx) = mpsc::channel();
+        let exception = "EXC: breakpoint at rip=0x1234 — resumed cleanly";
+        tx.send(exception.to_string()).unwrap();
+        tx.send("BOOT_OK".to_string()).unwrap();
+        let mut next_marker = 0;
+        let mut collected = Vec::new();
+
+        let outcome = wait_for_markers(
+            &rx,
+            &["BOOT_OK"],
+            &mut next_marker,
+            &mut collected,
+            1,
+            Instant::now() + Duration::from_secs(1),
+            false,
+        );
+
+        assert_eq!(outcome, Ok(true));
+        assert_eq!(next_marker, 1);
+        assert_eq!(collected[0], exception);
+        drop(tx);
+    }
+
+    /// An empty, still-open channel at an expired deadline is a timeout, which
+    /// must stay distinguishable from the `Err` guest-halt outcome.
+    #[test]
+    fn marker_wait_timeout_is_distinct_from_guest_halt() {
+        let (tx, rx) = mpsc::channel();
+        let mut next_marker = 0;
+        let mut collected = Vec::new();
+
+        let outcome = wait_for_markers(
+            &rx,
+            &["BOOT_OK"],
+            &mut next_marker,
+            &mut collected,
+            1,
+            Instant::now() - Duration::from_secs(1),
+            false,
+        );
+
+        assert_eq!(outcome, Ok(false));
+        assert_eq!(next_marker, 0);
+        assert!(collected.is_empty());
+        drop(tx);
+    }
+
+    /// Only the kernel/ring-3 halt prefix is fatal; an incidental mention in
+    /// the middle of an otherwise legitimate serial line must not stop a lane.
+    #[test]
+    fn marker_wait_embedded_fatal_text_does_not_trip_halt() {
+        let (tx, rx) = mpsc::channel();
+        tx.send("diagnostic: the words FATAL: and EXC: are quoted here".to_string())
+            .unwrap();
+        tx.send("BOOT_OK".to_string()).unwrap();
+        let mut next_marker = 0;
+        let mut collected = Vec::new();
+
+        let outcome = wait_for_markers(
+            &rx,
+            &["BOOT_OK"],
+            &mut next_marker,
+            &mut collected,
+            1,
+            Instant::now() + Duration::from_secs(1),
+            false,
+        );
+
+        assert_eq!(outcome, Ok(true));
+        assert_eq!(next_marker, 1);
+        drop(tx);
     }
 }
