@@ -532,3 +532,153 @@ quality waiver.
 **What changed in the repository:** `AGENTS.md`'s *Model routing and review
 policy* now says **GLM-5.3-Flash** is the first code fallback and names
 MiniMax as the review-side default, mirroring this decision.
+
+---
+
+## D-21 — The surface band's **cumulative** span is bounded at 16 MiB, by a monotone high-water mark
+
+**Decided by the operator on 2026-12-03**, as the repair for D1's cross-review
+F2-1. Packet: `docs/agent-briefs/36-d1-f2-surface-band-bound.md`. Landed as
+`cd295cb` ("fix(mmpolicy): bound the surface band's cumulative span").
+
+**The defect D1's review found:** `MAX_TABLE_FRAMES_PER_PROCESS = 5` rested on
+a false premise — the source claimed "each range is at most 4 MiB", but the
+surface band is bounded by `stack_base` (~1 GiB). `mm.surface_next` only ever
+**advanced** and `release_surface` never rewound the band, so **three**
+full-screen map/unmap cycles exhausted the table-frame inventory and wedged
+the process **permanently**.
+
+**The decision:**
+
+1. **`MAX_SURFACE_SPAN_BYTES = 16 MiB` (4,096 pages)** — the smallest bound
+   that admits **four** full-screen (1,000-page) surface lifetimes. This is
+   a **cumulative** bound, not a per-mapping one.
+2. The bound is enforced by a **monotone high-water mark** on the `VmaSet`:
+   `insert_surface` refuses with `Errno::NoMemory`; **`release_surface` must
+   not rewind it**.
+3. **One source of truth:** `VmaSet::surface_next` owns the high-water mark.
+   The duplicate `ProcessMm.surface_next` is **deleted** and the kernel's
+   copy is reconciled into it.
+4. Only **PT** frames are new — no PD/PDPT accounting is added.
+5. `MAX_TABLE_FRAMES_PER_PROCESS` is re-derived to **11** PT frames
+   (44 KiB per process) by a host test that enumerates **all 512** page
+   alignments.
+
+**Why it matters:** the inventory is a **finite** resource and the release
+path is **not** symmetric with the allocate path. Any band that can be
+released and re-allocated must be bounded **cumulatively**, or a long-lived
+process wedges itself. The pins live in `xtask/src/abi.rs`'s final
+`#[cfg(test)] mod`; seven mutation proofs must all be red in a scratch copy.
+
+---
+
+## D-22 — `clock_sleep` parks the **current** context inside the syscall; the scheduler is not touched
+
+**Decided by the operator on 2026-12-04**, as the repair for the first
+cross-review of packet 35 (F1-3 and F1-4 — the wake-up could never fire and
+the scheduler could never park a blocked task). Packet:
+`docs/agent-briefs/35-std-d5a-ual7-clocks.md` §4.3.
+
+**The two facts that force the design** (both verified against the live
+tree, and neither an opinion):
+
+- `pit::on_tick` **returns early for a ring-0 frame**
+  (`kernel/src/pit.rs:65-68`), and a syscall frame *is* ring 0 — so a
+  deadline scan placed in the scheduler's tick hook would **never execute**
+  while the sleeper is inside the syscall. The tick **counter** still
+  advances (`kernel/src/idt.rs:398` calls `pit::tick()` *before* `on_tick`'s
+  gate), which is what makes a self-polling wait work.
+- `schedule` **forces the old pid back to `Running`** when nobody else is
+  ready (`kernel/src/userland/sched.rs:536-543`), and PID0 is never a
+  `Ready` candidate — so handing back "the next runnable process's frame"
+  has **no** next runnable process, and a `Blocked` task is resumed
+  immediately. `sched::block` / `sched::unblock` exist with **no callers**.
+
+**The decision:**
+
+1. `clock_sleep` loops `power::idle_syscall()` → re-read the monotonic
+   clock → until the deadline, then **returns the incoming frame**.
+2. The task is **not** marked `Blocked`, **no** other process is scheduled
+   during the wait, and **no** scheduler code is touched. This is stated
+   **honestly** in the packet and the ABI doc — it is a kernel-side park, not
+   a scheduler handoff.
+3. The wait is **bounded**: `MAX_SLEEP_NS = 60 s`. A deadline further ahead
+   is `EINVAL`. Without the bound, one instruction would park the machine
+   for 292 years and the process could not even be killed while asleep. The
+   `std` backend **chunks** a long `thread::sleep` into ≤ 60 s absolute
+   deadlines, so a long sleep is never refused.
+4. The CPU is **halted** between polls (`sti; hlt; cli`), so the wait does
+   **not** burn a core — the repository's fan-noise constraint.
+5. Wiring the scheduler's `Blocked` state properly needs a waiter registry,
+   a tick-side wakeup above the ring-0 gate, and a fix for the "no other
+   runnable task" case. That is **UAL-8's** job, not the clock's.
+
+**Why it matters:** the repository's fail-closed discipline means a reviewer
+must be able to tell a *working* design from a *plausible-sounding* one. The
+first review of packet 35 showed that a packet which assumed a tick-driven
+wakeup was **unimplementable**, and no amount of prose would have caught it
+without reading `pit.rs` and `sched.rs`.
+
+---
+
+## D-23 — The patched `std` has exactly **one** syscall seam, in a shared module
+
+**Decided by the operator on 2026-12-04**, as the repair for the first
+cross-review of packet 35 (F1-2 — D4's seam is module-private, so a sibling
+backend gets `E0603` and the packet's "use the existing seam" branch cannot
+compile).
+
+**The decision:**
+
+1. A **new** upstream module `library/std/src/sys/reemplazo.rs` holds the
+   **single** copy of the `int 0x80` trampoline and of the
+   `reemplazo_harness_syscall` extern declaration.
+2. It is declared **once**, in `library/std/src/sys/mod.rs`, under
+   `#[cfg(target_os = "reemplazo")]`.
+3. **Every** backend reaches it through the **same relative path** —
+   `super::super::reemplazo::reemplazo_syscall` — which resolves to the same
+   module from `std::sys::alloc::reemplazo`, `std::sys::time::reemplazo` and
+   `std::sys::thread::reemplazo`.
+4. D4's alloc backend loses its private copy and calls the shared one; its
+   **behaviour** does not change.
+5. The patch series may **re-point** the file a previous patch created
+   (`0006` re-points `sys/alloc/reemplazo.rs`, which `0005` created), but the
+   frozen patch **files** `0001`–`0005` are not edited.
+
+**The invariant the mount must satisfy** (stated, then proved): in the real
+tree **and** in **every** host harness, `super::super::reemplazo` resolves to
+the **same** seam module. The seam's definition must live **outside** the
+mounted namespace, or the PAL's `extern` declaration collides with the
+harness's own definition (`E0428`).
+
+**Why it matters:** a patched `std` accumulates backends, and a seam that
+lives inside one of them is a seam the next backend cannot reach. One
+shared module is the only shape that survives the third backend.
+
+---
+
+## D-24 — UAL-6 lands **before** D5a; the ABI is contiguous `0..=44` after D5a
+
+**Decided by the operator on 2026-12-04.**
+
+D-18's order was **D4 → D5a + UAL-7 → UAL-6 → D6 + UAL-8 → D5b →
+D7/UAL-9**. UAL-6 (**40** `gfx_event_read`, **41** `gfx_wait_event`) has
+**no** dependency on the clock, and the GUI path is the stated headline
+deliverable — so the first two steps **swap**.
+
+**The decision:**
+
+1. The order becomes **D4 → UAL-6 → D5a + UAL-7 → D6 + UAL-8 → D5b →
+   D7/UAL-9**.
+2. Because **40** and **41** land first, the post-D5a ABI is **contiguous**:
+   **45 numbers, `0..=44`**. The ABI doc's title range, its "live surface is
+   the …" prose and its §4 table must all reflect that, and the drift guard
+   (`xtask/src/abi.rs`) enforces the **three-way** agreement (kernel ↔
+   `userlib` ↔ doc).
+3. The swap changes **no** design decision and **no** contract: UAL-6 and
+   the clock are independent.
+
+**Why it matters:** the ABI doc's title and prose are **machine-checked**
+(`xtask/src/abi.rs` parses both), so the shape of the ABI at the moment a
+slice lands is a **contract**, not a cosmetic detail. Recording the order
+flip keeps the next slice's doc update from being wrong.
