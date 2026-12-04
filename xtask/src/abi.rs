@@ -787,21 +787,45 @@ mod tests {
             .find(|(known_number, _, _)| *known_number == number)
     }
 
-    /// Normalise one source file with comment state carried across lines. The
-    /// literal-blanked, single-space projection is shared by the syscall guard
-    /// and the kernel-mm source pins, so neither develops a second parser.
-    pub(super) fn normalized_source_without_literals(source: &str) -> String {
+    /// Normalise one source file with comment state carried across lines. Each
+    /// returned entry is one non-empty source line: kernel-mm needles must match
+    /// within a line, never across an artificial join. Literal blanking and
+    /// comment handling remain shared with the syscall guard.
+    pub(super) fn normalized_source_without_literals(source: &str) -> Vec<String> {
         let mut normalizer = CodeNormalizer::default();
         source
             .lines()
             .map(|line| normalizer.normalize_line(line).without_literals)
             .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+            .collect()
     }
 
     fn normalized_search_projection(source: &str) -> String {
-        normalized_source_without_literals(source)
+        // Compatibility adapter for this module's ten single-line classifier
+        // tests. For those inputs this is byte-identical to the old projection;
+        // the production mm pins use the line-preserving vector directly.
+        normalized_source_without_literals(source).join(" ")
+    }
+
+    #[test]
+    fn normalized_mm_projection_cannot_match_across_source_lines() {
+        let source = "table_frames: [u64;\nMAX_TABLE_FRAMES_PER_PROCESS],";
+        let lines = normalized_source_without_literals(source);
+        assert_eq!(
+            lines,
+            ["table_frames: [u64;", "MAX_TABLE_FRAMES_PER_PROCESS],"]
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("table_frames: [u64; MAX_TABLE_FRAMES_PER_PROCESS]")),
+            "a needle must not match across two physical source lines"
+        );
+        assert_eq!(
+            normalized_search_projection(source),
+            "table_frames: [u64; MAX_TABLE_FRAMES_PER_PROCESS],",
+            "the classifier compatibility adapter must retain its separator"
+        );
     }
 
     #[test]
@@ -1318,16 +1342,38 @@ mod mm_source {
 
     const KERNEL_MM: &str = "kernel/src/userland/mm.rs";
 
-    fn only_tail<'a>(source: &'a str, marker: &str) -> &'a str {
-        let mut occurrences = source.match_indices(marker);
-        let Some((start, _)) = occurrences.next() else {
-            panic!("{KERNEL_MM}: required source marker is missing: `{marker}`")
-        };
-        assert!(
-            occurrences.next().is_none(),
-            "{KERNEL_MM}: required source marker is ambiguous: `{marker}`"
+    fn occurrences(source: &[String], marker: &str) -> Vec<(usize, usize)> {
+        source
+            .iter()
+            .enumerate()
+            .flat_map(|(line_index, line)| {
+                line.match_indices(marker)
+                    .map(move |(column, _)| (line_index, column))
+            })
+            .collect()
+    }
+
+    fn only_tail<'a>(source: &'a [String], marker: &str) -> (usize, &'a str) {
+        let found = occurrences(source, marker);
+        assert_eq!(
+            found.len(),
+            1,
+            "{KERNEL_MM}: required source marker must occur exactly once within one line: `{marker}`"
         );
-        &source[start..]
+        let (line_index, start) = found[0];
+        (line_index, &source[line_index][start..])
+    }
+
+    fn closing_brace(source: &[String], start: usize) -> usize {
+        source
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find(|(_, line)| line.trim() == "}")
+            .map(|(index, _)| index)
+            .unwrap_or_else(|| {
+                panic!("{KERNEL_MM}: unterminated source block at projected line {start}")
+            })
     }
 
     #[test]
@@ -1341,9 +1387,10 @@ mod mm_source {
         );
 
         // M17: a literal array length bypasses the policy-derived inventory.
-        // Missing, duplicated or differently typed declarations fail closed.
+        // Missing, duplicated, split-line or differently typed declarations
+        // fail closed; no needle is allowed to span two physical source lines.
         let declaration = "table_frames: [u64; ";
-        let tail = only_tail(&source, declaration);
+        let (_, tail) = only_tail(&source, declaration);
         let length = tail[declaration.len()..]
             .split_once(']')
             .unwrap_or_else(|| panic!("{KERNEL_MM}: unterminated table_frames array declaration"))
@@ -1356,13 +1403,11 @@ mod mm_source {
         // M21: TableLimit and NoFrames are distinct failure causes. Renaming
         // either one onto the other must not survive as equivalent behaviour.
         let enum_marker = "enum PrepareError {";
-        let enum_tail = only_tail(&source, enum_marker);
-        let enum_body = enum_tail[enum_marker.len()..]
-            .split_once('}')
-            .unwrap_or_else(|| panic!("{KERNEL_MM}: unterminated PrepareError enum"))
-            .0;
-        let variants = enum_body
-            .split(',')
+        let (enum_line, _) = only_tail(&source, enum_marker);
+        let enum_end = closing_brace(&source, enum_line + 1);
+        let variants = source[enum_line + 1..enum_end]
+            .iter()
+            .flat_map(|line| line.split(','))
             .map(str::trim)
             .filter(|variant| !variant.is_empty())
             .collect::<Vec<_>>();
@@ -1377,19 +1422,66 @@ mod mm_source {
             );
         }
 
+        // F3-1/P1: pin each construction site, not just the enum names. The
+        // parent-slot exhaustion cause is TableLimit; the physical allocator's
+        // failure cause is NoFrames. Swapping them must turn this test red.
+        let allocate_marker = "fn allocate_table(&mut self)";
+        let (allocate_line, _) = only_tail(&source, allocate_marker);
+        let allocate_end = closing_brace(&source, allocate_line + 1);
+        let allocate_body = &source[allocate_line + 1..allocate_end];
+        for (marker, cause) in [
+            (
+                ".get_mut(self.table_count)",
+                "the bounded parent-frame slot",
+            ),
+            (
+                ".ok_or(PrepareError::TableLimit)?;",
+                "inventory exhaustion reports TableLimit",
+            ),
+            (
+                "memory::alloc_zeroed().ok_or(PrepareError::NoFrames)?;",
+                "allocator failure reports NoFrames",
+            ),
+        ] {
+            assert_eq!(
+                occurrences(allocate_body, marker).len(),
+                1,
+                "{KERNEL_MM}: allocate_table must contain exactly one {cause} marker: `{marker}`"
+            );
+        }
+
         // Pin the behaviour as well as the names: both causes map to ENOMEM on
-        // the anonymous mmap path and on the surface preparation path.
-        let mmap_arm = "Err(PrepareError::NoFrames | PrepareError::TableLimit) => { free_frames(&frames); return ENOMEM; }";
+        // the anonymous mmap path and on the surface preparation path. Bodies
+        // are inspected line by line rather than through a joined projection.
+        let arm = "Err(PrepareError::NoFrames | PrepareError::TableLimit) => {";
+        let arms = occurrences(&source, arm);
         assert_eq!(
-            source.matches(mmap_arm).count(),
-            1,
+            arms.len(),
+            2,
+            "{KERNEL_MM}: expected exactly the mmap and surface PrepareError arms"
+        );
+        let mut mmap_arms = 0;
+        let mut surface_arms = 0;
+        for (arm_line, _) in arms {
+            let arm_end = closing_brace(&source, arm_line + 1);
+            let body = &source[arm_line + 1..arm_end];
+            let frees_frames = body.iter().any(|line| line.contains("free_frames("));
+            let mmap_returns = occurrences(body, "return ENOMEM;").len();
+            let surface_returns = occurrences(body, "return Err(ENOMEM);").len();
+            match (frees_frames, mmap_returns, surface_returns) {
+                (true, 1, 0) => mmap_arms += 1,
+                (false, 0, 1) => surface_arms += 1,
+                _ => panic!(
+                    "{KERNEL_MM}: PrepareError arm at projected line {arm_line} no longer has a unique mmap/surface ENOMEM shape"
+                ),
+            }
+        }
+        assert_eq!(
+            mmap_arms, 1,
             "{KERNEL_MM}: sys_mmap must map NoFrames and TableLimit to ENOMEM exactly once"
         );
-        let surface_arm =
-            "Err(PrepareError::NoFrames | PrepareError::TableLimit) => { return Err(ENOMEM); }";
         assert_eq!(
-            source.matches(surface_arm).count(),
-            1,
+            surface_arms, 1,
             "{KERNEL_MM}: map_surface must map NoFrames and TableLimit to ENOMEM exactly once"
         );
     }
