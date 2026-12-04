@@ -350,3 +350,185 @@ stays **40 numbers `0..=39`**; the D-15 block stays **40–60** with one
 canonical table; the spatial partition (`80c5fde`) stands; the "no address
 reuse" rule stands; the fail-closed discipline stands; the cross-model review
 rule stands.
+
+---
+
+## D-18 — D5 is split into **D5a** (the clocks) and **D5b** (the `std`-only remainder)
+
+**Decided by the operator on 2026-12-03.**
+
+The `std` port's stage **S1** is **ten** numbers — **42–51** under D-15 — and
+brief `20-std-port-s1.md` calls that whole set **D5**. Brief
+`30-ual6-8-input-timers-threads.md` merges **D5** with **UAL-7** and orders
+the work **D5 + UAL-7 → UAL-6 → D6 + UAL-8 → D7 → UAL-9**.
+
+Ten syscalls across four surfaces (kernel, `userlib` mirror, `docs/syscall-abi.md`,
+the plan's table) plus the patched `std` is not one reviewable slice: a
+single F2 in any one of the ten sinks the whole thing, and a reviewer must
+attack ten contracts at once.
+
+**The decision: D5 is split.**
+
+| Slice | Numbers | Names | Consumers |
+|---|---|---|---|
+| **D5a + UAL-7** | **42**, **43**, **44** | `clock_monotonic`, `clock_realtime`, `clock_sleep` | `std` **and** UAL-7 |
+| **D5b** | **45**–**51** | `random_bytes`, `fs_seek`, `fs_truncate`, `fs_unlink`, `fs_rename`, `proc_args`, `mem_map_aligned` | `std` only |
+
+**The order becomes:**
+**D4 → D5a + UAL-7 → UAL-6 → D6 + UAL-8 → D5b → D7 + UAL-9.**
+
+**Why this order, and why D5b moved after UAL-8.**
+
+1. **42–44 are the only D5 numbers with a second, independent consumer.**
+   UAL-7's frame pacing is a *separate* obligation from the `std` PAL's
+   `Instant`/`SystemTime`/`sleep`, and the two prove the same contract from
+   two directions. They deserve their own slice and their own proof.
+2. **D5b is not on the `std`-runtime critical path.** A `std`-linked binary
+   needs stdio, a clock, `std::rt` and the TLS-destructor path to *run*:
+   stdio is already live (`NR_WRITE`/`NR_READ`), the clock is **D5a**, and
+   `std::rt`'s TLS destructors need **UAL-8**. D5b adds *capability*
+   (`HashMap`'s `RandomState`, file operations, `env::args`, alignments above
+   4 KiB) — not runnability. So moving D5b after UAL-8 delays no
+   runnability.
+3. **The GUI path is the stated headline.** UAL-6 (the input queue) is the
+   prerequisite for click-driven UI and for the GPUI packet's
+   `Window::poll_event` to swap its **body** without changing its signature.
+   D5b has no GUI consumer at all, so putting it ahead of UAL-6 would spend
+   seven syscalls of review on nothing the GUI needs.
+4. **`mem_map_aligned` (51) belongs with D5b.** D4's allocator **refuses**
+   alignments above 4 KiB (the live `mmap`/`munmap` cannot trim a sub-range,
+   and an over-allocated mapping's base cannot be recovered from
+   `(ptr, layout)`). Splitting lets D5b introduce the syscall **and** retire
+   D4's restriction in the same slice — a cleaner story than D4 shipping a
+   restriction that a later slice lifts.
+5. **D5b must also wire up D3b.** `sys/random/reemplazo` (D3b) currently
+   **fails loudly** for want of an entropy syscall; `random_bytes` (**45**) is
+   what makes it work, and that obligation belongs to D5b.
+
+**What is unchanged.** The live ABI stays **40 numbers `0..=39`**; the D-15
+block stays **40–60** with one canonical table; each number still lands in
+the kernel, the `userlib` mirror and `docs/syscall-abi.md` **in the same
+change** (the ABI drift guard `xtask/src/abi.rs` fails closed when those
+three disagree). Nothing is implemented twice: UAL-7 and D5a are the **same**
+three clocks, and UAL-8 and D6 are the **same** six thread/TLS/futex
+numbers.
+
+**The packet:** `docs/agent-briefs/35-std-d5a-ual7-clocks.md`. It also
+settles the clock's **resolution** — the **PIT tick** (`pit::HZ` = 100, so
+**10 ms**) is the time base, with no PIT-counter read, no `rdtsc`
+calibration and no `HZ` change in this slice, and the realtime clock's
+fractional part is **zero** because the CMOS RTC has no sub-second field.
+Those three refusals are recorded there so a later slice does not relitigate
+them silently.
+
+---
+
+## D-19 — The `MAX_LIVE_VMAS` raise (16 → 38) is ratified as a scoped amendment to brief 26
+
+**Decided by the operator on 2026-12-03**, after D1's cross-review
+(`78e8196`, MiniMax-M3.1-Flash, PASS-WITH-FIXES) returned finding **F2-2**:
+the raise **contradicts** the packet that authorised it.
+
+**The conflict, stated exactly.** Brief `26-std-d1-page-cap-raise.md` says
+three times that the VMA limit is not D1's to move: the constants table
+(`:109` — *"not changed by D1"*), the rules list (`:170-171` — *"The 16-VMA
+limit … all stay. D1 raises the **page** cap only"*), and the reviewer's own
+checklist (`:224`). D1 raised `MAX_LIVE_VMAS` from **16** to **38**. That is a
+**scope overrun**, and the review is right to flag it.
+
+**The decision: ratify the raise, and fix the packet's silence.** The raise
+is **not** reverted; the packet is amended, because:
+
+1. **The measurement supports it.** D1's host allocation-call probe measured
+   a **peak of 8 concurrent runtime VMAs** over **128 allocation cycles**
+   (771 calls, 24,036 requested bytes), and that peak **includes** hashbrown's
+   *allocate-the-replacement-before-releasing-the-old* transient. Adding the
+   **4** loader/stack VMAs and the **2** surface VMAs gives a measured
+   requirement of **14** concurrently live VMAs. The cap of **38** is that
+   measurement plus a **named** 4× headroom allowance for richer chat/editor
+   temporaries — the same shape as the page cap's own headroom reasoning,
+   which the reviewer re-derived and found conservative.
+2. **It fits the kernel's stack budget.** `VmaSet` embeds
+   `regions: [Region; MAX_LIVE_VMAS]`; `Region` is **32 bytes**, so the
+   raise adds **704 bytes** to a struct the kernel copies **by value** onto
+   the 16 KiB per-PID kernel stack. The reviewer's own conservative
+   worst-path figure (`sys_munmap`, **4,328 B = 26.4 %** of 16,384 B) already
+   accounts for the raised array — **73.6 % margin remains**. Reverting to 16
+   would buy margin that nothing needs, at the cost of a cap that could
+   refuse a legitimate `std` workload.
+3. **The cap's *purpose* is preserved.** `MAX_LIVE_VMAS` is a **runaway
+   bound**: the 39th concurrently live VMA still returns `ENOMEM` loudly. The
+   packet's own rule (*"Keep the runaway bound"*) holds.
+4. **Reverting would be churn with a real cost.** D1 is landed, gate-green
+   and cross-reviewed except for the two F2s. Splitting the constant out now
+   means re-measuring, re-deriving and re-reviewing a slice whose *actual*
+   defect (F2-1, the surface-band derivation) lives somewhere else entirely.
+   The right move is to fix the real defect and record the paperwork.
+
+**What this decision does *not* do.** It does not ratify D1's
+`MAX_TABLE_FRAMES_PER_PROCESS = 5` derivation — that is **F2-1**, it rests on
+a false premise about the surface band's *span*, and it is fixed by a
+**separate slice** (`36-d1-f2-surface-band-bound.md`). It does not ratify the
+commit message's stack-margin arithmetic (**F3-1**: it omitted the arrays
+sized by `MAX_PAGES_PER_MAPPING`; the real worst path is **4,328 B = 26.4 %**,
+not the claimed 7.67 %). It does not waive the cross-model review rule.
+
+**What changed in the repository.** Brief 26 carries an **operator amendment**
+at its head (D-19) that states the ratification, and its two now-false
+sentences (`:109` and `:170-171`) are marked superseded. The constant in
+`mmpolicy/src/lib.rs:77` stays **38**.
+
+**The general lesson, recorded because it will recur:** a packet's silence
+about a constant is **not** permission to move it, and an implementation that
+moves it anyway is **not** thereby right — but when the measurement supports
+the value and the reviewer independently confirms the budget, the correct
+repair is to **ratify explicitly and fix the packet**, not to revert a
+sound change for a paperwork defect.
+
+---
+
+## D-20 — GLM-5.3-Flash is the **first** code fallback when Kimi does not respond
+
+**Decided by the operator on 2026-12-03** ("if Kimi don't respond, then use
+GLM").
+
+D-14 fixed the **last** fallback (Laguna XS 2.1). It did not say what happens
+in the **middle** of the chain for **code**, and the two rules had drifted
+apart: `AGENTS.md` says MiniMax and GLM are both usable "for coding only when
+the Kimi provider is degraded", while D-14's chain lists MiniMax **before**
+GLM for every kind of work.
+
+**The decision.**
+
+1. **Code** (and **docs** that carry code, e.g. a brief that transcribes an
+   API): when the Kimi provider is **degraded** — HTTP 429, "Service
+   temporarily overloaded", "router policy class \"default\" queue
+   `max_wait_ms` limit reached", or a **stall** — the next author is
+   **GLM-5.3-Flash** (`nvidia/z-ai/glm-5.3-flash`). It is **not** MiniMax.
+   MiniMax-M3.1-Flash is the **review-side** model: it is the natural
+   reviewer for a GLM-authored slice, and it remains the primary model for
+   **research, analysis, audits and review reports**.
+2. **A failed attempt is retried, never silently replaced.** The rule from
+   `AGENTS.md` is unchanged in substance: the replacement must be **recorded**
+   (author and reviewer in the milestone report and in the ledger), and the
+   slice still needs a **cross-model review**. A Kimi attempt that dies
+   mid-write leaves an **untrusted draft** — the successor judges it against
+   the packet rather than inheriting it.
+3. **The cross-model review requirement is unchanged.** A GLM-authored slice
+   needs a reviewer that is **not** GLM. A GLM-authored **packet** (the GPUI
+   amendment) needs a **fresh** review by a model that did not author it,
+   before the slice it gates starts.
+4. **Laguna XS 2.1** (D-14) remains the **last** fallback, taken only when
+   **both** Kimi and GLM have actually failed.
+5. **The Kimi concurrency cap of two** is unchanged, and it is a cap on
+   **Kimi** agents specifically: a GLM agent does not consume a Kimi slot.
+
+**Why:** the observed failures are **infrastructural** (saturation), not
+correctness signals, and one of them died *after* leaving complete, correct
+work. The pipeline should keep moving without weakening the review
+discipline; a model change is a **routing** event, recorded, never a silent
+quality waiver.
+
+**What changed in the repository:** `AGENTS.md`'s *Model routing and review
+policy* now says **GLM-5.3-Flash** is the first code fallback and names
+MiniMax as the review-side default, mirroring this decision.

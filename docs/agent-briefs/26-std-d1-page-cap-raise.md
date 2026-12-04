@@ -6,6 +6,28 @@ landed** (D1 sizes a cap from that artifact, so the scanner that certifies it
 must be the trustworthy one). **Independent of UAL-5's B2** — it touches no
 syscall number and no file that B2 touches.
 
+> **Operator amendment — D-19 (2026-12-03).** D1 **landed** as `78e8196`
+> and its cross-review returned **PASS-WITH-FIXES** (0 F1, **2 F2**, 4 F3).
+> Two things changed relative to the text below:
+>
+> 1. **The `MAX_LIVE_VMAS` raise (16 → 38) is ratified** — it was outside
+>    this packet's scope (see §2's "Do not lower any other bound" rule,
+>    which this packet wrote too narrowly), but the raise itself is
+>    justified and **fits the kernel's stack budget**. D-19 records the
+>    ratification; the two sentences below that say the VMA limit is
+>    "not changed by D1" are **superseded** by it. The rest of §2's rules
+>    stand unchanged.
+> 2. **The `MAX_TABLE_FRAMES_PER_PROCESS` derivation in D1 is wrong** — it
+>    rested on a false premise about the surface band's *span*. That is a
+>    **separate slice** (`36-d1-f2-surface-band-bound.md`), not a change to
+>    this packet's page caps.
+>
+> The reviewer also **corrected one number** in D1's own report: the loader
+> charges **5** parent table frames (root + 1 PDPT + 1 PD + 2 PTs), not the
+> "~7" this repository recorded in `81df906` — a 1 GiB delta is **one** PDPT,
+> so the ELF and the ring-3 stack share `PDPT[0]` and differ at `PD[0]` vs
+> `PD[511]`.
+
 **Author:** Kimi K3.1 Pro. **Reviewer:** a model that did not author it.
 
 ## The goal, in one line
@@ -106,7 +128,7 @@ Current values (verify them in the tree — do not trust this list):
 |---|---|---|
 | `MAX_LIVE_PAGES` | 64 | live pages per process (256 KiB at 4 KiB), across all of its **non-surface** mappings |
 | `MAX_PAGES_PER_MAPPING` | 64 | pages in one mapping; `MAX_MAPPING_BYTES` (derived) = 64 × 4096 = **256 KiB** of *requested* bytes in one anonymous mapping |
-| `MAX_LIVE_VMAS` | 16 | live mappings per process — **not** changed by D1 |
+| `MAX_LIVE_VMAS` | 16 | live mappings per process — **not** changed by D1 *(superseded by D-19: D1 raised it to 38 and the operator ratified that raise; see the amendment at the top)* |
 | `MAX_WINDOW_SPAN` | 1 MiB | the **address window** above the `brk` range that an allocation may occupy — an *address-space* bound, **not** a byte cap, and **not** changed by D1 |
 
 **Two constants that look alike and are not.** `MAX_MAPPING_BYTES` (256 KiB)
@@ -172,6 +194,10 @@ The commit message must record, **exactly**:
   window's role as an *address-space* bound, and the "no address reuse" rule
   all stay. D1 raises the **page** cap only, and only as far as the
   measurement justifies.
+  *(Amended by D-19: D1 also raised the VMA cap 16 → 38, and the operator
+  ratified it — the VMA cap was **raised**, not lowered, so the rule's
+  direction holds; but it was a scope overrun this packet did not authorise,
+  and D-19 makes the authorisation explicit rather than retrospective.)*
 - **Keep the runaway bound.** Whatever the new cap is, it must be a number
   that a runaway loop hits. If the author raises it to something unbounded
   ("just make it big enough"), the slice has failed.
