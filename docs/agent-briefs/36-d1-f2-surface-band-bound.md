@@ -47,6 +47,17 @@ entry overhead is **440 + 40 + 168 + 184 = 832 B**.
 | `sys_munmap` | 3,240 | 832 | **4,072 B** | **24.853516 %** | 12,312 B | 843 B |
 | `teardown_pid` | 3,176 | 832 | **4,008 B** | **24.462891 %** | 12,376 B | 907 B |
 
+> **This table and its verdict were refuted by the fix's own cross-review**
+> (MiniMax-M3.1-Flash, report `review-d1b-fix.md`): the four rows are all mm
+> chains, the real worst per-PID chain was the **spawn/loader** chain
+> (`int 0x80 → dispatch_spawn → load::load → elf::parse`, **8,760 B =
+> 53.466797 %** — 3,845 B over the 4,915 B threshold, unchanged in the parent
+> `cd295cb`), so **STOP 6 fired both before and after** `752af2b`. The
+> teardown row also charged the 832 B syscall entry where the real caller is
+> `exit_current` (a +256 B over-count), and the host model under-counted the
+> measured mmap row (4,152 vs 4,632 B). **STOP 6 does not fire after the
+> fix** below is superseded by the F1-fix subsection.
+
 **STOP 6 does not fire after the fix.** The worst measured path is 4,632 B,
 below 30 % with the breakdown above. This is a static release-frame bound, not
 a runtime stack-watermark measurement; no Docker/QEMU lane was run.
@@ -68,6 +79,79 @@ the production syscall guard still uses `parse_constants` unchanged.
 objdump-dependent. GNU renders `F3 0F BC` as allowed `repz bsfq`; Apple/LLVM
 renders `tzcntq`, which the current forbidden-other list rejects. The ISA build
 flags and target code generation baseline were not changed by this slice.
+
+## F1-fix addendum — every reachable per-PID chain, measured (supersedes the verdict above)
+
+The review's F1 is closed with **Design A** (the same static-scratch discipline
+`752af2b` used for `sys_mmap`): the loader's heavy state — the parsed `ElfImage`
+(672 B), the whole `UserPageTable` (~1.6 KiB) and the `LoadedProcess` the spawn
+syscall used to materialise in its own frame — now lives in `load`'s static
+`LOADED` scratch. `memory::init_user_page_table` builds the table **in place**,
+so the 1.6 KiB value never exists on a kernel stack; `sys_spawn` reads the
+loaded process through `load::with_loaded` and finishes it with
+`release_loaded` (success) or `destroy_loaded` (failure). The scratch is
+single-boot-core, IF=0 (vector 0x80 is an interrupt gate; the boot path never
+enables interrupts), never yields while occupied, and a second `load` while one
+is in flight is refused (`LoadError::ScratchBusy`) instead of overwriting.
+
+Post-fix frames (`objdump -d --demangle`, release `x86_64-unknown-none`;
+frame = prologue pushes + `subq $N, %rsp`): `dispatch_spawn` **72** (was
+3,208), `load::load` **1,480** (was 3,928), `elf::parse` 792, `sys_mmap` 264,
+`ProcessMm::initialize` 2,744, `dispatch_gfx_surface` 168, `sys_munmap` 3,240,
+`teardown_pid` 3,176, `dispatch_inner` **440**, `syscall_hook` 40,
+`interrupt_dispatch` 168, `sched::reset` 744, `sched::schedule` 88,
+`exit_current` 184, `fault_proof_resume` 72, `first_frame` 88, `terminate` 40,
+`fault_hook` 88. Entry terms: syscall **832** (184 + 168 + 40 + 440), IRQ
+**352**, exit **392**.
+
+Every reachable per-PID chain, with one 8 B return address per call level
+beyond the entry term's own and the ≤ 15 B worst-case `andq $-16` slack
+charged:
+
+| chain (entry) | frames | + RAs + slack | total | % of 16,384 B |
+|---|---:|---:|---:|---:|
+| **NR_SPAWN** `dispatch_spawn → load::load → elf::parse` (832) | 3,176 | +40 +15 | **3,231 B** | **19.72 %** |
+| `sys_mmap → initialize → elf::parse` (832) | 4,632 | +40 +15 | **4,687 B** | **28.61 %** |
+| `sched::reset → initialize → elf::parse` (352, boot-time callers) | 4,632 | +24 +15 | 4,671 B | 28.51 % |
+| `dispatch_gfx_surface → initialize → elf::parse` (832) | 4,536 | +40 +15 | 4,591 B | 28.02 % |
+| `sched::schedule → initialize → elf::parse` (832) | 4,456 | +40 +15 | 4,511 B | 27.53 % |
+| `sys_munmap` (832) | 4,072 | +24 +15 | 4,111 B | 25.09 % |
+| `teardown_pid` via kill (832 + 72 + 40) | 4,120 | +40 +15 | 4,175 B | 25.48 % |
+| `exit_current → initialize → elf::parse` (392) | 4,112 | +24 +15 | 4,151 B | 25.36 % |
+| `sched::first_frame → initialize → elf::parse` (352, fault proofs) | 3,976 | +24 +15 | 4,015 B | 24.51 % |
+| `fault_proof_resume → initialize → elf::parse` (352) | 3,960 | +24 +15 | 3,999 B | 24.41 % |
+| `teardown_pid` via `exit_current` (392) | 3,752 | +24 +15 | 3,791 B | 23.14 % |
+| `teardown_pid` via `fault_hook` (352 + 88) | 3,616 | +16 +15 | 3,647 B | 22.26 % |
+
+**Honest statement of the refuted claim:** the previous figure ("the measured
+worst path is 4,632 B = 28.27 %, so STOP 6 does not fire") was **false**. The
+true worst path at `752af2b` was **8,760 B = 53.466797 %** through the
+spawn/loader chain the enumeration never covered — **3,845 B over** the 4,915 B
+STOP-6 threshold — and at this tree's parent it measured **9,096 B =
+55.517578 %** (the entry term had regrown 440 → 776 B in `8d9ba23`; the loader
+fix also returns `dispatch_inner` to 440 B). **After this fix the worst
+enumerated chain is the mmap/reset one at 4,632 B measured / 4,687 B with the
+slack terms = 28.61 %**, so **STOP 6 does not fire on every enumerated
+per-PID chain** — now machine-checked in `mmpolicy/tests/std_caps.rs`, bound
+to the worst row, with the ≤ 30 % rule and the 4,915 B threshold themselves
+pinned, and the enumeration pinned by call-site counts (a new `elf::parse`,
+`initialize`, `load`, `publish_process`, `teardown_pid`, `map_surface` or
+`dispatch_spawn` call site fails the suite until its chain is enumerated).
+
+**Flagged, not asserted:** the console/fs/ipc/net/gfx_window/gfx_event dispatch
+arms' full callee depth is not row-ed here — a linear-rsp walk over the binary
+over-approximates multi-block functions (it estimates the TLS/net chain at
+~19.5 KiB, which the green `TLS_OK`/`GIT_*` lanes refute as a reservation
+claim), and the TLS chain's only runtime path today is the 128 KiB boot stack.
+A ring-3 TLS dispatch would need its own measurement before it can be called
+bounded. The `teardown_pid` row uses the three **real** entries; the old row's
+832 B entry substitution (+256 B over-count) is gone. The frame constants are
+transcribed from the listing (F3-7's documentation option) with the structural
+scratch pins as the mutation-detectable counterpart; the `allocate_table`
+order pin (F3-6) now lives in `xtask/src/abi.rs` beside the presence pins.
+
+**The review of this fix is still required** (Kimi K3.1 Pro, reviewer of
+record under D-30); no Docker/QEMU lane was run.
 
 ## 0. What this is
 

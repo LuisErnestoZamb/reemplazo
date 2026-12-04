@@ -30,6 +30,12 @@ static BITMAP: [AtomicU64; WORD_COUNT] = [const { AtomicU64::new(u64::MAX) }; WO
 pub struct Frame(u64);
 
 impl Frame {
+    /// The null frame handle: never allocated (frame 0 is reserved low
+    /// memory), so it can only ever name an inert placeholder.
+    pub const fn null() -> Self {
+        Self(0)
+    }
+
     /// Physical address of the frame's first byte.
     pub fn start_phys(self) -> u64 {
         self.0 * FRAME_SIZE
@@ -474,6 +480,19 @@ mod user_space {
     }
 
     impl UserPageTable {
+        /// An inert table set: both inventories are empty, so
+        /// [`free_user_page_table`] over it frees nothing and no walk can
+        /// succeed. [`init_user_page_table`] brings one to life in place;
+        /// the loader's static scratch keeps one so the 1.6 KiB value never
+        /// has to exist on a kernel stack.
+        pub const EMPTY: Self = Self {
+            root: Frame::null(),
+            tables: [Frame::null(); MAX_USER_TABLES],
+            n_tables: 0,
+            pages: [Frame::null(); MAX_USER_PAGES],
+            n_pages: 0,
+        };
+
         fn new(root: Frame) -> Self {
             let table = Self {
                 root,
@@ -509,22 +528,31 @@ mod user_space {
         }
     }
 
-    /// Create a new process PML4: copy the kernel identity map from CR3 into
-    /// entry 0 with U/S cleared, then let [`map_user_page`] build the private
-    /// PML4[1] hierarchy on demand.
-    pub fn create_user_page_table() -> Option<UserPageTable> {
-        let root = alloc_zeroed()?;
-        let kernel_pml4 = current_pml4()?;
+    /// Create a new process PML4 **in `out`**: copy the kernel identity map
+    /// from CR3 into entry 0 with U/S cleared, then let [`map_user_page`]
+    /// build the private PML4[1] hierarchy on demand. Returns false when a
+    /// frame is unavailable; `out` is then left untouched. Building in place
+    /// (instead of returning the 1.6 KiB value) keeps the loader's heavy
+    /// state in its static scratch and off the per-PID kernel stack.
+    pub fn init_user_page_table(out: &mut UserPageTable) -> bool {
+        let Some(root) = alloc_zeroed() else {
+            return false;
+        };
+        let Some(kernel_pml4) = current_pml4() else {
+            free(root);
+            return false;
+        };
         let kernel_entry = read_entry(kernel_pml4, 0);
         if kernel_entry & PT_PRESENT == 0 {
             free(root);
-            return None;
+            return false;
         }
         // Lower levels of the boot map are already supervisor-only (2 MiB PDE
         // value 0x83); clearing U/S here makes the entire identity map
         // inaccessible from ring 3 at the top level as well.
         write_entry(root, 0, kernel_entry & !PT_USER);
-        Some(UserPageTable::new(root))
+        *out = UserPageTable::new(root);
+        true
     }
 
     /// Walk `parent` and return (creating if absent) the child table for one
