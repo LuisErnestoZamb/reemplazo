@@ -79,12 +79,14 @@ const PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const LEAF_FLAGS: u64 = PT_PRESENT | PT_USER | PT_RW;
 
 /// `mmpolicy` owns the parent-frame inventory bound used by `table_frames`.
-/// The adjacent 4 MiB anonymous window and 4 MiB surface band each intersect
-/// at most three 2 MiB PTs in worst-case alignment and share one boundary PT:
-/// 3 + 3 - 1 = 5. The loader owns root/PDPT/PD; parents allocated here are
-/// cumulative because munmap and process drain never free them. Keeping the
-/// arithmetic in `mmpolicy` lets host tests prove the array cannot drift small.
-/// `allocate_table` fails with TableLimit/ENOMEM before a sixth frame is added.
+/// The adjacent 4 MiB anonymous window and 16 MiB surface band span 20 MiB;
+/// worst-case page alignment intersects eleven 2 MiB PTs, including their one
+/// shared boundary PT. The whole user window is one GiB, so the loader already
+/// owns the root, PDPT and PD, and only PT frames are new here. Parents allocated
+/// here are cumulative because munmap and process drain never free them. Keeping
+/// the arithmetic in `mmpolicy` lets host tests prove the array cannot drift
+/// small. `allocate_table` fails with TableLimit/ENOMEM before a twelfth frame
+/// is added.
 
 #[derive(Clone, Copy)]
 struct ProcessMm {
@@ -96,12 +98,11 @@ struct ProcessMm {
     /// because loader and mmap mappings can share every parent level.
     table_frames: [u64; MAX_TABLE_FRAMES_PER_PROCESS],
     table_count: usize,
-    /// The pure allocation policy: high-water address, live-page count, and
-    /// the VMA array live in `mmpolicy` so the rules are host-testable.
+    /// The pure allocation policy: both no-reuse high-water marks, live-page
+    /// counts, and the VMA array live in `mmpolicy` so the rules are
+    /// host-testable. In particular, `vmas.surface_next()` is the only surface
+    /// band cursor; there is no kernel-side duplicate that could drift.
     vmas: VmaSet,
-    /// First unused VA in the dedicated surface band. This is independent of
-    /// the anonymous high-water mark and also never moves backwards.
-    surface_next: u64,
 }
 
 impl ProcessMm {
@@ -112,7 +113,6 @@ impl ProcessMm {
         table_frames: [0; MAX_TABLE_FRAMES_PER_PROCESS],
         table_count: 0,
         vmas: VmaSet::new(0, 0),
-        surface_next: 0,
     };
 
     /// Allocate and record a parent before it can be linked into the live
@@ -224,7 +224,6 @@ impl ProcessMm {
             table_frames: self.table_frames,
             table_count: self.table_count,
             vmas,
-            surface_next: window.limit(),
         };
         Ok(())
     }
@@ -749,7 +748,7 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
         };
         mm.initialize(root, layout)?;
 
-        let start = mm.surface_next;
+        let start = mm.vmas.surface_next();
         let band_end = layout.stack_base.min(USER_END);
         if start < mm.vmas.limit()
             || band_end < mm.vmas.limit()
@@ -763,7 +762,9 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
         }
 
         // Run the pure policy against a snapshot first. The real set cannot
-        // change under this IF=0 span, so the later insertion must succeed;
+        // change under this IF=0 span, and both calls receive this same start
+        // and length from the one policy-owned cursor, so the dry run and real
+        // insertion refuse identically. The later insertion must succeed;
         // should that invariant ever break, the PTE rollback below is exact.
         let mut policy_check = mm.vmas;
         policy_check
@@ -852,7 +853,6 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
             rollback_surface_committed(start, pages, ptes);
             return Err(errno.code());
         }
-        mm.surface_next = end;
         mm.publish();
         Ok(start)
     })

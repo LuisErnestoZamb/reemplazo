@@ -107,6 +107,13 @@ pub const MAX_SURFACE_PAGES_PER_PROCESS: usize = 1024;
 /// Maximum mapped bytes in one surface.
 pub const MAX_SURFACE_MAPPING_BYTES: u64 = MAX_SURFACE_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
 
+/// Maximum cumulative byte span of the no-reuse surface band.
+///
+/// This is a churn limit, not a live-page limit: 4,096 pages = 16 MiB admits
+/// four full-screen (1,000-page) surface lifetimes with 96 pages remaining.
+/// Unmapping releases live pages but never rewinds this span.
+pub const MAX_SURFACE_SPAN_BYTES: u64 = 4096 * PAGE_SIZE;
+
 /// The two-bit shared-surface handle tag in bits 30..=31.
 ///
 /// Volume-fd and socket handles carry only one of those bits and therefore
@@ -498,23 +505,28 @@ pub const fn max_table_frames_for_adjacent_spans(
 
 /// Parent-frame inventory shared by the anonymous window and surface band.
 ///
-/// Each range is at most 4 MiB. Worst-case alignment intersects three PTs per
-/// range, and adjacent ranges share one boundary PT: 3 + 3 - 1 = 5. The loader
-/// already owns root/PDPT/PD; parent frames created here are cumulative and are
-/// never reclaimed by `munmap` or process drain.
-pub const MAX_TABLE_FRAMES_PER_PROCESS: usize = match max_table_frames_for_adjacent_spans(
-    MAX_WINDOW_SPAN,
-    MAX_SURFACE_PAGES_PER_PROCESS as u64 * PAGE_SIZE,
-) {
-    Some(frames) => frames,
-    None => usize::MAX,
-};
+/// The anonymous window spans at most [`MAX_WINDOW_SPAN`] and the surface band
+/// spans at most [`MAX_SURFACE_SPAN_BYTES`]; the two are adjacent, so they share
+/// one boundary PT. The whole user window is one GiB, so the loader already owns
+/// the root, the PDPT and the PD, and only PT frames are new here. Parent frames
+/// created here are cumulative and are never reclaimed by `munmap` or process
+/// drain. At 4 MiB + 16 MiB, worst-case alignment needs 11 PT frames.
+pub const MAX_TABLE_FRAMES_PER_PROCESS: usize =
+    match max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, MAX_SURFACE_SPAN_BYTES) {
+        Some(frames) => frames,
+        None => usize::MAX,
+    };
 
 /// Does the bounded parent-frame inventory admit these adjacent spans?
 ///
 /// This is a host-testable model of the kernel array's fail-closed capacity
-/// check. A larger layout or overflowing arithmetic is refused, never truncated.
+/// check. A surface span beyond the policy's cumulative bound is refused even
+/// when alignment alone would still fit the array. A larger layout or
+/// overflowing arithmetic is refused, never truncated.
 pub const fn table_frame_inventory_admits(window_span_bytes: u64, surface_span_bytes: u64) -> bool {
+    if surface_span_bytes > MAX_SURFACE_SPAN_BYTES {
+        return false;
+    }
     match max_table_frames_for_adjacent_spans(window_span_bytes, surface_span_bytes) {
         Some(required) => required <= MAX_TABLE_FRAMES_PER_PROCESS,
         None => false,
@@ -967,6 +979,8 @@ pub struct VmaSet {
     limit: u64,
     live_pages: usize,
     surface_pages: usize,
+    /// Highest surface end ever inserted; initialised to the band's base.
+    surface_next: u64,
     regions: [Region; MAX_LIVE_VMAS],
 }
 
@@ -980,6 +994,7 @@ impl VmaSet {
             limit,
             live_pages: 0,
             surface_pages: 0,
+            surface_next: limit,
             regions: [Region::EMPTY; MAX_LIVE_VMAS],
         }
     }
@@ -1009,6 +1024,15 @@ impl VmaSet {
     /// kernel registry and therefore are not included here.
     pub const fn surface_pages(&self) -> usize {
         self.surface_pages
+    }
+
+    /// First unused address in the dedicated surface band.
+    ///
+    /// This is the policy's only surface-band cursor. It advances only after a
+    /// successful insertion and never rewinds on release, so addresses cannot
+    /// be reused and the cumulative span stays bounded.
+    pub const fn surface_next(&self) -> u64 {
+        self.surface_next
     }
 
     /// The live-page budget per process.
@@ -1101,7 +1125,11 @@ impl VmaSet {
     /// or the anonymous allocation window. They consume one of the shared VMA
     /// slots but charge only the independent per-process surface-page budget:
     /// [`Self::live_pages`] and the anonymous high-water mark do not move.
-    /// Failure is atomic, including overlap and budget failures.
+    ///
+    /// The base may not precede the surface band's high-water mark, and the new
+    /// end may not exceed `limit + MAX_SURFACE_SPAN_BYTES`. The mark advances
+    /// only after every check succeeds. Failure is atomic, including address,
+    /// overlap, cumulative-span, live-budget and VMA-slot failures.
     pub fn insert_surface(&mut self, base: u64, mapped_len: u64) -> Result<Region, Errno> {
         if mapped_len == 0
             || mapped_len > MAX_SURFACE_MAPPING_BYTES
@@ -1112,6 +1140,16 @@ impl VmaSet {
         }
         let pages = usize::try_from(mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
         let end = base.checked_add(mapped_len).ok_or(Errno::Fault)?;
+        if base < self.surface_next {
+            return Err(Errno::Fault);
+        }
+        let band_limit = self
+            .limit
+            .checked_add(MAX_SURFACE_SPAN_BYTES)
+            .ok_or(Errno::NoMemory)?;
+        if end > band_limit {
+            return Err(Errno::NoMemory);
+        }
         if ranges_overlap(base, end, self.window_start, self.limit) {
             return Err(Errno::Fault);
         }
@@ -1142,6 +1180,7 @@ impl VmaSet {
         };
         *slot = region;
         self.surface_pages = new_surface_pages;
+        self.surface_next = end;
         Ok(region)
     }
 
@@ -1149,8 +1188,10 @@ impl VmaSet {
     ///
     /// This removes only the VMA and its surface-page charge. The caller owns
     /// the backing frames and must clear the captured PTEs before freeing them.
-    /// A wrong base/length is [`Errno::Invalid`]; corrupt bookkeeping is
-    /// [`Errno::Fault`]. Every refusal leaves the set unchanged.
+    /// The surface-band high-water mark deliberately does not rewind: released
+    /// addresses remain consumed. A wrong base/length is [`Errno::Invalid`];
+    /// corrupt bookkeeping is [`Errno::Fault`]. Every refusal leaves the set
+    /// unchanged.
     pub fn release_surface(&mut self, base: u64, mapped_len: u64) -> Result<Region, Errno> {
         let Some(index) = self.regions.iter().position(|region| {
             region.is_surface() && region.base == base && region.mapped_len == mapped_len
