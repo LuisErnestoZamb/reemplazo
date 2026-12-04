@@ -1,6 +1,6 @@
 # Current state — the ledger
 
-**Snapshot:** 2026-12-03, branch `main`, HEAD `ab6869b`.
+**Snapshot:** 2026-12-03, branch `main`, HEAD `3f8da09`.
 Keep this file short. It is the first thing an agent reads and the last thing
 it should have to re-derive.
 
@@ -15,13 +15,11 @@ it should have to re-derive.
 
 | Item | Owner | What it is doing |
 |---|---|---|
-| **The install-lane fix slice** (5 commits) | Kimi K3.1 Pro | (1) **`fix(git)`** — the push pack cap: `PUSH_PACK_CAP` (`kernel/src/git_store.rs:100`) is **2 MiB**, but the repo's graph is now **425 tree+blob objects** (+1 local commit) and the full non-delta `miniz_oxide`-level-1 encoding measures **2,101,002 bytes** — **3,850 bytes over**. Raise to **8 MiB** (3.99× headroom; peak push heap ≈ 3 copies ≈ 24 MiB ≈ 0.8 % of 2.9 GB). Do **not** change `PACK_ZLIB_LEVEL` (level 1 is a documented policy). Fix the stale comments ("123 blobs … well under 1 MiB"; "largest blob ~160 KiB" — actually **235,628 bytes**) and make the `PackTooLarge` line self-diagnosing via a new `PackWriter` length accessor + host test. (2) **`build`** — `INSTALL_TIMEOUT` 90 s → **300 s** with the measured phase breakdown. (3) **`test(mmpolicy)`** — pin the page-rounding clause the `9fff4e2` review found open (F2-1): one assertion `checked_surface_info(32, 32, 4096, 1, true) == Ok(SurfaceInfo{32,32})` kills the two survivors `+PAGE_SIZE` / `+PAGE_SIZE+1`. (4) **`build`** — the lanes must **fail fast** when the guest halts: the generic `wait_for_markers`/`boot_assert` collector in `xtask/src/main.rs` is the **only** one of eleven collectors without the codebase's existing `line.contains("FATAL")` check, so the install lane burned **505 s** waiting out its budget after the guest had already halted. Do **not** abort on `EXC:` (the plain smoke lane legitimately prints a **resumed** exception). (5) **`build`** — the push mock's capture ceiling: `xtask/src/mocks.rs` caps the POST at **4 MiB**, *below* the kernel's new 8 MiB `PUSH_PACK_CAP`, and overflows **silently** (`return None`) ⇒ the guest still prints `GIT_PUSH_OK` and the lane fails host-side with a confusing "capture missing". Raise to **9 MiB** (the mock must be the **more permissive** side) and make the overflow **loud**. |
-
-**Three of the five commits have landed**: `b8c002d` (the pack-cap raise), `8b516c2` (the 300 s `INSTALL_TIMEOUT`) and `2d3eab8` (the `mmpolicy` page-rounding pin). The **first attempt died on provider saturation** mid-commit-4, leaving a non-compiling half-edit (`xtask/src/main.rs`: it consumed a new `Result<bool, String>` return that `wait_for_markers` never produced); the operator **reverted** it and saved the diff to `/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/install-lane-partial-failfast.diff`. A **Kimi retry** is running for commits **4** and **5** only.
 | **The GPUI packet amendment** | GLM-5.3-Flash | `docs/agent-briefs/31-ual10-gpui-shaped-api.md` must be made **implementable**. The packet's cross-review found **1 F1 + 1 F2 + 12 F3s**, and the **G1 author stopped before writing a line of code** on **5 further blocking contradictions**. The F1: `Pixels` is a **unit struct**, so `Bounds<Pixels>` carries no geometry (the sketch does not compile — `E0308 ×3`). Direction: make `Pixels` a **signed** numeric newtype over `i32`, which closes the geometry defect **and** the inexpressible negative-origin test. Also: `App` must be constructible (`App::new()`/`Default`); `KeyEvent::Extended`'s two representations (`0x80..=0x87` vs `0..=7`) reconciled; `glyph_row`'s contract vs its implementation reconciled (control/non-ASCII → `?`); the G2 read-back shape pinned against the **16 KiB** ring-3 stack (no whole-surface buffers); the font guard switched from brittle source-parsing to a **direct byte comparison** against `font8x8`; the marker-count clause (36 → 37 markers, vec 37 → 38 entries); the citation errors; clippy-safe names. The amended §2.3 must be **compiled** for host **and** `x86_64-unknown-none` (with the mandatory `RUSTFLAGS`), clippy-clean, and ELF-contract-clean (one writable `PT_LOAD`, no `.bss`). |
 
-**Kimi concurrency: one agent active** (the install-lane fix slice's retry) —
-the cap is two, so a slot is free for **D1b** (D1's F2-1).
+**Kimi concurrency: two agents active** (**D1b** and **H2**) — the cap.
+The **install-lane fix slice** is landed (all **five** commits) and under
+cross-review.
 
 **The Kimi queue, in order** (each waits for a slot; each is independent of
 the others' file scopes):
@@ -67,7 +65,7 @@ reviewed it. These are open:
 | `ab6869b` (**D4**) | Kimi K3.1 Pro | *unassigned* | the mapping-backed `GlobalAlloc` for the patched `std`. Attack: does every allocation really become a **distinct mapping** at `page_round(layout.size())`, and does `dealloc` release **exactly** that base and length (a wrong release length is a silent corruption)?; is the `align > 4096` refusal **loud** and is the declared cost (no arbitrary alignment) **honest**?; is `realloc`'s R1 (map-new/copy-min/unmap-old) correct for **shrink**, **grow** and **zero**, and does a failed growth preserve the old block **byte-identically**?; do the **abort** paths (null release, double release, invalid layout) really avoid allocating and unwinding?; does the harness's accounting **match the kernel's real rules** (the caps are re-read from `mmpolicy` and `kernel/src/memory.rs` — prove they cannot drift)?; are the **seven mutations** non-vacuous and is the **zero-survivor** claim real?; is the patch **upstream-clean** (only `sys/alloc/reemplazo.rs`, the other 3,788 generated files byte-identical)?; and does the `std` build really stay at **0 diagnostics** after the patch? |
 | `6632252` (**B4**) | Kimi K3.1 Pro | *unassigned* | the five pixel assertions: are they **independent**, and is assertion 5's **negative** form (`(662,443)` must **not** be `0xFFFF00`) really catching the `y+22` vs `y+24` client-origin drift?; is the `wait_window_pixels` polling step genuinely **evidence-driven** (no fixed sleep can produce success)?; is the ≥ **864×596** framebuffer gate **loud** and checked at the right moments?; does the 200×150 surface's read-back stay inside the **16 KiB** ring-3 stack? |
 | the **H2 packet** (`33-…`) | operator (MiniMax-M3.1-Flash) | MiniMax-M3.1-Flash | **review landed — PASS-WITH-FIXES (2 F1, 2 F2, 4 F3). All six are now applied to the packet; see the packet's §11.** |
-| the **install-lane fix slice** (**5** commits) | Kimi K3.1 Pro | *unassigned* | the pack-cap raise (is 8 MiB justified, and do the two mirrored constants really stay equal?); the `PackWriter` length accessor (is it the same quantity the writer's own cap check uses — excluding the caller's prefix?); the **push mock's capture ceiling** (`xtask/src/mocks.rs` caps the POST at **4 MiB**, *below* the kernel's new 8 MiB — the mock must be the **more permissive** side, and the overflow must be loud, not a silent drop); the `INSTALL_TIMEOUT` value against the measured breakdown; the **fail-fast** change (**does it abort on `EXC:`? can a legitimate line contain "FATAL"? is `stop_vm` still reached on the fatal path?**); and the `mmpolicy` page-rounding pin (does it really kill both survivors?). |
+| the **install-lane fix slice** (**5** commits: `b8c002d`, `8b516c2`, `2d3eab8`, `edf38a9`, `3f8da09`) | Kimi K3.1 Pro | MiniMax-M3.1-Flash | **review in flight.** The pack-cap raise (is 8 MiB justified, and do the two mirrored constants really stay equal?); the `PackWriter` length accessor (is it the same quantity the writer's own cap check uses — excluding the caller's prefix?); the **push mock's capture ceiling** (`xtask/src/mocks.rs` capped the POST at **4 MiB**, *below* the kernel's new 8 MiB — the mock must be the **more permissive** side, and the overflow must be loud, not a silent drop); the `INSTALL_TIMEOUT` value against the measured breakdown; the **fail-fast** change (**does it abort on `EXC:`? can a legitimate line contain "FATAL"? is `stop_vm` still reached on the fatal path?**); and the `mmpolicy` page-rounding pin (does it really kill both survivors?). | the pack-cap raise (is 8 MiB justified, and do the two mirrored constants really stay equal?); the `PackWriter` length accessor (is it the same quantity the writer's own cap check uses — excluding the caller's prefix?); the **push mock's capture ceiling** (`xtask/src/mocks.rs` caps the POST at **4 MiB**, *below* the kernel's new 8 MiB — the mock must be the **more permissive** side, and the overflow must be loud, not a silent drop); the `INSTALL_TIMEOUT` value against the measured breakdown; the **fail-fast** change (**does it abort on `EXC:`? can a legitimate line contain "FATAL"? is `stop_vm` still reached on the fatal path?**); and the `mmpolicy` page-rounding pin (does it really kill both survivors?). |
 | the **GPUI packet** (`31-…`, `55c814e`) | GLM-5.3-Flash (review **and** amendment) | *unassigned — must not be GLM* | the packet before **G1** starts — five slices will be built from it. Attack: does the amended API fit the substrate (no syscall, no allocation, no `String`/`Vec`/`Box`, no second writable `PT_LOAD`, no `.bss`)?; the 1024-byte font transcribed verbatim from `font8x8`, and does it match what the **kernel's** text mirror draws?; is the host-test seam truly free of `userlib` syscall wrappers (they are a **real `int 0x80`** on this x86_64 host and fault)?; is `poll_event`'s signature genuinely UAL-6-compatible?; are G1–G5's gates **non-vacuous**, and are G3's four PPM assertions independent?; does the packet forbid reintroducing B3's dead `< 100 ms` guard?; re-derive **15+ citations**; and any **disagreement** with D-17's ten choices. |
 | the **H2 packet** (`33-…`) | operator (MiniMax-M3.1-Flash) | MiniMax-M3.1-Flash | the packet before the host-gate slice starts — it owns `xtask/src/build.rs`, the shared build path every other gate goes through. Attack: does the mechanism actually close the hole (an **injected** compile error must turn the gate **red**)?; the `RUSTFLAGS` duplication — is it actually removed, or does the packet add a seventh copy?; is the **byte-identical** ELF claim true (before/after SHA-256, and why they differ if they do)?; can **one** builder handle all seven heterogeneous crates?; is the hole able to **silently reopen** (a scratch-copy proof is a one-time proof, not a regression)?; does `cargo fmt --all -- --check` cover the standalone crates too, or only the build half?; and the gate's cost (time, disk, the six per-crate `Cargo.lock`s). |
 
@@ -166,43 +164,35 @@ case (32×32×4, and **96×64×4 = B3's own proof surface**). The third case
 cannot catch them (`4096004 mod 4096 = 4`, and it is refused at the cap before
 the rounding runs). **The fix is in flight** with the install-lane slice.
 
-## Operator evidence (current tree, at `6632252`)
+## Operator evidence (current tree, at `3f8da09`)
 
-**Lanes — all green except `smoke-install`, 0 leftover containers:**
+**All nine lanes are GREEN, 0 leftover containers.** The install lane — which
+had failed **three times, identically** — now passes its **full** chain.
 
-| Lane | Result |
-|---|---|
-| `cargo xtask stdhello-test` | **PASS** (D1's raised caps) |
-| `cargo xtask desktoptest` | **PASS** — B4's five pixel assertions fired at 1280×800; the framebuffer gate passed |
-| `cargo xtask wmtest` | **PASS**, all **nine** PPM frames **byte-identical** to the committed baseline |
-| `cargo xtask smoke-user` | **PASS**, **36** markers (`USER_WINDOW_OK` between `USER_SURFACE_OK` and `USER_NET_OK`; `gfx: window intersects the console band` immediately before it) |
-| `cargo xtask smoke` | **PASS**, **27** markers, **zero** `gfx: ring-3 compositor` lines (the plain lane's neutrality) |
-| `cargo xtask smoke-git` | **PASS** |
-| `cargo xtask smoke-production` | **PASS** — local shell echo with no slirp, disks, mocks or external proof output |
-| `cargo xtask smoke-ssh` | **PASS** — the real OpenSSH client authenticated (`INTEROP_OK`, attempt 1) |
-| `cargo xtask smoke-install` | **FAIL** (twice, identically) — **root-caused, not contention**: the guest fetched the pack, checked out **333** files and stored **426** loose objects, then the push encoder refused: `FATAL: git: store: push: pack object refused: PackTooLarge`. The fix is in flight (see above). |
+| Lane | Result | Time |
+|---|---|---|
+| `cargo xtask smoke-install` | **PASS** — `BLK_OK → AHCI_OK → FAT_OK → FS_WRITE_OK → FS_TREE_OK → INST_OK → GIT_CHECKOUT_OK → GIT_STORE_OK → GIT_PUSH_OK → NETINST_OK`, **plus** the standalone target boot (`BOOT_OK … SHELL_OK`). **Zero** `FATAL` lines. | 2 m 42 s |
+| `cargo xtask smoke` | **PASS**, **27** markers, **zero** `gfx: ring-3 compositor` lines (the plain lane's neutrality) | 27 s |
+| `cargo xtask smoke-user` | **PASS**, **36** markers, exactly **one** `gfx: window intersects the console band` immediately before `USER_WINDOW_OK` | 17 s |
+| `cargo xtask wmtest` | **PASS** — `WM_OK` + the PPM cursor/focus/drag/clamp/text frames + Escape/`SHELL_OK` | 34 s |
+| `cargo xtask desktoptest` | **PASS** — B4's five pixel assertions fired at 1280×800; the framebuffer gate passed | 61 s |
+| `cargo xtask stdhello-test` | **PASS** — `ALLOC_P0` proved in ring 3 twice (identical results); the 27-marker boot chain unchanged | 70 s |
+| `cargo xtask smoke-git` | **PASS** | 17 s |
+| `cargo xtask smoke-production` | **PASS** — local shell echo, no slirp, disks, mocks or external proof output | 14 s |
+| `cargo xtask smoke-ssh` | **PASS** — the real OpenSSH client authenticated (`INTEROP_OK`) | 17 s |
 
-**The measured install-lane phase breakdown** (from a timestamped run — the
-guest reached the push refusal at **108.1 s**, so the old 90 s budget was
-already too tight for a 333-file repo):
+**The install lane's acceptance.** The pack-cap raise (`b8c002d`) plus the
+mock-cap raise (`3f8da09`) unblocked `GIT_PUSH_OK`, and the 300 s budget
+(`8b516c2`) covers the measured breakdown. The lane's log is at
+`/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/lane-logs-install/smoke-install.log`;
+the matrix's logs are under `…/lane-logs-matrix/`.
 
-| phase | elapsed |
-|---|---|
-| boot + network + git fetch (1,644,690-byte pack over TLS from GitHub) | ≈ 55 s |
-| checkout (333 files / 94 dirs) | ≈ 34 s |
-| store (426 loose objects + index + 95 rebuilt trees) | ≈ 11 s |
-| fresh-mount verification | ≈ 3 s |
-| push pack encode → refused | ≈ 4 s |
-
-The lane then **wasted 505 s** waiting out the remaining budget, because the
-generic `boot_assert` collector does not notice that the guest halted — the
-fix is in flight.
-
-**Host gates:** `cargo test -p mmpolicy` **0** (78 + 4 + 1 doctest) · `cargo
-test -p xtask` **0** (62 + 8) · `cargo xtask check` **0** · `cargo fmt --all
--- --check` **0** · `git diff --check` **0**. `cargo clippy --workspace
---all-targets -- -D warnings` fails **101** in the untouched `user/hello`
-(pre-existing; not this tree's finding).
+**Host gates** (on the install-lane tree): `cargo test -p mmpolicy` **0**
+(78 policy + 4 `std_caps` + 1 doctest) · `cargo test -p xtask` **0** (69 bin +
+8 integration) · `cargo xtask check` **0** · `cargo fmt --all -- --check` **0**
+· `git diff --check` **0** · `cargo clippy -p xtask --all-targets -- -D
+warnings` **0**. `cargo clippy --workspace --all-targets -- -D warnings` fails
+**101** in the untouched `user/hello` (pre-existing; not this tree's finding).
 
 **The corrected host-side ring-3 build command.** The bare
 `cargo build --manifest-path user/<crate>/Cargo.toml --release --target
@@ -218,6 +208,10 @@ objects + 1 local commit): `miniz_oxide` level 1 → **2,101,002 bytes**;
 level 6 → 1,649,480 bytes. The cap was 2,097,152. The largest blob is
 **235,628 bytes**. A standalone measurement project lives at
 `/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/packmeasure/`.
+The cap is now **8 MiB** (`PUSH_PACK_CAP`), mirrored as `PACK_CAP` and tied by
+a compile-time `assert!`; the host mock's capture ceiling is **9 MiB** — the
+mock must be the **more permissive** side, or it hides pushes the kernel is
+allowed to send.
 
 ## Blocked
 
