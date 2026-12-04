@@ -44,6 +44,13 @@ with dozens of `relocation R_X86_64_32S out of range` errors, because each
 crate's `build.rs` adds only `-T user.ld` and the code model is deliberately
 scoped to the xtask cargo invocation (`xtask/src/build.rs:219-222`).
 
+**Two facts about the hole's shape.** (1) Brief `33-ual5-host-gate-ring3-builds.md`
+(the H2 slice) is **under cross-review** and owns `xtask/src/build.rs`; until
+it lands, no agent may refactor that file. (2) The list above will grow by
+**one** crate — `user/gpui`, from UAL-10's G1 — and G1 contributes exactly
+**one line** to H2's pinned list; it must not touch `xtask/src/build.rs`
+itself.
+
 ## The operator's lane matrix (exclusive, one at a time)
 
 | Lane | What it proves | Notes |
