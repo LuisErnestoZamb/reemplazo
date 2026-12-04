@@ -31,6 +31,18 @@ work, so D-16's operator exception does not cover it.
 
 **Queued for the next Kimi slot** (each is a small, self-contained fix slice):
 
+0. **The kernel ISA-scan gate** — the operator's measurement (see *Operator
+   evidence*) refutes the `tzcnt` finding: the kernel is **clean** under the
+   repository's own two-argument Python scanner
+   (`ISA_SCAN_OK instructions=367550 unique_mnemonics=204 … rep_bsf_bsr_aliases=143
+   forbidden_target_features=0 cfg_target_features=1`). The residue is that
+   **no gate ever scans the kernel ELF** — only `stdhello`'s — and the **two**
+   scanners disagree on the alias policy (the Rust one in
+   `xtask/src/stdhello_test.rs` bans `tzcnt` outright; the Python one accepts
+   the v1-legal `rep bsf` lowering under the cfg gate). One slice: **one**
+   policy for both artifacts (the alias acceptance + the cfg gate), and a
+   **kernel** scan inside `cargo xtask check`, with the negative controls that
+   prove it is non-vacuous.
 1. **H2's review fixes** — the review (MiniMax-M3.1-Flash) landed:
    **PASS-WITH-FIXES, 0 F1 / 1 F2 / 5 F3**. **F2-1**: the `user/git` format
    exclusion is **crate-scoped, not drift-scoped** — `cargo fmt --check` is
@@ -182,7 +194,40 @@ host gate, the allocator fit and the ring-3 event service is **unproven**. The
 `std` rebuild itself, the demand-model probe script, the exact LLVM stack
 frames and real hardware are likewise unverified.
 
-## Operator evidence (the nine-lane matrix at `3f8da09`; the UAL-6 lane at `f60d9b4`; the UAL-6 timeout pair at `ce336ce`; the install lane at `3bdb765`)
+## Operator evidence (the nine-lane matrix at `3f8da09`; the UAL-6 lane at `f60d9b4`; the UAL-6 timeout pair at `ce336ce`; the install lane at `3bdb765`; the kernel ISA scan at `8d9ba23`)
+
+**The kernel's ISA scan is GREEN — the `tzcnt` finding is refuted (operator,
+2026-12-04).** The UAL-6 fix's commit body (`8d9ba23`) records that *"the
+kernel ISA scan fails under the repo's own scanner policy: 143 `tzcnt`
+instructions"*. Measured against the repository's **own** scanner — the
+two-argument Python one, `user/stdpal/scan_isa.py`, which is the source of
+truth for the alias policy since D3b's fix (`f117668`) — the kernel is
+**clean**:
+
+```
+$ objdump -d --no-show-raw-insn target/x86_64-unknown-none/release/kernel > kernel.dis
+$ rustc --print cfg --target x86_64-unknown-none -C target-cpu=x86-64 > kernel.cfg
+$ python3 user/stdpal/scan_isa.py kernel.dis kernel.cfg
+ISA_SCAN_OK instructions=367550 unique_mnemonics=204 sse3_ssse3=0
+sse4_popcnt=0 avx_avx512=0 forbidden_other=0 rep_bsf_bsr_aliases=143
+forbidden_target_features=0 cfg_target_features=1
+exit=0
+```
+
+The **143** `tzcnt` are LLVM's v1-legal **`rep bsf`** lowering of
+`trailing_zeros` (`F3 0F BC`), which the Merom executes as `BSF`; the scanner
+**accepts** them under `REP_BSF_BSR_ALIASES` precisely because the **cfg gate**
+proves BMI/LZCNT absent — the kernel's cfg prints exactly **one**
+`target_feature` (`fxsr`), and `x86_64-unknown-none` leaves SSE/SSE2
+**disabled** (the root `.cargo/config.toml` records this). The finding was
+produced by the **other** scanner — the Rust one in
+`xtask/src/stdhello_test.rs`, whose `FORBIDDEN_OTHER` bans `tzcnt` outright
+with no alias allowance — so it is a **policy inconsistency between the two
+scanners**, not an ISA violation. **The residual gap is real**: **no lane ever
+scans the kernel ELF** (only `stdhello`'s), so the kernel's ISA compliance is
+**not** machine-checked by any gate. Closing it (one scanner policy for both
+artifacts + a kernel scan in `cargo xtask check`) is a **queued slice**, not a
+done one.
 
 **The install lane is GREEN on `4a1e653` — the streaming push is runtime-proven
 (operator).** After the confirmed F1's fix landed, the operator re-ran the lane
