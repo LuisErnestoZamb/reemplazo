@@ -909,3 +909,91 @@ to commit it. Sequence them: the first slice commits, the second slice
 re-reads the file and commits its own delta on top. If a slice is already
 blocked with its work done, the operator's split is the fallback — never a
 contaminated commit.
+
+## D-29 — B2d's panel clear is **below the band only**, and the glyph-scale rule becomes a **thin call** into `mmpolicy`
+
+**Decided by the operator on 2026-12-04**, from the cross-review of packet
+`34-ual5-b2c-f3-followups.md` (MiniMax-M3.1-Flash, **PASS-WITH-FIXES, 0 F1 /
+4 F2 / 7 F3**; report at `…/T/opencode/review-brief-34.md`). The packet is
+**not implementation-ready**; it must be rewritten before an implementer runs
+it. Two of the reviewer's open choices are settled here.
+
+### 1. The clear's scope: **below the band**, never the whole panel
+
+**The fact.** B2c's spatial partition gives the mirrored VGA text console
+ownership of the **top** half-open band and the compositor ownership of every
+row below it. At the `wm` lane's exit the **mirror is off**
+(`kernel/src/gfx/wm.rs:244`), so `fb::console_band_rows()` is `None` — it is
+**mirror-gated** (`kernel/src/fb.rs:343-345`).
+
+**The choice.** A **whole-panel** clear would make `wmtest`'s assertion 8
+vacuous: the assertion proves that the **text mirror took the band over**
+(`xtask/src/wmtest.rs:738-750` — `pixel(0,0) != DESKTOP_RUN` **and**
+`pixel(72,72) != TITLE_ACTIVE`), and after a whole-panel clear `pixel(0,0)` is
+`0x000000`, so the check passes **whether or not the console ever repainted**.
+
+**The decision.** The handoff clear covers **only the rows the console does
+not own**:
+
+- the band is computed from **`mmpolicy::console_band_rows(width, height,
+  rows)`** with `rows` from **`vga::dims()`** — **not** from the mirror-gated
+  `fb::console_band_rows()`, which is `None` at that moment;
+- the cleared rectangle is `fill_rect(0, band, width, height - band, rgb)`;
+- the band keeps the WM's pixels until the console repaints them (it does, on
+  the first print after `enable_mirror`: `vga.rs:399` → `fb::maybe_repaint` →
+  `repaint_all`), so **assertion 8 keeps its teeth**;
+- the **unknown-band** case (`rows == 0`, no console) clears **nothing** and
+  prints **one** diagnostic — the conservative handoff, never a guess.
+
+**Why this closes the defect.** The defect is the WM's final frame surviving
+**below** the band — the reviewer's pixel audit of the operator's own baseline
+(`…/T/opencode/lane-b2f2-target/wmtest/09-returned-shell.ppm`) found
+**512 000 of 512 000** non-black pixels in rows 400–799, carrying the WM's
+palette. Clearing exactly those rows removes the defect and leaves the
+console's own band — and the lane's proof — intact.
+
+**What it binds.** B2d clears **below the band only**. A whole-panel clear is
+**not** permitted without a separate, recorded lane strengthening (the
+reviewer's option (b)) and a new operator decision.
+
+### 2. The glyph-scale rule: a **thin call**, not a duplicate formula and not a
+runtime check
+
+**The fact.** The glyph scale is currently **duplicated** between
+`kernel/src/fb.rs:268` and `mmpolicy` (`mmpolicy/src/lib.rs`'s
+`text_scale`), and the packet's proposed fix — keep the duplicate, add a
+runtime assertion — leaves the **drift** possible (the reviewer mutated
+`fb.rs:268` and **both** `cargo xtask check` and `cargo test -p mmpolicy`
+stayed green). The runtime check would also add a **`None`** source, and
+`kernel/src/gfx/compositor.rs:867`'s `unwrap_or(0)` would then flush **into
+the console's band**.
+
+**The decision.** `kernel/src/fb.rs` calls **`mmpolicy::text_scale(width,
+height)`** directly — one line, **no** duplicated formula, **no** runtime
+comparison, **no** `None` introduced. `mmpolicy` is **unchanged** by this
+slice, and **no new host test** is needed: the drift is closed
+**structurally**, not by an assertion.
+
+**What it binds.** B2d touches **three kernel files** and **no** `mmpolicy`
+file. `mmpolicy/tests/` is **not** in B2d's touch list.
+
+### 3. The rewrite is a prerequisite, not a nicety
+
+**The fact.** The packet's F3-1 acceptance premise is **false** — the nine
+`wmtest` PPM frames are **not** all captured before the exit; frame
+`09-returned-shell.ppm` is captured **after** `wm::boot_proof` returns
+(`xtask/src/wmtest.rs:739`, after `wait_escape`) — and there is **no
+committed PPM baseline** in the repository at all. §8's commit contract would
+therefore force a **false claim**.
+
+**The decision.** Packet 34 is **rewritten** before implementation, with the
+review's eight-item list applied: the PPM expectation is restated (frames
+01–08 byte-identical, frame 09 **changes** — predicted SHA `b2e2d8d7…` — and
+its assertions still pass; the commit contract says "no committed baseline
+exists — use the operator's evidence"), the runtime comparison becomes the
+thin call, the ownership premises are corrected, the `smoke-user` count is
+corrected to **39 entries / 37 `_OK` markers**, the clear's placement covers
+**every path that could have flushed the panel** (the `SceneMismatch` and
+`ReadbackMismatch` early returns included), and the commit contract gains the
+author, the reviewer (pending) and the explicit "no Docker/QEMU lane was
+run" statement.

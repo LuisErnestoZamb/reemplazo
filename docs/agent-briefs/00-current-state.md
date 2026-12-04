@@ -23,6 +23,7 @@ it should have to re-derive.
 | **G1** (the GPUI-shaped ring-3 API) + the **U4c substrate amendment** | Kimi K3.1 Pro | G1's author **stopped with a genuine STOP**: the packet's §11 cleanup contract ("the surface is unmapped and destroyed" after a map refusal) is **not implementable** against the live ABI, because a surface that was created and **never** mapped **cannot be released at all** (`gfx_surface_unmap` refused it with `EINVAL`; only the owner's death freed it). The operator **decided D-27** — `gfx_surface_unmap` releases the surface **whether or not it was mapped** — and wrote the amendment's brief (**`docs/agent-briefs/39-gfx-surface-release-before-map.md`**). The same agent then stopped **again**, on a **workspace-resolution** blocker: `xtask`'s dev-dependency on the standalone `user/gpui` workspace made cargo refuse the whole repository ("multiple workspace roots"). The operator **decided D-28** and applied the root `Cargo.toml` `exclude` line, then **split** the two files the D-27, G1 and UAL-6 slices all needed (`xtask/src/main.rs`'s three `mod` lines and `docs/syscall-abi.md`'s three hunks), so each slice's commit carries **only** its own change. The agent resumes with the amendment and G1 as **two commits**. |
 | **the UAL-6 review fixes** | Kimi K3.1 Pro | The review landed: **PASS-WITH-FIXES, 0 F1 / 1 F2 / 7 F3**. The **F2-1 is closed by the operator's lane** (see *Operator evidence*). The open F3s are in flight: **F3-1** the key vocabulary is a **hand copy** of `console::encode_key` (a drift hazard) — single-source it; **F3-2** both refusal counters are **write-only**, so the ABI doc's "increments its drop counter" is unobservable — print the count and expose a `dropped()` accessor; **F3-3** the slice adds a **new clippy error** (`manual_range_contains` at `user/net/src/events.rs:51`); **F3-5** `gfx_event::release_pid` **ignores its pid** (safe only because its sole caller is CAS-guarded) — store the owner pid and check it; **F3-6** `perform_marker_action` never reads the monitor's reply (**now unblocked** — the install lane released `xtask/src/main.rs`; the agent is adding it to this commit). **F3-4** (the commit message's marker count is 38; the lane has **39** entries) and **F3-7** (the packet was published *after* the three code commits) are **record** corrections. The agent's implementation is **complete and host-verified in isolation**; it is committing now. |
 | **D1b's review fix** | MiniMax-M3.1-Flash (reviewing) | **LANDED** as `752af2b` — the real stack-budget measurement along the call chains (worst path **4,632 B = 28.27 %**; **STOP 6 does not fire**; the tightest margin is 283 B) plus the structural move of `sys_mmap`'s `frames`/`ptes` and the surface dry-run snapshot to **static** scratch, and the F3-1/F3-2 pins. **The cross-review of the fix is in flight.** |
+| **B2d** (packet 34's rewrite) | **GLM-5.3-Flash** (the rewrite) — the packet was authored by Kimi | The packet's cross-review landed: **PASS-WITH-FIXES, 0 F1 / 4 F2 / 7 F3** (MiniMax-M3.1-Flash; report `…/review-brief-34.md`). **All three defects are real** and the diagnosis is sound, but the packet is **not implementation-ready**: **F2-1** its F3-1 acceptance premise is **false** — the nine `wmtest` PPM frames are **not** all captured before the exit (frame 09 is captured *after* `wm::boot_proof` returns, `xtask/src/wmtest.rs:739`) and there is **no committed PPM baseline** at all, so §8 would force a false commit claim; **F2-2** F3-2's prescribed fix (keep the duplicate formula + a runtime check) is at the **wrong layer** — the reviewer mutated `fb.rs:268` and **both** `cargo xtask check` and `cargo test -p mmpolicy` stayed green, and the added `None` source would let `compositor.rs:867`'s `unwrap_or(0)` flush **into the console's band**; **F2-3** the ownership premises are **stale** ("D1 owns `mmpolicy` right now" is false — D1, D1b and its fix all landed), so §2 would **stop** its own implementer; **F2-4** the prescribed **whole-panel** clear silently weakens `wmtest`'s assertion 8 — after a whole-panel clear `pixel(0,0)` is `0x000000`, so the check passes whether or not the console ever repainted. The reviewer prototyped all three fixes in a scratch copy: `cargo xtask check` **0** with a 3-file diff. **The operator settled the two open choices as D-29** (the clear is **below the band only**, computed from `mmpolicy::console_band_rows` with `vga::dims()`'s row count and **not** the mirror-gated helper; the unknown-band case clears **nothing** and prints one diagnostic; the glyph scale becomes a **thin call** to `mmpolicy::text_scale`, so `mmpolicy` is **unchanged** and no host test is needed). The packet must be **rewritten** with the review's eight-item list applied before any implementer runs it. |
 
 **Kimi concurrency: two agents active** (G1 + U4c, UAL-6's review fixes) — the
 cap. The H2 review-fix slice therefore **waits for a slot**; it is additive
@@ -76,9 +77,17 @@ others' file scopes):
    **shell-half** of C7.2. Its **execution packet is being written** (`41-…`).
 5. **D5b** — the `std`-only remainder (**45**–**51**).
 6. **D7 / UAL-9** — the generalised spawn / wait-any / pipes (**58**–**60**).
-7. **B2d** — B2c's three F3 follow-ups (packet `34-ual5-b2c-f3-followups.md`,
-   now **under review**): the `wm` panel handoff, the `fb`/`mmpolicy`
-   glyph-scale drift, and the once-per-boot band-refusal diagnostic.
+7. **B2d** — B2c's three F3 follow-ups (packet `34-ual5-b2c-f3-followups.md`).
+   The packet's **cross-review landed** — **PASS-WITH-FIXES, 0 F1 / 4 F2 / 7
+   F3** — and the packet is **not implementation-ready**: its F3-1 acceptance
+   premise is **false**, its F3-2 fix is at the **wrong layer**, its ownership
+   premises are **stale**, and its whole-panel clear **weakens a lane
+   assertion**. **The operator settled the two open choices as D-29** (the
+   clear is **below the band only**; the glyph scale becomes a **thin call**
+   into `mmpolicy`, so `mmpolicy` is unchanged). The packet must be
+   **rewritten** with the review's eight-item list applied, then re-reviewed,
+   then implemented. **The rewrite is a GLM slot** (D-20: a code-bearing brief
+   goes to Kimi first, GLM as the first fallback).
 8. **D4's F3 backlog** (8 items, none blocking): the `mmpolicy/src/bin/
    stdpal-caps.rs` probe breaks `mmpolicy`'s `x86_64-unknown-none`
    buildability (E0463) and couples the standalone `stdpal` proof to the root
@@ -86,6 +95,16 @@ others' file scopes):
    program output; the kernel's window precondition is not asserted by the
    fake; no committed mutant pins the `mapping_len == None` refusal; the
    commit message's test count; `STD-BUILD-LOG.md`; the README's triple.
+
+**A recorded deviation — the packet `42-…` (the H2 review fixes).** The
+operator launched that packet's author on **MiniMax-M3.1-Flash**, which
+**D-20** does not sanction for a code-bearing brief (D-20 reserves that for
+Kimi first, GLM as the first fallback). The packet is a **document only** and
+no code rides on it, so the work is **not** discarded. The deviation is
+recorded here and is **cured** by making the packet's **anchor re-derivation
+against the live tree** a **mandatory, recorded** pass by the **implementer**
+(Kimi, or GLM under D-20) **before** any code is written — that pass is the
+packet's cross-model review.
 
 **B4's F3-1 is closed** — the framebuffer gate's floor is now the kernel's
 **600**, not the window's 596 (`ce336ce`).
