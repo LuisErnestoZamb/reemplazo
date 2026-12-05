@@ -1476,3 +1476,175 @@ fn surface_layout_pins_each_overflow_and_page_cap_clause_independently() {
         Err(Errno::Invalid)
     );
 }
+
+// --- Damage tracking for dirty rectangles (D-44) ------------------------------
+
+use mmpolicy::{DamageRect, DamageTracker};
+
+#[test]
+fn damage_rect_area_is_correct() {
+    let rect = DamageRect::new(10, 20, 100, 50);
+    assert_eq!(rect.area(), 5000);
+}
+
+#[test]
+fn empty_damage_rect_has_zero_area() {
+    let empty = DamageRect::default();
+    assert!(empty.is_empty());
+    assert_eq!(empty.area(), 0);
+    let zero_w = DamageRect::new(0, 0, 0, 100);
+    assert!(zero_w.is_empty());
+    let zero_h = DamageRect::new(0, 0, 100, 0);
+    assert!(zero_h.is_empty());
+}
+
+#[test]
+fn damage_rect_merge_combines_rectangles() {
+    let mut a = DamageRect::new(0, 0, 10, 10);
+    let b = DamageRect::new(5, 5, 10, 10);
+    assert!(a.overlaps_or_adjacent(&b));
+    assert!(a.merge(&b));
+    assert_eq!(a, DamageRect::new(0, 0, 15, 15));
+}
+
+#[test]
+fn damage_rect_merge_ignores_empty() {
+    let mut a = DamageRect::new(0, 0, 10, 10);
+    let empty = DamageRect::new(0, 0, 0, 0);
+    assert!(a.merge(&empty));
+    assert_eq!(a, DamageRect::new(0, 0, 10, 10));
+}
+
+#[test]
+fn damage_tracker_is_empty_on_creation() {
+    let tracker = DamageTracker::new();
+    assert!(tracker.is_empty());
+    assert_eq!(tracker.len(), 0);
+}
+
+#[test]
+fn damage_tracker_accumulates_rects() {
+    let mut tracker = DamageTracker::new();
+    assert!(tracker.add(DamageRect::new(10, 10, 100, 50), 1280, 800));
+    assert_eq!(tracker.len(), 1);
+    assert!(!tracker.is_empty());
+}
+
+#[test]
+fn damage_tracker_merges_overlapping_rects() {
+    let mut tracker = DamageTracker::new();
+    tracker.add(DamageRect::new(0, 0, 100, 100), 1280, 800);
+    // Adding an overlapping rect should merge them
+    assert!(tracker.add(DamageRect::new(50, 50, 100, 100), 1280, 800));
+    assert_eq!(tracker.len(), 1, "overlapping rects should merge");
+}
+
+#[test]
+fn damage_tracker_rejects_empty_rects() {
+    let mut tracker = DamageTracker::new();
+    assert!(tracker.add(DamageRect::new(0, 0, 0, 100), 1280, 800)); // Empty
+    assert!(tracker.add(DamageRect::new(10, 10, 0, 0), 1280, 800)); // Empty
+    assert_eq!(tracker.len(), 0);
+}
+
+#[test]
+fn damage_tracker_respects_bounds() {
+    let mut tracker = DamageTracker::new();
+    // Rect extending past the bounds should be clipped
+    assert!(tracker.add(DamageRect::new(1200, 700, 200, 200), 1280, 800));
+    let rects: Vec<_> = tracker.iter().collect();
+    assert_eq!(rects.len(), 1);
+    let rect = rects[0];
+    assert!(rect.x + rect.w <= 1280);
+    assert!(rect.y + rect.h <= 800);
+}
+
+#[test]
+fn damage_tracker_clears_after_flush() {
+    let mut tracker = DamageTracker::new();
+    tracker.add(DamageRect::new(10, 10, 100, 50), 1280, 800);
+    assert_eq!(tracker.len(), 1);
+    tracker.clear();
+    assert!(tracker.is_empty());
+    assert_eq!(tracker.len(), 0);
+}
+
+#[test]
+fn damage_tracker_should_full_flush_when_damage_exceeds_half() {
+    let mut tracker = DamageTracker::new();
+    // 1280 * 800 = 1,024,000 px. Half is 512,000.
+    // Add a rectangle that's 40% of the screen - should NOT trigger full flush
+    tracker.add(DamageRect::new(0, 0, 640, 400), 1280, 800); // 256,000 px
+    assert!(!tracker.should_full_flush(1280, 800));
+
+    // Add more damage to exceed 50%
+    tracker.add(DamageRect::new(640, 400, 640, 400), 1280, 800); // +256,000 = 512,000
+    // Total damage is now exactly 50%, should still NOT trigger (it's > threshold)
+    assert!(!tracker.should_full_flush(1280, 800));
+
+    // Add slightly more
+    tracker.add(DamageRect::new(0, 400, 100, 100), 1280, 800); // +10,000 = 522,000 > 512,000
+    assert!(tracker.should_full_flush(1280, 800));
+}
+
+#[test]
+fn damage_tracker_overflows_to_full_flush_when_full() {
+    let mut tracker = DamageTracker::new();
+    // Fill all 8 slots with non-overlapping, non-adjacent rects
+    // Use a framebuffer large enough for all 8 rects
+    let fb_w = 4096u32;
+    let fb_h = 4096u32;
+    for i in 0..8 {
+        // Place rects far apart to ensure they don't merge
+        assert!(tracker.add(DamageRect::new(i * 500, i * 500, 50, 50), fb_w, fb_h));
+    }
+    assert_eq!(tracker.len(), 8);
+
+    // A 9th rect should fail (return false) since tracker is full
+    assert!(!tracker.add(DamageRect::new(4000, 4000, 100, 50), fb_w, fb_h));
+
+    // Small damage should NOT trigger full flush
+    assert!(
+        !tracker.should_full_flush(fb_w, fb_h),
+        "small damage should not trigger full flush"
+    );
+
+    // Large damage should (relative to small framebuffer)
+    assert!(tracker.should_full_flush(100, 100));
+}
+
+#[test]
+fn damage_rect_intersects_band_correctly() {
+    // A rect at y=300, h=100 spans y=300 to y=400
+    // Band at 400 is [0, 400), so rect 300-400 DOES intersect (touches at 400)
+    let rect = DamageRect::new(0, 300, 100, 100);
+    assert!(
+        rect.intersects_band(400),
+        "rect at 300-400 intersects band [0,400)"
+    );
+    assert!(
+        rect.intersects_band(500),
+        "rect at 300-400 is within band [0,500)"
+    );
+
+    // A rect entirely below the band
+    let rect_below = DamageRect::new(0, 450, 100, 100);
+    assert!(
+        !rect_below.intersects_band(400),
+        "rect at 450-550 is below band [0,400)"
+    );
+
+    // A rect that starts within the band
+    let rect_in_band = DamageRect::new(0, 100, 100, 100);
+    assert!(
+        rect_in_band.intersects_band(200),
+        "rect at 100-200 intersects band [0,200)"
+    );
+
+    // A rect that ends exactly at the band boundary
+    let rect_ending_at_band = DamageRect::new(0, 300, 100, 100);
+    assert!(
+        rect_ending_at_band.intersects_band(400),
+        "rect ending at band boundary still intersects"
+    );
+}

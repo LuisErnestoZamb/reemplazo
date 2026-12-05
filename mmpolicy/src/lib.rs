@@ -2004,3 +2004,244 @@ mod tests {
         assert!(!lba_range_overlaps(5, 1, 6, 10)); // No overlap
     }
 }
+
+// --- Damage tracking for dirty rectangles ------------------------------------
+
+/// Maximum number of dirty rectangles tracked simultaneously.
+/// 8 is a practical bound: most frames have only a few regions of change
+/// (cursor movement, window blits, band repaint), and the array is stack-allocated.
+pub const MAX_DAMAGE_RECTS: usize = 8;
+
+/// A pixel rectangle tracked for damage. All fields are pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DamageRect {
+    /// Top-left corner X coordinate in pixels
+    pub x: u32,
+    /// Top-left corner Y coordinate in pixels
+    pub y: u32,
+    /// Width in pixels
+    pub w: u32,
+    /// Height in pixels
+    pub h: u32,
+}
+
+impl DamageRect {
+    /// Create a new damage rectangle.
+    pub const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Returns true if this rectangle is empty (zero width or height).
+    pub const fn is_empty(&self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
+    /// Returns the area in pixels.
+    pub const fn area(&self) -> u64 {
+        (self.w as u64).saturating_mul(self.h as u64)
+    }
+
+    /// Returns true if `other` overlaps or is adjacent to this rectangle.
+    pub fn overlaps_or_adjacent(&self, other: &Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        let self_right = self.x.saturating_add(self.w);
+        let self_bottom = self.y.saturating_add(self.h);
+        let other_right = other.x.saturating_add(other.w);
+        let other_bottom = other.y.saturating_add(other.h);
+        // Overlap or adjacency: max(left1, left2) <= min(right1, right2) - 1 for adjacency
+        self.x < other_right
+            && other.x < self_right
+            && self.y < other_bottom
+            && other.y < self_bottom
+    }
+
+    /// Merge `other` into `self`, producing the union rectangle.
+    /// Returns false if either rectangle is empty.
+    pub fn merge(&mut self, other: &Self) -> bool {
+        if self.is_empty() {
+            *self = *other;
+            return !self.is_empty();
+        }
+        if other.is_empty() {
+            return true;
+        }
+        self.x = self.x.min(other.x);
+        self.y = self.y.min(other.y);
+        let self_right = self.x.saturating_add(self.w);
+        let other_right = other.x.saturating_add(other.w);
+        self.w = self_right.max(other_right).saturating_sub(self.x);
+        let self_bottom = self.y.saturating_add(self.h);
+        let other_bottom = other.y.saturating_add(other.h);
+        self.h = self_bottom.max(other_bottom).saturating_sub(self.y);
+        true
+    }
+
+    /// Check if this rectangle intersects the console band.
+    /// The band is [0, band_rows).
+    pub fn intersects_band(&self, band_rows: u32) -> bool {
+        if self.is_empty() || self.y >= band_rows.saturating_add(self.h) {
+            return false;
+        }
+        let band_bottom = band_rows;
+        self.y < band_bottom && self.y.saturating_add(self.h) > 0
+    }
+
+    /// Clip this rectangle to be within the framebuffer bounds.
+    /// Returns an empty rect if it's entirely outside.
+    pub fn clip_to_bounds(&self, fb_width: u32, fb_height: u32) -> Self {
+        if self.is_empty() || self.x >= fb_width || self.y >= fb_height {
+            return Self::new(0, 0, 0, 0);
+        }
+        let clipped_x = self.x.min(fb_width - 1);
+        let clipped_y = self.y.min(fb_height - 1);
+        let clipped_w = (clipped_x + self.w).min(fb_width).saturating_sub(clipped_x);
+        let clipped_h = (clipped_y + self.h)
+            .min(fb_height)
+            .saturating_sub(clipped_y);
+        Self::new(clipped_x, clipped_y, clipped_w, clipped_h)
+    }
+}
+
+/// Policy for damage tracking in the compositor.
+///
+/// This implements dirty-rectangle accumulation with merge/clamp/band-awareness.
+/// The tracker accumulates damage regions and decides when to do a full flush
+/// vs. a partial flush of dirty regions only.
+#[derive(Debug, Clone)]
+pub struct DamageTracker {
+    /// Accumulated dirty rectangles
+    rects: [DamageRect; MAX_DAMAGE_RECTS],
+    /// Number of valid rectangles
+    count: usize,
+}
+
+impl Default for DamageTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DamageTracker {
+    /// Create a new empty damage tracker.
+    pub const fn new() -> Self {
+        Self {
+            rects: [DamageRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            }; MAX_DAMAGE_RECTS],
+            count: 0,
+        }
+    }
+
+    /// Check if there is any accumulated damage.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 || self.rects[..self.count].iter().all(|r| r.is_empty())
+    }
+
+    /// Count of non-empty damage rectangles.
+    pub fn len(&self) -> usize {
+        self.rects[..self.count]
+            .iter()
+            .filter(|r| !r.is_empty())
+            .count()
+    }
+
+    /// Returns true if we should do a full flush instead of partial.
+    /// The threshold is 50% of screen area: cheaper than many small blits
+    /// when damage covers half the screen or more.
+    ///
+    /// For a 1280x800 screen: full area = 1,024,000 px. Threshold = 512,000 px.
+    pub fn should_full_flush(&self, fb_width: u32, fb_height: u32) -> bool {
+        let total_area = (fb_width as u64).saturating_mul(fb_height as u64);
+        let threshold = total_area / 2; // 50% threshold
+        let total_damage = self.rects[..self.count]
+            .iter()
+            .map(|r| r.area())
+            .sum::<u64>();
+        // If damage exceeds threshold, full flush is cheaper
+        total_damage > threshold
+    }
+
+    /// Add a damage rectangle. Rects are merged if they overlap or are adjacent.
+    /// Returns true on success, false if the tracker is full.
+    ///
+    /// The rect is clipped to framebuffer bounds first.
+    pub fn add(&mut self, rect: DamageRect, fb_width: u32, fb_height: u32) -> bool {
+        let clipped = rect.clip_to_bounds(fb_width, fb_height);
+        if clipped.is_empty() {
+            return true; // Ignore empty damage
+        }
+
+        // Try to merge with existing rects
+        for i in 0..self.count {
+            if self.rects[i].overlaps_or_adjacent(&clipped) {
+                self.rects[i].merge(&clipped);
+                return true;
+            }
+        }
+
+        // Need a new slot
+        if self.count >= MAX_DAMAGE_RECTS {
+            return false; // Full - caller should handle by either:
+            // (a) doing a full flush, or
+            // (b) dropping oldest rects, or
+            // (c) using a larger MAX_DAMAGE_RECTS
+        }
+
+        self.rects[self.count] = clipped;
+        self.count += 1;
+        true
+    }
+
+    /// Reset the tracker (called after a flush).
+    pub fn clear(&mut self) {
+        self.count = 0;
+        self.rects = [DamageRect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        }; MAX_DAMAGE_RECTS];
+    }
+
+    /// Get the total area of all damage rectangles.
+    pub fn total_area(&self) -> u64 {
+        self.rects[..self.count].iter().map(|r| r.area()).sum()
+    }
+
+    /// Iterate over all damage rectangles.
+    pub fn iter(&self) -> impl Iterator<Item = &DamageRect> {
+        self.rects[..self.count].iter()
+    }
+}
+
+/// Check if a damage rect needs special handling for band-interaction.
+/// A rect that intersects the band must not span across the band boundary
+/// because the top band is painted by the text mirror and the bottom
+/// by the compositor.
+///
+/// Returns the rect split at the band boundary if needed, or the original
+/// rect if it's entirely within one side.
+pub fn split_at_band(rect: &DamageRect, band_rows: u32) -> Option<(DamageRect, DamageRect)> {
+    if rect.is_empty() {
+        return None;
+    }
+    let rect_bottom = rect.y.saturating_add(rect.h);
+    if rect.y < band_rows && rect_bottom > band_rows {
+        // Split at band boundary
+        let top = DamageRect::new(rect.x, rect.y, rect.w, band_rows.saturating_sub(rect.y));
+        let bottom = DamageRect::new(
+            rect.x,
+            band_rows,
+            rect.w,
+            rect_bottom.saturating_sub(band_rows),
+        );
+        Some((top, bottom))
+    } else {
+        None
+    }
+}

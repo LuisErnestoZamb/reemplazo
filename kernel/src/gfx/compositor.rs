@@ -10,8 +10,9 @@ use crate::keyboard::Key;
 use crate::mouse::{MouseButtons, MouseEvent};
 
 use mmpolicy::{
-    client_frame, client_frame_fits, retire_window_generation, title_fits,
-    title_is_printable_ascii, window_generation_is_usable, window_id_decode, window_id_encode,
+    DamageRect, DamageTracker, client_frame, client_frame_fits, retire_window_generation,
+    title_fits, title_is_printable_ascii, window_generation_is_usable, window_id_decode,
+    window_id_encode,
 };
 
 use super::font::{BitmapFont, Scale, TextStyle, psf_probe_font};
@@ -288,6 +289,8 @@ pub struct Compositor {
     user_blit: Option<UserBlit>,
     /// Sticky for one render. `flush_full` checks it before the first MMIO write.
     user_blit_failed: bool,
+    /// Damage tracker for partial flushes (D-44).
+    damage: DamageTracker,
 }
 
 impl Compositor {
@@ -319,6 +322,7 @@ impl Compositor {
             generations: [1; MAX_WINDOWS],
             user_blit: None,
             user_blit_failed: false,
+            damage: DamageTracker::new(),
         })
     }
 
@@ -488,12 +492,10 @@ impl Compositor {
     }
 
     /// Render and synchronously flush one complete frame on demand.
-    ///
-    /// A failed user resolver leaves the hardware framebuffer untouched. There
-    /// is intentionally no timer, polling loop or implicit redraw here.
+    /// Uses damage tracking (D-44) for efficient flushing.
     pub fn present(&mut self) -> Result<(), CompositorError> {
         self.render();
-        self.flush_full()
+        self.flush()
     }
 
     pub fn window(&self, slot: usize) -> Option<&Window> {
@@ -627,7 +629,117 @@ impl Compositor {
         self.dirty
     }
 
+    /// Mark the entire screen as dirty (called after render when the full
+    /// scene is rebuilt). For efficiency, damage tracking is done at row-level.
+    pub fn mark_full_damage(&mut self) {
+        // Mark all rows below the console band as damaged
+        let first_row = crate::fb::console_band_rows().unwrap_or(0);
+        let fb_w = self.surface.width() as u32;
+        let fb_h = self.surface.height() as u32;
+
+        for y in first_row as u32..fb_h {
+            let damage = DamageRect::new(0, y, fb_w, 1);
+            let _ = self.damage.add(damage, fb_w, fb_h);
+        }
+    }
+
+    /// Mark a region as dirty needing repaint. Used by window operations,
+    /// cursor movement, and other changes that affect the framebuffer.
+    #[allow(dead_code)] // Will be used for window blit damage tracking
+    pub fn mark_dirty(&mut self, rect: Rect) {
+        // Convert signed rect to unsigned, clamp to bounds
+        let fb_w = self.surface.width() as u32;
+        let fb_h = self.surface.height() as u32;
+
+        let x = rect.x.max(0) as u32;
+        let y = rect.y.max(0) as u32;
+        let w = rect.w;
+        let h = rect.h;
+
+        if w > 0 && h > 0 {
+            let damage = DamageRect::new(x, y, w, h);
+            // Ignore failure if tracker is full - fall back to full flush
+            let _ = self.damage.add(damage, fb_w, fb_h);
+        }
+    }
+
+    /// Flush the compositor. Uses damage tracking (D-44): only repaints
+    /// dirty rows when the damage is small, full flush when damage exceeds
+    /// 50% of screen area or when tracker is full.
+    ///
+    /// Boot, mode changes, and explicit full-damage requests still get full flush.
+    pub fn flush(&mut self) -> Result<(), CompositorError> {
+        // Fail closed if a user blit failed during render
+        if self.user_blit_failed {
+            return Err(CompositorError::UserBlitFailed);
+        }
+
+        let fb_w = self.surface.width() as u32;
+        let fb_h = self.surface.height() as u32;
+
+        // Determine if we should do a full flush or partial
+        let do_full_flush = self.damage.should_full_flush(fb_w, fb_h);
+
+        if do_full_flush || self.damage.is_empty() {
+            // Full flush or no damage: paint everything (band-aware)
+            self.flush_full()?;
+        } else {
+            // Partial flush: only paint dirty rows
+            self.flush_dirty()?;
+        }
+
+        // Reset damage tracker after successful flush
+        self.damage.clear();
+        Ok(())
+    }
+
+    /// Flush only the dirty rows tracked by the damage tracker.
+    /// Uses row-level dirty tracking for efficiency.
+    fn flush_dirty(&mut self) -> Result<(), CompositorError> {
+        // Track which rows we've already flushed (to avoid duplicates)
+        let mut flushed_rows = [false; 800]; // 1280x800 max height
+
+        // Process each tracked damage rect
+        for rect in self.damage.iter() {
+            if rect.is_empty() {
+                continue;
+            }
+
+            // Skip regions entirely outside the band (they're painted by mirror)
+            let band_rows = crate::fb::console_band_rows().unwrap_or(0);
+            let band_rows_u32 = band_rows as u32;
+
+            // Calculate the actual Y range to flush, respecting band boundaries
+            let y_start = rect.y.max(band_rows_u32);
+            let y_end = (rect.y + rect.h).min(self.surface.height() as u32);
+
+            // Iterate over each row in the damaged region
+            for y in y_start..y_end {
+                let y_idx = y as usize;
+                // Skip if we already flushed this row (rects can overlap)
+                if y_idx < flushed_rows.len() && flushed_rows[y_idx] {
+                    continue;
+                }
+                flushed_rows[y_idx] = true;
+
+                let row = self
+                    .surface
+                    .row(y_idx)
+                    .ok_or(CompositorError::FlushShortWrite)?;
+                if row.len() != self.surface.width()
+                    || row.len() > self.surface.stride()
+                    || self.framebuffer.write_row(0, y_idx, row) != row.len()
+                {
+                    return Err(CompositorError::FlushShortWrite);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Full-scene redraw. Cursor pixels are intentionally the final writes.
+    /// After render, the full screen is marked as dirty for the flush.
     pub fn render(&mut self) {
         // Failure is per render, not a permanent poison: a later present may
         // succeed after B2's registry again makes the surface available.
@@ -662,6 +774,8 @@ impl Compositor {
         }
         self.draw_cursor();
         self.dirty = false;
+        // Mark full damage for the flush - the entire scene below the band was drawn
+        self.mark_full_damage();
     }
 
     fn draw_window(&mut self, window: &Window, focused: bool) {

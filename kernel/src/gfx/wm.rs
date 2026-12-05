@@ -251,7 +251,7 @@ pub fn boot_proof() -> Result<RunStats, WmError> {
         if let Err((x, y)) = compositor.verify_proof_scene() {
             return Err(WmError::SceneMismatch { x, y });
         }
-        compositor.flush_full()?;
+        compositor.flush()?; // Uses damage tracking (D-44)
         if let Err((x, y)) = compositor.verify_full_frame() {
             return Err(WmError::ReadbackMismatch { x, y });
         }
@@ -322,7 +322,7 @@ fn run_event_loop(compositor: &mut Compositor) -> Result<RunStats, WmError> {
 
         if compositor.needs_redraw() && now.saturating_sub(last_frame) >= FRAME_INTERVAL_MS {
             compositor.render();
-            compositor.flush_full()?;
+            compositor.flush()?; // Uses damage tracking (D-44)
             last_frame = now;
         }
         if !activity {
