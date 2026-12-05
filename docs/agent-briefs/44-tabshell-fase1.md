@@ -12,6 +12,15 @@ authored by the D-30 author (GLM-5.3-Flash, or the recorded chain) and reviewed
 by a different family (D-13). This packet is not a decision record: the ledger
 wins wherever they disagree.
 
+**Anchor audit (2026-12-05, MiniMax-M3.1-Flash,
+`nvidia/minimaxai/minimax-m3.1-flash`).** Every `file:line` citation in this
+packet was re-read against the live tree and confirmed; the `user/gpui` host
+count (30 tests) was reproduced with `cargo test` in `user/gpui`. **No
+Docker/QEMU lane was run by the auditor**, so the lane claims below remain the
+author's and the operator lane is still the gate. The audit added the
+fault-path anchor (§1.1) and corrected the band's unit (§1.3); it is **not**
+the cross-model *semantic* review of the design that D-13 requires.
+
 ## §0 Scope — one sentence
 
 A **new ring-3 crate `user/tabshell/`** that boots into the **Home/Launcher
@@ -44,9 +53,11 @@ the brief that commissioned this packet said otherwise and the live code wins.
 | Console ownership transfers from PID0 to the booted ring-3 process | `load.rs:386-402` | **VERIFIED** |
 | **A user fault returns the machine to PID0 and reboots** | `sched.rs:1124-1163` (sets `current_pid = 0`, returns `procs[0].saved_context`), `sched.rs:974-981` (the tick ignores PID0), `load.rs:436-446` (`idle_resume` prints `USER_RETURN_OK` then reboots after 5 s) | **CORRECTED — the prompt's claim that F1-0 landed crash isolation is false for faults.** The code is read, and no lane contradicts it: `smoke-user`'s `USER_FAULT_OK` is the *boot* process, which has nothing left to resume. This feature must fix it (§2.2). |
 
-That correction is the feature's first increment: `spawn::terminate` has already
-published the tombstone and released the console when `on_user_fault` runs, so
-the only thing wrong is the resume target. The fix is a ready-process scan that
+That correction is the feature's first increment: the fault hook calls
+`spawn::terminate(pid, 1)` **before** `on_user_fault`
+(`kernel/src/userland/mod.rs:92-97`), so the tombstone is published, the
+console is released and the child is already waitable with code 1 — the only
+thing wrong is the resume target. The fix is a ready-process scan that
 restores the next context and uses PID0's idle frame **only** when no process is
 Ready — never `schedule(dead_frame)` (which would `iretq` back into the fault).
 
@@ -73,9 +84,10 @@ Ready — never `schedule(dead_frame)` (which would `iretq` back into the fault)
 
 - QEMU asks GRUB for **1024×768×32** (`fb.rs:4-7`); the MacBook's panel is
   **1280×800** (`fb.rs:14-15`).
-- Console band = `25 × 8 × text_scale` rows, `text_scale =
-  min(w/640, h/400).clamp(1,2)` (`mmpolicy:347-367`, `fb.rs:344-353`):
-  **200 px** on QEMU, **400 px** (exactly) on the MacBook.
+- Console band = 25 VGA rows × 8 px × `text_scale`, `text_scale =
+  min(w/640, h/400).clamp(1,2)` (`mmpolicy:347-367`, `fb.rs:344-353`; the
+  80×25 text mode is `vga.rs:203-212`): **200 px** on QEMU, **400 px**
+  (exactly) on the MacBook.
 - A ring-3 window must satisfy `frame.y >= band` (`mmpolicy:377-386`) and fit
   the framebuffer (`mmpolicy:326-340`). There is **no framebuffer-geometry or
   band syscall**.
@@ -259,7 +271,8 @@ host tests, ring-3 cross-builds including `user/tabshell`; the usage test
    no retry loop.
 3. **A close is reported only after `waitpid` reaps code 0**; a `kill` `EPERM`
    leaves the tab open. **A crash is reported only after a nonzero code**, and
-   code 1 is never called a close.
+   code 1 is never called a close (the fault path's code is 1 —
+   `kernel/src/userland/mod.rs:92-97`).
 4. **One content window at a time**, ordered by acks; a 2 s ack timeout closes
    that tab with `TABSHELL_TAB_WEDGED`. No overlapping-window design is
    acceptable (D-44); a review that finds one rejects it outright.
@@ -283,6 +296,9 @@ step that passes while its marker is absent (a vacuous pass); `smoke` or
 
 ## §5 Review plan
 
+- **The anchor audit is not the design review.** MiniMax-M3.1-Flash re-verified
+  every citation against the live tree (see *Packet provenance*) but did **not**
+  attack the design; the D-13 review below is still required before dispatch.
 - **One cross-model review of the whole feature diff** (kernel delta + crate +
   xtask), by a model that did not author it (D-13). Because the diff touches the
   scheduler's fault return and the boot path, D-43 M2's **two-layer parallel**
