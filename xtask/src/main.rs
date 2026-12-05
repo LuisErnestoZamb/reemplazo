@@ -46,6 +46,7 @@ mod desktop;
 mod disk;
 mod exit_guard;
 mod git;
+mod git_real;
 mod gpui_font_guard;
 mod log;
 mod mocks;
@@ -201,6 +202,7 @@ fn main() {
         "smoke" => smoke(&root),
         "smoke-install" => smoke_install(&root),
         "smoke-ssh" => smoke_ssh(&root),
+        "smoke-git-real" => git_real::smoke_git_real(&root),
         "smoke-netinstall-real" => smoke_netinstall_real(&root),
         "run" => run(&root),
         "hwtest" => hwtest(&root),
@@ -209,7 +211,7 @@ fn main() {
         "logtest" => logtest(&root),
         _ => {
             eprintln!(
-                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-production|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|wmtest|stdhello-test|provisionlog|readlog|logtest>"
+                "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|wmtest|stdhello-test|provisionlog|readlog|logtest>"
             );
             false
         }
