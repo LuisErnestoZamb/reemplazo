@@ -168,40 +168,52 @@ fn fill_rect_writes_nothing_outside_declared_extent() {
 
 #[test]
 fn hostile_extents_neither_panic_nor_wrap() {
-    // Test a bounded sample of hostile extents — the property under test is
-    // classification: zero-area, negative-origin, and overflow-era rects paint
-    // nothing. This remains adversarial but avoids unbounded loops.
+    let canvas_rect = rect(0, 0, 100, 100);
 
-    // Case 1: negative origin (clipped to empty)
+    // 1. Negative origin, wholly outside the canvas: the intersection is empty,
+    //    so nothing is painted and no row loop runs. This pins the disjoint
+    //    classification, not an overflow.
     let buffer = with_canvas(100, 100, |canvas| {
         canvas.fill_rect(rect(i32::MIN, i32::MIN, 1, 1), PANEL);
     });
     assert!(buffer.iter().all(|&word| word == 0));
 
-    // Case 2: negative origin that overlaps canvas partially
-    // rect(-50, -50, 100, 100): origin (-50,-50), right=50, bottom=50
-    // Intersection with canvas (0,0,100,100) is (0,0,50,50)
+    // 2. Zero size: an empty rect has no intersection, and its row loop is
+    //    empty even before clipping, so it cannot hang and must paint nothing.
+    assert_eq!(rect(50, 50, 0, 100).intersection(canvas_rect), None);
+    assert_eq!(rect(50, 50, 100, 0).intersection(canvas_rect), None);
     let buffer = with_canvas(100, 100, |canvas| {
-        canvas.fill_rect(rect(-50, -50, 100, 100), PANEL);
+        canvas.fill_rect(rect(50, 50, 0, 100), PANEL);
+        canvas.fill_rect(rect(50, 50, 100, 0), PANEL);
+        canvas.fill_rect(rect(50, 50, 0, 0), PANEL);
     });
-    // Should paint (0,0) to (50,50)
-    assert_eq!(buffer[0], PANEL.to_rgb());
-    // Beyond the filled area
-    assert_eq!(buffer[50 * 100], 0);
+    assert!(buffer.iter().all(|&word| word == 0));
 
-    // Case 3: stroke_rect with hostile positive extent (saturating arithmetic)
-    // rect(0, 0, 100, 100) is the full canvas; stroke_rect paints outline
+    // 3. The geometric clip is load-bearing. The backing allocation is larger
+    //    than the declared 4x4 extent, so removing the clip would let these
+    //    rects write inside the allocation but outside the canvas — turning
+    //    this assertion red quickly, without a loop over a huge extent.
+    let mut backing = [0u32; 64];
+    let mut canvas = Canvas::new(&mut backing, size(4, 4));
+    canvas.fill_rect(rect(4, 0, 2, 2), PANEL);
+    canvas.fill_rect(rect(0, 4, 2, 2), PANEL);
+    assert_eq!(backing, [0u32; 64]);
+
+    // 4. Saturating i32::MAX extent: `1 + i32::MAX` overflows i32, so the right
+    //    edge saturates at i32::MAX. The clip is computed before the row scan,
+    //    reducing the rect to the bounded band x=1..100, which paints. With
+    //    wrapping arithmetic `right()` would be i32::MIN, the intersection
+    //    empty, and the assertions below fail.
+    let rect_max = rect(1, 0, i32::MAX, 10);
+    assert_eq!(rect_max.right(), px(i32::MAX));
+    assert_eq!(rect_max.intersection(canvas_rect), Some(rect(1, 0, 99, 10)));
     let buffer = with_canvas(100, 100, |canvas| {
-        canvas.stroke_rect(rect(0, 0, 100, 100), FG);
+        canvas.fill_rect(rect_max, PANEL);
     });
-    // stroke_rect on 100x100 rect at (0,0) draws:
-    // - Top: y=0, x in [0, 100)
-    // - Bottom: y=99, x in [0, 100)
-    // - Left: x=0, y in [0, 100)
-    // - Right: x=99, y in [0, 100)
-    assert_eq!(buffer[0], FG.to_rgb(), "top-left corner");
-    assert_eq!(buffer[9999], FG.to_rgb(), "bottom-right corner");
-    assert_eq!(buffer[5050], 0, "center should be unpainted");
+    assert_eq!(buffer[0], 0, "x=0 is left of the clipped band");
+    assert_eq!(buffer[1], PANEL.to_rgb(), "band starts at x=1");
+    assert_eq!(buffer[99], PANEL.to_rgb(), "band reaches x=99");
+    assert_eq!(buffer[100], 0, "y=1 is below the 10-row band");
 }
 
 #[test]
@@ -455,6 +467,18 @@ fn window_bounds_is_the_client_rectangle() {
     let bounds: Bounds<Pixels> = window.bounds();
     assert_eq!(bounds.origin, Point { x: px(0), y: px(0) });
     assert_eq!(bounds.size, size(200, 150));
+}
+
+#[test]
+fn draw_on_an_unopened_window_reports_not_open_without_a_syscall() {
+    // `from_parts` builds the zero-surface/null-pixel state that `Window::open`
+    // would produce after a failed map, so `draw` must report `NotOpen` and
+    // issue no syscall (packet §7.2: no host test may call a userlib wrapper).
+    let mut window = Window::from_parts(size(200, 150));
+    assert_eq!(
+        window.draw(&Panel { fill: PANEL }),
+        Err(WindowError::NotOpen)
+    );
 }
 
 #[test]
