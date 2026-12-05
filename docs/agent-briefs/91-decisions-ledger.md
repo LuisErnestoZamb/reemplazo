@@ -1210,3 +1210,29 @@ reuses a proven path rather than inventing one.
 5. The fail-closed matrix (packet 41 §13) gains one row per thread: an
    IRQ-time preemption of a thread inside `idle_syscall` must resume it, not
    lose the frame.
+
+---
+
+## D-34 — the exceptional OpenCode Go route (operator, 2026-12-04)
+
+**Decision.** When the code-author chain is exhausted — NVIDIA
+`nvidia/z-ai/glm-5.3-flash` saturated (HTTP 429), **Laguna XS 2.1** declined
+the work, and **OpenRouter** is out of credits (its request ceiling blocks
+kernel-sized contexts) — the code author may fall back to
+**`opencode-go/glm-5.3-flash`** (in 0.15 / out 0.5 $/M, the session's own
+provider).
+
+**This route is EXCEPTIONAL by the operator's explicit instruction** — used
+only to keep progress moving when every other option is exhausted, never as a
+first choice and never in parallel with the NVIDIA route. The
+author/reviewer/verdict of every slice that uses it is recorded in the
+milestone report and the ledger, under the same D-31 reporting rule
+(a model never reviews its own work, so a slice authored on OpenCode Go GLM
+still needs Kimi or MiniMax as reviewer).
+
+**Update of the code chain (D-14/D-20 → D-32 → D-34):**
+`nvidia/z-ai/glm-5.3-flash` → `nvidia/poolside/laguna-xs-2.1` →
+`openrouter/z-ai/glm-5.3-flashx` (small contexts only) →
+**`opencode-go/glm-5.3-flash` (exceptional)**. The review chain
+(Kimi → GLM → MiniMax → Laguna) is unchanged; a GLM-authored slice whose
+Kimi review falls through skips GLM (ineligible) to MiniMax.
