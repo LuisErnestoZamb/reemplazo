@@ -95,7 +95,8 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// is up.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Budget for `smoke_user`, which includes real GitHub/SSH/AI phases.
-/// 60 s gives headroom over the base 30 s smoke; see the pin assertion below.
+/// 60 s gives headroom over the base 30 s smoke; pinned below by
+/// `smoke_user_budget_exceeds_smoke_budget`.
 const SMOKE_USER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Budget for connecting to QEMU's monitor, typing `echo KEYBOARD_OK`
 /// with `sendkey`, and waiting for the shell's output. QEMU paces its
@@ -3335,23 +3336,25 @@ mod tests {
     /// DCS and OSC sequences are not CSI and must remain in place (fail-closed).
     #[test]
     fn strip_ansi_csi_preserves_dcs_and_osc() {
-        // ESC P ... ESC \ is DCS (Device Control String), not CSI
-        // The function should preserve the literal text, not strip it
-        let dcs = "\x1b Presponse\x1b \\";
+        // ESC P ... ESC \ is DCS (Device Control String), not CSI.
+        // The real DCS shape (ESC P, no space) must be exercised: a fixture
+        // with ESC + SPACE would let a swallow-everything strip pass (M3).
+        let dcs = "\x1bPresponse\x1b\\";
         let dcs_stripped = strip_ansi_csi(dcs);
-        // DCS should be preserved as literal text containing the escape sequences
-        assert!(
-            dcs_stripped.contains("Presponse"),
-            "DCS content should be preserved in stripped output"
+        // The ENTIRE DCS sequence must survive byte-exact: an
+        // escape-swallowing strip would drop the ESC P intro and fail this.
+        assert_eq!(
+            dcs_stripped, dcs,
+            "DCS must be preserved byte-exact, not partially stripped"
         );
 
-        // ESC ] ... ESC \ is OSC (Operating System Command), not CSI
+        // ESC ] ... ESC \ is OSC (Operating System Command), not CSI.
         let osc = "\x1b]0;title\x1b\\";
         let osc_stripped = strip_ansi_csi(osc);
-        // OSC should be preserved as literal text containing the escape sequences
-        assert!(
-            osc_stripped.contains(";title"),
-            "OSC content should be preserved in stripped output"
+        // Same byte-exact requirement for OSC.
+        assert_eq!(
+            osc_stripped, osc,
+            "OSC must be preserved byte-exact, not partially stripped"
         );
 
         // Both DCS and OSC remain in stripped text, so monitor_reply_verdict rejects them
@@ -3362,6 +3365,21 @@ mod tests {
         assert!(
             monitor_reply_verdict(osc, "sendkey a").is_err(),
             "OSC reply should be rejected as non-echo"
+        );
+    }
+
+    /// The `smoke_user` budget must stay strictly above the base `smoke`
+    /// budget: the user lane carries the full GitHub/SSH/AI chain plus the
+    /// userland proofs, and was measurably starved at 30 s (the operator's
+    /// RED run timed out at `USER_RUN_OK`). Mutating `SMOKE_USER_TIMEOUT`
+    /// back to 30 s must turn this red.
+    #[test]
+    fn smoke_user_budget_exceeds_smoke_budget() {
+        assert!(
+            SMOKE_USER_TIMEOUT > SMOKE_TIMEOUT,
+            "SMOKE_USER_TIMEOUT ({SMOKE_USER_TIMEOUT:?}) must exceed SMOKE_TIMEOUT \
+             ({SMOKE_TIMEOUT:?}) — the user lane carries the full boot chain plus the \
+             userland proofs and was measurably starved at the base budget"
         );
     }
 }
