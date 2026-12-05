@@ -43,3 +43,27 @@ truth for the rest.
 | **D-34** | **OpenCode Go GLM (`opencode-go/glm-5.3-flash`) is the exceptional last code route** — only when NVIDIA GLM, Laguna and OpenRouter are all exhausted; never first choice. | operator |
 | **D-35** | The real-git test's credentials and target repo live **out-of-tree** (scratch, `0600`) and must **never appear in the repository** — no file, log, commit, test or doc, not even a naming placeholder. The key is deleted after the test. | operator |
 | **D-36** | The **12 free `opencode` routes are admitted** (`deepseek-v4.1-flash-free` first for docs/code fallback; `nemotron-3.5-lightning-free` = triage; `nemotron-3.5-super-vl-free` = visual QA). The **2 free OpenCode Go routes are privacy-blocked** (only the operator may enable the training toggle). Free routes are rate-limited: never the only path for a timing-critical gate. | `c7ae7c4` |
+
+---
+
+## D-37 — the design principle: minimum memory, minimum CPU, proven crates, confirm-first scope (operator, 2026-12-04)
+
+**Decision.** The purpose of building this OS from scratch on proven crates
+(smoltcp, embedded-tls, the `fat` crate, the patched upstream `std`) is the
+**lowest possible memory consumption and CPU usage** on the target — not
+generality. Consequences, binding on every future slice:
+
+1. **Excluded by default** any subsystem that exists only to serve generality
+   and has no measurable value on this hardware (2.9 GB RAM, 5400 rpm disk,
+   2 cores). When in doubt, the subsystem is **left out** and the omission is
+   recorded here.
+2. **Proven crates over rewrites** wherever a crate fits the `no_std` /
+   x86-64-v1 / bounded-RAM constraints; from-scratch code only where no crate
+   fits (as with `git-pack`).
+3. **Every inclusion or exclusion of an OS surface is confirmed with the
+   operator BEFORE the change is made** — a slice must not silently add or
+   remove a subsystem. The confirmation is recorded as a ledger decision (or
+   an amendment to one).
+4. A feature the kernel already refuses to carry must stay refused; "a real
+   OS has it" is never an argument by itself — the argument is a measured
+   memory/CPU cost on the target versus a demonstrated need.
