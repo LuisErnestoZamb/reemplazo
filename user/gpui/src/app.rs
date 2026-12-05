@@ -67,14 +67,15 @@ impl Application {
 
     /// Paint once, repaint after each input event, and yield when no event is
     /// waiting. A syscall refusal terminates loudly through the ring-3 runtime.
-    pub fn run(self, mut window: Window, root: &dyn Element, cx: &mut App) -> ! {
-        let _ = cx;
+    pub fn run(self, mut window: Window, root: &dyn Element, _cx: &mut App) -> ! {
         if window.draw(root).is_err() || window.present().is_err() {
+            let _ = window.close();
             userlib::exit(1);
         }
         loop {
             if window.poll_event().is_some() {
                 if window.draw(root).is_err() || window.present().is_err() {
+                    let _ = window.close();
                     userlib::exit(1);
                 }
             } else {
