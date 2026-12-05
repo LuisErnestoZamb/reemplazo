@@ -434,14 +434,12 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     let _guard = IrqGuard::lock();
     let s = sched_mut();
 
-    // Try to find a recycled slot (free slot with non-zero generation)
-    // Skip slot 0 as it's reserved for PID0
-    let slot = if s.len < MAX_PROCS {
-        // First check for any free slot (excluding PID0)
-        s.find_free_slot()
-    } else {
-        None
-    }?;
+    // Find a free slot for spawning (excluding PID0).
+    // The queue is NOT compacted on reap to preserve RR indices;
+    // spawned PIDs are appended at s.len regardless of whether
+    // earlier slots were freed. This keeps O(1) spawn at the cost
+    // of O(n) queue iteration in the picker (n = live count).
+    let slot = s.find_free_slot()?;
 
     // Get the current generation for this slot, increment for new allocation
     let existing = &s.procs[slot];
@@ -564,22 +562,8 @@ pub fn reap_pcb(pid: u32) {
         let new_generation = p.generation.wrapping_add(1);
         p.generation = new_generation;
         p.state = State::Unused;
-        // Remove the PID from the queue: find its position and compact
-        if let Some(pos) = s.queue_index(pid) {
-            // Shift all entries after this position one slot forward
-            let len_after = s.len.saturating_sub(pos).saturating_sub(1);
-            if len_after > 0 {
-                s.queue[pos..s.len - 1].copy_within(1.., pos);
-            }
-            s.len = s.len.saturating_sub(1);
-            // If we removed the current PID, update head to stay valid
-            if pos < s.head {
-                s.head = s.head.saturating_sub(1);
-            } else if pos == s.head {
-                // The current process was removed, head points to next entry
-                s.head %= s.len.max(1);
-            }
-        }
+        // Note: the queue entry is NOT removed — future spawns append at
+        // s.len, preserving RR queue indices. The picker skips non-Ready states.
     }
 }
 
