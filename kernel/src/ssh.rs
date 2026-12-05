@@ -76,7 +76,7 @@
 mod auth;
 mod transport;
 
-pub(crate) use auth::print_public_key;
+pub(crate) use auth::{AuthWire, Channel, Event, Stream, print_public_key};
 #[allow(unused_imports)] // Compatibility re-export; Direction owns the live use.
 pub(crate) use transport::AesCtr;
 pub(crate) use transport::{
@@ -109,6 +109,10 @@ const SSHD_PROBE_PORT: u16 = 2222;
 /// Local port of the S5 probe connection: its own socket (TIME-WAIT),
 /// like every sequential connection here.
 const PROBE_LOCAL_PORT: u16 = 49167;
+/// Local port of the G7 real-push connection (`git_ssh`, on the S5
+/// probe's socket `tcp9` — that lane's probe never runs when a push
+/// config is present, so the socket is free and this tuple is unique).
+const PUSH_LOCAL_PORT: u16 = 49170;
 /// Overall retry window for the S5 probe while the peer VM's sshd is
 /// still booting (`cargo xtask smoke-ssh` starts both VMs at once).
 ///
@@ -138,7 +142,9 @@ const PROBE_LIVENESS_MS: u64 = 10_000;
 /// packets are all well under 1 KiB, a declared packet that could not
 /// fit (plus its 32-byte tag) is refused from the header alone, and
 /// `Incomplete` at a full buffer is fatal, never an unbounded read.
-const RX_CAP: usize = 4096;
+/// `pub(crate)`: `git_ssh`'s channel `max_packet` is compile-time tied
+/// to this bound.
+pub(crate) const RX_CAP: usize = 4096;
 /// Wire bytes reaching the log are copied through this as printable
 /// ASCII first (same log-injection reasoning as `git.rs::sanitize`).
 const SANITIZE_CAP: usize = 200;
@@ -187,7 +193,7 @@ pub fn kex_smoke(stack: &mut Stack, ip: Ipv4Address) {
     if let Err(e) = connect(stack, &ep) {
         fatal(e);
     }
-    session(stack, &ep, AuthKey::Ephemeral, true, None)
+    session(stack, &ep, AuthKey::Ephemeral, true, Job::AuthOnly)
 }
 
 /// Manual S3 path (`ssh-auth <seed>` in the shell): authenticate to
@@ -211,7 +217,7 @@ pub fn auth_cmd(stack: &mut Stack, seed: [u8; 32]) {
         );
         return;
     }
-    session(stack, &ep, AuthKey::Seed(seed), false, None);
+    session(stack, &ep, AuthKey::Seed(seed), false, Job::AuthOnly);
 }
 
 /// The SSH server proof harness' client (docs/git-ssh-deps.md §B.4 row
@@ -271,12 +277,39 @@ pub fn probe_server(stack: &mut Stack, seed: [u8; 32]) {
         serial_println!("sshd-probe: {reason}; retrying");
         probe_pause(stack);
     }
+    session(stack, &ep, AuthKey::Seed(seed), false, Job::Probe);
+}
+
+/// G7 — the **real** push over SSH (`cargo xtask smoke-git-real`):
+/// dial github.com:22, run the whole authenticated session with the
+/// operator's staged ed25519 seed ([`crate::keyfile::PushConfig`]) and
+/// hand the live channel to [`crate::git_ssh::receive_pack`], which
+/// execs `git-receive-pack '<repo>'` and drives the advertisement /
+/// command list + pack / report-status exchange.
+///
+/// `GIT_SSH_DIAL_OK` is printed once the TCP connection is
+/// established; `GIT_SSH_AUTH_OK` after `USERAUTH_SUCCESS`, and the
+/// three push markers come from `git_ssh` itself. Every refusal —
+/// refused auth, refused channel, malformed advertisement, a pack over
+/// its cap, a timeout — is a `FATAL: …` + halt, never a partial push.
+pub(crate) fn receive_pack(
+    stack: &mut Stack,
+    ip: Ipv4Address,
+    cfg: &crate::keyfile::PushConfig,
+    drive: &crate::ata::Drive,
+) {
+    let ep = Endpoint::push(ip, stack.tcp9_handle);
+    if let Err(e) = connect(stack, &ep) {
+        fatal(e);
+    }
+    // machine-checked by `cargo xtask smoke-git-real`
+    serial_println!("GIT_SSH_DIAL_OK");
     session(
         stack,
         &ep,
-        AuthKey::Seed(seed),
+        AuthKey::Seed(cfg.seed),
         false,
-        Some(b"echo SSHD_EXEC_OK"),
+        Job::GitPush { cfg, drive },
     );
 }
 
@@ -398,6 +431,25 @@ impl Endpoint {
             handle,
         }
     }
+
+    /// The G7 real push ([`crate::git_ssh`]): github.com on its IANA
+    /// port, over the S5 probe's socket (`tcp9` — the probe never
+    /// runs when a push config is present), local port
+    /// [`PUSH_LOCAL_PORT`]. The host key is the **pinned** GitHub key,
+    /// which subsumes the harness' TOFU policy: the signature is
+    /// verified against the presented key (the peer proved possession)
+    /// **and** that key equals the pin taken from GitHub's published
+    /// fingerprints. Nothing is persisted — `known_hosts` still needs
+    /// the filesystem milestone, exactly as TOFU would.
+    fn push(ip: Ipv4Address, handle: SocketHandle) -> Self {
+        Endpoint {
+            ip,
+            port: REMOTE_PORT,
+            local_port: PUSH_LOCAL_PORT,
+            host_key: HostKey::Pinned(GITHUB_ED25519_KEY),
+            handle,
+        }
+    }
 }
 
 /// Once per connect attempt: reset a stale socket, dial and wait for
@@ -464,7 +516,25 @@ enum AuthKey {
     Seed([u8; 32]),
 }
 
-fn session(stack: &mut Stack, ep: &Endpoint, keys: AuthKey, markers: bool, exec: Option<&[u8]>) {
+/// What the connection does **after** authentication succeeds.
+///
+/// - [`Job::AuthOnly`]: nothing (the boot/manual GitHub paths, which
+///   prove the key exchange and stop).
+/// - [`Job::Probe`]: the S5 two-VM proof — exec the fixed `echo` and
+///   gate on `SSHD_EXEC_OK` ([`auth::exec_step`]).
+/// - [`Job::GitPush`]: G7 — exec `git-receive-pack` and run the real
+///   push protocol ([`crate::git_ssh`]), driven through the same
+///   session channel as the probe.
+enum Job<'a> {
+    AuthOnly,
+    Probe,
+    GitPush {
+        cfg: &'a crate::keyfile::PushConfig,
+        drive: &'a crate::ata::Drive,
+    },
+}
+
+fn session(stack: &mut Stack, ep: &Endpoint, keys: AuthKey, markers: bool, job: Job<'_>) {
     let handle = ep.handle;
 
     // SAFETY: single-use static (see `RX`); single core and the IRQ0
@@ -701,6 +771,10 @@ fn session(stack: &mut Stack, ep: &Endpoint, keys: AuthKey, markers: bool, exec:
                     fatal("server host key does not match the pinned github.com key");
                 }
                 serial_println!("ssh: host key verified (ssh-ed25519, pinned)");
+                // Same observable as the TOFU arm — the operator sees
+                // *what* was accepted; only the trust decision differs
+                // (pin ≠ first-use).
+                print_public_key("ssh: pinned host key", reply.host_key);
             }
             HostKey::Tofu => {
                 // The signature was verified against the presented
@@ -897,16 +971,27 @@ fn session(stack: &mut Stack, ep: &Endpoint, keys: AuthKey, markers: bool, exec:
     };
     let authenticated = auth::publickey_step(stack, &mut wire, &session_id, &keys);
 
-    // 11. S5: the two-VM sshd proof continues past the auth verdict.
-    //     `SSHD_OK` is printed only on the harness path (an `exec`
-    //     command was asked for), never on the GitHub paths.
-    if let Some(command) = exec {
-        if !authenticated {
-            fatal("sshd probe: authentication was refused");
+    // 11. Post-authentication jobs. `SSHD_OK` is printed only on the
+    //     harness path, `GIT_SSH_AUTH_OK` only on the push path —
+    //     never on the boot/manual GitHub paths.
+    match job {
+        Job::AuthOnly => {}
+        Job::Probe => {
+            if !authenticated {
+                fatal("sshd probe: authentication was refused");
+            }
+            // machine-checked by `cargo xtask smoke-ssh`
+            serial_println!("SSHD_OK");
+            auth::exec_step(stack, &mut wire, b"echo SSHD_EXEC_OK");
         }
-        // machine-checked by `cargo xtask smoke-ssh`
-        serial_println!("SSHD_OK");
-        auth::exec_step(stack, &mut wire, command);
+        Job::GitPush { cfg, drive } => {
+            if !authenticated {
+                fatal("git push: authentication was refused");
+            }
+            // machine-checked by `cargo xtask smoke-git-real`
+            serial_println!("GIT_SSH_AUTH_OK");
+            crate::git_ssh::receive_pack(stack, &mut wire, cfg, drive);
+        }
     }
 
     // 12. Orderly teardown (plain_get_smoke's close proof): FIN, then

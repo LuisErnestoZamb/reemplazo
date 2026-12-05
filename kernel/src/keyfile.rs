@@ -173,6 +173,171 @@ pub(crate) const AUTHORIZED_KEYS_PATH: &str = "/AUTH.KEY";
 /// The probe client's key seed (second VM of `smoke-ssh`).
 pub(crate) const CLIENT_SEED_PATH: &str = "/CLIENT.BIN";
 
+// ---- G7: the real SSH push configuration ----------------------------
+//
+// A source volume that carries **both** files below turns the boot
+// chain's push into [`crate::git_ssh`] (a real `git-receive-pack` over
+// SSH to github.com) instead of the in-container HTTP mock. The two
+// files are runtime-staged by `cargo xtask smoke-git-real` (never
+// written into this repository), and this reader runs on the same IDE
+// volume the checkout/store proofs use, so the opt-in implies the store
+// exists. Volumes with neither file — every other lane, including the
+// diskless `smoke` — are silent and take the original push path.
+
+/// The push's ed25519 seed (the same two encodings as `CLIENT.BIN`:
+/// 32 raw bytes or 64 hex digits).
+pub(crate) const PUSH_SEED_PATH: &str = "/PUSH.KEY";
+/// One ASCII line: the repository path the SSH `exec` runs
+/// `git-receive-pack '<path>'` against (`owner/repo.git`). Its
+/// presence is the lane's opt-in switch.
+pub(crate) const PUSH_CONFIG_PATH: &str = "/PUSH.CFG";
+/// Bound on that path (the SSH `exec` ceiling in `ssh-wire` is 256 B
+/// including the wrapper; 200 leaves the wrapper room and keeps the
+/// validation buffer small).
+pub(crate) const PUSH_REPO_MAX: usize = 200;
+
+/// What the real SSH push needs from its disk: the signing seed and
+/// the validated repository path. Neither ever reaches the log — the
+/// path is printed only as a length, the seed never at all.
+pub(crate) struct PushConfig {
+    pub(crate) seed: [u8; 32],
+    repo: [u8; PUSH_REPO_MAX],
+    repo_len: usize,
+}
+
+impl PushConfig {
+    /// The validated `owner/repo.git` path (ASCII by construction).
+    pub(crate) fn repo(&self) -> &str {
+        core::str::from_utf8(&self.repo[..self.repo_len]).unwrap_or("")
+    }
+}
+
+/// Read the G7 push configuration, or `None` **silently** when the
+/// volume carries no `PUSH.CFG` (every other lane). Once `PUSH.CFG`
+/// exists this reader is fail-closed rather than fail-soft — a
+/// malformed push config must never silently fall back to the mock
+/// push (the lane would then fail several phases later, with the wrong
+/// cause on record). The seed itself is never printed.
+pub(crate) fn push_config(dev: &ata::Drive) -> Option<PushConfig> {
+    let disk = KeyDisk(dev);
+    let fs = match fat::Fat16::mount(&disk) {
+        Ok(fs) => fs,
+        Err(_) => return None, // not a FAT16 volume → not ours, silent
+    };
+    let mut path = [0u8; KEY_FILE_CAP];
+    let n = match fs.read_file(PUSH_CONFIG_PATH, &mut path) {
+        Ok(n) => n,
+        Err(fat::Error::NotFound) => return None, // no opt-in → the mock push
+        Err(e) => {
+            serial_println!("FATAL: git: push: cannot read {PUSH_CONFIG_PATH} ({e:?})");
+            crate::halt();
+        }
+    };
+    let mut repo = [0u8; PUSH_REPO_MAX];
+    let repo_bytes = match validate_repo(&path[..n]) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            // The line is the operator's own config, never wire data,
+            // but keep the diagnostic to the reason (no contents).
+            serial_println!("FATAL: git: push: {PUSH_CONFIG_PATH} rejected: {reason}");
+            crate::halt();
+        }
+    };
+    let repo_len = repo_bytes.len();
+    repo[..repo_len].copy_from_slice(repo_bytes);
+    path.fill(0);
+
+    let mut key = [0u8; KEY_FILE_CAP];
+    let m = match fs.read_file(PUSH_SEED_PATH, &mut key) {
+        Ok(m) => m,
+        Err(fat::Error::NotFound) => {
+            serial_println!("FATAL: git: push: {PUSH_CONFIG_PATH} without {PUSH_SEED_PATH}");
+            crate::halt();
+        }
+        Err(e) => {
+            serial_println!("FATAL: git: push: cannot read {PUSH_SEED_PATH} ({e:?})");
+            crate::halt();
+        }
+    };
+    let seed = match decode_seed(&key[..m]) {
+        Some(seed) => seed,
+        None => {
+            serial_println!(
+                "FATAL: git: push: {PUSH_SEED_PATH} is {m} bytes, not 32 raw or 64 hex digits"
+            );
+            crate::halt();
+        }
+    };
+    key.fill(0);
+    serial_println!(
+        "git: push: SSH push configured ({}-byte repository path, key loaded)",
+        repo_len
+    );
+    Some(PushConfig {
+        seed,
+        repo,
+        repo_len,
+    })
+}
+
+/// Validate the `owner/repo.git` line: trimmed, `1..=PUSH_REPO_MAX`
+/// bytes of `[A-Za-z0-9._/-]`, at least two non-empty segments (no
+/// `.`, `..`, leading or trailing `/`), so every character that could
+/// escape the path (quote, space, control byte) is refused before the
+/// string ever reaches the `exec` command.
+fn validate_repo(raw: &[u8]) -> Result<&[u8], &'static str> {
+    let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let line = trim_ascii(line);
+    if line.is_empty() {
+        return Err("empty");
+    }
+    if line.len() > PUSH_REPO_MAX {
+        return Err("longer than the path bound");
+    }
+    let mut segments = 1usize;
+    let mut start = 0usize;
+    for (i, &b) in line.iter().enumerate() {
+        if b != b'/' {
+            if !matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_') {
+                return Err("outside [A-Za-z0-9._/-]");
+            }
+            continue;
+        }
+        check_segment(&line[start..i])?;
+        segments += 1;
+        start = i + 1;
+    }
+    check_segment(&line[start..])?;
+    if segments < 2 {
+        return Err("no owner/repo separator");
+    }
+    Ok(line)
+}
+
+/// One path segment must be non-empty and neither `.` nor `..`.
+fn check_segment(segment: &[u8]) -> Result<(), &'static str> {
+    if segment.is_empty() {
+        return Err("empty path segment");
+    }
+    if segment == b"." || segment == b".." {
+        return Err("'.' or '..' segment");
+    }
+    Ok(())
+}
+
+/// Trim ASCII whitespace from both ends without pulling in `str` APIs
+/// that need a validated `&str` first.
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while bytes.first().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[1..];
+    }
+    while bytes.last().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
 /// Largest `authorized_keys` file accepted (a handful of lines; the
 /// milestone uses exactly one).
 const AUTHORIZED_CAP: usize = 1024;

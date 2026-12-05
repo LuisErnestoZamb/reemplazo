@@ -275,8 +275,14 @@ fn push_pack_request(
 }
 
 /// Append the v0 command pkt-line and the flush that ends the command
-/// section to a bounded caller buffer.
-fn push_command(out: &mut [u8], old: &[u8; 20], new: &[u8; 20]) -> Result<usize, &'static str> {
+/// section to a bounded caller buffer. Shared with the SSH push
+/// (`crate::git_ssh`): the command list is transport-independent
+/// (pack-protocol), only its carrier differs.
+pub(crate) fn push_command(
+    out: &mut [u8],
+    old: &[u8; 20],
+    new: &[u8; 20],
+) -> Result<usize, &'static str> {
     let mut line = [0u8; 128];
     let old_hex = git_store::hex_oid(old);
     let new_hex = git_store::hex_oid(new);
@@ -378,8 +384,9 @@ fn parse_report(body: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Capability token search (`caps` is the NUL-terminated list, LF
-/// stripped): exact token match, never a substring.
-fn has_capability(caps: &[u8], want: &[u8]) -> bool {
+/// stripped): exact token match, never a substring. Shared with the
+/// SSH push (`crate::git_ssh`).
+pub(crate) fn has_capability(caps: &[u8], want: &[u8]) -> bool {
     caps.split(|&b| b == b' ' || b == 0)
         .any(|token| token == want)
 }

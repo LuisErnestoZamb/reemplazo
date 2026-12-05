@@ -933,6 +933,161 @@ pub(crate) fn plan_push(drive: &ata::Drive) -> PushPlan {
     }
 }
 
+/// G7: rebuild the local commit with a **different parent** — or with
+/// none — for a push whose advertised `old` oid is not the boundary the
+/// store was written on (`crate::git_ssh` calls this after reading the
+/// target's advertisement).
+///
+/// Why it exists: the store's local commit has `.git/shallow`'s fetched
+/// head as its parent, and a `receive-pack` refuses a new tip whose
+/// parent object it does not hold (`unpack ok` followed by a `missing
+/// linked commit` status). So the push adapts the *client* the way a
+/// real git client would have been built had it fetched the target:
+///
+/// - `old == 000…0` (empty repository) → a **root** commit: no parent
+///   line, and `.git/shallow` becomes the all-zero boundary;
+/// - `old == plan.base` → nothing to do, the caller does not call this;
+/// - any other `old` → `old` becomes the parent (fast-forward by
+///   construction: the server holds `old` — it just advertised it).
+///
+/// The tree is untouched (the fetched checkout), so the pack still
+/// needs exactly the local commit + tree + blobs it already holds; the
+/// old local commit is left on disk as an orphan object, never
+/// referenced by the ref.
+///
+/// The write is verified from a **fresh mount**: the ref names the new
+/// commit, and its loose object inflates to byte-identical `bytes`
+/// (which pins `tree` *and* `parent` by construction). Returns the new
+/// object id.
+pub(crate) fn rewrite_local_commit(drive: &ata::Drive, parent: Option<&[u8; 20]>) -> [u8; 20] {
+    // One clock read (the same discipline as `realize`).
+    let epoch = crate::rtc::now_epoch().unwrap_or(0);
+    let login = i64::try_from(epoch).unwrap_or(i64::MAX);
+    let stamp = stamp_from_epoch(epoch);
+
+    // --- write phase (one mount) -------------------------------------
+    let (written_oid, encoded) = {
+        let disk = GitDisk {
+            drive,
+            cache: RefCell::new(SectorCache::new()),
+        };
+        let fs = match fat::Fat16::mount(&disk) {
+            Ok(fs) => fs,
+            Err(e) => fatal_fat(e),
+        };
+        // SAFETY: single-use static (see `SCRATCH`).
+        let scratch = unsafe { &mut *addr_of_mut!(SCRATCH) };
+
+        let n = read_into(&fs, REF_PATH, scratch);
+        let old = match parse_ref(scratch.get(..n).unwrap_or_default()) {
+            Ok(oid) => oid,
+            Err(_) => fatal("rewrite: refs/heads/main does not name an object id"),
+        };
+        let commit = read_loose(&fs, scratch, &old);
+        if commit.kind != StoreKind::Commit || commit.oid != old {
+            fatal("rewrite: the local ref does not name a commit object");
+        }
+        let tree = match git_pack::parse_commit_tree(&commit.data) {
+            Ok(tree) => tree,
+            Err(e) => {
+                serial_println!("FATAL: git: store: rewrite: local commit refused: {e:?}");
+                crate::halt();
+            }
+        };
+
+        let signature = Signature {
+            name: IDENT_NAME,
+            email: IDENT_EMAIL,
+            epoch: login,
+        };
+        let parents: &[[u8; 20]] = match parent {
+            Some(parent) => core::slice::from_ref(parent),
+            None => &[],
+        };
+        let commit_bytes =
+            match encode_commit(&tree, parents, &signature, &signature, COMMIT_MESSAGE) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    serial_println!("FATAL: git: store: rewrite: commit encode refused: {e:?}");
+                    crate::halt();
+                }
+            };
+        let loose = match encode_loose(StoreKind::Commit, &commit_bytes) {
+            Ok(loose) => loose,
+            Err(e) => {
+                serial_println!("FATAL: git: store: rewrite: commit object refused: {e:?}");
+                crate::halt();
+            }
+        };
+
+        let mut path_buf = [0u8; 128];
+        let path = git_path(&loose_path(&loose.oid), &mut path_buf);
+        if let Err(e) = fs.write_file_all(path, &loose.compressed, stamp) {
+            fatal_fat(e);
+        }
+        if let Err(e) = fs.write_file_all(REF_PATH, &encode_ref(&loose.oid), stamp) {
+            fatal_fat(e);
+        }
+        // The shallow boundary follows the parent: the oid of the one
+        // commit we do not hold, or the all-zero marker for a root —
+        // `plan_push` reads this file back for its `base` report.
+        let boundary = match parent {
+            Some(parent) => encode_ref(parent),
+            None => encode_ref(&[0u8; 20]),
+        };
+        if let Err(e) = fs.write_file_all(SHALLOW_PATH, &boundary, stamp) {
+            fatal_fat(e);
+        }
+        (loose.oid, commit_bytes)
+    };
+
+    // --- verify phase (fresh mount) ----------------------------------
+    let disk = GitDisk {
+        drive,
+        cache: RefCell::new(SectorCache::new()),
+    };
+    let fs = match fat::Fat16::mount(&disk) {
+        Ok(fs) => fs,
+        Err(e) => fatal_fat(e),
+    };
+    // SAFETY: single-use static (the write phase above returned).
+    let scratch = unsafe { &mut *addr_of_mut!(SCRATCH) };
+
+    let n = read_into(&fs, REF_PATH, scratch);
+    match parse_ref(scratch.get(..n).unwrap_or_default()) {
+        Ok(oid) if oid == written_oid => {}
+        _ => fatal("rewrite: refs/heads/main does not read back as the new commit"),
+    }
+
+    let mut path_buf = [0u8; 128];
+    let path = git_path(&loose_path(&written_oid), &mut path_buf);
+    let n = read_into(&fs, path, scratch);
+    let object = match decode_loose(scratch.get(..n).unwrap_or_default()) {
+        Ok(object) => object,
+        Err(e) => {
+            serial_println!("FATAL: git: store: rewrite: commit read back refused: {e:?}");
+            crate::halt();
+        }
+    };
+    if object.kind != StoreKind::Commit || object.oid != written_oid {
+        fatal("rewrite: commit read back does not re-hash to its own id");
+    }
+    if object.data != encoded.as_slice() {
+        fatal("rewrite: commit on disk differs from the bytes that were encoded");
+    }
+
+    let n = read_into(&fs, SHALLOW_PATH, scratch);
+    let boundary = match parent {
+        Some(parent) => encode_ref(parent),
+        None => encode_ref(&[0u8; 20]),
+    };
+    if scratch.get(..n) != Some(boundary.as_slice()) {
+        fatal("rewrite: .git/shallow does not read back as the new boundary");
+    }
+
+    written_oid
+}
+
 /// Measure the exact pack length through the real encoder and a counting
 /// sink. This first pass holds no pack: it exists so HTTP's `Content-Length`
 /// is known before the second pass sends head, command and pack separately.
