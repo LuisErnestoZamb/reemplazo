@@ -94,6 +94,9 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// ([`KEYBOARD_PHASE_TIMEOUT`]) because it starts only once the shell
 /// is up.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Budget for `smoke_user`, which includes real GitHub/SSH/AI phases.
+/// 60 s gives headroom over the base 30 s smoke; see the pin assertion below.
+const SMOKE_USER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Budget for connecting to QEMU's monitor, typing `echo KEYBOARD_OK`
 /// with `sendkey`, and waiting for the shell's output. QEMU paces its
 /// input queue at ~10 ms per press/delay/release (≈1 s for the
@@ -973,7 +976,7 @@ fn smoke_user(root: &Path) -> bool {
         &markers,
         &[],
         &actions,
-        SMOKE_TIMEOUT,
+        SMOKE_USER_TIMEOUT,
         &[],
         &[],
         true,
@@ -2527,20 +2530,34 @@ fn read_monitor_reply(stream: &mut TcpStream, deadline: Instant) -> MonitorReply
 
 /// Remove ANSI CSI sequences — QEMU's readline decorates its HMP echo with
 /// them (`\x1b[K` erase-to-end, `\x1b[D` cursor-left, one burst per typed
-/// character). Anything that is not `ESC [` … final byte is left in place, so
-/// an unknown escape shape still fails the echo check below instead of being
-/// silently swallowed.
+/// character). Only well-formed CSI sequences (ESC [ params* intermediates* final )
+/// are stripped; malformed/unterminated sequences are preserved so the verdict
+/// sees garbage and fails closed. Unknown escape shapes are left in place as before.
 fn strip_ansi_csi(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut plain = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == 0x1b && bytes.get(at + 1) == Some(&b'[') {
-            at += 2;
-            while at < bytes.len() && !(0x40..=0x7e).contains(&bytes[at]) {
+            // CSI: ESC [ 0x30..0x3F (params) 0x20..0x2F (intermediates) 0x40..0x7E (final)
+            let mut cursor = at + 2;
+            // consume parameter bytes (0x30..0x3F)
+            while cursor < bytes.len() && (0x30..=0x3F).contains(&bytes[cursor]) {
+                cursor += 1;
+            }
+            // consume intermediate bytes (0x20..0x2F)
+            while cursor < bytes.len() && (0x20..=0x2F).contains(&bytes[cursor]) {
+                cursor += 1;
+            }
+            // must have exactly one final byte (0x40..0x7E)
+            if cursor < bytes.len() && (0x40..=0x7E).contains(&bytes[cursor]) {
+                // complete CSI sequence: skip it entirely
+                at = cursor + 1;
+            } else {
+                // malformed or unterminated: preserve the ESC and continue
+                plain.push(bytes[at]);
                 at += 1;
             }
-            at += 1; // the sequence's final byte
         } else {
             plain.push(bytes[at]);
             at += 1;
@@ -3276,5 +3293,75 @@ mod tests {
             deadline
         ));
         server.join().expect("the fake monitor thread");
+    }
+
+    /// Malformed or unterminated CSI sequences must be preserved as text
+    /// so the verdict sees garbage and fails closed. This test verifies the
+    /// strict CSI grammar: ESC [ 0x30..0x3F (params) 0x20..0x2F (intermediates) 0x40..0x7E (final).
+    #[test]
+    fn strip_ansi_csi_preserves_malformed_sequences() {
+        // Four malformed inputs from the reviewer's probe:
+        // - unterminated CSI with digits (no final byte)
+        // - unterminated CSI followed by CR LF
+        // - ESC [ at end of string (nothing after)
+        // - ESC [ followed by byte outside CSI grammar (0x80 is not 0x20..0x7E)
+        let replies = [
+            "\x1b[123",     // unterminated: digits but no final byte
+            "\x1b[123\r\n", // unterminated with CRLF after
+            "s\x1b[",       // ESC [ at end of string
+            "\x1b[\u{80}",  // ESC [ followed by non-guard byte (0x80)
+        ];
+        for reply in &replies {
+            // After stripping, malformed CSI is preserved as visible text
+            let stripped = strip_ansi_csi(reply);
+            // The reply should NOT be empty (malformed CSI preserved)
+            // A valid strip of a complete CSI would produce empty, so non-empty
+            // means malformed input is preserved (fail-closed)
+            assert!(
+                !stripped.is_empty(),
+                "malformed CSI {reply:?} was incorrectly stripped to empty"
+            );
+        }
+        // Verify monitor_reply_verdict rejects these as non-echo input
+        for reply in &replies {
+            let verdict = monitor_reply_verdict(reply, "sendkey a");
+            assert!(
+                verdict.is_err(),
+                "malformed CSI {reply:?} should be rejected, got {verdict:?}"
+            );
+        }
+    }
+
+    /// DCS and OSC sequences are not CSI and must remain in place (fail-closed).
+    #[test]
+    fn strip_ansi_csi_preserves_dcs_and_osc() {
+        // ESC P ... ESC \ is DCS (Device Control String), not CSI
+        // The function should preserve the literal text, not strip it
+        let dcs = "\x1b Presponse\x1b \\";
+        let dcs_stripped = strip_ansi_csi(dcs);
+        // DCS should be preserved as literal text containing the escape sequences
+        assert!(
+            dcs_stripped.contains("Presponse"),
+            "DCS content should be preserved in stripped output"
+        );
+
+        // ESC ] ... ESC \ is OSC (Operating System Command), not CSI
+        let osc = "\x1b]0;title\x1b\\";
+        let osc_stripped = strip_ansi_csi(osc);
+        // OSC should be preserved as literal text containing the escape sequences
+        assert!(
+            osc_stripped.contains(";title"),
+            "OSC content should be preserved in stripped output"
+        );
+
+        // Both DCS and OSC remain in stripped text, so monitor_reply_verdict rejects them
+        assert!(
+            monitor_reply_verdict(dcs, "sendkey a").is_err(),
+            "DCS reply should be rejected as non-echo"
+        );
+        assert!(
+            monitor_reply_verdict(osc, "sendkey a").is_err(),
+            "OSC reply should be rejected as non-echo"
+        );
     }
 }
