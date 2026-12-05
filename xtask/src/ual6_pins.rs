@@ -22,6 +22,13 @@
 //! classes has a committed negative control below (F2-1 of the
 //! `8d9ba23` cross-review).
 //!
+//! The projection is also **brace-depth aware**: each match arm is checked
+//! at depth 1 within its enclosing match expression. A required arm cannot
+//! be satisfied by a decoy in a nested `match` or a `#[cfg(any())]`-disabled
+//! arm — those are at depth > 1 or stripped by cfg-folding. The projection
+//! now checks match arms at depth 1 only, rejecting any arm that appears
+//! nested or disabled by conditional compilation.
+//!
 //! Required statements match a **complete sanitized line** — the shape
 //! `cargo fmt --check` enforces — and fragment needles match with
 //! **identifier boundaries** on both identifier edges. Negative assertions
@@ -439,6 +446,73 @@ mod tests {
         (body, first, last)
     }
 
+    /// Find the lines of a `match` expression at a specific brace depth.
+    /// Returns lines that are direct children (at depth 1 inside the match's `{ }`).
+    /// This rejects nested matches and `#[cfg(any())]`-disabled arms, which would
+    /// appear at depth > 1 or be stripped by cfg-folding.
+    fn match_arms_at_depth_one<'a>(
+        lines: &'a [String],
+        anchor: &str,
+        context: &str,
+    ) -> Vec<&'a str> {
+        let mut anchor_line = None;
+        let mut occurrences = 0usize;
+        for (index, line) in lines.iter().enumerate() {
+            if !bounded_offsets(line.as_str(), anchor).is_empty() {
+                occurrences += 1;
+                anchor_line = Some(index);
+            }
+        }
+        assert_eq!(
+            occurrences, 1,
+            "{context}: the anchor must occur on exactly one sanitized line: {anchor:?}"
+        );
+        let start = anchor_line.expect("occurrences == 1");
+
+        // Find the opening brace position
+        let matched_at = bounded_offsets(lines[start].as_str(), anchor)
+            .into_iter()
+            .next()
+            .expect("the anchor line matched");
+
+        let segment = &lines[start].as_str()[matched_at..];
+        let mut depth: i64 = 0;
+        let mut open_seen = false;
+        let mut arms = Vec::new();
+
+        for (index, line) in lines.iter().enumerate().skip(start) {
+            let seg: &str = if index == start {
+                segment
+            } else {
+                line.as_str()
+            };
+            let opens = seg.matches('{').count() as i64;
+            let closes = seg.matches('}').count() as i64;
+
+            if !open_seen {
+                if opens == 0 {
+                    continue;
+                }
+                open_seen = true;
+                depth = opens - closes;
+                continue;
+            }
+            depth += opens - closes;
+            if depth == 1 {
+                arms.push(line.as_str());
+            }
+            if depth <= 0 {
+                break;
+            }
+        }
+
+        assert!(
+            !arms.is_empty(),
+            "{context}: no match arms found at depth 1 after anchor: {anchor:?}"
+        );
+        arms
+    }
+
     // --- diagnostic-literal probes ----------------------------------------------
 
     /// Whether the sanitized line still carries a blanked string literal as a
@@ -471,16 +545,23 @@ mod tests {
     /// or directly follows a line that is exactly `serial_println!(`. The
     /// old raw `contains` pin accepted all of these spoof positions.
     fn require_emit_carrier(raw: &str, diagnostic: &str, context: &str) {
-        let stripped: Vec<&str> = raw
-            .lines()
-            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-            .collect();
+        // Strip block comments while preserving string literal contents
+        // We need to find the diagnostic text inside the literal
+        let stripped: Vec<String> = raw.lines().map(strip_block_comments_keep_strings).collect();
         let carriers = stripped
             .iter()
             .enumerate()
             .filter(|(index, line)| {
+                // Require the literal to match exactly, not as a prefix
                 line.find(diagnostic).is_some_and(|at| {
-                    line[..at].matches('"').count() % 2 == 1
+                    let before = &line[..at];
+                    let after = &line[at + diagnostic.len()..];
+                    // Must be inside a string literal (odd count of " before)
+                    // and exact match: after should be just a closing quote and optional trailing comma/whitespace
+                    before.matches('"').count() % 2 == 1
+                        && after
+                            .trim_end_matches(|c: char| c == '"' || c == ',' || c.is_whitespace())
+                            .is_empty()
                         && (line.trim_start().starts_with("serial_println!(")
                             || *index > 0 && stripped[index - 1].trim() == "serial_println!(")
                 })
@@ -491,6 +572,106 @@ mod tests {
             "{context}: the diagnostic must exist exactly once as the emitted format string's \
              literal content, never in a comment, bare code, or a detached literal: {diagnostic:?}"
         );
+    }
+
+    /// Strip block comments /* */ while keeping string literal contents intact.
+    /// This is used for diagnostic carrier detection which needs the literal text.
+    fn strip_block_comments_keep_strings(line: &str) -> String {
+        let bytes = line.as_bytes();
+        let mut output = String::with_capacity(line.len());
+        let mut index = 0;
+        let mut in_block_comment = false;
+        let mut in_string = false;
+        let mut raw_string_hashes: Option<usize> = None;
+
+        while index < bytes.len() {
+            if in_block_comment {
+                if index + 1 < bytes.len() && bytes[index] == b'*' && bytes[index + 1] == b'/' {
+                    in_block_comment = false;
+                    // Replace with spaces to preserve column positions
+                    output.push_str("  ");
+                    index += 2;
+                } else {
+                    output.push(' ');
+                    index += 1;
+                }
+                continue;
+            }
+
+            if let Some(hashes) = raw_string_hashes {
+                if index + 1 + hashes < bytes.len()
+                    && bytes[index] == b'"'
+                    && bytes[index + 1..index + 1 + hashes]
+                        .iter()
+                        .all(|&b| b == b'#')
+                    && index + 1 + hashes < bytes.len()
+                    && bytes[index + 1 + hashes] == b'"'
+                {
+                    // End of raw string - preserve it
+                    let end = index + 2 + hashes;
+                    output.push_str(&line[index..end]);
+                    raw_string_hashes = None;
+                    index = end;
+                } else {
+                    output.push(' ');
+                    index += 1;
+                }
+                continue;
+            }
+
+            if in_string {
+                if bytes[index] == b'\\' && index + 1 < bytes.len() {
+                    output.push('\\');
+                    output.push(line.chars().nth(index + 1).unwrap_or(' '));
+                    index += 2;
+                } else if bytes[index] == b'"' {
+                    output.push('"');
+                    in_string = false;
+                    index += 1;
+                } else {
+                    // Preserve string content, don't strip to spaces
+                    output.push(line.chars().nth(index).unwrap_or(' '));
+                    index += 1;
+                }
+                continue;
+            }
+
+            // Check for block comment start
+            if index + 1 < bytes.len() && bytes[index] == b'/' && bytes[index + 1] == b'*' {
+                in_block_comment = true;
+                output.push_str("  ");
+                index += 2;
+                continue;
+            }
+
+            // Check for string start
+            if bytes[index] == b'"' {
+                output.push('"');
+                in_string = true;
+                index += 1;
+                continue;
+            }
+
+            // Check for raw string
+            if bytes[index] == b'r' && index + 1 < bytes.len() && bytes[index + 1] == b'#' {
+                let mut cursor = index + 1;
+                let mut hashes = 1;
+                while cursor < bytes.len() && bytes[cursor] == b'#' {
+                    hashes += 1;
+                    cursor += 1;
+                }
+                if cursor < bytes.len() && bytes[cursor] == b'"' {
+                    raw_string_hashes = Some(hashes);
+                    output.push_str(&line[index..cursor]);
+                    index = cursor;
+                    continue;
+                }
+            }
+
+            output.push(line.chars().nth(index).unwrap_or(' '));
+            index += 1;
+        }
+        output
     }
 
     /// The full emit shape on the sanitized body: the `serial_println!(` call,
@@ -731,6 +912,12 @@ mod tests {
             "pub fn release_pid(pid: u32)",
             "console::release_pid",
         );
+        // Require the receiver to be OWNER, not some other atomic
+        require_statement(
+            &release,
+            "if OWNER",
+            "console::release_pid: the CAS must check the OWNER token, not some other atomic",
+        );
         let cas = require_statement(
             &release,
             ".compare_exchange(pid, NO_OWNER, Ordering::Relaxed, Ordering::Relaxed)",
@@ -766,11 +953,9 @@ mod tests {
             "{CONSOLE}: the shared encoder must be visible to userland and return Option<u32>",
         );
 
-        let encoder = block_after(
-            &console_lines,
-            "pub(in crate::userland) fn encode_key",
-            "console::encode_key",
-        );
+        // Get the match arms at depth 1 (direct children of match key { })
+        let encoder_arms =
+            match_arms_at_depth_one(&console_lines, "match key {", "console::encode_key");
         for required in [
             "Key::Char(c) if c.is_ascii() => c as u8 as i64,",
             "Key::Char(_) => return None,",
@@ -787,14 +972,25 @@ mod tests {
             "Key::End => KEY_EXT_BASE + 5,",
             "Key::PageUp => KEY_EXT_BASE + 6,",
             "Key::PageDown => KEY_EXT_BASE + 7,",
-            "Some(code as u32)",
         ] {
             require_statement(
-                &encoder,
+                &encoder_arms,
                 required,
-                "console::encode_key: the key_read wire vocabulary changed",
+                "console::encode_key: the key_read wire vocabulary changed (nested/decoy arm spoof)",
             );
         }
+
+        // Some(code as u32) is OUTSIDE the match block, not at depth 1
+        let encoder = block_after(
+            &console_lines,
+            "pub(in crate::userland) fn encode_key",
+            "console::encode_key",
+        );
+        require_statement(
+            &encoder,
+            "Some(code as u32)",
+            "console::encode_key: the key_read wire vocabulary changed (nested/decoy arm spoof)",
+        );
 
         let key_read = block_after(&console_lines, "fn sys_key_read()", "console::sys_key_read");
         require_statement(
