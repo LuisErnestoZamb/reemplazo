@@ -179,9 +179,11 @@ impl Scheduler {
     }
 
     /// Find a free slot for spawning. Returns the slot index if available.
+    /// Recycled slots (previously Exited then recycled to Unused) and
+    /// never-used slots are both valid.
     fn find_free_slot(&self) -> Option<usize> {
         for (i, p) in self.procs.iter().enumerate() {
-            if p.state == State::Unused && i > 0 {
+            if (p.state == State::Unused || p.state == State::Exited) && i > 0 {
                 return Some(i);
             }
         }
@@ -443,14 +445,20 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
 
     // Get the current generation for this slot, increment for new allocation
     let existing = &s.procs[slot];
+    // Check for usable slot: Unused (never used or recycled) or Exited (reaped)
+    // For never-used slots (generation == 0): keep generation 0, PID = slot
+    // For recycled/reaped slots: increment generation to prevent stale PID issues
     let new_generation = if existing.state == State::Unused && existing.generation == 0 {
-        // Truly free slot (never used or just reset)
-        s.next_pid
+        // First use of this slot, generation stays 0
+        0
+    } else if existing.state == State::Unused && existing.generation > 0 {
+        // Recycled slot (previously used, then recycled via reap_pcb)
+        existing.generation.wrapping_add(1)
     } else if existing.state == State::Exited {
-        // Slot was reaped, reuse with bumped generation
+        // Exited slot being reused (no PCB recycle yet) - bump generation
         existing.generation.wrapping_add(1)
     } else {
-        // Should not happen: len >= MAX_PROCS already checked
+        // Slot is in use or in unexpected state
         return None;
     };
 
