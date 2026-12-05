@@ -182,3 +182,31 @@ per-target ratification).
 is intercepted (`kernel/src/userland/mod.rs:50-58`), `MAX_PROCS = 8` with no
 slot recycling (~7 app opens per boot), and there is **no** focus/z-order
 syscall — F1-0 closes these before any UI exists.
+
+---
+
+## D-41 — the real-git push test on MiMo-V2.6-Flash (operator, 2026-12-05)
+
+**Decision.** The operator commissions the **real push test** and assigns it to
+**`opencode-go/mimo-v2.6-flash`** (MiMo-V2.6-Flash, in 0.14 / out 0.28 $/M —
+the catalog-verified OpenCode Go route). The D-35 secret boundary is
+unchanged and absolute: the credentials and the target repository live
+out-of-tree (scratch, `0600`) and **must never appear in any file, log,
+commit message, test, lane script or documentation of this project — not
+even as a placeholder that names them**. The lane reads them from
+operator-provided environment variables at runtime, fails closed when they
+are absent, redacts them from all output, and the staged key material is
+deleted after the run.
+
+**Transport choice:** the operator provided an **ed25519 SSH key**, so the
+push transport is **SSH** — the kernel's SSH client already authenticates as
+user `git` with an ed25519 seed (proven in `smoke-ssh` both directions, incl.
+real OpenSSH interop); the missing glue is a generic SSH `exec` channel plus
+the pkt-line `git-receive-pack` protocol, reusing the existing `PackWriter`
+and the push command-list from the HTTPS path. Acceptance: the remote's own
+`git-receive-pack` report **and** a host-side `ls-remote` (key held
+out-of-tree) showing the pushed head, plus the existing pack
+re-verification. QEMU/slirp provides the internet path (the boot chain
+already reaches GitHub over HTTPS: `GIT_LSREMOTE_OK`/`GIT_FETCH_OK` are real).
+This specific lane is the one Docker/QEMU run this agent is authorized to
+make; strict container/VM reaping on every exit path.
