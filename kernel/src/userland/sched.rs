@@ -24,9 +24,17 @@
 //! `Yield`/`Exit`; the IRQ0 handler calls [`on_tick`], which **never
 //! switches** (no recursion from IRQ context, PID0 is never preempted).
 //!
-//! All mutable state is behind one `static mut` touched only inside an
-//! [`IrqGuard`] critical section: single core, IF=0, no nested mutation.
-//! Queue operations use `match`/`Option` only — no `unwrap`/`expect`.
+//! # PCB Slot Recycling (Slice A)
+//!
+//! PCBs are recycled when a process is fully reaped. The PID encoding uses
+//! a generation counter in the upper 24 bits to prevent stale references
+//! from misdelivering. See `process.rs` for the encode/decode helpers.
+//!
+//! # File ownership contract
+//!
+//! This module owns `sched.rs`. Other modules that need to check if a PID
+//! is alive must use `process_is_live()` which validates both slot and
+//! generation.
 
 // Milestone 2 lands these entry points in stages: `on_tick`/`schedule` are
 // wired by m-privilege, `spawn`/`block`/`install_frame` by the ELF and
@@ -36,7 +44,9 @@
 
 use crate::idt::Frame as InterruptFrame;
 use crate::memory::USER_STACK_SIZE;
-use crate::userland::process::{KERNEL_STACK_SIZE, MAX_FREE_FRAMES, MAX_PROCS, Process, State};
+use crate::userland::process::{
+    KERNEL_STACK_SIZE, MAX_FDS, MAX_FREE_FRAMES, MAX_PROCS, Process, State, decode_pid, encode_pid,
+};
 use crate::userland::syscall::mm::{self, LoaderLayout};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -118,15 +128,31 @@ impl Scheduler {
         }
     }
 
-    /// pid → slot is identity: pid == slot index. Bounds-checked, no panic.
+    /// Look up a process by PID, verifying the generation matches.
+    /// Returns None for unknown slot or stale generation.
+    /// This is the fail-closed check: no generation match means no access.
     fn proc(&self, pid: u32) -> Option<&Process> {
-        usize::try_from(pid).ok().and_then(|i| self.procs.get(i))
+        let (slot, generation) = decode_pid(pid);
+        if slot >= MAX_PROCS as u32 {
+            return None;
+        }
+        let p = self.procs.get(slot as usize)?;
+        if p.generation != generation {
+            return None;
+        }
+        Some(p)
     }
 
     fn proc_mut(&mut self, pid: u32) -> Option<&mut Process> {
-        usize::try_from(pid)
-            .ok()
-            .and_then(|i| self.procs.get_mut(i))
+        let (slot, generation) = decode_pid(pid);
+        if slot >= MAX_PROCS as u32 {
+            return None;
+        }
+        let p = self.procs.get_mut(slot as usize)?;
+        if p.generation != generation {
+            return None;
+        }
+        Some(p)
     }
 
     /// Position of `pid` in the live prefix of the ring.
@@ -147,6 +173,16 @@ impl Scheduler {
                 && p.state == State::Ready
             {
                 return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Find a free slot for spawning. Returns the slot index if available.
+    fn find_free_slot(&self) -> Option<usize> {
+        for (i, p) in self.procs.iter().enumerate() {
+            if p.state == State::Unused && i > 0 {
+                return Some(i);
             }
         }
         None
@@ -329,17 +365,23 @@ unsafe fn build_user_frame(frame: *mut c_void, entry: u64, user_stack: u64) {
 
 /// Reset to a clean single-context state: PID0 `Running`, empty queue,
 /// current CR3 captured. Also used by [`prove`] to leave no residue.
+/// PID0 uses encoded PID 0 (slot 0, generation 0).
 fn reset() {
     let _guard = IrqGuard::lock();
     let cr3 = read_cr3();
     let s = sched_mut();
+    // Initialize all processes to empty (Unused state)
     s.procs = [const { Process::empty() }; MAX_PROCS];
+    // Set up PID0: slot 0, generation 0 -> encoded PID 0
     let top = kernel_stack_top(0);
     s.procs[0] = Process::new(0, cr3, top, 0, 0);
     s.procs[0].state = State::Running;
+    s.procs[0].slot = 0;
+    s.procs[0].generation = 0;
+    s.procs[0].pid = encode_pid(0, 0);
     s.procs[0].saved_context = core::ptr::null_mut();
     // Seed PID0's FPU image from the live hardware state so every later
-    // `fxrstor` has a valid (masked-exception) image to load.
+    // `fxrstor` has a valid (masked-exception) image.
     // SAFETY: `fpu.0` is 16-byte aligned and 512 writable bytes inside a
     // static PCB; single core, IF=0 (guard held), ring 0.
     unsafe { crate::idt::fxsave(s.procs[0].fpu.0.as_mut_ptr()) };
@@ -378,17 +420,41 @@ pub fn spawn(entry: u64, cr3_phys: u64) -> Option<u32> {
 /// Returns `None` when the table is full or pids are exhausted — never
 /// panics. The caller must have prepared `cr3_phys` (the ELF-loader
 /// milestone) and `user_stack_top`.
+///
+/// PCB slots are recycled when a process is fully reaped. The PID encoding
+/// includes a generation counter to prevent stale references from misdelivering.
 pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Option<u32> {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
-    if s.len >= MAX_PROCS {
+
+    // Try to find a recycled slot (free slot with non-zero generation)
+    // Skip slot 0 as it's reserved for PID0
+    let slot = if s.len < MAX_PROCS {
+        // First check for any free slot (excluding PID0)
+        s.find_free_slot()
+    } else {
+        None
+    }?;
+
+    // Get the current generation for this slot, increment for new allocation
+    let existing = &s.procs[slot];
+    let new_generation = if existing.state == State::Unused && existing.generation == 0 {
+        // Truly free slot (never used or just reset)
+        s.next_pid
+    } else if existing.state == State::Exited {
+        // Slot was reaped, reuse with bumped generation
+        existing.generation.wrapping_add(1)
+    } else {
+        // Should not happen: len >= MAX_PROCS already checked
+        return None;
+    };
+
+    let encoded_pid = encode_pid(slot as u32, new_generation);
+    if slot == 0 {
+        // Slot 0 is PID0, should not be allocated to a user process
         return None;
     }
-    let pid = s.next_pid;
-    let slot = usize::try_from(pid).ok()?;
-    if slot >= MAX_PROCS {
-        return None;
-    }
+
     let top = kernel_stack_top(slot);
     // Keep the whole initial frame inside the reserved slot. Placing it only
     // 16 B below the stack top once left `user_rsp`/`user_ss` above the old
@@ -398,7 +464,9 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     // stack and FRAME_SLOT_SIZE covers the complete InterruptFrame, so every
     // written field stays inside this process's own usable stack bytes.
     unsafe { build_user_frame(frame, entry, user_stack_top) };
-    let mut p = Process::new(pid, cr3_phys, top, entry, user_stack_top);
+    let mut p = Process::new(encoded_pid, cr3_phys, top, entry, user_stack_top);
+    p.slot = slot as u32;
+    p.generation = new_generation;
     // Derive the initial brk and the coarse mapping envelope from the pages
     // the ELF loader actually mapped. Synthetic scheduler-proof processes
     // have no user stack or mappings and therefore retain the fail-closed
@@ -416,10 +484,9 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     // static PCB; single core, IF=0 (guard held), ring 0.
     unsafe { crate::idt::fxsave(p.fpu.0.as_mut_ptr()) };
     s.procs[slot] = p;
-    s.queue[s.len] = pid;
+    s.queue[s.len] = encoded_pid;
     s.len += 1;
-    s.next_pid = pid + 1;
-    Some(pid)
+    Some(encoded_pid)
 }
 
 /// Publish a process tombstone. Every termination path goes through this
@@ -456,6 +523,35 @@ pub fn exit(pid: u32) -> bool {
     // touches only mm state, not SCHED.
     publish_exited(s, pid);
     true
+}
+
+/// Recycle a PCB slot after the process has been fully reaped.
+/// Called by spawn::reap() after the child record has been consumed.
+/// This allows the slot to be reused by a future spawn.
+///
+/// # Fail-closed behavior
+/// A PID from a stale reference (wrong generation) is refused without effect.
+pub fn reap_pcb(pid: u32) {
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    // proc() validates the generation, so a stale PID is safely rejected
+    if let Some(p) = s.proc_mut(pid)
+        && p.state == State::Exited
+    {
+        // Reset to Unused state, ready for recycling with new generation
+        p.fds = [-1; MAX_FDS];
+        p.frame_count = 0;
+        p.frames = [0; MAX_FREE_FRAMES];
+        p.saved_context = core::ptr::null_mut();
+        p.user_map_base = 0;
+        p.brk_end = 0;
+        p.owns_console = false;
+        p.quantum_left = 0;
+        // Increment generation for next allocation from this slot
+        let new_generation = p.generation.wrapping_add(1);
+        p.generation = new_generation;
+        p.state = State::Unused;
+    }
 }
 
 /// Cooperative block/unblock (reserved for wait/sleep syscalls).

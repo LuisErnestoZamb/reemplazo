@@ -146,6 +146,7 @@ fn publish_exit(pid: u32, code: i64) {
 
 /// Consume an exited record exactly once. `CHILD_REAPED` also keeps the
 /// wait-any scan from finding a slot again after its pid has been cleared.
+/// After successful reap, recycles the PCB slot for reuse.
 fn reap(child: &Child) -> Option<i64> {
     if child.pid.load(Ordering::Relaxed) == 0
         || child
@@ -161,8 +162,14 @@ fn reap(child: &Child) -> Option<i64> {
         return None;
     }
     let code = child.code.load(Ordering::Relaxed);
+    let pid = child.pid.load(Ordering::Relaxed);
     child.parent.store(u32::MAX, Ordering::Relaxed);
     child.pid.store(0, Ordering::Release);
+    // Recycle the PCB slot after the child record has been consumed.
+    // This allows PID reuse with generation checking to prevent stale handles.
+    if pid != 0 {
+        crate::userland::sched::reap_pcb(pid);
+    }
     Some(code)
 }
 
