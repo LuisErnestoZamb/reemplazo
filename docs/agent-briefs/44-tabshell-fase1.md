@@ -35,7 +35,9 @@ anchor** and now carry one (§1.2's VMA publish, §1.4's claims 2 and 3, §2.1's
 `xtask/src/build.rs` explicitly. Every other citation was re-read against the
 live tree and confirmed. The `user/gpui` host count was **re-run: 30 passed,
 0 failed**. **No Docker/QEMU lane was run** — the operator lanes remain the
-gate.
+gate. Separately, §6 is reconciled with the ledger: the operator answered all
+three questions on 2026-12-05 and **D-48** records the answers — each one is
+this packet's recommended option — so §6 now reads as answered, not open.
 
 ## §0 Scope — one sentence
 
@@ -336,24 +338,28 @@ step that passes while its marker is absent (a vacuous pass); `smoke` or
 - **Push only after verified** (D-45): lane green + cross-review landed. The
   milestone report records the author and the reviewer per commit.
 
-## §6 Open decisions for the operator (only what blocks the build)
+## §6 Decisions — answered by the operator (D-48)
 
-1. **Input delivery.** Recommended: v1 keeps the shell as the sole console owner
-   and forwards keys over IPC 25/26 to the focused app — **no new syscall**.
-   Alternative: ratify focus/activation numbers **61+** now, which obliges
-   `docs/syscall-abi.md` §4, `userlib`, and `xtask/src/abi.rs` in the same
-   feature (D-4). Decide before increment 3, because it changes the shell↔app
-   protocol.
-2. **The app list.** Recommended: F1 lists the roles compiled into the one
-   staged image (`spawn` resolves only `/GIT.ELF`, `spawn.rs:66,265-269`).
-   Alternative: F1 pulls in `spawn_path` 58 + the manifest, which is F2's
-   defined scope and roughly triples the diff. Decide before increment 2 (the
-   launcher is built there).
-3. **Multiplicity and capacity.** Recommended: singleton by role (a second open
-   focuses the existing tab) and a hard **2 app tabs** (4 global surfaces, the
-   shell holds 2). More tabs needs a surface-policy change
-   (`MAX_SURFACES`/`MAX_LIVE_SURFACES`) — a kernel decision, not a UI one.
-   Decide before increment 2 (it fixes the launcher's open behavior).
+**All three questions below were answered on 2026-12-05 and are recorded in
+`91-decisions-ledger.md` D-48; the ledger wins over this packet. Each answer
+is the option this packet recommended, so the alternatives are kept only as the
+record of what was considered — they are NOT open.**
+
+1. **Input delivery — ANSWERED: IPC forwarding, no new syscall.** v1 keeps the
+   shell as the sole console owner and forwards keys over IPC 25/26 to the
+   focused app. The rejected alternative was ratifying focus/activation numbers
+   **61+** now, which would have obliged `docs/syscall-abi.md` §4, `userlib`,
+   and `xtask/src/abi.rs` in the same feature (D-4). *(Blocks increment 3.)*
+2. **The app list — ANSWERED: the roles compiled into the staged image.** F1
+   lists the roles compiled into the one staged image (`spawn` resolves only
+   `/GIT.ELF`, `spawn.rs:66,265-269`). The rejected alternative was pulling
+   `spawn_path` 58 + the manifest into F1 — F2's defined scope, roughly
+   tripling the diff. *(Blocks increment 2, the launcher.)*
+3. **Multiplicity and capacity — ANSWERED: singleton per role + 2 app tabs.** A
+   second open focuses the existing tab, and the hard cap is **2 app tabs**
+   (4 global surfaces, the shell holds 2). More tabs would need a
+   surface-policy change (`MAX_SURFACES`/`MAX_LIVE_SURFACES`) — a kernel
+   decision, not a UI one. *(Blocks increment 2, the launcher's open behavior.)*
 
 **Named, not blocking the build:** the **window chrome and the band** — every
 window carries a 22 px title + 2 px border (`mmpolicy:183-186`, `:282-305`) and
