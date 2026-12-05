@@ -67,6 +67,9 @@ impl Application {
 
     /// Paint once, repaint after each input event, and yield when no event is
     /// waiting. A syscall refusal terminates loudly through the ring-3 runtime.
+    ///
+    /// The `_cx` context parameter is reserved for a future context API and is
+    /// not consumed yet; it is kept so the signature stays upstream-shaped.
     pub fn run(self, mut window: Window, root: &dyn Element, _cx: &mut App) -> ! {
         if window.draw(root).is_err() || window.present().is_err() {
             let _ = window.close();

@@ -664,6 +664,9 @@ pub enum WindowError {
     BadGeometry,
     /// The title is longer than 24 bytes or is not printable ASCII.
     BadTitle,
+    /// The window has no live surface mapping — `draw` was called before
+    /// `open` succeeded or after `close`.
+    NotOpen,
 }
 
 /// One input event. `#[non_exhaustive]` from day one: UAL-6 (numbers 40/41

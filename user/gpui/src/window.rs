@@ -6,6 +6,7 @@ use crate::entity::EntityId;
 use crate::geometry::{Bounds, Pixels, Point, Rect, Size};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum WindowError {
     /// The kernel's result is preserved verbatim.
     Refused(i64),
