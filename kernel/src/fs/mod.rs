@@ -89,23 +89,38 @@ const TREE_83_CONTENT: &[u8] = b"reemplazo fs tree ok: nested 8.3\n";
 /// 255 bytes; this leaves room for the leading `/`).
 const TREE_PATH_CAP: usize = 512;
 
-/// The kernel's ATA drive as a `fat::BlockDevice`.
+/// The kernel's ATA drive as a cached `fat::BlockDevice`.
 ///
 /// Deliberately thin (rule of three: two methods beyond capacity, and
 /// they are mirrors): `fat` already turns byte ranges into sector
 /// transfers through a 512-byte scratch, so the adapter only has to
 /// translate "aligned sector range" into `Drive::read_sectors` /
-/// `Drive::write_sectors`. Stateless on purpose — no cache, no dirty
-/// tracking: `write_at` returning `Ok` means the bytes went to the
-/// device (write-through), which is what makes a fresh re-mount a
-/// meaningful read-back in [`write_proof`]. `pub(crate)` so
-/// `crate::install` mounts the *source* volume through the same
-/// adapter when copying the payload.
-pub(crate) struct BlockDisk<'a>(pub(crate) &'a ata::Disk);
+/// `Drive::write_sectors`.
+///
+/// The struct includes a 4 MiB LRU read cache. Reads go through the
+/// cache, writes bypass and invalidate overlapping entries. Each fresh
+/// mount creates a new `BlockDisk` with a fresh cache.
+///
+/// `pub(crate)` so `crate::install` mounts the *source* volume through
+/// the same adapter when copying the payload.
+pub(crate) struct BlockDisk<'a> {
+    disk: &'a ata::Disk,
+    cache: crate::blockcache::BlockCache<'a>,
+}
+
+impl<'a> BlockDisk<'a> {
+    /// Create a new cached block device wrapping the given disk.
+    pub fn new(disk: &'a ata::Disk) -> Self {
+        Self {
+            cache: crate::blockcache::BlockCache::new(disk),
+            disk,
+        }
+    }
+}
 
 impl fat::BlockDevice for BlockDisk<'_> {
     fn size_bytes(&self) -> u64 {
-        u64::from(self.0.sectors()) * 512
+        u64::from(self.disk.sectors()) * 512
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), fat::Error> {
@@ -117,7 +132,7 @@ impl fat::BlockDevice for BlockDisk<'_> {
         }
         fat::checked_end(self.size_bytes(), offset, buf.len())?;
         let lba = u32::try_from(offset / 512).map_err(|_| fat::Error::OutOfRange)?;
-        if self.0.read_sectors(lba, buf) {
+        if self.cache.read_sectors(lba, buf) {
             Ok(())
         } else {
             Err(fat::Error::Read)
@@ -133,7 +148,7 @@ impl fat::BlockDevice for BlockDisk<'_> {
         }
         fat::checked_end(self.size_bytes(), offset, buf.len())?;
         let lba = u32::try_from(offset / 512).map_err(|_| fat::Error::OutOfRange)?;
-        if self.0.write_sectors(lba, buf) {
+        if self.cache.write_sectors(lba, buf) {
             Ok(())
         } else {
             Err(fat::Error::Write)
@@ -149,7 +164,7 @@ impl fat::BlockDevice for BlockDisk<'_> {
 /// found a marked drive — with no disk attached this function is never
 /// reached and boot prints nothing extra.
 pub(crate) fn prove(dev: &ata::Disk) {
-    let disk = BlockDisk(dev);
+    let disk = BlockDisk::new(dev);
     let fs = match fat::Fat16::mount(&disk) {
         Ok(fs) => fs,
         Err(e) => fatal(e),
@@ -221,7 +236,7 @@ fn write_proof(dev: &ata::Disk) {
     // Step 1: the write (fresh mount — `/RESULT.TXT` may exist from a
     // previous run of the same image; `write_file` overwrites it).
     {
-        let disk = BlockDisk(dev);
+        let disk = BlockDisk::new(dev);
         let fs = match fat::Fat16::mount(&disk) {
             Ok(fs) => fs,
             Err(e) => fatal(e),
@@ -232,7 +247,7 @@ fn write_proof(dev: &ata::Disk) {
     }
 
     // Steps 2+3: re-mount and read back, byte for byte.
-    let disk = BlockDisk(dev);
+    let disk = BlockDisk::new(dev);
     let fs = match fat::Fat16::mount(&disk) {
         Ok(fs) => fs,
         Err(e) => fatal(e),
@@ -284,7 +299,7 @@ fn write_proof(dev: &ata::Disk) {
 fn tree_proof(dev: &ata::Disk) {
     let stamp = stamp();
     {
-        let disk = BlockDisk(dev);
+        let disk = BlockDisk::new(dev);
         let fs = mount_or_fatal(&disk);
         if let Err(e) = fs.write_file_all(TREE_LONG_PATH, TREE_LONG_CONTENT, stamp) {
             fatal(e);
@@ -294,7 +309,7 @@ fn tree_proof(dev: &ata::Disk) {
         }
     }
 
-    let disk = BlockDisk(dev);
+    let disk = BlockDisk::new(dev);
     let fs = mount_or_fatal(&disk);
     read_check(&fs, TREE_LONG_PATH, TREE_LONG_CONTENT);
     read_check(&fs, TREE_83_PATH, TREE_83_CONTENT);
@@ -363,7 +378,7 @@ fn read_check<D: fat::BlockDevice + ?Sized>(fs: &fat::Fat16<'_, D>, path: &str, 
 /// checkout that silently drops a write would be a lying checkout.
 pub(crate) fn checkout_tree(dev: &ata::Disk, files: &[(Vec<u8>, &[u8])]) -> (usize, usize) {
     let stamp = stamp();
-    let disk = BlockDisk(dev);
+    let disk = BlockDisk::new(dev);
     let fs = mount_or_fatal(&disk);
     let (mut written, mut skipped) = (0usize, 0usize);
     let mut path = [0u8; TREE_PATH_CAP];
@@ -404,7 +419,7 @@ pub(crate) fn checkout_tree(dev: &ata::Disk, files: &[(Vec<u8>, &[u8])]) -> (usi
 /// checkout proof). A fresh mount means the bytes can only come from
 /// the device; any failure is `FATAL: fs:`.
 pub(crate) fn read_back(dev: &ata::Disk, path: &str, out: &mut [u8]) -> usize {
-    let disk = BlockDisk(dev);
+    let disk = BlockDisk::new(dev);
     let fs = match fat::Fat16::mount(&disk) {
         Ok(fs) => fs,
         Err(e) => fatal(e),

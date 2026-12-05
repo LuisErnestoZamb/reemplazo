@@ -1451,3 +1451,545 @@ impl VmaSet {
         self.live_pages = live_pages;
     }
 }
+
+// --- Block cache policy ------------------------------------------------------
+
+/// Sector size in bytes (the block layer's granularity).
+pub const SECTOR_SIZE: u64 = 512;
+
+/// Maximum cache capacity in bytes (4 MiB as per D-38).
+pub const CACHE_CAPACITY_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum cache capacity in sectors (4 MiB / 512 B).
+pub const CACHE_CAPACITY_SECTORS: u64 = CACHE_CAPACITY_BYTES / SECTOR_SIZE;
+
+/// Maximum number of cache lines (sectors). For a fixed-capacity LRU, this
+/// is simply the cache size divided by sector size.
+///
+/// **Memory budget note:** 4 MiB / 512 B = 8192 lines × 516 bytes/line ≈ 4.2 MiB.
+/// The kernel heap has 16 MiB total; after boot chain allocations (frames for
+/// AHCI DMA, kernel image, modules, etc.), ~4 MiB is available for the cache.
+pub const CACHE_MAX_LINES: usize = CACHE_CAPACITY_SECTORS as usize;
+
+/// A cache line: an LBA and its cached sector data.
+///
+/// The LBA (Logical Block Address) identifies which sector this line holds.
+/// The data is exactly one sector (512 bytes).
+/// Total size: 4 bytes (LBA) + 512 bytes (data) = 516 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLine {
+    /// The LBA of the cached sector.
+    pub lba: u32,
+    /// The cached sector data. Always SIZE bytes.
+    pub data: [u8; SECTOR_SIZE as usize],
+}
+
+impl CacheLine {
+    /// Create a new empty cache line with the given LBA.
+    pub const fn empty(lba: u32) -> Self {
+        Self {
+            lba,
+            data: [0u8; SECTOR_SIZE as usize],
+        }
+    }
+
+    /// Check if this line is valid (contains data). A line is valid if its
+    /// LBA has not been explicitly invalidated (we use LBA 0xFFFFFFFF as the
+    /// invalid marker, tracked via Option-like semantics).
+    pub const fn is_valid(&self) -> bool {
+        self.lba != u32::MAX
+    }
+
+    /// Invalidate this cache line by setting LBA to the invalid marker.
+    pub fn invalidate(&mut self) {
+        self.lba = u32::MAX;
+    }
+
+    /// Size of the data portion in bytes.
+    pub const fn size() -> usize {
+        SECTOR_SIZE as usize
+    }
+}
+
+/// LRU block cache for read operations.
+///
+/// This is a simple fixed-capacity LRU cache that stores one sector per line.
+/// It is designed to be host-testable (no alloc, no unsafe) as required by
+/// the mmpolicy crate's constraints.
+///
+/// The cache is indexed by LBA (sector number). On a hit, the line is moved
+/// to the "most recently used" position. On a miss or when the cache is full,
+/// the least recently used line is evicted.
+///
+/// **Invariants:**
+/// - Valid lines are tracked in insertion order (LRU order)
+/// - Invalid lines (lba == u32::MAX) are skipped during eviction and queries
+/// - The cache never exceeds CACHE_MAX_LINES total slots, but valid count may be less
+///   due to invalidations
+#[derive(Debug, Clone)]
+pub struct BlockCache {
+    /// Cache lines in LRU order (most recent at the end, least recent at the front).
+    lines: [CacheLine; CACHE_MAX_LINES],
+    /// Current number of lines in use (valid + invalid, total slots used).
+    count: usize,
+}
+
+impl BlockCache {
+    /// Create a new empty cache.
+    pub const fn new() -> Self {
+        Self {
+            lines: [CacheLine::empty(u32::MAX); CACHE_MAX_LINES],
+            count: 0,
+        }
+    }
+
+    /// Check if the cache is empty (no valid entries).
+    pub fn is_empty(&self) -> bool {
+        0 == self.count_valid()
+    }
+
+    /// Count valid entries in the cache.
+    fn count_valid(&self) -> usize {
+        let mut count = 0;
+        let mut i = 0;
+        while i < self.count {
+            if self.lines[i].is_valid() {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// Get the number of valid entries in the cache.
+    pub fn len(&self) -> usize {
+        self.count_valid()
+    }
+
+    /// Check if an LBA is cached and valid.
+    pub fn contains(&self, lba: u32) -> bool {
+        self.lines[..self.count]
+            .iter()
+            .any(|line| line.lba == lba && line.is_valid())
+    }
+
+    /// Check if there's a valid entry at the given LBA (read-only, no mutation).
+    fn find_valid(&self, lba: u32) -> Option<usize> {
+        self.lines[..self.count]
+            .iter()
+            .position(|line| line.lba == lba && line.is_valid())
+    }
+
+    /// Get a sector from the cache. Returns `Some(&data)` on hit, `None` on miss.
+    ///
+    /// On a hit, the line is moved to the most-recently-used position.
+    pub fn get(&mut self, lba: u32) -> Option<&[u8; 512]> {
+        let pos = self.find_valid(lba)?;
+        // Move to MRU position: shift elements after pos left, then place at end
+        if pos != self.count - 1 {
+            let data = self.lines[pos].data;
+            // Shift elements left (from pos to count-2)
+            for i in pos..self.count - 1 {
+                self.lines[i] = self.lines[i + 1];
+            }
+            // Place at end (MRU position)
+            self.lines[self.count - 1] = CacheLine { lba, data };
+        }
+        Some(&self.lines[self.count - 1].data)
+    }
+
+    /// Insert or update a sector in the cache.
+    ///
+    /// If the LBA is already cached, updates the data and moves to MRU.
+    /// If the cache is full, evicts the LRU line (first valid line from front).
+    /// This is called by the write path to invalidate overlapping ranges.
+    pub fn insert_or_update(&mut self, lba: u32, data: &[u8; 512]) {
+        // Check if LBA is already present in valid range
+        if let Some(pos) = self.find_valid(lba) {
+            // Update existing entry, move to MRU by shifting
+            if pos != self.count - 1 {
+                // Shift elements left
+                for i in pos..self.count - 1 {
+                    self.lines[i] = self.lines[i + 1];
+                }
+                // Place at end (MRU position) with updated data
+                self.lines[self.count - 1] = CacheLine { lba, data: *data };
+            } else {
+                // Already at MRU position, just update data
+                self.lines[pos].data = *data;
+            }
+            return;
+        }
+
+        // New entry: check if already at capacity (all slots used)
+        if self.count >= CACHE_MAX_LINES {
+            // Find LRU valid entry (first valid one from front)
+            let mut lru_pos = 0;
+            while lru_pos < self.count && !self.lines[lru_pos].is_valid() {
+                lru_pos += 1;
+            }
+            // If we found a valid entry to evict, shift everything left
+            if lru_pos < self.count {
+                // Shift all lines after lru_pos left by one
+                for i in lru_pos..self.count - 1 {
+                    self.lines[i] = self.lines[i + 1];
+                }
+            }
+            // Insert at count-1 position (replacing the evicted one)
+            self.lines[self.count - 1] = CacheLine { lba, data: *data };
+        } else {
+            // Insert at the end (MRU position)
+            self.lines[self.count] = CacheLine { lba, data: *data };
+            self.count += 1;
+        }
+    }
+
+    /// Invalidate all cache lines that overlap with the given LBA range.
+    ///
+    /// This is called when a write occurs - the cache must never return stale
+    /// data after a write. The range is [start_lba, start_lba + n_sectors).
+    ///
+    /// This operation is race-safe under the kernel's IF=0 syscall discipline
+    /// because it completes atomically without blocking.
+    pub fn invalidate_range(&mut self, start_lba: u32, n_sectors: u32) {
+        let end_lba = start_lba.saturating_add(n_sectors);
+        for line in &mut self.lines[..self.count] {
+            if line.is_valid() && lba_range_overlaps(line.lba, 1, start_lba, end_lba) {
+                line.invalidate();
+            }
+        }
+    }
+
+    /// Invalidate the entire cache.
+    /// Called on device change or re-mount.
+    pub fn invalidate_all(&mut self) {
+        for line in &mut self.lines[..self.count] {
+            line.invalidate();
+        }
+        self.count = 0;
+    }
+}
+
+impl Default for BlockCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Check if a single-sector range at [lba, lba+1) overlaps with a multi-sector range.
+const fn lba_range_overlaps(
+    single_lba: u32,
+    single_count: u32,
+    range_start: u32,
+    range_end: u32,
+) -> bool {
+    let single_end = single_lba.saturating_add(single_count);
+    single_lba < range_end && range_start < single_end
+}
+
+/// Host-testable block cache with configurable capacity.
+/// This is used for unit tests where the full-capacity array would overflow stack.
+#[derive(Debug, Clone)]
+pub struct TestBlockCache<const N: usize> {
+    lines: [CacheLine; N],
+    count: usize,
+}
+
+impl<const N: usize> TestBlockCache<N> {
+    /// Create a new empty test cache.
+    pub const fn new() -> Self {
+        Self {
+            lines: [CacheLine::empty(u32::MAX); N],
+            count: 0,
+        }
+    }
+
+    /// Check if the cache is empty (no valid entries).
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 || self.len() == 0
+    }
+
+    /// Count valid entries.
+    fn count_valid(&self) -> usize {
+        let mut count = 0;
+        let mut i = 0;
+        while i < self.count {
+            if self.lines[i].is_valid() {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// Get the number of valid entries in the cache.
+    pub fn len(&self) -> usize {
+        self.count_valid()
+    }
+
+    /// Check if there's a valid entry at the given LBA.
+    fn find_valid(&self, lba: u32) -> Option<usize> {
+        self.lines[..self.count]
+            .iter()
+            .position(|line| line.lba == lba && line.is_valid())
+    }
+
+    /// Check if an LBA is cached and valid.
+    pub fn contains(&self, lba: u32) -> bool {
+        self.find_valid(lba).is_some()
+    }
+
+    /// Get a sector from the cache. Returns `Some(&data)` on hit, `None` on miss.
+    /// On a hit, the line is moved to the most-recently-used position.
+    pub fn get(&mut self, lba: u32) -> Option<&[u8; 512]> {
+        let pos = self.find_valid(lba)?;
+        // Move to MRU position: shift elements after pos left, then place at end
+        if pos != self.count - 1 {
+            let data = self.lines[pos].data;
+            // Shift elements left (from pos to count-2)
+            for i in pos..self.count - 1 {
+                self.lines[i] = self.lines[i + 1];
+            }
+            // Place at end (MRU position)
+            self.lines[self.count - 1] = CacheLine { lba, data };
+        }
+        Some(&self.lines[self.count - 1].data)
+    }
+
+    /// Insert or update a sector in the cache.
+    pub fn insert_or_update(&mut self, lba: u32, data: &[u8; 512]) {
+        // Check if LBA is already present in valid range
+        if let Some(pos) = self.find_valid(lba) {
+            // Update existing entry, move to MRU by shifting
+            if pos != self.count - 1 {
+                // Shift elements left
+                for i in pos..self.count - 1 {
+                    self.lines[i] = self.lines[i + 1];
+                }
+                // Place at end (MRU position)
+                self.lines[self.count - 1] = CacheLine { lba, data: *data };
+            } else {
+                // Already at MRU position, just update data
+                self.lines[pos].data = *data;
+            }
+            return;
+        }
+
+        // New entry: check if already at capacity (all slots used)
+        if self.count >= N {
+            // Find LRU valid entry (first valid one from front)
+            let mut lru_pos = 0;
+            while lru_pos < self.count && !self.lines[lru_pos].is_valid() {
+                lru_pos += 1;
+            }
+            // If we found a valid entry to evict, shift everything left
+            if lru_pos < self.count {
+                for i in lru_pos..self.count - 1 {
+                    self.lines[i] = self.lines[i + 1];
+                }
+            }
+            // Insert at count-1 position (replacing the evicted one)
+            self.lines[self.count - 1] = CacheLine { lba, data: *data };
+        } else {
+            // Insert at the end (MRU position)
+            self.lines[self.count] = CacheLine { lba, data: *data };
+            self.count += 1;
+        }
+    }
+
+    /// Invalidate all cache lines that overlap with the given LBA range.
+    pub fn invalidate_range(&mut self, start_lba: u32, n_sectors: u32) {
+        let end_lba = start_lba.saturating_add(n_sectors);
+        for line in &mut self.lines[..self.count] {
+            if line.is_valid() && lba_range_overlaps(line.lba, 1, start_lba, end_lba) {
+                line.invalidate();
+            }
+        }
+    }
+
+    /// Invalidate the entire cache.
+    pub fn invalidate_all(&mut self) {
+        for line in &mut self.lines[..self.count] {
+            line.invalidate();
+        }
+        self.count = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Use a small cache for host tests to avoid stack overflow
+    const TEST_CAPACITY: usize = 3;
+    type TestCache = TestBlockCache<TEST_CAPACITY>;
+
+    #[test]
+    fn cache_is_empty_after_creation() {
+        let cache = TestCache::new();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn insert_and_hit() {
+        let mut cache = TestCache::new();
+        let data = [0xABu8; 512];
+        cache.insert_or_update(0, &data);
+        assert!(!cache.is_empty());
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains(0));
+        assert_eq!(cache.get(0), Some(&data));
+    }
+
+    #[test]
+    fn miss_returns_none() {
+        let mut cache = TestCache::new();
+        assert!(cache.get(0).is_none());
+    }
+
+    #[test]
+    fn lru_eviction_order() {
+        let mut cache = TestCache::new();
+
+        let data0 = [0x00u8; 512];
+        let data1 = [0x01u8; 512];
+        let data2 = [0x02u8; 512];
+        cache.insert_or_update(0, &data0); // L0
+        cache.insert_or_update(1, &data1); // L1
+        cache.insert_or_update(2, &data2); // L2 (MRU)
+
+        assert_eq!(cache.len(), 3);
+
+        // Insert a new entry - should evict L0 (LRU)
+        let data3 = [0x03u8; 512];
+        cache.insert_or_update(3, &data3);
+
+        // L0 should be evicted
+        assert!(cache.get(0).is_none());
+        // Others should still be present (L1, L2, L3)
+        assert!(cache.contains(1));
+        assert!(cache.contains(2));
+        assert!(cache.contains(3));
+    }
+
+    #[test]
+    fn get_moves_to_mru() {
+        let mut cache = TestCache::new();
+        let data0 = [0x00u8; 512];
+        let data1 = [0x01u8; 512];
+        let data2 = [0x02u8; 512];
+
+        cache.insert_or_update(0, &data0);
+        cache.insert_or_update(1, &data1);
+        cache.insert_or_update(2, &data2);
+
+        // Get L0 - should move it to MRU (before L2)
+        let _ = cache.get(0);
+
+        // Now L1 should be LRU, L2 should still be MRU
+        // Insert new entry - should evict L1
+        let data3 = [0x03u8; 512];
+        cache.insert_or_update(3, &data3);
+
+        // L0 should still be present (was accessed, moved to MRU)
+        assert!(cache.contains(0));
+        // L1 should be evicted (was LRU and not accessed)
+        assert!(cache.get(1).is_none());
+    }
+
+    #[test]
+    fn update_existing_moves_to_mru() {
+        let mut cache = TestCache::new();
+        let data0 = [0x00u8; 512];
+        let data1 = [0x01u8; 512];
+        let data2 = [0x02u8; 512];
+
+        cache.insert_or_update(0, &data0);
+        cache.insert_or_update(1, &data1);
+        cache.insert_or_update(2, &data2);
+
+        // Update L0 with new data - should move to MRU
+        let data0_updated = [0xFFu8; 512];
+        cache.insert_or_update(0, &data0_updated);
+
+        assert_eq!(cache.get(0), Some(&data0_updated));
+        assert!(cache.contains(0));
+        assert!(cache.contains(1));
+        assert!(cache.contains(2));
+    }
+
+    #[test]
+    fn invalidate_overlapping_range() {
+        let mut cache = TestCache::new();
+        let data0 = [0x00u8; 512];
+        let data1 = [0x01u8; 512];
+        let data2 = [0x02u8; 512];
+
+        cache.insert_or_update(0, &data0); // LBA 0
+        cache.insert_or_update(1, &data1); // LBA 1
+        cache.insert_or_update(2, &data2); // LBA 2
+
+        // Invalidate LBA 1 with write
+        cache.invalidate_range(1, 1);
+
+        assert!(cache.get(0).is_some());
+        assert!(cache.get(1).is_none()); // Invalidated
+        assert!(cache.get(2).is_some());
+    }
+
+    #[test]
+    fn invalidate_range_covers_multiple_lines() {
+        // Need capacity >= 10 to test invalidation properly
+        const LARGE_CAPACITY: usize = 10;
+        type LargeCache = TestBlockCache<LARGE_CAPACITY>;
+        let mut cache = LargeCache::new();
+
+        for i in 0..10u32 {
+            let mut data = [0u8; 512];
+            data[0] = i as u8;
+            cache.insert_or_update(i, &data);
+        }
+
+        // Invalidate LBA 3-5 (write at 3, 3 sectors)
+        cache.invalidate_range(3, 3);
+
+        assert!(cache.get(0).is_some());
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_some());
+        assert!(cache.get(3).is_none()); // Invalidated
+        assert!(cache.get(4).is_none()); // Invalidated
+        assert!(cache.get(5).is_none()); // Invalidated
+        assert!(cache.get(6).is_some());
+        assert!(cache.get(7).is_some());
+        assert!(cache.get(8).is_some());
+        assert!(cache.get(9).is_some());
+
+        // Count should reflect only valid entries
+        assert_eq!(cache.len(), 7);
+    }
+
+    #[test]
+    fn invalidate_all_clears_cache() {
+        let mut cache = TestCache::new();
+        for i in 0..5u32 {
+            let data = [i as u8; 512];
+            cache.insert_or_update(i, &data);
+        }
+        assert_eq!(cache.len(), 3); // At capacity (3), so only 3 valid entries (0,1,2 evict 3,4)
+
+        cache.invalidate_all();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn lba_range_overlaps_detects_overlap() {
+        // Single sector at LBA 5
+        assert!(lba_range_overlaps(5, 1, 0, 10)); // Overlaps with [0,10)
+        assert!(lba_range_overlaps(5, 1, 5, 6)); // Exact match
+        assert!(lba_range_overlaps(5, 1, 3, 7)); // Partial overlap
+        assert!(!lba_range_overlaps(5, 1, 10, 20)); // No overlap
+        assert!(!lba_range_overlaps(5, 1, 6, 10)); // No overlap
+    }
+}

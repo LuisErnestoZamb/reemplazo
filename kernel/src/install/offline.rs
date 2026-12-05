@@ -46,7 +46,7 @@ fn offline_files<'a>(
 ) -> Result<[PayloadFile<'a>; 3], OfflineError> {
     let kernel = payloads.kernel_image().ok_or(OfflineError::NoKernel)?;
 
-    let src_disk = BlockDisk(source);
+    let src_disk = BlockDisk::new(source);
     let src_fs = match fat::Fat16::mount(&src_disk) {
         Ok(fs) => fs,
         Err(e) => return Err(OfflineError::Fat(e)),
