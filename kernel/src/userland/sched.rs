@@ -753,6 +753,8 @@ pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         // helper's drain uses the live `invlpg` path before publishing the
         // tombstone and cannot leave stale translations behind.
         publish_exited(s, pid);
+        // Release console ownership so the next process can claim it.
+        super::console::release_pid(pid);
         let (cr3, entry, stack) = match s.proc(pid) {
             Some(p) => (p.cr3_phys, p.user_entry, p.user_stack_top),
             None => (0, 0, 0),
@@ -1143,6 +1145,8 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
         // drains the mmap frames while the faulting process's CR3 is still
         // loaded, invalidating every cleared mapping before the tombstone.
         publish_exited(s, pid);
+        // Release console ownership so the next process can claim it.
+        super::console::release_pid(pid);
         pid
     };
     let _ = frame; // stays on the dead task's stack; never resumed
