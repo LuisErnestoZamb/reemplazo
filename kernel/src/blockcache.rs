@@ -14,10 +14,18 @@
 //! - Interior mutability: uses UnsafeCell for `&self` interface (safe under IF=0 during syscalls)
 
 use crate::ata;
+use alloc::boxed::Box;
+use alloc::vec;
 use core::cell::UnsafeCell;
 
 /// 8192 sectors = 4 MiB at 512 bytes per sector
 const CACHE_MAX_SECTORS: usize = 8192;
+/// The heap-backed array must fit the fixed kernel heap alongside the
+/// live proof's other allocations (the same half-heap rule the push
+/// pack's cap uses).
+const _: () = assert!(
+    (CACHE_MAX_SECTORS * core::mem::size_of::<CacheLine>()) as u64 <= crate::heap::HEAP_BYTES / 2
+);
 
 /// A single cache line holding 512 bytes of sector data.
 /// An LBA of 0xFFFFFFFF indicates an invalid/tombstoned entry.
@@ -53,7 +61,15 @@ pub struct BlockCache<'a> {
     /// The disk being cached
     disk: &'a ata::Disk,
     /// Cache lines wrapped in UnsafeCell for interior mutability.
-    lines: UnsafeCell<[CacheLine; CACHE_MAX_SECTORS]>,
+    ///
+    /// **Heap-backed, deliberately**: the array is 4 MiB (8192 × 516 B)
+    /// and the boot stack is 128 KiB — a value-type field put this in
+    /// `fs::prove`'s frame and smashed the stack (triple fault, silent
+    /// hang) on every disk-attached boot. `vec![…]` fills the allocation
+    /// element-by-element, so no 4 MiB temporary is built anywhere on
+    /// the stack either (the const `CacheLine::INVALID` is promoted to
+    /// `.rodata`).
+    lines: UnsafeCell<Box<[CacheLine]>>,
     /// Number of valid entries
     count: UnsafeCell<usize>,
 }
@@ -63,7 +79,7 @@ impl<'a> BlockCache<'a> {
     pub fn new(disk: &'a ata::Disk) -> Self {
         Self {
             disk,
-            lines: UnsafeCell::new([CacheLine::INVALID; CACHE_MAX_SECTORS]),
+            lines: UnsafeCell::new(vec![CacheLine::INVALID; CACHE_MAX_SECTORS].into_boxed_slice()),
             count: UnsafeCell::new(0),
         }
     }
@@ -227,9 +243,11 @@ impl<'a> BlockCache<'a> {
                 write_pos += 1;
             }
         }
-        // Fill the rest with invalid entries
-        for i in write_pos..count {
-            lines[i] = CacheLine::INVALID;
+        // Fill the rest with invalid entries (`take(count).skip(pos)`
+        // is exactly `write_pos..count`, without the index — clippy's
+        // needless_range_loop, pre-existing in D-38's 595c428).
+        for line in lines.iter_mut().take(count).skip(write_pos) {
+            *line = CacheLine::INVALID;
         }
         unsafe { *self.count.get() = write_pos };
     }

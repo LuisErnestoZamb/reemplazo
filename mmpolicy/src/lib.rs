@@ -1695,6 +1695,17 @@ pub struct TestBlockCache<const N: usize> {
     count: usize,
 }
 
+/// clippy `new_without_default`: pre-existing breakage in D-38's commit
+/// `595c428` (it made `TestBlockCache::new` public without the
+/// companion), fixed here because `cargo xtask check` gates on
+/// `-D warnings`. The lint's own suggestion, identical semantics: an
+/// empty cache of capacity N.
+impl<const N: usize> Default for TestBlockCache<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<const N: usize> TestBlockCache<N> {
     /// Create a new empty test cache.
     pub const fn new() -> Self {

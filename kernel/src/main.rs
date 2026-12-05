@@ -35,6 +35,7 @@ mod gfx;
 mod git;
 mod git_fetch;
 mod git_push;
+mod git_ssh;
 mod git_store;
 mod heap;
 mod hwdetect;
@@ -286,12 +287,19 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // without the filter. `ata::list` prints nothing.
     let mut sshd_config = None;
     let mut probe_seed = None;
+    // G7: the real SSH push's opt-in (key + repository path on the
+    // source volume). Read from **the installer source drive** — the
+    // same disk the checkout/store proofs write `.git` to, so a push
+    // config always implies the store exists, and every other lane's
+    // volumes (no `PUSH.CFG`) stay silent and keep the mock push.
+    let mut push_config = None;
     if !production {
         if let Some(drive) = ide_drive.as_ref() {
             sshd_config = crate::keyfile::server_config(drive);
             if sshd_config.is_none() {
                 probe_seed = crate::keyfile::client_seed(drive);
             }
+            push_config = crate::keyfile::push_config(drive);
         }
         // The SSH lane's volumes are **ordinary** volumes: they carry the
         // key files, not the installer's source magic, so the key read
@@ -640,7 +648,19 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // every violation is `FATAL: git: push:` + halt. (`git_push`
         // takes the IDE `Drive` — an AHCI-only source skips the store
         // and the push, the documented S5/G-store limitation.)
-        if let Some(drive) = source_disk.as_ref().and_then(ata::Disk::ide) {
+        //
+        // G7 (additive): with a push config on that disk the same
+        // store goes out over **SSH to github.com** instead
+        // (`git_ssh::receive_pack`, markers GIT_SSH_DIAL_OK …
+        // GIT_SSH_REPORT_OK) — the mock path runs only when no config
+        // is present, exactly like every other opt-in in this file.
+        if let Some(cfg) = push_config.as_ref() {
+            let Some(drive) = source_disk.as_ref().and_then(ata::Disk::ide) else {
+                serial_println!("FATAL: git: push: SSH push configured without an IDE source disk");
+                halt();
+            };
+            crate::ssh::receive_pack(stack, github_ip, cfg, drive); // GIT_SSH_* …
+        } else if let Some(drive) = source_disk.as_ref().and_then(ata::Disk::ide) {
             crate::git_push::push(stack, drive); // GIT_PUSH_OK
         }
         ssh::kex_smoke(stack, github_ip); // SSH_KEXINIT_OK + SSH_KEX_OK
