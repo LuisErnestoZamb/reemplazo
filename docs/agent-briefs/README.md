@@ -51,7 +51,7 @@ are deleted. Only open work is listed:
 | **B2d** | `34-ual5-b2c-f3-followups.md` | B2c's follow-ups; the handoff clear is below the band only (D-29). | The corrected packet re-reviewed, then implemented + reviewed. | packet correction r2 in flight (deepseek-free). |
 | **H2/H2b fixes** | `42-xtask-host-gate-review-fixes.md` | The host-gate's F2s/F3s (drift-scoped fmt exclusion, RUSTFLAGS multiset, artifact paths). | `cargo xtask check` red on each mutation; byte-identical ELFs. | packet finishing in flight (deepseek-free). |
 | **ISA-gate** | (landed as `cd0e4d3`; brief `43-…` deletes when its review lands) | One scanner policy + the kernel ELF scan inside `cargo xtask check`. | Review by Kimi records the verdict. | review in flight. |
-| **E** — PORT-1 boundary | `40-port1-architecture-boundary.md` | The x86-64 entry/paging/exception/context/syscall layer as a neutral boundary. | The smoke lanes unchanged; the boundary testable in isolation. | not started (deferred; audit §4.3) |
+| **E** — PORT-1 boundary | (in git history: `40-port1-architecture-boundary.md`, deleted while deferred) | The x86-64 entry/paging/exception/context/syscall layer as a neutral boundary. | The smoke lanes unchanged; the boundary testable in isolation. | not started (deferred; audit §4.3) |
 | **F** — verification | `90-verification-matrix.md` | The operator-owned lane matrix and the real-hardware list. | Every lane green, no leftover container. | available now |
 
 ## What is deliberately *not* a stage
