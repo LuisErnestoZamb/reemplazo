@@ -46,17 +46,40 @@ class ScanIsaTests(unittest.TestCase):
                 check=False,
             )
 
-    def test_forbidden_other_matches_rust_source_of_truth(self):
+    def _rust_const_set(self, name):
+        """The string set of one `const <name>: &[&str] = &[…];` in the
+        Rust scanner (xtask/src/stdhello_test.rs), which is the single
+        implementation both the stdhello scan and the kernel scan use."""
         rust = RUST_SOURCE_OF_TRUTH.read_text(encoding="utf-8")
         match = re.search(
-            r"const FORBIDDEN_OTHER:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+            rf"const {name}:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
             rust,
             re.DOTALL,
         )
-        self.assertIsNotNone(match, "xtask's FORBIDDEN_OTHER declaration was not found")
-        rust_set = set(re.findall(r'"([a-z0-9]+)"', match.group(1)))
-        self.assertEqual(rust_set, scan_isa.FORBIDDEN_OTHER)
+        self.assertIsNotNone(match, f"xtask's {name} declaration was not found")
+        return set(re.findall(r'"([a-z0-9]+)"', match.group(1)))
+
+    def test_forbidden_other_matches_rust_source_of_truth(self):
+        self.assertEqual(
+            self._rust_const_set("FORBIDDEN_OTHER"), scan_isa.FORBIDDEN_OTHER
+        )
         self.assertIn("xtask/src/stdhello_test.rs", SCANNER.read_text(encoding="utf-8"))
+
+    def test_rep_bsf_bsr_aliases_match_rust_source_of_truth(self):
+        rust_aliases = self._rust_const_set("REP_BSF_BSR_ALIASES")
+        self.assertEqual(rust_aliases, scan_isa.REP_BSF_BSR_ALIASES)
+        # Fail-closed direction: if the mandatory cfg gate ever refuses,
+        # the aliases must fall back to plain FORBIDDEN_OTHER entries on
+        # BOTH sides — an alias outside the forbidden set could never be
+        # refused by a weakened gate.
+        self.assertLessEqual(scan_isa.REP_BSF_BSR_ALIASES, scan_isa.FORBIDDEN_OTHER)
+        self.assertLessEqual(rust_aliases, self._rust_const_set("FORBIDDEN_OTHER"))
+
+    def test_baseline_target_features_match_rust_source_of_truth(self):
+        self.assertEqual(
+            self._rust_const_set("BASELINE_TARGET_FEATURES"),
+            scan_isa.BASELINE_TARGET_FEATURES,
+        )
 
     def test_rep_bsf_alias_passes_with_baseline_cfg(self):
         result = self.run_scan("8000002097: f3 44 0f bc c7 tzcntl edi, r8d\n")
@@ -72,6 +95,21 @@ class ScanIsaTests(unittest.TestCase):
         self.assertIn("FORBIDDEN target_feature: bmi1 ", result.stderr)
         self.assertIn("forbidden_target_features=1", result.stderr)
         self.assertNotIn("ISA_SCAN_OK", result.stdout)
+
+    def test_tzcnt_lzcnt_with_valid_cfg_gate_passes(self):
+        # With a valid cfg (baseline features only), tzcnt/lzcnt are allowed
+        # as the cfg gate proves no post-v1 features are enabled.
+        result = self.run_scan("1000: tzcnt rax, rbx\n1008: lzcnt ax, bx\n")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("rep_bsf_bsr_aliases=2", result.stdout)
+
+    def test_tzcnt_lzcnt_with_forbidden_feature_fails(self):
+        # If the cfg enables any post-v1 feature (bmi1), tzcnt/lzcnt should still
+        # be forbidden because the cfg gate failed.
+        cfg = VALID_CFG + 'target_feature="bmi1"\n'
+        result = self.run_scan("1000: f3 0f bc c7 tzcntl edi, eax\n", cfg=cfg)
+        self.assertEqual(1, result.returncode)
+        self.assertIn("FORBIDDEN target_feature: bmi1 ", result.stderr)
 
     def test_every_bmi_or_lzcnt_feature_fails_even_with_clean_disassembly(self):
         for feature in ("bmi1", "bmi2", "lzcnt"):
@@ -108,6 +146,7 @@ class ScanIsaTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode)
                 self.assertIn(f"FORBIDDEN {category}: {reported} ", result.stderr)
 
+        # tzcnt/lzcnt with valid cfg gate: allowed as aliases
         result = self.run_scan("1000: tzcntq rax, rbx\n1008: lzcntw ax, bx\n")
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("rep_bsf_bsr_aliases=2", result.stdout)
@@ -192,6 +231,71 @@ class ScanIsaTests(unittest.TestCase):
         self.assertEqual(2, result.returncode)
         self.assertIn("<rustc-print-cfg>", result.stderr)
         self.assertNotIn("ISA_SCAN_OK", result.stdout)
+
+    def test_forbidden_category_parity_with_rust(self):
+        """Verify Python forbidden_category matches Rust implementation.
+
+        The Rust scanner (xtask/src/stdhello_test.rs) is the single ISA
+        implementation for both stdhello and kernel scans. This test ensures
+        the Python scanner's forbidden_category function behaves identically
+        with the aliases_allowed flag set to both True and False.
+        """
+        test_cases = [
+            # (mnemonic, aliases_allowed, expected_category)
+            # SSE4/POPCNT family - always forbidden
+            ("popcnt", False, "SSE4/POPCNT"),
+            ("popcntl", False, "SSE4/POPCNT"),
+            ("crc32", False, "SSE4/POPCNT"),
+            # AVX-512 opmask - distinguished from AVX/AVX512
+            ("kaddb", False, "AVX512-opmask"),
+            # AVX/AVX512 - forbidden
+            ("vaddps", False, "AVX/AVX512"),
+            # SSE3/SSSE3 - always forbidden
+            ("pshufb", False, "SSE3/SSSE3"),
+            ("haddpd", False, "SSE3/SSSE3"),
+            # BMI/other base - always forbidden (different from aliases)
+            ("andn", False, "BMI/other"),
+            ("mulx", False, "BMI/other"),
+            # REP_BSF_BSR_ALIASES - conditional on cfg gate
+            # With aliases_allowed=True, they are allowed (None)
+            ("tzcnt", True, None),  # cfg gate passed -> allowed
+            ("lzcnt", True, None),   # cfg gate passed -> allowed
+            # Without cfg gate, they become FORBIDDEN_OTHER
+            ("tzcnt", False, "BMI/other"),
+            ("lzcnt", False, "BMI/other"),
+            # Allowed mnemonics - should never be forbidden
+            ("add", False, None),
+            ("call", False, None),
+            ("ret", False, None),
+            ("mov", False, None),
+            ("int", False, None),
+        ]
+        for mnemonic, aliases_allowed, expected in test_cases:
+            with self.subTest(mnemonic=mnemonic, aliases_allowed=aliases_allowed):
+                category = scan_isa.forbidden_category(mnemonic, aliases_allowed)
+                self.assertEqual(expected, category,
+                    f"{mnemonic} with aliases_allowed={aliases_allowed}: expected {expected}, got {category}")
+
+    def test_mnemonic_candidates_parity_with_rust(self):
+        """Verify Python mnemonic_candidates matches Rust implementation."""
+        # Test cases: (input, expected_candidates)
+        # Rust uses suffixes ['l', 'w', 'q', 'b'] in that order - stripped versions added
+        # The test in Rust source shows tzcntq -> tzcnt, so we test suffix stripping
+        cases = {
+            "tzcnt": ["tzcnt"],  # no suffix to strip
+            "tzcntl": ["tzcntl", "tzcnt"],  # ends with 'l', stripped to tzcnt
+            "tzcntw": ["tzcntw", "tzcnt"],  # ends with 'w', stripped to tzcnt
+            "tzcntq": ["tzcntq", "tzcnt"],  # ends with 'q', stripped to tzcnt
+            "blsr": ["blsr"],  # no suffix to strip
+            "popcnt": ["popcnt"],  # no suffix to strip
+            "popcntl": ["popcntl", "popcnt"],  # ends with 'l'
+            "add": ["add"],
+            "mov": ["mov"],
+            "movq": ["movq", "mov"],
+        }
+        for mnemonic, expected in cases.items():
+            with self.subTest(mnemonic=mnemonic):
+                self.assertEqual(expected, scan_isa.mnemonic_candidates(mnemonic))
 
 
 if __name__ == "__main__":

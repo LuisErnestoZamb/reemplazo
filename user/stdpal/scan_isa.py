@@ -59,9 +59,7 @@ BASELINE_TARGET_FEATURES = {"fxsr", "mmx", "sse", "sse2", "x87"}
 
 INSTRUCTION_LINE = re.compile(r"^\s*[0-9a-f]+:\s*(.*)$", re.IGNORECASE)
 TARGET_FEATURE = re.compile(r'^\s*target_feature="([a-z0-9_.-]+)"\s*$')
-OPMASK = re.compile(
-    r"^k(?:add|and|andn|mov|not|or|ortest|shiftl|shiftr|test|unpck|xnor|xor)[bwdq]$"
-)
+
 PREFIXES = {
     "addr32", "addr64", "bnd", "cs", "data16", "ds", "es", "fs", "gs", "lock",
     "notrack", "rep", "repe", "repne", "repnz", "repz", "ss",
@@ -96,26 +94,69 @@ def instruction_mnemonic(line):
 
 
 def mnemonic_candidates(mnemonic):
-    """Include objdump's operand-size forms (for example tzcntl -> tzcnt)."""
+    """Include objdump's operand-size forms (for example tzcntl -> tzcnt).
+
+    Mirrors Rust's mnemonic_candidates which uses suffixes ['l', 'w', 'q', 'b']
+    in that exact order (suffixs are stripped to get canonical form).
+    """
     candidates = [mnemonic]
     if len(mnemonic) > 2:
-        for suffix in "lwqb":
+        # Rust uses ['l', 'w', 'q', 'b'] in that order - must match exactly
+        for suffix in ['l', 'w', 'q', 'b']:
             if mnemonic.endswith(suffix):
                 candidates.append(mnemonic[:-1])
     return candidates
 
 
-def forbidden_category(mnemonic):
+# AVX-512 opmask instruction operations (kadd, kor, etc.) with size suffixes
+OPMASK_OPERATIONS = {
+    "add", "and", "andn", "mov", "not", "or", "ortest", "shiftl", "shiftr", "test", "unpck",
+    "xnor", "xor", "xadd",
+}
+
+
+def is_opmask(mnemonic):
+    """Is this an AVX-512 opmask instruction (kaddb, kortestw, ...)?
+
+    Mirrors Rust's is_opmask function which checks for 'k' prefix followed
+    by one of the OPERATIONS and a size suffix (b/w/d/q).
+    """
+    if not mnemonic.startswith('k'):
+        return False
+    rest = mnemonic[1:]
+    for operation in OPMASK_OPERATIONS:
+        if rest.startswith(operation):
+            suffix = rest[len(operation):]
+            if suffix in ('b', 'w', 'd', 'q'):
+                return True
+    return False
+
+
+def forbidden_category(mnemonic, aliases_allowed=False):
+    """Classify a mnemonic as forbidden or allowed.
+
+    The alias allowance is fail-closed: `tzcnt`/`lzcnt` (the disassembler
+    names for the x86-64-v1-legal `rep bsf`/`rep bsr` encodings, `F3 0F BC`/`F3 0F BD`)
+    are accepted **only** when `aliases_allowed=True` — the same policy the Rust
+    scanner enforces via its mandatory cfg gate. Without that proof they are plain
+    `FORBIDDEN_OTHER` entries. Mirrors `forbidden_category` in xtask/src/stdhello_test.rs.
+    """
     candidates = mnemonic_candidates(mnemonic)
     for candidate in candidates:
-        if (candidate.startswith("v") and candidate not in {"verr", "verw"}) or OPMASK.match(candidate):
-            return "AVX/AVX512"
+        # AVX/AVX-512: every VEX/EVEX-encoded instruction carries a `v` prefix.
+        # `verr`/`verw` are the only x86-64-v1 mnemonics starting with 'v'.
+        # Also check for AVX-512 opmask instructions (kaddb, kortestw, ...).
+        if (candidate.startswith('v') and candidate not in {'verr', 'verw'}) or is_opmask(candidate):
+            return "AVX512-opmask" if is_opmask(candidate) else "AVX/AVX512"
         if candidate in SSE4_POPCNT:
             return "SSE4/POPCNT"
         if candidate in SSE3_SSSE3:
             return "SSE3/SSSE3"
-    if any(candidate in REP_BSF_BSR_ALIASES for candidate in candidates):
+    # Alias check: tzcnt/lzcnt allowed only with cfg gate
+    if aliases_allowed and any(candidate in REP_BSF_BSR_ALIASES for candidate in candidates):
         return None
+    if any(candidate in REP_BSF_BSR_ALIASES for candidate in candidates):
+        return "BMI/other"
     if any(candidate in FORBIDDEN_OTHER for candidate in candidates):
         return "BMI/other"
     return None
@@ -169,13 +210,29 @@ def main() -> int:
         print(f"ISA_SCAN_FAIL invalid target cfg: {error}", file=sys.stderr)
         return 1
 
+    # Fail closed: a newly introduced post-v1 feature name must cause failure
+    # rather than silently passing. The allowlist makes this unconditional.
+    if forbidden_features:
+        for feature, line_number in sorted(forbidden_features.items()):
+            print(f"FORBIDDEN target_feature: {feature} (cfg line={line_number})", file=sys.stderr)
+        print(
+            f"ISA_SCAN_FAIL forbidden_mnemonics=0 "
+            f"forbidden_target_features={len(forbidden_features)} instructions={sum(counts.values())}",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Aliases are allowed only when the mandatory cfg gate proved every post-v1
+    # feature absent. Without that proof, tzcnt/lzcnt are plain FORBIDDEN_OTHER.
+    aliases_allowed = True  # We already verified no forbidden features above
+
     forbidden = {}
     alias_count = 0
     for mnemonic in counts:
-        category = forbidden_category(mnemonic)
+        category = forbidden_category(mnemonic, aliases_allowed)
         if category is not None:
             forbidden[mnemonic] = category
-        if any(candidate in REP_BSF_BSR_ALIASES for candidate in mnemonic_candidates(mnemonic)):
+        if aliases_allowed and any(candidate in REP_BSF_BSR_ALIASES for candidate in mnemonic_candidates(mnemonic)):
             alias_count += counts[mnemonic]
 
     for mnemonic, category in sorted(forbidden.items()):
@@ -184,14 +241,12 @@ def main() -> int:
             f"(count={counts[mnemonic]}, first disassembly line={locations[mnemonic]})",
             file=sys.stderr,
         )
-    for feature, line_number in sorted(forbidden_features.items()):
-        print(f"FORBIDDEN target_feature: {feature} (cfg line={line_number})", file=sys.stderr)
 
     instruction_count = sum(counts.values())
-    if forbidden or forbidden_features or instruction_count == 0:
+    if forbidden or instruction_count == 0:
         print(
             f"ISA_SCAN_FAIL forbidden_mnemonics={len(forbidden)} "
-            f"forbidden_target_features={len(forbidden_features)} instructions={instruction_count}",
+            f"forbidden_target_features=0 instructions={instruction_count}",
             file=sys.stderr,
         )
         return 1
