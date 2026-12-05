@@ -452,7 +452,8 @@ are estimates (measured: boot-side 107.16 KiB, margin 20.84 KiB; big-stack
 check lives in the callers, not `on_big_stack`).
 
 **The tab-shell packet is finalized** (`e0e6dfa` by DeepSeek-go + the
-anchor-audit corrections `ce4b95e` by MiniMax — the D-46 health check
+anchor-audit corrections `ce4b95e` and the second sweep `45c67ec` + the
+§6 reconciliation `cd33c4d`, all by MiniMax — the D-46 health check
 caught the duplicate dispatch and the re-dispatch audited instead of
 duplicating). The operator answered its three §6 decisions: **input = IPC
 forwarding (no new syscall), app list = compiled-in roles of the staged

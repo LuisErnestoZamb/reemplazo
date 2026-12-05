@@ -1,6 +1,6 @@
 # Current state — the ledger
 
-**Snapshot:** 2026-12-04, branch `main`, HEAD `c7ae7c4`.
+**Snapshot:** 2026-12-05, branch `main`, HEAD `cd33c4d` (unpushed: the D-48 record + the packet commits ride with the next verified milestone, D-45).
 **This file carries only OPEN work.** Finished slices are in the git history
 (`git log --oneline`); the settled decisions are in `91-decisions-ledger.md`;
 the stage map is `README.md`. An item is **not** finished until a model other
@@ -17,7 +17,7 @@ than its author has reviewed it.
 | **Packet `42-…`** (H2/H2b review fixes) | deepseek-free (D-36) | Finishing the untracked packet. **Must not be committed until the operator does.** |
 | **Packet `34-…` correction r2** (B2d) | deepseek-free (D-36) | Applying Kimi's 3 F2 + 4 F3. **Uncommitted until re-review.** |
 
-| **Tab-shell plan (D-40)** | operator + fleet | Eight decisions ratified 2026-12-04 (netinstall = GRUB+diagnostics; terminal tab deleted; cell-assert markers; `user/shell` deleted/`user/edit` kept; keyboard-first; ABI block extended beyond 60; G2–G5 superseded; q35 the only ratified port). Build order: **F1-0 → F0 → F1 → F2 → F3 → F4**. Next: the F1-0 brief (supervisor + real `Exit` + PCB recycling + keyboard focus) — code facts, not options: crash ⇒ reboot today, `Exit(1)` intercepted, `MAX_PROCS=8` unrecycled, no focus syscall. |
+| **Tab-shell Fase 1 (D-40/D-44/D-47/D-48)** | packet finalized (`e0e6dfa`+`ce4b95e`+`45c67ec`+`cd33c4d`, 373 lines, triple-audited); the operator answered the §6 decisions (input = IPC 25/26 forwarding, no new syscall; app list = compiled-in roles; capacity = singleton + 2 app tabs). F1-0 landed (PCB recycling, real Exit, console transfer, fresh-child VMA — `smoke-user` GREEN). **The packet's own load-bearing correction: crash isolation did NOT land** — a user fault still reboots; the fault-resume fix is increment 1. | Next: the critic's verdict (Mistral, in flight) → ONE author builds the whole feature (the fault-resume fix + `user/tabshell/` + the `tabshell` lane, 3–5 increments) → ONE cross-model review of the whole diff → the operator's lanes at the boundary (D-47). |
 
 ## Open reviews — landed, verdict not yet recorded
 
