@@ -23,7 +23,7 @@ inside the pinned nightly's `rust-src`; the sysroot location and the
 abbreviation used below are given in §7.
 
 Live ABI boundary: the whole live userland syscall surface is the 40 numbers
-`0..=39` (`docs/syscall-abi.md:10`). Numbers 33–36 are the UAL-4b shared
+`0..=41` (`docs/syscall-abi.md:10`). Numbers 33–36 are the UAL-4b shared
 surface calls (`gfx_surface_create`/`map`/`read`/`unmap`), landed in commit
 `bf6e7a3`; numbers 37–39 are UAL-5's window calls
 (`gfx_window_create`/`present`/`destroy`). They are graphics ABIs with no `std`
@@ -170,7 +170,7 @@ nightly" (`user/stdpal/README.md:305`).
 
 ### 4.1 What the live surface can serve today
 
-The live ABI is `0..=39` (`docs/syscall-abi.md:10`). The rows below are the
+The live ABI is `0..=41` (`docs/syscall-abi.md:10`). The rows below are the
 subset that a `std` PAL could actually use without a new number, with the gap
 that remains.
 
@@ -188,7 +188,7 @@ that remains.
 | 33-36 | `gfx_surface_create`/`map`/`read`/`unmap` | none | the UAL-4b shared pixel surface is a graphics ABI: the kernel owns the frames, the handle is not a file descriptor, and no `std` surface maps onto it |
 | 37-39 | `gfx_window_create`/`present`/`destroy` | none | the UAL-5 compositor window is a graphics ABI: the window id is not a file descriptor, and no `std` surface maps onto it |
 
-Everything else in `0..=39` is console, VGA, log, IPC, key-event, or
+Everything else in `0..=41` is console, VGA, log, IPC, key-event, or
 graphics traffic with no `std` surface.
 
 ### 4.2 Proposed numbers (40 and above) — proposed, not live
@@ -205,7 +205,7 @@ and mirrored in `userlib` in the same change" (`docs/syscall-abi.md:319`).
 > event service) takes **40** and **41** (`gfx_event_read` / `gfx_wait_event`),
 > so the `std` plan's block shifted **+2** (40–58 → 42–60). This plan's
 > **internal order is unchanged**. A future slice takes its number from the D-15
-> table rather than inventing a block. **The live numbers `0..=39` do not
+> table rather than inventing a block. **The live numbers `0..=41` do not
 > move.**
 
 | # (proposed) | Name | Purpose | `std` surface unlocked | Stage |

@@ -23,20 +23,13 @@ execution packets derived from it. When the two disagree, the roadmap wins.
 - Budgets: a brief ≤ 400 lines (exception: the open GPUI packet `31`); the
   ledger grows only by decisions; `00-current-state.md` ≤ 120 lines.
 
-## Operating rules (from `AGENTS.md`, repeated because they are the ones agents break)
+## Operating rules
 
-| Rule | Why it matters here |
-|---|---|
-| **Code is written by GLM-5.3-Flash** (D-30); fallbacks: Laguna → OpenRouter GLM (small contexts) → OpenCode Go GLM (D-34, exceptional) → deepseek-free (D-36). Kimi K3.1 Pro is the **first reviewer**. | Authorship must stay attributable for the cross-model rule. |
-| **Every slice needs a review by a model that did not author it.** Review chain (D-31): Kimi → GLM → MiniMax → Laguna. | A slice without it is *not* "verified" and must not be described as such anywhere. |
-| **A failed attempt is retried, never silently replaced**; every provider failure is reported **by name with its exact ID** (D-31). | A 429 is a provider failure, not a correctness signal. |
-| **At most two Kimi agents concurrently**; GLM/MiniMax/deepseek uncapped. | The provider degrades under concurrency. |
-| **Docker/QEMU lanes are exclusive.** One lane at a time; reap containers and VMs on every exit path. | Two lanes at once produce flaky, meaningless results. |
-| **Never build with `-C target-cpu=native`.** The ISA ceiling is SSSE3; the baseline is x86-64-v1. | The build host is a modern Mac; the target is a 2007 Core2 Duo. |
-| **Do not replace Debian.** No wipe marker, no partition/GRUB/bootloader writes without explicit human confirmation. | The target machine is the user's daily driver. |
-| **Commit conventionally, explicit paths only; never `commit --amend`, `stash`, `reset`, `checkout --`, `add -A` on the shared branch.** | The 2026-12-04 stash incident swept other agents' work. |
-| **Never weaken a fail-closed gate.** Every refusal stays a loud panic or an explicit errno. | The whole safety argument of this OS rests on fail-closed paths. |
-| **Every `unsafe` block needs a concrete `SAFETY` comment.** `mmpolicy` is `#![forbid(unsafe_code)]`. | The repo's rule. |
+**Do not duplicate them here** — read `AGENTS.md` (§ Workflow, § Model routing
+and review policy, § The model fleet, § Documentation policy). They are the
+law; this file used to repeat them and the copies drifted (the 2026-12-04
+skill-vs-AGENTS.md contradiction, and the 2026-12-05 dedup that revealed the
+fail-closed rule lived only here — it moved to AGENTS.md).
 
 ## The stage map — OPEN stages only
 
