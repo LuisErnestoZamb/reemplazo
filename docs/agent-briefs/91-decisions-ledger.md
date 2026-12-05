@@ -430,3 +430,33 @@ per-function mutation proofs showed diminishing returns.
    for ABI/unsafe changes where blast radius matters.
 6. Pushes only at VERIFIED features (D-45 unchanged); "verified" = the
    feature's lanes green + its cross-review landed.
+
+---
+
+## D-48 — the real GitHub push is VERIFIED (operator, 2026-12-05)
+
+**Result.** The G7 chain's cross-model review landed (MiniMax-M3.1-Flash,
+hop 2 of the D-31 chain after MiniMax's own stream truncation, Kimi's
+`max_wait_ms` and GLM's 429 — the pool walked exactly as D-43 M1 ratified):
+**PASS-WITH-FIXES — no correctness, memory-safety, fail-closed or
+secret-boundary defect across the six commits** (`49ac78a`…`1c8adb4`).
+The operator pushed `38bfcbc..ce4b95e` (verified-milestone push, D-45).
+Five open findings, all docs/contract level (queued as one micro-slice):
+F1 the IF=0 claim is false for the G7 caller (bounded today — IRQ0 only,
+pit refuses ring-0 preemption — but a latent trap if the push ever moves to
+ring 3); **F2 the big stack has no guard/canary** (an overflow silently
+corrupts `install::payloads::KERNEL_COPY` — the boot stack has a 16 KiB
+guard + canary, the "safe" stack has neither); F3 the frame-budget numbers
+are estimates (measured: boot-side 107.16 KiB, margin 20.84 KiB; big-stack
+45.15 KiB); F4/F5 two doc traps (trailing bytes after the flush; the BUSY
+check lives in the callers, not `on_big_stack`).
+
+**The tab-shell packet is finalized** (`e0e6dfa` by DeepSeek-go + the
+anchor-audit corrections `ce4b95e` by MiniMax — the D-46 health check
+caught the duplicate dispatch and the re-dispatch audited instead of
+duplicating). The operator answered its three §6 decisions: **input = IPC
+forwarding (no new syscall), app list = compiled-in roles of the staged
+image, capacity = singleton per role + 2 app tabs**. Its load-bearing
+correction: **crash isolation did NOT land with F1-0** — a user fault still
+reboots (`idle_resume` → `power::reboot()`); the packet makes the
+fault-resume fix its increment 1.
