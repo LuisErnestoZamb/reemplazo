@@ -291,6 +291,11 @@ pub struct Compositor {
     user_blit_failed: bool,
     /// Damage tracker for partial flushes (D-44).
     damage: DamageTracker,
+    /// Set by `mark_full_damage`: the next flush must repaint everything,
+    /// regardless of what the bounded tracker captured (fail-closed: an
+    /// overflowing tracker must degrade to a full flush, never to a
+    /// partially-painted screen).
+    full_damage: bool,
 }
 
 impl Compositor {
@@ -323,6 +328,7 @@ impl Compositor {
             user_blit: None,
             user_blit_failed: false,
             damage: DamageTracker::new(),
+            full_damage: false,
         })
     }
 
@@ -632,23 +638,14 @@ impl Compositor {
     /// Mark the entire screen as dirty (called after render when the full
     /// scene is rebuilt). For efficiency, damage tracking is done at row-level.
     pub fn mark_full_damage(&mut self) {
-        // Mark all rows below the console band as damaged
-        let first_row = crate::fb::console_band_rows().unwrap_or(0);
-        let fb_w = self.surface.width() as u32;
-        let fb_h = self.surface.height() as u32;
-
-        for y in first_row as u32..fb_h {
-            let damage = DamageRect::new(0, y, fb_w, 1);
-            let _ = self.damage.add(damage, fb_w, fb_h);
-        }
-
-        // If the text mirror is disabled (during boot proof), we also need to
-        // mark the band area as damaged since the compositor must paint it.
-        // When mirroring is enabled, the band is painted by the text mirror.
-        if !crate::fb::mirroring() && first_row > 0 {
-            let band_damage = DamageRect::new(0, 0, fb_w, first_row as u32);
-            let _ = self.damage.add(band_damage, fb_w, fb_h);
-        }
+        // The bounded damage tracker cannot represent "everything changed":
+        // one rect per row would overflow its 8 slots after the first 8 rows,
+        // and the silently-ignored overflow left rows 8.. unpainted (the
+        // `wmtest` ReadbackMismatch at (0, 8)). A full-damage request is a
+        // FLAG, not tracker content; `flush()` consumes it with a full,
+        // band-aware repaint (`flush_full` writes from row 0 when the text
+        // mirror is off, so the band is covered in every mirror state).
+        self.full_damage = true;
     }
 
     /// Mark a region as dirty needing repaint. Used by window operations,
@@ -685,8 +682,10 @@ impl Compositor {
         let fb_w = self.surface.width() as u32;
         let fb_h = self.surface.height() as u32;
 
-        // Determine if we should do a full flush or partial
-        let do_full_flush = self.damage.should_full_flush(fb_w, fb_h);
+        // Determine if we should do a full flush or partial. A full-damage
+        // request (the flag) always wins, and the bounded tracker's own
+        // threshold guards the overflow it cannot represent.
+        let do_full_flush = self.full_damage || self.damage.should_full_flush(fb_w, fb_h);
 
         if do_full_flush || self.damage.is_empty() {
             // Full flush or no damage: paint everything (band-aware)
@@ -696,8 +695,9 @@ impl Compositor {
             self.flush_dirty()?;
         }
 
-        // Reset damage tracker after successful flush
+        // Reset damage state after successful flush
         self.damage.clear();
+        self.full_damage = false;
         Ok(())
     }
 
