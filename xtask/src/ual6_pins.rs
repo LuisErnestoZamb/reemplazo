@@ -24,10 +24,10 @@
 //!
 //! The projection is also **brace-depth aware**: each match arm is checked
 //! at depth 1 within its enclosing match expression. A required arm cannot
-//! be satisfied by a decoy in a nested `match` or a `#[cfg(any())]`-disabled
-//! arm — those are at depth > 1 or stripped by cfg-folding. The projection
-//! now checks match arms at depth 1 only, rejecting any arm that appears
-//! nested or disabled by conditional compilation.
+//! be satisfied by a decoy in a nested `match` or a `#[cfg(...)]`-gated
+//! arm — those are at depth > 1 or disabled. The projection rejects any arm
+//! inside `#[cfg(...)]` unless the predicate is known true on the target
+//! (x86_64-unknown-none); cfg-gated arms are therefore non-live by default.
 //!
 //! Required statements match a **complete sanitized line** — the shape
 //! `cargo fmt --check` enforces — and fragment needles match with
@@ -219,8 +219,9 @@ mod tests {
             output
         }
 
-        fn normalize_line(&mut self, line: &str) -> String {
-            normalize_code(&self.blank_literals(line))
+        fn normalize_line(&mut self, line: &str) -> (String, bool) {
+            let has_cfg = has_cfg_attribute(line);
+            (normalize_code(&self.blank_literals(line)), has_cfg)
         }
     }
 
@@ -277,17 +278,37 @@ mod tests {
         rest.to_owned()
     }
 
+    /// Check if a line starts with a `#[cfg(...)]` attribute.
+    /// Returns true if ANY cfg attribute is present (fail-closed: all cfg-gated
+    /// items are treated as non-live unless the predicate is known true on
+    /// the target (x86_64-unknown-none)).
+    fn has_cfg_attribute(code: &str) -> bool {
+        let mut rest = code.trim_start();
+        while rest.starts_with("#[") || rest.starts_with("#![") {
+            // Check if this attribute is a cfg attribute
+            if rest.starts_with("#[cfg") || rest.starts_with("#![cfg") {
+                return true;
+            }
+            let Some(end) = attribute_end(rest) else {
+                return false;
+            };
+            rest = rest[end..].trim_start();
+        }
+        false
+    }
+
     /// The exact projection: comments stripped with state carried across
     /// lines, literal bodies blanked, whitespace collapsed within each line,
     /// and every physical line kept separate. Needles match inside one line
     /// or not at all.
-    fn sanitize(source: &str) -> Vec<String> {
+    /// Lines with `#[cfg(...)]` attributes are marked as cfg-gated (non-live).
+    fn sanitize(source: &str) -> (Vec<String>, Vec<bool>) {
         let mut normalizer = CodeNormalizer::default();
         source
             .lines()
             .map(|line| normalizer.normalize_line(line))
-            .filter(|line| !line.is_empty())
-            .collect()
+            .filter(|(line, _cfg)| !line.is_empty())
+            .unzip()
     }
 
     // --- exact-match primitives ------------------------------------------------
@@ -448,10 +469,11 @@ mod tests {
 
     /// Find the lines of a `match` expression at a specific brace depth.
     /// Returns lines that are direct children (at depth 1 inside the match's `{ }`).
-    /// This rejects nested matches and `#[cfg(any())]`-disabled arms, which would
-    /// appear at depth > 1 or be stripped by cfg-folding.
+    /// This rejects nested matches and `#[cfg(...)]`-gated arms, which would
+    /// appear at depth > 1 or be disabled by cfg-folding.
     fn match_arms_at_depth_one<'a>(
         lines: &'a [String],
+        cfg_flags: &[bool],
         anchor: &str,
         context: &str,
     ) -> Vec<&'a str> {
@@ -499,6 +521,10 @@ mod tests {
             }
             depth += opens - closes;
             if depth == 1 {
+                // Reject cfg-gated arms: they are non-live on the target
+                if cfg_flags[index] {
+                    panic!("{context}: cfg-gated match arm would be dead on target: {line}");
+                }
                 arms.push(line.as_str());
             }
             if depth <= 0 {
@@ -540,28 +566,41 @@ mod tests {
     /// The diagnostic's exact text must survive as the emitted format
     /// string's literal content: exactly one raw line carries it (a) outside
     /// comments — a naive `//` strip must retain it — (b) inside a string
-    /// literal — an odd number of `"` precede it on that stripped line — and
+    /// literal with **exact content match** — no prefix/suffix allowed — and
     /// (c) in emit position: the line either opens with `serial_println!(`
     /// or directly follows a line that is exactly `serial_println!(`. The
     /// old raw `contains` pin accepted all of these spoof positions.
     fn require_emit_carrier(raw: &str, diagnostic: &str, context: &str) {
-        // Strip block comments while preserving string literal contents
-        // We need to find the diagnostic text inside the literal
-        let stripped: Vec<String> = raw.lines().map(strip_block_comments_keep_strings).collect();
+        // Process all lines together with state carried across lines
+        // to handle multi-line comments properly
+        let stripped = strip_block_comments_multi_line(raw);
+
         let carriers = stripped
             .iter()
             .enumerate()
             .filter(|(index, line)| {
-                // Require the literal to match exactly, not as a prefix
+                // The line must contain the diagnostic as the complete literal content
+                // (no prefix or suffix in the string)
                 line.find(diagnostic).is_some_and(|at| {
+                    // Check that there's nothing before the diagnostic
                     let before = &line[..at];
+                    // There must be exactly one odd number of quotes before (inside the string)
+                    // and no other characters except the opening quote
+                    if before.matches('"').count() % 2 != 1 {
+                        return false;
+                    }
+                    // Before the opening quote, there should be only whitespace
+                    // (the line starts with `serial_println!(` or is inside the call)
+                    let before_opening_quote = &line[..before.find('"').unwrap_or(0)];
+                    if !before_opening_quote.trim().is_empty() {
+                        return false;
+                    }
+
                     let after = &line[at + diagnostic.len()..];
-                    // Must be inside a string literal (odd count of " before)
-                    // and exact match: after should be just a closing quote and optional trailing comma/whitespace
-                    before.matches('"').count() % 2 == 1
-                        && after
-                            .trim_end_matches(|c: char| c == '"' || c == ',' || c.is_whitespace())
-                            .is_empty()
+                    // After the diagnostic, there should be just a closing quote and optional trailing comma/whitespace
+                    after
+                        .trim_end_matches(|c: char| c == '"' || c == ',' || c.is_whitespace())
+                        .is_empty()
                         && (line.trim_start().starts_with("serial_println!(")
                             || *index > 0 && stripped[index - 1].trim() == "serial_println!(")
                 })
@@ -570,29 +609,45 @@ mod tests {
         assert_eq!(
             carriers, 1,
             "{context}: the diagnostic must exist exactly once as the emitted format string's \
-             literal content, never in a comment, bare code, or a detached literal: {diagnostic:?}"
+             literal content (exact match, no prefix), never in a comment, bare code, or a detached literal: {diagnostic:?}"
         );
     }
 
     /// Strip block comments /* */ while keeping string literal contents intact.
-    /// This is used for diagnostic carrier detection which needs the literal text.
-    fn strip_block_comments_keep_strings(line: &str) -> String {
-        let bytes = line.as_bytes();
-        let mut output = String::with_capacity(line.len());
+    /// This processes the entire source as one block, carrying state across lines
+    /// to handle multi-line comments properly.
+    /// Line comments (`//`) are stripped by removing from `//` to end of line.
+    fn strip_block_comments_multi_line(source: &str) -> Vec<String> {
+        let bytes = source.as_bytes();
+        let mut lines: Vec<String> = source.lines().map(|_| String::new()).collect();
+        let mut line_index = 0;
+
         let mut index = 0;
         let mut in_block_comment = false;
         let mut in_string = false;
         let mut raw_string_hashes: Option<usize> = None;
 
         while index < bytes.len() {
+            // Handle newlines
+            if bytes[index] == b'\n' {
+                line_index += 1;
+                index += 1;
+                continue;
+            }
+
             if in_block_comment {
                 if index + 1 < bytes.len() && bytes[index] == b'*' && bytes[index + 1] == b'/' {
                     in_block_comment = false;
-                    // Replace with spaces to preserve column positions
-                    output.push_str("  ");
+                    // Pad to preserve spacing
+                    if line_index < lines.len() && !lines[line_index].is_empty() {
+                        lines[line_index].push_str("  ");
+                    }
                     index += 2;
                 } else {
-                    output.push(' ');
+                    // Fill with spaces to preserve column position
+                    if line_index < lines.len() {
+                        lines[line_index].push(' ');
+                    }
                     index += 1;
                 }
                 continue;
@@ -607,13 +662,14 @@ mod tests {
                     && index + 1 + hashes < bytes.len()
                     && bytes[index + 1 + hashes] == b'"'
                 {
-                    // End of raw string - preserve it
                     let end = index + 2 + hashes;
-                    output.push_str(&line[index..end]);
-                    raw_string_hashes = None;
                     index = end;
+                    raw_string_hashes = None;
+                    continue;
                 } else {
-                    output.push(' ');
+                    if line_index < lines.len() {
+                        lines[line_index].push(' ');
+                    }
                     index += 1;
                 }
                 continue;
@@ -621,16 +677,30 @@ mod tests {
 
             if in_string {
                 if bytes[index] == b'\\' && index + 1 < bytes.len() {
-                    output.push('\\');
-                    output.push(line.chars().nth(index + 1).unwrap_or(' '));
+                    if line_index < lines.len() {
+                        lines[line_index].push('\\');
+                        lines[line_index].push(source.chars().nth(index + 1).unwrap_or(' '));
+                    }
                     index += 2;
                 } else if bytes[index] == b'"' {
-                    output.push('"');
+                    if line_index < lines.len() {
+                        lines[line_index].push('"');
+                    }
                     in_string = false;
                     index += 1;
                 } else {
-                    // Preserve string content, don't strip to spaces
-                    output.push(line.chars().nth(index).unwrap_or(' '));
+                    if line_index < lines.len() {
+                        lines[line_index].push(source.chars().nth(index).unwrap_or(' '));
+                    }
+                    index += 1;
+                }
+                continue;
+            }
+
+            // Check for line comment - strip to end of line
+            if index + 1 < bytes.len() && bytes[index] == b'/' && bytes[index + 1] == b'/' {
+                // Skip to end of line without adding anything
+                while index < bytes.len() && bytes[index] != b'\n' {
                     index += 1;
                 }
                 continue;
@@ -639,14 +709,18 @@ mod tests {
             // Check for block comment start
             if index + 1 < bytes.len() && bytes[index] == b'/' && bytes[index + 1] == b'*' {
                 in_block_comment = true;
-                output.push_str("  ");
+                if line_index < lines.len() {
+                    lines[line_index].push_str("  ");
+                }
                 index += 2;
                 continue;
             }
 
             // Check for string start
             if bytes[index] == b'"' {
-                output.push('"');
+                if line_index < lines.len() {
+                    lines[line_index].push('"');
+                }
                 in_string = true;
                 index += 1;
                 continue;
@@ -662,16 +736,22 @@ mod tests {
                 }
                 if cursor < bytes.len() && bytes[cursor] == b'"' {
                     raw_string_hashes = Some(hashes);
-                    output.push_str(&line[index..cursor]);
+                    // Preserve raw string marker but not the content for matching
+                    if line_index < lines.len() {
+                        lines[line_index].push_str(&source[index..cursor]);
+                    }
                     index = cursor;
                     continue;
                 }
             }
 
-            output.push(line.chars().nth(index).unwrap_or(' '));
+            if line_index < lines.len() {
+                lines[line_index].push(source.chars().nth(index).unwrap_or(' '));
+            }
             index += 1;
         }
-        output
+
+        lines
     }
 
     /// The full emit shape on the sanitized body: the `serial_println!(` call,
@@ -714,7 +794,7 @@ mod tests {
     // --- below run the same code the real pins run) -----------------------------
 
     fn check_dropped_accessor(gfx_event: &str) {
-        let lines = sanitize(gfx_event);
+        let (lines, _) = sanitize(gfx_event);
         let accessor = block_after(
             &lines,
             "pub(in crate::userland) fn dropped(&self) -> u32",
@@ -730,7 +810,7 @@ mod tests {
     /// The queue-overflow refusal counter must increment before `push`
     /// refuses, or the caller's once-per-boot diagnostic reads a stale count.
     fn check_queue_refusal_increments_before_refusing(input: &str) {
-        let lines = sanitize(input);
+        let (lines, _) = sanitize(input);
         let push = block_after(
             &lines,
             "pub fn push(&mut self, event: Event) -> bool",
@@ -762,7 +842,7 @@ mod tests {
     /// once-per-boot diagnostic reads the total: increment → latch check →
     /// latch set → `state.dropped()`.
     fn check_drop_non_ascii_sequence(gfx_event: &str) {
-        let lines = sanitize(gfx_event);
+        let (lines, _) = sanitize(gfx_event);
         let body = block_after(&lines, "fn drop_non_ascii", "gfx_event::drop_non_ascii");
         let increment = require_statement(
             &body,
@@ -803,7 +883,7 @@ mod tests {
     /// conditions — the push refusal and the latch — and must latch before it
     /// prints.
     fn check_push_event_sequence(gfx_event: &str) {
-        let lines = sanitize(gfx_event);
+        let (lines, _) = sanitize(gfx_event);
         let body = block_after(&lines, "fn push_event", "gfx_event::push_event");
         let overflow_check = require_statement(
             &body,
@@ -838,7 +918,7 @@ mod tests {
     /// owner-guarded region: a foreign release must not even read, let alone
     /// reset, the owner's state.
     fn check_release_pid_guard(gfx_event: &str) {
-        let lines = sanitize(gfx_event);
+        let (lines, _) = sanitize(gfx_event);
         let release = block_after(
             &lines,
             "pub(in crate::userland) fn release_pid(pid: u32)",
@@ -906,7 +986,7 @@ mod tests {
     /// double drain — and the service handoff must happen only inside the
     /// successful-CAS guard, after it.
     fn check_console_release_cas(console: &str) {
-        let lines = sanitize(console);
+        let (lines, _) = sanitize(console);
         let release = block_after(
             &lines,
             "pub fn release_pid(pid: u32)",
@@ -946,7 +1026,7 @@ mod tests {
     }
 
     fn check_key_vocabulary(console: &str, gfx_event: &str, userland: &[(PathBuf, String)]) {
-        let console_lines = sanitize(console);
+        let (console_lines, console_cfg) = sanitize(console);
         require_statement(
             &console_lines,
             "pub(in crate::userland) fn encode_key(key: crate::keyboard::Key) -> Option<u32> {",
@@ -954,8 +1034,13 @@ mod tests {
         );
 
         // Get the match arms at depth 1 (direct children of match key { })
-        let encoder_arms =
-            match_arms_at_depth_one(&console_lines, "match key {", "console::encode_key");
+        // The match must be the one in encode_key, identified by its brace position within the function.
+        let encoder_arms = match_arms_at_depth_one(
+            &console_lines,
+            &console_cfg,
+            "match key {",
+            "console::encode_key",
+        );
         for required in [
             "Key::Char(c) if c.is_ascii() => c as u8 as i64,",
             "Key::Char(_) => return None,",
@@ -999,7 +1084,7 @@ mod tests {
             "console::sys_key_read must preserve the non-ASCII None -> 0 behaviour",
         );
 
-        let gfx_lines = sanitize(gfx_event);
+        let (gfx_lines, _) = sanitize(gfx_event);
         assert_eq!(
             bounded_count(&gfx_lines, "console::encode_key("),
             2,
@@ -1013,7 +1098,7 @@ mod tests {
         let mut encoder_definitions = 0usize;
         let mut mapping_tables = Vec::new();
         for (path, source) in userland {
-            let lines = sanitize(source);
+            let (lines, _) = sanitize(source);
             encoder_definitions += bounded_count(&lines, "fn encode_key(");
             let table_markers = [
                 "Key::Enter => 0x0D,",
@@ -1046,8 +1131,8 @@ mod tests {
     }
 
     fn check_owner_teardown(gfx_event: &str, console: &str) {
-        let gfx_lines = sanitize(gfx_event);
-        let console_lines = sanitize(console);
+        let (gfx_lines, _) = sanitize(gfx_event);
+        let (console_lines, _) = sanitize(console);
 
         let new_state = block_after(&gfx_lines, "const fn new()", "EventState::new");
         require_statement(
@@ -1164,7 +1249,7 @@ mod tests {
             r##"const RAW: &str = r#"state.owner_pid = None;"#;"##,
             r#"const QUOTE: char = '"';"#,
         ] {
-            let lines = sanitize(source);
+            let (lines, _) = sanitize(source);
             assert!(
                 !lines.iter().any(|line| line.contains("owner_pid")),
                 "non-code text must not reach the projection: {source:?} -> {lines:?}"
@@ -1195,7 +1280,7 @@ mod tests {
 
     #[test]
     fn projection_needles_cannot_match_across_physical_lines() {
-        let lines = sanitize("Key::Enter =>\n0x0D,");
+        let (lines, _) = sanitize("Key::Enter =>\n0x0D,");
         assert_eq!(lines, ["Key::Enter =>", "0x0D,"]);
         assert!(
             lines
@@ -1219,7 +1304,7 @@ mod tests {
                 );
             }
         "#;
-        let lines = sanitize(source);
+        let (lines, _) = sanitize(source);
         let body = block_after(&lines, "fn emit", "control");
         assert_eq!(
             body.len(),
@@ -1246,7 +1331,7 @@ mod tests {
                 Some(code as u32)
             }
         "#;
-        let lines = sanitize(spoofed);
+        let (lines, _) = sanitize(spoofed);
         let encoder = block_after(&lines, "pub(in crate::userland) fn encode_key", "control");
         require_statement(
             &encoder,
@@ -1269,7 +1354,7 @@ mod tests {
                 Some(code as u32)
             }
         "#;
-        let lines = sanitize(split);
+        let (lines, _) = sanitize(split);
         let encoder = block_after(&lines, "pub(in crate::userland) fn encode_key", "control");
         require_statement(
             &encoder,
@@ -1292,7 +1377,7 @@ mod tests {
                 }
             }
         "#;
-        let lines = sanitize(spoofed);
+        let (lines, _) = sanitize(spoofed);
         let new_state = block_after(&lines, "const fn new()", "control");
         require_statement(
             &new_state,
@@ -1389,5 +1474,29 @@ mod tests {
             }
         "#;
         check_console_release_cas(unguarded);
+    }
+
+    /// A console release_pid that accesses teardown state outside the guard
+    /// must be rejected. Any mutable EventState field written outside the guard
+    /// would allow a foreign release to clobber state.
+    #[test]
+    #[should_panic(expected = "must only be touched inside the owner guard")]
+    fn negative_control_state_field_accessed_outside_guard_is_rejected() {
+        let unguarded = r#"
+            pub(in crate::userland) fn release_pid(pid: u32) {
+                if state.owner_pid == Some(pid) {
+                    for _ in 0..EVENT_QUEUE_CAP {
+                        if state.queue.pop().is_none() {
+                            break;
+                        }
+                    }
+                    state.previous_buttons = 0;
+                    state.owner_pid = None;
+                }
+                // BUG: teardown state accessed outside guard
+                state.owner_pid = None;
+            }
+        "#;
+        check_release_pid_guard(unguarded);
     }
 }
