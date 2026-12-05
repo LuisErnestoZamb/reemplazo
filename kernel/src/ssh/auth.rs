@@ -571,6 +571,35 @@ impl Channel {
         }
     }
 
+    /// RFC4254 §5.3 half-close: tell the peer that no more data will
+    /// arrive **on our side** of the channel. This is not optional
+    /// politeness — the canonical git-over-SSH client (OpenSSH's `ssh`,
+    /// when its local stdin hits EOF) sends it, and `git-receive-pack`
+    /// behind a gateway that drains its stdin pipe takes the end of the
+    /// input as the signal that the command section and pack are
+    /// complete, which is when it finalizes and writes report-status.
+    /// A client that keeps its half open can watch the remote close
+    /// stdout with no report at all (`smoke-git-real` run #4:
+    /// "the remote closed stdout before report-status").
+    ///
+    /// The message names the *recipient* — the server's channel id
+    /// (`peer`) — exactly like `CHANNEL_DATA` and the `CHANNEL_CLOSE`
+    /// answer below.
+    pub(crate) fn send_eof(
+        &mut self,
+        stack: &mut Stack,
+        wire: &mut AuthWire<'_, '_>,
+    ) -> Result<(), &'static str> {
+        let mut buf = [0u8; 16];
+        let Some(n) =
+            ssh_wire::channel_number_payload(ssh_wire::SSH_MSG_CHANNEL_EOF, self.peer, &mut buf)
+        else {
+            return Err("CHANNEL_EOF does not fit the buffer");
+        };
+        wire.send(stack, &buf[..n]);
+        Ok(())
+    }
+
     /// RFC4254 §5.1/§5.2 close handshake: answer the peer's
     /// `CHANNEL_CLOSE` with ours. The last `exit-status` (if any) is
     /// in [`Channel::exit_status`] for the caller to check.
