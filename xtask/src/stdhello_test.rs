@@ -23,6 +23,27 @@
 //! disks and no payloads**: it boots the ISO alone. Every exit path
 //! kills the VM (and removes the container), and every run's serial log
 //! is written under `target/stdhello-test/`.
+//!
+//! ## One scanner, two artifacts
+//!
+//! The scanner below ([`scan_isa`] and everything under it) is the
+//! repository's **single ISA implementation**: it gates the ALLOC_P0
+//! ELF above and — through [`kernel_isa_scan`], wired into
+//! `cargo xtask check` immediately after `build_kernel` — the
+//! **cross-built kernel ELF**, the code that actually runs on the
+//! Merom, where one SSE4/AVX instruction is a SIGILL. Its policy is the
+//! one `user/stdpal/scan_isa.py` fixed in D3b: `tzcnt`/`lzcnt` (the
+//! disassembler names for the x86-64-v1-legal `rep bsf`/`rep bsr`
+//! encodings, `F3 0F BC`/`F3 0F BD`) are accepted **only** when the
+//! mandatory cfg gate ([`target_cfg_gate`]) proves the toolchain
+//! enabled no post-v1 feature; without that proof they are plain
+//! [`FORBIDDEN_OTHER`] entries. The Python scanner stays in place as
+//! the `std` build's gate, and the Rust↔Python parity of the shared
+//! policy (forbidden set, alias set, cfg allowlist) is machine-checked
+//! by `user/stdpal/tests/test_scan_isa.py`. The gate pins **no
+//! mnemonic count**: the disassembler decides the vocabulary (macOS
+//! `objdump` prints AT&T suffixes, `llvm-objdump --x86-asm-syntax=intel`
+//! does not), so only the classification is asserted, never a count.
 
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
@@ -216,6 +237,28 @@ const FORBIDDEN_OTHER: &[&str] = &[
     "xsaves",
 ];
 
+/// The disassembler-visible names for the x86-64-v1-legal `F3 0F BC` /
+/// `F3 0F BD` encodings: `BSF`/`BSR` with a redundant REP prefix, which
+/// LLVM emits for `trailing_zeros`/`leading_zeros` when BMI1/LZCNT are
+/// absent, and which the Merom executes as `BSF`/`BSR`. A scan may
+/// accept these two mnemonics **only** when the mandatory cfg gate
+/// ([`parse_target_cfg`]) proved every post-v1 target feature absent —
+/// otherwise they are plain [`FORBIDDEN_OTHER`] entries and the scan
+/// refuses. Mirrors `REP_BSF_BSR_ALIASES` in `user/stdpal/scan_isa.py`;
+/// the two sets are pinned equal (and pinned to stay inside
+/// `FORBIDDEN_OTHER` on both sides, the fail-closed direction) by
+/// `user/stdpal/tests/test_scan_isa.py`.
+const REP_BSF_BSR_ALIASES: &[&str] = &["lzcnt", "tzcnt"];
+
+/// The only `target_feature` values a scanned artifact's toolchain may
+/// enable: x86-64-v1 plus the ISA bits every x86-64 CPU carries. This
+/// is an allowlist, not a denylist, so a newly introduced post-v1
+/// feature name fails closed instead of waiting for the forbidden list
+/// to catch up. Mirrors `BASELINE_TARGET_FEATURES` in
+/// `user/stdpal/scan_isa.py`; the two sets are pinned equal by
+/// `user/stdpal/tests/test_scan_isa.py`.
+const BASELINE_TARGET_FEATURES: &[&str] = &["fxsr", "mmx", "sse", "sse2", "x87"];
+
 /// Instruction prefixes `objdump` prints in the mnemonic column. The
 /// instruction itself follows them. The segment-override prefixes are
 /// included because LLVM prints `data16 cs nopw …` as one line: without
@@ -234,7 +277,7 @@ pub(crate) fn stdhello_test(root: &Path) -> bool {
         return false;
     }
     let elf = build::stdhello_elf_path(root);
-    match scan_isa(&elf) {
+    match scan_isa(root, &elf) {
         Ok(report) => println!("stdhello-test: {report}"),
         Err(e) => {
             eprintln!("stdhello-test: ISA scan failed for {}: {e}", elf.display());
@@ -285,6 +328,46 @@ pub(crate) fn stdhello_test(root: &Path) -> bool {
          the unchanged smoke still passes"
     );
     true
+}
+
+/// The kernel ISA gate: scan the **cross-built kernel ELF** — the code
+/// that actually runs on the Merom — under the same policy as the
+/// ring-3 scans. Wired into `cargo xtask check` immediately after
+/// `build_kernel`, so the gate always scans the artifact the build just
+/// produced, never a host build (the kernel is `x86_64-unknown-none`
+/// only). Fail closed: a missing ELF, an unreadable cfg, or one
+/// forbidden instruction fails the check.
+///
+/// This closes the last hole in the ISA story: before this gate the
+/// kernel was the one artifact no scanner ever looked at, even though
+/// the operator's measurement proved it clean under the Python
+/// scanner's policy (367550 instructions, 143 x86-64-v1-legal
+/// `rep bsf` aliases, zero post-v1 mnemonics, cfg = `fxsr` only).
+pub(crate) fn kernel_isa_scan(root: &Path) -> bool {
+    // The exact path build.rs and production.rs copy into the ISOs; the
+    // wiring test below pins this literal so the scan cannot silently
+    // start reading some other artifact.
+    let elf = root.join("target/x86_64-unknown-none/release/kernel");
+    if !elf.is_file() {
+        eprintln!(
+            "xtask check: kernel ISA scan FAILED — no kernel ELF at {} (build_kernel must run first)",
+            elf.display()
+        );
+        return false;
+    }
+    match scan_isa(root, &elf) {
+        Ok(report) => {
+            println!("xtask check: kernel ISA scan — {report}");
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "xtask check: kernel ISA scan FAILED for {}: {e}",
+                elf.display()
+            );
+            false
+        }
+    }
 }
 
 /// One boot of the dedicated ISO: require the marker chain, keep the
@@ -424,52 +507,221 @@ fn invocation(
     Ok(("docker".into(), args, Some(container.to_string())))
 }
 
-/// Disassemble `elf` and refuse any instruction above the x86-64-v1
-/// baseline.
+/// The mandatory cfg gate, parsed from `rustc --print cfg` for the
+/// exact target + CPU flags both scanned artifacts are built with
+/// (`.cargo/config.toml` and [`super::build::RING3_RUSTFLAGS`] pin
+/// `x86_64-unknown-none` + `target-cpu=x86-64`).
 ///
-/// This is the machine-checked proof that the lane's build flags
+/// A `CfgGate` value can only be produced by [`parse_target_cfg`],
+/// which fails closed unless every feature is inside
+/// [`BASELINE_TARGET_FEATURES`]. The alias allowance derived from it is
+/// therefore sound by construction: a scan cannot accept `tzcnt`/
+/// `lzcnt` without having read a passing cfg, because
+/// [`scan_disassembly`] refuses to classify anything without one.
+struct CfgGate {
+    /// Feature name → first cfg line it appeared on (deduplicated, the
+    /// same shape `read_target_cfg` in `user/stdpal/scan_isa.py` keeps).
+    features: BTreeMap<String, usize>,
+}
+
+impl CfgGate {
+    /// The alias allowance the policy grants **only** on a passed gate.
+    /// A `CfgGate` exists solely because [`parse_target_cfg`] checked
+    /// the allowlist, so `true` here is justified by the type, not by
+    /// an unverified assumption.
+    fn aliases_allowed(&self) -> bool {
+        true
+    }
+}
+
+/// Run `rustc --print cfg` for the exact target the scanned artifacts
+/// are built with and apply the mandatory allowlist gate.
+///
+/// The repo pins the toolchain (`rust-toolchain.toml`, resolved through
+/// the rustup shim because the command runs with the repository as its
+/// working directory). Fail closed: a rustc failure, empty output, a
+/// missing `target_arch="x86_64"`, no `target_feature` entries, a
+/// malformed `target_feature` line, or any feature outside
+/// [`BASELINE_TARGET_FEATURES`] is an error — the scan refuses rather
+/// than trusting an alias it could not verify.
+fn target_cfg_gate(root: &Path) -> Result<CfgGate, String> {
+    let output = Command::new("rustc")
+        .args([
+            "--print",
+            "cfg",
+            "--target",
+            "x86_64-unknown-none",
+            "-C",
+            "target-cpu=x86-64",
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run rustc --print cfg: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "rustc --print cfg failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|e| format!("rustc --print cfg produced non-UTF-8 output: {e}"))?;
+    parse_target_cfg(&text)
+}
+
+/// Parse and gate one `rustc --print cfg` output.
+///
+/// Only lines of the exact shape `target_feature="<name>"` (lowercase
+/// letters, digits, `_`, `.`, `-`; the same grammar the Python
+/// scanner's `TARGET_FEATURE` regex enforces) are accepted; any other
+/// line that mentions `target_feature` is malformed and refuses the
+/// scan. Every feature must be inside [`BASELINE_TARGET_FEATURES`].
+fn parse_target_cfg(text: &str) -> Result<CfgGate, String> {
+    let mut features: BTreeMap<String, usize> = BTreeMap::new();
+    let mut saw_x86_64 = false;
+    for (offset, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line == "target_arch=\"x86_64\"" {
+            saw_x86_64 = true;
+        }
+        if let Some(name) = line
+            .strip_prefix("target_feature=\"")
+            .and_then(|rest| rest.strip_suffix('"'))
+        {
+            if name.is_empty()
+                || !name.chars().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')
+                })
+            {
+                return Err(format!(
+                    "malformed target_feature at cfg line {}",
+                    offset + 1
+                ));
+            }
+            features.entry(name.to_string()).or_insert(offset + 1);
+        } else if line.contains("target_feature") {
+            return Err(format!(
+                "malformed target_feature at cfg line {}",
+                offset + 1
+            ));
+        }
+    }
+    if !saw_x86_64 {
+        return Err(
+            "missing target_arch=\"x86_64\" (not this target's rustc --print cfg output)".into(),
+        );
+    }
+    if features.is_empty() {
+        return Err(
+            "no target_feature entries (not this target's rustc --print cfg output)".into(),
+        );
+    }
+    let forbidden: Vec<String> = features
+        .keys()
+        .filter(|name| !BASELINE_TARGET_FEATURES.contains(&name.as_str()))
+        .cloned()
+        .collect();
+    if let Some(first) = forbidden.first() {
+        return Err(format!(
+            "FORBIDDEN target_feature: {} (cfg line={}; allowlist: {})",
+            forbidden.join(", "),
+            features[first],
+            BASELINE_TARGET_FEATURES.join(", ")
+        ));
+    }
+    Ok(CfgGate { features })
+}
+
+/// What one disassembly scan collected: per-mnemonic counts and how
+/// many instructions were `rep bsf`/`rep bsr` alias spellings
+/// (`tzcnt`/`lzcnt` in either disassembler's vocabulary). The first
+/// appearance line of a mnemonic is only needed for a FORBIDDEN
+/// report, so it never leaves [`scan_disassembly`]'s error.
+struct Scan {
+    counts: BTreeMap<String, usize>,
+    aliases: usize,
+}
+
+/// Disassemble `elf` under the mandatory cfg gate and refuse any
+/// instruction above the x86-64-v1 baseline.
+///
+/// This is the machine-checked proof that a build's flags
 /// (`-C target-cpu=x86-64`) really reached the object code: the Merom
-/// target tops out at SSSE3 and the baseline is x86-64-v1, so one SSE4 or
-/// AVX instruction would be a SIGILL on the real MacBook.
-fn scan_isa(elf: &Path) -> Result<String, String> {
+/// target tops out at SSSE3 and the baseline is x86-64-v1, so one SSE4
+/// or AVX instruction would be a SIGILL on the real MacBook.
+///
+/// The gate runs **before** the artifact is read (fail closed): the
+/// `rep bsf`/`rep bsr` alias allowance below exists only because
+/// [`target_cfg_gate`] proved the toolchain enabled no post-v1 feature.
+fn scan_isa(root: &Path, elf: &Path) -> Result<String, String> {
+    let gate = target_cfg_gate(root)?;
     let disassembly = disassemble(elf)?;
+    let scan = scan_disassembly(&disassembly, &gate)?;
+    Ok(format!(
+        "ISA_SCAN_OK instructions={} unique_mnemonics={} sse3_ssse3=0 sse4_popcnt=0 \
+         avx_avx512=0 forbidden_other=0 rep_bsf_bsr_aliases={} \
+         forbidden_target_features=0 cfg_target_features={} ({})",
+        scan.counts.values().sum::<usize>(),
+        scan.counts.len(),
+        scan.aliases,
+        gate.features.len(),
+        elf.display()
+    ))
+}
+
+/// Classify one disassembly under a passed cfg gate.
+///
+/// The gate parameter is not decoration: [`forbidden_category`] may
+/// allow `tzcnt`/`lzcnt` only because `gate` proves the toolchain
+/// enabled no post-v1 feature. There is deliberately no gate-less
+/// variant of this function — a scan that accepted the alias without
+/// reading a cfg would be unsound, so the type system forbids building
+/// one. The FORBIDDEN detail lines are carried in the error so every
+/// caller reports them with its own prefix.
+fn scan_disassembly(disassembly: &str, gate: &CfgGate) -> Result<Scan, String> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut first_line: BTreeMap<String, usize> = BTreeMap::new();
+    let mut aliases = 0usize;
     for (number, line) in disassembly.lines().enumerate() {
         let Some(mnemonic) = instruction_mnemonic(line) else {
             continue;
         };
         *counts.entry(mnemonic.clone()).or_insert(0) += 1;
-        first_line.entry(mnemonic).or_insert(number + 1);
+        first_line.entry(mnemonic.clone()).or_insert(number + 1);
+        if mnemonic_candidates(&mnemonic)
+            .iter()
+            .any(|candidate| REP_BSF_BSR_ALIASES.contains(candidate))
+        {
+            aliases += 1;
+        }
     }
     if counts.is_empty() {
         return Err("the disassembly carries no instruction".into());
     }
+    let aliases_allowed = gate.aliases_allowed();
     let mut forbidden: Vec<(String, &'static str)> = Vec::new();
     for mnemonic in counts.keys() {
-        if let Some(category) = forbidden_category(mnemonic) {
+        if let Some(category) = forbidden_category(mnemonic, aliases_allowed) {
             forbidden.push((mnemonic.clone(), category));
         }
     }
     if !forbidden.is_empty() {
-        for (mnemonic, category) in &forbidden {
-            eprintln!(
-                "stdhello-test: FORBIDDEN {category}: {mnemonic} (count={}, first disassembly line={})",
-                counts.get(mnemonic).copied().unwrap_or(0),
-                first_line.get(mnemonic).copied().unwrap_or(0),
-            );
-        }
+        let details = forbidden
+            .iter()
+            .map(|(mnemonic, category)| {
+                format!(
+                    "FORBIDDEN {category}: {mnemonic} (count={}, first disassembly line={})",
+                    counts.get(mnemonic).copied().unwrap_or(0),
+                    first_line.get(mnemonic).copied().unwrap_or(0),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         return Err(format!(
-            "{} instruction(s) above the x86-64-v1 baseline",
+            "{} instruction(s) above the x86-64-v1 baseline\n{details}",
             forbidden.len()
         ));
     }
-    Ok(format!(
-        "ISA_SCAN_OK instructions={} unique_mnemonics={} sse3_ssse3=0 sse4_popcnt=0 avx_avx512=0 ({})",
-        counts.values().sum::<usize>(),
-        counts.len(),
-        elf.display()
-    ))
+    Ok(Scan { counts, aliases })
 }
 
 /// Run `objdump -d` over the ELF. `--no-show-raw-insn` keeps the output
@@ -533,13 +785,10 @@ fn instruction_mnemonic(line: &str) -> Option<String> {
     Some(token.to_ascii_lowercase())
 }
 
-/// The category a mnemonic belongs to when it is above the baseline, or
-/// `None` when it is allowed.
-///
-/// The operand-size suffix `objdump` prints (`movl`, `popcntl`) is
-/// stripped before the lookup, so the forbidden names are matched in
-/// their canonical form.
-fn forbidden_category(mnemonic: &str) -> Option<&'static str> {
+/// The canonical candidates for one `objdump` mnemonic: itself plus the
+/// operand-size-stripped forms (`tzcntl` -> `tzcnt`), mirroring
+/// `mnemonic_candidates` in `user/stdpal/scan_isa.py`.
+fn mnemonic_candidates(mnemonic: &str) -> Vec<&str> {
     let mut candidates = vec![mnemonic];
     if mnemonic.len() > 2 {
         for suffix in ['l', 'w', 'q', 'b'] {
@@ -548,6 +797,25 @@ fn forbidden_category(mnemonic: &str) -> Option<&'static str> {
             }
         }
     }
+    candidates
+}
+
+/// The category a mnemonic belongs to when it is above the baseline, or
+/// `None` when it is allowed.
+///
+/// The operand-size suffix `objdump` prints (`movl`, `popcntl`) is
+/// stripped before the lookup, so the forbidden names are matched in
+/// their canonical form.
+///
+/// `aliases_allowed` is the alias rule: `tzcnt`/`lzcnt` are refused as
+/// [`FORBIDDEN_OTHER`] unless the caller proved — through [`CfgGate`],
+/// which only [`parse_target_cfg`] can produce — that the mandatory cfg
+/// gate passed. This mirrors the ordering `forbidden_category` in
+/// `user/stdpal/scan_isa.py` applies: the aliases short-circuit only
+/// after the SSE/AVX checks, and only ever against a gate-verified
+/// build.
+fn forbidden_category(mnemonic: &str, aliases_allowed: bool) -> Option<&'static str> {
+    let candidates = mnemonic_candidates(mnemonic);
     for candidate in &candidates {
         // AVX/AVX-512: every VEX/EVEX-encoded instruction carries a `v`
         // prefix. `verr`/`verw` are the only x86-64-v1 mnemonics that
@@ -565,9 +833,12 @@ fn forbidden_category(mnemonic: &str) -> Option<&'static str> {
         if FORBIDDEN_SSE3_SSSE3.contains(candidate) {
             return Some("SSE3/SSSE3");
         }
-        if FORBIDDEN_OTHER.contains(candidate) {
-            return Some("BMI/other");
-        }
+    }
+    if aliases_allowed && candidates.iter().any(|c| REP_BSF_BSR_ALIASES.contains(c)) {
+        return None;
+    }
+    if candidates.iter().any(|c| FORBIDDEN_OTHER.contains(c)) {
+        return Some("BMI/other");
     }
     None
 }
@@ -635,15 +906,13 @@ mod tests {
             "pshufb",
             "andn",
             "mulx",
-            "lzcnt",
-            "tzcnt",
             "movbe",
             "rdrand",
             "aesenc",
             "pclmulqdq",
         ] {
             assert!(
-                forbidden_category(mnemonic).is_some(),
+                forbidden_category(mnemonic, false).is_some(),
                 "{mnemonic} must be refused"
             );
         }
@@ -651,9 +920,183 @@ mod tests {
             "mov", "movq", "movl", "add", "call", "int", "cld", "pause", "pshufd",
         ] {
             assert!(
-                forbidden_category(mnemonic).is_none(),
+                forbidden_category(mnemonic, false).is_none(),
                 "{mnemonic} must be allowed"
             );
         }
+    }
+
+    #[test]
+    fn alias_policy_needs_the_cfg_gate() {
+        // `tzcnt`/`lzcnt` (and their operand-size spellings) are refused
+        // without a passed cfg gate and allowed only under one — the
+        // same polarity `forbidden_category` in scan_isa.py implements.
+        for mnemonic in ["tzcnt", "tzcntl", "tzcntq", "lzcnt", "lzcntw"] {
+            assert_eq!(
+                forbidden_category(mnemonic, false),
+                Some("BMI/other"),
+                "{mnemonic} must be refused without a passed cfg gate"
+            );
+            assert_eq!(
+                forbidden_category(mnemonic, true),
+                None,
+                "{mnemonic} must be allowed under a passed cfg gate"
+            );
+        }
+        // A passed gate changes nothing for genuinely post-v1 mnemonics.
+        assert_eq!(forbidden_category("popcnt", true), Some("SSE4/POPCNT"));
+        assert_eq!(forbidden_category("popcntl", true), Some("SSE4/POPCNT"));
+        assert_eq!(forbidden_category("andn", true), Some("BMI/other"));
+        assert_eq!(forbidden_category("mulx", true), Some("BMI/other"));
+    }
+
+    #[test]
+    fn cfg_gate_fails_closed() {
+        let ok = parse_target_cfg(
+            "target_arch=\"x86_64\"\ntarget_os=\"none\"\ntarget_feature=\"fxsr\"\n",
+        )
+        .expect("a baseline cfg must pass");
+        assert_eq!(ok.features.len(), 1);
+        let refused: [(&str, &str); 8] = [
+            ("", "target_arch"),
+            (
+                "target_arch=\"aarch64\"\ntarget_feature=\"fxsr\"\n",
+                "target_arch",
+            ),
+            ("target_arch=\"x86_64\"\n", "no target_feature"),
+            (
+                "target_arch=\"x86_64\"\ntarget_feature=\"fxsr\" trailing\n",
+                "malformed",
+            ),
+            (
+                "target_arch=\"x86_64\"\ntarget_feature = \"fxsr\"\n",
+                "malformed",
+            ),
+            (
+                "target_arch=\"x86_64\"\ntarget_feature=\"SSE2\"\n",
+                "malformed",
+            ),
+            ("target_arch=\"x86_64\"\ntarget_feature=\"\"\n", "malformed"),
+            (
+                "target_arch=\"x86_64\"\ntarget_feature=\"bmi1\"\n",
+                "FORBIDDEN target_feature: bmi1",
+            ),
+        ];
+        for (text, needle) in refused {
+            let error = parse_target_cfg(text)
+                .err()
+                .unwrap_or_else(|| panic!("the cfg {text:?} must be refused"));
+            assert!(error.contains(needle), "cfg {text:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn scan_refuses_poisoned_objects_even_with_a_passed_gate() {
+        let gate = parse_target_cfg("target_arch=\"x86_64\"\ntarget_feature=\"fxsr\"\n")
+            .expect("baseline");
+        let error = scan_disassembly("1000: 0f b8 c1 popcntl eax, ecx\n", &gate)
+            .err()
+            .expect("popcntl must be refused");
+        assert!(error.contains("FORBIDDEN SSE4/POPCNT: popcntl"), "{error}");
+        assert!(error.contains("above the x86-64-v1 baseline"), "{error}");
+        // The alias passes under the same gate and is counted.
+        let scan = scan_disassembly("1000: f3 44 0f bc c7 tzcntl edi, r8d\n", &gate)
+            .expect("the rep-bsf alias is x86-64-v1-legal under a passed gate");
+        assert_eq!(scan.counts.get("tzcntl"), Some(&1));
+        assert_eq!(scan.aliases, 1);
+        // An empty disassembly still refuses.
+        assert!(scan_disassembly("Disassembly of section .text:\n", &gate).is_err());
+    }
+
+    /// Position of `needle` in `haystack`, or a panic naming `context`.
+    fn position(haystack: &str, needle: &str, context: &str) -> usize {
+        haystack
+            .find(needle)
+            .unwrap_or_else(|| panic!("{context}: missing {needle:?}"))
+    }
+
+    /// The body of the first brace-delimited block after `anchor`. No
+    /// source line numbers are significant (the same helper shape the
+    /// surface-release pins use).
+    fn block_after<'a>(source: &'a str, anchor: &str, context: &str) -> &'a str {
+        let anchor_at = position(source, anchor, context);
+        let after_anchor = &source[anchor_at + anchor.len()..];
+        let open = position(after_anchor, "{", context);
+        let body = &after_anchor[open + 1..];
+        let mut depth = 1usize;
+        for (offset, character) in body.char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &body[..offset];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("{context}: unclosed block after {anchor:?}")
+    }
+
+    /// The gate must be **wired**, not merely implemented: `check` must
+    /// call the kernel scan after `build_kernel` (so it always scans the
+    /// cross-built artifact), the scan must read the exact kernel path,
+    /// and `scan_isa` must run the mandatory cfg gate before classifying
+    /// anything. Removing the wiring, deleting the kernel scan, or
+    /// dropping the gate from `scan_isa` must turn this test — and
+    /// therefore `cargo xtask check` — red.
+    #[test]
+    fn kernel_isa_scan_is_wired_into_check() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let build_rs = std::fs::read_to_string(manifest_dir.join("src/build.rs"))
+            .expect("cannot read xtask/src/build.rs");
+        let check_body = block_after(
+            &build_rs,
+            "pub(crate) fn check(root: &Path) -> bool",
+            "check()",
+        );
+        let kernel_build = position(check_body, "build_kernel(root)", "check()");
+        let kernel_scan = position(
+            check_body,
+            "stdhello_test::kernel_isa_scan(root)",
+            "check()",
+        );
+        assert!(
+            kernel_scan > kernel_build,
+            "the kernel ISA scan must run after build_kernel, on the cross-built artifact"
+        );
+
+        let scanner_rs = std::fs::read_to_string(manifest_dir.join("src/stdhello_test.rs"))
+            .expect("cannot read xtask/src/stdhello_test.rs");
+        let kernel_scan_body = block_after(
+            &scanner_rs,
+            "pub(crate) fn kernel_isa_scan(root: &Path) -> bool",
+            "kernel_isa_scan()",
+        );
+        position(
+            kernel_scan_body,
+            "target/x86_64-unknown-none/release/kernel",
+            "kernel_isa_scan()",
+        );
+        position(
+            kernel_scan_body,
+            "scan_isa(root, &elf)",
+            "kernel_isa_scan()",
+        );
+        // The mandatory cfg gate: `scan_isa` must read it before it
+        // classifies anything, and the gate result must flow into the
+        // disassembly classification.
+        let scan_isa_body = block_after(
+            &scanner_rs,
+            "fn scan_isa(root: &Path, elf: &Path)",
+            "scan_isa()",
+        );
+        position(scan_isa_body, "target_cfg_gate(root)", "scan_isa()");
+        position(
+            scan_isa_body,
+            "scan_disassembly(&disassembly, &gate)",
+            "scan_isa()",
+        );
     }
 }
