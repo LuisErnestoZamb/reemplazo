@@ -383,6 +383,23 @@ pub(crate) fn boot_proof() {
             // masked on the boot path.
             serial_println!("USER_RUN_OK pid={pid} entry={entry:#x}");
             crate::logdisk::log(0xA6, b"PCB spawned");
+            // Transfer console ownership from PID0 (kernel) to the spawned UI process.
+            // The kernel shell owns the console by default but never exits; without
+            // this transfer, the user process's first console_dims() would fail with
+            // EPERM. The transfer is fail-closed: we only transfer if OWNER is NO_OWNER
+            // or PID0, never from another live process.
+            let current_owner = crate::userland::console::owner();
+            match current_owner {
+                Some(0) | None => {
+                    crate::userland::console::set_owner(pid);
+                }
+                Some(_) => {
+                    // Another process owns the console - this would be a logic error
+                    // in the boot sequence, but we fail closed rather than steal.
+                    serial_println!("FATAL: console already owned by another process");
+                    crate::halt();
+                }
+            }
             let frame = match crate::userland::sched::first_frame(pid) {
                 Some(f) => f,
                 None => {
