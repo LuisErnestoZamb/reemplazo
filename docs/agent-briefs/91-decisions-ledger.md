@@ -117,8 +117,9 @@ filesystem journaling.
 ## D-39 — the OpenCode Go DeepSeek route (operator, 2026-12-04)
 
 **Decision.** When necessary, the fleet may use **`opencode-go/deepseek-v4.1-flash`**
-(in 0.15 / out 0.6 $/M, catalog-verified active) as the paid twin of the free
-route that D-36 admitted. It is used **when necessary** — concretely when the
+(**DeepSeek V4.1 Flash 1017** — the catalog's model name; in 0.15 / out 0.6
+$/M, catalog-verified active) as the paid twin of the free route that D-36
+admitted. It is used **when necessary** — concretely when the
 free route's quota is exhausted (`opencode/deepseek-v4.1-flash-free` died with
 "Free usage limit reached" on 2026-12-04) or a task needs guaranteed capacity —
 and it is **not** the first choice while the free route has quota. The review
