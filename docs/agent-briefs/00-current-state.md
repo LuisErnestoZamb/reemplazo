@@ -1,6 +1,6 @@
 # Current state — the ledger
 
-**Snapshot:** 2026-12-04, branch `main`, HEAD `3bdb765`.
+**Snapshot:** 2026-12-04, branch `main`, HEAD `d765aa3`.
 Keep this file short. It is the first thing an agent reads and the last thing
 it should have to re-derive.
 

@@ -1179,3 +1179,34 @@ no roster role.
 *Level 2 — OpenRouter fallback* section carrying this whitelist, and its
 review-chain text is synchronized with D-31. The `AGENTS.md` roster is
 untouched.
+
+---
+
+## D-33 — PD-1 ratified: the D6 + UAL-8 threading model is **preemptive** (operator, 2026-12-04)
+
+**Decision.** Packet `41-std-d6-ual8-threads-tls-futex.md`'s blocking choice
+**PD-1** was put to the operator and answered the same day: the kernel adopts
+**Option B — preemptive**, i.e. PIT-tick time-slicing of ring-3 threads the way
+PID0 is already preempted.
+
+**Why the operator chose it.** Cooperative (Option A) starves CPU-bound ring-3
+threads until they block, which is visible in `std::thread` semantics; the
+kernel already has the ring-3 preemption machinery for PID0, so Option B
+reuses a proven path rather than inventing one.
+
+**What it obliges the implementer to do (all before the slice is "verified"):**
+
+1. Safe ring-3 stack switching at IRQ time for **per-thread** kernel stacks —
+   D1b's 16 KiB per-PID stack budget applies per *thread*, so the release-derived
+   stack-budget gate must enumerate per-thread chains too.
+2. Every `static mut` the kernel touches between threads is audited for the
+   IRQ-time swap (the `LoadedScratch`, `SOCKS`, the console, the compositor's
+   surface registry at minimum).
+3. `Blocked`-state coexistence: the cooperative `Blocked` path (UAL-6's
+   `gfx_wait_event`, D-22's `clock_sleep`) must compose with preemption — a
+   preempted-and-blocked thread is rescheduled only by the wake, not by a tick.
+4. The `singlethread: true` removal (packet 41 §2) and D-26's shell half of
+   C7.2 land in the same slice.
+5. The fail-closed matrix (packet 41 §13) gains one row per thread: an
+   IRQ-time preemption of a thread inside `idle_syscall` must resume it, not
+   lose the frame.
