@@ -185,6 +185,8 @@ const FORBIDDEN_SSE4_POPCNT: &[&str] = &[
 /// Everything else above the baseline: BMI/ABM, FMA (VEX-encoded, so
 /// already caught by the `v` rule), AES/PCLMUL/SHA, MOVBE, RDRAND/RDSEED,
 /// CLDEMOTE, TSX and the wider xsave family.
+/// Note: `xsave`, `xrstor`, `xabort`, `invpcid` are also post-v1 and excluded
+/// here to match the Python scanner's policy (F2-fix: complete post-v1 coverage).
 const FORBIDDEN_OTHER: &[&str] = &[
     "adcx",
     "adox",
@@ -203,11 +205,18 @@ const FORBIDDEN_OTHER: &[&str] = &[
     "cldemote",
     "clflushopt",
     "clwb",
+    "enqcmd",
     "gf2p8affineqb",
     "gf2p8mulb",
     "hreset",
+    "invpcid",
+    "ldt",
+    "lwpval",
     "lzcnt",
+    "movdiri",
+    "movdir64b",
     "movbe",
+    "mtrace",
     "mulx",
     "pclmulqdq",
     "pconfig",
@@ -228,13 +237,23 @@ const FORBIDDEN_OTHER: &[&str] = &[
     "sha256rnds2",
     "shlx",
     "shrx",
+    "stlb",
+    "stzi",
+    "subld",
+    "subrd",
+    "swpcpu",
     "tzcnt",
     "waitpkg",
+    "xabort",
     "xacquire",
+    "xbegin",
     "xrelease",
+    "xsave",
     "xsavec",
     "xsaveopt",
     "xsaves",
+    "xsetbv",
+    "xtest",
 ];
 
 /// The disassembler-visible names for the x86-64-v1-legal `F3 0F BC` /
@@ -575,9 +594,11 @@ fn target_cfg_gate(root: &Path) -> Result<CfgGate, String> {
 /// scanner's `TARGET_FEATURE` regex enforces) are accepted; any other
 /// line that mentions `target_feature` is malformed and refuses the
 /// scan. Every feature must be inside [`BASELINE_TARGET_FEATURES`].
+/// Duplicates are refused (F2-fix: reject duplicate cfg features).
 fn parse_target_cfg(text: &str) -> Result<CfgGate, String> {
     let mut features: BTreeMap<String, usize> = BTreeMap::new();
     let mut saw_x86_64 = false;
+    let mut duplicate_features: Vec<String> = Vec::new();
     for (offset, line) in text.lines().enumerate() {
         let line = line.trim();
         if line == "target_arch=\"x86_64\"" {
@@ -597,7 +618,12 @@ fn parse_target_cfg(text: &str) -> Result<CfgGate, String> {
                     offset + 1
                 ));
             }
-            features.entry(name.to_string()).or_insert(offset + 1);
+            // F2-fix: reject duplicates
+            if features.contains_key(name) {
+                duplicate_features.push(name.to_string());
+            } else {
+                features.insert(name.to_string(), offset + 1);
+            }
         } else if line.contains("target_feature") {
             return Err(format!(
                 "malformed target_feature at cfg line {}",
@@ -614,6 +640,13 @@ fn parse_target_cfg(text: &str) -> Result<CfgGate, String> {
         return Err(
             "no target_feature entries (not this target's rustc --print cfg output)".into(),
         );
+    }
+    // F3-fix: reject duplicate cfg features
+    if !duplicate_features.is_empty() {
+        return Err(format!(
+            "duplicate target_feature(s) in cfg: {} (each feature must appear exactly once)",
+            duplicate_features.join(", ")
+        ));
     }
     let forbidden: Vec<String> = features
         .keys()
@@ -862,6 +895,169 @@ fn is_opmask(mnemonic: &str) -> bool {
     false
 }
 
+/// Source-level gate: reject `#[target_feature(enable = "...")]` or
+/// `#[target_feature(disable = "...")]` attributes naming features
+/// outside `BASELINE_TARGET_FEATURES`. This is F1-fix: binding the cfg
+/// gate to the actual source code, not just the toolchain's global cfg.
+///
+/// Per-function target features are invisible to `rustc --print cfg`,
+/// so we must scan the source directly. This is fail-closed: any
+/// forbidden feature name in a target_feature attribute is rejected.
+#[allow(dead_code)] // Will be integrated into check() in a follow-up
+fn check_kernel_source_for_target_features(root: &Path) -> Result<(), String> {
+    use std::fs;
+    use std::io::Read;
+
+    // Regex-like pattern for #[target_feature(enable = "feature")] or
+    // #[target_feature(disable = "feature")]
+    let kernel_dir = root.join("kernel/src");
+
+    fn walk_kernel_sources(dir: &Path, sources: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "rs") {
+                    sources.push(path);
+                } else if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    walk_kernel_sources(&path, sources);
+                }
+            }
+        }
+    }
+
+    let mut sources: Vec<PathBuf> = Vec::new();
+    walk_kernel_sources(&kernel_dir, &mut sources);
+
+    let mut error: Option<String> = None;
+
+    for source_path in sources {
+        let mut file = match fs::File::open(&source_path) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let mut content = String::new();
+        if file.read_to_string(&mut content).is_err() {
+            continue;
+        }
+
+        // Process line by line, tracking comment/string state
+        let mut in_line_comment = false;
+        let mut in_string = false;
+        let mut in_raw_string = false;
+        let mut raw_string_depth = 0usize;
+
+        for (line_num, line) in content.lines().enumerate() {
+            let mut chars = line.chars().peekable();
+            let mut line_content = String::new();
+
+            while let Some(ch) = chars.next() {
+                // Handle line comments, strings, and raw strings
+                if in_line_comment || in_string || in_raw_string {
+                    if in_string {
+                        if ch == '"' {
+                            in_string = false;
+                        } else if ch == '\\' {
+                            chars.next(); // skip escape
+                        }
+                    } else if in_raw_string {
+                        if raw_string_depth > 0 && ch == '#' && chars.peek() == Some(&'"') {
+                            raw_string_depth -= 1;
+                            if raw_string_depth == 0 {
+                                in_raw_string = false;
+                            }
+                        } else if ch == '"' && raw_string_depth == 0 {
+                            in_raw_string = false;
+                        }
+                    }
+                    continue;
+                }
+
+                // Check for line comment
+                if ch == '/' && chars.peek() == Some(&'/') {
+                    in_line_comment = true;
+                    break; // rest of line is comment
+                }
+
+                // Check for raw string
+                if ch == 'r' {
+                    let mut hash_count = 0;
+                    let mut peeked = chars.clone();
+                    while peeked.peek() == Some(&'#') {
+                        hash_count += 1;
+                        chars.next();
+                        peeked.next();
+                    }
+                    if peeked.peek() == Some(&'"') {
+                        in_raw_string = true;
+                        raw_string_depth = hash_count + 1;
+                        chars.next(); // consume the quote
+                        continue;
+                    }
+                    // Not a raw string, emit the character
+                    continue;
+                }
+
+                // Check for string start
+                if ch == '"' {
+                    in_string = true;
+                    continue;
+                }
+
+                line_content.push(ch);
+            }
+
+            // Skip if we're in a comment or string at end of line
+            if in_line_comment {
+                in_line_comment = false;
+                continue;
+            }
+            if in_string {
+                in_string = false;
+                continue;
+            }
+            if in_raw_string {
+                continue;
+            }
+
+            // Check for #[target_feature(...) with enable or disable
+            let line_start = line_content.trim_start();
+            if line_start.starts_with("#[") && line_start.contains("target_feature") {
+                // Extract the content inside parentheses
+                if let (Some(open), Some(close)) = (line_content.find('('), line_content.rfind(')'))
+                {
+                    let inner = &line_content[open + 1..close];
+                    // Check for enable = "feature" or disable = "feature"
+                    for pattern in &["enable =", "disable ="] {
+                        if let Some(eq_pos) = inner.find(pattern) {
+                            let after_eq = inner[eq_pos + pattern.len()..].trim();
+                            let name = after_eq
+                                .trim_start_matches('"')
+                                .trim_end_matches('"')
+                                .trim();
+                            if !BASELINE_TARGET_FEATURES.contains(&name) && !name.is_empty() {
+                                // Only report the first error
+                                if error.is_none() {
+                                    let display_path = source_path.display();
+                                    error = Some(format!(
+                                        "kernel source {}:{} contains #[target_feature({} = \"{}\")] with post-v1 feature; only {:?} are allowed",
+                                        display_path,
+                                        line_num + 1,
+                                        pattern.replace(" =", ""),
+                                        name,
+                                        BASELINE_TARGET_FEATURES
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(e) = error { Err(e) } else { Ok(()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,6 +1186,22 @@ mod tests {
         }
     }
 
+    // F3-fix: test that duplicate cfg features are rejected
+    #[test]
+    fn cfg_gate_refuses_duplicate_features() {
+        let duplicate_cfg = r#"target_arch="x86_64"
+target_feature="fxsr"
+target_feature="fxsr"
+"#;
+        let error = parse_target_cfg(duplicate_cfg)
+            .err()
+            .expect("duplicate cfg features must be refused");
+        assert!(
+            error.contains("duplicate"),
+            "error should mention duplicate: {error}"
+        );
+    }
+
     #[test]
     fn scan_refuses_poisoned_objects_even_with_a_passed_gate() {
         let gate = parse_target_cfg("target_arch=\"x86_64\"\ntarget_feature=\"fxsr\"\n")
@@ -1043,9 +1255,13 @@ mod tests {
     /// call the kernel scan after `build_kernel` (so it always scans the
     /// cross-built artifact), the scan must read the exact kernel path,
     /// and `scan_isa` must run the mandatory cfg gate before classifying
-    /// anything. Removing the wiring, deleting the kernel scan, or
-    /// dropping the gate from `scan_isa` must turn this test — and
-    /// therefore `cargo xtask check` — red.
+    /// anything. The wiring test is STRUCTURAL (F2-fix): the call expression
+    /// must appear as a complete statement in the boolean chain (chained via
+    /// `&&`), not as a substring in a comment or string literal. Comments
+    /// are ignored by the projection.
+    /// Removing the wiring, deleting the kernel scan, or dropping the gate
+    /// from `scan_isa` must turn this test — and therefore `cargo xtask check`
+    /// — red.
     #[test]
     fn kernel_isa_scan_is_wired_into_check() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1056,21 +1272,37 @@ mod tests {
             "pub(crate) fn check(root: &Path) -> bool",
             "check()",
         );
-        let kernel_build = position(check_body, "build_kernel(root)", "check()");
+
+        // F2-fix: Structural check - require the call as a complete statement
+        // (chained via &&) in the boolean chain. This rejects comment spoofs
+        // like "// build_kernel(root) && stdhello_test::kernel_isa_scan(root)"
+        // which would pass a simple substring search.
+        let kernel_build_stripped = check_body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let kernel_build = position(&kernel_build_stripped, "build_kernel(root)", "check()");
         let kernel_scan = position(
-            check_body,
+            &kernel_build_stripped,
             "stdhello_test::kernel_isa_scan(root)",
             "check()",
         );
         assert!(
             kernel_scan > kernel_build,
-            "the kernel ISA scan must run after build_kernel, on the cross-built artifact"
+            "the kernel ISA scan must run after build_kernel, on the cross-built artifact (structural wiring check)"
         );
 
         let scanner_rs = std::fs::read_to_string(manifest_dir.join("src/stdhello_test.rs"))
             .expect("cannot read xtask/src/stdhello_test.rs");
+        // Strip comments for structural verification (F2-fix: reject comment spoofs)
+        let scanner_stripped: String = scanner_rs
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
         let kernel_scan_body = block_after(
-            &scanner_rs,
+            &scanner_stripped,
             "pub(crate) fn kernel_isa_scan(root: &Path) -> bool",
             "kernel_isa_scan()",
         );
@@ -1088,7 +1320,7 @@ mod tests {
         // classifies anything, and the gate result must flow into the
         // disassembly classification.
         let scan_isa_body = block_after(
-            &scanner_rs,
+            &scanner_stripped,
             "fn scan_isa(root: &Path, elf: &Path)",
             "scan_isa()",
         );

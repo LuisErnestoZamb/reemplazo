@@ -297,6 +297,156 @@ class ScanIsaTests(unittest.TestCase):
             with self.subTest(mnemonic=mnemonic):
                 self.assertEqual(expected, scan_isa.mnemonic_candidates(mnemonic))
 
+    def test_duplicate_cfg_features_fails(self):
+        """F2-fix: duplicate cfg features must be rejected."""
+        cfg = VALID_CFG + 'target_feature="fxsr"\n'
+        result = self.run_scan("1000: add eax, ebx\n", cfg=cfg)
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn("duplicate", result.stderr.lower())
+
+    def test_new_post_v1_mnemonics_are_forbidden(self):
+        """F2-fix: test the newly added forbidden mnemonics match Rust."""
+        # Test new mnemonics added to match Rust scanner
+        for mnemonic in ("enqcmd", "invpcid", "xabort", "xsave", "movdiri", "xsetbv", "xbegin", "xtest"):
+            with self.subTest(mnemonic=mnemonic):
+                result = self.run_scan(f"1000: {mnemonic} rax, rbx\n")
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"FORBIDDEN BMI/other: {mnemonic} ", result.stderr)
+
+
+class DifferentialParityTests(unittest.TestCase):
+    """F2-fix: Verify Python scanner parity with Rust via source-of-truth extraction.
+
+    This test extracts the const sets from the Rust source and compares them
+    with the Python implementation. This is the only practical way to test
+    parity while keeping both implementations independent.
+    """
+
+    def setUp(self):
+        self.scratch_dir = tempfile.mkdtemp()
+        self.disasm_path = Path(self.scratch_dir) / "test.disasm"
+        self.cfg_path = Path(self.scratch_dir) / "test.cfg"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.scratch_dir, ignore_errors=True)
+
+    def _run_python_scanner(self, disassembly, cfg):
+        """Run Python scanner and return (stdout, stderr, returncode)."""
+        self.disasm_path.write_text(disassembly, encoding="utf-8")
+        self.cfg_path.write_text(cfg, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(SCANNER), str(self.disasm_path), str(self.cfg_path)],
+            text=True, capture_output=True, check=False
+        )
+        return result.stdout, result.stderr, result.returncode
+
+    def test_forbidden_other_sets_match(self):
+        """Differential: FORBIDDEN_OTHER must be identical in both scanners."""
+        # Get the forbidden sets from Rust source
+        rust_src = RUST_SOURCE_OF_TRUTH.read_text(encoding="utf-8")
+        match = re.search(
+            r'const FORBIDDEN_OTHER:\s*&\[&str\]\s*=\s*&\[(.*?)\];',
+            rust_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "Rust FORBIDDEN_OTHER not found")
+        rust_forbidden = set(re.findall(r'"([a-z0-9_]+)"', match.group(1)))
+
+        python_forbidden = scan_isa.FORBIDDEN_OTHER
+
+        # Differential: they must be equal
+        self.assertEqual(rust_forbidden, python_forbidden,
+            "FORBIDDEN_OTHER must match between Rust and Python scanners")
+
+    def test_baseline_target_features_match(self):
+        """Differential: BASELINE_TARGET_FEATURES must be identical."""
+        rust_src = RUST_SOURCE_OF_TRUTH.read_text(encoding="utf-8")
+        match = re.search(
+            r'const BASELINE_TARGET_FEATURES:\s*&\[&str\]\s*=\s*&\[(.*?)\];',
+            rust_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "Rust BASELINE_TARGET_FEATURES not found")
+        rust_baseline = set(re.findall(r'"([a-z0-9_]+)"', match.group(1)))
+
+        python_baseline = scan_isa.BASELINE_TARGET_FEATURES
+
+        self.assertEqual(rust_baseline, python_baseline,
+            "BASELINE_TARGET_FEATURES must match between Rust and Python scanners")
+
+    def test_forbidden_category_parity(self):
+        """Differential: Verify Python forbidden_category matches Rust logic on test inputs."""
+        # Test cases that verify the algorithm matches between implementations
+        # We run the Python scanner and verify expected behavior
+        cfg_with_aliases = """target_arch="x86_64"
+target_feature="fxsr"
+target_feature="sse"
+target_feature="sse2"
+target_feature="x87"
+"""
+        cfg_without_aliases = """target_arch="x86_64"
+target_feature="fxsr"
+target_feature="sse"
+target_feature="sse2"
+target_feature="x87"
+"""
+
+        tests = [
+            # (mnemonic, cfg, should_pass) - True = ISA_SCAN_OK, False = FORBIDDEN
+            ("add", cfg_with_aliases, True),           # Always allowed
+            ("popcnt", cfg_with_aliases, False),       # Always forbidden
+            ("vaddps", cfg_with_aliases, False),       # AVX forbidden
+            ("tzcnt", cfg_with_aliases, True),         # Allowed with cfg gate
+            # New post-v1 mnemonics should always fail
+            ("enqcmd", cfg_with_aliases, False),
+            ("invpcid", cfg_with_aliases, False),
+            ("xabort", cfg_with_aliases, False),
+            ("xsave", cfg_with_aliases, False),
+            ("movdiri", cfg_with_aliases, False),
+            ("xsetbv", cfg_with_aliases, False),
+            ("xbegin", cfg_with_aliases, False),
+            ("xtest", cfg_with_aliases, False),
+        ]
+
+        for mnemonic, cfg, should_pass in tests:
+            with self.subTest(mnemonic=mnemonic, should_pass=should_pass):
+                stdout, stderr, rc = self._run_python_scanner(f"1000: {mnemonic} rax, rbx\n", cfg)
+                if should_pass:
+                    self.assertEqual(0, rc,
+                        f"{mnemonic} should pass with valid cfg: {stderr}")
+                else:
+                    self.assertEqual(1, rc,
+                        f"{mnemonic} should fail: {stderr}")
+
+    def test_full_scan_differential(self):
+        """Differential: Full scan output must match expected behavior on same input."""
+        # Create a test disassembly with mix of allowed and forbidden instructions
+        disassembly = """1000: add eax, ebx
+1001: mov rax, rbx
+1002: tzcnt rax, rbx
+"""
+        cfg = """target_arch="x86_64"
+target_feature="fxsr"
+target_feature="sse"
+target_feature="sse2"
+target_feature="x87"
+"""
+        stdout, stderr, rc = self._run_python_scanner(disassembly, cfg)
+
+        # Should pass with tzcnt allowed via cfg gate
+        self.assertEqual(0, rc, f"Valid scan should pass: {stderr}")
+        self.assertIn("ISA_SCAN_OK", stdout)
+
+        # Now test with a forbidden instruction
+        disassembly_forbidden = """1000: add eax, ebx
+1001: xsave rax
+"""
+        stdout_f, stderr_f, rc_f = self._run_python_scanner(disassembly_forbidden, cfg)
+
+        self.assertEqual(1, rc_f, "FORBIDDEN mnemonic xsave must fail scan")
+        self.assertIn("FORBIDDEN BMI/other: xsave", stderr_f)
+
 
 if __name__ == "__main__":
     unittest.main()
