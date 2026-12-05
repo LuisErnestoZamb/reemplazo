@@ -11,14 +11,25 @@
 //! - `on_big_stack` returns `None` if BUSY is set (stack in use).
 //! - Interrupt safety: syscall path runs with IF=0 (vector 0x80 is an
 //!   interrupt gate), so the switch is not preemptible.
+//! - **Panic path**: a panic in the worker reaches `main.rs:997–1003` (print
+//!   + `halt()`); `BUSY` is never released, but this is benign as the
+//!   kernel is dead. The latch remains set until the next boot.
+#![allow(clippy::doc_lazy_continuation)]
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// Reserved deep-work stack: 64 KiB in .bss. Only one consumer at a time,
 /// enforced by the BUSY latch below (TLS upgrades are already serialized by
 /// `tls_busy()`, but the latch makes the invariant local and fail-closed).
+/// SAFETY: Accessed only under the BUSY latch (set before entry, cleared on
+/// all non-panic paths). The stack is writable (hence `.bss`, not `.rodata`)
+/// and zero-initialized.
+///
+/// NOTE: The `#[unsafe(no_mangle)]` is required because we reference BIG_STACK
+/// by name in inline asm (RIP-relative addressing). Without it, the linker
+/// would not export the symbol and asm couldn't reference it.
 #[unsafe(no_mangle)]
-static BIG_STACK: [u8; 64 * 1024] = [0; 64 * 1024];
+static mut BIG_STACK: [u8; 64 * 1024] = [0; 64 * 1024];
 
 /// Latch ensuring exclusive access to BIG_STACK.
 /// True when a switch is in progress or has completed (the stack is "busy").
@@ -38,7 +49,7 @@ static WORKER_PTR: AtomicU64 = AtomicU64::new(0);
 /// The caller must set `worker_fn` before calling this function. The worker
 /// will be called on the big stack.
 ///
-/// Returns `Some(0)` on success, `Some(1)` if the worker reported failure,
+/// Returns `Some(1)` on success, `Some(2)` if the worker reported failure,
 /// or `None` if the big stack is already in use (BUSY latch is set).
 ///
 /// # Interrupt safety
@@ -55,8 +66,8 @@ static WORKER_PTR: AtomicU64 = AtomicU64::new(0);
 ///   be valid and safe to call from the big stack.
 /// - No borrow held across the switch: all data needed by the worker must be
 ///   in statics or on the big stack itself.
-/// - 16-byte alignment of new RSP is guaranteed by the stack size being
-///   a multiple of 16 (64 KiB = 65536 = 16 * 4096).
+/// - 16-byte alignment of new RSP is guaranteed by `and rax, -16` instruction,
+///   which clears the low 4 bits of the computed stack top.
 pub(crate) fn on_big_stack() -> Option<u8> {
     // NOTE: The BUSY latch must already be held by the caller.
     // This function assumes the latch was taken via try_acquire_busy() before
@@ -77,14 +88,16 @@ pub(crate) fn on_big_stack() -> Option<u8> {
     // SAFETY:
     // - Caller holds IF=0 (syscall from interrupt gate).
     // - Caller has taken BUSY latch, preventing concurrent use.
-    // - BIG_STACK is 64 KiB, properly aligned (64 * 1024 = 65536 = 16 * 4096).
+    // - BIG_STACK is 64 KiB, properly aligned via `and rax, -16`.
     // - The inline asm saves RSP, switches to BIG_STACK's top, calls worker,
     //   restores RSP using Intel syntax (as in most Rust inline asm).
-    // - All registers used are clobbered or preserved as needed.
+    // - All caller-saved registers clobbered by the call are declared as outputs.
+    //   Per SysV ABI, `call` clobbers: rax, rcx, rdx, rsi, rdi, r8–r11, and flags.
+    // - r12 is callee-saved; we save it ourselves and restore it after the call.
     let mut _discard: u64 = 0;
     unsafe {
         core::arch::asm!(
-            "mov r12, rsp",           // Save current stack pointer
+            "mov r12, rsp",           // Save current stack pointer (callee-saved)
             "lea rax, [rip + BIG_STACK]",
             "add rax, 65536",         // rax = BIG_STACK + 64KiB = top of stack
             "and rax, -16",           // Align to 16 bytes
@@ -92,11 +105,18 @@ pub(crate) fn on_big_stack() -> Option<u8> {
             "call {worker}",          // Call worker on big stack
             "mov rsp, r12",           // Restore original stack pointer
             worker = in(reg) worker,
-            options(nostack, preserves_flags),
-            out("rax") _discard,
-            out("rdx") _discard,      // rdx is clobbered by call (may hold Option tag)
-            out("r12") _discard,      // r12 is used to save/restore rsp
-            out("rcx") _discard,      // rcx is clobbered by the call
+            // No `nostack` - the block does push the return address and pop it.
+            // No `preserves_flags` - SysV ABI makes flags volatile across a call.
+            out("rax")  _discard,
+            out("rcx")  _discard,
+            out("rdx")  _discard,
+            out("rsi")  _discard,  // Call-clobbered: was in(reg), needed for Option tag
+            out("rdi")  _discard,
+            out("r8")   _discard,
+            out("r9")   _discard,
+            out("r10")  _discard,
+            out("r11")  _discard,
+            out("r12")  _discard,   // Saved by us, restored from call
         );
     }
 
@@ -110,7 +130,11 @@ pub(crate) fn on_big_stack() -> Option<u8> {
 /// that should be called early in any worker function.
 #[inline]
 pub(crate) fn verify_bigstack_sp() {
-    let stack_base = BIG_STACK.as_ptr() as u64; // Bottom of stack
+    // SAFETY: BIG_STACK is accessed only under the BUSY latch, which is held
+    // by the caller (on_big_stack takes the latch before calling the worker).
+    // Use &raw const to create a raw pointer to the mutable static.
+    // &raw const is safe (doesn't require unsafe due to Rust 2024 edition rules).
+    let stack_base = &raw const BIG_STACK as *const u8 as u64; // Bottom of stack
     let stack_top = stack_base + (64 * 1024) as u64; // Top of stack
 
     unsafe {
@@ -154,7 +178,8 @@ pub(crate) fn set_failure() {
 }
 
 /// Try to acquire the BUSY latch early (before setting worker/parameters).
-/// Returns true if acquired, false if already busy. Must be paired with release_busy().
+/// Returns true if acquired, false if already busy. Must be paired with
+/// `BUSY.store(false, Ordering::Relaxed)` on the release path.
 /// This allows taking the latch BEFORE writing args and worker pointer.
 #[inline]
 pub(crate) fn try_acquire_busy() -> bool {

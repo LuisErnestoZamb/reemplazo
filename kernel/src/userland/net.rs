@@ -82,9 +82,6 @@ struct HostBufSlot(UnsafeCell<[u8; NAME_CAP + 1]>);
 unsafe impl Sync for HostBufSlot {}
 static TLS_HOST_BUF: HostBufSlot = HostBufSlot(UnsafeCell::new([0u8; NAME_CAP + 1]));
 
-/// Result status: 0 = not ready, 1 = success, 2 = failure
-static TLS_RESULT: AtomicU8 = AtomicU8::new(0);
-
 /// Worker function for the bigstack TLS handshake.
 /// Reads parameters from the static slots, calls tls_open_soft, and stores result.
 fn tls_worker() {

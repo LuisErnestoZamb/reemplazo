@@ -41,6 +41,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 mod abi;
+#[cfg(test)]
+mod bigstack_asm_test;
 mod build;
 mod desktop;
 mod disk;
