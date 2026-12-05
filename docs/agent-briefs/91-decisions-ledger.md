@@ -396,3 +396,37 @@ re-dispatched or escalated to the operator **with the evidence** — the
 frozen-agent problem (observed repeatedly on 2026-12-05) is caught
 systematically instead of by accident. The health agent never modifies the
 repository.
+
+---
+
+## D-47 — the slice unit is a COMPLETE FEATURE, not a micro-slice (operator, 2026-12-05)
+
+**Decision.** The default slice size is a **full coherent feature** — one
+packet defining the feature and its acceptance gates, one author building
+every file of it, **one cross-model review of the whole feature diff**, and
+the operator's lanes running **once at the feature boundary**. Rationale,
+measured on 2026-12-05: the F1-0 feature needed 8 commits + 4 lane
+iterations + 3 review cycles; and the two gravest bugs of the day (the inert
+bigstack switch, the damage tracker's 8-slot overflow) passed every
+per-function host test and were caught by the **review** and the **lanes** —
+the two safeguards whose cost is amortized over a bigger unit, while
+per-function mutation proofs showed diminishing returns.
+
+**The rules that make it safe:**
+1. Tests are written **with** the code, in the same commits — the banned
+   pattern is code landing without its acceptance tests, not testing at the
+   end. The feature's acceptance tests are defined in the packet before
+   implementation.
+2. The author commits **3–5 increments** while building (the sweeps showed
+   uncommitted work is destroyed); the REVIEW UNIT is the whole feature
+   diff.
+3. D-13 holds per feature: a model other than the author reviews the whole
+   diff; kernel/unsafe/ABI features get the two-layer parallel review
+   (D-43 M2).
+4. The lanes run once at the feature boundary (operator-owned, unchanged);
+   mutations are reserved for the feature's critical invariants (e.g. PID
+   anti-aliasing), not per-function.
+5. **Micro-slices remain** for surgical post-review fixes to landed code and
+   for ABI/unsafe changes where blast radius matters.
+6. Pushes only at VERIFIED features (D-45 unchanged); "verified" = the
+   feature's lanes green + its cross-review landed.
