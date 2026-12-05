@@ -366,3 +366,15 @@ does **NOT block Phase 3**. Apps are written `no_std` + `userlib` +
 collections/format, a crate that demands std). It is **not frozen**: clocks
 **42–44** (D5a + UAL-7) and **spawn_path 58** continue now because they are
 PRODUCT requirements, not std requirements.
+
+---
+
+## D-45 — pushes happen only at VERIFIED milestones; the auto-push experiment is reverted (operator, 2026-12-05)
+
+**Decision.** The same-day auto-push experiment (a 10-minute automation) was
+deleted, and the standing rule returns, now written explicitly into
+`AGENTS.md`: **push to `origin/main` only at VERIFIED milestones** — a slice
+is verified when a model other than its author has cross-reviewed it
+(D-13). Local commits of unverified slices stay local until their review
+closes; the history records author/reviewer status per commit, so the
+review state is traceable without pushing.
