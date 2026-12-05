@@ -242,6 +242,11 @@ report; (5) pending: the report parser's end-of-stream handling (the flush
 must complete the section — the fix is in flight; the push itself is
 already remote-verified).
 
+**Operator clarification (2026-12-05): the target remote was a THROWAWAY
+functional-test target — its only purpose was proving that git works. No
+content pushed there is a deliverable; no further pushes are planned against
+it. The D-35 secret boundary remains absolute (name/keys never in the tree).
+
 **UPDATE (same day): the parser fix landed (`1c8adb4` — the run loop had no
 Done path; the flush now completes the section) and the operator's run #6 is
 **PASS, exit 0**: all 27 markers incl. `GIT_SSH_REPORT_OK`, zero FATAL, and
