@@ -213,7 +213,24 @@ const _: () = assert!(CHANNEL_CHUNK + 9 + 5 + 32 + 16 <= 512);
 /// S5 exec proof below uses the same code, so the generic path is the
 /// proven one.
 pub(crate) struct Channel {
-    /// The server's channel number (the recipient of everything we send).
+    /// **Our** channel id — the `sender` we put in `CHANNEL_OPEN`,
+    /// echoed back as the confirmation's `recipient_channel`, and the
+    /// id every **server→client** message names: RFC4254 §5.1/§5.4's
+    /// channel field is always the *recipient's* id, i.e. the other
+    /// side's, so an incoming `CHANNEL_SUCCESS`/`CHANNEL_DATA`/
+    /// `CHANNEL_CLOSE` addresses **us**, not the server.
+    local: u32,
+    /// **The server's** channel id (the confirmation's
+    /// `sender_channel`) — the recipient of everything *we* send.
+    ///
+    /// Comparing incoming messages against this id is what made the
+    /// real push's `CHANNEL_SUCCESS` (the reply to our `exec`) look
+    /// like "another channel": the check read the server's id where
+    /// the RFC puts ours. Both ids are 0 against our own sshd
+    /// (`SERVER_CHANNEL = 0`), so `smoke-ssh` could never exhibit the
+    /// confusion — only a third-party peer with a non-zero id does,
+    /// the same shape as the session-id signing bug this client
+    /// already carries in its history.
     peer: u32,
     /// Remaining send credit (RFC4254 §5.2): never send more than this
     /// without a `WINDOW_ADJUST`.
@@ -274,7 +291,14 @@ impl Channel {
         };
         wire.consume();
         if conf.recipient_channel != CLIENT_CHANNEL {
-            fatal("CHANNEL_OPEN_CONFIRMATION names another channel");
+            // The one place an incoming id is checked against the id
+            // we sent: the confirmation's `recipient_channel` must be
+            // ours (RFC4254 §5.1), with both numbers printed.
+            serial_println!(
+                "FATAL: ssh: CHANNEL_OPEN_CONFIRMATION names channel {}, our channel is {CLIENT_CHANNEL}",
+                conf.recipient_channel
+            );
+            crate::halt();
         }
         if conf.max_packet == 0 || conf.max_packet > 64 * 1024 {
             fatal("peer advertises an unusable channel max packet size");
@@ -286,11 +310,32 @@ impl Channel {
             conf.max_packet
         );
         Self {
+            // Validated above: the confirmation's `recipient_channel`
+            // is exactly the id we sent, so this is `CLIENT_CHANNEL`
+            // by construction (checked, not assumed).
+            local: conf.recipient_channel,
             peer: conf.sender_channel,
             window: conf.initial_window,
             max_packet: conf.max_packet,
             exit_status: None,
         }
+    }
+
+    /// Refuse a message whose channel field names neither end of this
+    /// channel — with **both** ids printed (plain integers, sanitized by
+    /// type) and the message's own value, so the next bookkeeping
+    /// surprise is diagnosable from the lane log alone. Fail-closed by
+    /// construction: this never returns.
+    fn wrong_channel(&self, what: &str, channel: u32) -> ! {
+        // The `FATAL:` prefix is load-bearing: the lane's halt
+        // detector matches on it, so a bookkeeping refusal must look
+        // exactly like every other fail-closed line here.
+        serial_println!(
+            "FATAL: ssh: {what} names channel {channel} (our channel is {}, the server's is {})",
+            self.local,
+            self.peer
+        );
+        crate::halt()
     }
 
     /// `SSH_MSG_CHANNEL_REQUEST`/`exec` with `want_reply = true`
@@ -408,29 +453,30 @@ impl Channel {
             match msg {
                 ssh_wire::SSH_MSG_CHANNEL_SUCCESS => {
                     let channel = self.channel_number(p, ssh_wire::SSH_MSG_CHANNEL_SUCCESS);
-                    if channel != self.peer {
-                        fatal("CHANNEL_SUCCESS names another channel");
+                    // RFC4254 §5.4: the reply addresses *our* channel.
+                    if channel != self.local {
+                        self.wrong_channel("CHANNEL_SUCCESS", channel);
                     }
                     Event::Success
                 }
                 ssh_wire::SSH_MSG_CHANNEL_FAILURE => {
                     let channel = self.channel_number(p, ssh_wire::SSH_MSG_CHANNEL_FAILURE);
-                    if channel != self.peer {
-                        fatal("CHANNEL_FAILURE names another channel");
+                    if channel != self.local {
+                        self.wrong_channel("CHANNEL_FAILURE", channel);
                     }
                     Event::Failure
                 }
                 ssh_wire::SSH_MSG_CHANNEL_EOF => {
                     let channel = self.channel_number(p, ssh_wire::SSH_MSG_CHANNEL_EOF);
-                    if channel != self.peer {
-                        fatal("CHANNEL_EOF names another channel");
+                    if channel != self.local {
+                        self.wrong_channel("CHANNEL_EOF", channel);
                     }
                     Event::Eof
                 }
                 ssh_wire::SSH_MSG_CHANNEL_CLOSE => {
                     let channel = self.channel_number(p, ssh_wire::SSH_MSG_CHANNEL_CLOSE);
-                    if channel != self.peer {
-                        fatal("CHANNEL_CLOSE names another channel");
+                    if channel != self.local {
+                        self.wrong_channel("CHANNEL_CLOSE", channel);
                     }
                     Event::Closed
                 }
@@ -442,8 +488,8 @@ impl Channel {
                             crate::halt();
                         }
                     };
-                    if channel != self.peer {
-                        fatal("CHANNEL_DATA names another channel");
+                    if channel != self.local {
+                        self.wrong_channel("CHANNEL_DATA", channel);
                     }
                     let n = data.len();
                     stream.push(data);
@@ -457,8 +503,8 @@ impl Channel {
                             crate::halt();
                         }
                     };
-                    if channel != self.peer {
-                        fatal("CHANNEL_EXTENDED_DATA names another channel");
+                    if channel != self.local {
+                        self.wrong_channel("CHANNEL_EXTENDED_DATA", channel);
                     }
                     // stderr: the remote's own diagnostics (a refusal
                     // lands here) — print it sanitized and bounded.
@@ -472,8 +518,8 @@ impl Channel {
                         fatal("malformed CHANNEL_WINDOW_ADJUST");
                     }
                     let channel = u32::from_be_bytes([p[1], p[2], p[3], p[4]]);
-                    if channel != self.peer {
-                        fatal("CHANNEL_WINDOW_ADJUST names another channel");
+                    if channel != self.local {
+                        self.wrong_channel("CHANNEL_WINDOW_ADJUST", channel);
                     }
                     let credit = u32::from_be_bytes([p[5], p[6], p[7], p[8]]);
                     self.window = match self.window.checked_add(credit) {
@@ -483,18 +529,18 @@ impl Channel {
                     Event::Ignored
                 }
                 ssh_wire::SSH_MSG_CHANNEL_REQUEST => match ssh_wire::parse_channel_exit_status(p) {
-                    Ok((channel, status)) if channel == self.peer => {
+                    Ok((channel, status)) if channel == self.local => {
                         self.exit_status = Some(status);
                         Event::ExitStatus(status)
                     }
-                    Ok(_) => fatal("exit-status names another channel"),
+                    Ok((channel, _)) => self.wrong_channel("exit-status", channel),
                     Err(_) => {
                         // Identify the request for the log (sanitized),
                         // then refuse: an uninterpreted channel request
                         // must never be silently dropped.
                         let mut sbuf = [0u8; SANITIZE_CAP];
                         let name = match ssh_wire::parse_channel_request(p) {
-                            Ok(req) if req.recipient_channel == self.peer => {
+                            Ok(req) if req.recipient_channel == self.local => {
                                 sanitize(req.request_type, &mut sbuf)
                             }
                             _ => "?",
