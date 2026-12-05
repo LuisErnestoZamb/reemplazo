@@ -315,3 +315,54 @@ secret scan, the Kimi cap, the doc budgets, the git prohibitions all hold):**
 
 **Rejected without discussion:** skipping cross-review, weakening any
 fail-closed gate, same-model review, raising the Kimi cap, unmarked lanes.
+
+---
+
+## D-44 — the interface model is RATIFIED: a desktop with a tab bar, not floating windows; the quality bar is the lightweight WM (operator, 2026-12-05)
+
+**The model.** The shell is a graphical desktop shell with a **tab bar**
+(not a terminal with tabs, not floating windows):
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ [⌂ Inicio] [🌐 Navegador ✕] [✎ Editor ✕]       09:41   │
+├──────────────────────────────────────────────────────────┤
+│   ▼ the active tab's content (the app draws here)        │
+└──────────────────────────────────────────────────────────┘
+```
+
+**Zone ownership:** the SHELL draws the tab bar, the Home tab,
+tab close/switch, the clock, focus and global shortcuts. The APP draws
+**everything inside its area** — toolbars, sidebars, canvas, dialogs.
+
+**Hard rules:** every tab hosts a complete GRAPHICAL application (never
+text-on-black, never a shell); no system floating windows exist; dialogs
+(Open/Save/alerts) and popups are **modal overlays INSIDE the tab's area**,
+never OS windows; an app's internal panels (file tree, splits) live inside
+its tab; opening a tab = `spawn(ELF)`, closing = `kill(process)`, and an app
+crash closes ONLY its tab while the shell survives.
+
+**The quality bar (a declared requirement):** match or beat **the lightweight WM** in the
+experience of use, not in feature count — competing on (1) RAM footprint
+(no X11/glibc/dbus: **< 20 MB at rest**), (2) input and tab-switch latency,
+(3) boot-to-launcher, (4) perceived visual quality. A GUI that "works" but
+looks like a demo is **not accepted**.
+
+**The minimum work to reach it, prioritized:**
+1. **Dirty rectangles / damage tracking** in the compositor (today every
+   frame repaints ~4 MB — the biggest "fast" win).
+2. A real panel/taskbar: launcher, open-tabs list, clock, status, global
+   shortcuts (alt-tab, close tab).
+3. Control semantics: close/minimize on the bar, focus switching, content
+   resize where needed.
+4. Decent text rendering: off the 8×8 bitmap toward a scalable/high-quality
+   font with full Latin (accents, ñ).
+5. Shared file dialogs, clipboard, notifications, themes/appearance.
+
+**Open decision (a) — RATIFIED as the operator proposed:** the `std` track
+does **NOT block Phase 3**. Apps are written `no_std` + `userlib` +
+`ALLOC_P0`, like today's. The std track (D5a/D6/D5b/D7) moves to a
+**parallel, resumable** line with explicit triggers (in-process threads,
+collections/format, a crate that demands std). It is **not frozen**: clocks
+**42–44** (D5a + UAL-7) and **spawn_path 58** continue now because they are
+PRODUCT requirements, not std requirements.
