@@ -17,6 +17,8 @@ than its author has reviewed it.
 | **Packet `42-…`** (H2/H2b review fixes) | deepseek-free (D-36) | Finishing the untracked packet. **Must not be committed until the operator does.** |
 | **Packet `34-…` correction r2** (B2d) | deepseek-free (D-36) | Applying Kimi's 3 F2 + 4 F3. **Uncommitted until re-review.** |
 
+| **Tab-shell plan (D-40)** | operator + fleet | Eight decisions ratified 2026-12-04 (netinstall = GRUB+diagnostics; terminal tab deleted; cell-assert markers; `user/shell` deleted/`user/edit` kept; keyboard-first; ABI block extended beyond 60; G2–G5 superseded; q35 the only ratified port). Build order: **F1-0 → F0 → F1 → F2 → F3 → F4**. Next: the F1-0 brief (supervisor + real `Exit` + PCB recycling + keyboard focus) — code facts, not options: crash ⇒ reboot today, `Exit(1)` intercepted, `MAX_PROCS=8` unrecycled, no focus syscall. |
+
 ## Open reviews — landed, verdict not yet recorded
 
 | Commit | Author | Status |
@@ -27,6 +29,8 @@ than its author has reviewed it.
 | `03abd8a` (D1b's F1 fix) | Kimi K3.1 Pro | **FAIL** — the F1 (TLS chain on the 16 KiB stack) is being fixed by the D1b-F1 slice; **F2-1** (the IF=0 / single-flight invariant is false), **F2-2** (the stack guard is fail-open → needs a release-derived gate in `xtask/src/main.rs`) and **F3-2** (the `ElfImage`-in-scratch records are false) remain. Its "guest regression" F1 is **refuted** by operator measurement (see below). |
 | `4a1e653` (install-lane collector) | MiniMax-M3.1-Flash | MiniMax: **PASS-WITH-FIXES — 4 F3 open** (`<=` vs `==` in the cap message; the split-POST order pinned by nothing; the host/container capture-ceiling asymmetry). Sequenced after `xtask/src/main.rs`. |
 | **G1** (`ebd77f0`, GPUI crate) | GLM-5.3-Flash | MiniMax: **PASS-WITH-FIXES — 2 F2 open** (`Window::draw` fabricates `Refused(EINVAL)` locally; `Application::run` ignores `&mut App` and never `close()`es) **plus a real bug: the full `user-gpui` test suite hangs** in `hostile_extents_neither_panic_nor_wrap` (an unbounded ~2³² row loop; only passes filtered with a timeout). All three must close **before G2**. |
+
+| packet `34-…` (B2d) r3 | deepseek-free (D-36) | MiniMax: **READY-WITH-FIXES — 0 F1 / 1 F2 / 5 F3** (M3 is **not lane-observable** — the whole-panel clear is restored by the band repaint, so its claimed signature cannot be exhibited; §11 anchors 4/6/8 off-by-one or stale; trim-first budget verdict). Fix pass queued. |
 
 ## The code queue (in order)
 

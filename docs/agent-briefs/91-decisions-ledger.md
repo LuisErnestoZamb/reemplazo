@@ -125,3 +125,60 @@ free route's quota is exhausted (`opencode/deepseek-v4.1-flash-free` died with
 and it is **not** the first choice while the free route has quota. The review
 invariant is unchanged (a model never reviews its own work), and every slice
 that uses the route records it, under the D-31 reporting rule.
+
+---
+
+## D-40 — the tab-shell product plan and the terminal retirement, ratified (operator, 2026-12-04)
+
+**Source:** the operator's product commission (2026-12-04) and the two
+read-only analyses (`terminal-inventory.md`, `gui-substrate-map.md` in the
+scratch dir — one-off reports never enter the tree). Eight decisions ratified
+the same day by the operator:
+
+1. **Netinstall activation: GRUB menu entry + internal diagnostic path.**
+   `module2 /boot/install.flag install` (the existing flag pattern of
+   `desktop`/`shell`/`wm`/`production`) plus the non-UI diagnostic path
+   (sshd :2222, netlog :2224, logdisk, a 4-line VGA phase counter).
+   Auto-install-at-boot is **not** adopted as UX. `INST_OK`/`NETINST_OK`
+   keep identical semantics; the `reemplazo-target-v1` refusal
+   (`shell.rs:596-617`) is untouchable.
+2. **The desktop's terminal tab is deleted**; the desktop runs 2 tabs
+   (chat/editor) until Fase-3 apps fill tabs.
+3. **Markers: cell-asserts.** `SHELL_OK` and `KEYBOARD_OK` keep their names
+   with `pmemsave` cell-assertions (stronger than the serial echo; the
+   echo≠output rule — text must appear twice — is preserved); the **vacuous
+   `USER_SHELL_OK` is deleted** (it prints unconditionally at
+   `user/net/src/legacy.rs:178`, `user/edit/src/main.rs:212`). The affected
+   lane functions (`smoke()`'s 27-list, `type_echo_command`, `shelltest` +
+   `type_line`, `desktop::interactions:835-853`, `wmtest:734`,
+   `production.rs:30-44,306`, `RING3_GATE_CRATES` + its 2 tests, sshd's
+   `sh <cmd>`) are rewritten per-slice with cross-model review; **no
+   fail-closed assertion is weakened**.
+4. **`user/shell` is deleted** (never staged; only the host gate compiles
+   it); **`user/edit` is kept** until the Fase-3 editor replaces it (it is
+   the `USER_EDITOR_OK` proof).
+5. **Keyboard-first**: Fase-1 tab switching is keyboard-only; the mouse
+   (AUX) enters later, together with the ratified focus syscalls.
+6. **The ABI block is extended beyond 60** (61+ focus/activation, the
+   manifest surface) by a recorded amendment to **D-15** — numbers are
+   assigned per-slice and each is ratified in the ledger before landing.
+7. **Packet 31's G2–G5 are superseded by the tab-shell gates**;
+   `user-gpui` remains the shell's UI library; **G1's 2 F2 + the suite hang
+   close first**.
+8. **Portability matrix: QEMU q35 (PORT-5) is the only ratified additional
+   target**; UEFI x86-64 (PORT-6) and AArch64 (PORT-7) remain
+   listed-but-unratified; **no port is implemented before the matrix is
+   ratified per-target**.
+
+**Build order (phases):** F1-0 (ring-3 supervisor + real `Exit` + PCB slot
+recycling + keyboard focus) → F0 (non-interactive netinstall + the marker
+rewrites) → F1 (the tab shell + the `tabshell` lane) → F2 (manifest +
+`spawn_path` **58** + per-app quotas + permissions) → F3 (browser → editor →
+agent → manifest apps) → F4 (the q35 matrix; no implementation before
+per-target ratification).
+
+**F1-0 prerequisites are code facts, not options:** today a ring-3 crash
+**reboots the machine** (`load.rs:415-429`, `sched.rs:1041-1062`), `Exit(1)`
+is intercepted (`kernel/src/userland/mod.rs:50-58`), `MAX_PROCS = 8` with no
+slot recycling (~7 app opens per boot), and there is **no** focus/z-order
+syscall — F1-0 closes these before any UI exists.
