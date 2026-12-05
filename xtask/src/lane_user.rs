@@ -1,0 +1,679 @@
+//! The userland-facing lanes: `smoke-user` (the ring-3 proofs on the `hello`
+//! module), `hwtest` (the hardware bring-up path: sshd behind `hostfwd` plus
+//! the netlog serial ring), `shelltest` (the interactive shell entry) and
+//! `demo` (the user-mode QEMU repro).
+
+use std::io::Write;
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::build::iso_inner;
+use crate::disk::write_disk_image;
+use crate::lane_common::{
+    MarkerAction, SMOKE_USER_TIMEOUT, boot_assert, monitor_port, spawn_line_reader, vm_container,
+};
+use crate::lane_ssh::{run_openssh_interop, run_openssh_sh};
+use crate::qemu::{qemu_std_args_ex, qemu_std_args_fw, rm_container};
+use crate::{TOOLS_IMAGE, sh};
+
+/// The `smoke-user` chain, in emission order: the unchanged plain boot chain
+/// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
+/// shell, FS/editor, surface, window, net, one real HMP key, scheduling).
+pub(crate) const SMOKE_USER_MARKERS: [&str; 39] = [
+    "BOOT_OK",
+    "VGA_OK",
+    "FB_OK",
+    "MEM_OK",
+    "ALLOC_OK",
+    "RTC_OK",
+    "PCI_OK",
+    "USB_KBD_OK",
+    "E1000_OK",
+    "NET_OK",
+    "PING_OK",
+    "DHCP_OK",
+    "DNS_OK",
+    "TCP_OK",
+    "TLS_OK",
+    "HTTP_OK",
+    "GIT_LSREMOTE_OK",
+    "GIT_FETCH_OK",
+    "SSH_KEXINIT_OK",
+    "SSH_KEX_OK",
+    "INT_OK",
+    "SHELL_OK",
+    "ELF_OK",
+    "gfx: ring-3 compositor installed",
+    "USER_RUN_OK",
+    "SYSCALL_OK",
+    // Hito 3: the user process proves the VGA service round-trip and
+    // serves its own prompt before handing control back to PID0.
+    "USER_CONSOLE_OK",
+    "USER_SHELL_OK",
+    // Hito 4: the user process proves the FS syscalls (including the
+    // fail-closed path/fd cases) and the gap-buffer save/byte-exact
+    // read-back before handing control back to PID0.
+    "USER_FS_OK",
+    "USER_EDITOR_OK",
+    // UAL-4b: ordinary CPL3 pixel stores are sampled through the surface's
+    // physical frames; stale handles/VAs and both memory budgets fail closed.
+    "USER_SURFACE_OK",
+    // UAL-5: a mapped CPL3 surface becomes a compositor window; present is
+    // bounded and stale/malformed/unmapped/too-small inputs fail closed.
+    "USER_WINDOW_OK",
+    // Hito 5: the same CPL3 process resolves the mock's DNS address,
+    // posts to the chat mock over syscalls 16-19 and compares the reply
+    // before calling exit(0).
+    "USER_NET_OK",
+    // UAL-6: an empty-queue bounded wait, then a real HMP `a` key.
+    "USER_EVENT_WAITING",
+    "USER_EVENT_OK",
+    "USER_RETURN_OK",
+    "SCHED_RR_OK",
+    "USER_YIELD_OK",
+    "USER_FAULT_OK",
+];
+
+pub(crate) fn smoke_user(root: &Path) -> bool {
+    let markers: Vec<&str> = SMOKE_USER_MARKERS.to_vec();
+    let Some(waiting_index) = markers
+        .iter()
+        .position(|marker| *marker == "USER_EVENT_WAITING")
+    else {
+        eprintln!("smoke-user: USER_EVENT_WAITING is missing from the marker list");
+        return false;
+    };
+    let actions = [(waiting_index, MarkerAction::SendKey("a"))];
+    if !iso_inner(root, false, true, false, false) {
+        return false;
+    }
+    boot_assert(
+        root,
+        "smoke-user",
+        &markers,
+        &[],
+        &actions,
+        SMOKE_USER_TIMEOUT,
+        &[],
+        &[],
+        true,
+    )
+}
+
+/// `cargo xtask hwtest` — prove the **hardware bring-up path** in
+/// QEMU: the ISO carries the `sshd` multiboot2 module, so the kernel
+/// skips the smoke chain, takes a static address (plus the slirp one,
+/// so `hostfwd` reaches it), serves sshd on guest :2222 and serves
+/// **netlog** on guest :2224 (the serial ring over TCP); xtask then
+/// runs the container's **real OpenSSH client** through
+/// `hostfwd=tcp:0.0.0.0:2223-:2222` and requires the exec output,
+/// and connects to `hostfwd=tcp:0.0.0.0:2224-:2224` to require the
+/// known boot lines out of the netlog stream (`hwtest: netlog PASS
+/// — <n> bytes`). Both are required for this harness to PASS. The
+/// server's serial (with every drop/auth reason — the exact
+/// diagnosis the real MacBook needs) is printed live as `hwtest| …`.
+pub(crate) fn hwtest(root: &Path) -> bool {
+    if !iso_inner(root, true, false, false, false) {
+        return false;
+    }
+    let iso_dir = root.join("target/iso-root");
+    let container = vm_container(root, "hwtest");
+    rm_container(&container); // stale VM from a killed session
+    if !sh(root, "docker", &["build", "-t", TOOLS_IMAGE, "tools"]) {
+        return false;
+    }
+    let args = qemu_std_args_fw(
+        "/iso/os.iso",
+        &format!("tcp:127.0.0.1:{},server,nowait", monitor_port(root)),
+        "stdio",
+        // Two forwards on the same slirp netdev: the sshd repro
+        // harness (:2223 → guest :2222) and netlog (:2224 → guest
+        // :2224, the serial ring over TCP).
+        &[("0.0.0.0", 2223, 2222), ("0.0.0.0", 2224, 2224)],
+    );
+    let mut docker_args: Vec<String> = vec![
+        "run".into(),
+        "--rm".into(),
+        "-i".into(),
+        "--name".into(),
+        container.clone(),
+        "-v".into(),
+        format!("{}:/iso", iso_dir.display()),
+        TOOLS_IMAGE.into(),
+        "sh".into(),
+        "-c".into(),
+        String::from("exec qemu-system-x86_64 \"$@\""),
+        "qemu-system-x86_64".into(),
+    ];
+    docker_args.extend(args.iter().cloned());
+    let mut child = match Command::new("docker")
+        .args(&docker_args)
+        .current_dir(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("xtask hwtest: cannot start docker: {e}");
+            rm_container(&container);
+            return false;
+        }
+    };
+    let rx = spawn_line_reader(&mut child);
+    let mut collected: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut listening = false;
+    while let Ok(line) = rx.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1)),
+    ) {
+        println!("hwtest| {line}");
+        collected.push(line.clone());
+        if line.contains("SSHD_LISTEN_OK") {
+            listening = true;
+            break;
+        }
+        if line.contains("FATAL") {
+            break;
+        }
+    }
+    let mut ok = false;
+    let mut netlog_ok = false;
+    if listening {
+        // 0. netlog first (milestone netlog): the serial ring served
+        //    over TCP on guest :2224. The kernel is inside the sshd
+        //    accept window below — polling the stack, which is exactly
+        //    what pumps the ring — so the history (boot lines) plus a
+        //    live tail are available right now.
+        match netlog_probe(&container) {
+            Ok(bytes) => {
+                netlog_ok = true;
+                println!("hwtest: netlog PASS — {bytes} bytes over 2 sessions");
+            }
+            Err(e) => eprintln!("hwtest: netlog FAIL — {e}"),
+        }
+        // 1. An abrupt mid-KEX connection (open the TCP stream, say
+        //    nothing, hang up): the server's step deadline fires and
+        //    stores the failure reason — the input the banner replay
+        //    below must surface. Keeps the failure path exercised on
+        //    every run.
+        let _ = Command::new("docker")
+            .args([
+                "exec",
+                &container,
+                "bash",
+                "-c",
+                "exec 3<>/dev/tcp/127.0.0.1/2223 && sleep 0.3 && exec 3>&-",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        // 2. Let the server's step deadline (OP_DEADLINE_MS = 10 s)
+        //    fire and `remember_fail` before the replay connection.
+        std::thread::sleep(Duration::from_secs(12));
+        // 3. Drain the server's serial CONTINUOUSLY while the interop
+        //    runs: each failed attempt's reason (step deadline = 10 s)
+        //    must land in this log even when it fires seconds later.
+        eprintln!("hwtest-diag: collector starting");
+        let collector = std::thread::spawn(move || {
+            let mut during = Vec::new();
+            let mut quiet = 0u32;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(line) => {
+                        quiet = 0;
+                        println!("hwtest| {line}");
+                        during.push(line);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        quiet += 1;
+                        // The interop's last phase can be quiet; stop
+                        // only after 30 s of silence (well past it).
+                        if quiet >= 15 {
+                            eprintln!("hwtest-diag: collector quiet-exit");
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        eprintln!("hwtest-diag: collector DISCONNECTED (all senders gone)");
+                        break;
+                    }
+                }
+            }
+            during
+        });
+        ok = run_openssh_interop(&container, "2223");
+        // Remote console: only meaningful once the interop proved the
+        // auth/exec path; two extra exec sessions on the same server.
+        if ok {
+            ok = run_openssh_sh(&container, "2223");
+        }
+        if let Ok(extra) = collector.join() {
+            eprintln!("hwtest-diag: collector delivered {} lines", extra.len());
+            collected.extend(extra);
+        } else {
+            eprintln!("hwtest-diag: collector panicked");
+        }
+    } else {
+        eprintln!("hwtest: the kernel never printed SSHD_LISTEN_OK");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    rm_container(&container);
+    if ok && netlog_ok {
+        println!(
+            "hwtest: PASS — real OpenSSH authenticated over hostfwd; netlog served the serial ring"
+        );
+    } else if ok {
+        eprintln!("hwtest: FAIL — OpenSSH interop passed but netlog did not (see above)");
+    } else {
+        eprintln!("hwtest: FAIL — see the hwtest| server lines above");
+        for line in &collected {
+            if line.contains("sshd") || line.contains("FATAL") || line.contains("hw:") {
+                eprintln!("hwtest| {line}");
+            }
+        }
+    }
+    ok && netlog_ok
+}
+/// One netlog session: connect to the guest's serial-over-TCP port
+/// from **inside** the container (`hostfwd=tcp:0.0.0.0:2224-:2224`
+/// binds the container's own interfaces, so `/dev/tcp/127.0.0.1:2224`
+/// reaches it) and read for `secs` bounded seconds — the stream never
+/// ends on its own (the server keeps streaming the live tail until
+/// the client hangs up, which is what `timeout … cat` does), so the
+/// timeout kill is the *expected* end of an open-ended stream and the
+/// verdict is the content, not the exit status.
+///
+/// Returns the byte count when the stream carries a known boot line
+/// (`hw: bring-up mode` or `BOOT_OK`); a detailed error — bytes
+/// received plus the first lines — otherwise. `session` names the
+/// attempt in the error (the second connection is the regression the
+/// live hardware hit: after one client comes and goes the service
+/// must still deliver bytes to the next one).
+pub(crate) fn netlog_session(container: &str, session: &str, secs: u32) -> Result<usize, String> {
+    // bash provides /dev/tcp (the same idiom the sshd phases use),
+    // coreutils provides `timeout`. Exit 11 = connect refused.
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/2224 || exit 11; timeout {secs} cat <&3");
+    let out = match Command::new("docker")
+        .args(["exec", container, "bash", "-c", &script])
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => return Err(format!("{session}: cannot run docker exec: {e}")),
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.stdout.is_empty() {
+        return Err(format!(
+            "{session}: 0 bytes received (status: {}; stderr: {})",
+            out.status,
+            stderr.trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !text.contains("hw: bring-up mode") && !text.contains("BOOT_OK") {
+        let head: String = text.lines().take(8).map(|l| format!("  {l}\n")).collect();
+        return Err(format!(
+            "{session}: {} bytes received but no known boot line; first lines:\n{head}",
+            out.stdout.len()
+        ));
+    }
+    Ok(out.stdout.len())
+}
+
+/// The netlog phase: **two fast connect-and-hang-up rounds** followed
+/// by **two reading sessions** against the guest's serial-over-TCP
+/// port.
+///
+/// The fast rounds are what `nc -z` does on the live MacBook: the
+/// handshake's final ACK and the FIN arrive back-to-back, and with
+/// the accept loop napping between IRQ0 ticks the server can process
+/// both in a *single* stack poll — it then never observes
+/// `Established` and, with the old `pump`, never re-listens (the
+/// session-reset was gated on `netlog_streaming`). Every later
+/// connection was refused → "0 bytes". The reading sessions prove the
+/// normal history-then-tail stream works *after* those fast clients
+/// came and went (session 2 is the reconnect the single-session
+/// harness never covered).
+///
+/// Returns the total byte count across both reading sessions; a
+/// detailed error naming the failing phase otherwise.
+pub(crate) fn netlog_probe(container: &str) -> Result<usize, String> {
+    // Fast connect + immediate close, no read: two rounds (if the
+    // first wedges the listener, the second round's refused connect
+    // is the error that reports it). Exit 11 = connect refused.
+    for round in 1..=2 {
+        let script = "exec 3<>/dev/tcp/127.0.0.1/2224 || exit 11; exec 3>&-";
+        let out = Command::new("docker")
+            .args(["exec", container, "bash", "-c", script])
+            .output()
+            .map_err(|e| format!("fast close {round}: cannot run docker exec: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "fast close {round}: connect failed (status: {}; stderr: {}) — the listener died after a previous client came and went",
+                out.status,
+                stderr.trim()
+            ));
+        }
+        // Let the server's next poll (≤ one IRQ0 tick away) process
+        // our FIN and re-listen before dialing again: without the
+        // fix this sleep cannot help (nothing ever re-listens), with
+        // it 500 ms is a 50× margin over the ~10 ms poll cadence.
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let first = netlog_session(container, "session 1", 4)?;
+    // Give the server one poll round to process our FIN and re-listen
+    // before dialing again (a same-instant reconnect would race the
+    // state machine rather than test it).
+    std::thread::sleep(Duration::from_secs(1));
+    let second = netlog_session(container, "session 2", 8)?;
+    Ok(first + second)
+}
+/// QEMU repro of the hardware `reemplazo-shell` GRUB entry: boots the
+/// shell-mode ISO (a `shell` module flag — no sshd, no user ELF, no
+/// network chain), waits for the prompt, types `echo SHELLTEST_OK`
+/// through the HMP monitor and requires the echo builtin's **exact
+/// output line** — the same rule as `KEYBOARD_OK`, so the keystroke
+/// echo alone cannot satisfy it. Proves boot → shell-mode entry →
+/// prompt → line discipline → builtin dispatch end to end.
+pub(crate) fn shelltest(root: &Path) -> bool {
+    if !iso_inner(root, false, false, false, true) {
+        return false;
+    }
+    let iso_root = root.join("target/iso-root");
+    let container = vm_container(root, "shelltest");
+    rm_container(&container);
+    // Docker backend: publish the monitor to the host loopback exactly
+    // like `qemu_invocation` — QEMU binds the container's 0.0.0.0 and
+    // `-p` forwards it, so `type_line` can reach it from the host.
+    let port = monitor_port(root);
+    let monitor = format!("tcp:0.0.0.0:{port},server,nowait");
+    let mut args = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "-i".to_string(),
+        "--name".to_string(),
+        container.clone(),
+        "-v".to_string(),
+        format!("{}:/iso", iso_root.display()),
+        "-p".to_string(),
+        format!("127.0.0.1:{port}:{port}"),
+        TOOLS_IMAGE.to_string(),
+        "qemu-system-x86_64".to_string(),
+    ];
+    args.extend(qemu_std_args_ex("/iso/os.iso", &monitor, "stdio", None));
+    let mut child = match Command::new("docker")
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("shelltest: docker: {e}");
+            return false;
+        }
+    };
+    let rx = spawn_line_reader(&mut child);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut entered = false;
+    let mut typed = false;
+    let mut ok = false;
+    while let Ok(line) = rx.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1)),
+    ) {
+        println!("shelltest| {line}");
+        if !entered && line.contains("hw: interactive shell") {
+            entered = true;
+            // Let the prompt settle, then type through the monitor.
+            std::thread::sleep(Duration::from_millis(1500));
+            typed = type_line(
+                root,
+                "echo SHELLTEST_OK",
+                Instant::now() + Duration::from_secs(10),
+            );
+        }
+        if typed && line.trim_end() == "SHELLTEST_OK" {
+            ok = true;
+            break;
+        }
+        if line.contains("FATAL") || line.contains("EXC:") || line.contains("PANIC") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    rm_container(&container);
+    if !entered {
+        eprintln!("shelltest: the interactive-shell marker never appeared");
+    } else if !typed {
+        eprintln!("shelltest: could not type into the QEMU monitor");
+    }
+    ok
+}
+/// Userland smoke: boots the dedicated ISO with the `hello` userland
+/// module and asserts the hito-1 markers (ELF_OK, USER_RUN_OK,
+/// SYSCALL_OK, USER_RETURN_OK) plus hito 2 (SCHED_RR_OK, USER_YIELD_OK,
+/// USER_FAULT_OK) after the unchanged boot chain.
+/// QEMU repro of the MacBook `reemplazo-user` GRUB entry (hello+demo,
+/// no sshd): prints the full serial so a triple fault / hang is visible.
+pub(crate) fn demo_qemu(root: &Path) -> bool {
+    if !iso_inner(root, false, true, true, false) {
+        return false;
+    }
+    let iso_root = root.join("target/iso-root");
+    // The editor needs a volume to open /NOTES.TXT on: the same FAT16
+    // image the FS milestones use (its installer magic also exercises
+    // the boot proofs that run before the demo branch).
+    let disk = iso_root.join("disk.img");
+    if let Err(e) = write_disk_image(&disk) {
+        eprintln!("demo: cannot create the disk image: {e}");
+        return false;
+    }
+    let container = vm_container(root, "demo");
+    rm_container(&container);
+    let port = monitor_port(root);
+    let monitor = format!("tcp:0.0.0.0:{port},server,nowait");
+    let mut args = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "-i".to_string(),
+        "--name".to_string(),
+        container.clone(),
+        "-v".to_string(),
+        format!("{}:/iso", iso_root.display()),
+        // Publish the monitor so the typing phase can reach it (the
+        // same pattern as `qemu_invocation` / `shelltest`).
+        "-p".to_string(),
+        format!("127.0.0.1:{port}:{port}"),
+        TOOLS_IMAGE.to_string(),
+        "qemu-system-x86_64".to_string(),
+    ];
+    args.extend(qemu_std_args_ex("/iso/os.iso", &monitor, "stdio", None));
+    args.push("-drive".to_string());
+    args.push("file=/iso/disk.img,if=ide,format=raw".to_string());
+    let mut child = match Command::new("docker")
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("demo: docker: {e}");
+            return false;
+        }
+    };
+    let rx = spawn_line_reader(&mut child);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut ok = false;
+    let mut typed = false;
+    let mut saved_seen = false;
+    while let Ok(line) = rx.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1)),
+    ) {
+        println!("demo| {line}");
+        if line.contains("demo mode") || line.contains("USER_RUN_OK") {
+            ok = true;
+        }
+        // Editor end-to-end: once the user process has finished its
+        // proofs and entered the interactive editor, type "hi" into it
+        // and press Esc (save & exit). The saved-bytes line proves
+        // NR_KEY_READ -> editor -> gap insert -> FS write-back.
+        if ok && !typed && line.contains("USER_EDITOR_OK") {
+            std::thread::sleep(Duration::from_millis(2500));
+            if type_line(root, "hi", Instant::now() + Duration::from_secs(10)) {
+                std::thread::sleep(Duration::from_millis(800));
+                typed = type_escape(root, Instant::now() + Duration::from_secs(10));
+            }
+        }
+        if line.contains("uedit: saved") {
+            saved_seen = true;
+            break;
+        }
+        if line.contains("FATAL") || line.contains("EXC:") || line.contains("PANIC") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    rm_container(&container);
+    if !saved_seen {
+        eprintln!("demo: the editor never reported a save (typed={typed})");
+    }
+    ok && saved_seen
+}
+
+/// Press Esc in the guest through the HMP monitor (the editor's
+/// save-and-exit key).
+pub(crate) fn type_escape(root: &Path, deadline: Instant) -> bool {
+    let addr = ("127.0.0.1", monitor_port(root));
+    let mut stream = loop {
+        match TcpStream::connect(addr) {
+            Ok(s) => break s,
+            Err(_e) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                eprintln!("demo: monitor unreachable for esc: {e}");
+                return false;
+            }
+        }
+    };
+    writeln!(stream, "sendkey esc").is_ok()
+}
+/// Map one ASCII char to QEMU's `QKeyCode` name (`sendkey <key>`):
+/// letters and digits as-is, `spc` space, `minus`/`dot`/`slash`, `:`
+/// as `shift-semicolon`, and `shift-<key>` for uppercase and `_`. Unknown characters fail the
+/// caller instead of silently typing the wrong line.
+pub(crate) fn key_names(line: &str) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    for ch in line.chars() {
+        keys.push(match ch {
+            'a'..='z' | '0'..='9' => ch.to_string(),
+            'A'..='Z' => format!("shift-{}", ch.to_ascii_lowercase()),
+            ' ' => "spc".into(),
+            '-' => "minus".into(),
+            '_' => "shift-minus".into(),
+            '.' => "dot".into(),
+            '/' => "slash".into(),
+            ':' => "shift-semicolon".into(),
+            _ => return None,
+        });
+    }
+    keys.push("ret".into()); // Enter executes the line
+    Some(keys)
+}
+
+/// Type an arbitrary line into the guest through the HMP monitor
+/// (bounded connect — the monitor may not be listening yet). Unlike
+/// [`type_echo_command`] this is not hardcoded to one command.
+pub(crate) fn type_line(root: &Path, line: &str, deadline: Instant) -> bool {
+    let Some(keys) = key_names(line) else {
+        eprintln!("shelltest: no QKeyCode for a character in {line:?}");
+        return false;
+    };
+    let addr = ("127.0.0.1", monitor_port(root));
+    let mut stream = loop {
+        match TcpStream::connect(addr) {
+            Ok(s) => break s,
+            Err(_e) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                eprintln!("shelltest: monitor unreachable: {e}");
+                return false;
+            }
+        }
+    };
+    for key in keys {
+        if let Err(e) = writeln!(stream, "sendkey {key}") {
+            eprintln!("shelltest: monitor write failed: {e}");
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lane_smoke::BASE_MARKERS;
+
+    /// The ring-3 half of [`SMOKE_USER_MARKERS`], after the boot chain.
+    const RING3_TAIL: [&str; 17] = [
+        "ELF_OK",
+        "gfx: ring-3 compositor installed",
+        "USER_RUN_OK",
+        "SYSCALL_OK",
+        "USER_CONSOLE_OK",
+        "USER_SHELL_OK",
+        "USER_FS_OK",
+        "USER_EDITOR_OK",
+        "USER_SURFACE_OK",
+        "USER_WINDOW_OK",
+        "USER_NET_OK",
+        "USER_EVENT_WAITING",
+        "USER_EVENT_OK",
+        "USER_RETURN_OK",
+        "SCHED_RR_OK",
+        "USER_YIELD_OK",
+        "USER_FAULT_OK",
+    ];
+
+    /// The user lane must carry the **unchanged** plain boot chain (the 21
+    /// boot markers through `INT_OK`, then `SHELL_OK`) followed by exactly
+    /// [`RING3_TAIL`] in emission order. Mutating any single entry of either
+    /// half turns this red — the lane's proof value is the chain itself, so a
+    /// silent edit to it is a regression, not a rename.
+    #[test]
+    fn smoke_user_chain_is_the_boot_chain_plus_the_ring3_proofs() {
+        let mut boot: Vec<&str> = BASE_MARKERS[..21].to_vec();
+        boot.push("SHELL_OK");
+        assert_eq!(BASE_MARKERS[20], "INT_OK");
+        assert_eq!(&SMOKE_USER_MARKERS[..boot.len()], boot.as_slice());
+        assert_eq!(&SMOKE_USER_MARKERS[boot.len()..], RING3_TAIL.as_slice());
+    }
+
+    /// The real HMP action fires on `USER_EVENT_WAITING` and can only ever sit
+    /// inside the boot phase (the last marker, `USER_FAULT_OK`, has no
+    /// keystroke). Pins the index the lane's action tuple depends on.
+    #[test]
+    fn smoke_user_event_action_sits_on_the_waiting_marker() {
+        let index = SMOKE_USER_MARKERS
+            .iter()
+            .position(|marker| *marker == "USER_EVENT_WAITING")
+            .expect("USER_EVENT_WAITING is part of the chain");
+        assert!(index + 1 < SMOKE_USER_MARKERS.len());
+        assert_eq!(SMOKE_USER_MARKERS[index + 1], "USER_EVENT_OK");
+    }
+}

@@ -1,0 +1,1025 @@
+//! The SSH lane: `smoke-ssh` runs **two** co-resident VMs in one container —
+//! our client against the kernel's sshd, then the container's **real**
+//! OpenSSH client as the second connection — plus the key material both VMs
+//! are built from and the serial predicate that keeps installer/push output
+//! out of the lane.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::build::iso;
+use crate::disk::{README_CONTENT, write_fat16_image};
+use crate::lane_common::{
+    guest_halt_diagnostic, ignore_marker, monitor_port, monitor_port_n, spawn_line_reader,
+    vm_container, wait_for_markers,
+};
+use crate::mocks::write_chat_mock;
+use crate::qemu::{host_qemu, qemu_std_args_ex, rm_container, stop_vm};
+use crate::{TOOLS_IMAGE, sh};
+
+/// S5 + the OpenSSH interop phase: the two-VM sshd proof
+/// (`cargo xtask smoke-ssh`).
+///
+/// One container, two QEMUs started together:
+///
+/// - **VM1 (server)** boots with a FAT16 disk carrying `/HOST.BIN` (a
+///   generated ed25519 host-key seed) and `/AUTH.KEY` (the *client*
+///   key's `ssh-ed25519 <blob>` line). Its kernel starts the sshd on
+///   guest :2222 and waits for connections — first VM2's own client,
+///   then the interop phase below.
+/// - **VM2 (client)** boots with a disk carrying `/CLIENT.BIN` (the
+///   matching seed). After its normal boot chain it connects to
+///   `10.0.2.2:2222` — slirp's gateway is the container's loopback,
+///   where VM1's `-netdev user,...,hostfwd=tcp:0.0.0.0:2222-:2222`
+///   listens — authenticates with `publickey`, execs
+///   `echo SSHD_EXEC_OK` and prints `SSHD_OK` / `SSHD_EXEC_OK`.
+/// - **Interop**: once VM2's chain passed, xtask `docker exec`s a
+///   **real OpenSSH client** inside the same container (its loopback
+///   is where :2222 is published) against the same sshd, as the
+///   second connection of the same boot, and requires the exec output
+///   `INTEROP_OK` — plus the kernel's `SSHD_INTEROP_OK` on VM1's
+///   serial. This is the regression net for the live-hardware finding
+///   (Debian's OpenSSH got `Permission denied (publickey)` against the
+///   real MacBook while our own client passed; see
+///   docs/git-ssh-deps.md §B).
+///
+/// VM1's serial goes to `target/iso-root/sshd-server-serial.log` (the
+/// bind mount at `/iso`, so the host can read it); after a successful run it
+/// is retained under `target/smoke-ssh-logs/` with a per-run filename, outside
+/// the directory later ISO builds wipe, and its path is printed. VM2's serial
+/// is the container's stdout, drained exactly like `boot_assert`'s. Both VMs
+/// die with the container (`docker rm -f`), on every exit path.
+///
+/// Keys are generated per run from **one** `ssh-keygen` invocation:
+/// the OpenSSH private file `target/iso-root/interop_key` (the
+/// interop client's `-i` key, never on any disk image the guest
+/// reads), `/CLIENT.BIN`'s seed and `/AUTH.KEY`'s line all come from
+/// that same key; VM1's host-key seed still comes from
+/// `/dev/urandom`. None of it is printed or committed — only the
+/// fingerprint the kernels log.
+pub(crate) fn smoke_ssh(root: &Path) -> bool {
+    if !iso(root) {
+        return false;
+    }
+    let iso_dir = root.join("target/iso-root");
+    let server_disk = iso_dir.join("sshd-server.img");
+    let client_disk = iso_dir.join("sshd-client.img");
+
+    let mut client_seed = [0u8; 32];
+    let mut server_seed = [0u8; 32];
+    let mut authorized = Vec::new();
+    if let Err(e) = generate_ssh_smoke_keys(
+        &iso_dir,
+        &mut client_seed,
+        &mut server_seed,
+        &mut authorized,
+    ) {
+        eprintln!("xtask: smoke-ssh: cannot generate the keypair: {e}");
+        return false;
+    }
+
+    let written = write_ssh_smoke_volumes(
+        &server_disk,
+        &client_disk,
+        &server_seed,
+        &client_seed,
+        &authorized,
+    );
+    // The seeds only ever needed to exist in those two images.
+    client_seed.fill(0);
+    server_seed.fill(0);
+    if let Err(e) = written {
+        eprintln!("xtask: smoke-ssh: cannot create the disk images: {e}");
+        return false;
+    }
+
+    run_two_vm_ssh(root, &iso_dir, &server_disk, &client_disk)
+}
+
+/// Build the SSH lane's two ordinary FAT16 key volumes. Keeping both actual
+/// call sites in one helper lets the host suite prove that neither volume can
+/// reacquire the installer source magic: a marked volume would run the
+/// checkout/store/push proofs in both VMs, which this lane explicitly forbids.
+pub(crate) fn write_ssh_smoke_volumes(
+    server_disk: &Path,
+    client_disk: &Path,
+    server_seed: &[u8; 32],
+    client_seed: &[u8; 32],
+    authorized: &[u8],
+) -> std::io::Result<()> {
+    write_fat16_image(
+        server_disk,
+        &[
+            ("README.TXT", README_CONTENT),
+            ("HOST.BIN", &server_seed[..]),
+            ("AUTH.KEY", authorized),
+        ],
+        false,
+    )
+    .and_then(|()| {
+        write_fat16_image(
+            client_disk,
+            &[
+                ("README.TXT", README_CONTENT),
+                ("CLIENT.BIN", &client_seed[..]),
+            ],
+            false,
+        )
+    })
+}
+
+/// The client VM's chain: its normal boot still resolves/fetches GitHub
+/// (DNS_OK, SSH_KEX_OK), then the S5 leg prints SSHD_OK after auth and
+/// SSHD_EXEC_OK after the exec output came back.
+pub(crate) const SSH_CLIENT_MARKERS: [&str; 4] =
+    ["DNS_OK", "SSH_KEX_OK", "SSHD_OK", "SSHD_EXEC_OK"];
+/// The server VM's chain, asserted from its serial file: listen →
+/// VM2's session → the **OpenSSH interop** session (`SSHD_INTEROP_OK`
+/// is printed by the kernel after the second connection authenticated
+/// and ran its exec — the interop client's own `INTEROP_OK` output is
+/// asserted separately by [`run_openssh_interop`]).
+pub(crate) const SSH_SERVER_MARKERS: [&str; 4] = [
+    "SSHD_LISTEN_OK",
+    "SSHD_KEXINIT_OK",
+    "SSHD_SESSION_OK",
+    "SSHD_INTEROP_OK",
+];
+
+/// Output that proves an SSH-lane VM ran installer or push work. The lane's
+/// volumes are ordinary key volumes, so none of these strings is legitimate in
+/// either serial stream. `NETINST_OK` precedes `INST_OK` because the former
+/// contains the latter; reporting the more specific marker keeps failures
+/// actionable. Network/git-fetch markers (`E1000_OK`, `NET_OK`, `PING_OK`,
+/// `DHCP_OK`, `DNS_OK`, `TCP_OK`, `TLS_OK`, `HTTP_OK`, `GIT_LSREMOTE_OK`,
+/// `GIT_FETCH_OK`, and `AHCI_OK`) are intentionally absent: they are valid in
+/// this lane and must never be rejected.
+pub(crate) const SSH_FORBIDDEN_SERIAL_MARKERS: [&str; 10] = [
+    "git: push:",
+    "BLK_OK",
+    "FAT_OK",
+    "FS_WRITE_OK",
+    "FS_TREE_OK",
+    "GIT_CHECKOUT_OK",
+    "GIT_STORE_OK",
+    "GIT_PUSH_OK",
+    "NETINST_OK",
+    "INST_OK",
+];
+
+/// Return the first forbidden installer/push string in one captured serial
+/// stream. Both the lane and its hostile-input tests call this exact predicate,
+/// so the tests cannot pass against a different rule from the live assertion.
+pub(crate) fn forbidden_ssh_serial_marker(serial: &str) -> Option<&'static str> {
+    SSH_FORBIDDEN_SERIAL_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| serial.contains(marker))
+}
+
+/// Budget for the whole two-VM exchange (both boots + KEX + auth +
+/// exec). The client's own boot chain (GitHub TLS/git/ssh) is the bulk.
+pub(crate) const SSH_SMOKE_TIMEOUT: Duration = Duration::from_secs(90);
+/// The OpenSSH interop phase's own budget: it starts only after VM2's
+/// chain finished, and retries `ssh` while the server is still closing
+/// session 1 / opening its second accept window.
+pub(crate) const SSH_INTEROP_TIMEOUT: Duration = Duration::from_secs(60);
+/// The per-run interop key file: host path `<iso>/interop_key`,
+/// container path [`INTEROP_KEY_CONTAINER`] — one `ssh-keygen` keypair
+/// shared by `/CLIENT.BIN`, `/AUTH.KEY` and this file.
+pub(crate) const INTEROP_KEY_FILE: &str = "interop_key";
+/// Where the tools container sees [`INTEROP_KEY_FILE`] (the bind mount
+/// at `/iso`).
+pub(crate) const INTEROP_KEY_CONTAINER: &str = "/iso/interop_key";
+/// The exec command the interop client runs — its echoed output is the
+/// assertion token.
+pub(crate) const INTEROP_COMMAND: &str = "echo INTEROP_OK";
+/// The token the remote `echo` must produce back on the client's
+/// stdout.
+pub(crate) const INTEROP_TOKEN: &str = "INTEROP_OK";
+
+/// One ed25519 keypair for the harness, from **one** `ssh-keygen`
+/// invocation: the OpenSSH private-key file (`<iso>/interop_key`,
+/// read by the real `ssh` of the interop phase), VM2's `/CLIENT.BIN`
+/// seed, and the `/AUTH.KEY` line VM1 compares against all carry the
+/// same key; only VM1's host-key seed still comes from
+/// `/dev/urandom`. `ed25519-dalek` is xtask-only (review in
+/// `xtask/Cargo.toml`).
+///
+/// The OpenSSH file is parsed here (not converted with another tool)
+/// because its `openssh-key-v1` private section is exactly the module
+/// layout of `keyfile::module_config`: a 64-byte block of
+/// `seed ‖ pub`. Three independent checks must agree before anything
+/// is written — the file's own public half, the seed's
+/// `ed25519-dalek` derivation, and the `.pub` line ssh-keygen wrote —
+/// so a parser bug fails loudly at generation time instead of looking
+/// like an auth failure later.
+pub(crate) fn generate_ssh_smoke_keys(
+    iso_dir: &Path,
+    client_seed: &mut [u8; 32],
+    server_seed: &mut [u8; 32],
+    authorized: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use ed25519_dalek::SigningKey;
+    use std::io::{Error, Read};
+
+    let key_path = iso_dir.join(INTEROP_KEY_FILE);
+    let pub_path = format!("{}.pub", key_path.display());
+    // ssh-keygen refuses to overwrite; the previous run's key is
+    // dead the moment this one exists.
+    let _ = std::fs::remove_file(&key_path);
+    let _ = std::fs::remove_file(&pub_path);
+    let status = Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "reemplazo-smoke",
+            "-f",
+        ])
+        .arg(&key_path)
+        .status()?;
+    if !status.success() {
+        return Err(Error::other("ssh-keygen could not write the interop key"));
+    }
+
+    let (seed, public) = parse_openssh_ed25519(&std::fs::read(&key_path)?)?;
+
+    // Cross-check 1: the seed must derive the public key it ships
+    // with (this is the same math the kernel client and sshd do).
+    if SigningKey::from_bytes(&seed).verifying_key().to_bytes() != public {
+        return Err(Error::other(
+            "interop key: seed does not derive the bundled public key",
+        ));
+    }
+    // Cross-check 2: the `.pub` line must carry the same key blob.
+    let pub_text = std::fs::read_to_string(&pub_path)?;
+    let mut parts = pub_text.split_whitespace();
+    let (alg, b64) = match (parts.next(), parts.next()) {
+        (Some(alg), Some(b64)) => (alg, b64),
+        _ => return Err(Error::other("interop key: malformed .pub line")),
+    };
+    if alg != "ssh-ed25519" {
+        return Err(Error::other("interop key: .pub line is not ssh-ed25519"));
+    }
+    let mut blob = [0u8; ssh_wire::ED25519_KEY_BLOB_LEN];
+    let m = ssh_wire::base64_decode(b64.as_bytes(), &mut blob)
+        .ok_or_else(|| Error::other("interop key: .pub line is not base64"))?;
+    let from_pub_line =
+        ssh_wire::parse_ed25519_key_blob(&blob[..m]).map_err(|_| Error::other("interop key"))?;
+    if from_pub_line != public {
+        return Err(Error::other(
+            "interop key: .pub line and private key disagree",
+        ));
+    }
+
+    client_seed.copy_from_slice(&seed);
+
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    server_seed.copy_from_slice(&bytes);
+    bytes.fill(0);
+
+    // The authorized-keys line from the same public half.
+    let n = ssh_wire::ed25519_key_blob(&public, &mut blob)
+        .ok_or_else(|| Error::other("key blob does not fit"))?;
+    let mut b64 = [0u8; 96];
+    let m = ssh_wire::base64_encode(&blob[..n], true, &mut b64)
+        .ok_or_else(|| Error::other("base64 does not fit"))?;
+    authorized.clear();
+    authorized.extend_from_slice(b"ssh-ed25519 ");
+    authorized.extend_from_slice(&b64[..m]);
+    authorized.extend_from_slice(b" reemplazo-smoke\n");
+    Ok(())
+}
+
+/// Parse an unencrypted `openssh-key-v1` ed25519 private key (what
+/// `ssh-keygen -t ed25519 -N ''` writes) into `(seed, public)`.
+///
+/// Layout (PROTOCOL.key + sshkey.c, verified against a live
+/// ssh-keygen file): magic, `ciphername = none`, `kdfname = none`,
+/// empty KDF options, `nkeys = 1`, the public section
+/// `string "ssh-ed25519" ‖ string <32>`, then the private section:
+/// two equal `checkint` words, `string "ssh-ed25519"`, `string <32>`
+/// (the public key again), `string <64>` (`seed ‖ pub`), the comment
+/// string, and `1,2,3,…` padding to an 8-byte boundary. Fail-closed:
+/// every one of those is checked, trailing bytes are refused, and the
+/// key bytes themselves never reach an error message.
+pub(crate) fn parse_openssh_ed25519(file: &[u8]) -> std::io::Result<([u8; 32], [u8; 32])> {
+    use std::io::{Error, ErrorKind};
+
+    fn bad(msg: &'static str) -> Error {
+        Error::new(ErrorKind::InvalidData, msg)
+    }
+    fn take<'a>(buf: &'a [u8], at: &mut usize, n: usize) -> std::io::Result<&'a [u8]> {
+        let end = at
+            .checked_add(n)
+            .ok_or_else(|| bad("key offset overflow"))?;
+        let slice = buf.get(*at..end).ok_or_else(|| bad("key file truncated"))?;
+        *at = end;
+        Ok(slice)
+    }
+    fn word(buf: &[u8], at: &mut usize) -> std::io::Result<u32> {
+        let s = take(buf, at, 4)?;
+        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+    fn field<'a>(buf: &'a [u8], at: &mut usize) -> std::io::Result<&'a [u8]> {
+        let n = usize::try_from(word(buf, at)?).map_err(|_| bad("key field length"))?;
+        take(buf, at, n)
+    }
+
+    // The PEM armor: take the base64 between the BEGIN/END lines and
+    // drop interior whitespace (the strict decoder allows it only at
+    // the ends).
+    let text = std::str::from_utf8(file).map_err(|_| bad("key file is not PEM text"))?;
+    let begin = "-----BEGIN OPENSSH PRIVATE KEY-----";
+    let end = "-----END OPENSSH PRIVATE KEY-----";
+    let body = text
+        .split_once(begin)
+        .and_then(|(_, rest)| rest.split_once(end))
+        .map(|(body, _)| body)
+        .ok_or_else(|| bad("key file has no OPENSSH PRIVATE KEY armor"))?;
+    let mut b64 = String::with_capacity(body.len());
+    for c in body.chars() {
+        if !c.is_whitespace() {
+            b64.push(c);
+        }
+    }
+    let mut raw = [0u8; 512];
+    let n = ssh_wire::base64_decode(b64.as_bytes(), &mut raw)
+        .ok_or_else(|| bad("key body is not base64"))?;
+    let key = &raw[..n];
+
+    const MAGIC: &[u8] = b"openssh-key-v1\0";
+    let mut at = 0usize;
+    if take(key, &mut at, MAGIC.len())? != MAGIC {
+        return Err(bad("key body is not openssh-key-v1"));
+    }
+    if field(key, &mut at)? != b"none" {
+        return Err(bad("interop key is encrypted (want none cipher)"));
+    }
+    if field(key, &mut at)? != b"none" {
+        return Err(bad("interop key uses a KDF (want none)"));
+    }
+    let _kdf_options = field(key, &mut at)?;
+    if word(key, &mut at)? != 1 {
+        return Err(bad("interop key must hold exactly one key"));
+    }
+
+    // The public section: `string "ssh-ed25519" ‖ string <32>`.
+    let public_section = field(key, &mut at)?;
+    let public = ssh_wire::parse_ed25519_key_blob(public_section)
+        .map_err(|_| bad("interop key public section is malformed"))?;
+
+    // The private section.
+    let priv_section = field(key, &mut at)?;
+    let mut p = 0usize;
+    let check1 = word(priv_section, &mut p)?;
+    let check2 = word(priv_section, &mut p)?;
+    if check1 != check2 {
+        return Err(bad("interop key checkints differ (corrupt key)"));
+    }
+    if field(priv_section, &mut p)? != b"ssh-ed25519" {
+        return Err(bad("interop key private section is not ed25519"));
+    }
+    let section_public = field(priv_section, &mut p)?;
+    if section_public != public {
+        return Err(bad("interop key public halves disagree"));
+    }
+    let block = field(priv_section, &mut p)?;
+    let block: [u8; 64] = block
+        .try_into()
+        .map_err(|_| bad("private block is not 64 bytes"))?;
+    let _comment = field(priv_section, &mut p)?;
+    // Trailing padding: 1,2,3,… to the 8-byte boundary.
+    let mut pad = 1u8;
+    while p < priv_section.len() {
+        if priv_section[p] != pad {
+            return Err(bad("interop key padding is wrong"));
+        }
+        pad = pad.wrapping_add(1);
+        p += 1;
+    }
+    if at != key.len() {
+        return Err(bad("trailing bytes after the openssh key"));
+    }
+
+    // `seed ‖ pub` — the same split `keyfile::module_config` makes of
+    // the hardware `sshd` module.
+    let seed: [u8; 32] = block[..32]
+        .try_into()
+        .map_err(|_| bad("seed half is not 32 bytes"))?;
+    let block_public: [u8; 32] = block[32..]
+        .try_into()
+        .map_err(|_| bad("public half is not 32 bytes"))?;
+    if block_public != public {
+        return Err(bad("private block's public half disagrees"));
+    }
+    Ok((seed, public))
+}
+
+/// Build and run the two QEMUs in one container; assert the client's
+/// markers on stdout and the server's on its serial file. Every exit
+/// path kills the container (the orphan discipline).
+pub(crate) fn run_two_vm_ssh(
+    root: &Path,
+    iso_dir: &Path,
+    server_disk: &Path,
+    client_disk: &Path,
+) -> bool {
+    if host_qemu() {
+        // Two VMs need a shared `hostfwd` on :2222; the documented
+        // backend for the smokes is the tools container (AGENTS.md).
+        eprintln!(
+            "xtask: smoke-ssh runs the two VMs inside {TOOLS_IMAGE}; \
+             the host-QEMU backend is not supported for this mode"
+        );
+        return false;
+    }
+    if let Err(e) = write_chat_mock(iso_dir) {
+        eprintln!("xtask: smoke-ssh: cannot write the chat mock: {e}");
+        return false;
+    }
+    // Deliberately no push responses and no push-capture cleanup: :8090 and
+    // :8091 stay closed in this lane, so any installer/push regression fails
+    // loudly instead of occasionally serialising behind a responder.
+    let container = vm_container(root, "smoke-ssh");
+    rm_container(&container); // stale VM from a killed session
+    if !sh(root, "docker", &["build", "-t", TOOLS_IMAGE, "tools"]) {
+        return false;
+    }
+
+    let server_log = iso_dir.join("sshd-server-serial.log");
+    let _ = std::fs::remove_file(&server_log);
+
+    let server_name = match server_disk.file_name().and_then(|n| n.to_str()) {
+        Some(name) => name,
+        None => return false,
+    };
+    let client_name = match client_disk.file_name().and_then(|n| n.to_str()) {
+        Some(name) => name,
+        None => return false,
+    };
+
+    // VM1: serial to the bind-mounted iso dir, guest :2222 published on
+    // the container's loopback (VM2's slirp gateway).
+    let mut server_args = qemu_std_args_ex(
+        "/iso/os.iso",
+        &format!("tcp:0.0.0.0:{},server,nowait", monitor_port_n(root, 1)),
+        "file:/iso/sshd-server-serial.log",
+        Some(("0.0.0.0", 2222, 2222)),
+    );
+    server_args.push("-drive".into());
+    server_args.push(format!("file=/iso/{server_name},if=ide,format=raw"));
+
+    // VM2: serial on the container's stdout (the markers xtask reads).
+    let mut client_args = qemu_std_args_ex(
+        "/iso/os.iso",
+        &format!("tcp:127.0.0.1:{},server,nowait", monitor_port(root)),
+        "stdio",
+        None,
+    );
+    client_args.push("-drive".into());
+    client_args.push(format!("file=/iso/{client_name},if=ide,format=raw"));
+
+    let server_cmd = format!("qemu-system-x86_64 {}", join_shell_args(&server_args));
+    let script = format!(
+        "{} {} >/dev/null 2>&1 & exec qemu-system-x86_64 \"$@\"",
+        mock_loop_prefix(),
+        server_cmd
+    );
+
+    let mut docker_args: Vec<String> = vec![
+        "run".into(),
+        "--rm".into(),
+        "-i".into(),
+        "--name".into(),
+        container.clone(),
+        "-v".into(),
+        format!("{}:/iso", iso_dir.display()),
+        TOOLS_IMAGE.into(),
+        "sh".into(),
+        "-c".into(),
+        script,
+        "qemu-system-x86_64".into(),
+    ];
+    docker_args.extend(client_args.iter().cloned());
+
+    let mut child = match Command::new("docker")
+        .args(&docker_args)
+        .current_dir(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("xtask: smoke-ssh: cannot start docker: {e}");
+            rm_container(&container);
+            return false;
+        }
+    };
+    let rx = spawn_line_reader(&mut child);
+
+    let mut next_marker = 0usize;
+    let mut collected: Vec<String> = Vec::new();
+    let (client_ok, client_halt) = match wait_for_markers(
+        &rx,
+        &SSH_CLIENT_MARKERS,
+        &mut next_marker,
+        &mut collected,
+        SSH_CLIENT_MARKERS.len(),
+        Instant::now() + SSH_SMOKE_TIMEOUT,
+        false,
+        &mut ignore_marker,
+    ) {
+        Ok(ok) => (ok, None),
+        Err(line) => (false, Some(line)),
+    };
+
+    // OpenSSH interop phase — while the container (and VM1's sshd,
+    // now opening its second accept window) is still alive. The real
+    // `ssh` runs *inside* the container: guest :2222 is published on
+    // that network namespace's loopback, which the host cannot reach,
+    // so `docker exec` is the clean way in (no sidecar needed).
+    let interop_ok = if client_ok {
+        run_openssh_interop(&container, "2222")
+    } else {
+        eprintln!("smoke-ssh: interop skipped (the client VM's chain failed first)");
+        false
+    };
+    if interop_ok {
+        // The kernel prints SSHD_INTEROP_OK only after the interop
+        // session completed; get it into the bind-mounted serial file
+        // before the container is killed.
+        let _ = wait_for_file_markers(
+            &server_log,
+            &["SSHD_INTEROP_OK"],
+            Instant::now() + Duration::from_secs(5),
+        );
+    }
+
+    let mut no_mock = None;
+    stop_vm(&mut child, Some(&container), &mut no_mock);
+
+    // `wait_for_markers` stops at the final positive marker. Drain the rest of
+    // the now-stopped client's pipe before applying the negative assertion, so
+    // trailing installer output cannot hide behind an early SSHD_EXEC_OK.
+    let drain_deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(line) => collected.push(line),
+            Err(_) => break,
+        }
+    }
+
+    // The server's serial is a host-visible file (bind mount). Its last
+    // marker may still be in flight when the client finishes, so poll
+    // briefly before judging.
+    let server_ok = wait_for_file_markers(
+        &server_log,
+        &SSH_SERVER_MARKERS,
+        Instant::now() + Duration::from_secs(5),
+    );
+    let client_serial = collected.join("\n");
+    let server_serial = std::fs::read_to_string(&server_log).unwrap_or_default();
+    let client_forbidden = forbidden_ssh_serial_marker(&client_serial);
+    let server_forbidden = forbidden_ssh_serial_marker(&server_serial);
+    let serials_ok = client_forbidden.is_none() && server_forbidden.is_none();
+    let positive_ok = client_ok && interop_ok && server_ok && serials_ok;
+
+    // A successful run must leave its server stream available for independent
+    // review. Do not call the lane green if that evidence cannot be retained.
+    let mut retained_server_log = None;
+    if positive_ok {
+        match retain_ssh_server_serial(root, &server_log) {
+            Ok(path) => retained_server_log = Some(path),
+            Err(e) => eprintln!(
+                "smoke-ssh: FAIL — cannot retain the successful server serial outside \
+                 target/iso-root: {e}"
+            ),
+        }
+    }
+
+    if let Some(retained) = retained_server_log {
+        println!(
+            "smoke-ssh: PASS — client {}; server {}; interop OpenSSH echoed {INTEROP_TOKEN}",
+            SSH_CLIENT_MARKERS.join(" + "),
+            SSH_SERVER_MARKERS.join(" + ")
+        );
+        println!(
+            "smoke-ssh: server serial retained at {}",
+            retained.display()
+        );
+        return true;
+    }
+
+    if let Some(line) = client_halt.as_deref() {
+        eprintln!(
+            "smoke-ssh: FAIL — client {}",
+            guest_halt_diagnostic(&SSH_CLIENT_MARKERS, next_marker, line)
+        );
+    } else if !client_ok {
+        let missing = SSH_CLIENT_MARKERS[next_marker..].join(" + ");
+        eprintln!("smoke-ssh: FAIL — client missing {missing} within {SSH_SMOKE_TIMEOUT:?}");
+    }
+    if client_ok && !interop_ok {
+        eprintln!(
+            "smoke-ssh: FAIL — OpenSSH interop phase failed within {SSH_INTEROP_TIMEOUT:?} \
+             (server verdicts are in the serial dump below)"
+        );
+    }
+    if !server_ok {
+        eprintln!(
+            "smoke-ssh: FAIL — server did not print {} in order",
+            SSH_SERVER_MARKERS.join(" + ")
+        );
+    }
+    if let Some(marker) = client_forbidden {
+        eprintln!(
+            "smoke-ssh: FAIL — client serial contains forbidden installer/push output {marker:?}"
+        );
+    }
+    if let Some(marker) = server_forbidden {
+        eprintln!(
+            "smoke-ssh: FAIL — server serial contains forbidden installer/push output {marker:?}"
+        );
+    }
+    for line in &collected {
+        eprintln!("smoke-ssh| {line}");
+    }
+    for line in server_serial.lines() {
+        eprintln!("smoke-ssh|srv| {line}");
+    }
+    false
+}
+
+/// Preserve one successful server serial per run outside `target/iso-root`,
+/// whose contents later ISO builds wipe. The nanosecond timestamp and process
+/// id make the name per-run; `create_new` refuses to overwrite prior evidence.
+pub(crate) fn retain_ssh_server_serial(root: &Path, server_log: &Path) -> std::io::Result<PathBuf> {
+    let dir = root.join("target/smoke-ssh-logs");
+    std::fs::create_dir_all(&dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?
+        .as_nanos();
+    let retained = dir.join(format!(
+        "sshd-server-serial-{stamp}-{}.log",
+        std::process::id()
+    ));
+    let mut input = std::fs::File::open(server_log)?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&retained)?;
+    std::io::copy(&mut input, &mut output)?;
+    Ok(retained)
+}
+
+/// The OpenSSH interop phase of `smoke-ssh`: run a **real** OpenSSH
+/// client (the tools container's `ssh`, Debian's own package) against
+/// VM1's sshd as its *second* connection, and require the exec output
+/// to come back.
+///
+/// Why `docker exec`: VM1's `-netdev user,...,hostfwd=tcp:0.0.0.0:2222`
+/// publishes guest :2222 on the **container's** loopback (that is
+/// where VM2's slirp gateway leads too), and on Docker Desktop the
+/// container's loopback is not reachable from the host — so the
+/// client must run inside that network namespace. The container is
+/// still alive here (`stop_vm` comes later), so a plain `docker exec`
+/// is the whole story; no sidecar container is needed.
+///
+/// Retry policy: `ssh` exits for two very different reasons.
+/// Connection-level failures (`refused`/`timed out` — the server is
+/// still closing session 1 or opening its second accept window) are
+/// retried until [`SSH_INTEROP_TIMEOUT`]; an **auth verdict** —
+/// `Permission denied` after a full handshake — is definitive and
+/// ends the loop at once, so the exact failure the real MacBook hit
+/// is reported verbatim instead of being masked by later retries.
+/// Every attempt's output is echoed into the harness log either way.
+pub(crate) fn run_openssh_interop(container: &str, port: &str) -> bool {
+    // Belt and braces: bind-mounted files can surface with loose
+    // modes on some Docker Desktop filesystems, and ssh refuses a
+    // private key that is not its owner's to read only.
+    let _ = Command::new("docker")
+        .args(["exec", container, "chmod", "600", INTEROP_KEY_CONTAINER])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let ssh_args = [
+        "exec",
+        // The macOS client sends `env LANG=…` before `exec` (its
+        // ssh_config has `SendEnv LANG LC_*`); the container shipped
+        // without LANG, so the env request never happened here and a
+        // server that drops on it (the `TrailingGarbage` bug behind
+        // the live-hardware exec failure) passed QEMU. Setting LANG
+        // makes this harness exercise the same request path as the
+        // real machine.
+        "-e",
+        "LANG=en_US.UTF-8",
+        container,
+        "ssh",
+        "-i",
+        INTEROP_KEY_CONTAINER,
+        "-p",
+        port,
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "GlobalKnownHostsFile=/dev/null",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "PreferredAuthentications=publickey",
+        "-o",
+        "ConnectTimeout=3",
+        "reemplazo@127.0.0.1",
+        INTEROP_COMMAND,
+    ];
+    let deadline = Instant::now() + SSH_INTEROP_TIMEOUT;
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let out = Command::new("docker").args(ssh_args).output();
+        match out {
+            Ok(o) => {
+                let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&o.stderr));
+                for line in text.lines() {
+                    println!("smoke-ssh|interop| {line}");
+                }
+                if o.status.success() && text.contains(INTEROP_TOKEN) {
+                    println!(
+                        "smoke-ssh|interop: PASS — real OpenSSH authenticated (attempt {attempt})"
+                    );
+                    return true;
+                }
+                // A full handshake that ends in `Permission denied` is
+                // the server's verdict on the auth path itself — no
+                // retry can change it, and retrying would bury it.
+                if text.contains("Permission denied") {
+                    eprintln!("smoke-ssh: FAIL — OpenSSH got a publickey verdict from the sshd");
+                    return false;
+                }
+            }
+            Err(e) => {
+                eprintln!("smoke-ssh: cannot run the interop ssh in {container}: {e}");
+                return false;
+            }
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "smoke-ssh: FAIL — OpenSSH interop gave up after {attempt} attempts \
+                 within {SSH_INTEROP_TIMEOUT:?} (last output above)"
+            );
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The remote console (`sh <builtin>`) through the container's real
+/// OpenSSH client: the exec output must contain the builtin's own
+/// console text, proving the `console.rs` capture round-trip
+/// (ssh exec → shell builtin → mirrored print → captured → channel).
+/// One attempt per probe; a failure is a FAIL, not a retry loop.
+pub(crate) fn run_openssh_sh(container: &str, port: &str) -> bool {
+    const PROBES: [(&str, &str); 2] = [("sh help", "commands:"), ("sh meminfo", "frames free")];
+    for (command, expect) in PROBES {
+        let out = Command::new("docker")
+            .args([
+                "exec",
+                container,
+                "ssh",
+                "-i",
+                INTEROP_KEY_CONTAINER,
+                "-p",
+                port,
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "GlobalKnownHostsFile=/dev/null",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "PreferredAuthentications=publickey",
+                "-o",
+                "ConnectTimeout=5",
+                "reemplazo@127.0.0.1",
+                command,
+            ])
+            .output();
+        match out {
+            Ok(o) => {
+                let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&o.stderr));
+                for line in text.lines() {
+                    println!("hwtest|sh| {line}");
+                }
+                if o.status.success() && text.contains(expect) {
+                    println!("hwtest: sh PASS — {command} returned its console output");
+                } else {
+                    eprintln!(
+                        "hwtest: sh FAIL — {command} did not return {expect:?} (output above)"
+                    );
+                    return false;
+                }
+            }
+            Err(e) => {
+                eprintln!("hwtest: sh FAIL — cannot run ssh in {container}: {e}");
+                return false;
+            }
+        }
+    }
+    true
+}
+/// The A3/A5 chat mock without the `exec` tail: the two-VM script needs
+/// it in the background beside the server VM (same five connections
+/// per port, same `/iso` response files — VM2 is the only VM that
+/// posts; `:8098` keeps the A4 SSE proof alive on both VMs). Both VMs boot
+/// ordinary, unmarked key volumes and push nothing. There is deliberately no
+/// G6 push responder here: `:8090` and `:8091` stay closed so a reintroduced
+/// push fails immediately instead of racing a serial mock.
+pub(crate) fn mock_loop_prefix() -> String {
+    "for i in 1 2 3 4 5; do \
+     nc -l -s 127.0.0.1 -p 8099 < /iso/chat-mock-response.txt > /dev/null 2>&1 || true; \
+     done & \
+     for i in 1 2 3 4 5; do \
+     nc -l -s 127.0.0.1 -p 8098 < /iso/chat-mock-sse-response.txt > /dev/null 2>&1 || true; \
+     done &"
+        .to_string()
+}
+/// Join already-space-free QEMU arguments into one `sh -c` word list.
+/// Every argument this harness builds is a path/flag with no spaces
+/// (asserted), so a plain join is exact — no shell quoting ambiguity.
+pub(crate) fn join_shell_args(args: &[String]) -> String {
+    debug_assert!(
+        args.iter().all(|a| !a.contains(char::is_whitespace)),
+        "qemu args must be space-free for the two-VM shell command"
+    );
+    args.join(" ")
+}
+/// Read `path` until every marker appears in order (or the deadline
+/// passes). Used for the background server VM's serial file.
+pub(crate) fn wait_for_file_markers(path: &Path, markers: &[&str], deadline: Instant) -> bool {
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let mut next = 0usize;
+            for line in text.lines() {
+                if next < markers.len() && line.contains(markers[next]) {
+                    next += 1;
+                }
+            }
+            if next == markers.len() {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    use crate::mocks;
+    use crate::{checkout_hash, repo_root};
+
+    /// Pin the two *actual* volume-builder call sites used by `smoke_ssh`, not
+    /// merely `write_fat16_image(..., false)` in isolation. Flipping either
+    /// literal to `true` writes the source magic here and fails this test.
+    #[test]
+    fn ssh_lane_volume_call_sites_stay_unmarked() {
+        const SOURCE_MAGIC: &[u8] = b"reemplazo-disk-v1";
+        let dir = std::env::temp_dir().join(format!(
+            "reemplazo-ssh-lane-volumes-{:016x}-{}",
+            checkout_hash(&repo_root()),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temporary SSH volume directory");
+        let server = dir.join("server.img");
+        let client = dir.join("client.img");
+        write_ssh_smoke_volumes(
+            &server,
+            &client,
+            &[0x11; 32],
+            &[0x22; 32],
+            b"ssh-ed25519 AAAA reemplazo-test\n",
+        )
+        .expect("the SSH lane's actual volume builder succeeds");
+
+        for (label, path) in [("server", &server), ("client", &client)] {
+            let mut boot = [0u8; 512];
+            std::fs::File::open(path)
+                .and_then(|mut file| file.read_exact(&mut boot))
+                .expect("read the SSH volume's boot sector");
+            let marker_end = 62 + SOURCE_MAGIC.len() + 1; // magic + checksum
+            assert!(
+                boot[62..marker_end].iter().all(|&byte| byte == 0),
+                "{label} SSH volume carries the forbidden installer source magic"
+            );
+            assert_eq!(&boot[0..11], b"\xEB<\x90MSDOS5.0");
+            assert_eq!(&boot[510..512], &[0x55, 0xAA]);
+        }
+        std::fs::remove_dir_all(&dir).expect("remove temporary SSH volumes");
+    }
+
+    /// The script asserted here is the same function `run_two_vm_ssh` invokes.
+    /// The install lane uses `mocks::mock_loop`; its push pair must remain.
+    #[test]
+    fn ssh_mock_script_excludes_push_ports_and_install_script_retains_them() {
+        let ssh_script = mock_loop_prefix();
+        for port in ["8090", "8091"] {
+            assert!(
+                !ssh_script.contains(port),
+                "smoke-ssh mock script unexpectedly contains push port {port}: {ssh_script}"
+            );
+        }
+        assert!(ssh_script.contains("-p 8099"));
+        assert!(ssh_script.contains("-p 8098"));
+
+        let install_script = mocks::mock_loop();
+        for port in ["8090", "8091"] {
+            assert!(
+                install_script.contains(&format!("-p {port}")),
+                "smoke-install lost its push responder on port {port}"
+            );
+        }
+    }
+
+    /// Hostile serial input goes through the lane's own predicate. Every
+    /// forbidden string is independently rejected, including the four shapes
+    /// that originally hid behind the two-push setup.
+    #[test]
+    fn ssh_serial_rejects_git_push_and_every_installer_marker() {
+        for marker in SSH_FORBIDDEN_SERIAL_MARKERS {
+            let serial = format!("BOOT_OK\nsmoke| {marker}\nSSHD_OK\n");
+            assert_eq!(
+                forbidden_ssh_serial_marker(&serial),
+                Some(marker),
+                "the SSH lane accepted forbidden serial output {marker:?}"
+            );
+        }
+    }
+
+    /// The negative gate must not reject the SSH lane's legitimate network,
+    /// fetch, boot, client, server, or OpenSSH-interop evidence.
+    #[test]
+    fn ssh_serial_accepts_all_allowed_markers() {
+        let allowed = [
+            "BOOT_OK",
+            "VGA_OK",
+            "FB_OK",
+            "MEM_OK",
+            "ALLOC_OK",
+            "RTC_OK",
+            "PCI_OK",
+            "USB_KBD_OK",
+            "E1000_OK",
+            "AHCI_OK",
+            "NET_OK",
+            "PING_OK",
+            "DHCP_OK",
+            "DNS_OK",
+            "TCP_OK",
+            "TLS_OK",
+            "HTTP_OK",
+            "GIT_LSREMOTE_OK",
+            "GIT_FETCH_OK",
+            "SSH_KEXINIT_OK",
+            "SSH_KEX_OK",
+            "SSHD_LISTEN_OK",
+            "SSHD_KEXINIT_OK",
+            "SSHD_SESSION_OK",
+            "SSHD_INTEROP_OK",
+            "SSHD_OK",
+            "SSHD_EXEC_OK",
+            "INTEROP_OK",
+            "SHELL_OK",
+        ];
+        let serial = allowed.join("\n");
+        assert_eq!(forbidden_ssh_serial_marker(&serial), None);
+    }
+}
