@@ -130,6 +130,13 @@ fn find_by_pid(pid: u32) -> Option<&'static Child> {
         .find(|c| c.pid.load(Ordering::Relaxed) == pid)
 }
 
+/// Check if a process has a parent (is a spawned child rather than the boot-proof).
+/// This is used to distinguish between real Exit (for spawned children) and
+/// the boot-proof exit path (for the initial process that starts the smoke tests).
+pub(crate) fn has_parent(pid: u32) -> bool {
+    find_by_pid(pid).is_some_and(|c| c.parent.load(Ordering::Relaxed) != u32::MAX)
+}
+
 /// Transition one child record to its terminal state without overwriting an
 /// earlier status. The code is published before the state, matching the
 /// acquire load in `waitpid`.
