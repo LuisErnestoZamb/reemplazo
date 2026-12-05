@@ -165,7 +165,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
         entry.vslot.store(slot as u8, Ordering::Relaxed);
         entry.flags.store(flags as u8, Ordering::Relaxed);
         entry.off.store(off, Ordering::Relaxed);
-        entry.pid.store(slot_decoded as u32, Ordering::Relaxed);
+        entry.pid.store(slot_decoded, Ordering::Relaxed);
         entry.used.store(1, Ordering::Relaxed);
         return encode_fd(index) as i64;
     }

@@ -577,7 +577,7 @@ pub fn reap_pcb(pid: u32) {
                 s.head = s.head.saturating_sub(1);
             } else if pos == s.head {
                 // The current process was removed, head points to next entry
-                s.head = s.head % s.len.max(1);
+                s.head %= s.len.max(1);
             }
         }
     }
