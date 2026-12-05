@@ -246,8 +246,13 @@ fn kernel_stack_top(slot: usize) -> u64 {
 /// The stack top the loader must use for a freshly spawned PID's first
 /// `RSP0`. No second physical-frame stack allocation exists: the synthetic
 /// frame, later syscall frames and every context switch share this address.
+///
+/// # PID encoding
+/// The PID is encoded as (generation << 8) | slot. This function extracts
+/// the slot to index the static kernel stack array.
 pub fn stack_top_for_pid(pid: u32) -> Option<u64> {
-    let slot = usize::try_from(pid).ok()?;
+    let (slot, _generation) = decode_pid(pid);
+    let slot = usize::try_from(slot).ok()?;
     (slot < MAX_PROCS).then(|| kernel_stack_top(slot))
 }
 
