@@ -259,6 +259,22 @@ pub(crate) fn write_fat16_image(
     Ok(())
 }
 
+/// Read one file out of a FAT16 disk image (host-side store reads —
+/// the real-SSH push lane's "what did the guest actually write?" check,
+/// through the same `fat` reader the kernel mounts with). The buffer is
+/// bounded by `cap`; over it is an error, never a truncation.
+pub(crate) fn read_disk_file(path: &Path, file: &str, cap: usize) -> std::io::Result<Vec<u8>> {
+    let image = MemImage::from_vec(std::fs::read(path)?);
+    let fs = fat::Fat16::mount(&image)
+        .map_err(|e| std::io::Error::other(format!("fat::Fat16::mount: {e:?}")))?;
+    let mut buf = vec![0u8; cap];
+    let n = fs
+        .read_file(file, &mut buf)
+        .map_err(|e| std::io::Error::other(format!("read {file}: {e:?}")))?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
 /// `"NAME.EXT"` → the fixed 8+3 bytes a FAT root entry holds (upper
 /// case, space padded). Anything else is refused: this writer never
 /// invents an LFN entry.

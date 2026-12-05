@@ -35,9 +35,12 @@ impl AuthWire<'_, '_> {
 
     /// Receive one user-auth answer, skipping up to [`AUTH_BANNER_MAX`]
     /// `SSH_MSG_USERAUTH_BANNER` packets first (RFC4252 §5.4 lets a
-    /// server send them at any point during authentication). Banners
-    /// are parsed, printed sanitized and bounded — never treated as an
-    /// answer.
+    /// server send them at any point during authentication) and
+    /// answering any `SSH_MSG_GLOBAL_REQUEST` (RFC4253 §4.1: this client
+    /// implements none of them, so `want_reply` gets
+    /// `SSH_MSG_REQUEST_FAILURE` — see [`parse_global_request`]).
+    /// Banners are parsed, printed sanitized and bounded — never
+    /// treated as an answer.
     ///
     /// Returns the payload's range in [`Self::bytes`]; the caller reads
     /// it, then calls [`Self::consume`]. The receive counter advances
@@ -47,33 +50,58 @@ impl AuthWire<'_, '_> {
         loop {
             let (s, e) = recv_enc(stack, self.handle, self.enc_rx, self.rx_dir, *self.seq_rx);
             *self.seq_rx += 1;
-            let bytes = self.enc_rx.bytes();
-            let Some(p) = bytes.get(s..e) else {
-                fatal("encrypted payload range out of bounds");
+            // Classify on a copy: no borrow of the buffer may cross the
+            // handlers below (they need `&mut self`).
+            let msg = {
+                let bytes = self.enc_rx.bytes();
+                let Some(p) = bytes.get(s..e) else {
+                    fatal("encrypted payload range out of bounds");
+                };
+                match p.first() {
+                    Some(&msg) => msg,
+                    None => fatal("empty encrypted payload"),
+                }
             };
-            let Some(&msg) = p.first() else {
-                fatal("empty encrypted payload");
-            };
-            if msg != ssh_wire::SSH_MSG_USERAUTH_BANNER {
+            if msg != ssh_wire::SSH_MSG_USERAUTH_BANNER && msg != GLOBAL_REQUEST {
                 return (s, e);
+            }
+            if msg == GLOBAL_REQUEST {
+                let want_reply = {
+                    let bytes = self.enc_rx.bytes();
+                    let Some(p) = bytes.get(s..e) else {
+                        fatal("encrypted payload range out of bounds");
+                    };
+                    parse_global_request(p)
+                };
+                self.enc_rx.consume();
+                if want_reply {
+                    self.send(stack, &[REQUEST_FAILURE]);
+                }
+                continue;
             }
             if banners >= AUTH_BANNER_MAX {
                 fatal("too many USERAUTH_BANNER packets (auth answer never came)");
             }
             banners += 1;
-            match ssh_wire::parse_userauth_banner(p) {
-                Ok(banner) => {
-                    if !banner.message.is_empty() {
-                        // Wire bytes: sanitize before the macro (it
-                        // evaluates its arguments twice).
-                        let mut sbuf = [0u8; SANITIZE_CAP];
-                        let text = sanitize(banner.message, &mut sbuf);
-                        serial_println!("ssh: server banner: {text}");
+            {
+                let bytes = self.enc_rx.bytes();
+                let Some(p) = bytes.get(s..e) else {
+                    fatal("encrypted payload range out of bounds");
+                };
+                match ssh_wire::parse_userauth_banner(p) {
+                    Ok(banner) => {
+                        if !banner.message.is_empty() {
+                            // Wire bytes: sanitize before the macro (it
+                            // evaluates its arguments twice).
+                            let mut sbuf = [0u8; SANITIZE_CAP];
+                            let text = sanitize(banner.message, &mut sbuf);
+                            serial_println!("ssh: server banner: {text}");
+                        }
                     }
-                }
-                Err(err) => {
-                    serial_println!("ssh: malformed USERAUTH_BANNER: {err:?}");
-                    crate::halt();
+                    Err(err) => {
+                        serial_println!("ssh: malformed USERAUTH_BANNER: {err:?}");
+                        crate::halt();
+                    }
                 }
             }
             self.enc_rx.consume();
@@ -125,6 +153,15 @@ impl<'a> Stream<'a> {
         self.len += data.len();
     }
 }
+
+/// `SSH_MSG_GLOBAL_REQUEST` / `SSH_MSG_REQUEST_FAILURE` (RFC4253 §4.1).
+/// `ssh-wire` names the message numbers it parses; this client
+/// implements **no** global request, so all it needs is to identify the
+/// message, log its (sanitized) name and answer `want_reply` with a
+/// refusal — a defined message, answered per the RFC, never skipped
+/// and never acted on.
+const GLOBAL_REQUEST: u8 = 80;
+const REQUEST_FAILURE: u8 = 82;
 
 /// One message off a session channel. Every payload is parsed and
 /// channel-checked before it becomes an event; anything unrecognised is
@@ -332,6 +369,34 @@ impl Channel {
     ) -> Event {
         let (s, e) = recv_enc(stack, wire.handle, wire.enc_rx, wire.rx_dir, *wire.seq_rx);
         *wire.seq_rx += 1;
+        // RFC4253 §4.1: a global request is handled *outside* the
+        // borrow below (the reply needs `&mut wire`): identify it,
+        // refuse it — this client implements no global request — and
+        // keep receiving.
+        let first = {
+            let bytes = wire.enc_rx.bytes();
+            match bytes.get(s..e) {
+                Some(p) => match p.first() {
+                    Some(&msg) => msg,
+                    None => fatal("empty encrypted payload"),
+                },
+                None => fatal("encrypted payload range out of bounds"),
+            }
+        };
+        if first == GLOBAL_REQUEST {
+            let want_reply = {
+                let bytes = wire.enc_rx.bytes();
+                let Some(p) = bytes.get(s..e) else {
+                    fatal("encrypted payload range out of bounds");
+                };
+                parse_global_request(p)
+            };
+            wire.consume();
+            if want_reply {
+                wire.send(stack, &[REQUEST_FAILURE]);
+            }
+            return Event::Ignored;
+        }
         let event = {
             let bytes = wire.enc_rx.bytes();
             let Some(p) = bytes.get(s..e) else {
@@ -507,6 +572,38 @@ fn parse_channel_extended_data(payload: &[u8]) -> Result<(u32, &[u8]), ssh_wire:
         return Err(ssh_wire::ChannelError::TrailingGarbage);
     }
     Ok((channel, data))
+}
+
+/// `SSH_MSG_GLOBAL_REQUEST` → `want_reply`, printing the request's
+/// name sanitized (wire bytes; log-injection rules apply). The caller
+/// has already consumed nothing yet: parse **then** consume, then
+/// reply when owed. Nothing here acts on the request — this client
+/// implements none of them, and `REQUEST_FAILURE` is the RFC's own
+/// answer for that case.
+fn parse_global_request(payload: &[u8]) -> bool {
+    if payload.len() < 6 || payload.first() != Some(&GLOBAL_REQUEST) {
+        fatal("malformed SSH_MSG_GLOBAL_REQUEST");
+    }
+    let nlen = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let end = match usize::try_from(nlen)
+        .ok()
+        .and_then(|n| 5usize.checked_add(n))
+    {
+        Some(end) => end,
+        None => fatal("global request name length overflow"),
+    };
+    let Some(&want_byte) = payload.get(end) else {
+        fatal("global request has no want_reply flag");
+    };
+    let want_reply = match want_byte {
+        0 => false,
+        1 => true,
+        _ => fatal("global request want_reply is not a boolean"),
+    };
+    let mut sbuf = [0u8; SANITIZE_CAP];
+    let text = sanitize(payload.get(5..end).unwrap_or(&[]), &mut sbuf);
+    serial_println!("ssh: global request: {text} (want_reply={want_reply})");
+    want_reply
 }
 
 /// Print an ed25519 public blob and its SHA-256 fingerprint — the only
