@@ -38,12 +38,18 @@
 //!    ([`crate::git_push::push_command`], `git-pack`'s `PackWriter`)
 //!    stream `<old> <new> refs/heads/main\0report-status`, a flush and
 //!    the full (non-delta) pack over the channel
-//!    (`GIT_SSH_PUSH_OK`), honouring RFC4254 §5.2 window credit.
+//!    (`GIT_SSH_PUSH_OK`), honouring RFC4254 §5.2 window credit — then
+//!    **half-closes our side** with `SSH_MSG_CHANNEL_EOF` (§5.3), the
+//!    canonical git-over-SSH signal that the command and pack are
+//!    complete and report-status may be written.
 //! 5. The **report-status** reply (`GIT_SSH_REPORT_OK`) must be
 //!    exactly `unpack ok` / `ok refs/heads/main` / flush — an `ng …`
 //!    line is printed sanitized and is fatal, like every other refusal
-//!    here. The channel's `exit-status` (if any) must then be 0 and the
-//!    peer's close is answered before the TCP teardown.
+//!    here — and it is read incrementally until the section completes
+//!    or the stream ends (`Channel::recv` appends every `CHANNEL_DATA`
+//!    before the EOF behind it). The channel's `exit-status` (if any)
+//!    must be 0, and the peer's close is answered before the TCP
+//!    teardown.
 //!
 //! # Bounds and fail-closed rules
 //!
@@ -453,8 +459,27 @@ fn run(
     }
     serial_println!("GIT_SSH_PUSH_OK"); // machine-checked by `cargo xtask smoke-git-real`
 
-    // 5. report-status: exactly `unpack ok` + `ok refs/heads/main` +
-    //    flush (trailing flushes tolerated, trailing data refused).
+    // RFC4254 §5.3: half-close our stdin now that the last pack byte
+    // is out. The canonical git-over-SSH client does exactly this
+    // (OpenSSH's `ssh` sends `CHANNEL_EOF` when local stdin hits EOF),
+    // and the remote takes the end of *our* input as "the command
+    // section and pack are complete" — only then does
+    // `git-receive-pack` behind its gateway finalize the push and write
+    // report-status. Run #4 of this lane kept this half open and the
+    // remote closed stdout with no report at all.
+    channel.send_eof(stack, wire)?;
+    serial_println!("git: push: ssh: stdin half-closed (CHANNEL_EOF)");
+
+    // 5. report-status: read the remote's stdout to its end —
+    //    `CHANNEL_DATA` (the report lines) accumulates in `stream` and
+    //    the section is re-parsed **in full** every iteration, so a
+    //    DATA+EOF pair arriving back-to-back cannot lose the report
+    //    (`recv` decodes packets front to back; the DATA event always
+    //    precedes the EOF behind it). Done = `unpack ok` +
+    //    `ok refs/heads/main` + flush (trailing flushes tolerated,
+    //    trailing data refused); an `ng …`, a non-zero `exit-status`
+    //    (printed with its code on the line above the refusal) or an
+    //    EOF/close **before** the section completes is fail-closed.
     let report = loop {
         match parse_report(stream.bytes()) {
             Section::Done(()) => break stream.bytes(),
@@ -472,8 +497,14 @@ fn run(
                     return Err("git-receive-pack failed (non-zero exit-status)");
                 }
             }
-            Event::Eof => return Err("the remote closed stdout before report-status"),
-            Event::Closed => return Err("the channel closed before report-status"),
+            Event::Eof => {
+                note_partial_report(&stream);
+                return Err("the remote closed stdout before report-status");
+            }
+            Event::Closed => {
+                note_partial_report(&stream);
+                return Err("the channel closed before report-status");
+            }
             Event::Failure => return Err("the channel failed while waiting for report-status"),
         }
     };
@@ -684,6 +715,21 @@ fn name_of(rest: &[u8], first_line: bool) -> &[u8] {
     } else {
         rest
     }
+}
+
+/// Whatever partial report-status had accumulated when the stream
+/// ended — the one line that separates "the remote refused" from "the
+/// remote was cut off" (sanitized; report lines carry only the ref
+/// name and object ids, and `parse_report` prints its own `ng` reason
+/// before refusing).
+fn note_partial_report(stream: &Stream<'_>) {
+    let bytes = stream.bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    let mut buf = [0u8; 200];
+    let text = sanitize(bytes, &mut buf);
+    serial_println!("git: push: ssh: report truncated at the stream's end: {text}");
 }
 
 /// Parse the complete report-status section: `unpack ok`, then
