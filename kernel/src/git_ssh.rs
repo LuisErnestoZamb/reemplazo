@@ -66,13 +66,54 @@
 //! subsumes trust-on-first-use, prints the fingerprint too, and
 //! persists nothing (`known_hosts` still waits on the filesystem
 //! milestone).
+//!
+//! # Stack discipline: the store half runs on the dedicated big stack
+//!
+//! Walking the real crash ("stack overflow (guard gap smashed)" right
+//! after `GIT_SSH_ADVERT_OK`) through the **release binary's** frame
+//! sizes (measured with `llvm-objdump` on
+//! `target/x86_64-unknown-none/release/kernel`): the boot chain was
+//! `kernel_main` 9,152 B + `ssh::session` 3,816 B +
+//! **`git_ssh::receive_pack` 34,424 B** (LLVM inlined this module's
+//! store half — `rewrite_local_commit`'s two 16.6 KiB sector caches —
+//! into it, so those slots were reserved *for the whole push*) +
+//! `write_push_pack` 17,160 B + **`miniz_oxide::deflate::
+//! compress_to_vec_inner` 65,864 B** (the pack encoder's inline
+//! `CompressorOxide`, one per object, 65,712 B by
+//! `size_of`) = **≈130.9 KiB against the 131,072 B boot stack** — and
+//! the mock push stays green at ≈94 KiB because its caller frame is
+//! only `git_push::push`'s 1,400 B.
+//!
+//! Fix: the **store half** ([`store_phases`]: plan → decide →
+//! rewrite → re-plan, up to ~51 KiB with the caches) runs through the
+//! ratified [`bigstack`] mechanism (D1b-F1), entered via an *indirect*
+//! call through `set_worker`, so LLVM cannot inline it back into the
+//! boot-side frame. What stays on the 128 KiB boot stack is the
+//! **wire half** — channel open, exec, advertisement, the measure and
+//! stream passes and the report — because those nest with the 65.9 KiB
+//! compressor frame (83,280 B for `write_push_pack` + compress) and
+//! therefore **cannot** fit the 64 KiB big stack: routing *them* would
+//! merely move the overflow (measured, not assumed). Boot-side peak
+//! after the split is ≈99 KiB; big-stack peak ≈51 KiB; both with real
+//! margin.
+//!
+//! Nothing borrowed from the boot stack is dereferenced inside the
+//! worker: the switch's inputs (the advertised `old`, the drive
+//! pointer) and its output ([`PushPlan`], or the `FATAL` reason) live
+//! in the static slots below — the same discipline as the TLS worker
+//! (`userland/net.rs`, `SESSION`/`TLS_*_SLOT`). The wire, channel and
+//! stream state simply never cross the switch: every byte of channel
+//! I/O happens on the boot side, before or after it.
 
 use crate::ata;
+use crate::bigstack;
 use crate::clock;
 use crate::git::sanitize;
+use crate::git_store::PushPlan;
 use crate::keyfile::PushConfig;
 use crate::netstack::Stack;
 use crate::ssh::{AuthWire, Channel, Event, Stream};
+use core::cell::UnsafeCell;
 use core::ptr::addr_of_mut;
 use git_pack::EncodeError;
 use git_pktline::{Pkt, Step, decode};
@@ -185,6 +226,158 @@ pub(crate) fn receive_pack(
     }
 }
 
+// --- The store half on the dedicated big stack (D1b-F1's mechanism) -----
+//
+// Everything [`push_worker`] reads or writes crosses the stack switch
+// through these three slots: written while this module holds the BUSY
+// latch, read only by the worker on the big stack — the TLS worker's
+// discipline (`userland/net.rs`: "No borrow held across the switch").
+// The wire, channel, stream and `Stack` state do **not** cross at all:
+// every byte of channel I/O happens on the boot side, before or after
+// the switch.
+
+/// The server's advertised head — the store half's only input besides
+/// the drive.
+struct OidSlot(UnsafeCell<[u8; 20]>);
+unsafe impl Sync for OidSlot {}
+static PUSH_OLD: OidSlot = OidSlot(UnsafeCell::new([0; 20]));
+
+/// The source drive as a raw pointer: `ata::Drive` lives inside
+/// `kernel_main`'s `source_disk`, which outlives this push — the same
+/// precedent as `userland::net::STACK_PTR` (published once, read under
+/// the latch). Null until [`store_on_big_stack`] publishes it.
+struct DriveSlot(UnsafeCell<*const ata::Drive>);
+unsafe impl Sync for DriveSlot {}
+static PUSH_DRIVE: DriveSlot = DriveSlot(UnsafeCell::new(core::ptr::null()));
+
+/// The worker's verdict: the plan the boot side must stream, or the
+/// reason it must halt. `None` only if the worker never ran.
+struct ResultSlot(UnsafeCell<Option<Result<PushPlan, &'static str>>>);
+unsafe impl Sync for ResultSlot {}
+static PUSH_RESULT: ResultSlot = ResultSlot(UnsafeCell::new(None));
+
+/// The store half of the push — plan → refuse no-ops → adapt the local
+/// commit to the advertised head (or to an empty repository) → re-plan.
+/// Runs **on the big stack** and is only ever entered through the
+/// indirect `set_worker` call, so neither this function nor the two
+/// 16.6 KiB sector caches inside
+/// [`crate::git_store::rewrite_local_commit`] can be inlined back into
+/// the boot-side frame — which is exactly how the 34,424 B frame that
+/// overflowed the guard gap came about.
+fn store_phases(drive: &ata::Drive, old: &[u8; 20]) -> Result<PushPlan, &'static str> {
+    let mut plan = crate::git_store::plan_push(drive);
+    if plan.count() == 0 {
+        return Err("the on-disk store holds no objects for the ref");
+    }
+    if *old == plan.local {
+        return Err("the advertised ref already equals the local commit");
+    }
+    let local_hex = git_store::hex_oid(&plan.local);
+    let local_hex = core::str::from_utf8(&local_hex).map_err(|_| "object id is not ASCII")?;
+    let base_hex = git_store::hex_oid(&plan.base);
+    let base_hex = core::str::from_utf8(&base_hex).map_err(|_| "object id is not ASCII")?;
+    serial_println!(
+        "git: push: ssh: local {REF_NAME_STR} {local_hex} (store boundary {base_hex}), {} object(s)",
+        plan.count()
+    );
+
+    if *old != plan.base {
+        // `old == plan.local` was refused above, so the only other
+        // shape is "the server's head is not the parent we hold":
+        // rebase onto it — or make the commit a root when the server
+        // advertised an empty repository.
+        let parent = (*old != ZERO_OID).then_some(old);
+        let rebuilt = crate::git_store::rewrite_local_commit(drive, parent);
+        plan = crate::git_store::plan_push(drive);
+        if plan.local != rebuilt {
+            return Err("the rebuilt commit is not the ref it rewrote");
+        }
+        if plan.count() == 0 {
+            return Err("the rebuilt commit has no objects to send");
+        }
+        let rebuilt_hex = git_store::hex_oid(&rebuilt);
+        let rebuilt_hex = core::str::from_utf8(&rebuilt_hex).map_err(|_| "id is not ASCII")?;
+        let parent_hex = git_store::hex_oid(old);
+        let parent_hex = core::str::from_utf8(&parent_hex).map_err(|_| "id is not ASCII")?;
+        match parent {
+            Some(_) => serial_println!(
+                "git: push: ssh: local commit rebuilt on the advertised head → {rebuilt_hex} (parent {parent_hex}), {} object(s)",
+                plan.count()
+            ),
+            None => serial_println!(
+                "git: push: ssh: local commit rebuilt as a root commit → {rebuilt_hex} (empty repository, no parent), {} object(s)",
+                plan.count()
+            ),
+        }
+    }
+    Ok(plan)
+}
+
+/// The big-stack entry: `bigstack::set_worker` takes a bare `fn()`, so
+/// this function gets its data from the slots only. The first act is
+/// the ratified switch pin (`verify_bigstack_sp` panics loudly if the
+/// `rsp` never left the boot stack); the last publishes the verdict and
+/// sets the status the caller reads back on the boot stack.
+fn push_worker() {
+    bigstack::verify_bigstack_sp();
+    // SAFETY: written by `store_on_big_stack` while it holds the BUSY
+    // latch, immediately before the switch; single core, and this
+    // worker is the only reader while the latch is held.
+    let old = unsafe { *PUSH_OLD.0.get() };
+    let drive = unsafe { *PUSH_DRIVE.0.get() };
+    let verdict = if drive.is_null() {
+        Err("the store worker started without a source drive")
+    } else {
+        // SAFETY: `drive` points at `kernel_main`'s `source_disk`,
+        // which outlives this push (see `DriveSlot`).
+        store_phases(unsafe { &*drive }, &old)
+    };
+    let success = verdict.is_ok();
+    unsafe { *PUSH_RESULT.0.get() = Some(verdict) };
+    if success {
+        bigstack::set_success();
+    } else {
+        bigstack::set_failure();
+    }
+}
+
+/// Cross into the big stack for the store half and bring the plan
+/// back. `try_acquire_busy` first, then the parameters, then the
+/// worker — the ordering `userland/net.rs` established — and
+/// `on_big_stack` restores the boot `rsp` and releases the latch on
+/// every path.
+fn store_on_big_stack(drive: &ata::Drive, old: &[u8; 20]) -> Result<PushPlan, &'static str> {
+    if !bigstack::try_acquire_busy() {
+        // Fail closed rather than run the store half on the boot
+        // stack: that is the overflow this split exists to prevent.
+        return Err("the dedicated big stack is busy (another consumer holds the latch)");
+    }
+    // SAFETY: latch held — these writes cannot race the worker.
+    unsafe {
+        *PUSH_OLD.0.get() = *old;
+        *PUSH_DRIVE.0.get() = drive as *const ata::Drive;
+        *PUSH_RESULT.0.get() = None;
+        bigstack::set_worker(push_worker);
+    }
+    // `on_big_stack` restores the boot rsp and releases the latch on
+    // every path (it is a safe fn — the unsafe part is the worker
+    // pointer we installed above).
+    let status = bigstack::on_big_stack();
+    // SAFETY: the worker has returned (single core, sequential). The
+    // plan is *taken* out so its `BTreeMap` drops on the boot stack,
+    // never from a `.bss` slot.
+    let verdict = unsafe { (*PUSH_RESULT.0.get()).take() };
+    match verdict {
+        Some(Ok(plan)) if status == Some(1) => Ok(plan),
+        // The recorded reason wins over the generic status: it is the
+        // one that tells the operator *which* refusal halted the push.
+        Some(Err(reason)) => Err(reason),
+        Some(Ok(_)) => Err("the store worker's plan arrived with a failed status"),
+        None if status == Some(1) => Err("the store worker reported success but published no plan"),
+        None => Err("the store worker stopped without a verdict (the stack switch never ran?)"),
+    }
+}
+
 fn run(
     stack: &mut Stack,
     wire: &mut AuthWire<'_, '_>,
@@ -213,57 +406,23 @@ fn run(
     serial_println!("GIT_SSH_ADVERT_OK"); // machine-checked by `cargo xtask smoke-git-real`
     stream.clear();
 
-    // 3. What to send — and, when the server's `old` is not the
-    //    boundary the store was built on, a rebuilt local commit
-    //    (parent = `old`, or no parent when the repository is empty).
-    let mut plan = crate::git_store::plan_push(drive);
-    if plan.count() == 0 {
-        return Err("the on-disk store holds no objects for the ref");
-    }
-    if old == plan.local {
-        return Err("the advertised ref already equals the local commit");
-    }
-    let local_hex = git_store::hex_oid(&plan.local);
-    let local_hex = core::str::from_utf8(&local_hex).map_err(|_| "object id is not ASCII")?;
-    let base_hex = git_store::hex_oid(&plan.base);
-    let base_hex = core::str::from_utf8(&base_hex).map_err(|_| "object id is not ASCII")?;
-    serial_println!(
-        "git: push: ssh: local {REF_NAME_STR} {local_hex} (store boundary {base_hex}), {} object(s)",
-        plan.count()
-    );
-
-    if old != plan.base {
-        // `old == plan.local` was refused above, so the only other
-        // shape is "the server's head is not the parent we hold":
-        // rebase onto it — or make the commit a root when the server
-        // advertised an empty repository.
-        let parent = (old != ZERO_OID).then_some(&old);
-        let rebuilt = crate::git_store::rewrite_local_commit(drive, parent);
-        plan = crate::git_store::plan_push(drive);
-        if plan.local != rebuilt {
-            return Err("the rebuilt commit is not the ref it rewrote");
-        }
-        if plan.count() == 0 {
-            return Err("the rebuilt commit has no objects to send");
-        }
-        let rebuilt_hex = git_store::hex_oid(&rebuilt);
-        let rebuilt_hex = core::str::from_utf8(&rebuilt_hex).map_err(|_| "id is not ASCII")?;
-        let parent_hex = git_store::hex_oid(&old);
-        let parent_hex = core::str::from_utf8(&parent_hex).map_err(|_| "id is not ASCII")?;
-        match parent {
-            Some(_) => serial_println!(
-                "git: push: ssh: local commit rebuilt on the advertised head → {rebuilt_hex} (parent {parent_hex}), {} object(s)",
-                plan.count()
-            ),
-            None => serial_println!(
-                "git: push: ssh: local commit rebuilt as a root commit → {rebuilt_hex} (empty repository, no parent), {} object(s)",
-                plan.count()
-            ),
-        }
-    }
+    // 3. The store half — plan, refuse no-ops, adapt the local commit
+    //    to the advertised head (or to an empty repository), re-plan —
+    //    runs on the dedicated big stack through `bigstack::on_big_stack`
+    //    (the module docs carry the measured frame table that forced the
+    //    split: its two 16.6 KiB sector caches used to be inlined into
+    //    *this* frame, and rode along under the pack encoder's 65.9 KiB
+    //    frame until the guard gap gave way). Only the 20-byte `old`
+    //    and the drive cross the switch; the wire/stream above and the
+    //    pack machinery below never leave the boot stack.
+    let plan = store_on_big_stack(drive, &old)?;
 
     // 4. Measure, build the v0 command list, and send: command first,
-    //    then the pack through the same encoder G5 uses.
+    //    then the pack through the same encoder G5 uses. This phase
+    //    stays on the boot stack on purpose — it nests with
+    //    `miniz_oxide`'s 65.9 KiB encoder frame (83,280 B with
+    //    `write_push_pack`), which does **not** fit the 64 KiB big
+    //    stack; routing it there would only move the overflow.
     let pack_len = crate::git_store::measure_push_pack(drive, &plan);
     let mut command = [0u8; 1024];
     let command_len = crate::git_push::push_command(&mut command, &old, &plan.local)?;
