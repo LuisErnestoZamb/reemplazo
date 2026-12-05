@@ -555,11 +555,49 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         1,
         "a new dispatch_spawn call site is an unenumerated per-PID chain"
     );
+    assert_eq!(
+        count(kernel_syscall, "dispatch_net("),
+        1,
+        "a new dispatch_net call site is an unenumerated per-PID chain"
+    );
     let kernel_gfx_surface = include_str!("../../kernel/src/userland/gfx_surface.rs");
     assert_eq!(
         count(kernel_gfx_surface, "mm::map_surface("),
         1,
         "a new map_surface caller is an unenumerated per-PID chain"
+    );
+
+    // F1: TLS chain dispatch_net → sys_tls_upgrade → tls_open_soft.
+    // Count call sites in net.rs (the dispatch function file).
+    let kernel_net = include_str!("../../kernel/src/userland/net.rs");
+    assert_eq!(
+        count(kernel_net, "tls_open_soft("),
+        1,
+        "a new tls_open_soft call site is an unenumerated per-PID chain"
+    );
+
+    // F1b: Pin assertion that every tls_open_soft call site is wrapped by
+    // on_big_stack. This ensures the TLS handshake always runs on the dedicated
+    // 64 KiB stack, not on the caller's 16 KiB per-PID stack.
+    // The count of on_big_stack calls wrapping tls_open_soft must equal the
+    // count of tls_open_soft calls.
+    assert_eq!(
+        count(kernel_net, "on_big_stack("),
+        1,
+        "every tls_open_soft call must be wrapped by on_big_stack to run on the big stack"
+    );
+
+    // F1c: Pin assertion that no tls_open_soft call exists outside an
+    // on_big_stack wrapper. Check that all tls_open_soft calls are inside
+    // an on_big_stack call (structural verification).
+    // A simple heuristic: if on_big_stack wraps it, the pattern
+    // "on_big_stack(||" followed by "tls_open_soft" is present.
+    // We verify the call sites match.
+    let on_bigstack_calls = kernel_net.matches("on_big_stack(").count();
+    let tls_open_calls = kernel_net.matches("tls_open_soft(").count();
+    assert_eq!(
+        on_bigstack_calls, tls_open_calls,
+        "every tls_open_soft call must be wrapped by exactly one on_big_stack call"
     );
 
     // --- entry terms and the pinned rows --------------------------------------

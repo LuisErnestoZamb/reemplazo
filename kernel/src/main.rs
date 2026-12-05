@@ -25,6 +25,7 @@ mod ahci;
 mod apps;
 mod ata;
 mod ata_pci;
+mod bigstack;
 mod bootinfo;
 mod e1000;
 mod entropy;

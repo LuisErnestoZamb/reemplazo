@@ -43,8 +43,14 @@ impl Frame {
 
     /// Build a frame handle from a physical address (page-table entry
     /// decode). Refuses unaligned or untracked (> 4 GiB) addresses.
+    /// **Frame 0 is reserved and never allocated** (low memory is reserved
+    /// at init), so `from_phys(0)` returns `None` to prevent treating the
+    /// null sentinel as a valid frame.
     #[allow(dead_code)] // used by the userland page-table walker
     pub fn from_phys(addr: u64) -> Option<Self> {
+        if addr == 0 {
+            return None;
+        }
         if !addr.is_multiple_of(FRAME_SIZE) || addr >= TRACKED_BYTES {
             return None;
         }
