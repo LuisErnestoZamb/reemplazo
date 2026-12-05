@@ -1,7 +1,7 @@
 //! Process control blocks for the userland milestone.
 //!
 //! Fixed capacity, static-backed, **no heap**: the array lives in
-//! `sched.rs` and is only ever mutated inside its IF=0 critical section.
+//! `sched.rs` and is only ever mutated inside an IF=0 critical section.
 //! This module deliberately contains no global state and no `unsafe` — it
 //! only defines the record type and its constructors, so m-privilege's
 //! frame/TSS work and the scheduler's queue work stay independent.
@@ -12,7 +12,14 @@
 //! `quantum_left` (RR accounting) and `user_stack_top` (the stack a fresh
 //! CPL3 frame is synthesized with). Neither changes the ABI — no PCB is
 //! ever read by assembly.
-
+//!
+//! # PID encoding (Slice A: slot recycling with generation)
+//!
+//! The PID is encoded as a single u32: lower 8 bits = slot index, upper 24 bits =
+//! generation counter. This matches the pattern used by handles in net.rs, ipc.rs,
+//! and gfx_surface.rs. A stale PID from a previous lifetime will have a mismatching
+//! generation and is refused with EINVAL (ESRCH not in ABI).
+//
 // Several fields become live only in milestone 2 (ELF loader, syscalls,
 // preemption). Keep them documented in place instead of hiding them behind
 // `cfg` so the blueprint's shape stays visible.
@@ -52,12 +59,31 @@ pub const MAX_FDS: usize = 16;
 /// loader / mm milestone).
 pub const MAX_FREE_FRAMES: usize = 16;
 
+/// Number of PCB slots (8 slots, slot index fits in 3 bits but we use 8 for
+/// headroom and alignment with MAX_PROCS).
+pub const PID_SLOT_BITS: u32 = 8;
+const PID_GENERATION_BITS: u32 = 24;
+
+/// Encode a PID: (slot, generation) -> u32. Slot is lower bits, generation upper.
+#[inline]
+pub const fn encode_pid(slot: u32, generation: u32) -> u32 {
+    (generation << PID_SLOT_BITS) | slot
+}
+
+/// Decode a PID: extract slot index (lower bits) and generation (upper bits).
+#[inline]
+pub fn decode_pid(pid: u32) -> (u32, u32) {
+    let slot = pid & ((1u32 << PID_SLOT_BITS) - 1);
+    let generation = pid >> PID_SLOT_BITS;
+    (slot, generation)
+}
+
 /// PCB lifecycle.
 ///
 /// `Unused` is a free slot (never queued); `Blocked` is skipped by the RR
 /// picker without removing the entry from the queue. `Exited` is a
-/// tombstone — slots are currently not recycled, which keeps the pid→slot
-/// identity trivial and the queue provably bounded.
+/// tombstone — slots are recycled with a generation counter to prevent
+/// stale PID references from misdelivering.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     Unused,
@@ -72,9 +98,14 @@ pub enum State {
 /// m-privilege's `idt::Frame`).
 #[derive(Clone, Copy)]
 pub struct Process {
-    /// Slot index and queue key. PID0 is the kernel's ring-0 idle context
-    /// (today's shell), which the tick must never switch away from.
+    /// Encoded PID: lower 8 bits = slot index, upper 24 bits = generation.
+    /// This allows slot recycling with generation checks to prevent stale
+    /// references from misdelivering.
     pub pid: u32,
+    /// Cached slot index (lower 8 bits of pid) for fast access.
+    pub slot: u32,
+    /// Generation counter (upper 24 bits of pid), bumped on each slot recycle.
+    pub generation: u32,
     pub state: State,
 
     /// CR3 to load on switch-in. For PID0 this is the boot page table
@@ -125,6 +156,8 @@ impl Process {
     pub const fn empty() -> Self {
         Self {
             pid: 0,
+            slot: 0,
+            generation: 0,
             state: State::Unused,
             cr3_phys: 0,
             frames: [0; MAX_FREE_FRAMES],
@@ -152,8 +185,12 @@ impl Process {
         user_entry: u64,
         user_stack_top: u64,
     ) -> Self {
+        let slot = pid & ((1u32 << PID_SLOT_BITS) - 1);
+        let generation = pid >> PID_SLOT_BITS;
         Self {
             pid,
+            slot,
+            generation,
             state: State::Ready,
             cr3_phys,
             frames: [0; MAX_FREE_FRAMES],
@@ -174,5 +211,10 @@ impl Process {
     /// True if this slot holds a live process (anything but `Unused`).
     pub const fn is_allocated(&self) -> bool {
         !matches!(self.state, State::Unused)
+    }
+
+    /// Returns the encoded PID for this process.
+    pub fn encoded_pid(&self) -> u32 {
+        self.pid
     }
 }
