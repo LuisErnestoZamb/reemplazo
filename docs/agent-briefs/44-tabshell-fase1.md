@@ -371,3 +371,43 @@ the visual sign-off, after this lane is green. Also named for later: mouse/AUX
 focus and z-order (61+), per-app quotas/permissions (F2), thread/TLS/futex input
 (D6), the effective damage tracking for user-window presents (D-44 #1), and
 `clock_sleep` 44 for a non-spinning idle loop (D5a) — v1 yields.
+
+---
+
+## §7 Critic amendments (2026-12-05, GLM-5.3-Flash — the pre-implementation gate; verdict READY-WITH-FIXES)
+
+The implementer applies these 8 amendments as part of the increments (the
+packet's design is otherwise confirmed: every load-bearing anchor verified
+byte-for-byte, no redesign):
+
+1. **F1 (the one real hole) — gate the fault-resume scan on
+   `spawn::has_parent(pid)`** (`spawn.rs:136-139`): a **shell** fault keeps
+   the old PID0/reboot last-resort (which also makes gate G2 trivially
+   safe); a **spawned app** fault resumes the shell. Without this gate a
+   shell fault with a Ready app would resume an **orphan app** (live UI, no
+   shell, no diagnostics) — the §4.1 violation.
+2. **F2 — the fault-resume fix must preserve `schedule()`'s full switch
+   body** (`install_context` RSP0+CR3, `fxrstor`, `clear_fs_gs`, per-target
+   bookkeeping) — returning only a different frame pointer risks resuming
+   the shell with the crash child's FPU state.
+3. **F3 — the root `Cargo.toml` gains `exclude = ["user/tabshell"]`** (the
+   standalone-workspace precedent is `user/gpui`; D-28) — without it the
+   first `cargo xtask check` fails on a nested workspace root.
+4. **F4 — the lane's no-reboot window extends to ≥ 6 s** (the reboot timer
+   is 5 s; 3 s races it), re-capturing the frame after.
+5. **F5 — serialization named**: D-40's order puts F0 (not started) before
+   this feature, but both touch `build.rs` (RING3_GATE_CRATES) and
+   `xtask/src/main.rs` — the implementer coordinates: **this feature goes
+   first** (F0's netinstall work re-bases after); the touches are one line
+   each.
+6. **F6 — marker gaps closed**: `TABSHELL_KEY_ROUTED`'s hex/dec format is
+   pinned in the lane source; the singleton re-open behavior gets one lane
+   assertion; `TAB_WEDGED`/`OPEN_FAILED`/`TAB_CAP` are declared
+   lane-unreachable in v1 and get no assertions (documented, not silent).
+7. **F7 (advisory)** — increment 1's kernel skeleton carries a **self-test
+   argv** so the new fault-resume branch is exercised in the commit that
+   lands it (`smoke-user` continuously covers the fallback branch:
+   `USER_FAULT_OK` is its final marker).
+8. **F8 (cosmetic)** — the two citation paths regain their prefixes.
+
+§6 decisions stand as answered by the operator (D-48): IPC forwarding, compiled-in roles, singleton + 2 app tabs.
