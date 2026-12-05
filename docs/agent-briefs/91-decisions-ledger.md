@@ -259,3 +259,59 @@ MiniMax is the eligible reviewer and is queued), and the secret boundary
 held throughout: the key was staged out-of-tree per run and deleted on
 every exit; the URL and repo name never entered the tree (grep-verified
 per commit).
+
+---
+
+## D-43 — the throughput redesign: parallel lanes, a reviewer pool, and enforced hygiene (operator, 2026-12-05)
+
+**Diagnosis verified** (measured, not assumed): a single first-line reviewer
+serialized everything (the review queue reached ~9 waiting; the provider
+chain was walked manually ~8 times today), the 12 QEMU lanes are exclusive
+**globally** (fixed shared host ports 2222/2223/2224 + the mock ports force
+it structurally), `xtask/src/main.rs` (3,389 lines, all 12 lanes inline) is
+the D-28 dispute hub, and **six `git reset`s plus one stash** swept in-flight
+work — the culprit was never attributed.
+
+**Ratified changes (invariants untouched — D-13, the fail-closed gates, the
+secret scan, the Kimi cap, the doc budgets, the git prohibitions all hold):**
+
+1. **M1 — automatic provider fallback at dispatch**: on HTTP 429 /
+   "Service temporarily overloaded" / `max_wait_ms` / stream-truncation, the
+   D-31/D-14/D-20/D-36/D-39 chains are walked **immediately in the same
+   turn** — no manual re-dispatch, no stacked retries on a dead provider;
+   max two chain hops before reporting back to the operator with the named
+   failure and the fallback taken (the reporting rule is unchanged).
+2. **M2 — a three-model first-line reviewer POOL** (Kimi K3.1 Pro, MiniMax
+   M3.1-Flash, GLM-5.3-Flash-as-reviewer) assigned **at dispatch time** after
+   a health probe, instead of "Kimi first, walk the chain on failure".
+   Eligibility is unchanged and strict: a model never reviews what its own
+   family authored; the Kimi cap stays ×2; the reviewer is recorded per
+   slice. Kernel/unsafe/ABI slices additionally get a **two-layer parallel
+   review** (one model attacks memory/unsafe/ABI, another semantics/tests)
+   — parallel, so no added latency.
+3. **M3 — split `main.rs`**: one lane = one module file; `main.rs` keeps
+   dispatch and the shared helpers move to a shared module. Gate: check 0 +
+   all 12 lanes' marker vectors byte-identical (host tests pin them) + the
+   fast lanes green; the heavy lanes re-run by the operator.
+4. **M4 — lane isolation**: a port base per lane (non-overlapping ranges)
+   plus a per-lane `flock` lock-file and per-lane-run container/VM names —
+   exclusivity becomes **per lane** (never two of the same lane at once),
+   N different lanes may run concurrently, and every exit path still reaps.
+   Gate: two different lanes green concurrently; two of the same lane → the
+   second fails closed with "already running".
+5. **M5 — git-guard enforced by the harness** (not just written rules):
+   `reset`/`stash`/`checkout --`/`--amend`/`add -A` blocked on the shared
+   checkout.
+6. **M6 — a worktree by default for every coder** + the
+   `00-current-state.md` in-flight table becomes the visible queue
+   (reviewer / lane / disputed-file columns).
+7. **M7 — the process debts are cleared**: the stale `model-fleet` skill is
+   synced to D-31/D-34/D-39/D-41 (it still described Kimi as *the* first
+   reviewer), and **the content-safety gate is ENFORCED from now on** — every
+   commit's staged diff passes the safety model before landing (today it
+   was prescribed but never run; the gap is acknowledged, not hidden).
+8. **The re-review loop shrinks to the delta**: closed F3s are not
+   re-attacked unless the fix touched the same region as the F1/F2.
+
+**Rejected without discussion:** skipping cross-review, weakening any
+fail-closed gate, same-model review, raising the Kimi cap, unmarked lanes.
