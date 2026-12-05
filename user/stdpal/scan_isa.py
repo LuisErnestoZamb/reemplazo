@@ -36,12 +36,14 @@ SSE3_SSSE3 = {
 FORBIDDEN_OTHER = {
     "adcx", "adox", "aesdec", "aesdeclast", "aesenc", "aesenclast", "aesimc",
     "aeskeygenassist", "andn", "bextr", "blsi", "blsmsk", "blsr", "bzhi",
-    "cldemote", "clflushopt", "clwb", "gf2p8affineqb", "gf2p8mulb", "hreset",
-    "lzcnt", "movbe", "mulx", "pclmulqdq", "pconfig", "pdep", "pext", "rdpid",
+    "cldemote", "clflushopt", "clwb", "enqcmd", "gf2p8affineqb", "gf2p8mulb",
+    "hreset", "invpcid", "ldt", "lwpval", "lzcnt", "movdiri", "movdir64b",
+    "movbe", "mtrace", "mulx", "pclmulqdq", "pconfig", "pdep", "pext", "rdpid",
     "rdrand", "rdseed", "rorx", "sarx", "serialize", "sha1msg1", "sha1msg2",
     "sha1nexte", "sha1rnds4", "sha256msg1", "sha256msg2", "sha256rnds2", "shlx",
-    "shrx", "tzcnt", "waitpkg", "xacquire", "xrelease", "xsavec", "xsaveopt",
-    "xsaves",
+    "shrx", "stlb", "stzi", "subld", "subrd", "swpcpu", "tzcnt", "waitpkg",
+    "xabort", "xacquire", "xbegin", "xrelease", "xsave", "xsavec", "xsaveopt",
+    "xsaves", "xsetbv", "xtest",
 }
 
 # F3 0F BC / F3 0F BD are BSF/BSR with a redundant REP prefix on a processor
@@ -182,12 +184,23 @@ def read_target_cfg(path):
         raise ValueError("missing target_arch=\"x86_64\" (not this target's rustc --print cfg output)")
 
     features = {}
+    duplicate_features = []
     for line_number, line in enumerate(lines, 1):
         match = TARGET_FEATURE.match(line)
         if match:
-            features.setdefault(match.group(1), line_number)
+            name = match.group(1)
+            # F2-fix: reject duplicate cfg features
+            if name in features:
+                duplicate_features.append(name)
+            else:
+                features[name] = line_number
         elif "target_feature" in line:
             raise ValueError(f"malformed target_feature at cfg line {line_number}")
+
+    # F3-fix: reject duplicate cfg features
+    if duplicate_features:
+        raise ValueError(f"duplicate target_feature(s) in cfg: {', '.join(duplicate_features)} (each feature must appear exactly once)")
+
     if not features:
         raise ValueError("no target_feature entries (not this target's rustc --print cfg output)")
     forbidden = {name: line for name, line in features.items() if name not in BASELINE_TARGET_FEATURES}
