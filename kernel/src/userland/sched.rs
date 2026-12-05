@@ -1031,6 +1031,19 @@ pub fn current_pid() -> u32 {
     sched_mut().current_pid
 }
 
+/// Record the last syscall errno in the current process's PCB, if a negative
+/// errno was returned (indicating an error). This is a diagnostic aid for
+/// understanding why a process exits with a non-zero code.
+pub fn record_errno(errno: i64) {
+    if errno < 0 {
+        let _guard = IrqGuard::lock();
+        let pid = sched_mut().current_pid;
+        if let Some(p) = sched_mut().proc_mut(pid) {
+            p.last_errno = errno;
+        }
+    }
+}
+
 /// Does `pid` still name a live process? Every termination path that can own
 /// mappings drains them before publishing `Exited`, so the surface registry can
 /// use this predicate for its lazy dead-owner prune without racing that drain.

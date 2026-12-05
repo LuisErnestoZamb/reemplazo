@@ -515,7 +515,9 @@ pub(in crate::userland) fn publish_process(pid: u32, root_phys: u64, layout: Opt
             return;
         };
         // Fail-closed: refuse stale PID references (generation mismatch)
-        if !mm.initialized || mm.generation != generation {
+        // If already initialized with a different generation, this is a stale PID.
+        // If not initialized, proceed to initialize (fresh process or recycled slot).
+        if mm.initialized && mm.generation != generation {
             userptr::clear();
             return;
         }

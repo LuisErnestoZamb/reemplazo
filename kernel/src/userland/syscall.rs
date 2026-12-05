@@ -172,6 +172,11 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
             ptr,
         ),
     };
+    // Capture the last errno for diagnostic purposes when the process exits.
+    // Only negative return values are errnos; positive/zero indicate success.
+    if ret < 0 {
+        super::sched::record_errno(ret);
+    }
     // SAFETY: `ptr` was derived from the live `&mut frame` and is the only
     // handle used again after the match (the Yield arm may have handed the
     // raw pointer to the scheduler). Writing through it keeps that single

@@ -160,8 +160,18 @@ pub struct Process {
 
     /// Negative means free. Filled in by the syscall milestone.
     pub fds: [i32; MAX_FDS],
-    /// True while this process owns the VGA/serial console.
+    /// False when the PCB was last reset to Empty. The kernel shell
+    /// uses this to avoid interfering with user processes.
     pub owns_console: bool,
+
+    /// Last syscall errno, captured before `exit_current`. Negative on error,
+    /// 0 means no error yet. Used for diagnostic traces when a child exits
+    /// with a non-zero code to help identify which syscall failed.
+    pub last_errno: i64,
+
+    /// Exit code from the exit syscall, if the process exited via exit(NR_EXIT).
+    /// Used for diagnostic prints. 0 means no exit recorded.
+    pub exit_code: i64,
 
     /// PIT ticks left before RR preemption (milestone 2 only).
     pub quantum_left: u32,
@@ -192,6 +202,8 @@ impl Process {
             brk_end: 0,
             fds: [-1; MAX_FDS],
             owns_console: false,
+            last_errno: 0,
+            exit_code: 0,
             quantum_left: 0,
             fpu: FpuState([0; crate::idt::FXSAVE_SIZE]),
         }
@@ -225,6 +237,8 @@ impl Process {
             brk_end: 0,
             fds: [-1; MAX_FDS],
             owns_console: false,
+            last_errno: 0,
+            exit_code: 0,
             quantum_left: 0,
             fpu: FpuState([0; crate::idt::FXSAVE_SIZE]),
         }
