@@ -33,7 +33,7 @@ use mmpolicy::{
 };
 
 use crate::memory::{self, FRAME_SIZE, Frame, USER_BASE, USER_END, USER_PAGE_RW};
-use crate::userland::process::{KERNEL_STACK_SIZE, MAX_PROCS};
+use crate::userland::process::{KERNEL_STACK_SIZE, MAX_PROCS, decode_pid};
 use crate::userland::sched;
 use crate::userland::userptr;
 
@@ -96,6 +96,10 @@ struct ProcessMm {
     initialized: bool,
     root_phys: u64,
     layout: LoaderLayout,
+    /// Generation from the PCB that owns this mm state. Used to validate
+    /// that a PID reference still matches the current process lifetime.
+    /// Stale PIDs (different generation) cannot access this table.
+    generation: u32,
     /// Physical addresses of parent table frames allocated by mmap. These are
     /// ownership records only: munmap and process drain never free them,
     /// because loader and mmap mappings can share every parent level.
@@ -113,6 +117,7 @@ impl ProcessMm {
         initialized: false,
         root_phys: 0,
         layout: LoaderLayout::NONE,
+        generation: 0,
         table_frames: [0; MAX_TABLE_FRAMES_PER_PROCESS],
         table_count: 0,
         vmas: VmaSet::new(0, 0),
@@ -140,16 +145,23 @@ impl ProcessMm {
     fn reset_live(&mut self) {
         let table_frames = self.table_frames;
         let table_count = self.table_count;
+        let generation = self.generation;
         *self = Self::EMPTY;
         self.table_frames = table_frames;
         self.table_count = table_count;
+        self.generation = generation;
     }
 
     fn publish(&self) {
         userptr::set_vmas(self.vmas);
     }
 
-    fn initialize(&mut self, root: Frame, layout: LoaderLayout) -> Result<(), i64> {
+    fn initialize(
+        &mut self,
+        root: Frame,
+        layout: LoaderLayout,
+        generation: u32,
+    ) -> Result<(), i64> {
         if self.initialized {
             return if self.root_phys == root.start_phys() && self.layout == layout {
                 Ok(())
@@ -224,6 +236,7 @@ impl ProcessMm {
             initialized: true,
             root_phys: root.start_phys(),
             layout,
+            generation,
             table_frames: self.table_frames,
             table_count: self.table_count,
             vmas,
@@ -471,6 +484,9 @@ fn rollback_surface_committed(start: u64, committed: usize, ptes: &[u64]) {
 /// facts. First publication builds the list; later switches republish the
 /// allocator's live state, including holes left by `munmap`. Every failure
 /// clears the snapshot instead of retaining a previous process's access.
+///
+/// Indexes the per-PID table by slot (lower 8 bits of pid) and validates
+/// that the stored generation matches the live PCB's generation.
 pub(in crate::userland) fn publish_process(pid: u32, root_phys: u64, layout: Option<LoaderLayout>) {
     let Some(layout) = layout.filter(|_| pid != 0) else {
         userptr::clear();
@@ -480,16 +496,30 @@ pub(in crate::userland) fn publish_process(pid: u32, root_phys: u64, layout: Opt
         userptr::clear();
         return;
     };
+    let (slot_decoded, generation) = decode_pid(pid);
+    if slot_decoded == 0 {
+        userptr::clear();
+        return;
+    }
+    let slot = match usize::try_from(slot_decoded) {
+        Ok(s) => s,
+        Err(_) => {
+            userptr::clear();
+            return;
+        }
+    };
     let irq = IrqGuard::new();
     irq.with_state(|state| {
-        let Some(mm) = usize::try_from(pid)
-            .ok()
-            .and_then(|index| state.get_mut(index))
-        else {
+        let Some(mm) = state.get_mut(slot) else {
             userptr::clear();
             return;
         };
-        if mm.initialize(root, layout).is_err() {
+        // Fail-closed: refuse stale PID references (generation mismatch)
+        if !mm.initialized || mm.generation != generation {
+            userptr::clear();
+            return;
+        }
+        if mm.initialize(root, layout, generation).is_err() {
             userptr::clear();
             return;
         }
@@ -504,6 +534,14 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
     if pid == 0 {
         return super::EPERM;
     }
+    let (slot_decoded, generation) = decode_pid(pid);
+    if slot_decoded == 0 {
+        return super::EPERM;
+    }
+    let slot_idx = match usize::try_from(slot_decoded) {
+        Ok(s) => s,
+        Err(_) => return super::EPERM,
+    };
     let Some(root) = current_root() else {
         return EFAULT;
     };
@@ -516,13 +554,14 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
     };
 
     irq.with_state(|state| {
-        let Some(index) = usize::try_from(pid).ok() else {
+        let Some(mm) = state.get_mut(slot_idx) else {
             return super::EPERM;
         };
-        let Some(mm) = state.get_mut(index) else {
+        // Fail-closed: refuse stale PID references (generation mismatch)
+        if mm.initialized && mm.generation != generation {
             return super::EPERM;
-        };
-        if let Err(errno) = mm.initialize(root, layout) {
+        }
+        if let Err(errno) = mm.initialize(root, layout, generation) {
             return errno;
         }
         // The plan is the policy's preflight: a free VMA slot, the live-page
@@ -558,9 +597,9 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         let scratch = unsafe { &mut *MM_SCRATCH.0.get() };
         scratch.mmap_frames.fill(None);
         scratch.mmap_ptes.fill(0);
-        for slot in scratch.mmap_frames.iter_mut().take(pages) {
+        for frame_slot in scratch.mmap_frames.iter_mut().take(pages) {
             match memory::alloc_zeroed() {
-                Some(frame) => *slot = Some(frame),
+                Some(frame) => *frame_slot = Some(frame),
                 None => {
                     free_frames(&scratch.mmap_frames);
                     return ENOMEM;
@@ -665,6 +704,14 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
     if pid == 0 {
         return super::EPERM;
     }
+    let (slot_decoded, generation) = decode_pid(pid);
+    if slot_decoded == 0 {
+        return super::EPERM;
+    }
+    let slot_idx = match usize::try_from(slot_decoded) {
+        Ok(s) => s,
+        Err(_) => return super::EPERM,
+    };
     let Some(root) = current_root() else {
         return EFAULT;
     };
@@ -674,13 +721,11 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
     };
 
     irq.with_state(|state| {
-        let Some(mm) = usize::try_from(pid)
-            .ok()
-            .and_then(|index| state.get_mut(index))
-        else {
+        let Some(mm) = state.get_mut(slot_idx) else {
             return super::EPERM;
         };
-        if !mm.initialized || mm.root_phys != root.start_phys() {
+        // Fail-closed: refuse stale PID references (generation mismatch)
+        if !mm.initialized || mm.generation != generation || mm.root_phys != root.start_phys() {
             return EFAULT;
         }
         // The release must name one whole mapping: its exact base and the
@@ -749,6 +794,11 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
     if pid == 0 {
         return Err(super::EPERM);
     }
+    let (slot_decoded, generation) = decode_pid(pid);
+    if slot_decoded == 0 {
+        return Err(super::EPERM);
+    }
+    let slot_idx = usize::try_from(slot_decoded).map_err(|_| super::EPERM)?;
     if frames.is_empty() || frames.len() > MAX_SURFACE_PAGES_PER_MAPPING {
         return Err(super::EINVAL);
     }
@@ -772,13 +822,14 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
         return Err(EFAULT);
     };
     irq.with_state(|state| {
-        let Some(mm) = usize::try_from(pid)
-            .ok()
-            .and_then(|index| state.get_mut(index))
-        else {
+        let Some(mm) = state.get_mut(slot_idx) else {
             return Err(super::EPERM);
         };
-        mm.initialize(root, layout)?;
+        // Fail-closed: refuse stale PID references (generation mismatch)
+        if mm.initialized && mm.generation != generation {
+            return Err(super::EPERM);
+        }
+        mm.initialize(root, layout, generation)?;
 
         let start = mm.vmas.surface_next();
         let band_end = layout.stack_base.min(USER_END);
@@ -903,6 +954,11 @@ pub(in crate::userland) fn unmap_surface(pid: u32, base: u64, frames: &[u64]) ->
     if pid == 0 {
         return Err(super::EPERM);
     }
+    let (slot_decoded, generation) = decode_pid(pid);
+    if slot_decoded == 0 {
+        return Err(super::EPERM);
+    }
+    let slot_idx = usize::try_from(slot_decoded).map_err(|_| super::EPERM)?;
     if frames.is_empty() || frames.len() > MAX_SURFACE_PAGES_PER_MAPPING {
         return Err(super::EINVAL);
     }
@@ -915,13 +971,11 @@ pub(in crate::userland) fn unmap_surface(pid: u32, base: u64, frames: &[u64]) ->
         return Err(super::EINVAL);
     };
     irq.with_state(|state| {
-        let Some(mm) = usize::try_from(pid)
-            .ok()
-            .and_then(|index| state.get_mut(index))
-        else {
+        let Some(mm) = state.get_mut(slot_idx) else {
             return Err(super::EPERM);
         };
-        if !mm.initialized || mm.root_phys != root.start_phys() {
+        // Fail-closed: refuse stale PID references (generation mismatch)
+        if !mm.initialized || mm.generation != generation || mm.root_phys != root.start_phys() {
             return Err(super::EINVAL);
         }
         if !mm.vmas.regions().iter().any(|region| {
@@ -1002,16 +1056,21 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
         // (`sys_mmap` refuses it); its slot stays untouched.
         return 0;
     }
+    let (slot_decoded, _generation) = decode_pid(pid);
+    if slot_decoded == 0 {
+        return 0;
+    }
+    let slot_idx = match usize::try_from(slot_decoded) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
     let irq = IrqGuard::new();
     // Read CR3 once, under the guard, before mutating anything: this decides
     // both the walk root and whether `invlpg` is legal below.
     let loaded = current_root();
     let mut freed = 0usize;
     irq.with_state(|state| {
-        let Some(mm) = usize::try_from(pid)
-            .ok()
-            .and_then(|index| state.get_mut(index))
-        else {
+        let Some(mm) = state.get_mut(slot_idx) else {
             return;
         };
         if !mm.initialized {

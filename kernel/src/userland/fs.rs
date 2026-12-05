@@ -22,7 +22,7 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use super::process::MAX_FDS;
+use super::process::{MAX_FDS, decode_pid};
 use super::sched::current_pid;
 use super::syscall::{EINVAL, EPERM};
 use super::userptr;
@@ -90,7 +90,10 @@ fn find_fd(fd: u64, pid: u32) -> Option<usize> {
     }
     let index = (fd - FD_TAG) as usize;
     let entry = FILES.get(index)?;
-    if entry.used.load(Ordering::Relaxed) == 0 || entry.pid.load(Ordering::Relaxed) != pid {
+    // Compare against the PID slot (lower 8 bits of the PID), not the full encoded PID
+    let (slot_decoded, _generation) = decode_pid(pid);
+    if entry.used.load(Ordering::Relaxed) == 0 || entry.pid.load(Ordering::Relaxed) != slot_decoded
+    {
         return None;
     }
     Some(index)
@@ -132,8 +135,12 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     if flags & O_TRUNC != 0 && !writable(flags as u8) {
         return EPERM;
     }
-    let pid = current_pid();
-    let base = (pid as usize).saturating_mul(MAX_FDS);
+    let (slot_decoded, _generation) = decode_pid(current_pid());
+    let pid_slot = match usize::try_from(slot_decoded) {
+        Ok(s) if s > 0 => s,
+        _ => return EINVAL,
+    };
+    let base = pid_slot.saturating_mul(MAX_FDS);
     for local in 0..MAX_FDS {
         let index = base + local;
         if index >= FILES.len() {
@@ -154,10 +161,11 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
         } else {
             0
         };
+        // Store the slot (not the full encoded pid) for future release_pid comparison
         entry.vslot.store(slot as u8, Ordering::Relaxed);
         entry.flags.store(flags as u8, Ordering::Relaxed);
         entry.off.store(off, Ordering::Relaxed);
-        entry.pid.store(pid, Ordering::Relaxed);
+        entry.pid.store(slot_decoded as u32, Ordering::Relaxed);
         entry.used.store(1, Ordering::Relaxed);
         return encode_fd(index) as i64;
     }
@@ -309,9 +317,14 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
 /// Close every descriptor a terminated process still owns. The
 /// integrator can call this from its `Exit` path; without it the table
 /// simply keeps a tombstoned PID's entries, which no other PID can use.
+/// Uses slot-based indexing (decoded from PID) to match entries created
+/// during sys_open.
 pub fn release_pid(pid: u32) {
+    let (slot_decoded, _generation) = decode_pid(pid);
     for (i, entry) in FILES.iter().enumerate() {
-        if entry.pid.load(Ordering::Relaxed) == pid && entry.used.load(Ordering::Relaxed) != 0 {
+        if entry.pid.load(Ordering::Relaxed) == slot_decoded
+            && entry.used.load(Ordering::Relaxed) != 0
+        {
             entry.used.store(0, Ordering::Relaxed);
             let _ = i;
         }

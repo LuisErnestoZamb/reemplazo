@@ -564,6 +564,22 @@ pub fn reap_pcb(pid: u32) {
         let new_generation = p.generation.wrapping_add(1);
         p.generation = new_generation;
         p.state = State::Unused;
+        // Remove the PID from the queue: find its position and compact
+        if let Some(pos) = s.queue_index(pid) {
+            // Shift all entries after this position one slot forward
+            let len_after = s.len.saturating_sub(pos).saturating_sub(1);
+            if len_after > 0 {
+                s.queue[pos..s.len - 1].copy_within(1.., pos);
+            }
+            s.len = s.len.saturating_sub(1);
+            // If we removed the current PID, update head to stay valid
+            if pos < s.head {
+                s.head = s.head.saturating_sub(1);
+            } else if pos == s.head {
+                // The current process was removed, head points to next entry
+                s.head = s.head % s.len.max(1);
+            }
+        }
     }
 }
 
