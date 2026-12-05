@@ -88,6 +88,9 @@ static TLS_RESULT: AtomicU8 = AtomicU8::new(0);
 /// Worker function for the bigstack TLS handshake.
 /// Reads parameters from the static slots, calls tls_open_soft, and stores result.
 fn tls_worker() {
+    // Verify we're actually on the big stack (runtime safety check)
+    bigstack::verify_bigstack_sp();
+
     // Read parameters from static slots
     let pool_index = unsafe { *TLS_POOL_INDEX_SLOT.0.get() };
     let ip_raw = unsafe { *TLS_IP_SLOT.0.get() };
@@ -122,10 +125,12 @@ fn tls_worker() {
     let session_result = crate::tls::tls_open_soft(stack, handle, ip, host, port);
 
     match session_result {
-        Ok(_session) => {
-            // Note: Actual session storage happens inline in sys_tls_upgrade
-            // to avoid the borrow transmute complexity across stack boundaries.
-            // For now, just mark success and let the caller handle it.
+        Ok(session) => {
+            // Store the session in the global slot so subsequent operations can use it
+            // SAFETY: single core, IF=0, and we're the only TLS operation in flight
+            unsafe {
+                *SESSION.0.get() = Some(session);
+            }
             bigstack::set_success();
         }
         Err(_) => {
@@ -743,8 +748,16 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
         stack.sockets.get_mut::<tcp::Socket>(handle_plain).abort();
     });
 
+    // Take the BUSY latch FIRST before writing any shared state.
+    // This ensures proper ordering: latch -> parameters -> worker -> execution.
+    // The latch prevents races with other syscalls using the big stack.
+    if !bigstack::try_acquire_busy() {
+        // Per docs/syscall-abi.md:104-105, return EPERM (-13) for busy/unavailable.
+        return EPERM;
+    }
+
     // Store parameters in static slots for the worker function on the big stack.
-    // SAFETY: These are written only while BUSY is latched by this call
+    // SAFETY: These are written only after BUSY is latched by this call
     // (IF=0, syscall path), read only by the worker function on the big stack.
     // The hostname is copied to a static buffer to provide 'static lifetime.
     let host_bytes = host.as_bytes();
