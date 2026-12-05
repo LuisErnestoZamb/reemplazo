@@ -641,6 +641,14 @@ impl Compositor {
             let damage = DamageRect::new(0, y, fb_w, 1);
             let _ = self.damage.add(damage, fb_w, fb_h);
         }
+
+        // If the text mirror is disabled (during boot proof), we also need to
+        // mark the band area as damaged since the compositor must paint it.
+        // When mirroring is enabled, the band is painted by the text mirror.
+        if !crate::fb::mirroring() && first_row > 0 {
+            let band_damage = DamageRect::new(0, 0, fb_w, first_row as u32);
+            let _ = self.damage.add(band_damage, fb_w, fb_h);
+        }
     }
 
     /// Mark a region as dirty needing repaint. Used by window operations,
@@ -971,7 +979,7 @@ impl Compositor {
     /// Copy each visible row owned by the compositor, never stride padding,
     /// through the framebuffer's own byte-pitch-aware API. A live text mirror
     /// retains its top band; with no band (including the WM lane) this remains
-    /// the original bounded full-frame flush.
+    /// the originally bounded full-frame flush.
     pub fn flush_full(&mut self) -> Result<(), CompositorError> {
         // This guard belongs at the commit point, not only in `present`: the WM
         // event loop also calls render + flush directly and must fail closed.
@@ -979,7 +987,10 @@ impl Compositor {
             return Err(CompositorError::UserBlitFailed);
         }
         let first_row = crate::fb::console_band_rows().unwrap_or(0);
-        for y in first_row..self.surface.height() {
+        // If the mirror is disabled (e.g., during boot proof), we must flush
+        // the entire screen including the band, since the compositor owns it now.
+        let start_row = if crate::fb::mirroring() { first_row } else { 0 };
+        for y in start_row..self.surface.height() {
             let row = self
                 .surface
                 .row(y)

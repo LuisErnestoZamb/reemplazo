@@ -174,7 +174,9 @@ pub fn disable_mirror() {
     MIRROR.store(false, core::sync::atomic::Ordering::Relaxed);
 }
 
-fn mirroring() -> bool {
+/// Check if the text mirror is currently enabled.
+/// When disabled, the compositor must paint the entire screen including the band.
+pub fn mirroring() -> bool {
     MIRROR.load(core::sync::atomic::Ordering::Relaxed)
 }
 

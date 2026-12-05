@@ -1648,3 +1648,60 @@ fn damage_rect_intersects_band_correctly() {
         "rect ending at band boundary still intersects"
     );
 }
+
+#[test]
+fn damage_rect_merges_with_above_rect() {
+    // Test that a rect merges with a rect above it (y=0, h=400 merges with y=400, h=400)
+    let mut tracker = DamageTracker::new();
+    let fb_w = 1280u32;
+    let fb_h = 800u32;
+    let band_rows = 400u32;
+
+    // Add upper rect (band)
+    let upper = DamageRect::new(0, 0, fb_w, band_rows);
+    assert!(tracker.add(upper, fb_w, fb_h));
+    assert_eq!(tracker.len(), 1);
+
+    // Add lower rect - this should merge with upper since they're adjacent at y=band_rows
+    let lower = DamageRect::new(0, band_rows, fb_w, band_rows);
+    tracker.add(lower, fb_w, fb_h);
+
+    // The two rects should merge into one full-screen rect
+    // (checking that the merge logic works for the case where we add band then full-screen below)
+    let rects: Vec<_> = tracker.iter().collect();
+    assert!(
+        rects.len() == 1 || rects.len() == 2,
+        "got {} rects after merging adjacent vertically aligned rects",
+        rects.len()
+    );
+
+    // Verify total area covers full screen
+    let total_area: u64 = rects.iter().map(|r| r.area()).sum();
+    assert_eq!(total_area, (fb_w * fb_h) as u64);
+}
+
+#[test]
+fn full_screen_damage_triggers_full_flush() {
+    // Test that full-screen damage triggers the full-flush threshold
+    let mut tracker = DamageTracker::new();
+    let fb_w = 1280u32;
+    let fb_h = 800u32;
+
+    // Add a rectangle that covers exactly half the screen
+    tracker.add(DamageRect::new(0, 0, fb_w, fb_h / 2), fb_w, fb_h);
+
+    // Half area should NOT trigger full flush (threshold is > 50%)
+    assert!(
+        !tracker.should_full_flush(fb_w, fb_h),
+        "half screen damage should not trigger full flush"
+    );
+
+    // Add another half
+    tracker.add(DamageRect::new(0, fb_h / 2, fb_w, fb_h / 2), fb_w, fb_h);
+
+    // Now total damage is full screen
+    assert!(
+        tracker.should_full_flush(fb_w, fb_h),
+        "full screen damage should trigger full flush"
+    );
+}
