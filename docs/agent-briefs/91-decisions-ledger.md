@@ -242,8 +242,13 @@ report; (5) pending: the report parser's end-of-stream handling (the flush
 must complete the section — the fix is in flight; the push itself is
 already remote-verified).
 
-**Remaining for "verified":** the parser fix's lane-green run (the last
-marker `GIT_SSH_REPORT_OK`), the cross-model review of the G7 chain (no
+**UPDATE (same day): the parser fix landed (`1c8adb4` — the run loop had no
+Done path; the flush now completes the section) and the operator's run #6 is
+**PASS, exit 0**: all 27 markers incl. `GIT_SSH_REPORT_OK`, zero FATAL, and
+the lane's own host acceptance — the kernel pushed `refs/heads/main
+421a82da…`, the remote head matches, and a fresh clone carries the commit
+(`git cat-file -t = commit`). The D-35 objective is achieved runtime-proven.
+**Remaining for "verified":** the cross-model review of the G7 chain (no
 provider failures were available for the D-31 chain's first steps today;
 MiniMax is the eligible reviewer and is queued), and the secret boundary
 held throughout: the key was staged out-of-tree per run and deleted on
