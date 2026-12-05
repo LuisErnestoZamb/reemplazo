@@ -771,7 +771,9 @@ pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         Some(f) => f,
         None => fatal("fault proof: no frame"),
     };
-    let slot = match usize::try_from(fault_pid) {
+    // Decode the PID to get the slot for kernel stack indexing.
+    // The PID is encoded as (generation << 8) | slot.
+    let slot = match usize::try_from(decode_pid(fault_pid).0) {
         Ok(i) if i < MAX_PROCS => i,
         _ => fatal("fault proof: bad pid"),
     };
