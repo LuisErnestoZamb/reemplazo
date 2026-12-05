@@ -764,12 +764,39 @@ fn parse_report(body: &[u8]) -> Section<()> {
             }
         }
     }
+    // The section's terminator is the flush after the ref status;
+    // everything after it (GitHub sends a second flush) is tolerated.
+    // Once that flush is consumed the verdict **stands**: a stream end
+    // from here on is `Done`, never `More` — `More` here would send the
+    // run loop back to `recv`, and the stream-end that follows would be
+    // misreported as "truncated" with a complete, accepted report in the
+    // buffer (run #5's exact failure: this loop had no `Done` exit at
+    // all, so `Section::Done` in the caller was dead code).
+    let mut terminated = false;
     loop {
         match next_pkt(body, &mut pos) {
-            PktStep::Flush => {}
-            PktStep::More => return Section::More,
+            PktStep::Flush => terminated = true,
+            PktStep::More => {
+                return if terminated {
+                    // `More` now can only mean "the buffer ends here"
+                    // (or holds a partial tail): the flush that ends
+                    // the section was already consumed.
+                    Section::Done(())
+                } else {
+                    // The terminating flush itself has not fully
+                    // arrived — keep reading; if the stream ends
+                    // before it, the caller refuses (fail-closed).
+                    Section::More
+                };
+            }
             PktStep::Refused(reason) => return Section::Refused(reason),
-            PktStep::Data(_) => return Section::Refused("trailing data after report-status"),
+            PktStep::Data(_) => {
+                return Section::Refused(if terminated {
+                    "trailing data after report-status"
+                } else {
+                    "report-status is not terminated by a flush"
+                });
+            }
         }
     }
 }
