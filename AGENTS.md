@@ -143,3 +143,28 @@ Report a **table** of role → model → what it did → verdict; then the **ope
 - Toolchain quirk (macOS 13, verified): no native `grub-mkrescue`, and Homebrew **cannot** build QEMU (Tier 3 → source build fails). Everything runs in the `reemplazo-tools` image (`tools/Dockerfile`: grub + xorriso + qemu); xtask prefers a host `qemu-system-x86_64` if one ever exists. Docker daemon must be running.
 - `kernel` never builds with bare `cargo build` (excluded via `default-members`); it is built via `cargo xtask build` with `--target x86_64-unknown-none`.
 - Verify against QEMU first; validate on real hardware via Option/C DVD or USB boot.
+
+## Documentation policy (operator, 2026-12-04)
+
+The docs tree was measured at 51 files / 1.7 MB / 24k lines with **106 of 364
+commits docs-only** — the documentation was consuming the work itself. The
+tree was trimmed to the canonical set (`roadmap`, `syscall-abi`, `hardware`,
+`installer`, `std-port-plan`, `wm`, `ai-client`, `userland`) plus the briefs
+directory's durable records. **Keep it trimmed:**
+
+1. **A brief is a transient working packet, not an archive.** When its slice
+   lands and is cross-reviewed, the brief is **deleted in the next commit**.
+   `git log` is the archive; nothing is lost. No `docs/archive/` directory.
+2. **One-off evaluations, audits and research reports never enter the tree.**
+   Their conclusions go into a ledger decision or the commit message; the
+   report lives in the scratch dir.
+3. **Docs-only commits are batched** — ideally ride along with the code commit
+   they describe. Hard target: **≤ 1 docs commit per milestone**, and only for
+   the durable records (`00-current-state.md`, `91-decisions-ledger.md`,
+   `docs/roadmap.md`).
+4. **New brief files only for multi-session slices.** Single-PR work carries
+   its acceptance gate in the commit message.
+5. **Budgets:** a brief ≤ 400 lines (exception: the open GPUI packet `31`);
+   `00-current-state.md` ≤ 120 lines; the ledger grows only by decisions.
+   Exceeding a budget is a finding to fix in the same slice, not a new docs
+   commit.
