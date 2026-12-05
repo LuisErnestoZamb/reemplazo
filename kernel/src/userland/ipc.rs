@@ -24,7 +24,7 @@
 
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use super::process::MAX_PROCS;
+use super::process::{MAX_PROCS, decode_pid};
 use super::sched::current_pid;
 use super::syscall::{EINVAL, EPERM};
 use super::userptr;
@@ -66,11 +66,13 @@ impl Inbox {
 
 static INBOXES: [Inbox; MAX_PROCS] = [const { Inbox::new() }; MAX_PROCS];
 
-/// Opaque handle for `pid`. The user only ever passes this value back; it is
-/// not a raw slot index and no user code can construct an inbox address.
+/// Opaque handle for `pid`. Extracts the slot from the PID and encodes it.
+/// The user only ever passes this value back; it is not a raw slot index
+/// and no user code can construct an inbox address.
 #[inline]
 pub fn handle(pid: u32) -> u64 {
-    IPC_TAG | u64::from(pid)
+    let (slot_decoded, _generation) = decode_pid(pid);
+    IPC_TAG | u64::from(slot_decoded)
 }
 
 fn decode(handle: u64) -> Option<usize> {
@@ -87,7 +89,8 @@ fn decode(handle: u64) -> Option<usize> {
 /// Open the current process's inbox the first time it needs one. PID0 (the
 /// ring-0 idle context) never owns an inbox.
 fn open_current() -> Option<&'static Inbox> {
-    let pid = usize::try_from(current_pid()).ok()?;
+    let (slot_decoded, _generation) = decode_pid(current_pid());
+    let pid = usize::try_from(slot_decoded).ok()?;
     let box_ = INBOXES.get(pid)?;
     box_.open.store(1, Ordering::Relaxed);
     Some(box_)
@@ -196,12 +199,16 @@ pub fn dispatch_ipc(nr: u64, args: [u64; 6]) -> Option<i64> {
 
 /// Close and drain a terminated process's inbox. Receives are non-blocking,
 /// so no blocked receiver needs to be woken. PID0 never owns an inbox.
+/// Uses slot-based indexing (decoded from PID) to match entries created
+/// during handle() and open_current().
 pub fn release_pid(pid: u32) {
-    if pid == 0 {
+    let (slot_decoded, _generation) = decode_pid(pid);
+    if slot_decoded == 0 {
         return;
     }
-    let Ok(slot) = usize::try_from(pid) else {
-        return;
+    let slot = match usize::try_from(slot_decoded) {
+        Ok(s) => s,
+        Err(_) => return,
     };
     if let Some(box_) = INBOXES.get(slot) {
         box_.len.store(0, Ordering::Release);

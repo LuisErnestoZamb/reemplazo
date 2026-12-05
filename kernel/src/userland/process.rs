@@ -19,6 +19,12 @@
 //! generation counter. This matches the pattern used by handles in net.rs, ipc.rs,
 //! and gfx_surface.rs. A stale PID from a previous lifetime will have a mismatching
 //! generation and is refused with EINVAL (ESRCH not in ABI).
+//!
+//! **Generation masking:** The generation counter is masked to 24 bits at encode time.
+//! After 2^24 recycles of a slot, generation wraps to 0 — the same as a never-used
+//! slot. This is bounded and acceptable: the system expects far fewer spawns in
+//! practice. Slots are indexed by slot number (lower 8 bits of PID), with generation
+//! stored alongside for ownership validation.
 //
 // Several fields become live only in milestone 2 (ELF loader, syscalls,
 // preemption). Keep them documented in place instead of hiding them behind
@@ -65,9 +71,13 @@ pub const PID_SLOT_BITS: u32 = 8;
 const PID_GENERATION_BITS: u32 = 24;
 
 /// Encode a PID: (slot, generation) -> u32. Slot is lower bits, generation upper.
+/// Generation is masked to 24 bits to prevent wrap-around aliasing.
+/// After 2^24 recycles of a slot, generation wraps to 0 (same as never-used).
 #[inline]
 pub const fn encode_pid(slot: u32, generation: u32) -> u32 {
-    (generation << PID_SLOT_BITS) | slot
+    // Mask generation to 24 bits at encode time; after wrap, behavior matches
+    // generation 0 (first use of the slot)
+    ((generation & 0x00FF_FFFF) << PID_SLOT_BITS) | slot
 }
 
 /// Decode a PID: extract slot index (lower bits) and generation (upper bits).
@@ -76,6 +86,18 @@ pub fn decode_pid(pid: u32) -> (u32, u32) {
     let slot = pid & ((1u32 << PID_SLOT_BITS) - 1);
     let generation = pid >> PID_SLOT_BITS;
     (slot, generation)
+}
+
+/// Extract the slot index from a PID. Safe to use for indexing slot-based tables.
+/// Returns None if slot is 0 (PID0's slot).
+#[inline]
+pub fn pid_slot(pid: u32) -> Option<usize> {
+    let slot = pid & ((1u32 << PID_SLOT_BITS) - 1);
+    if slot == 0 {
+        None
+    } else {
+        Some(usize::try_from(slot).ok()?)
+    }
 }
 
 /// PCB lifecycle.

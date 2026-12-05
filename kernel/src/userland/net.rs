@@ -53,7 +53,7 @@ use crate::bigstack;
 use crate::clock;
 use crate::netstack::Stack;
 
-use super::process::MAX_PROCS;
+use super::process::{MAX_PROCS, decode_pid};
 use super::sched::current_pid;
 use super::syscall::{EINVAL, EPERM};
 use super::userptr;
@@ -344,7 +344,12 @@ fn find(handle: i64, pid: u32) -> Option<usize> {
 /// socket. Single-core, IF=0 syscall dispatch makes the check/store sequence
 /// indivisible; failed connects release the pool reservation again.
 fn claim(pid: u32) -> Result<(usize, usize), i64> {
-    let base = (pid as usize).saturating_mul(POOL_PLAIN);
+    let (slot_decoded, _generation) = decode_pid(pid);
+    if slot_decoded == 0 {
+        return Err(EPERM);
+    }
+    let slot = usize::try_from(slot_decoded).map_err(|_| EPERM)?;
+    let base = slot.saturating_mul(POOL_PLAIN);
     for local in 0..POOL_PLAIN {
         let index = base + local;
         if index >= SOCKS.len() {
@@ -845,9 +850,27 @@ pub fn take_block_request() -> bool {
 /// integrator line in the `Exit` path (without it the table keeps a
 /// tombstoned PID's entries, which no other PID can use). Only a pool
 /// socket whose owner token names that process's live handle is aborted.
+/// Uses slot-based indexing (decoded from PID) to match entries created
+/// during connect/sys_connect.
 pub fn release_pid(pid: u32) {
-    for (index, entry) in SOCKS.iter().enumerate() {
-        if entry.pid.load(Ordering::Relaxed) != pid || entry.used.load(Ordering::Relaxed) == 0 {
+    let (slot_decoded, _generation) = decode_pid(pid);
+    if slot_decoded == 0 {
+        return;
+    }
+    let slot = match usize::try_from(slot_decoded) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let base = slot.saturating_mul(POOL_PLAIN);
+    for local in 0..POOL_PLAIN {
+        let index = base + local;
+        if index >= SOCKS.len() {
+            continue;
+        }
+        let entry = &SOCKS[index];
+        // Check if this entry belongs to our process (by slot, not full PID)
+        let entry_slot = (SOCKS[index].pid.load(Ordering::Relaxed) & ((1u32 << 8) - 1)) as usize;
+        if entry_slot != slot || entry.used.load(Ordering::Relaxed) == 0 {
             continue;
         }
         let pool = entry.pool.load(Ordering::Relaxed) as usize;
