@@ -1236,3 +1236,26 @@ still needs Kimi or MiniMax as reviewer).
 **`opencode-go/glm-5.3-flash` (exceptional)**. The review chain
 (Kimi → GLM → MiniMax → Laguna) is unchanged; a GLM-authored slice whose
 Kimi review falls through skips GLM (ineligible) to MiniMax.
+
+---
+
+## D-35 — the real-GitHub test is staged out-of-tree (operator, 2026-12-04)
+
+**Decision.** The operator provided **real credentials and a real target
+repository** for the deferred real-git test (`GIT_LSREMOTE_OK`/`GIT_FETCH_OK`
+over the kernel's own stack are already proven against GitHub; the remaining
+gap is **push** to a real remote with authentication). The credentials and the
+repository name are held **outside the repository** (a scratch path with
+`0600` permissions) and are a **secret boundary**: they must never appear in
+any file, log, commit message, test, lane script or documentation of this
+project — not even as a placeholder that names them. The test agent receives
+them by the out-of-tree path only, runs the test, and **deletes** the staged
+key afterwards.
+
+**Plan.** When the current remediation/review blockers clear, the operator
+launches a dedicated agent for the real-git test: the kernel pushes to the
+operator's real remote over its own stack (sky2 → DHCP → DNS → TCP/TLS →
+`git-pack`), with the acceptance gate being the remote's own
+`git-receive-pack` report plus a host-side re-verification, and no credential
+or repository name in the tree. **The physical install over Debian stays
+blocked** (D-1) until separately confirmed.
