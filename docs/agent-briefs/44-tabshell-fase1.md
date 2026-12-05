@@ -14,12 +14,28 @@ wins wherever they disagree.
 
 **Anchor audit (2026-12-05, MiniMax-M3.1-Flash,
 `nvidia/minimaxai/minimax-m3.1-flash`).** Every `file:line` citation in this
-packet was re-read against the live tree and confirmed; the `user/gpui` host
-count (30 tests) was reproduced with `cargo test` in `user/gpui`. **No
-Docker/QEMU lane was run by the auditor**, so the lane claims below remain the
-author's and the operator lane is still the gate. The audit added the
-fault-path anchor (§1.1) and corrected the band's unit (§1.3); it is **not**
-the cross-model *semantic* review of the design that D-13 requires.
+packet was re-read against the live tree; the `user/gpui` host count (30
+tests) was reproduced with `cargo test` in `user/gpui`. **No Docker/QEMU lane
+was run by the auditor**, so the lane claims below remain the author's and the
+operator lane is still the gate. The audit added the fault-path anchor (§1.1)
+and corrected the band's unit (§1.3); it is **not** the cross-model *semantic*
+review of the design that D-13 requires.
+
+**Anchor correction (2026-12-05, MiniMax-M3.1-Flash, second independent
+sweep at `ce4b95e`).** The first audit's "every citation confirmed" was **too
+strong**. **Four citations were wrong** and are corrected in this commit —
+`user/gpui/build.rs:20-28` **does not exist** (`user/gpui` is a library crate
+with no `build.rs`; the cross-build gate list is `xtask/src/build.rs:20-29`);
+the same list's range was `:20-28`, not `:20-29`; `desktop.rs:327-404` ends at
+`:327-402`; and §1.1's `USER_FAULT_OK` attribution was **wrong** — it is the
+kernel's own fault-proof child, not the boot process. **Five claims had no
+anchor** and now carry one (§1.2's VMA publish, §1.4's claims 2 and 3, §2.1's
+`xtask/Cargo.toml`/`gpui_font_guard` precedent, §3 G2's 27-marker count), and
+§2.1's three `build.rs` references — which named no file — now name
+`xtask/src/build.rs` explicitly. Every other citation was re-read against the
+live tree and confirmed. The `user/gpui` host count was **re-run: 30 passed,
+0 failed**. **No Docker/QEMU lane was run** — the operator lanes remain the
+gate.
 
 ## §0 Scope — one sentence
 
@@ -32,10 +48,11 @@ with **Kill** (the process dies and the app returns to the list), routes
 closes only that tab).
 
 Out of scope, named so nobody adds it: `user/desktop` is not modified (it stays
-the `desktoptest` fixture); `user/shell` is on F0's deletion list and is neither
-imported nor revived; the browser stays out (D-8); the manifest, `spawn_path`
-(58), per-app quotas and permissions are F2 (D-40); no floating/overlapping
-window and no window drag exists in any part of this feature (D-44).
+the `desktoptest` fixture); `user/shell` **still exists on disk** (F0 deletes
+it — `README.md:43` owns that row) and is neither imported nor revived; the
+browser stays out (D-8); the manifest, `spawn_path` (58), per-app quotas and
+permissions are F2 (D-40); no floating/overlapping window and no window drag
+exists in any part of this feature (D-44).
 
 ## §1 What exists, and what is actually proven
 
@@ -51,7 +68,7 @@ the brief that commissioned this packet said otherwise and the live code wins.
 | `Exit` from a **spawned** child terminates it cleanly and reschedules (real `Exit`, not the hito-1 proof path) | `kernel/src/userland/mod.rs:50-74`; `spawn.rs:186-199`; `9d203c1` | **VERIFIED** (`smoke-user` GREEN) |
 | PCB slots are recycled with generation-guarded PIDs; the RR queue keeps its indices | `sched.rs:545-568`; `fce6951`, `17af43f`, `7278287` | **VERIFIED** |
 | Console ownership transfers from PID0 to the booted ring-3 process | `load.rs:386-402` | **VERIFIED** |
-| **A user fault returns the machine to PID0 and reboots** | `sched.rs:1124-1163` (sets `current_pid = 0`, returns `procs[0].saved_context`), `sched.rs:974-981` (the tick ignores PID0), `load.rs:436-446` (`idle_resume` prints `USER_RETURN_OK` then reboots after 5 s) | **CORRECTED — the prompt's claim that F1-0 landed crash isolation is false for faults.** The code is read, and no lane contradicts it: `smoke-user`'s `USER_FAULT_OK` is the *boot* process, which has nothing left to resume. This feature must fix it (§2.2). |
+| **A user fault returns the machine to PID0 and reboots** | `sched.rs:1124-1163` (sets `current_pid = 0`, returns `procs[0].saved_context`), `sched.rs:974-981` (the tick ignores PID0), `load.rs:436-446` (`idle_resume` prints `USER_RETURN_OK` then reboots after 5 s) | **CORRECTED — the prompt's claim that F1-0 landed crash isolation is false for faults.** The code is read, and no lane contradicts it: `smoke-user`'s `USER_FAULT_OK` is printed by `on_user_fault` itself (`sched.rs:1162`) for the **kernel's own fault-proof child** — `exit_current` spawns it with an unmapped RIP precisely to drive a real CPL3 #PF (`sched.rs:772-779`), and `finish_proofs` (`sched.rs:887-907`) retired every other proof process first, so PID0 is the only candidate. That child has no parent to resume; it is **not** the boot process. This feature must fix it (§2.2). |
 
 That correction is the feature's first increment: the fault hook calls
 `spawn::terminate(pid, 1)` **before** `on_user_fault`
@@ -66,7 +83,7 @@ Ready — never `schedule(dead_frame)` (which would `iretq` back into the fault)
 | Surface | Anchor | State |
 |---|---|---|
 | ABI `0..=41`, three representations (kernel, `userlib`, `docs/syscall-abi.md`) | `docs/syscall-abi.md:8-10`, `:81-124`; `xtask/src/abi.rs` (D-4) | **VERIFIED** |
-| `spawn` 22 / `waitpid` 23 (`WNOHANG`) / `kill` 24; a fresh child publishes its VMA list | `spawn.rs:250-375`; ABI `:105-107`; `userlib`:678,703,716; `5127557` | **VERIFIED** (`smoke-git`) |
+| `spawn` 22 / `waitpid` 23 (`WNOHANG`) / `kill` 24; a fresh child publishes its VMA list | `spawn.rs:250-375`; the VMA publish is `sched.rs:312-314`, `:328-340`; ABI `:105-107`; `userlib`:678,703,716; `5127557` | **VERIFIED** (`smoke-git`) |
 | `spawn` resolves exactly **one** path, `/GIT.ELF`, reloading the boot `hello` image | `spawn.rs:66`, `:265-269`; ABI `:167-169` | **VERIFIED** — this is F1's launcher limit (§6.3) |
 | IPC 25/26/27 (`ipc_handle(pid)`, bounded inbox, non-blocking recv) | `ipc.rs:73`, `:99-178`; ABI `:108-110`; `userlib`:654,727,742 | **VERIFIED** (`smoke-git`) |
 | `MAX_PROCS = 8` | `process.rs:39` | **VERIFIED** |
@@ -76,9 +93,9 @@ Ready — never `schedule(dead_frame)` (which would `iretq` back into the fault)
 | Events 40/41 exist (not used by v1: `key_read` is the keyboard path) | ABI `:231-265` | **VERIFIED** (`USER_EVENT_OK`) |
 | Damage tracking (D-44 #1) | `4d99aca`, `2931227`; `compositor.rs:640`, `:751-786` | **PARTIAL — every `render()` ends in `mark_full_damage()`, so every `gfx_window_present` is a full-scene flush.** The tab shell presents only on state change; per-event full repaint is the accepted F1 cost and an F1.5 item (§6, named) |
 | `user/desktop` — the 3-tab VGA embryo (chat/editor/terminal), Tab/Esc/digit switching | `user/desktop/src/main.rs:25-30`, `:59-83`, `:145-202`; `xtask/src/desktop.rs:972` | **VERIFIED** (`desktoptest` 2× GREEN) |
-| `user/gpui` — `Window` (open/draw/present/poll_event/close), `Canvas`, `Element`, `Entity` | `user/gpui/src/window.rs:79-194`; `canvas.rs:65-199`; `app.rs:37-88` | **RUN on the host**: 30 tests pass unfiltered (`cargo test` in `user/gpui`); cross-builds for `x86_64-unknown-none` via `RING3_GATE_CRATES` (`build.rs:20-28`) |
+| `user/gpui` — `Window` (open/draw/present/poll_event/close), `Canvas`, `Element`, `Entity` | `user/gpui/src/window.rs:79-194`; `canvas.rs:65-199`; `app.rs:37-88` | **RUN on the host**: 30 tests pass unfiltered (`cargo test` in `user/gpui`); cross-builds for `x86_64-unknown-none` via `RING3_GATE_CRATES` (`xtask/src/build.rs:20-29`; the `("gpui", None)` entry is `:28` — `user/gpui` has **no** `build.rs`, it is a library crate) |
 | `Application::run` is **not usable** here: it discards the event and has no app state | `user/gpui/src/app.rs:73-88` | **VERIFIED** — the shell owns its loop |
-| Lane machinery: `boot_assert`/`MarkerAction::SendKey`, `HMP sendkey`, `screendump` → PPM pixel asserts | `lane_common.rs:91-93`, `:127`; `desktop.rs:327-404`, `:610-635`, `:877`; `wmtest.rs:181`, `:353` | **VERIFIED** |
+| Lane machinery: `boot_assert`/`MarkerAction::SendKey`, `HMP sendkey`, `screendump` → PPM pixel asserts | `lane_common.rs:91-93`, `:127`; `desktop.rs:327-402`, `:610-635`, `:877`; `wmtest.rs:181`, `:353` | **VERIFIED** |
 
 ### 1.3 Geometry this packet is built on (derived, and asserted by the lane)
 
@@ -104,9 +121,12 @@ Ready — never `schedule(dead_frame)` (which would `iretq` back into the fault)
 1. **Two ring-3 processes presenting windows at once.** Every existing proof
    (`USER_WINDOW_OK`, `desktoptest`) has exactly one user window.
 2. **A ring-3 crate linked against `user-gpui` executing in the guest.** G1 is
-   host-tested only; G2's `USER_GPUI_OK` was superseded by D-40.
-3. **Three or more live user processes** (shell + two tabs). `smoke-git`'s RR
-   proof runs two.
+   host-tested only (`31-ual10-gpui-shaped-api.md:161` — "G1 stays
+   host-only"); G2's `USER_GPUI_OK` was superseded by D-40 (`README.md:45` —
+   "G2–G5 superseded by the tab-shell gates").
+3. **Three or more live user processes** (shell + two tabs). The scheduler's
+   RR proof runs **two** (`sched.rs:815-863` spawns `a` and `b`); its
+   `SCHED_RR_OK` marker is asserted by `git.rs:27` and `lane_user.rs:74`.
 
 ## §2 The build
 
@@ -130,17 +150,18 @@ No console/surface/window/ABI change.
 xtask delta: `xtask/src/lane_tabshell.rs` (new, self-contained lane module — the
 M3 split `5c850f4`); `xtask/src/main.rs` (+`mod`, dispatch, `USAGE`, the usage
 test); `xtask/src/build.rs` (+`("tabshell", Some("user-tabshell"))` in
-`RING3_GATE_CRATES:20-28`, `build_user_tabshell`, `iso_tabshell`, one more
-`iso_inner_ex` flag following `iso_desktop:567`); `xtask/src/desktop.rs`
+`RING3_GATE_CRATES` (`xtask/src/build.rs:20-29`), `build_user_tabshell`,
+`iso_tabshell`, one more `iso_inner_ex` flag following `iso_desktop`
+(`xtask/src/build.rs:567-568`); `xtask/src/desktop.rs`
 (visibility only: `Hmp`, `capture_window` → `pub(crate)` — they are lane support,
 not kernel); `xtask/Cargo.toml` (a path dep on `user-tabshell` so the lane's host
 tests share the crate's constants, exactly as `gpui_font_guard` imports
-`user_gpui`).
+`user_gpui` — `xtask/Cargo.toml:45`, `gpui_font_guard.rs:14`).
 
 The ISO stages `user-tabshell` as the one `hello` module exactly as `iso_git`
-stages `user-git` (`build.rs:577-584`): the shell's `spawn(b"/GIT.ELF", …)`
-reloads its own image into a second address space, so the demo/crash children
-are the same ELF with a different argv.
+stages `user-git` (`xtask/src/build.rs:577-585`): the shell's
+`spawn(b"/GIT.ELF", …)` reloads its own image into a second address space, so
+the demo/crash children are the same ELF with a different argv.
 
 The boot mode is a `ModuleKind::TabShell` (`bootinfo.rs:190-225`) + a branch in
 `main.rs` **before** the network chain (`main.rs:606`), next to `desktop`
@@ -241,10 +262,11 @@ if they are red, then builds the ISO and:
    `USER_RETURN_OK — user process exited` and no second `BOOT_OK` / `rebooting`
    line appears, and the re-captured scene is still the shell's.
 
-**G2 — neutrality.** `cargo xtask smoke` keeps its 27 markers and
-`cargo xtask smoke-user` its 39 (`lane_user.rs:24-77`), unchanged in order; the
-boot mode activates only with the `tabshell` module flag, and the fault-resume
-change alters no reference-chain marker.
+**G2 — neutrality.** `cargo xtask smoke` keeps its 27 markers
+(`lane_smoke.rs:13`) and `cargo xtask smoke-user` its 39
+(`lane_user.rs:24-77`), unchanged in order; the boot mode activates only with
+the `tabshell` module flag, and the fault-resume change alters no
+reference-chain marker.
 
 **G3 — the host gate.** `cargo xtask check` green (fmt/clippy for host + kernel,
 host tests, ring-3 cross-builds including `user/tabshell`; the usage test
