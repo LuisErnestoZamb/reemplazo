@@ -67,3 +67,47 @@ generality. Consequences, binding on every future slice:
 4. A feature the kernel already refuses to carry must stay refused; "a real
    OS has it" is never an argument by itself — the argument is a measured
    memory/CPU cost on the target versus a demonstrated need.
+
+---
+
+## D-38 — scope ratification: the excluded surfaces and the admitted optimizations (operator, 2026-12-04)
+
+**Excluded permanently** (no slice adds any of these without a new operator
+decision recorded here):
+
+1. **POSIX signals** — no signal-delivery API (no `sigaction`, handlers,
+   `SIGCHLD`, `SIGPIPE`, job control). Kept: `kill`, `waitpid`,
+   fault→kill, timeouts, explicit cancellation.
+2. **Swap / page-out** — no paging to disk. Substitutes: per-process/app
+   budgets, tab/cache/session limits, a clean `ENOMEM`.
+3. **TTY/termios/PTY as a POSIX API** — the product is GUI-first. Kept: a
+   minimal console abstraction for diagnostics and raw input.
+4. **`fork` + copy-on-write** — excluded, **conditional** on a sufficient
+   process model: spawn of arbitrary ELF, argv/env, descriptors/handles,
+   wait/reap, `kill`, resource cleanup, IPC.
+5. **Full locale/i18n** — excluded. Kept: UTF-8, fonts, URL/HTML encoding,
+   glyph widths sufficient for browser/editor.
+6. **syslog/journald** — excluded. Kept: bounded persistent logs, serial,
+   rotation, minimal levels.
+7. **The full POSIX binary ABI** — excluded; the OS does not aim to run
+   foreign binaries or arbitrary Unix applications.
+
+**Not ratified (left undecided — do not treat as excluded):** IPv6 and
+filesystem journaling.
+
+**Admitted optimizations** (each lands with its own tests/measurement):
+
+1. **Bounded read cache**: read-only, no write-back; fixed capacity ≈ 4 MiB,
+   simple LRU; above the block layer; **mandatory invalidation** on
+   overlapping writes, re-mount and device change; tests for
+   hit/miss/eviction/invalidation/remount.
+2. **Dependency audit as a process gate** for kernel / `userlib` / ring-3
+   crates and every new crate: justify RAM, binary size, transitive deps,
+   license, RustSec, `unsafe`, features; measure the baseline **before**
+   imposing hard limits.
+3. **HLT idle policy**: HLT only when no task is runnable; **never with
+   IF=0** (`sti` → `hlt` → `cli`); apps must sleep/futex/yield in loops;
+   measure on native hardware, not only QEMU.
+4. **Holding rule: no further micro-optimizations until measured** — no
+   write-back cache, no full page cache, no prefetch, no C-states/frequency
+   scaling, no allocator redesign, no SMP for now.
