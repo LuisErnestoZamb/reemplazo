@@ -210,3 +210,42 @@ re-verification. QEMU/slirp provides the internet path (the boot chain
 already reaches GitHub over HTTPS: `GIT_LSREMOTE_OK`/`GIT_FETCH_OK` are real).
 This specific lane is the one Docker/QEMU run this agent is authorized to
 make; strict container/VM reaping on every exit path.
+
+---
+
+## D-42 — the real GitHub push SUCCEEDED over the kernel's own SSH stack (operator, 2026-12-05)
+
+**Result.** The G7 slice chain (authored by `opencode-go/mimo-v2.6-flash`
+under D-41, five protocol surprises each caught by an operator lane run and
+fixed fail-closed) achieved the D-35 objective: the kernel pushed its local
+commit to the operator's real remote **over its own stack** — DNS → TCP :22
+→ KEX (curve25519/aes128-ctr/hmac-sha2-256) → pinned ed25519 host key →
+publickey auth (`GIT_SSH_AUTH_OK`) → `git-receive-pack` advertisement
+(`GIT_SSH_ADVERT_OK`) → the pack streamed on the dedicated big stack
+(`GIT_SSH_PUSH_OK`) → the remote's report (`unpack ok` + `ok
+refs/heads/main`). **Host-side acceptance (operator, D-35's key held
+out-of-tree and deleted after): `git ls-remote` showed the remote's
+`refs/heads/main` moved from the pre-push head to the pushed head.** The
+remote is verified by its own receive-pack report plus the operator's
+ls-remote.
+
+**The five lane-caught fixes:** (1) `SSH_MSG_GLOBAL_REQUEST` after auth
+answered with REQUEST_FAILURE; (2) RFC4254 recipient-channel semantics —
+the kernel's own sshd uses channel 0 on both sides, so only a real peer
+revealed the local-vs-peer confusion (the same third-party-peer class as
+the earlier session-id signing bug); (3) the pack's store phases on the
+dedicated big stack (`on_big_stack`, the D1b-F1 mechanism) — with the
+measured refusal to route the encoder there (its frame alone is 65,864 B
+> 64 KiB; it stays on the boot stack with ~32 KiB headroom); (4) the
+client's stdin half-close (`CHANNEL_EOF`) so the remote finalizes the
+report; (5) pending: the report parser's end-of-stream handling (the flush
+must complete the section — the fix is in flight; the push itself is
+already remote-verified).
+
+**Remaining for "verified":** the parser fix's lane-green run (the last
+marker `GIT_SSH_REPORT_OK`), the cross-model review of the G7 chain (no
+provider failures were available for the D-31 chain's first steps today;
+MiniMax is the eligible reviewer and is queued), and the secret boundary
+held throughout: the key was staged out-of-tree per run and deleted on
+every exit; the URL and repo name never entered the tree (grep-verified
+per commit).
