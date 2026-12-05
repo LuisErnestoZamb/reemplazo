@@ -13,6 +13,8 @@ pub enum WindowError {
     BadGeometry,
     /// Over 24 bytes or outside printable ASCII.
     BadTitle,
+    /// The window has no live surface mapping; `draw` called on unmapped window.
+    NotOpen,
 }
 
 /// Input vocabulary is non-exhaustive so later event variants are additive.
@@ -138,7 +140,7 @@ impl Window {
     /// Paint the retained root into the whole mapped surface.
     pub fn draw(&mut self, root: &dyn Element) -> Result<(), WindowError> {
         if self.surface == 0 || self.pixels.is_null() {
-            return Err(WindowError::Refused(userlib::EINVAL));
+            return Err(WindowError::NotOpen);
         }
         let bounds = self.bounds();
         let window = EntityId(self.id as u64);
