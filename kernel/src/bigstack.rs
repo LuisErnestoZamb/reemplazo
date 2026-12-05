@@ -58,10 +58,9 @@ static WORKER_PTR: AtomicU64 = AtomicU64::new(0);
 /// - 16-byte alignment of new RSP is guaranteed by the stack size being
 ///   a multiple of 16 (64 KiB = 65536 = 16 * 4096).
 pub(crate) fn on_big_stack() -> Option<u8> {
-    // If busied, refuse (fail-closed). No need for atomic; IF=0 in the syscall gate.
-    if BUSY.swap(true, Ordering::Relaxed) {
-        return None;
-    }
+    // NOTE: The BUSY latch must already be held by the caller.
+    // This function assumes the latch was taken via try_acquire_busy() before
+    // writing parameters and the worker pointer.
 
     // Reset result status.
     RESULT_STATUS.store(0, Ordering::Relaxed);
@@ -69,7 +68,7 @@ pub(crate) fn on_big_stack() -> Option<u8> {
     // Get the worker function pointer.
     let worker_ptr = WORKER_PTR.load(Ordering::Relaxed);
     if worker_ptr == 0 {
-        // No worker set - this is an error.
+        // No worker set - this is an error. Release the latch.
         BUSY.store(false, Ordering::Relaxed);
         return None;
     }
@@ -77,22 +76,27 @@ pub(crate) fn on_big_stack() -> Option<u8> {
 
     // SAFETY:
     // - Caller holds IF=0 (syscall from interrupt gate).
-    // - BUSY is set (atomically), preventing concurrent use.
+    // - Caller has taken BUSY latch, preventing concurrent use.
     // - BIG_STACK is 64 KiB, properly aligned (64 * 1024 = 65536 = 16 * 4096).
     // - The inline asm saves RSP, switches to BIG_STACK's top, calls worker,
     //   restores RSP using Intel syntax (as in most Rust inline asm).
+    // - All registers used are clobbered or preserved as needed.
     let mut _discard: u64 = 0;
     unsafe {
         core::arch::asm!(
-            "mov r12, rsp",
+            "mov r12, rsp",           // Save current stack pointer
             "lea rax, [rip + BIG_STACK]",
-            "add rax, 65536",
-            "and rax, -16",
-            "call {worker}",
-            "mov rsp, r12",
+            "add rax, 65536",         // rax = BIG_STACK + 64KiB = top of stack
+            "and rax, -16",           // Align to 16 bytes
+            "mov rsp, rax",           // SWITCH TO BIG STACK!
+            "call {worker}",          // Call worker on big stack
+            "mov rsp, r12",           // Restore original stack pointer
             worker = in(reg) worker,
             options(nostack, preserves_flags),
             out("rax") _discard,
+            out("rdx") _discard,      // rdx is clobbered by call (may hold Option tag)
+            out("r12") _discard,      // r12 is used to save/restore rsp
+            out("rcx") _discard,      // rcx is clobbered by the call
         );
     }
 
@@ -100,6 +104,29 @@ pub(crate) fn on_big_stack() -> Option<u8> {
     let status = RESULT_STATUS.load(Ordering::Relaxed);
     BUSY.store(false, Ordering::Relaxed);
     Some(status)
+}
+
+/// Verify we're running on the big stack. This is a runtime safety check
+/// that should be called early in any worker function.
+#[inline]
+pub(crate) fn verify_bigstack_sp() {
+    let stack_base = BIG_STACK.as_ptr() as u64; // Bottom of stack
+    let stack_top = stack_base + (64 * 1024) as u64; // Top of stack
+
+    unsafe {
+        let current_rsp: u64;
+        core::arch::asm!("mov {}, rsp", out(reg) current_rsp, options(nostack));
+
+        // RSP should be in (BIG_STACK, BIG_STACK + 64KiB] - stack grows down
+        // using core::hint::black_box to prevent optimization
+        let _ = core::hint::black_box(current_rsp);
+        if !(stack_base < current_rsp && current_rsp <= stack_top) {
+            panic!(
+                "FATAL: stack switch failed - rsp={:#x} not in BIG_STACK range ({:#x}, {:#x}]",
+                current_rsp, stack_base, stack_top
+            );
+        }
+    }
 }
 
 /// Configure a worker to be called on the big stack.
@@ -124,4 +151,12 @@ pub(crate) fn set_success() {
 /// Set the work result to failure (called by worker).
 pub(crate) fn set_failure() {
     RESULT_STATUS.store(2, Ordering::Relaxed);
+}
+
+/// Try to acquire the BUSY latch early (before setting worker/parameters).
+/// Returns true if acquired, false if already busy. Must be paired with release_busy().
+/// This allows taking the latch BEFORE writing args and worker pointer.
+#[inline]
+pub(crate) fn try_acquire_busy() -> bool {
+    !BUSY.swap(true, Ordering::Relaxed)
 }
