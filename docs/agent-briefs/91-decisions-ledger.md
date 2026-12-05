@@ -1259,3 +1259,45 @@ operator's real remote over its own stack (sky2 → DHCP → DNS → TCP/TLS →
 `git-receive-pack` report plus a host-side re-verification, and no credential
 or repository name in the tree. **The physical install over Debian stays
 blocked** (D-1) until separately confirmed.
+
+---
+
+## D-36 — the free `opencode` routes admitted; the free OpenCode Go routes are privacy-blocked (operator, 2026-12-04)
+
+**Decision.** At the operator's direction, **`opencode/deepseek-v4.1-flash-free`**
+is admitted to the fleet for whatever is most useful and as a fallback —
+measured, not assumed:
+
+- The `opencode` provider exposes **12 routes, all free (in 0 / out 0)**:
+  `deepseek-v4.1-flash-free`, `mimo-v2.6-flash-free` (already proven
+  tool-capable in this session), `nemotron-3.5-lightning-free` (log-triage
+  role), `nemotron-3.5-super-vl-free` (visual-QA role), `seaglass-alpha-free`,
+  `tidepool-alpha-free`, `tinsel-alpha-free`, `flint-40b-free`,
+  `hy4-flash-free`, `subq-savant-1.4-free` (beta), `iceman-free`,
+  `big-pickle`.
+- The **two free OpenCode Go routes are BLOCKED by policy**: both
+  `opencode-go/beam-contributor` and `opencode-go/iceman-contributor-free`
+  refused dispatch with *"Every provider serving this model trains on request
+  data"* — they require the operator to enable the privacy toggle
+  ("Allow paid endpoints that train on request data") in the OpenCode console.
+  Not recommended for this project; only the operator may enable it.
+- **Probe evidence:** `opencode/deepseek-v4.1-flash-free` was dispatched on a
+  read-only tool-use probe and completed correctly (read tool, correct
+  self-identification).
+
+**Placement.** `deepseek-v4.1-flash-free` (variants low/high/max) is the
+fallback for documentation and code-bearing briefs where the D-30 documentation
+model is saturated (it died with HTTP 429 three times on the packets below),
+and for code only after the D-14/D-20/D-32/D-34 chain is exhausted. The
+review invariant is unchanged: a model never reviews its own work, so a
+deepseek-authored slice still needs a reviewer from the D-31 chain.
+**Free-route caveat:** free routes are rate-limited and queued — acceptable
+for docs, probes and light work; never the only path for a timing-critical
+gate. The hard gates (`cargo xtask check`, the smoke lanes) remain
+deterministic and model-independent.
+
+**First assignments:** the completion of
+`docs/agent-briefs/42-xtask-host-gate-review-fixes.md` (H2's review-fix
+packet) and the B2d packet correction pass
+(`docs/agent-briefs/34-ual5-b2c-f3-followups.md`) — both killed repeatedly by
+provider saturation — move to deepseek-free.
