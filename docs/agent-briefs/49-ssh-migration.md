@@ -146,3 +146,45 @@ GPG: CB1299043CCBC609
 | Files touched | `syscall.rs`, `socket.rs` (new), `spawn.rs`, `user/sshd/` (new), `userlib/src/lib.rs`, `docs/systemcall-abi.md` (ABI update) |
 | Tests added | `socket_syscalls` unit test, `smoke-ssh` interop marker check |
 | Secrets | None (D-35 boundary unbroken) |
+---
+
+## §9 Critic amendments (2026-12-06, Iceman Contributor Free — verdict NOT-READY; 6 blockers, folded)
+
+1. **F1 — the ABI numbers collide with D-15**: 42-46 are RESERVED (clock ×3,
+   random, fs_seek) and 58's spawn_path name matches but the contract differs.
+   The socket syscalls renumber **>60 per the D-40 rule** (the D-15 amendment
+   names the actual block) + a `sock_close` (the packet listed 5 numbers for
+   6 ops while `NR_SOCK_CLOSE=20` exists).
+2. **F2 — the smoltcp fixed-socket model**: the `SocketSet` is 15 static
+   slots (`netstack.rs:346,413,458-496,577-641`); a BSD accept needs a free
+   socket pool + an accept-handoff design. The packet must specify the pool
+   (or scope the first slice to ONE accepted connection per listen handle —
+   the current sshd's own model).
+3. **F3 — the fd/socket lifetime**: exit/kill must reap net handles (today
+   only `mm::teardown_pid` + `console::release_pid` run; `Process.fds` is
+   reserved-unused). The crash-survival promise depends on the F1-0
+   machinery — make the dependency explicit and gate on it.
+4. **F4 — `spawn_path` is not minimal-honest**: today's spawn is
+   `(path,argv)` for a hardcoded `/GIT.ELF` from `module::hello_bytes()`;
+   envp format, fd_map encoding, and FS-backed ELF loading are UNSPECIFIED.
+   Scope them or cut them (a no-envp first slice is acceptable; sshd's needs
+   define the minimum).
+5. **F5 — the compiled-in key fallback is REJECTED** (a shared secret —
+   D-35/D-41): the fail-closed default stays (no staged key ⇒ no listener).
+6. **F6 — the cutover sequencing is MANDATORY**: the ring-0 sshd keeps
+   serving until the ring-3 sshd passes the FULL `smoke-ssh` interop chain;
+   only then flips. The operator's live loop (192.168.1.79:2222) must never
+   go dark mid-arc.
+7. **F7 — NR 61 reboot**: a general ring-3-callable reboot is a privilege
+   widening with no capability model — the reboot stays POST-AUTH inside the
+   sshd protocol (the ring-3 sshd performs it after userauth, exactly as the
+   ring-0 one does), no new syscall.
+8. **F8 — the gates re-specced**: the crash-isolation proof = the ring-3
+   sshd's fault → its process dies → the shell lives → the NEXT ssh
+   connection works (mechanical, no signals); `smoke-ssh`'s marker set
+   preserved on the ring-3 side.
+9. **F9 — the honest size**: the `ssh-wire` re-link is the easy 10%; the
+   861-line `sshd.rs` port (its netstack/clock/power/keyfile coupling) is
+   the real work — the increments re-scope accordingly.
+10. **F10 — the metadata fixes** (the line count, the doc path, the
+    `ssh-wire` path).
