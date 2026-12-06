@@ -183,11 +183,17 @@ Double buffering makes the *RAM scene* complete before presentation; it does
 **not** make scanout atomic. With no VBE vertical-retrace wait, a display can
 scan out part old frame and part new frame (tearing). A full 4 MiB-class copy
 per dirty frame spends memory bandwidth but is simple and bounds every write.
-Dirty rectangles are the next optimization: they must include the union of old
-and new cursor rectangles, old/new dragged-window rectangles, and newly exposed
-occluded regions. A second visible buffer or swap chain would cost another
-~4 MiB and still needs real vsync support to eliminate tearing; neither is
-implemented.
+Dirty rectangles exist (D-44): a scene present still marks full damage, while
+**pointer motion alone takes the cursor-only path** — `present_cursor` saves
+the scene under the 12×18 software cursor, restores it at the old position,
+draws the cursor at the new one and flushes only those rows (D-53: a pointer
+report at the trackpad's ~200 Hz used to re-render and full-flush ~8 MiB, which
+kept the CPU out of its F1.5 park and ran the fan at full). It degrades to a
+full present whenever anything else is pending, so a scene change is never
+dropped. The remaining damage work is per-window blit rectangles (old∪new
+dragged-window rects, newly exposed occluded regions). A second visible buffer
+or swap chain would cost another ~4 MiB and still needs real vsync support to
+eliminate tearing; neither is implemented.
 
 ## Exact current boot behavior
 
