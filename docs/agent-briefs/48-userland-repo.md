@@ -4,7 +4,7 @@
 
 **Source decisions:** D-56 (this split), D-55 (the migration order: sshd → installer → git → net → compositor), D-52 (the cloud drivers), D-38 (the Fase-2 process model gates the runtime decoupling), D-40/D-44 (the tab-shell product line), D-41/D-42 (the real push), D-35/D-41 (the secret boundary — extended here to the fetch URL), D-9, D-47 (one author, every file, one review).
 
-**Packet provenance.** Authored 2026-12-06 by **GLM-5.3-Flash** (`nvidia/z-ai/glm-5.3-flash`, D-30). The code it describes is authored by the D-30 author (or the recorded chain) and reviewed by a different family (D-13). This is not a decision record: the ledger wins.
+**Packet provenance.** Authored 2026-12-06 by **Laguna XS 2.1** (`nvidia/poolside/laguna-xs-2.1` — the D-14/D-20 author-lane fallback; the GLM dispatch left nothing on disk ×3 and the Kimi/GLM/MiniMax review chain was walked per D-31 earlier in the day). The code it describes is authored by the recorded chain and reviewed by a different family (D-13). This is not a decision record: the ledger wins.
 
 ## §0 Scope — the split design
 
