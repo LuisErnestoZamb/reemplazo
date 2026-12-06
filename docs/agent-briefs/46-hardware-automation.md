@@ -236,3 +236,15 @@ slice is QEMU-green, not verified.
    **Recommended: the raw port armed by an authenticated exec** — peer-bound,
    single transfer, disarmed after (§4-2). It keeps the sshd authentication
    boundary and avoids rebuilding the exec output path for a 3 MB body.
+
+---
+
+## §7 Operator decisions (2026-12-06, D-38 confirm-first — ANSWERED)
+
+1. **Boot order: network in BACKGROUND** — the shell starts immediately (zero
+   launcher latency); the lazy DHCP + the services pump come up from the
+   park path after the shell is live. The static address keeps the machine
+   reachable from the first tick.
+2. **Screenshot transport: the raw port (:2226) armed by an authenticated
+   sshd exec** — peer-bound, single transfer, disarmed after; the 256 B exec
+   limit is respected (the exec ARMS, the port STREAMS).
