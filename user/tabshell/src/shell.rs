@@ -1,14 +1,48 @@
 //! The shell process: the console owner, the tab bar, the Home tab, the IPC
 //! fan-out and every serial marker.
 //!
-//! Increments landed here so far: the bar window and the `§7 F7` fault
-//! self-test (1), the Home launcher with its keyboard selection (2).
+//! Increments landed here: the bar window and the `§7 F7` fault self-test
+//! (1), the Home launcher with its keyboard selection (2), the app lifecycle
+//! — open = `Spawn`, close = `Kill`, key forwarding over IPC — with the
+//! ordered `hide → hidden-ack → show → shown-ack` transitions (3).
 
 use user_gpui::{Canvas, Rgba};
 use user_tabshell as model;
 use userlib as sys;
 
 use crate::window::{Pane, point, rect};
+
+/// What currently occupies the content rectangle. Exactly one content window
+/// exists at any moment (D-44); `None` means the bar alone is on screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Content {
+    Home,
+    App(u32),
+}
+
+/// What an `await_ack` call is waiting for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Shown,
+    Hidden,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ack {
+    Shown,
+    Hidden,
+    /// The child reported a refused start (never a crash).
+    Failed(i64),
+    /// The child was reaped while waiting (already consumed).
+    Dead(i64),
+    Timeout,
+}
+
+enum HideOutcome {
+    Hidden,
+    Died(u32, i64),
+    Wedged(u32),
+}
 
 /// Write one marker line with a single `write` syscall (a line can never be
 /// split by a kernel emission between two calls).
@@ -155,12 +189,15 @@ fn self_test() -> bool {
     code == 1
 }
 
-/// The shell's retained state: both permanent panes and the tab model.
+/// The shell's retained state: both permanent panes, the tab model and the
+/// one content window that currently exists.
 pub(crate) struct Shell {
     bar: Pane,
     home: Pane,
     tabs: model::Tabs,
     launcher: model::Launcher,
+    parser: model::ChildParser,
+    shown: Option<Content>,
 }
 
 impl Shell {
@@ -198,6 +235,8 @@ impl Shell {
             home,
             tabs,
             launcher,
+            parser: model::ChildParser::new(),
+            shown: Some(Content::Home),
         }
     }
 
@@ -205,19 +244,373 @@ impl Shell {
         draw_bar(&mut self.bar, &self.tabs);
     }
 
-    fn paint_home(&mut self) {
-        draw_home(&mut self.home, &self.launcher);
-    }
-
     fn present_bar(&mut self) -> Result<(), i64> {
         self.bar.present()
     }
 
+    /// Paint the Home pane, present it (creating its window) and then refresh
+    /// the bar. Two presents, both full-scene: the accepted F1 cost.
     fn show_home(&mut self) -> Result<(), i64> {
-        self.paint_home();
+        draw_home(&mut self.home, &self.launcher);
         self.home.present()?;
         self.paint_bar();
         self.bar.present()
+    }
+
+    /// Send one shell → app message. A failed **key** delivery is a dropped
+    /// event with one diagnostic, never truncation; a failed show/hide is
+    /// detected by the death check in `await_ack`.
+    fn send(&mut self, pid: u32, msg: model::AppMsg) {
+        let (bytes, len) = model::encode_app(msg);
+        let status = sys::ipc_send(sys::ipc_handle(pid), &bytes[..len]);
+        if status < 0
+            && let model::AppMsg::Key(_) = msg
+        {
+            let mut line = model::key_dropped(status);
+            emit(&mut line);
+        }
+    }
+
+    /// Drain every queued app → shell message. Key echoes and protocol errors
+    /// are reported as they arrive; the first ack-relevant message is returned
+    /// (keys after it stay queued for the next drain, so nothing is lost).
+    fn drain(&mut self, want: Option<Want>) -> Option<Ack> {
+        loop {
+            let mut byte = [0u8; 1];
+            if sys::ipc_recv(&mut byte) != 1 {
+                return None;
+            }
+            match self.parser.feed(byte[0]) {
+                model::Feed::Message(model::ChildMsg::Key(byte)) => {
+                    let mut line = model::key_routed(byte);
+                    emit(&mut line);
+                }
+                model::Feed::Message(model::ChildMsg::Failed(errno)) => {
+                    return Some(Ack::Failed(errno));
+                }
+                model::Feed::Message(model::ChildMsg::Shown) => {
+                    if want == Some(Want::Shown) {
+                        return Some(Ack::Shown);
+                    }
+                }
+                model::Feed::Message(model::ChildMsg::Hidden) => {
+                    if want == Some(Want::Hidden) {
+                        return Some(Ack::Hidden);
+                    }
+                }
+                model::Feed::Pending => {}
+                model::Feed::Unknown(op) => {
+                    let mut line = model::protocol_error(op);
+                    emit(&mut line);
+                }
+            }
+        }
+    }
+
+    /// Wait for one ack from `pid`, draining key echoes and protocol errors on
+    /// the way. Deaths are reported, never waited through.
+    fn await_ack(&mut self, pid: u32, want: Want, budget_ms: i64) -> Ack {
+        let start = sys::time();
+        let deadline = start.saturating_add(budget_ms);
+        let mut polls = 0u32;
+        loop {
+            let code = sys::waitpid(pid, 0);
+            if code != sys::EBUSY {
+                return Ack::Dead(code);
+            }
+            if let Some(ack) = self.drain(Some(want)) {
+                return ack;
+            }
+            polls = polls.saturating_add(1);
+            let timed_out = polls > 200_000 || (start >= 0 && sys::time() > deadline);
+            if timed_out {
+                return Ack::Timeout;
+            }
+            let _ = sys::yield_now();
+        }
+    }
+
+    fn tab_index(&self, pid: u32) -> Option<usize> {
+        (0..model::MAX_APP_TABS)
+            .find(|index| self.tabs.tab(*index).is_some_and(|tab| tab.pid == pid))
+    }
+
+    fn current_content(&self) -> Content {
+        match self.tabs.focused() {
+            Some(tab) => Content::App(tab.pid),
+            None => Content::Home,
+        }
+    }
+
+    fn announce_focus(&mut self) {
+        match self.current_content() {
+            Content::Home => marker(model::MARK_FOCUS_HOME),
+            Content::App(_) => {
+                if let Some(tab) = self.tabs.focused() {
+                    let mut line = model::role_line(model::MARK_TAB_ACTIVE, tab.role);
+                    emit(&mut line);
+                }
+            }
+        }
+    }
+
+    /// A tab died (crash or a clean exit nobody initiated). Close it, report
+    /// it, and re-focus whatever the model chose — the shell always survives.
+    fn after_death(&mut self, pid: u32, code: i64) -> Result<(), i64> {
+        // Only the shown tab's window died with it; a hidden tab's death
+        // leaves the visible scene untouched.
+        if self.shown == Some(Content::App(pid)) {
+            self.shown = None;
+        }
+        let Some(index) = self.tab_index(pid) else {
+            return Ok(());
+        };
+        self.tabs.close(index);
+        if code != 0 {
+            let mut line = model::crash_closed(code);
+            emit(&mut line);
+        } else {
+            marker(model::MARK_CLOSE);
+        }
+        let target = self.current_content();
+        self.set_content(target)?;
+        self.announce_focus();
+        if code != 0 {
+            marker(model::MARK_SHELL_ALIVE);
+        }
+        Ok(())
+    }
+
+    /// Kill and reap a wedged tab, then drop it from the model.
+    fn discard(&mut self, pid: u32) {
+        let _ = sys::kill(pid);
+        let _ = reap_within(pid, 2000);
+        if let Some(index) = self.tab_index(pid) {
+            self.tabs.close(index);
+        }
+        self.shown = None;
+    }
+
+    /// Destroy the currently shown content window, ordered by acks.
+    fn hide_shown(&mut self) -> Result<HideOutcome, i64> {
+        match self.shown.take() {
+            None => Ok(HideOutcome::Hidden),
+            Some(Content::Home) => {
+                self.home.hide()?;
+                Ok(HideOutcome::Hidden)
+            }
+            Some(Content::App(pid)) => {
+                self.send(pid, model::AppMsg::Hide);
+                match self.await_ack(pid, Want::Hidden, 2000) {
+                    Ack::Hidden => Ok(HideOutcome::Hidden),
+                    Ack::Dead(code) => Ok(HideOutcome::Died(pid, code)),
+                    _ => {
+                        // Never a silent overlap (packet §4.4): the wedged tab
+                        // is named and closed.
+                        marker(model::MARK_TAB_WEDGED);
+                        Ok(HideOutcome::Wedged(pid))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Make `target` the one content window, in the ordered hide/show
+    /// sequence. Every failure is reported; the shell never enters a state
+    /// with two content windows.
+    fn set_content(&mut self, target: Content) -> Result<(), i64> {
+        if self.shown == Some(target) {
+            return Ok(());
+        }
+        match self.hide_shown()? {
+            HideOutcome::Hidden => {}
+            HideOutcome::Died(pid, code) => {
+                self.after_death(pid, code)?;
+                return Ok(());
+            }
+            HideOutcome::Wedged(pid) => {
+                self.discard(pid);
+                let next = self.current_content();
+                if next != target {
+                    return self.set_content(next);
+                }
+            }
+        }
+        match target {
+            Content::Home => {
+                self.show_home()?;
+                self.shown = Some(Content::Home);
+                Ok(())
+            }
+            Content::App(pid) => {
+                if self.tab_index(pid).is_none() {
+                    return Ok(());
+                }
+                self.send(pid, model::AppMsg::Show);
+                match self.await_ack(pid, Want::Shown, 2000) {
+                    Ack::Shown => {
+                        self.shown = Some(target);
+                        self.paint_bar();
+                        self.present_bar()
+                    }
+                    Ack::Dead(code) => {
+                        self.after_death(pid, code)?;
+                        Ok(())
+                    }
+                    _ => {
+                        marker(model::MARK_TAB_WEDGED);
+                        self.discard(pid);
+                        let next = self.current_content();
+                        if next != target {
+                            return self.set_content(next);
+                        }
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Open the launcher's selection: singleton focus, cap refusal, or a spawn
+    /// that only becomes a tab after the child's `shown` ack.
+    fn open_selected(&mut self) -> Result<(), i64> {
+        let role = self.launcher.selected();
+        match self.tabs.plan_open(role) {
+            model::OpenOutcome::Existing(index) => {
+                self.tabs.activate(index);
+                let target = self.current_content();
+                self.set_content(target)?;
+                let mut line = model::role_line(model::MARK_SINGLETON, role);
+                emit(&mut line);
+                self.announce_focus();
+                Ok(())
+            }
+            model::OpenOutcome::CapReached => {
+                marker(model::MARK_TAB_CAP);
+                Ok(())
+            }
+            model::OpenOutcome::Opened(index) => self.spawn_role(role, index),
+        }
+    }
+
+    fn spawn_role(&mut self, role: model::Role, index: usize) -> Result<(), i64> {
+        // One content window: hide Home before the child presents its own.
+        if let Some(Content::Home) = self.shown {
+            self.home.hide()?;
+            self.shown = None;
+        }
+        let pid = sys::spawn(model::SPAWN_IMAGE, role.argv());
+        if pid <= 0 {
+            let mut line = model::open_failed(if pid == 0 { sys::EINVAL } else { pid });
+            emit(&mut line);
+            let target = self.current_content();
+            return self.set_content(target);
+        }
+        let pid = pid as u32;
+        match self.await_ack(pid, Want::Shown, 2000) {
+            Ack::Shown => {
+                if !self.tabs.commit_open(index, role, pid) {
+                    // The slot moved between plan and commit: never publish a
+                    // phantom tab.
+                    self.discard(pid);
+                    let mut line = model::open_failed(sys::EINVAL);
+                    emit(&mut line);
+                    let target = self.current_content();
+                    return self.set_content(target);
+                }
+                self.shown = Some(Content::App(pid));
+                let mut line = model::role_line(model::MARK_OPEN, role);
+                emit(&mut line);
+                self.paint_bar();
+                self.present_bar()
+            }
+            Ack::Failed(errno) => {
+                let _ = reap_within(pid, 2000);
+                let mut line = model::open_failed(errno);
+                emit(&mut line);
+                let target = self.current_content();
+                self.set_content(target)
+            }
+            Ack::Dead(code) => {
+                let mut line = model::open_failed(code);
+                emit(&mut line);
+                let target = self.current_content();
+                self.set_content(target)
+            }
+            Ack::Timeout | Ack::Hidden => {
+                marker(model::MARK_TAB_WEDGED);
+                self.discard(pid);
+                let target = self.current_content();
+                self.set_content(target)
+            }
+        }
+    }
+
+    /// Esc: hide the focused app, focus Home with the selector on row 0.
+    fn focus_home(&mut self) -> Result<(), i64> {
+        self.tabs.focus_home();
+        self.launcher.reset();
+        self.set_content(Content::Home)?;
+        self.announce_focus();
+        Ok(())
+    }
+
+    fn cycle(&mut self, delta: i32) -> Result<(), i64> {
+        self.tabs.cycle(delta);
+        let target = self.current_content();
+        self.set_content(target)?;
+        self.announce_focus();
+        Ok(())
+    }
+
+    /// Delete: hide (ordered), `Kill`, then a close only after `waitpid`
+    /// reaps code 0 (packet §4.3).
+    fn close_focused(&mut self) -> Result<(), i64> {
+        let Some(tab) = self.tabs.focused() else {
+            return Ok(());
+        };
+        match self.hide_shown()? {
+            HideOutcome::Hidden => {}
+            HideOutcome::Died(pid, code) => {
+                self.after_death(pid, code)?;
+                return Ok(());
+            }
+            HideOutcome::Wedged(pid) => {
+                self.discard(pid);
+                let target = self.current_content();
+                self.set_content(target)?;
+                self.announce_focus();
+                return Ok(());
+            }
+        }
+        let status = sys::kill(tab.pid);
+        if status != 0 {
+            let mut line = model::close_failed(status);
+            emit(&mut line);
+            // A refused kill leaves the tab open (and hidden): re-show it so
+            // the UI tells the truth.
+            let target = self.current_content();
+            self.set_content(target)?;
+            return Ok(());
+        }
+        match reap_within(tab.pid, 2000) {
+            Some(0) => {
+                if let Some(index) = self.tab_index(tab.pid) {
+                    self.tabs.close(index);
+                }
+                marker(model::MARK_CLOSE);
+                let target = self.current_content();
+                self.set_content(target)?;
+                self.announce_focus();
+            }
+            Some(code) => {
+                self.after_death(tab.pid, code)?;
+            }
+            None => {
+                marker(model::MARK_TAB_WEDGED);
+            }
+        }
+        Ok(())
     }
 
     fn on_key(&mut self, key: i64) -> Result<(), i64> {
@@ -226,14 +619,41 @@ impl Shell {
                 self.launcher.move_by(delta);
                 self.show_home()
             }
-            model::KeyAction::CycleTab(delta) => {
-                self.tabs.cycle(delta);
-                self.present_bar()
+            model::KeyAction::OpenSelected => self.open_selected(),
+            model::KeyAction::CloseFocused => self.close_focused(),
+            model::KeyAction::FocusHome => self.focus_home(),
+            model::KeyAction::CycleTab(delta) => self.cycle(delta),
+            model::KeyAction::Forward(byte) => {
+                if let Some(tab) = self.tabs.focused() {
+                    self.send(tab.pid, model::AppMsg::Key(byte));
+                }
+                Ok(())
             }
-            // The spawn lands in the next increment; Delete/Esc/printable are
-            // Home-inert by the key map and Forward is unreachable here.
-            _ => Ok(()),
+            model::KeyAction::Ignore => Ok(()),
         }
+    }
+
+    /// Reap any tab whose child died while the shell was not waiting on it —
+    /// this is the crash path when the PIT preempted the shell.
+    fn poll_tabs(&mut self) -> Result<(), i64> {
+        let mut pids = [0u32; model::MAX_APP_TABS];
+        let mut count = 0usize;
+        for index in 0..model::MAX_APP_TABS {
+            if let Some(tab) = self.tabs.tab(index) {
+                pids[count] = tab.pid;
+                count += 1;
+            }
+        }
+        for &pid in pids.iter().take(count) {
+            if self.tab_index(pid).is_none() {
+                continue;
+            }
+            let code = sys::waitpid(pid, 0);
+            if code != sys::EBUSY {
+                self.after_death(pid, code)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -252,6 +672,10 @@ pub fn run() -> ! {
     }
 
     loop {
+        if let Err(errno) = shell.poll_tabs() {
+            die("tab reaping failed", errno);
+        }
+        let _ = shell.drain(None);
         let key = sys::key_read();
         if key != model::KEY_NONE
             && let Err(errno) = shell.on_key(key)

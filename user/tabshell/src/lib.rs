@@ -410,6 +410,11 @@ impl Tabs {
         Some(removed)
     }
 
+    /// Focus Home (Esc) without touching the slots.
+    pub fn focus_home(&mut self) {
+        self.focus = Focus::Home;
+    }
+
     /// Left/Right: walk `[Home, tab 0, tab 1, …]` cyclically. `Home` is always
     /// in the order, so an empty set still has a stable focus target.
     pub fn cycle(&mut self, delta: i32) {
@@ -694,6 +699,12 @@ pub const MARK_OPEN_FAILED: &str = "TABSHELL_OPEN_FAILED";
 pub const MARK_TAB_CAP: &str = "TABSHELL_TAB_CAP";
 pub const MARK_TAB_WEDGED: &str = "TABSHELL_TAB_WEDGED";
 pub const MARK_PROTOCOL_ERROR: &str = "TABSHELL_PROTOCOL_ERROR";
+/// A forwarded key could not be delivered (`IpcSend` errno): the event is
+/// dropped with one diagnostic, never truncated.
+pub const MARK_KEY_DROPPED: &str = "TABSHELL_KEY_DROPPED";
+/// A `Kill` was refused: the tab stays open (packet §4.3) and the refusal is
+/// named. Lane-unreachable in v1 (killing a live child always succeeds).
+pub const MARK_CLOSE_FAILED: &str = "TABSHELL_CLOSE_FAILED";
 
 // --- Bounded ASCII line builder (no `format!` in no_std) -------------------
 
@@ -814,6 +825,20 @@ pub fn open_failed(errno: i64) -> Line {
 pub fn protocol_error(byte: u8) -> Line {
     let mut line = Line::new();
     line.text(MARK_PROTOCOL_ERROR).space().hex_byte(byte);
+    line
+}
+
+/// `TABSHELL_KEY_DROPPED -13` — a key the focused app could not receive.
+pub fn key_dropped(errno: i64) -> Line {
+    let mut line = Line::new();
+    line.text(MARK_KEY_DROPPED).space().dec(errno);
+    line
+}
+
+/// `TABSHELL_CLOSE_FAILED -13` — a refused `Kill`; the tab stays open.
+pub fn close_failed(errno: i64) -> Line {
+    let mut line = Line::new();
+    line.text(MARK_CLOSE_FAILED).space().dec(errno);
     line
 }
 

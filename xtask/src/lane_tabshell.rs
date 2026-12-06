@@ -75,6 +75,50 @@ const HOME_SCENE_ROW2: &[(i32, i32, u32)] = &[
     ),
 ];
 
+/// The demo tab focused: its content, the Demo chip active, Home inactive.
+const APP_SCENE: &[(i32, i32, u32)] = &[
+    (
+        model::PROBE_CONTENT.0,
+        model::PROBE_CONTENT.1,
+        model::APP_BG,
+    ),
+    (model::PROBE_BAR_BG.0, model::PROBE_BAR_BG.1, model::BAR_BG),
+    (
+        model::chip_probe(model::tab_chip_index(0)).0,
+        model::chip_probe(model::tab_chip_index(0)).1,
+        model::ACTIVE_TAB_BG,
+    ),
+    (
+        model::chip_probe(model::HOME_CHIP_INDEX).0,
+        model::chip_probe(model::HOME_CHIP_INDEX).1,
+        model::INACTIVE_TAB_BG,
+    ),
+];
+
+/// The crash tab focused: its content and its own chip active, Demo inactive.
+const CRASH_SCENE: &[(i32, i32, u32)] = &[
+    (
+        model::PROBE_CONTENT.0,
+        model::PROBE_CONTENT.1,
+        model::CRASH_APP_BG,
+    ),
+    (
+        model::chip_probe(model::tab_chip_index(1)).0,
+        model::chip_probe(model::tab_chip_index(1)).1,
+        model::ACTIVE_TAB_BG,
+    ),
+    (
+        model::chip_probe(model::tab_chip_index(0)).0,
+        model::chip_probe(model::tab_chip_index(0)).1,
+        model::INACTIVE_TAB_BG,
+    ),
+    (
+        model::chip_probe(model::HOME_CHIP_INDEX).0,
+        model::chip_probe(model::HOME_CHIP_INDEX).1,
+        model::INACTIVE_TAB_BG,
+    ),
+];
+
 const SESSION_TIMEOUT: Duration = Duration::from_secs(150);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -289,6 +333,112 @@ fn drive(
             "home-row-1",
             bounded(session, STEP_TIMEOUT),
         )?;
+
+        // Increment 3: open = spawn, the app's scene, key routing, singleton,
+        // a second tab, and focus following Left/Right.
+        hmp.key("ret")
+            .map_err(|error| format!("send Enter: {error}"))?;
+        observer.wait(
+            &format!("{} app", model::MARK_OPEN),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            APP_SCENE,
+            "app-focused",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+
+        // F6: the routed-key marker is pinned as lowercase hex.
+        hmp.key("x").map_err(|error| format!("send x: {error}"))?;
+        observer.wait("TABSHELL_KEY_ROUTED 78", bounded(session, STEP_TIMEOUT))?;
+
+        // Esc returns Home with the selector on row 0; Enter on the already
+        // open role focuses it instead of spawning a second process.
+        hmp.key("esc")
+            .map_err(|error| format!("send Esc: {error}"))?;
+        observer.wait(model::MARK_FOCUS_HOME, bounded(session, STEP_TIMEOUT))?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            HOME_SCENE,
+            "home-after-esc",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        hmp.key("ret")
+            .map_err(|error| format!("send Enter (singleton): {error}"))?;
+        observer.wait(
+            &format!("{} app", model::MARK_SINGLETON),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            APP_SCENE,
+            "app-singleton",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+
+        // A second tab: Esc, Down to the crash row, Enter.
+        hmp.key("esc")
+            .map_err(|error| format!("send Esc: {error}"))?;
+        observer.wait(model::MARK_FOCUS_HOME, bounded(session, STEP_TIMEOUT))?;
+        hmp.key("down")
+            .map_err(|error| format!("send Down: {error}"))?;
+        hmp.key("ret")
+            .map_err(|error| format!("send Enter (crash): {error}"))?;
+        observer.wait(
+            &format!("{} crash", model::MARK_OPEN),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            CRASH_SCENE,
+            "crash-focused",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+
+        // Two live processes, one content window, focus follows the tab.
+        hmp.key("left")
+            .map_err(|error| format!("send Left: {error}"))?;
+        observer.wait(
+            &format!("{} app", model::MARK_TAB_ACTIVE),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            APP_SCENE,
+            "app-by-left",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        hmp.key("right")
+            .map_err(|error| format!("send Right: {error}"))?;
+        observer.wait(
+            &format!("{} crash", model::MARK_TAB_ACTIVE),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            CRASH_SCENE,
+            "crash-by-right",
+            bounded(session, STEP_TIMEOUT),
+        )?;
         Ok(())
     })();
 
@@ -397,6 +547,13 @@ mod tests {
         assert_eq!(model::chip_probe(model::HOME_CHIP_INDEX), (116, 441));
         assert_eq!(HOME_SCENE.len(), 5);
         assert_eq!(HOME_SCENE_ROW2.len(), 2);
+        assert_eq!(model::chip_probe(model::tab_chip_index(0)), (244, 441));
+        assert_eq!(model::chip_probe(model::tab_chip_index(1)), (372, 441));
+        assert_eq!(APP_SCENE.len(), 4);
+        assert_eq!(CRASH_SCENE.len(), 4);
+        // The singleton line the lane waits for is the crate's own format.
+        let mut line = model::role_line(model::MARK_SINGLETON, model::Role::App);
+        assert_eq!(line.finish(), "TABSHELL_SINGLETON_OK app\n");
     }
 
     /// The built ELF (when present) must satisfy the loader and the link

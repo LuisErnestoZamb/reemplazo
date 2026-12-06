@@ -281,6 +281,24 @@ fn tabs_commit_open_refuses_an_occupied_slot() {
 }
 
 #[test]
+fn tabs_focus_home_keeps_the_slots_and_clears_the_focus() {
+    let mut tabs = Tabs::new();
+    assert!(tabs.commit_open(0, Role::App, 10));
+    assert!(tabs.commit_open(1, Role::Crash, 11));
+    assert_eq!(tabs.focus(), Focus::Tab(1));
+    tabs.focus_home();
+    assert_eq!(tabs.focus(), Focus::Home);
+    assert_eq!(tabs.len(), 2, "Esc never closes a tab");
+    assert_eq!(
+        tabs.tab(0),
+        Some(Tab {
+            role: Role::App,
+            pid: 10
+        })
+    );
+}
+
+#[test]
 fn launcher_selection_wraps_and_resets() {
     let mut launcher = Launcher::new();
     assert_eq!(launcher.selected(), Role::App);
@@ -460,6 +478,10 @@ fn marker_formats_are_pinned_byte_exact() {
     assert_eq!(line.finish(), "TABSHELL_OPEN_FAILED -13\n");
     let mut line = protocol_error(0x3C);
     assert_eq!(line.finish(), "TABSHELL_PROTOCOL_ERROR 3c\n");
+    let mut line = key_dropped(-13);
+    assert_eq!(line.finish(), "TABSHELL_KEY_DROPPED -13\n");
+    let mut line = close_failed(-13);
+    assert_eq!(line.finish(), "TABSHELL_CLOSE_FAILED -13\n");
     // Uppercase-free marker text: the lane matches these substrings.
     for marker in [
         MARK_LAUNCH,
