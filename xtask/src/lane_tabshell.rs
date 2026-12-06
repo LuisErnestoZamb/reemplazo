@@ -175,33 +175,42 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(150);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The D-53 periodic boot-ring line, parsed: `idle: NN% net: tx=T rx=R err=E`.
+/// The D-54 fixed status bar, parsed:
+/// `idle: NN%  net: tx=T rx=R err=E  dhcp: <outcome>  sshd: <state>`.
 ///
-/// One line carries both observables so the ring's 50-row band keeps the boot
-/// markers on a photograph. The lane parses the shape and asserts the counters
-/// against the traffic it knows happened (the lazy DHCP lease) instead of
-/// pinning a number that depends on QEMU's timing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One fixed row carries all observables so the console band keeps the boot
+/// markers on a photograph. The lane parses the shape and asserts the fields
+/// against the state it knows happened (the lazy DHCP lease, the sshd
+/// listener) instead of pinning a number that depends on QEMU's timing.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct IdleReport {
     percent: u8,
     tx: u64,
     rx: u64,
     err: u64,
+    /// `pending`, `OK <ip>` or `TIMEOUT`.
+    dhcp: String,
+    /// `up` or `down`.
+    sshd: String,
 }
 
-/// Parse exactly one report line. Anything else (a marker, a boot line) is
-/// `None`; a malformed *report* is also `None`, so the lane fails by timeout
+/// Parse exactly one bar line. Anything else (a marker, a boot line) is
+/// `None`; a malformed *bar* is also `None`, so the lane fails by timeout
 /// rather than accepting a half-written line.
 fn parse_idle_report(line: &str) -> Option<IdleReport> {
     let rest = line.trim_end().strip_prefix("idle: ")?;
-    let (percent, rest) = rest.split_once("% net: tx=")?;
+    let (percent, rest) = rest.split_once("%  net: tx=")?;
     let (tx, rest) = rest.split_once(" rx=")?;
-    let (rx, err) = rest.split_once(" err=")?;
+    let (rx, rest) = rest.split_once(" err=")?;
+    let (err, rest) = rest.split_once("  dhcp: ")?;
+    let (dhcp, sshd) = rest.split_once("  sshd: ")?;
     Some(IdleReport {
         percent: percent.parse().ok()?,
         tx: tx.parse().ok()?,
         rx: rx.parse().ok()?,
         err: err.parse().ok()?,
+        dhcp: dhcp.to_string(),
+        sshd: sshd.to_string(),
     })
 }
 
@@ -902,10 +911,14 @@ fn drive(
         // `TABSHELL_IDLE_CPU_PM` sample below.
         let report_deadline = bounded(session, STEP_TIMEOUT);
         let mut first_report = observer.wait_idle_report(report_deadline)?;
-        while first_report.tx == 0 || first_report.rx == 0 {
+        while first_report.tx == 0
+            || first_report.rx == 0
+            || first_report.dhcp != "OK 10.0.2.15"
+            || first_report.sshd != "up"
+        {
             if Instant::now() >= report_deadline {
                 return Err(format!(
-                    "no periodic report after the proven lease carried traffic: {first_report:?}"
+                    "no bar report carrying traffic + the lease + sshd up: {first_report:?}"
                 ));
             }
             first_report = observer.wait_idle_report(report_deadline)?;
@@ -923,8 +936,13 @@ fn drive(
             ));
         }
         println!(
-            "TABSHELL_IDLE_REPORT idle={}% tx={} rx={} err={}",
-            first_report.percent, first_report.tx, first_report.rx, first_report.err
+            "TABSHELL_IDLE_REPORT idle={}% tx={} rx={} err={} dhcp={} sshd={}",
+            first_report.percent,
+            first_report.tx,
+            first_report.rx,
+            first_report.err,
+            first_report.dhcp,
+            first_report.sshd
         );
         // Increment 2: the Home tab and the launcher's keyboard selection.
         expect_scene(
@@ -1178,8 +1196,13 @@ fn drive(
             ));
         }
         println!(
-            "TABSHELL_IDLE_REPORT_2 idle={}% tx={} rx={} err={}",
-            later_report.percent, later_report.tx, later_report.rx, later_report.err
+            "TABSHELL_IDLE_REPORT_2 idle={}% tx={} rx={} err={} dhcp={} sshd={}",
+            later_report.percent,
+            later_report.tx,
+            later_report.rx,
+            later_report.err,
+            later_report.dhcp,
+            later_report.sshd
         );
 
         // §8-#10(c), F2: re-open the crash tab — a **fresh spawn after the
@@ -1651,40 +1674,63 @@ mod tests {
         assert_eq!(median_permille(&mut []), 0);
     }
 
-    /// D-53: the periodic report's exact shape is parsed by the lane, so the
+    /// D-54: the fixed bar's exact shape is parsed by the lane, so the
     /// parser is pinned here — a format drift makes the lane wait forever
-    /// instead of silently passing. A marker line is not a report, and a
-    /// half-written report is refused rather than accepted.
+    /// instead of silently passing. A marker line is not a bar, and a
+    /// half-written bar is refused rather than accepted.
     #[test]
     fn idle_report_line_is_parsed_exactly() {
-        let report = parse_idle_report("idle: 94% net: tx=12 rx=3 err=0\r\n")
-            .expect("the shipped shape must parse (CRLF included)");
+        let report =
+            parse_idle_report("idle: 94%  net: tx=12 rx=3 err=0  dhcp: OK 10.0.2.15  sshd: up\r\n")
+                .expect("the shipped shape must parse (CRLF included)");
         assert_eq!(
             report,
             IdleReport {
                 percent: 94,
                 tx: 12,
                 rx: 3,
-                err: 0
+                err: 0,
+                dhcp: "OK 10.0.2.15".to_string(),
+                sshd: "up".to_string(),
             }
         );
         assert_eq!(
-            parse_idle_report("idle: 0% net: tx=0 rx=0 err=0"),
+            parse_idle_report("idle: 0%  net: tx=0 rx=0 err=0  dhcp: pending  sshd: down"),
             Some(IdleReport {
                 percent: 0,
                 tx: 0,
                 rx: 0,
-                err: 0
+                err: 0,
+                dhcp: "pending".to_string(),
+                sshd: "down".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_idle_report("idle: 7%  net: tx=1 rx=2 err=0  dhcp: TIMEOUT  sshd: up"),
+            Some(IdleReport {
+                percent: 7,
+                tx: 1,
+                rx: 2,
+                err: 0,
+                dhcp: "TIMEOUT".to_string(),
+                sshd: "up".to_string(),
             })
         );
         assert!(parse_idle_report("TABSHELL_DHCP_OK 10.0.2.15").is_none());
         assert!(
-            parse_idle_report("idle: 94% net: tx=12 rx=3").is_none(),
-            "a truncated report is refused"
+            parse_idle_report("idle: 94%  net: tx=12 rx=3 err=0").is_none(),
+            "a bar without the dhcp/sshd fields is refused"
         );
-        assert!(parse_idle_report("idle: 94% net: tx=x rx=3 err=0").is_none());
         assert!(
-            parse_idle_report("idle: 101% net: tx=1 rx=1 err=0").is_some(),
+            parse_idle_report("idle: 94%  net: tx=12 rx=3 err=0  dhcp: OK 10.0.2.15").is_none(),
+            "a bar without the sshd field is refused"
+        );
+        assert!(
+            parse_idle_report("idle: 94%  net: tx=x rx=3 err=0  dhcp: pending  sshd: up").is_none()
+        );
+        assert!(
+            parse_idle_report("idle: 101%  net: tx=1 rx=1 err=0  dhcp: pending  sshd: up")
+                .is_some(),
             "range is the caller's check"
         );
         assert!(parse_idle_report("idle: 94%").is_none());

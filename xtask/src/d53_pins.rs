@@ -285,4 +285,68 @@ pub(crate) mod tests {
             "the yield slice keeps the sshd session and its own gate"
         );
     }
+
+    /// D-54: the fixed status bar is ONE row outside the scrolling region,
+    /// drawn from the timer path (the parked shell's only wakeup), and its
+    /// serial copy is the UART alone — never the scrolling console.
+    #[test]
+    fn the_fixed_bar_is_drawn_from_the_timer_path() {
+        let vga = code("kernel/src/vga.rs");
+        let scroll = block_after(&vga, "fn scroll(", "vga.rs");
+        assert!(
+            scroll.contains("self.rows.saturating_sub(self.reserved_rows)"),
+            "the scroll region must exclude the reserved bar row"
+        );
+        let reserve = block_after(&vga, "pub fn reserve_last_row(", "vga.rs");
+        assert!(
+            reserve.contains("console.reserved_rows = 1"),
+            "enabling the bar must reserve exactly the last row"
+        );
+        let row = block_after(&vga, "pub fn status_row(", "vga.rs");
+        assert!(
+            row.contains("console.rows - 1") && row.contains("BAR_ATTR"),
+            "the bar is written at the last row with the bar attribute"
+        );
+        assert!(
+            row.contains("read_volatile") && row.contains("continue"),
+            "only changed bar cells are written (a full row is ~20k framebuffer stores per redraw)"
+        );
+
+        let services = code("kernel/src/services.rs");
+        let timer = block_after(&services, "pub fn tick_timer(", "services.rs");
+        assert!(
+            timer.contains("crate::status_bar::tick(stack)"),
+            "the bar's draw belongs to the timer path (the parked shell still reports)"
+        );
+        let arm = block_after(&services, "pub(crate) fn arm(", "services.rs");
+        assert!(
+            arm.contains("crate::status_bar::enable()")
+                && arm.contains("crate::status_bar::note_sshd(sshd_up)"),
+            "the combined mode arms the bar with the sshd state"
+        );
+
+        let bar = code("kernel/src/status_bar.rs");
+        let tick = block_after(&bar, "pub fn tick(", "status_bar.rs");
+        assert!(
+            tick.contains("mmpolicy::status_bar_due("),
+            "the bar is rate-limited by the host-tested policy"
+        );
+        let draw = block_after(&bar, "fn draw(", "status_bar.rs");
+        assert!(
+            draw.contains("crate::vga::status_row(text)"),
+            "the draw paints the reserved row"
+        );
+        assert!(
+            draw.contains("SerialPort::COM1") && !draw.contains("serial_println!"),
+            "the serial copy must be UART-only: serial_println would mirror into the scrolling console"
+        );
+
+        // The shipped bar shape, pinned on the raw bytes (the projection
+        // blanks the literal): the lane parser depends on the double spaces.
+        let text = raw("mmpolicy/src/lib.rs");
+        assert!(
+            text.contains("\"idle: {idle_percent}%  net: tx={tx} rx={rx} err={err}  dhcp: \""),
+            "the shipped bar shape changed; the lane's parser would time out"
+        );
+    }
 }
