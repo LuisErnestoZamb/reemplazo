@@ -97,14 +97,43 @@ fn chip_probes_are_inside_the_chip_and_past_the_label() {
         "bar background probe would sit on the last chip"
     );
     assert!(PROBE_BAR_BG.0 < BAR_X + 2 + CLIENT_W as i32);
-    // The content probe must clear the Home launcher's rows.
-    let list_bottom = CONTENT_Y + 24 + 78 + 16;
+    // Every launcher row's probe is inside the row, past its label, and the
+    // content probe clears the last row.
+    let mut last_row_bottom = 0;
+    for (index, role) in Role::ALL.iter().enumerate() {
+        let (x, y, width, height) = list_row_rect(index);
+        let (probe_x, probe_y) = list_row_probe(index);
+        let client_x = probe_x - (CONTENT_X + 2);
+        let client_y = probe_y - (CONTENT_Y + 24);
+        assert!(client_x >= x && client_x < x + width, "row {index} probe x");
+        assert!(
+            client_y >= y && client_y < y + height,
+            "row {index} probe y"
+        );
+        let label_end = x + LIST_TEXT_INSET + (role.chip_label().len() as i32) * 8;
+        assert!(
+            client_x > label_end + 4,
+            "row {index} probe would sit on the label"
+        );
+        assert!(
+            x + width <= CLIENT_W as i32,
+            "row {index} overflows content"
+        );
+        last_row_bottom = y + height;
+    }
     assert!(
-        PROBE_CONTENT.1 > list_bottom,
-        "content probe would sit on the launcher list (ends {list_bottom})"
+        last_row_bottom < CONTENT_CLIENT_H as i32,
+        "the launcher list overflows the content client"
+    );
+    let content_probe_client_y = PROBE_CONTENT.1 - (CONTENT_Y + 24);
+    assert!(
+        content_probe_client_y > last_row_bottom,
+        "content probe would sit on the launcher list (ends {last_row_bottom})"
     );
     assert!(PROBE_CONTENT.1 < CONTENT_Y + 24 + CONTENT_CLIENT_H as i32);
     assert!(PROBE_CONTENT.0 > CONTENT_X + 2 && PROBE_CONTENT.0 < CONTENT_X + 2 + CLIENT_W as i32);
+    assert_eq!(list_row_probe(0), (414, 535));
+    assert_eq!(list_row_probe(1), (414, 571));
 }
 
 #[test]

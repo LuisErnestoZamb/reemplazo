@@ -126,6 +126,43 @@ pub const PROBE_BAR_BG: (i32, i32) = (700, 440);
 /// A content probe: below all Home text and inside the content client.
 pub const PROBE_CONTENT: (i32, i32) = (512, 600);
 
+// --- Home launcher rows (content-client coordinates) -----------------------
+
+/// Left inset of the launcher list.
+pub const LIST_X: i32 = 12;
+/// Width of one launcher row.
+pub const LIST_W: i32 = 500;
+/// Height of one launcher row.
+pub const LIST_ROW_H: i32 = 30;
+/// First row's top edge.
+pub const LIST_Y0: i32 = 36;
+/// Row stride (row plus gap).
+pub const LIST_STRIDE: i32 = 36;
+/// Text inset inside a row.
+pub const LIST_TEXT_INSET: i32 = 20;
+/// The launcher row glyph scale.
+pub const LIST_SCALE: u32 = 1;
+/// Probe x inset used by the lane (past every label, inside the row).
+pub const LIST_PROBE_DX: i32 = 400;
+
+/// Client rectangle `(x, y, w, h)` of launcher row `index`.
+pub const fn list_row_rect(index: usize) -> (i32, i32, i32, i32) {
+    (
+        LIST_X,
+        LIST_Y0 + (index as i32) * LIST_STRIDE,
+        LIST_W,
+        LIST_ROW_H,
+    )
+}
+
+/// Screen point used by the lane to prove a row's selection fill.
+pub const fn list_row_probe(index: usize) -> (i32, i32) {
+    (
+        CONTENT_X + 2 + LIST_X + LIST_PROBE_DX,
+        CONTENT_Y + 24 + LIST_Y0 + (index as i32) * LIST_STRIDE + LIST_ROW_H / 2,
+    )
+}
+
 /// Home chip index (the lane's probe contract).
 pub const HOME_CHIP_INDEX: usize = 0;
 

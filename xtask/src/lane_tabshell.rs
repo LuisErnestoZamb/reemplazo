@@ -35,6 +35,46 @@ const BOOT_MARKERS: [&str; 12] = [
     model::MARK_LAUNCH,
 ];
 
+/// The Home scene: the content background, the bar background, the Home chip
+/// active and the first launcher row selected.
+const HOME_SCENE: &[(i32, i32, u32)] = &[
+    (
+        model::PROBE_CONTENT.0,
+        model::PROBE_CONTENT.1,
+        model::HOME_BG,
+    ),
+    (model::PROBE_BAR_BG.0, model::PROBE_BAR_BG.1, model::BAR_BG),
+    (
+        model::chip_probe(model::HOME_CHIP_INDEX).0,
+        model::chip_probe(model::HOME_CHIP_INDEX).1,
+        model::ACTIVE_TAB_BG,
+    ),
+    (
+        model::list_row_probe(0).0,
+        model::list_row_probe(0).1,
+        model::SELECTION_BG,
+    ),
+    (
+        model::list_row_probe(1).0,
+        model::list_row_probe(1).1,
+        model::HOME_BG,
+    ),
+];
+
+/// The same scene after `Down`: the selection moved to the second row.
+const HOME_SCENE_ROW2: &[(i32, i32, u32)] = &[
+    (
+        model::list_row_probe(0).0,
+        model::list_row_probe(0).1,
+        model::HOME_BG,
+    ),
+    (
+        model::list_row_probe(1).0,
+        model::list_row_probe(1).1,
+        model::SELECTION_BG,
+    ),
+];
+
 const SESSION_TIMEOUT: Duration = Duration::from_secs(150);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -218,6 +258,37 @@ fn drive(
             bounded(session, STEP_TIMEOUT),
         )?;
         observer.wait(model::MARK_FAULT_RESUME, bounded(session, STEP_TIMEOUT))?;
+        // Increment 2: the Home tab and the launcher's keyboard selection.
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            HOME_SCENE,
+            "home",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        hmp.key("down")
+            .map_err(|error| format!("send Down: {error}"))?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            HOME_SCENE_ROW2,
+            "home-row-2",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        hmp.key("up").map_err(|error| format!("send Up: {error}"))?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            HOME_SCENE,
+            "home-row-1",
+            bounded(session, STEP_TIMEOUT),
+        )?;
         Ok(())
     })();
 
@@ -319,6 +390,13 @@ mod tests {
         assert_eq!(model::BAR_BG, 0x1B_24_30);
         assert_eq!(model::APP_BG, 0x20_40_20);
         assert_eq!(model::CRASH_APP_BG, 0x4A_20_20);
+        // The row probes and the chip probe used by the scenes are the
+        // crate's own arithmetic, pinned here so a geometry edit fails loudly.
+        assert_eq!(model::list_row_probe(0), (414, 535));
+        assert_eq!(model::list_row_probe(1), (414, 571));
+        assert_eq!(model::chip_probe(model::HOME_CHIP_INDEX), (116, 441));
+        assert_eq!(HOME_SCENE.len(), 5);
+        assert_eq!(HOME_SCENE_ROW2.len(), 2);
     }
 
     /// The built ELF (when present) must satisfy the loader and the link
