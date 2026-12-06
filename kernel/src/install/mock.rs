@@ -130,23 +130,43 @@ pub(crate) fn netinstall_run(
 /// (the caller turns it into `FATAL:` + halt); the socket is torn
 /// down (RST) on error so a failed install cannot wedge anything.
 fn download(stack: &mut Stack, host: &str) -> Result<usize, &'static str> {
-    let result = run_download(stack, host);
+    let gw = net::SLIRP_GATEWAY;
+    let ip = Ipv4Address::new(gw[0], gw[1], gw[2], gw[3]);
+    download_http(stack, ip, host, PAYLOAD_PORT, PAYLOAD_PATH)
+}
+
+/// Fetch an HTTP payload (GET) into [`DOWNLOAD`] over `tcp5`.
+/// Bounded by [`DOWNLOAD_CAP`]; returns the stored byte count. The
+/// socket is torn down (RST) on error so a failed fetch cannot wedge
+/// the shared handle.
+pub(super) fn download_http(
+    stack: &mut Stack,
+    ip: Ipv4Address,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<usize, &'static str> {
+    let result = run_download(stack, ip, host, port, path);
     if result.is_err() {
         teardown(stack);
     }
     result
 }
 
-fn run_download(stack: &mut Stack, host: &str) -> Result<usize, &'static str> {
+fn run_download(
+    stack: &mut Stack,
+    ip: Ipv4Address,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<usize, &'static str> {
     let handle = stack.tcp5_handle;
-    let gw = net::SLIRP_GATEWAY;
-    let ip = Ipv4Address::new(gw[0], gw[1], gw[2], gw[3]);
 
     // (1) Request (static: `build_get` is small but the exchange
     // discipline in `ai.rs` keeps requests off the stack too).
     // SAFETY: single-use static (module note), written only here.
     let req = unsafe { &mut *addr_of_mut!(NET_REQ) };
-    let req_len = http::build_get(req, host, PAYLOAD_PATH).ok_or("GET request does not fit")?;
+    let req_len = http::build_get(req, host, path).ok_or("GET request does not fit")?;
 
     // (2) Connect — a leftover mid-handshake socket is aborted first;
     // TimeWait/Closed are what `connect` accepts (`ai.rs`'s documented
@@ -159,7 +179,7 @@ fn run_download(stack: &mut Stack, host: &str) -> Result<usize, &'static str> {
             sock.abort();
         }
     }
-    connect_payload(stack, handle, ip)?;
+    connect_payload(stack, handle, ip, port)?;
 
     // (3) Send the GET (bounded, poll-driven — `plain_get_smoke`'s
     // pattern; smoltcp owns retransmission).
@@ -205,17 +225,16 @@ fn connect_payload(
     stack: &mut Stack,
     handle: SocketHandle,
     ip: Ipv4Address,
+    port: u16,
 ) -> Result<(), &'static str> {
     let deadline = clock::now_ms() + OP_DEADLINE_MS;
     let mut attempts = 0u8;
     loop {
         {
             let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
-            if let Err(e) = sock.connect(
-                stack.iface.context(),
-                (ip, PAYLOAD_PORT),
-                PAYLOAD_HANDLE_LOCAL_PORT,
-            ) {
+            if let Err(e) =
+                sock.connect(stack.iface.context(), (ip, port), PAYLOAD_HANDLE_LOCAL_PORT)
+            {
                 serial_println!("netinstall: connect rejected: {e:?}");
                 return Err("tcp connect rejected");
             }

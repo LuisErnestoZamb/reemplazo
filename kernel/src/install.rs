@@ -924,3 +924,230 @@ pub(crate) fn netprove_https(
     install_payload(target, &files[..count], payloads);
     Ok(())
 }
+
+// --- D-56 / packet 48: userland-repository fetch-and-run (opt-in) --------
+
+/// Staged-URL file name on the source volume (runtime-staged, never committed).
+const UREPO_URL_PATH: &str = "/UREPO.URL";
+
+/// Read a runtime-staged URL from the source volume. `None` when the file is
+/// absent or unreadable — absent means vendor mode (no fetch attempted).
+fn read_staged_url(dev: &ata::Disk, out: &mut [u8]) -> Option<usize> {
+    let disk = crate::fs::BlockDisk::new(dev);
+    let fs = fat::Fat16::mount(&disk).ok()?;
+    let n = fs.read_file(UREPO_URL_PATH, out).ok()?;
+    Some(n)
+}
+
+/// Parse `http://A.B.C.D:PORT/PATH` into (ip, port, path).
+/// Only dotted-quad IPv4 is accepted (no DNS, no HTTPS) — the mock path.
+/// Returns None on any malformed input (fail-closed).
+fn parse_http_url(url: &str) -> Option<(Ipv4Address, u16, &str)> {
+    let rest = url.strip_prefix("http://")?;
+    // split host[:port] from path
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.rfind(':') {
+        Some(i) => {
+            let p = parse_u16_dec(&hostport[i + 1..])?;
+            (&hostport[..i], p)
+        }
+        None => (hostport, 80u16),
+    };
+    let ip = parse_ipv4(host)?;
+    if path.is_empty() {
+        return None;
+    }
+    Some((ip, port, path))
+}
+
+fn parse_u16_dec(s: &str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for &b in s.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (b - b'0') as u32;
+        if v > 65535 {
+            return None;
+        }
+    }
+    Some(v as u16)
+}
+
+fn parse_ipv4(s: &str) -> Option<Ipv4Address> {
+    let mut parts = [0u8; 4];
+    let mut idx = 0usize;
+    let mut val: u16 = 0;
+    let mut saw = false;
+    let mut digits = 0usize;
+    for &b in s.as_bytes() {
+        match b {
+            b'0'..=b'9' => {
+                val = val * 10 + (b - b'0') as u16;
+                if val > 255 {
+                    return None;
+                }
+                saw = true;
+                digits += 1;
+                if digits > 3 {
+                    return None;
+                }
+            }
+            b'.' => {
+                if !saw || idx >= 3 {
+                    return None;
+                }
+                parts[idx] = val as u8;
+                idx += 1;
+                val = 0;
+                saw = false;
+                digits = 0;
+            }
+            _ => return None,
+        }
+    }
+    if !saw || idx != 3 {
+        return None;
+    }
+    parts[3] = val as u8;
+    Some(Ipv4Address::new(parts[0], parts[1], parts[2], parts[3]))
+}
+
+fn fmt_u8(mut v: u8, out: &mut [u8]) -> usize {
+    if v == 0 {
+        if let Some(b) = out.get_mut(0) {
+            *b = b'0';
+        }
+        return 1;
+    }
+    let mut tmp = [0u8; 3];
+    let mut n = 0usize;
+    while v > 0 {
+        tmp[n] = b'0' + (v % 10);
+        v /= 10;
+        n += 1;
+    }
+    let mut i = 0usize;
+    while i < n {
+        if let Some(b) = out.get_mut(i) {
+            *b = tmp[n - 1 - i];
+        }
+        i += 1;
+    }
+    n
+}
+
+/// D-56/packet-48: fetch-and-run canary (opt-in).
+///
+/// Reads a runtime-staged URL from `/UREPO.URL` on the source disk.
+/// Absent URL => vendor mode, no fetch attempted (silent return).
+/// Present URL => fetch payload.tar over plain HTTP, validate the UREPO
+/// manifest (ABI version handshake, fail-closed), load the `hello.elf`
+/// from the buffer (no disk write), print `UREPO_OK`.
+pub(crate) fn urepo_fetch_run(stack: &mut Stack, source: Option<&ata::Disk>) {
+    let Some(source) = source else {
+        return;
+    };
+    let mut url_buf = [0u8; 256];
+    let url_len = match read_staged_url(source, &mut url_buf) {
+        Some(n) if n > 0 => n,
+        _ => return, // absent => vendor mode
+    };
+    let url = match core::str::from_utf8(&url_buf[..url_len]) {
+        Ok(s) => s.trim_matches(|c: char| c == '\r' || c == '\n' || c == ' ' || c == '\t'),
+        Err(_) => {
+            serial_println!("FATAL: urepo: staged URL is not UTF-8");
+            crate::halt();
+        }
+    };
+    if url.is_empty() {
+        return;
+    }
+
+    serial_println!("urepo: fetch (staged URL present)");
+    let (ip, port, path) = match parse_http_url(url) {
+        Some(v) => v,
+        None => {
+            serial_println!("FATAL: urepo: staged URL is not a supported http://A.B.C.D:PORT/PATH");
+            crate::halt();
+        }
+    };
+    // Host header: dotted quad.
+    let b = ip.octets();
+    let mut host_buf = [0u8; 15];
+    let mut p = 0usize;
+    for (i, oct) in b.iter().enumerate() {
+        p += fmt_u8(*oct, &mut host_buf[p..]);
+        if i < 3 {
+            host_buf[p] = b'.';
+            p += 1;
+        }
+    }
+    let host_str = match core::str::from_utf8(&host_buf[..p]) {
+        Ok(s) => s,
+        Err(_) => "0.0.0.0",
+    };
+
+    let n = match mock::download_http(stack, ip, host_str, port, path) {
+        Ok(n) => n,
+        Err(e) => {
+            serial_println!("FATAL: urepo: fetch failed: {e}");
+            crate::halt();
+        }
+    };
+    serial_println!("urepo: {n} bytes received");
+
+    // SAFETY: download_http wrote exactly n bytes into the single-use DOWNLOAD
+    // static (module note); n <= DOWNLOAD_CAP is its contract.
+    let archive: &'static [u8] =
+        unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(mock::DOWNLOAD) as *const u8, n) };
+    let mut files = [payload::PayloadFile {
+        name: "",
+        data: &[],
+    }; payload::MAX_PAYLOAD_FILES];
+    let count = match payload::parse_tar(archive, &mut files) {
+        Ok(c) => c,
+        Err(e) => {
+            serial_println!("FATAL: urepo: {e}");
+            crate::halt();
+        }
+    };
+
+    // ABI version handshake (fail-closed).
+    if let Err(e) = payload::validate_urepo_manifest(&files, count, crate::userland::ABI_VERSION) {
+        serial_println!("FATAL: urepo: {e}");
+        serial_println!("UREPO_REFUSED"); // machine-checked by the fetch-mode lane
+        crate::halt();
+    }
+
+    // Find the canary ELF.
+    let elf = payload::find_file(&files, count, "hello.elf")
+        .or_else(|| payload::find_file(&files, count, "HELLO.ELF"));
+    let Some(elf) = elf else {
+        serial_println!("FATAL: urepo: payload has no hello.elf");
+        crate::halt();
+    };
+
+    // Load from buffer — no disk write (D-9 strongest form).
+    match crate::userland::load::load(elf.data) {
+        Ok(()) => {
+            // Proved loadable (parsed + mapped). The canary proof does not enter
+            // ring 3; destroy the scratch mapping to return frames.
+            crate::userland::load::destroy_loaded();
+            serial_println!("UREPO_OK"); // machine-checked by the fetch-mode lane
+            // Halt: this is a dedicated opt-in canary boot (URL staged). The
+            // normal vendor path never stages /UREPO.URL and never reaches here.
+            crate::halt();
+        }
+        Err(e) => {
+            serial_println!("FATAL: urepo: elf load refused: {:?}", e);
+            crate::halt();
+        }
+    }
+}

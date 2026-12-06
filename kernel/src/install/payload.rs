@@ -187,6 +187,92 @@ pub(super) fn parse_tar(
     }
 }
 
+/// The D-56 manifest file name carried inside a userland payload tar.
+pub(super) const UREPO_MANIFEST_NAME: &str = mmpolicy::urepo::MANIFEST_NAME;
+
+/// Validate the D-56 UREPO manifest carried in the payload (packet 48).
+/// Fail-closed: missing manifest, wrong ABI version, malformed line,
+/// size mismatch, or undeclared file all refuse the whole payload.
+pub(super) fn validate_urepo_manifest(
+    files: &[PayloadFile<'static>],
+    count: usize,
+    expected_version: u32,
+) -> Result<(), &'static str> {
+    use mmpolicy::urepo::{self, ManifestError};
+    // Find the manifest file.
+    let mut manifest_bytes: Option<&[u8]> = None;
+    for f in files.iter().take(count) {
+        if f.name == UREPO_MANIFEST_NAME {
+            manifest_bytes = Some(f.data);
+            break;
+        }
+    }
+    let manifest_bytes = manifest_bytes.ok_or("urepo: payload is missing UREPO.MF manifest")?;
+
+    let mut entries = [None; urepo::MAX_MANIFEST_ENTRIES];
+    let n =
+        urepo::parse_manifest(manifest_bytes, expected_version, &mut entries).map_err(
+            |e| match e {
+                ManifestError::Missing => "urepo: payload is missing UREPO.MF manifest",
+                ManifestError::Empty => "urepo: manifest is empty",
+                ManifestError::MalformedLine => "urepo: manifest line is malformed",
+                ManifestError::BadName => "urepo: manifest carries an invalid name",
+                ManifestError::BadVersion => "urepo: manifest version is not a decimal u32",
+                ManifestError::BadLen => "urepo: manifest length is not a decimal u64",
+                ManifestError::VersionMismatch => "urepo: ABI version mismatch (refusing payload)",
+                ManifestError::DuplicateName => "urepo: manifest declares a name twice",
+                ManifestError::TooManyEntries => "urepo: manifest has too many entries",
+                ManifestError::UndeclaredFile => {
+                    "urepo: payload carries a file not declared in the manifest"
+                }
+                ManifestError::MissingFile => {
+                    "urepo: manifest names a file missing from the payload"
+                }
+                ManifestError::SizeMismatch => {
+                    "urepo: manifest length does not match the payload file"
+                }
+            },
+        )?;
+
+    // Build the (name, len) list excluding the manifest itself.
+    let mut pairs: [(&str, usize); MAX_PAYLOAD_FILES] = [("", 0); MAX_PAYLOAD_FILES];
+    let mut pcount = 0usize;
+    for f in files.iter().take(count) {
+        if f.name == UREPO_MANIFEST_NAME {
+            continue;
+        }
+        if pcount >= MAX_PAYLOAD_FILES {
+            return Err("urepo: too many payload files");
+        }
+        pairs[pcount] = (f.name, f.data.len());
+        pcount += 1;
+    }
+    urepo::verify_manifest_against_files(&entries, n, &pairs[..pcount]).map_err(|e| match e {
+        ManifestError::UndeclaredFile => {
+            "urepo: payload carries a file not declared in the manifest"
+        }
+        ManifestError::MissingFile => "urepo: manifest names a file missing from the payload",
+        ManifestError::SizeMismatch => "urepo: manifest length does not match the payload file",
+        ManifestError::BadName => "urepo: manifest carries an invalid name",
+        _ => "urepo: manifest validation refused",
+    })?;
+    Ok(())
+}
+
+/// Find a payload file by name.
+pub(super) fn find_file<'a>(
+    files: &[PayloadFile<'a>],
+    count: usize,
+    name: &str,
+) -> Option<PayloadFile<'a>> {
+    for f in files.iter().take(count) {
+        if f.name == name {
+            return Some(*f);
+        }
+    }
+    None
+}
+
 /// Parse an octal field (up to 8 bytes: digits, then NUL/space
 /// terminators; leading spaces allowed) with checked arithmetic —
 /// overflow or a non-octal byte is refused, an all-terminator field
