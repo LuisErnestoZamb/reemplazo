@@ -228,6 +228,59 @@ pub(crate) fn push_mock_loop() -> String {
         .to_string()
 }
 
+/// Write a D-56 UREPO payload mock (packet 48) as `payload-http.txt`.
+/// The tar contains `UREPO.MF` (manifest) + `hello.elf` (the canary).
+/// `abi_version` controls the manifest version (wrong version => refusal).
+pub(crate) fn write_urepo_payload_mock(
+    root: &Path,
+    iso_dir: &Path,
+    abi_version: u32,
+) -> std::io::Result<()> {
+    let staging = iso_dir.join("urepo-staging");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)?;
+
+    let candidates = [
+        root.join("target/x86_64-unknown-none/release/user-hello"),
+        root.join("target/x86_64-unknown-none/release/hello"),
+        root.join("user/hello/target/x86_64-unknown-none/release/user-hello"),
+        root.join("user/hello/target/x86_64-unknown-none/release/hello"),
+        root.join("boot/hello.elf"),
+    ];
+    let hello_src = candidates.iter().find(|p| p.is_file()).ok_or_else(|| {
+        std::io::Error::other("urepo mock: hello ELF not found (run iso/build first)")
+    })?;
+    let hello_bytes = std::fs::read(hello_src)?;
+    std::fs::write(staging.join("hello.elf"), &hello_bytes)?;
+
+    let manifest = format!("hello.elf {} {}\n", abi_version, hello_bytes.len());
+    std::fs::write(staging.join("UREPO.MF"), manifest.as_bytes())?;
+
+    let tar_path = iso_dir.join("urepo-payload.tar");
+    let status = Command::new("tar")
+        .args(["--format", "ustar", "-cf"])
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&staging)
+        .args(["UREPO.MF", "hello.elf"])
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "tar --format ustar failed with {status}"
+        )));
+    }
+
+    let tar = std::fs::read(&tar_path)?;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        tar.len()
+    );
+    let mut response = head.into_bytes();
+    response.extend_from_slice(&tar);
+    // Reuse the same filename the payload mock server serves on :8080.
+    std::fs::write(iso_dir.join("payload-http.txt"), response)
+}
+
 /// The in-container mock: a **bounded** loop of `nc` one-shot servers
 /// on the container's loopback — `:8099` serves the canned chat
 /// response, `:8098` the A4 canned **SSE** response (three deltas +

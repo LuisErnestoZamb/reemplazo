@@ -183,6 +183,89 @@ pub(crate) fn smoke_install(root: &Path) -> bool {
     );
     true
 }
+
+/// D-56 / packet 48: fetch-and-run canary (opt-in lane).
+/// Boots with a staged /UREPO.URL; the mock serves a payload.tar.
+/// Case 1: wrong ABI version -> UREPO_REFUSED.
+/// Case 2: right ABI version -> UREPO_OK.
+pub(crate) fn smoke_urepo(root: &Path) -> bool {
+    if !crate::build::iso(root) {
+        return false;
+    }
+    let iso_dir = root.join("target/iso-root");
+    let disk = iso_dir.join("disk.img");
+    let target = iso_dir.join("target.img");
+    if let Err(e) = crate::disk::write_disk_image(&disk) {
+        eprintln!("xtask: cannot create {}: {e}", disk.display());
+        return false;
+    }
+    if let Err(e) = crate::disk::write_target_image(&target) {
+        eprintln!("xtask: cannot create {}: {e}", target.display());
+        return false;
+    }
+    // Stage the runtime URL (never committed).
+    if let Err(e) = crate::disk::write_urepo_url(&disk, "http://10.0.2.2:8080/payload.tar") {
+        eprintln!("xtask: cannot stage UREPO.URL: {e}");
+        return false;
+    }
+
+    let disks: [&Path; 2] = [&disk, &target];
+    let ahci_disks: [&Path; 0] = [];
+
+    // Case 1: wrong ABI version -> loud refusal.
+    if let Err(e) = crate::mocks::write_urepo_payload_mock(root, &iso_dir, 2) {
+        eprintln!("xtask: cannot write urepo mock: {e}");
+        return false;
+    }
+    if !boot_assert(
+        root,
+        "smoke-urepo-badver",
+        &["UREPO_REFUSED"],
+        &[],
+        &[],
+        INSTALL_TIMEOUT,
+        &disks,
+        &ahci_disks,
+        false,
+    ) {
+        return false;
+    }
+    println!("smoke-urepo: wrong-version refusal OK");
+
+    // Case 2: right ABI version -> canary loads.
+    // Recreate disks (previous boot may have modified target).
+    if let Err(e) = crate::disk::write_disk_image(&disk) {
+        eprintln!("xtask: cannot create {}: {e}", disk.display());
+        return false;
+    }
+    if let Err(e) = crate::disk::write_target_image(&target) {
+        eprintln!("xtask: cannot create {}: {e}", target.display());
+        return false;
+    }
+    if let Err(e) = crate::disk::write_urepo_url(&disk, "http://10.0.2.2:8080/payload.tar") {
+        eprintln!("xtask: cannot stage UREPO.URL: {e}");
+        return false;
+    }
+    if let Err(e) = crate::mocks::write_urepo_payload_mock(root, &iso_dir, 1) {
+        eprintln!("xtask: cannot write urepo mock: {e}");
+        return false;
+    }
+    if !boot_assert(
+        root,
+        "smoke-urepo-ok",
+        &["UREPO_OK"],
+        &[],
+        &[],
+        INSTALL_TIMEOUT,
+        &disks,
+        &ahci_disks,
+        false,
+    ) {
+        return false;
+    }
+    println!("smoke-urepo: fetch-and-run canary OK (manifest validated, ELF loaded from buffer)");
+    true
+}
 /// I1b **disk-boot phase**: boot the installed `disk` alone (no ISO) and
 /// require the installed kernel's markers in order. Same serial drain
 /// and failure dump as [`boot_assert`]; no keyboard phase (the disk

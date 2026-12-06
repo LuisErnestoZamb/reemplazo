@@ -125,6 +125,18 @@ pub(crate) fn write_disk_image(path: &Path) -> std::io::Result<()> {
     std::fs::write(path, &*img.0.borrow())
 }
 
+/// Write the runtime-staged UREPO URL onto an existing FAT16 disk image
+/// (D-56/packet 48). The URL is never committed; it is staged by the lane.
+pub(crate) fn write_urepo_url(path: &Path, url: &str) -> std::io::Result<()> {
+    let bytes = std::fs::read(path)?;
+    let img = MemImage(std::cell::RefCell::new(bytes));
+    let fs = fat::Fat16::mount(&img)
+        .map_err(|e| std::io::Error::other(format!("fat::mount: {e:?}")))?;
+    fs.write_file("/UREPO.URL", url.as_bytes(), SOURCE_STAMP)
+        .map_err(|e| std::io::Error::other(format!("fat::write_file: {e:?}")))?;
+    std::fs::write(path, &*img.0.borrow())
+}
+
 // --- FAT16 geometry of the smoke disk ------------------------------------
 //
 // Fixed on purpose: `write_disk_image` writes these regions
