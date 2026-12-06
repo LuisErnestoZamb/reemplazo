@@ -465,6 +465,13 @@ pub struct Stack {
     pub dns_handle: SocketHandle,
     /// Added only after PING_OK (R7 — see module docs).
     pub dhcp_handle: Option<SocketHandle>,
+    /// The combined-mode lazy DHCP attempt is active (packet 46 §2
+    /// increment 3): one non-blocking step per pump tick until a lease or
+    /// the deadline. `wait_lease` never runs in this mode.
+    lazy_dhcp_active: bool,
+    /// Wall-clock deadline (ms) of the lazy attempt; past it the attempt
+    /// stops **silently** — the static address already works.
+    lazy_dhcp_deadline: u64,
     /// The applied lease, for `netinfo`.
     pub lease: Option<LeaseInfo>,
 }
@@ -633,6 +640,8 @@ impl Stack {
             icmp_handle,
             dns_handle,
             dhcp_handle: None,
+            lazy_dhcp_active: false,
+            lazy_dhcp_deadline: 0,
             lease: None,
         }
     }
@@ -738,6 +747,95 @@ impl Stack {
         self.iface.update_ip_addrs(|addrs| {
             let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(ip, prefix)));
         });
+    }
+
+    /// Arm the combined-mode **lazy** DHCP attempt (packet 46 §2 increment
+    /// 3): add the DHCP socket and let the pump take one non-blocking step
+    /// per tick. No I/O happens here. A normal boot never calls this —
+    /// `wait_lease` owns the socket after PING_OK — and the static address
+    /// stays valid throughout, so a timeout is a silent no-op.
+    pub fn enable_lazy_dhcp(&mut self) {
+        if self.dhcp_handle.is_some() {
+            return;
+        }
+        let handle = self.sockets.add(dhcpv4::Socket::new());
+        self.dhcp_handle = Some(handle);
+        self.lazy_dhcp_active = true;
+        self.lazy_dhcp_deadline = clock::now_ms().saturating_add(OP_DEADLINE_MS);
+    }
+
+    /// One non-blocking DHCP step (one socket `poll`, no loop). On
+    /// `Configured`, **append** the lease address and its DNS servers via
+    /// [`Self::apply_lease_additive`] and print `TABSHELL_DHCP_OK <ip>`
+    /// once; on timeout, stop silently. Never prints `DHCP_OK` — that marker
+    /// means slirp's exact asserted lease in the 27-marker boot chain.
+    pub fn lazy_dhcp_step(&mut self) {
+        if !self.lazy_dhcp_active {
+            return;
+        }
+        let Some(handle) = self.dhcp_handle else {
+            self.lazy_dhcp_active = false;
+            return;
+        };
+        // Extract owned copies first: the event borrows the socket, and
+        // applying the lease borrows it again (the `wait_lease` idiom).
+        let configured = match self.sockets.get_mut::<dhcpv4::Socket>(handle).poll() {
+            Some(DhcpEvent::Configured(config)) => {
+                let address = config.address;
+                let router = config.router;
+                let mut servers = [IpAddress::Ipv4(Ipv4Address::UNSPECIFIED); 1];
+                let server_count = config.dns_servers.len().min(servers.len());
+                for (slot, server) in servers.iter_mut().zip(config.dns_servers.iter()) {
+                    *slot = IpAddress::Ipv4(*server);
+                }
+                let mut dns = [Ipv4Address::UNSPECIFIED; 4];
+                let dns_count = config.dns_servers.len().min(dns.len());
+                for (slot, server) in dns.iter_mut().zip(config.dns_servers.iter()) {
+                    *slot = *server;
+                }
+                Some((address, router, servers, server_count, dns, dns_count))
+            }
+            // R7 as in `wait_lease`: a fresh socket's initial Deconfigured
+            // must never clear the static address; there is no lease to lose.
+            Some(DhcpEvent::Deconfigured) | None => None,
+        };
+        if let Some((address, router, servers, server_count, dns, dns_count)) = configured {
+            self.apply_lease_additive(address, &servers[..server_count]);
+            self.lease = Some(LeaseInfo {
+                address,
+                router,
+                dns,
+                dns_count,
+            });
+            self.lazy_dhcp_active = false;
+            serial_println!("TABSHELL_DHCP_OK {}", address.address());
+            return;
+        }
+        if clock::now_ms() > self.lazy_dhcp_deadline {
+            // Silence is deliberate: the static address already works, and
+            // `DHCP_OK` (slirp's asserted lease) must never appear here.
+            self.lazy_dhcp_active = false;
+        }
+    }
+
+    /// Append a lease **without** clearing the address list — the static LAN
+    /// address and the slirp address must survive (`wait_lease`'s
+    /// `update_ip_addrs(clear)` would wipe them). The static default route
+    /// already names the LAN gateway, so no route is added here. A lease
+    /// that repeats an address already present is not pushed twice.
+    pub fn apply_lease_additive(&mut self, address: Ipv4Cidr, servers: &[IpAddress]) {
+        let cidr = IpCidr::Ipv4(address);
+        let present = self.iface.ip_addrs().contains(&cidr);
+        if !present {
+            self.iface.update_ip_addrs(|addrs| {
+                let _ = addrs.push(cidr);
+            });
+        }
+        if !servers.is_empty() {
+            self.sockets
+                .get_mut::<dns::Socket>(self.dns_handle)
+                .update_servers(servers);
+        }
     }
 
     /// ICMP echo roundtrip to the gateway: prints `NET_OK` the moment

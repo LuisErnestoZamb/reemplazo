@@ -93,8 +93,9 @@ pub(crate) fn arm(stack: &mut Stack, cfg: ServerConfig) {
         );
     }
     // The lazy DHCP attempt is armed here but performs **no** I/O: the first
-    // DISCOVER leaves on the first pump tick, from the shell's park path.
-    // (Increment 3.)
+    // DISCOVER leaves on the first pump tick, from the shell's park path —
+    // the first real sky2 frames this machine sends.
+    stack.enable_lazy_dhcp();
     STACK_PTR.store(stack as *mut Stack as u64, Ordering::Relaxed);
     // SAFETY: single-use static; `arm` runs once on the boot core before any
     // `tick` can see `ARMED` (stored last) and before ring 3 starts.
@@ -135,9 +136,11 @@ pub fn tick() {
     // the stack work; every other TX path keeps the fail-closed halt.
     crate::netstack::set_soft_tx(true);
     // One stack iteration (ingress, egress, timers; netlog and the armed
-    // screenshot pump are inside). The lazy DHCP socket is polled next
-    // (increment 3).
+    // screenshot pump are inside), then one non-blocking DHCP step. The
+    // step is additive: a lease appends its address beside the static one
+    // and prints `TABSHELL_DHCP_OK` once; a timeout is silent.
     stack.poll();
+    stack.lazy_dhcp_step();
     // The sshd session is the one deliberate block (bounded by the existing
     // `SESSION_DEADLINE_MS`); `serve_ready` returns at once unless a client
     // completed the TCP handshake.
