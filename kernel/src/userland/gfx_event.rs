@@ -148,9 +148,20 @@ fn push_event(state: &mut EventState, event: Event) {
 
 /// Poll a bounded burst, exactly on the syscall side (never from an IRQ).
 fn pump(state: &mut EventState) {
+    // F1.5b: the USB HID pointer (the MacBook trackpad's path) feeds the same
+    // `mouse` queue the PS/2 decoder fills, so both sources share one
+    // consumer and one ordering below.
+    crate::usb::poll_pointer();
     crate::mouse::poll();
     for _ in 0..INPUT_POLLS_PER_PASS {
         if let Some(mouse) = crate::mouse::next_event() {
+            // Apply motion to the installed compositor with no focus/raise
+            // (F1.5 §7 answer 2). The button bits still travel in the record.
+            // A compositor borrow here is independent of the event-state
+            // borrow held by the caller (`with_compositor` has its own guard).
+            crate::gfx::with_compositor(|compositor| {
+                compositor.pointer_move(i32::from(mouse.dx), i32::from(mouse.dy));
+            });
             push_event(state, Event::Mouse(mouse));
         }
         if let Some(key) = crate::keyboard::next_event() {

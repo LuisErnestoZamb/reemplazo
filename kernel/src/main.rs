@@ -584,6 +584,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // and only depends on the paths already proved by BOOT_OK..E1000_OK.
         serial_println!("hw: tabshell mode — entering ring-3 tab shell");
         keyboard::init();
+        // F1.5 (D-49): the built-in pointer. The USB HID boot-pointer driver
+        // (the MacBook's trackpad path, F1.5b) is already enumerated by
+        // `usb::init` during the boot chain; the i8042 AUX bring-up is the
+        // secondary path for external PS/2 mice. Both are soft failures — no
+        // pointer input must never block the keyboard-only boot.
+        mouse::init();
+        if !mouse::available() && !usb::pointer_available() {
+            serial_println!("TABSHELL_MOUSE_UNAVAILABLE");
+        }
         // The framebuffer mirror and the compositor are installed here, and
         // console ownership transfers to the spawned shell (load.rs).
         crate::userland::boot_proof();

@@ -516,6 +516,32 @@ impl Compositor {
         (self.cursor_x, self.cursor_y)
     }
 
+    /// Apply a relative pointer motion with **no** focus, raise or drag
+    /// side effects (F1.5 §7 answer 2: motion + buttons only). Called by the
+    /// ring-3 event pump for every mouse record; the button bits travel in
+    /// the record itself, and click-to-focus stays deferred behind the
+    /// post-60 ABI block (D-40 §6). Clamps to the framebuffer and requests a
+    /// cursor repaint; a zero delta is a no-op (a button-only report must not
+    /// force a flush).
+    pub fn pointer_move(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.cursor_x = self
+            .cursor_x
+            .saturating_add(dx)
+            .clamp(0, self.surface.width() as i32 - 1);
+        self.cursor_y = self
+            .cursor_y
+            .saturating_add(dy)
+            .clamp(0, self.surface.height() as i32 - 1);
+        // `render()` draws the cursor last over the whole scene; the dirty
+        // flag makes the next `present()` repaint it. Damage tracking keeps
+        // an explicit cursor rect unnecessary here (an empty tracker already
+        // falls back to a full flush — see `flush`).
+        self.dirty = true;
+    }
+
     fn raise_and_focus(&mut self, slot: usize) {
         let Some(position) = self.order[..self.order_len]
             .iter()

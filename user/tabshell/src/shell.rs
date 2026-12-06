@@ -675,11 +675,57 @@ pub fn run() -> ! {
         die("cannot restore the Home tab", errno);
     }
 
+    // F1.5 increment 2 (D-49): the shell's idle wait is the parking UAL-6
+    // event wait, not a `yield` spin. `gfx_wait_event` halts in the kernel
+    // between 10 ms PIT polls (its own `idle_syscall` loop), and the explicit
+    // `yield_now` after each wait hands the CPU to a runnable app so the two
+    // tabs never ping-pong at full speed. The 100 Hz tick stays the ceiling.
+    //
+    // Input ownership (packet §4 rule 5): the event service owns the decoded
+    // keyboard and mouse, so keys arrive here as 16-byte records and no key
+    // can be consumed twice. `key_read` stays as the **serial** fallback —
+    // COM1 bytes are not routed through the event service — so the lane's
+    // serial input still reaches the shell.
+    let mut record = [0u8; sys::EVENT_RECORD_LEN];
+    let mut mouse_seen: u32 = 0;
     loop {
         if let Err(errno) = shell.poll_tabs() {
             die("tab reaping failed", errno);
         }
         let _ = shell.drain(None);
+
+        let waited = sys::gfx_wait_event(&mut record, 10);
+        if waited < 0 {
+            die("event wait failed", waited);
+        }
+        if waited == sys::EVENT_RECORD_LEN as i64
+            && let Some(event) = sys::EventRecord::from_bytes(&record)
+        {
+            match event.kind {
+                1 => {
+                    // A key uses the same `encode_key` vocabulary `key_read`
+                    // returns, so `on_key` needs no translation.
+                    if let Err(errno) = shell.on_key(i64::from(event.a)) {
+                        die("key handling failed", errno);
+                    }
+                }
+                2 => {
+                    mouse_seen = mouse_seen.saturating_add(1);
+                    if mouse_seen == 1 {
+                        let mut line = model::mouse_ok(1);
+                        emit(&mut line);
+                    }
+                    // A mouse record re-presents once: the kernel already
+                    // applied the cursor motion, so the present flushes it.
+                    if let Err(errno) = shell.present_bar() {
+                        die("mouse present failed", errno);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Serial-only in practice (the event pump drained the keyboard).
         let key = sys::key_read();
         if key != model::KEY_NONE
             && let Err(errno) = shell.on_key(key)

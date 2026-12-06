@@ -716,6 +716,9 @@ pub const MARK_SHELL_ALIVE: &str = "TABSHELL_SHELL_ALIVE";
 pub const MARK_KEY_ROUTED: &str = "TABSHELL_KEY_ROUTED";
 pub const MARK_FOCUS_HOME: &str = "TABSHELL_FOCUS_HOME";
 pub const MARK_TAB_ACTIVE: &str = "TABSHELL_TAB_ACTIVE";
+/// The first mouse record reached the shell (F1.5 increment 3). Printed once
+/// with the running motion-event count, so the lane pins the exact string.
+pub const MARK_MOUSE_OK: &str = "TABSHELL_MOUSE_OK";
 /// Declared **lane-unreachable** in v1 (F6): the protocol always acks or the
 /// child exits nonzero, and `MAX_APP_TABS` is only reachable with a third
 /// role, which v1 does not compile in.
@@ -827,6 +830,13 @@ impl Default for Line {
 pub fn key_routed(byte: u8) -> Line {
     let mut line = Line::new();
     line.text(MARK_KEY_ROUTED).space().hex_byte(byte);
+    line
+}
+
+/// `TABSHELL_MOUSE_OK 1` on the first mouse record (count = records seen).
+pub fn mouse_ok(count: u32) -> Line {
+    let mut line = Line::new();
+    line.text(MARK_MOUSE_OK).space().dec(i64::from(count));
     line
 }
 
