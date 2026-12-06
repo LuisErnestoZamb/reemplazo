@@ -41,6 +41,9 @@ pub fn wait_ms(ms: u64) {
 /// MacBook's fan roars).
 pub(crate) fn idle() {
     if interrupts_enabled() {
+        // The idle meter counts every real sleep, so the measured percentage
+        // is derived from the park sites themselves (D-53).
+        crate::idle::note_park();
         // SAFETY: `hlt` with IF=1 sleeps until the next interrupt;
         // harmless if that interrupt already raced in (the caller's
         // loop re-checks its condition). Same pattern as
@@ -66,6 +69,9 @@ pub(crate) fn idle() {
 /// ring-0 frame. The outer syscall frame stays above the nested IRQ frames on
 /// the same kernel stack and is never exposed to the IRQ handler.
 pub(crate) unsafe fn idle_syscall() {
+    // The park is the metric's unit: one `sti; hlt; cli` spends at most one
+    // PIT tick, so `parked / ticks` is the CPU's idle duty cycle (D-53).
+    crate::idle::note_park();
     // SAFETY: `sti` has a one-instruction interrupt shadow, so `sti; hlt`
     // cannot lose an interrupt between enabling IRQs and sleeping. IRQ entry
     // clears IF and uses the current (lower) kernel RSP, leaving the outer

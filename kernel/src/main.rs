@@ -40,6 +40,7 @@ mod git_store;
 mod heap;
 mod hwdetect;
 mod hwtest;
+mod idle;
 mod idt;
 mod install;
 mod keyboard;

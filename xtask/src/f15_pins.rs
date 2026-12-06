@@ -20,7 +20,7 @@
 //! controls below are committed with the projection.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::repo_root;
 
     // --- the sanitizer: `ual6_pins`'s projection (ported from abi.rs) -------
@@ -503,6 +503,10 @@ mod tests {
     /// motion (MUT-L) would be a product defect no host test could see. The
     /// focus/raise path (`raise_and_focus`, reached from `handle_mouse`) is
     /// the desktop/WM input path, never the ring-3 one.
+    ///
+    /// D-53 widened the repaint request: motion sets `cursor_moved` instead of
+    /// `dirty`, so the pump can flush **only** the pointer's rectangles. The
+    /// pin follows the flag, not the old spelling.
     #[test]
     fn pointer_move_is_motion_only() {
         let compositor = code("kernel/src/gfx/compositor.rs");
@@ -514,8 +518,9 @@ mod tests {
             );
         }
         assert!(
-            body.contains("self.dirty = true"),
-            "a motion must still request the cursor repaint"
+            body.contains("self.cursor_moved = true"),
+            "a motion must still request the pointer repaint (D-53: the flag the \
+             cursor-only present consumes)"
         );
     }
 }

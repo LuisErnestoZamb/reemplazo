@@ -36,6 +36,10 @@ struct EventState {
     overflow_reported: bool,
     non_ascii_dropped: u32,
     non_ascii_reported: bool,
+    /// A pointer motion was applied during the last pump pass and its screen
+    /// flush is still pending (D-53: the pump flushes the pointer, not the
+    /// shell's whole scene).
+    cursor_moved: bool,
 }
 
 impl EventState {
@@ -47,6 +51,7 @@ impl EventState {
             overflow_reported: false,
             non_ascii_dropped: 0,
             non_ascii_reported: false,
+            cursor_moved: false,
         }
     }
 
@@ -159,9 +164,13 @@ fn pump(state: &mut EventState) {
             // (F1.5 §7 answer 2). The button bits still travel in the record.
             // A compositor borrow here is independent of the event-state
             // borrow held by the caller (`with_compositor` has its own guard).
-            crate::gfx::with_compositor(|compositor| {
-                compositor.pointer_move(i32::from(mouse.dx), i32::from(mouse.dy));
-            });
+            let moved = crate::gfx::with_compositor(|compositor| {
+                compositor.pointer_move(i32::from(mouse.dx), i32::from(mouse.dy))
+            })
+            .unwrap_or(false);
+            if moved {
+                state.cursor_moved = true;
+            }
             push_event(state, Event::Mouse(mouse));
         }
         if let Some(key) = crate::keyboard::next_event() {
@@ -206,15 +215,41 @@ fn encode_key_event(state: &mut EventState, key: Key) -> Option<[u8; EVENT_RECOR
 }
 
 /// Pump once and pop at most one complete record. The state guard is dropped
-/// before the caller copies to userspace or sleeps.
+/// before the caller copies to userspace or sleeps — and before the pointer's
+/// own screen flush, which must not run with interrupts masked (D-53).
 fn next_record() -> Option<[u8; EVENT_RECORD_LEN]> {
-    with_state(|state| {
+    let (record, cursor_moved) = with_state(|state| {
         pump(state);
-        match state.queue.pop()? {
-            Event::Key(key) => encode_key_event(state, key),
-            Event::Mouse(mouse) => Some(encode_mouse(mouse, &mut state.previous_buttons)),
-        }
-    })
+        let moved = core::mem::replace(&mut state.cursor_moved, false);
+        let record = match state.queue.pop() {
+            Some(Event::Key(key)) => encode_key_event(state, key),
+            Some(Event::Mouse(mouse)) => Some(encode_mouse(mouse, &mut state.previous_buttons)),
+            None => None,
+        };
+        (record, moved)
+    });
+    if cursor_moved {
+        flush_cursor();
+    }
+    record
+}
+
+/// Flush the pointer's rectangle for the motion this pass applied.
+///
+/// The shell used to re-present its whole scene for every mouse record, which
+/// re-rendered and full-flushed ~8 MiB at the trackpad's ~200 Hz — the D-53
+/// fan. The motion is ours (the kernel moved the cursor), so the kernel also
+/// flushes it, and the shell only presents when *its* content changes. A
+/// failure here is one bounded diagnostic and never fails the input syscall:
+/// the next full present repairs the screen.
+fn flush_cursor() {
+    let outcome = crate::gfx::with_compositor(|compositor| compositor.present_cursor());
+    match outcome {
+        Some(Ok(())) => {}
+        Some(Err(error)) => serial_println!("gfx: pointer present failed: {error:?}"),
+        // No compositor installed: nothing owns the screen yet.
+        None => {}
+    }
 }
 
 fn validate_request(buf: u64, len: u64) -> Result<(), i64> {
@@ -260,6 +295,11 @@ fn sys_wait_event(buf: u64, len: u64, timeout_ms: u64) -> i64 {
     }
     let deadline = crate::clock::now_ms().saturating_add(timeout_ms);
     loop {
+        // D-53: the periodic `idle: NN% net: tx=.. rx=.. err=..` boot-ring
+        // line. The wait loop is the shell's own idle path, so sampling here
+        // measures exactly what the photograph must prove; the call is two
+        // atomic loads and one clock read until the five-second window elapses.
+        crate::idle::report_due_now();
         if let Some(record) = next_record() {
             return copy_record(buf, &record);
         }

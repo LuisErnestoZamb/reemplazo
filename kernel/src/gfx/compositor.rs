@@ -39,6 +39,43 @@ const INFO_BG: Color = 0xE7E2D5;
 const INFO_FG: Color = 0x252A30;
 const CURSOR_BLACK: Color = 0x000000;
 const CURSOR_WHITE: Color = 0xFFFFFF;
+/// Pointer bitmap geometry: twelve columns by eighteen rows (the masks in
+/// [`Compositor::draw_cursor`]).
+const CURSOR_W: u32 = 12;
+const CURSOR_H: u32 = 18;
+const CURSOR_PIXELS: usize = (CURSOR_W * CURSOR_H) as usize;
+
+/// The scene pixels **under** the pointer, saved so a pointer-only present can
+/// put them back instead of re-compositing the whole frame (D-53).
+///
+/// The D-53 fan finding: every pointer report called `present()`, which
+/// re-rendered the 1280×800 scene and full-flushed it — roughly 8 MiB of pixel
+/// traffic per report, and the geyser trackpad reports at ~200 Hz. With the
+/// backdrop the same report costs one 12×18 restore, one 12×18 capture, and a
+/// flush of the old ∪ new cursor rows.
+struct CursorBackdrop {
+    pixels: [Color; CURSOR_PIXELS],
+    /// The clipped rectangle `pixels` belongs to (`w × h` of the 12×18 grid).
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    /// False until the first full render has captured a scene to restore.
+    valid: bool,
+}
+
+impl CursorBackdrop {
+    const fn new() -> Self {
+        Self {
+            pixels: [0; CURSOR_PIXELS],
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            valid: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompositorError {
@@ -296,6 +333,13 @@ pub struct Compositor {
     /// overflowing tracker must degrade to a full flush, never to a
     /// partially-painted screen).
     full_damage: bool,
+    /// Scene pixels under the pointer (D-53's cursor-only present).
+    cursor_bg: CursorBackdrop,
+    /// A pointer move is pending since the last present. Kept apart from
+    /// `dirty` so `present_cursor` can prove that **nothing but the pointer**
+    /// changed — with any scene change it degrades to a full present instead
+    /// of silently dropping that change.
+    cursor_moved: bool,
 }
 
 impl Compositor {
@@ -329,6 +373,8 @@ impl Compositor {
             user_blit_failed: false,
             damage: DamageTracker::new(),
             full_damage: false,
+            cursor_bg: CursorBackdrop::new(),
+            cursor_moved: false,
         })
     }
 
@@ -504,6 +550,104 @@ impl Compositor {
         self.flush()
     }
 
+    /// Flush **only the pointer's own rectangle** after [`Self::pointer_move`]
+    /// (D-53). The scene did not change — the pump is the only producer of
+    /// pointer motion and it reports that fact through `cursor_moved` — so this
+    /// restores the saved backdrop at the old position, damages the old ∪ new
+    /// rects, captures the scene under the new position and draws the pointer
+    /// there. Any pending scene change (`dirty`, a full-damage request, a
+    /// failed user blit) degrades to a full [`Self::present`], so a change can
+    /// never be dropped.
+    pub fn present_cursor(&mut self) -> Result<(), CompositorError> {
+        if !self.cursor_bg.valid || self.dirty || self.full_damage || self.user_blit_failed {
+            return self.present();
+        }
+        let fb_w = self.surface.width() as u32;
+        let fb_h = self.surface.height() as u32;
+        // The pointer left its old place: put the scene back under it.
+        let (old_x, old_y, old_w, old_h) = (
+            self.cursor_bg.x,
+            self.cursor_bg.y,
+            self.cursor_bg.w,
+            self.cursor_bg.h,
+        );
+        self.restore_cursor_backdrop();
+        let _ = self
+            .damage
+            .add(DamageRect::new(old_x, old_y, old_w, old_h), fb_w, fb_h);
+        // Save the scene at the new position, then draw the pointer over it.
+        if !self.capture_cursor_backdrop() {
+            // Outside the framebuffer: no clean backdrop exists, so repaint.
+            return self.present();
+        }
+        self.draw_cursor();
+        let _ = self.damage.add(
+            DamageRect::new(
+                self.cursor_bg.x,
+                self.cursor_bg.y,
+                self.cursor_bg.w,
+                self.cursor_bg.h,
+            ),
+            fb_w,
+            fb_h,
+        );
+        self.cursor_moved = false;
+        self.flush()
+    }
+
+    /// Save the scene pixels under the pointer. `false` when the pointer's
+    /// rectangle lies entirely outside the framebuffer (nothing to save).
+    fn capture_cursor_backdrop(&mut self) -> bool {
+        let fb_w = self.surface.width() as u32;
+        let fb_h = self.surface.height() as u32;
+        let Some((x, y, w, h)) = mmpolicy::clipped_cursor_rect(
+            self.cursor_x,
+            self.cursor_y,
+            CURSOR_W,
+            CURSOR_H,
+            fb_w,
+            fb_h,
+        ) else {
+            self.cursor_bg.valid = false;
+            return false;
+        };
+        for row in 0..h {
+            for col in 0..w {
+                let color = self
+                    .surface
+                    .pixel((x + col) as usize, (y + row) as usize)
+                    .unwrap_or(DESKTOP);
+                self.cursor_bg.pixels[(row * CURSOR_W + col) as usize] = color;
+            }
+        }
+        self.cursor_bg.x = x;
+        self.cursor_bg.y = y;
+        self.cursor_bg.w = w;
+        self.cursor_bg.h = h;
+        self.cursor_bg.valid = true;
+        true
+    }
+
+    /// Write the saved backdrop back into the surface at the saved rectangle.
+    fn restore_cursor_backdrop(&mut self) {
+        if !self.cursor_bg.valid {
+            return;
+        }
+        let (x, y, w, h) = (
+            self.cursor_bg.x,
+            self.cursor_bg.y,
+            self.cursor_bg.w,
+            self.cursor_bg.h,
+        );
+        for row in 0..h {
+            for col in 0..w {
+                let color = self.cursor_bg.pixels[(row * CURSOR_W + col) as usize];
+                self.surface
+                    .put_pixel((x + col) as i32, (y + row) as i32, color);
+            }
+        }
+    }
+
     pub fn window(&self, slot: usize) -> Option<&Window> {
         self.windows.get(slot)?.as_ref()
     }
@@ -520,13 +664,18 @@ impl Compositor {
     /// side effects (F1.5 §7 answer 2: motion + buttons only). Called by the
     /// ring-3 event pump for every mouse record; the button bits travel in
     /// the record itself, and click-to-focus stays deferred behind the
-    /// post-60 ABI block (D-40 §6). Clamps to the framebuffer and requests a
-    /// cursor repaint; a zero delta is a no-op (a button-only report must not
-    /// force a flush).
-    pub fn pointer_move(&mut self, dx: i32, dy: i32) {
+    /// post-60 ABI block (D-40 §6). Clamps to the framebuffer and records that
+    /// the pointer moved; a zero delta or a move clamped back to the same cell
+    /// is a no-op (a button-only report must not force a flush).
+    ///
+    /// Returns `true` when the position really changed, so the caller knows a
+    /// [`Self::present_cursor`] is needed (D-53: the pump flushes the pointer
+    /// instead of the shell re-presenting the whole scene per report).
+    pub fn pointer_move(&mut self, dx: i32, dy: i32) -> bool {
         if dx == 0 && dy == 0 {
-            return;
+            return false;
         }
+        let previous = (self.cursor_x, self.cursor_y);
         self.cursor_x = self
             .cursor_x
             .saturating_add(dx)
@@ -535,11 +684,11 @@ impl Compositor {
             .cursor_y
             .saturating_add(dy)
             .clamp(0, self.surface.height() as i32 - 1);
-        // `render()` draws the cursor last over the whole scene; the dirty
-        // flag makes the next `present()` repaint it. Damage tracking keeps
-        // an explicit cursor rect unnecessary here (an empty tracker already
-        // falls back to a full flush — see `flush`).
-        self.dirty = true;
+        if previous == (self.cursor_x, self.cursor_y) {
+            return false;
+        }
+        self.cursor_moved = true;
+        true
     }
 
     fn raise_and_focus(&mut self, slot: usize) {
@@ -658,7 +807,9 @@ impl Compositor {
     }
 
     pub fn needs_redraw(&self) -> bool {
-        self.dirty
+        // A pointer move is a redraw need too (the kernel WM loop presents on
+        // this flag; the ring-3 path flushes through `present_cursor`).
+        self.dirty || self.cursor_moved
     }
 
     /// Mark the entire screen as dirty (called after render when the full
@@ -806,8 +957,13 @@ impl Compositor {
                 self.draw_window(&window, self.focused == Some(slot));
             }
         }
+        // The cursor is the frame's last write. Capture the scene under it
+        // first, so a later pointer-only present restores a clean backdrop
+        // instead of the pointer over itself (D-53).
+        self.capture_cursor_backdrop();
         self.draw_cursor();
         self.dirty = false;
+        self.cursor_moved = false;
         // Mark full damage for the flush - the entire scene below the band was drawn
         self.mark_full_damage();
     }

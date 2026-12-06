@@ -715,11 +715,12 @@ pub fn run() -> ! {
                         let mut line = model::mouse_ok(1);
                         emit(&mut line);
                     }
-                    // A mouse record re-presents once: the kernel already
-                    // applied the cursor motion, so the present flushes it.
-                    if let Err(errno) = shell.present_bar() {
-                        die("mouse present failed", errno);
-                    }
+                    // D-53: a mouse record no longer re-presents the scene.
+                    // The kernel applies the motion **and** flushes only the
+                    // pointer's rectangles (`compositor::present_cursor`), so
+                    // the old per-record `present_bar()` re-rendered and
+                    // full-flushed ~8 MiB at the trackpad's ~200 Hz — the fan.
+                    // The bar's own content is unchanged by a mouse record.
                 }
                 _ => {}
             }
