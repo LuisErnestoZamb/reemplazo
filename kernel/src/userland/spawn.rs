@@ -46,6 +46,10 @@ pub const NR_WAITPID: u64 = 23;
 /// `Kill(pid: u32) -> i64` (`pid == 0` means self)
 pub const NR_KILL: u64 = 24;
 
+/// `SpawnPath(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid` (61).
+/// ELF image path + NUL-separated argv only (no envp, no fd_map in first slice).
+pub const NR_SPAWN_PATH: u64 = 61;
+
 /// Poll again later: the named child is still alive.
 ///
 /// The **value** predates the unified errno table and is deliberately *not*
@@ -374,6 +378,88 @@ fn sys_kill(pid: u32) -> i64 {
     }
 }
 
+/// `spawn_path(path, argv) -> pid` — ELF from FS path + argv only (no envp).
+fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
+    if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
+        return EINVAL;
+    }
+    let slot = match free_slot() {
+        Some(i) => i,
+        None => return EPERM,
+    };
+    let path = match userptr::validated_slice(path_ptr, path_len as usize) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    if let Err(e) = vfs::validate_path(path) {
+        return e;
+    }
+
+    // Look up the file in the virtual filesystem
+    let file_slot = match super::vfs::lookup(path) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+
+    let file_size = super::vfs::size(file_slot);
+    if file_size == 0 {
+        return EINVAL; // empty file
+    }
+
+    // Read the ELF from the VFS
+    let mut raw = [0u8; 4096]; // FILE_CAP
+    let bytes_read = super::vfs::read(file_slot, 0, &mut raw);
+    if bytes_read == 0 || bytes_read > raw.len() {
+        return EINVAL;
+    }
+
+    let argv = match userptr::validated_slice(argv_ptr, argv_len as usize) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+
+    if super::load::load(&raw[..bytes_read]).is_err() {
+        return EINVAL;
+    }
+
+    let parent = current_pid();
+    let outcome = super::load::with_loaded(|proc| {
+        if write_argv(&proc.space, argv, parent).is_err() {
+            return Spawned::Fault;
+        }
+        let cr3 = proc.space.root.start_phys();
+        let entry = proc.entry;
+        let stack = proc.user_stack_top;
+        match sched::spawn_with_stack(entry, cr3, stack) {
+            Some(pid) => Spawned::Pid(pid),
+            None => Spawned::NoPcb,
+        }
+    });
+    match outcome {
+        Some(Spawned::Pid(pid)) => {
+            super::load::release_loaded();
+            let child = &CHILDREN[slot];
+            child.pid.store(pid, Ordering::Relaxed);
+            child.parent.store(parent, Ordering::Relaxed);
+            child.code.store(0, Ordering::Relaxed);
+            child.state.store(CHILD_ALIVE, Ordering::Release);
+            pid as i64
+        }
+        Some(Spawned::Fault) => {
+            super::load::destroy_loaded();
+            EFAULT
+        }
+        Some(Spawned::NoPcb) => {
+            super::load::destroy_loaded();
+            EPERM
+        }
+        None => {
+            super::load::destroy_loaded();
+            EINVAL
+        }
+    }
+}
+
 /// Dispatch the six hito-6 syscall numbers (22..=27). `None` means "not mine",
 /// so the existing `ENOSYS` fallthrough stays byte-identical for every other
 /// number. IPC numbers are delegated to [`super::ipc`] here so the integrator
@@ -381,6 +467,7 @@ fn sys_kill(pid: u32) -> i64 {
 pub fn dispatch_spawn(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_SPAWN => sys_spawn(args[0], args[1], args[2], args[3]),
+        NR_SPAWN_PATH => sys_spawn_path(args[0], args[1], args[2], args[3]),
         NR_WAITPID => sys_waitpid(args[0] as u32, args[1]),
         NR_KILL => sys_kill(args[0] as u32),
         _ => return super::ipc::dispatch_ipc(nr, args),

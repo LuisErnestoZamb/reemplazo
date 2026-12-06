@@ -28,6 +28,7 @@ pub mod module;
 pub mod net;
 pub mod process;
 pub mod sched;
+pub mod socket;
 pub mod spawn;
 pub mod syscall;
 pub mod userptr;

@@ -47,6 +47,20 @@ pub const NR_MMAP: u64 = 31;
 /// `munmap(address: u64, len: u64) -> 0` (one whole ALLOC_P0 mapping)
 pub const NR_MUNMAP: u64 = 32;
 
+// --- Socket syscalls (ABI 67–72, renumbered per D-15 + D-40) --------------
+/// `sock_bind(handle, ip, port) -> 0 | EAGAIN` (67).
+pub const NR_SOCK_BIND: u64 = 67;
+/// `sock_listen(handle, backlog) -> 0` (68).
+pub const NR_SOCK_LISTEN: u64 = 68;
+/// `sock_accept(handle) -> fd` (69).
+pub const NR_SOCK_ACCEPT: u64 = 69;
+/// `sock_send2(fd, buf, len) -> bytes` (70).
+pub const NR_SOCK_SEND2: u64 = 70;
+/// `sock_recv2(fd, buf, len) -> bytes | EAGAIN` (71).
+pub const NR_SOCK_RECV2: u64 = 71;
+/// `sock_close2(fd) -> 0` (72).
+pub const NR_SOCK_CLOSE2: u64 = 72;
+
 // --- Errno values (negative returns, mirrored in `userlib`) --------------
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
@@ -162,6 +176,14 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
             })
             .or_else(|| {
                 crate::userland::gfx_event::dispatch_gfx_event(
+                    n,
+                    [
+                        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+                    ],
+                )
+            })
+            .or_else(|| {
+                crate::userland::socket::dispatch_socket(
                     n,
                     [
                         frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,

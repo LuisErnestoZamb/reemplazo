@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–41)
+# Userland syscall ABI (live, numbers 0–72)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -66,6 +66,7 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → gfx_surface::dispatch_gfx_surface (33 … 36)
           → gfx_window::dispatch_gfx_window   (37 … 39)
           → gfx_event::dispatch_gfx_event     (40, 41)
+          → socket::dispatch_socket             (61, 67…72)
           → ENOSYS (-38)
 ```
 
@@ -75,7 +76,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-Every number from `0` to `41` is listed; there are no gaps and no unlisted
+Every number from `0` to `72` is listed; there are no gaps and no unlisted
 numbers. "Failure" lists the errno values the handler can actually return.
 
 | # | Name | Args (SysV order) | Success | Failure |
@@ -122,6 +123,13 @@ numbers. "Failure" lists the errno values the handler can actually return.
 | 39 | `gfx_window_destroy` | `window: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM`, `-38` `ENOSYS` |
 | 40 | `gfx_event_read` | `buf: *mut u8, len: u64` | `16` (one record), or `0` when nothing is waiting | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 41 | `gfx_wait_event` | `buf: *mut u8, len: u64, timeout_ms: u64` | `16` (one record), or `0` on timeout | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
+| 68 | `sock_listen` | `handle: i64, backlog: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
+| 69 | `sock_accept` | `handle: i64` | fd (opaque handle) | `-1` `EINVAL`, `-13` `EPERM` |
+| 70 | `sock_send2` | `fd: i64, buf: *const u8, len: u64` | bytes sent | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 71 | `sock_recv2` | `fd: i64, buf: *mut u8, len: u64` | bytes copied, `0` on close | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 72 | `sock_close2` | `fd: i64` | `0` | `-1` `EINVAL` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,

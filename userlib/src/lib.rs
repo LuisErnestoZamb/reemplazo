@@ -41,6 +41,7 @@ pub const NR_STAT: u64 = 14;
 pub const NR_READDIR: u64 = 15;
 // Hito 5 — network service (mirrors kernel/src/userland/net.rs).
 pub const NR_DNS_RESOLVE: u64 = 16;
+// Client-mode socket operations (numbers 17-20, unchanged)
 pub const NR_SOCK_CONNECT: u64 = 17;
 pub const NR_SOCK_SEND: u64 = 18;
 pub const NR_SOCK_RECV: u64 = 19;
@@ -71,6 +72,19 @@ pub const NR_GFX_EVENT_READ: u64 = 40;
 pub const NR_GFX_WAIT_EVENT: u64 = 41;
 /// Fixed size of one ring-3 keyboard/mouse event record.
 pub const EVENT_RECORD_LEN: usize = 16;
+// Socket syscalls for server mode (ABI 67–72, renumbered to avoid spawn_path 61) — one handle per process.
+/// `sock_bind(handle, ip, port) -> 0 | EAGAIN` (67).
+pub const NR_SOCK_BIND: u64 = 67;
+/// `sock_listen(handle, backlog) -> 0` (68).
+pub const NR_SOCK_LISTEN: u64 = 68;
+/// `sock_accept(handle) -> fd` (69).
+pub const NR_SOCK_ACCEPT: u64 = 69;
+/// `sock_send2(fd, buf, len) -> bytes` (70) — server-mode send.
+pub const NR_SOCK_SEND2: u64 = 70;
+/// `sock_recv2(fd, buf, len) -> bytes | EAGAIN` (71) — server-mode recv.
+pub const NR_SOCK_RECV2: u64 = 71;
+/// `sock_close2(fd) -> 0` (72) — server-mode close.
+pub const NR_SOCK_CLOSE2: u64 = 72;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
