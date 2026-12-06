@@ -59,6 +59,7 @@ mod lane_common;
 mod lane_install;
 mod lane_smoke;
 mod lane_ssh;
+mod lane_tabshell;
 mod lane_user;
 mod log;
 mod mocks;
@@ -102,7 +103,7 @@ const TOOLS_IMAGE: &str = "reemplazo-tools";
 
 /// The user-facing subcommand list; the usage line and the dispatch `match`
 /// below must agree (pinned by `usage_lists_every_dispatch_word`).
-const USAGE: &str = "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|wmtest|stdhello-test|provisionlog|readlog|logtest>";
+const USAGE: &str = "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|tabshell|wmtest|stdhello-test|provisionlog|readlog|logtest>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -124,6 +125,7 @@ fn main() {
         "demo" => lane_user::demo_qemu(&root),
         "shelltest" => lane_user::shelltest(&root),
         "desktoptest" => desktop::desktoptest(&root),
+        "tabshell" => lane_tabshell::tabshell(&root),
         "wmtest" => wmtest::wmtest(&root),
         "stdhello-test" => stdhello_test::stdhello_test(&root),
         "iso" => iso(&root),
@@ -198,6 +200,7 @@ mod tests {
             "demo",
             "shelltest",
             "desktoptest",
+            "tabshell",
             "wmtest",
             "stdhello-test",
             "provisionlog",

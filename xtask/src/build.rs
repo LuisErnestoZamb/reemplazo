@@ -24,6 +24,7 @@ const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
     ("net", Some("user-net")),
     ("git", Some("user-git")),
     ("desktop", Some("user-desktop")),
+    ("tabshell", Some("user-tabshell")),
     ("stdhello", Some("user-stdhello")),
     ("gpui", None),
 ];
@@ -379,6 +380,39 @@ fn build_user_desktop(root: &Path) -> Option<PathBuf> {
     Some(elf)
 }
 
+/// Build the Fase-1 tab shell in its own workspace. The same strict ELF
+/// contract as the desktop applies (one writable, fully file-backed
+/// `PT_LOAD`, no `.bss`): the U1 loader maps exactly this shape, and the
+/// shell/image is reloaded by `Spawn` for every app tab.
+fn build_user_tabshell(root: &Path) -> Option<PathBuf> {
+    let elf = build_ring3(
+        root,
+        "tabshell",
+        "user-tabshell",
+        &root.join("user/tabshell/target"),
+    )?;
+    let bytes = match std::fs::read(&elf) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("xtask tabshell: cannot read {}: {e}", elf.display());
+            return None;
+        }
+    };
+    if let Err(e) = super::desktop::validate_user_elf(&bytes) {
+        eprintln!("xtask tabshell: invalid user ELF {}: {e}", elf.display());
+        return None;
+    }
+    if bytes.len() as u64 > HELLO_MODULE_CAP {
+        eprintln!(
+            "xtask tabshell: ELF is {} B, above the {HELLO_MODULE_CAP} B module cap",
+            bytes.len()
+        );
+        return None;
+    }
+    println!("xtask tabshell: built and validated {}", elf.display());
+    Some(elf)
+}
+
 /// Build the hito-6 parent/child executable in its own workspace and target
 /// directory. Reusing the desktop's strict ELF validator enforces the same
 /// seeded-static contract: exactly one writable, fully file-backed PT_LOAD
@@ -565,13 +599,27 @@ pub(crate) fn iso(root: &Path) -> bool {
 /// Dedicated ISO whose one GRUB entry is `reemplazo-desktop` and whose
 /// `hello` module is the actual standalone `user-desktop` ELF.
 pub(crate) fn iso_desktop(root: &Path) -> bool {
-    iso_inner_ex(root, false, false, false, false, true, false, false, false)
+    iso_inner_ex(
+        root, false, false, false, false, true, false, false, false, false,
+    )
 }
 
 /// Dedicated kernel-compositor ISO. Only the exact `wm` module argument opts
 /// into the WM boot path; the ordinary ISO and all of its assertions stay put.
 pub(crate) fn iso_wm(root: &Path) -> bool {
-    iso_inner_ex(root, false, false, false, false, false, false, true, false)
+    iso_inner_ex(
+        root, false, false, false, false, false, false, true, false, false,
+    )
+}
+
+/// The Fase-1 tab-shell ISO: the `user-tabshell` ELF in the loader's one
+/// `hello` slot plus the `tabshell` mode flag. The kernel's tab-shell branch
+/// needs no NIC (it precedes the network chain), so the lane asserts only
+/// `BOOT_OK … E1000_OK` and then the shell's own markers.
+pub(crate) fn iso_tabshell(root: &Path) -> bool {
+    iso_inner_ex(
+        root, false, false, false, false, false, false, false, false, true,
+    )
 }
 
 /// Hito 6: stage the actual `user-git` ELF in the loader's one `hello`
@@ -581,7 +629,9 @@ pub(crate) fn iso_wm(root: &Path) -> bool {
 /// stack without running unrelated internet proofs; the staged image is still
 /// exclusively user-git, not user-desktop.
 pub(crate) fn iso_git(root: &Path) -> bool {
-    iso_inner_ex(root, false, false, false, false, false, true, false, false)
+    iso_inner_ex(
+        root, false, false, false, false, false, true, false, false, false,
+    )
 }
 
 /// Dedicated ALLOC_P0 ISO: the real `user/stdhello` ELF in the loader's one
@@ -594,7 +644,9 @@ pub(crate) fn iso_git(root: &Path) -> bool {
 /// (`kernel/src/userland/module.rs`), exactly like `smoke-user`'s `user-net`
 /// image and the desktop's `user-desktop` image.
 pub(crate) fn iso_stdhello(root: &Path) -> bool {
-    iso_inner_ex(root, false, false, true, false, false, false, false, true)
+    iso_inner_ex(
+        root, false, false, true, false, false, false, false, true, false,
+    )
 }
 
 /// Hard cap on the `hello` module: the kernel's capture buffer is 4 MiB
@@ -683,7 +735,7 @@ pub(crate) fn iso_inner(
     shell: bool,
 ) -> bool {
     iso_inner_ex(
-        root, hwtest, user_mode, demo, shell, false, false, false, false,
+        root, hwtest, user_mode, demo, shell, false, false, false, false, false,
     )
 }
 
@@ -698,6 +750,7 @@ fn iso_inner_ex(
     git: bool,
     wm: bool,
     stdhello: bool,
+    tabshell: bool,
 ) -> bool {
     if !build_kernel(root) {
         return false;
@@ -727,6 +780,14 @@ fn iso_inner_ex(
     };
     let git_elf = if git {
         match build_user_git(root) {
+            Some(elf) => Some(elf),
+            None => return false,
+        }
+    } else {
+        None
+    };
+    let tabshell_elf = if tabshell {
+        match build_user_tabshell(root) {
             Some(elf) => Some(elf),
             None => return false,
         }
@@ -880,6 +941,39 @@ fn iso_inner_ex(
         };
         if let Err(e) = std::fs::write(&cfg_path, cfg) {
             eprintln!("xtask desktop: cannot write {}: {e}", cfg_path.display());
+            return false;
+        }
+    }
+    if let Some(elf) = tabshell_elf {
+        if let Err(e) = std::fs::copy(&elf, iso_root.join("boot/hello.elf")) {
+            eprintln!("xtask tabshell: cannot stage {}: {e}", elf.display());
+            return false;
+        }
+        if let Err(e) = std::fs::write(iso_root.join("boot/tabshell.flag"), b"tabshell") {
+            eprintln!("xtask tabshell: cannot write tabshell.flag: {e}");
+            return false;
+        }
+        let cfg_path = boot_dir.join("grub.cfg");
+        let cfg = match std::fs::read_to_string(&cfg_path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("xtask tabshell: cannot read {}: {e}", cfg_path.display());
+                return false;
+            }
+        };
+        let cfg = cfg.replacen(
+            "    boot\n",
+            "    module2 /boot/hello.elf hello\n    module2 /boot/tabshell.flag tabshell\n    boot\n",
+            1,
+        );
+        if !cfg.contains("module2 /boot/hello.elf hello")
+            || !cfg.contains("module2 /boot/tabshell.flag tabshell")
+        {
+            eprintln!("xtask tabshell: base grub.cfg has no boot insertion point");
+            return false;
+        }
+        if let Err(e) = std::fs::write(&cfg_path, cfg) {
+            eprintln!("xtask tabshell: cannot write {}: {e}", cfg_path.display());
             return false;
         }
     }

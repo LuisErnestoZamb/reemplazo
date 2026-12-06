@@ -1,0 +1,15 @@
+[package]
+name = "user-tabshell"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace root, exactly like `user/desktop` and `user/gpui`.
+# The root `Cargo.toml` excludes this directory because `xtask` dev-depends on
+# the lib target (the `tabshell` lane shares the marker and geometry constants
+# with the guest, like `gpui_font_guard` shares `user-gpui`'s font table).
+[workspace]
+
+[dependencies]
+userlib = { path = "../../userlib" }
+user-gpui = { path = "../../user/gpui" }

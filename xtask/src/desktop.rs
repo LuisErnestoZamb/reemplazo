@@ -324,12 +324,15 @@ const WINDOW_MAGENTA: u32 = 0xFF00FF;
 const WINDOW_GREEN: u32 = 0x00FF00;
 const WINDOW_BORDER_COLOR: u32 = 0x9CB2C5;
 
-struct Hmp {
+/// The lane's HMP channel. Shared with `lane_tabshell` (`pub(crate)`): both
+/// lanes drive a headless QEMU through the same monitor, and a second copy of
+/// the prompt/reply handling would be a second thing to keep in sync.
+pub(crate) struct Hmp {
     stream: TcpStream,
 }
 
 impl Hmp {
-    fn connect(root: &Path, deadline: Instant) -> std::io::Result<Self> {
+    pub(crate) fn connect(root: &Path, deadline: Instant) -> std::io::Result<Self> {
         let addr = ("127.0.0.1", monitor_port(root));
         loop {
             match TcpStream::connect(addr) {
@@ -384,14 +387,14 @@ impl Hmp {
         }
     }
 
-    fn command(&mut self, command: &str) -> std::io::Result<String> {
+    pub(crate) fn command(&mut self, command: &str) -> std::io::Result<String> {
         self.stream.write_all(command.as_bytes())?;
         self.stream.write_all(b"\n")?;
         self.stream.flush()?;
         self.read_prompt(Instant::now() + MONITOR_COMMAND_TIMEOUT)
     }
 
-    fn key(&mut self, key: &str) -> std::io::Result<()> {
+    pub(crate) fn key(&mut self, key: &str) -> std::io::Result<()> {
         self.command(&format!("sendkey {key}"))?;
         // HMP returns before the default 100 ms hold/release completes.
         // Do not overlap the next key (especially Tab + Enter), and give the
@@ -607,7 +610,7 @@ fn wait_screen(
     }
 }
 
-fn capture_window(
+pub(crate) fn capture_window(
     hmp: &mut Hmp,
     dump_host: &Path,
     dump_monitor: &str,

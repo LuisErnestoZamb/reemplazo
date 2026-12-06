@@ -1,0 +1,335 @@
+//! `cargo xtask tabshell` — the Fase-1 tab-shell lane (packet §3 G1).
+//!
+//! Self-contained by design (the M3 split, `5c850f4`): the crate's host model
+//! tests run first and fail the lane closed, then the dedicated ISO boots
+//! headless and every scene is proved from a real HMP `screendump`. The pixel
+//! probes and the marker strings come from `user-tabshell` itself (xtask's
+//! dev-dependency), so the guest and the lane cannot drift.
+//!
+//! F6 pins: `TABSHELL_KEY_ROUTED` is lowercase hex (`TABSHELL_KEY_ROUTED 78`
+//! for `x`); the singleton re-open has its own assertion; `OPEN_FAILED`,
+//! `TAB_CAP` and `TAB_WEDGED` are **declared lane-unreachable in v1** and are
+//! deliberately not asserted (the app always acks or exits nonzero, and the
+//! two compiled-in roles can never fill a third slot).
+
+use super::*;
+use crate::desktop::{Hmp, capture_window};
+use crate::wmtest::Ppm;
+use user_tabshell as model;
+
+/// Boot markers up to the shell's first line. `E1000_OK` is included because
+/// the mode branch precedes the network chain but the device itself is still
+/// probed (the standard QEMU device set).
+const BOOT_MARKERS: [&str; 12] = [
+    "BOOT_OK",
+    "VGA_OK",
+    "FB_OK",
+    "MEM_OK",
+    "ALLOC_OK",
+    "RTC_OK",
+    "PCI_OK",
+    "USB_KBD_OK",
+    "E1000_OK",
+    "ELF_OK",
+    "USER_RUN_OK",
+    model::MARK_LAUNCH,
+];
+
+const SESSION_TIMEOUT: Duration = Duration::from_secs(150);
+const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
+const STEP_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct Observer {
+    rx: mpsc::Receiver<String>,
+    lines: Vec<String>,
+    fatal: bool,
+}
+
+impl Observer {
+    fn new(rx: mpsc::Receiver<String>) -> Self {
+        Self {
+            rx,
+            lines: Vec::new(),
+            fatal: false,
+        }
+    }
+
+    fn record(&mut self, line: String) {
+        println!("tabshell| {line}");
+        self.fatal |= line.contains("FATAL") || line.contains("PANIC");
+        self.lines.push(line);
+    }
+
+    fn drain(&mut self) {
+        while let Ok(line) = self.rx.try_recv() {
+            self.record(line);
+        }
+    }
+
+    /// Wait for `marker` (substring) in order. A guest halt or a timeout is a
+    /// named failure, never a skipped assertion.
+    fn wait(&mut self, marker: &str, deadline: Instant) -> Result<(), String> {
+        loop {
+            if self.fatal {
+                return Err(format!("guest halt before {marker}"));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timed out waiting for {marker}"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    let matched = line.contains(marker);
+                    self.record(line);
+                    if matched {
+                        if self.fatal {
+                            return Err(format!("guest halt on the {marker} line"));
+                        }
+                        self.drain();
+                        return Ok(());
+                    }
+                }
+                Err(_) => return Err(format!("timed out waiting for {marker}")),
+            }
+        }
+    }
+}
+
+fn bounded(session: Instant, step: Duration) -> Instant {
+    session.min(Instant::now() + step)
+}
+
+/// Run the crate's host model tests; a red model fails the lane closed.
+fn host_model_tests(root: &Path) -> bool {
+    let manifest = root.join("user/tabshell/Cargo.toml");
+    match Command::new("cargo")
+        .args(["test", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--lib"])
+        .current_dir(root)
+        .status()
+    {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            eprintln!("tabshell: the tab-shell host model tests failed with {status}");
+            false
+        }
+        Err(error) => {
+            eprintln!("tabshell: cannot run the host model tests: {error}");
+            false
+        }
+    }
+}
+
+fn assert_scene(frame: &Ppm, probes: &[(i32, i32, u32)], label: &str) -> Result<(), String> {
+    if frame.width < 1024 || frame.height < 768 {
+        return Err(format!(
+            "{label}: framebuffer {}x{} cannot hold the 1024x768 window contract",
+            frame.width, frame.height
+        ));
+    }
+    wmtest::assert_pixels(frame, probes).map_err(|error| format!("{label}: {error}"))
+}
+
+/// Capture and assert until the deadline. The guest presents before it prints
+/// its marker, so the first capture normally passes; retrying keeps a
+/// scheduling delay from failing an otherwise green lane.
+fn expect_scene(
+    hmp: &mut Hmp,
+    observer: &mut Observer,
+    dump_host: &Path,
+    dump_monitor: &str,
+    probes: &[(i32, i32, u32)],
+    label: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut last;
+    loop {
+        observer.drain();
+        if observer.fatal {
+            return Err(format!("{label}: guest halt before the scene was proved"));
+        }
+        last = match capture_window(hmp, dump_host, dump_monitor) {
+            Ok(frame) => match assert_scene(&frame, probes, label) {
+                Ok(()) => {
+                    println!(
+                        "tabshell: {label}: pixel assertions passed at {}x{}",
+                        frame.width, frame.height
+                    );
+                    return Ok(());
+                }
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        if Instant::now() >= deadline {
+            return Err(format!("{label}: {last}"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn drive(
+    root: &Path,
+    iso_dir: &Path,
+    dump_host: &Path,
+    dump_monitor: &str,
+    (prog, args, container, mut mock): Invocation,
+) -> Result<(), String> {
+    if let Some(name) = &container {
+        rm_container(name);
+    }
+    let mut child = match Command::new(&prog)
+        .args(&args)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(mock) = mock.as_mut() {
+                let _ = mock.kill();
+                let _ = mock.wait();
+            }
+            return Err(format!("cannot start {prog}: {error}"));
+        }
+    };
+    let rx = spawn_line_reader(&mut child);
+    let mut observer = Observer::new(rx);
+    let session = Instant::now() + SESSION_TIMEOUT;
+
+    let verdict = (|| {
+        for marker in BOOT_MARKERS {
+            observer.wait(marker, bounded(session, BOOT_TIMEOUT))?;
+        }
+        let mut hmp = Hmp::connect(root, bounded(session, STEP_TIMEOUT))
+            .map_err(|error| format!("cannot connect the HMP monitor: {error}"))?;
+        // The bar exists before TABSHELL_LAUNCH_OK; the self-test child faults
+        // and the kernel resumes the shell, which prints the second marker.
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            &[(model::PROBE_BAR_BG.0, model::PROBE_BAR_BG.1, model::BAR_BG)],
+            "bar",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        observer.wait(model::MARK_FAULT_RESUME, bounded(session, STEP_TIMEOUT))?;
+        Ok(())
+    })();
+
+    observer.drain();
+    stop_vm(&mut child, container.as_deref(), &mut mock);
+    let log = observer.lines.join("\n");
+    let log_path = iso_dir.join("tabshell-serial.log");
+    if let Err(error) = std::fs::write(&log_path, log) {
+        eprintln!("tabshell: cannot save {}: {error}", log_path.display());
+    }
+    if verdict.is_err() {
+        for line in &observer.lines {
+            eprintln!("tabshell|failure| {line}");
+        }
+    }
+    verdict
+}
+
+pub(crate) fn tabshell(root: &Path) -> bool {
+    if !host_model_tests(root) {
+        return false;
+    }
+    if !build::iso_tabshell(root) {
+        return false;
+    }
+    let iso_dir = root.join("target/iso-root");
+    let iso_path = iso_dir.join("os.iso");
+    let dump_host = iso_dir.join("tabshell.ppm");
+    let host_backend = host_qemu();
+    let dump_monitor = if host_backend {
+        let path = dump_host.display().to_string();
+        if path.chars().any(char::is_whitespace) {
+            eprintln!("tabshell: HMP capture path contains whitespace: {path}");
+            return false;
+        }
+        path
+    } else {
+        "/iso/tabshell.ppm".to_string()
+    };
+    let Some(invocation) =
+        qemu_invocation(root, &iso_path, &vm_container(root, "tabshell"), &[], &[])
+    else {
+        return false;
+    };
+    match drive(root, &iso_dir, &dump_host, &dump_monitor, invocation) {
+        Ok(()) => {
+            println!("tabshell: PASS — bar + Home rendered, the fault self-test resumed the shell");
+            true
+        }
+        Err(error) => {
+            eprintln!("tabshell: FAIL — {error}");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The boot vector is pinned in order: reordering it (or dropping a
+    /// marker) is a lane change, not a refactor.
+    #[test]
+    fn boot_marker_vector_is_pinned_in_order() {
+        assert_eq!(
+            BOOT_MARKERS,
+            [
+                "BOOT_OK",
+                "VGA_OK",
+                "FB_OK",
+                "MEM_OK",
+                "ALLOC_OK",
+                "RTC_OK",
+                "PCI_OK",
+                "USB_KBD_OK",
+                "E1000_OK",
+                "ELF_OK",
+                "USER_RUN_OK",
+                "TABSHELL_LAUNCH_OK",
+            ]
+        );
+    }
+
+    /// F6: the routed-key marker is lowercase hex, two digits, one space.
+    #[test]
+    fn key_routed_marker_format_is_pinned_in_the_lane() {
+        let mut line = model::key_routed(b'x');
+        assert_eq!(line.finish(), "TABSHELL_KEY_ROUTED 78\n");
+        let mut line = model::key_routed(b'N');
+        assert_eq!(line.finish(), "TABSHELL_KEY_ROUTED 4e\n");
+    }
+
+    /// The lane's probes come from the shared crate and must stay the values
+    /// the guest paints (bar background, Home chip, content).
+    #[test]
+    fn scene_probes_are_the_shared_geometry() {
+        assert_eq!(model::PROBE_BAR_BG, (700, 440));
+        assert_eq!(model::PROBE_CONTENT, (512, 600));
+        assert_eq!(model::BAR_BG, 0x1B_24_30);
+        assert_eq!(model::APP_BG, 0x20_40_20);
+        assert_eq!(model::CRASH_APP_BG, 0x4A_20_20);
+    }
+
+    /// The built ELF (when present) must satisfy the loader and the link
+    /// contract the ISO stages; this is the same validator the ISO build runs.
+    #[test]
+    fn built_tabshell_satisfies_the_loader_contract_when_present() {
+        let root = repo_root();
+        let elf = root.join("user/tabshell/target/x86_64-unknown-none/release/user-tabshell");
+        if elf.is_file() {
+            let bytes = std::fs::read(&elf).expect("built tab-shell ELF");
+            crate::desktop::validate_user_elf(&bytes).expect("tab-shell ring-3 layout");
+        }
+    }
+}

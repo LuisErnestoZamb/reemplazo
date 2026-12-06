@@ -200,6 +200,8 @@ pub(crate) enum ModuleKind {
     Demo,
     Desktop,
     Shell,
+    /// The Fase-1 ring-3 tab shell (D-40/D-44).
+    TabShell,
     Wm,
     Production,
     /// Any other module. Its range is still reserved; nothing reads it.
@@ -218,6 +220,7 @@ impl ModuleKind {
             "demo" => Self::Demo,
             "desktop" => Self::Desktop,
             "shell" => Self::Shell,
+            "tabshell" => Self::TabShell,
             "wm" => Self::Wm,
             "production" => Self::Production,
             _ => Self::Other,

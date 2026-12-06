@@ -606,52 +606,19 @@ pub fn install_frame(pid: u32, frame: *mut c_void) -> bool {
     }
 }
 
-/// The core cooperative switch. Returns the frame pointer that
-/// `isr_common` (m-privilege) must restore:
+/// Install the ring-3 process at `next_idx` as the running context and
+/// return the interrupt frame `isr_common` must resume.
 ///
-/// 1. save `frame` into the current PCB (and demote `Running` → `Ready`);
-/// 2. pick the next `Ready` pid in RR order (skipping PID0's idle slot
-///    only if it is the sole candidate — PID0 is a normal ready context
-///    when the shell resumes);
-/// 3. install its `TSS.RSP0` + CR3;
-/// 4. return its saved frame. With no other runnable process we return
-///    the original frame, i.e. the current context simply continues.
-pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    let _guard = IrqGuard::lock();
-    let s = sched_mut();
-    let old_pid = s.current_pid;
-
-    match s.proc_mut(old_pid) {
-        Some(p) => {
-            p.saved_context = frame.cast::<c_void>();
-            if p.state == State::Running {
-                p.state = State::Ready;
-            }
-            // Save x87/XMM/MXCSR into the outgoing PCB.
-            // SAFETY: `fpu.0` is a 16-byte-aligned 512-byte buffer in the
-            // static PCB array; single core, IF=0, ring 0 (fxsave writes
-            // only that buffer and reads live FPU state).
-            unsafe { crate::idt::fxsave(p.fpu.0.as_mut_ptr()) };
-        }
-        None => return frame,
-    }
-
-    // The demoted current process is `Ready` too, so start the scan at the
-    // slot *after* it — otherwise RR would immediately re-pick itself.
-    if let Some(cur_idx) = s.queue_index(old_pid) {
-        s.head = (cur_idx + 1) % s.len;
-    }
-
-    let next_idx = s.next_ready(s.head).or_else(|| s.next_ready(0));
-    let Some(next_idx) = next_idx else {
-        // Nobody else to run: resume the current context.
-        if let Some(p) = s.proc_mut(old_pid) {
-            p.state = State::Running;
-        }
-        return frame;
-    };
-
-    let next_pid = s.queue[next_idx];
+/// This is the **whole** switch body, shared by [`schedule`] and
+/// [`on_user_fault`] so a fault resume can never drift from an ordinary
+/// switch: `TSS.RSP0` + CR3, the incoming x87/XMM/MXCSR image, the user
+/// FS/GS clear, the per-target bookkeeping and the frame snapshot taken
+/// while the `IrqGuard` still holds IF=0. Caller must hold the guard.
+///
+/// `None` means the target's saved frame is missing (an invariant break for
+/// a `Ready` process); the caller decides its own fallback.
+fn resume_context(s: &mut Scheduler, next_idx: usize) -> Option<*mut InterruptFrame> {
+    let next_pid = *s.queue.get(next_idx)?;
     s.head = if s.len == 0 {
         0
     } else {
@@ -679,14 +646,63 @@ pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     SWITCHES.fetch_add(1, Ordering::Relaxed);
     NEED_RESCHED.store(false, Ordering::Release);
 
-    // Snapshot the destination frame while the IrqGuard still holds IF=0.
+    match s.proc(next_pid) {
+        Some(p) if !p.saved_context.is_null() => Some(p.saved_context.cast::<InterruptFrame>()),
+        _ => None,
+    }
+}
+
+/// The core cooperative switch. Returns the frame pointer that
+/// `isr_common` (m-privilege) must restore:
+///
+/// 1. save `frame` into the current PCB (and demote `Running` → `Ready`);
+/// 2. pick the next `Ready` pid in RR order (skipping PID0's idle slot
+///    only if it is the sole candidate — PID0 is a normal ready context
+///    when the shell resumes);
+/// 3. install its `TSS.RSP0` + CR3 (via [`resume_context`]);
+/// 4. return its saved frame. With no other runnable process we return
+///    the original frame, i.e. the current context simply continues.
+pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    let old_pid = s.current_pid;
+
+    match s.proc_mut(old_pid) {
+        Some(p) => {
+            p.saved_context = frame.cast::<c_void>();
+            if p.state == State::Running {
+                p.state = State::Ready;
+            }
+            // Save x87/XMM/MXCSR into the outgoing PCB.
+            // SAFETY: `fpu.0` is a 16-byte-aligned 512-byte buffer in the
+            // static PCB array; single core, IF=0, ring 0 (fxsave writes
+            // only that buffer and reads live FPU state).
+            unsafe { crate::idt::fxsave(p.fpu.0.as_mut_ptr()) };
+        }
+        None => return frame,
+    }
+
+    // The demoted current process is `Ready` too, so start the scan at the
+    // slot *after* it — otherwise RR would immediately re-pick itself.
+    if let Some(cur_idx) = s.queue_index(old_pid) {
+        s.head = (cur_idx + 1) % s.len.max(1);
+    }
+
+    let next_idx = s.next_ready(s.head).or_else(|| s.next_ready(0));
+    let Some(next_idx) = next_idx else {
+        // Nobody else to run: resume the current context.
+        if let Some(p) = s.proc_mut(old_pid) {
+            p.state = State::Running;
+        }
+        return frame;
+    };
+
+    // Snapshot the destination frame while the guard still holds IF=0.
     // Re-reading `p.saved_context` after the guard drops let a PIT tick
     // overwrite it with an IRQ frame, corrupting the resumed GPRs (hito 5
-    // race: socket handle overwritten with "zo: mock" bytes).
-    match s.proc(next_pid) {
-        Some(p) if !p.saved_context.is_null() => p.saved_context.cast::<InterruptFrame>(),
-        _ => frame,
-    }
+    // race: socket handle overwritten with "zo: mock" bytes). `resume_context`
+    // does that snapshot before returning.
+    resume_context(s, next_idx).unwrap_or(frame)
 }
 
 /// First-resume frame of a freshly spawned process (used by the boot
@@ -1112,17 +1128,31 @@ pub fn prove() {
     serial_println!("SCHED_OK"); // machine-checked by `cargo xtask smoke`
 }
 
-/// A CPL3 #PF/#GP kills the offending process and returns PID0's frame.
+/// A CPL3 #PF/#GP kills the offending process.
+///
+/// **A spawned child's fault resumes its parent (the shell), never PID0.**
+/// `fault_hook` (`userland/mod.rs`) has already run `spawn::terminate(pid, 1)`
+/// before this call, so the tombstone is published, the console is released
+/// and the child is waitable with code 1; the only thing this function still
+/// owns is the resume target.
+///
+/// F1 (the packet's critic amendment): the resume scan is gated on
+/// `spawn::has_parent(pid)`. A faulting **shell** (no parent) keeps the old
+/// PID0 idle-frame last resort — the 5 s reboot in `load::idle_resume` —
+/// because resuming some unrelated `Ready` app there would leave a live UI
+/// with no shell and no diagnostics (a §4.1 orphan). A faulting spawned
+/// child resumes the next `Ready` process with the **full** switch body
+/// ([`resume_context`]: RSP0 + CR3 + the incoming FPU image + FS/GS clear),
+/// so the shell never inherits the crash child's page table or FPU state.
 ///
 /// The faulting frame is abandoned on the killed process's own kernel stack
-/// (`idt::on_user_fault` passes it in from `CURRENT_FRAME`); the returned
-/// frame is installed by `isr_common`. Frames recorded in the PCB are freed
-/// here. The staged hello ELF's page table is deliberately **not** freed: it
-/// is shared with the other PCBs of this proof, and only `LoadedProcess`
-/// (load.rs) owns the handle needed for a full address-space teardown —
-/// migrating that ownership into the PCB is hito 3 work.
+/// (`idt` passes it in from `CURRENT_FRAME`); it is never resumed and never
+/// re-entered. Frames recorded in the PCB are freed here (the loader's frames
+/// are disjoint from mmap frames). The staged heap ELF's page table is
+/// deliberately **not** freed here: `LoadedProcess` (load.rs) owns the handle,
+/// and PCB-owned address-space teardown is later work.
 pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFrame {
-    let killed = {
+    let (killed, resumed) = {
         let _guard = IrqGuard::lock();
         let s = sched_mut();
         let pid = s.current_pid;
@@ -1137,17 +1167,42 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
             p.frame_count = 0;
             p.saved_context = core::ptr::null_mut();
         }
-        // The loader frames freed above are disjoint from the mmap frames
-        // (different allocation paths) and are freed first. The helper then
-        // drains the mmap frames while the faulting process's CR3 is still
-        // loaded, invalidating every cleared mapping before the tombstone.
-        publish_exited(s, pid);
-        // Release console ownership so the next process can claim it.
-        super::console::release_pid(pid);
-        pid
+        // `fault_hook` already terminated the process (tombstone, console and
+        // waitable record); keep this branch for any direct caller and make
+        // the double termination idempotent. The loader frames above are
+        // freed by this function only, so they are never skipped.
+        if s.proc(pid)
+            .is_some_and(|p| p.is_allocated() && p.state != State::Exited)
+        {
+            // The helper drains the mmap frames while the faulting process's
+            // CR3 is still loaded, invalidating every cleared mapping before
+            // the tombstone.
+            publish_exited(s, pid);
+            // Release console ownership so the next process can claim it.
+            super::console::release_pid(pid);
+        }
+        // F1: only a spawned child hands control back to its parent. The scan
+        // starts after the dead slot and can only pick `Ready` states, so the
+        // tombstoned PCB is never resumed.
+        let resumed = if super::spawn::has_parent(pid) {
+            let start = s
+                .queue_index(pid)
+                .map_or(0, |index| (index + 1) % s.len.max(1));
+            let next_idx = s.next_ready(start).or_else(|| s.next_ready(0));
+            next_idx.and_then(|index| resume_context(s, index))
+        } else {
+            None
+        };
+        (pid, resumed)
     };
     let _ = frame; // stays on the dead task's stack; never resumed
     serial_println!("sched: killed pid {killed} ({kind})");
+    serial_println!("USER_FAULT_OK"); // the PID0 fallback and every resumed
+    // child fault print this: `smoke-user`'s final marker is the *no-parent*
+    // proof child, which takes the PID0 path below and stays byte-identical.
+    if let Some(next) = resumed {
+        return next;
+    }
     let _guard = IrqGuard::lock();
     let s = sched_mut();
     s.current_pid = 0;
@@ -1159,7 +1214,6 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
     if idle.is_null() {
         fatal("user fault: no idle frame saved");
     }
-    serial_println!("USER_FAULT_OK"); // killed pid {killed} by {kind}
     idle.cast::<InterruptFrame>()
 }
 

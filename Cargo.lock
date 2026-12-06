@@ -1553,6 +1553,14 @@ name = "user-hello"
 version = "0.1.0"
 
 [[package]]
+name = "user-tabshell"
+version = "0.1.0"
+dependencies = [
+ "user-gpui",
+ "userlib",
+]
+
+[[package]]
 name = "userlib"
 version = "0.1.0"
 
@@ -1612,6 +1620,7 @@ dependencies = [
  "gptwire",
  "ssh-wire",
  "user-gpui",
+ "user-tabshell",
 ]
 
 [[package]]

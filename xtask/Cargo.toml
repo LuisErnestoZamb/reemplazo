@@ -36,6 +36,12 @@ gptwire = { path = "../gptwire" }
 git-pktline = { path = "../git-pktline" }
 git-pack = { path = "../git-pack" }
 git-store = { path = "../git-store" }
+# The `tabshell` lane shares the guest's marker strings, key codes and pixel
+# probes through the crate's library target instead of duplicating them (the
+# `gpui_font_guard` precedent, but a **runtime** dependency: the lane's marker
+# and probe vectors are built from these constants, not only compared in a
+# test). Root `Cargo.toml` excludes the crate's nested workspace root (F3).
+user-tabshell = { path = "../user/tabshell" }
 
 [dev-dependencies]
 # G1's font guard compares the embedded 1024 bytes directly against both

@@ -133,6 +133,12 @@ fn shell_mode(info: &BootInfo) -> bool {
     info.modules.contains(ModuleKind::Shell)
 }
 
+/// True when GRUB passed a `tabshell` module: enter the Fase-1 ring-3 tab
+/// shell directly. No NIC is required — the shell makes no network call.
+fn tabshell_mode(info: &BootInfo) -> bool {
+    info.modules.contains(ModuleKind::TabShell)
+}
+
 /// True when GRUB passed a `wm` module: run the kernel-owned pixel/window
 /// proof before any internet-dependent proofs. The module's bytes are unused;
 /// its exact command line is the opt-in flag, like `desktop` and `shell`.
@@ -203,6 +209,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     let demo = demo_mode(&boot);
     let desktop = desktop_mode(&boot);
     let shell = shell_mode(&boot);
+    let tabshell = tabshell_mode(&boot);
     let wm = wm_mode(&boot);
     let production = production_mode(&boot);
     // U1: capture the userland ELF module before the frame
@@ -566,6 +573,21 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // ring 3. With the required module present this never returns here.
         crate::userland::boot_proof();
         serial_println!("FATAL: desktop: user-desktop module missing");
+        halt();
+    }
+
+    if tabshell {
+        // Fase-1 tab shell (D-40/D-44): a ring-3 process owns the console and
+        // the compositor, draws the tab bar and the Home tab, and hosts the
+        // app tabs it spawns itself. **No NIC is required** — the shell makes
+        // no network call, so this branch precedes the whole network chain
+        // and only depends on the paths already proved by BOOT_OK..E1000_OK.
+        serial_println!("hw: tabshell mode — entering ring-3 tab shell");
+        keyboard::init();
+        // The framebuffer mirror and the compositor are installed here, and
+        // console ownership transfers to the spawned shell (load.rs).
+        crate::userland::boot_proof();
+        serial_println!("FATAL: tabshell: tab-shell module missing");
         halt();
     }
 
