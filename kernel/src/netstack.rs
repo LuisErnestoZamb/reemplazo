@@ -503,8 +503,17 @@ pub struct Stack {
     /// the deadline. `wait_lease` never runs in this mode.
     lazy_dhcp_active: bool,
     /// Wall-clock deadline (ms) of the lazy attempt; past it the attempt
-    /// stops **silently** — the static address already works.
+    /// stops and prints `TABSHELL_DHCP_TIMEOUT` once — the static address
+    /// keeps working.
     lazy_dhcp_deadline: u64,
+    /// The lazy attempt's outcome for the fixed status bar (D-54):
+    /// `mmpolicy::DHCP_PENDING` until a lease or the deadline, then
+    /// `DHCP_OK` or `DHCP_TIMEOUT`. Read and written only with interrupts
+    /// masked on the single core (the pump paths), never concurrently.
+    lazy_dhcp_state: u8,
+    /// The leased address; meaningful only when `lazy_dhcp_state` is
+    /// `DHCP_OK`.
+    lazy_dhcp_address: Ipv4Address,
     /// The applied lease, for `netinfo`.
     pub lease: Option<LeaseInfo>,
 }
@@ -675,6 +684,8 @@ impl Stack {
             dhcp_handle: None,
             lazy_dhcp_active: false,
             lazy_dhcp_deadline: 0,
+            lazy_dhcp_state: mmpolicy::DHCP_PENDING,
+            lazy_dhcp_address: Ipv4Address::UNSPECIFIED,
             lease: None,
         }
     }
@@ -794,6 +805,8 @@ impl Stack {
         let handle = self.sockets.add(dhcpv4::Socket::new());
         self.dhcp_handle = Some(handle);
         self.lazy_dhcp_active = true;
+        self.lazy_dhcp_state = mmpolicy::DHCP_PENDING;
+        self.lazy_dhcp_address = Ipv4Address::UNSPECIFIED;
         self.lazy_dhcp_deadline = clock::now_ms().saturating_add(OP_DEADLINE_MS);
     }
 
@@ -852,6 +865,8 @@ impl Stack {
                 dns_count,
             });
             self.lazy_dhcp_active = false;
+            self.lazy_dhcp_state = mmpolicy::DHCP_OK;
+            self.lazy_dhcp_address = address.address();
             serial_println!("TABSHELL_DHCP_OK {}", address.address());
             return;
         }
@@ -860,6 +875,7 @@ impl Stack {
             // real machine this is the only evidence that DHCP gave up (the
             // static address keeps working, so the shell survives).
             self.lazy_dhcp_active = false;
+            self.lazy_dhcp_state = mmpolicy::DHCP_TIMEOUT;
             self.dhcp_handle = None;
             // Free the socket so `Stack::poll` stops dispatching (and
             // retransmitting) it. The handle was just polled above, so it
@@ -867,6 +883,13 @@ impl Stack {
             self.sockets.remove(handle);
             serial_println!("TABSHELL_DHCP_TIMEOUT");
         }
+    }
+
+    /// The lazy DHCP outcome for the fixed status bar (D-54): the state code
+    /// (`mmpolicy::DHCP_PENDING`/`DHCP_OK`/`DHCP_TIMEOUT`) and the leased
+    /// address (unspecified unless the state is `DHCP_OK`).
+    pub fn lazy_dhcp_status(&self) -> (u8, [u8; 4]) {
+        (self.lazy_dhcp_state, self.lazy_dhcp_address.octets())
     }
 
     /// Append a lease **without** clearing the address list — the static LAN

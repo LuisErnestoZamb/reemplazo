@@ -63,6 +63,7 @@ mod sky2;
 mod smbus;
 mod ssh;
 mod sshd;
+mod status_bar;
 mod tls;
 mod usb;
 mod userland;

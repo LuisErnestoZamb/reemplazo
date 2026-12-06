@@ -81,7 +81,8 @@ pub(crate) fn arm(stack: &mut Stack, cfg: ServerConfig) {
     );
     // QEMU's `hostfwd` targets slirp's guest address; harmless on a real LAN.
     stack.add_ipv4(net::SLIRP_GUEST_IP, 24);
-    if crate::sshd::listen(stack) {
+    let sshd_up = crate::sshd::listen(stack);
+    if sshd_up {
         serial_println!(
             "hw: tabshell: sshd listening on :{}",
             crate::sshd::LISTEN_PORT
@@ -107,6 +108,10 @@ pub(crate) fn arm(stack: &mut Stack, cfg: ServerConfig) {
     // DISCOVER leaves on the first pump tick, from the shell's park path —
     // the first real sky2 frames this machine sends.
     stack.enable_lazy_dhcp();
+    // D-54: the fixed status bar takes the console's last row out of the
+    // scrolling region and reports the fields the timer path keeps fresh.
+    crate::status_bar::note_sshd(sshd_up);
+    crate::status_bar::enable();
     STACK_PTR.store(stack as *mut Stack as u64, Ordering::Relaxed);
     // SAFETY: single-use static; `arm` runs once on the boot core before any
     // `tick` can see `ARMED` (stored last) and before ring 3 starts.
@@ -185,6 +190,9 @@ pub fn tick_timer() {
     // both call sites, no reference escapes this call.
     let stack = unsafe { &mut *(ptr) };
     network_step(stack);
+    // D-54 amendment: the bar's draw lives on the timer path, right after the
+    // step that refreshed the DHCP state. A parked shell still reports.
+    crate::status_bar::tick(stack);
     let steps = TIMER_STEPS.fetch_add(1, Ordering::Relaxed) + 1;
     if steps == TIMER_MARKER_AT && !TIMER_MARKER.swap(true, Ordering::Relaxed) {
         // One line, once, from the interrupt context: the lane's proof that

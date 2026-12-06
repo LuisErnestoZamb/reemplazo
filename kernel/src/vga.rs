@@ -21,6 +21,9 @@ use core::fmt;
 const CELL: usize = 2;
 /// Default attribute: light grey on black (VGA color byte).
 const ATTR: u8 = 0x07;
+/// Attribute of the fixed status bar: black on light grey, so the one fixed
+/// row reads as a bar in the operator's photograph (D-54).
+const BAR_ATTR: u8 = 0x70;
 
 /// Cursor state over one text buffer.
 struct TextConsole {
@@ -34,6 +37,9 @@ struct TextConsole {
     /// color codes) are swallowed — the text buffer shows glyphs, not
     /// escapes.
     esc: u8,
+    /// Rows at the bottom owned by the fixed status bar (0 or 1). Reserved
+    /// rows never scroll and are only written by [`status_row`] (D-54).
+    reserved_rows: usize,
 }
 
 /// Escape states for [`TextConsole::esc`].
@@ -74,11 +80,16 @@ impl TextConsole {
         self.scroll();
     }
 
-    /// Keep the cursor on screen: when it passes the last cell, move
-    /// every line up one row (overlapping copy = memmove) and clear
-    /// the new last line.
+    /// Keep the cursor on screen: when it passes the last cell of the
+    /// scrolling region, move every line up one row (overlapping copy =
+    /// memmove) and clear the new last line. Rows reserved by the fixed
+    /// status bar are outside the region: they never move and never clear.
     fn scroll(&mut self) {
-        let cells = self.cols * self.rows;
+        let scroll_rows = self.rows.saturating_sub(self.reserved_rows);
+        if scroll_rows == 0 {
+            return;
+        }
+        let cells = self.cols * scroll_rows;
         if self.cursor < cells {
             return;
         }
@@ -87,13 +98,13 @@ impl TextConsole {
         // (cursor - cols ≥ 0 because cursor ≥ cols once it scrolls);
         // `core::ptr::copy` handles the overlap.
         unsafe {
-            core::ptr::copy(self.base.add(line), self.base, (self.rows - 1) * line);
+            core::ptr::copy(self.base.add(line), self.base, (scroll_rows - 1) * line);
         }
         // Clear the new last line with proper (space, ATTR) cells. A raw
         // write_bytes would leave 0x20 in the *attribute* bytes — a green
         // background, which the framebuffer mirror makes visible (and
         // which was wrong in text mode too).
-        let last = (self.rows - 1) * line;
+        let last = (scroll_rows - 1) * line;
         for cell in 0..self.cols {
             // SAFETY: `last + cell*CELL + 1` stays inside the buffer
             // (cell < cols, last = (rows-1)*cols*CELL).
@@ -102,7 +113,7 @@ impl TextConsole {
                 core::ptr::write_volatile(self.base.add(last + cell * CELL + 1), ATTR);
             }
         }
-        self.cursor = (self.rows - 1) * self.cols;
+        self.cursor = (scroll_rows - 1) * self.cols;
         // M1: the whole buffer moved — coalesce the mirror's repair
         // (time-throttled in `mirror`, forced from the idle loop).
         crate::fb::note_scroll();
@@ -191,6 +202,7 @@ pub fn init(addr: usize, cols: usize, rows: usize, pitch: usize) {
             rows,
             cursor: 0,
             esc: 0,
+            reserved_rows: 0,
         });
     }
 }
@@ -264,6 +276,84 @@ pub fn dims() -> Option<(usize, usize)> {
     unsafe { &*core::ptr::addr_of!(CONSOLE) }
         .as_ref()
         .map(|console| (console.cols, console.rows))
+}
+
+/// Reserve the console's bottom text row for the fixed status bar (D-54).
+///
+/// The scrolling region shrinks by one row, so ordinary prints can never
+/// move or clear the bar; [`status_row`] is its only writer. Idempotent and
+/// fail-soft (no console, or a one-row console, keeps the full screen).
+/// Called once when the bar is enabled (the tab-shell services arm), before
+/// ring 3; every other boot keeps the full 25-row screen unchanged.
+pub fn reserve_last_row() {
+    // SAFETY: CONSOLE is single-writer (init/sync/disable at boot, this at
+    // arm time before ring 3 starts) and the loop below stays inside the
+    // buffer `init` validated.
+    let console = unsafe { &mut *core::ptr::addr_of_mut!(CONSOLE) };
+    let Some(console) = console else {
+        return;
+    };
+    if console.rows < 2 {
+        return;
+    }
+    console.reserved_rows = 1;
+    // A cursor that was already inside the newly reserved row would write one
+    // cell into the bar before the next scroll pulled it back: clamp it into
+    // the scrolling region first (fail-soft, never a panic).
+    let limit = (console.rows - 1) * console.cols;
+    if console.cursor >= limit {
+        console.cursor = limit.saturating_sub(console.cols);
+    }
+    let row = console.rows - 1;
+    for col in 0..console.cols {
+        let Some(offset) = cell_offset(console.cols, console.rows, col, row) else {
+            return;
+        };
+        // SAFETY: cell_offset proved the cell is inside the buffer.
+        unsafe {
+            core::ptr::write_volatile(console.base.add(offset), b' ');
+            core::ptr::write_volatile(console.base.add(offset + 1), ATTR);
+        }
+        crate::fb::cell(col, row, b' ', ATTR);
+    }
+}
+
+/// Overwrite the reserved bottom row **in place** with `text`, padded with
+/// spaces to the full row width (D-54's fixed status bar).
+///
+/// Never moves the console cursor and never scrolls: the row is outside the
+/// scrolling region ([`reserve_last_row`]), so a redraw only replaces cells.
+/// Non-printable bytes are shown as `?`; without a reserved row this is a
+/// no-op (normal boots never pay for it).
+pub fn status_row(text: &str) {
+    // SAFETY: CONSOLE is single-writer; this runs on the single core with
+    // interrupts masked (the IRQ0 timer path) or in early boot, and the
+    // loop stays inside the buffer `init` validated.
+    let console = unsafe { &mut *core::ptr::addr_of_mut!(CONSOLE) };
+    let Some(console) = console else {
+        return;
+    };
+    if console.reserved_rows == 0 {
+        return;
+    }
+    let row = console.rows - 1;
+    let bytes = text.as_bytes();
+    for col in 0..console.cols {
+        let glyph = match bytes.get(col) {
+            Some(&byte) if (0x20..=0x7E).contains(&byte) => byte,
+            Some(_) => b'?',
+            None => b' ',
+        };
+        let Some(offset) = cell_offset(console.cols, console.rows, col, row) else {
+            return;
+        };
+        // SAFETY: cell_offset proved the cell is inside the buffer.
+        unsafe {
+            core::ptr::write_volatile(console.base.add(offset), glyph);
+            core::ptr::write_volatile(console.base.add(offset + 1), BAR_ATTR);
+        }
+        crate::fb::cell(col, row, glyph, BAR_ATTR);
+    }
 }
 
 /// Write one raw text cell (glyph byte + attribute byte) at `(x, y)`,

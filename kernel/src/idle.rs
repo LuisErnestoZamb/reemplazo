@@ -69,10 +69,32 @@ pub(crate) fn on_pit_tick() {
     }
 }
 
+/// Sample the idle window now: `(percent, tx, rx, err)`.
+///
+/// Consumes the since-last-report counters, so exactly ONE reporter may call
+/// it per window: the fixed status bar when it is enabled, the scrolling
+/// line otherwise (D-54).
+pub(crate) fn window() -> (u8, u64, u64, u64) {
+    let ticks = crate::pit::ticks();
+    let parked_ticks = PARKED_TICKS.load(Ordering::Relaxed);
+    let previous_ticks = LAST_TICKS.swap(ticks, Ordering::Relaxed);
+    let previous_parked = LAST_PARKED_TICKS.swap(parked_ticks, Ordering::Relaxed);
+    let percent = mmpolicy::idle_window(previous_parked, parked_ticks, previous_ticks, ticks);
+    let (tx, rx, err) = crate::netstack::frame_counters();
+    (percent, tx, rx, err)
+}
+
 /// Print the periodic `idle: NN% net: tx=.. rx=.. err=..` line when the window
 /// elapsed. Safe to call on every poll pass: the fast path is one atomic load
 /// and one clock read.
+///
+/// D-54: when the fixed status bar is live it owns the report (the timer
+/// path draws it), so this scrolling line stands down instead of consuming
+/// the same window.
 pub(crate) fn report_due_now() {
+    if crate::status_bar::enabled() {
+        return;
+    }
     let now = crate::clock::now_ms();
     let last = LAST_REPORT_MS.load(Ordering::Relaxed);
     if !mmpolicy::report_due(last, now, mmpolicy::IDLE_REPORT_PERIOD_MS) {
@@ -82,12 +104,7 @@ pub(crate) fn report_due_now() {
         return;
     }
     LAST_REPORT_MS.store(now, Ordering::Relaxed);
-    let ticks = crate::pit::ticks();
-    let parked_ticks = PARKED_TICKS.load(Ordering::Relaxed);
-    let previous_ticks = LAST_TICKS.swap(ticks, Ordering::Relaxed);
-    let previous_parked = LAST_PARKED_TICKS.swap(parked_ticks, Ordering::Relaxed);
-    let percent = mmpolicy::idle_window(previous_parked, parked_ticks, previous_ticks, ticks);
-    let (tx, rx, err) = crate::netstack::frame_counters();
+    let (percent, tx, rx, err) = window();
     // ONE line: the ring's 50-row band must keep the boot markers visible on a
     // photograph. 12 lines/minute leaves ~4 minutes of history on the panel.
     serial_println!("idle: {percent}% net: tx={tx} rx={rx} err={err}");
