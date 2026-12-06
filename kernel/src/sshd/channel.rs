@@ -358,12 +358,22 @@ fn run_command(
     }
     if rest == b"usbdebug" {
         // Why the USB keyboard did not enumerate (controllers tried,
-        // availability, the exact bring-up failure).
+        // availability, the exact bring-up failure). Packet 47 §3 adds the
+        // trackpad claim counters and the live cursor: the operator's remote
+        // session can tell "not claimed" from "claimed but no motion" from
+        // "motion landed in the compositor", and compare the cursor against
+        // the screenshot mechanically.
         let (count, avail, err) = crate::usb::debug_info();
         let (sc, outcome) = crate::usb::port_debug();
         let (vid, pid, iface, ep, bint) = crate::usb::keyboard_identity();
+        let (tp_claimed, tp_init, tp_reports, tp_events, tp_last_len) =
+            crate::usb::trackpad_debug();
+        let cursor = match crate::gfx::with_compositor(|compositor| compositor.cursor()) {
+            Some((x, y)) => alloc::format!("{x},{y}"),
+            None => alloc::string::String::from("none"),
+        };
         let text = alloc::format!(
-            "usb: controllers={count} available={avail} last_error={err:?} kbd={vid:04x}:{pid:04x} iface={iface} ep={ep:#04x} bInterval={bint} ports={sc:04x?} outcome={outcome:?}\n"
+            "usb: controllers={count} available={avail} last_error={err:?} kbd={vid:04x}:{pid:04x} iface={iface} ep={ep:#04x} bInterval={bint} ports={sc:04x?} outcome={outcome:?} tp_claimed={tp_claimed} tp_init={tp_init} tp_reports={tp_reports} tp_events={tp_events} tp_last_len={tp_last_len} cursor={cursor}\n"
         );
         let len = text.len().min(out.len());
         out[..len].copy_from_slice(text.as_bytes());

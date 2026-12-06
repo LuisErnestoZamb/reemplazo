@@ -772,6 +772,60 @@ mod appletouch_pins {
         }
     }
 
+    /// §8 F1 / F3(b): the downstream-write primitive is reachable **only**
+    /// from the bring-up init, which runs before any interrupt TD exists on
+    /// the pointer pipe (ARENA_DATA is shared with in-flight TD DMA, so a
+    /// control write during runtime polling could clobber a live report).
+    /// §3 also requires the claim and the cursor to be remotely observable:
+    /// `usbdebug` reports the trackpad counters and the compositor's cursor,
+    /// so "not claimed" is distinguishable from "parser produced no motion".
+    #[test]
+    fn the_write_primitive_is_bring_up_only_and_the_claim_is_observable() {
+        let usb = code("kernel/src/usb.rs");
+        assert_eq!(
+            usb.matches("self.control_write(").count(),
+            1,
+            "exactly one call site: the geyser init"
+        );
+        assert_eq!(
+            usb.matches("pipe.geyser_init()").count(),
+            1,
+            "exactly one init call site: the composite claim"
+        );
+        let bring_up = block_after(&usb, "fn bring_up(", "usb.rs");
+        assert!(
+            bring_up.contains("claim_trackpad("),
+            "the claim (and its init) runs inside bring_up"
+        );
+        let pump = block_after(&usb, "fn pump(", "usb.rs");
+        assert!(
+            !pump.contains("control_write") && !pump.contains("geyser_init"),
+            "the runtime poll must never issue a control write or re-init"
+        );
+        assert!(
+            usb.contains("TRACKPAD_STATS.reports = TRACKPAD_STATS.reports.saturating_add(1)"),
+            "completed trackpad transfers must be counted for usbdebug"
+        );
+        assert!(
+            usb.contains("TRACKPAD_STATS.events = TRACKPAD_STATS.events.saturating_add(1)"),
+            "emitted pointer events must be counted for usbdebug"
+        );
+        assert!(
+            usb.contains("crate::logdisk::log(0xF7, b"),
+            "the claim marker must land in the persistent log too"
+        );
+
+        let channel = code("kernel/src/sshd/channel.rs");
+        assert!(
+            channel.contains("crate::usb::trackpad_debug()"),
+            "usbdebug must expose the claim counters remotely"
+        );
+        assert!(
+            channel.contains("compositor.cursor()"),
+            "usbdebug must expose the live cursor so a PPM diff is mechanical"
+        );
+    }
+
     /// Critic F2: the parser evaluates each axis with Linux's own shape —
     /// `(0, ATP_XSENSORS)` and `(ATP_XSENSORS, ATP_YSENSORS)`, the array
     /// maxima 26/16 (`appletouch.c:714-717`) — not the live 20/10. The

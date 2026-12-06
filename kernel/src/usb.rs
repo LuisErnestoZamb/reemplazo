@@ -1068,6 +1068,8 @@ fn claim_trackpad(
         serial_println!("usb: trackpad skipped (no free HID pipe; keyboard first)");
         return None;
     };
+    // SAFETY: boot-path record, single core.
+    unsafe { TRACKPAD_STATS.claimed = true };
     let mut pipe = pipes[slot].take()?;
     pipe.addr = addr;
     pipe.maxpkt0 = maxpkt0;
@@ -1082,7 +1084,13 @@ fn claim_trackpad(
                 trackpad.interface_number,
                 trackpad.endpoint.address
             );
+            // The marker also lands in the persistent log so the operator's
+            // remote session can read it without a serial console (packet 47
+            // §3: the claim must be observable remotely).
+            crate::logdisk::log(0xF7, b"USB_TRACKPAD_OK");
             serial_println!("USB_TRACKPAD_OK"); // additive; absent in QEMU
+            // SAFETY: boot-path record, single core.
+            unsafe { TRACKPAD_STATS.init_ok = true };
             Some(pipe)
         }
         Err(why) => {
@@ -1905,6 +1913,13 @@ impl UsbKbd {
                 // whether or not the length is usable (USB 2.0 §8.6).
                 self.int_toggle = !self.int_toggle;
                 self.last_report_len = got;
+                // Counted before the length check: a mismatched stream is
+                // visible to `usbdebug` instead of looking like "no claim".
+                // SAFETY: polled single-core record (no IRQ touches USB).
+                unsafe {
+                    TRACKPAD_STATS.reports = TRACKPAD_STATS.reports.saturating_add(1);
+                    TRACKPAD_STATS.last_report_len = got as u16;
+                }
                 if got != usbwire::geyser::DATALEN {
                     // Dropped, never parsed; deliberately NOT written to the
                     // persistent log (the pad streams at ~200 Hz and this
@@ -2112,16 +2127,20 @@ impl UsbKbd {
             // relative deltas and feeds the same shared queue. No runtime
             // clamp — the parser's own bounds are the bound.
             Report::Trackpad(raw) => match self.geyser.report(&raw) {
-                Ok(Some(event)) => self.inject_pointer(MouseEvent {
-                    dx: event.dx,
-                    dy: event.dy,
-                    buttons: if event.left {
-                        MouseButtons::from_bits(MouseButtons::LEFT)
-                    } else {
-                        MouseButtons::empty()
-                    },
-                    overflow: false,
-                }),
+                Ok(Some(event)) => {
+                    // SAFETY: polled single-core counter, read by `usbdebug`.
+                    unsafe { TRACKPAD_STATS.events = TRACKPAD_STATS.events.saturating_add(1) };
+                    self.inject_pointer(MouseEvent {
+                        dx: event.dx,
+                        dy: event.dy,
+                        buttons: if event.left {
+                            MouseButtons::from_bits(MouseButtons::LEFT)
+                        } else {
+                            MouseButtons::empty()
+                        },
+                        overflow: false,
+                    })
+                }
                 // A base update, a still finger, or no button change: the
                 // report was consumed, nothing to inject.
                 Ok(None) => Ok(()),
@@ -2156,6 +2175,43 @@ fn setup(bm: u8, request: u8, value: u16, index: u16, length: u16) -> [u8; 8] {
         length as u8,
         (length >> 8) as u8,
     ]
+}
+
+/// Runtime counters for the trackpad claim, read by the remote `usbdebug`
+/// command. The hardware gate (packet 47 §3) must be able to tell "the
+/// composite was never claimed" from "claimed, but the parser produced no
+/// motion" without a serial console.
+#[derive(Clone, Copy)]
+struct TrackpadStats {
+    claimed: bool,
+    init_ok: bool,
+    reports: u32,
+    events: u32,
+    last_report_len: u16,
+}
+
+static mut TRACKPAD_STATS: TrackpadStats = TrackpadStats {
+    claimed: false,
+    init_ok: false,
+    reports: 0,
+    events: 0,
+    last_report_len: 0,
+};
+
+/// `(claimed, init_ok, reports, events, last_report_len)` for `usbdebug`.
+pub fn trackpad_debug() -> (bool, bool, u32, u32, u16) {
+    // SAFETY: written once at claim time and from the polled pump only
+    // (single core, no IRQ handler touches USB — USBINTR stays 0).
+    unsafe {
+        let stats = TRACKPAD_STATS;
+        (
+            stats.claimed,
+            stats.init_ok,
+            stats.reports,
+            stats.events,
+            stats.last_report_len,
+        )
+    }
 }
 
 /// Last enumeration failure (hardware bring-up diagnostics): the
