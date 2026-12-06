@@ -67,7 +67,7 @@ fn record(code: u8, text: &str) {
 /// USB or the ATA channel). Recorded so a future machine's bring-up
 /// knows which ones were never enumerated, not merely undriven.
 const PLATFORM_NOTES: &[&str] = &[
-    "platform: applesmc + coretemp (fan/temp) not read",
+    "platform: applesmc fan + coretemp DTS (thermal telemetry read)",
     "platform: HDA audio needs a driver",
     "platform: AR5418 a/bgn wifi needs a driver",
     "platform: SuperDrive ATAPI boots ISOs (no driver)",

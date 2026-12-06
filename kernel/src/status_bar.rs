@@ -11,13 +11,15 @@
 //!
 //! The line is
 //!
-//! `idle: NN%  net: tx=T rx=R err=E  dhcp: pending|OK <ip>|TIMEOUT  sshd: up`
+//! `idle: NN%  net: tx=T rx=R err=E  dhcp: pending|OK|TIMEOUT  sshd: up  temp: NC fan: Nrpm`
 //!
 //! `idle:` is the parked-tick window (`idle::window`), `net:` the driver frame
 //! counters, `dhcp:` the lazy attempt's outcome (`netstack`), `sshd:` whether
-//! the listener was armed. The same text goes to the UART (the lane's
-//! channel): `vga::status_row` writes the screen only, so the serial copy is
-//! explicit and never passes through the scrolling console.
+//! the listener was armed, and `temp:`/`fan:` the thermal telemetry
+//! (`thermal::sample`; `--` when the DTS or the Apple SMC did not answer).
+//! The same text goes to the UART (the lane's channel): `vga::status_row`
+//! writes the screen only, so the serial copy is explicit and never passes
+//! through the scrolling console.
 //!
 //! Cadence: one redraw per `mmpolicy::STATUS_BAR_PERIOD_TICKS` (5 s, the idle
 //! window), plus an immediate redraw when the DHCP/sshd state changes so the
@@ -81,21 +83,23 @@ pub fn tick(stack: &Stack) {
     }
     LAST_DRAW_TICK.store(now, Ordering::Relaxed);
     LAST_STATE.store(state, Ordering::Relaxed);
-    draw(dhcp_state, dhcp_address, sshd_up);
+    draw(dhcp_state, sshd_up);
 }
 
 /// Compose the line, paint the reserved row in place, and mirror the same
 /// text to the UART.
-fn draw(dhcp_state: u8, dhcp_address: [u8; 4], sshd_up: bool) {
+fn draw(dhcp_state: u8, sshd_up: bool) {
     let (idle_percent, tx, rx, err) = crate::idle::window();
+    let thermal = crate::thermal::sample();
     let snapshot = mmpolicy::StatusBar {
         idle_percent,
         tx,
         rx,
         err,
         dhcp: dhcp_state,
-        dhcp_address,
         sshd_up,
+        temp_c: thermal.temp_c,
+        fan_rpm: thermal.fan_rpm,
     };
     let mut out = [0u8; 80];
     let len = snapshot.render(&mut out);

@@ -104,41 +104,40 @@ fn wrmsr(msr: u32, value: u64) {
 }
 
 /// Disable the feature after a fault: one log line, no retry.
-fn disable() {
+fn disable(reason: &str) {
     ENABLED.store(false, Ordering::Relaxed);
     PARKED_LOW.store(false, Ordering::Relaxed);
     if !FAULT_LOGGED.swap(true, Ordering::Relaxed) {
-        serial_println!("pstate: MSR access faulted (#GP) - P-state drop disabled");
+        serial_println!("pstate: {reason} - P-state drop disabled");
     }
 }
 
 /// Read an MSR inside the guarded window (shared with the thermal slice).
+/// `None` when the CPU faulted: the caller decides what that means for its
+/// own feature -- the #GP fixup is shared, the policy is not.
+///
+/// The guard flags are saved and restored, not just set and cleared: a
+/// thermal sample runs from the IRQ0 handler, which may fire between the
+/// guarded `wrmsr` of a park and its bookkeeping. Without the restore, that
+/// nested access would clear the outer window's state and a fault in the
+/// nested read would be blamed on the outer write.
 pub(crate) fn read_msr(msr: u32) -> Option<u64> {
-    PROBING.store(true, Ordering::Relaxed);
-    FAULTED.store(false, Ordering::Relaxed);
+    let outer_probing = PROBING.swap(true, Ordering::Relaxed);
+    let outer_faulted = FAULTED.swap(false, Ordering::Relaxed);
     let value = rdmsr(msr);
-    PROBING.store(false, Ordering::Relaxed);
-    if FAULTED.load(Ordering::Relaxed) {
-        disable();
-        None
-    } else {
-        Some(value)
-    }
+    let faulted = FAULTED.swap(outer_faulted, Ordering::Relaxed);
+    PROBING.store(outer_probing, Ordering::Relaxed);
+    if faulted { None } else { Some(value) }
 }
 
-/// Write an MSR inside the guarded window. False (and the feature disabled)
-/// when the CPU faulted.
+/// Write an MSR inside the guarded window. False when the CPU faulted.
 pub(crate) fn write_msr(msr: u32, value: u64) -> bool {
-    PROBING.store(true, Ordering::Relaxed);
-    FAULTED.store(false, Ordering::Relaxed);
+    let outer_probing = PROBING.swap(true, Ordering::Relaxed);
+    let outer_faulted = FAULTED.swap(false, Ordering::Relaxed);
     wrmsr(msr, value);
-    PROBING.store(false, Ordering::Relaxed);
-    if FAULTED.load(Ordering::Relaxed) {
-        disable();
-        false
-    } else {
-        true
-    }
+    let faulted = FAULTED.swap(outer_faulted, Ordering::Relaxed);
+    PROBING.store(outer_probing, Ordering::Relaxed);
+    !faulted
 }
 
 /// Resume a #GP raised inside a guarded MSR access. Called by
@@ -172,9 +171,11 @@ pub(crate) fn init() {
         return;
     }
     let Some(perf_ctl) = read_msr(IA32_PERF_CTL) else {
-        return; // `disable` already logged the fault
+        disable("IA32_PERF_CTL unavailable (#GP)");
+        return;
     };
     let Some(misc) = read_msr(IA32_MISC_ENABLE) else {
+        disable("IA32_MISC_ENABLE unavailable (#GP)");
         return;
     };
     if misc & EIST_ENABLE == 0 {
@@ -203,6 +204,7 @@ pub(crate) fn park() {
     let low = mmpolicy::perf_ctl_low(BOOT_PERF_CTL.load(Ordering::Relaxed), LOW_FID);
     if !write_msr(IA32_PERF_CTL, low) {
         PARKED_LOW.store(false, Ordering::Relaxed);
+        disable("the park write faulted (#GP)");
     }
 }
 
@@ -214,5 +216,7 @@ pub(crate) fn restore() {
         return;
     }
     let boot = BOOT_PERF_CTL.load(Ordering::Relaxed);
-    let _ = write_msr(IA32_PERF_CTL, boot);
+    if !write_msr(IA32_PERF_CTL, boot) {
+        disable("the restore write faulted (#GP)");
+    }
 }

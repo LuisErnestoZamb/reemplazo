@@ -65,6 +65,7 @@ mod smbus;
 mod ssh;
 mod sshd;
 mod status_bar;
+mod thermal;
 mod tls;
 mod usb;
 mod userland;
@@ -239,6 +240,10 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // guarded-window fixup -- then let the park path clamp the multiplier.
     // Fail-soft: a missing MSR or firmware-disabled EIST only logs.
     crate::pstate::init();
+    // Thermal telemetry (the fan evidence): the DTS MSR and the Apple SMC's
+    // fan tachometer. Same fail-soft contract -- the bar renders `--` when a
+    // source did not answer.
+    crate::thermal::init();
     // Userland boundary (GDT6/TSS + int 0x80 gate already installed by
     // entry.S/idt.rs): register the syscall and scheduler callbacks.
     crate::userland::install_hooks();
@@ -787,6 +792,13 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // marker).
     if let Some(stack) = stack.as_mut() {
         apps::editor::ai_edit_boot_proof(stack);
+    }
+
+    // D-56 (packet 48): opt-in fetch-and-run canary. Staged URL on the
+    // source volume => fetch payload.tar, validate manifest (ABI version),
+    // load hello.elf from buffer (no disk write). Absent => vendor mode.
+    if let (Some(stack), Some(source)) = (stack.as_mut(), source_disk.as_ref()) {
+        crate::install::urepo_fetch_run(stack, Some(source));
     }
 
     // I2 network installer (docs/installer.md §8.4): fetch

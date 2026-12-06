@@ -1,0 +1,256 @@
+//! Thermal telemetry: the CPU's digital thermal sensor and the Apple SMC's
+//! fan tachometer -- the evidence half of the fan fix.
+//!
+//! # The CPU temperature
+//!
+//! `IA32_THERM_STATUS` (0x19C) carries a valid bit (26) and a digital readout
+//! (bits 22:16) in degrees **below** the Thermal Control Circuit activation
+//! target. The absolute temperature therefore needs that target
+//! (`IA32_TEMPERATURE_TARGET`, 0x1A2, when the CPU implements it). On the
+//! target's Merom (family 6 model 15) the documented TCC activation is 100 C
+//! -- the same TjMax Linux's coretemp applies to that model -- so the absolute
+//! value is still reported there, and the source is logged once. Any other
+//! CPU without 0x1A2 reports "unknown" instead of inventing a target.
+//!
+//! # The fan
+//!
+//! The tachometer lives behind the Apple SMC's port-based protocol (data
+//! 0x300, command/status 0x304), documented by the Linux `applesmc` driver.
+//! Only the minimal read-only path is implemented: `F0Ac` (fan 0 actual
+//! speed), a 16-bit big-endian value in 4-RPM units. Every status wait is
+//! bounded (F1.5's lesson): a stuck SMC becomes "absent", never a hung boot or
+//! a wedged IRQ, and one failure latches the SMC off for the rest of the boot.
+//!
+//! Both sources are optional: a machine without either simply renders `--`
+//! in the bar ([`Sample`]).
+
+use crate::port::{inb, outb};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+// --- The digital thermal sensor -------------------------------------------
+
+/// `IA32_THERM_STATUS`: the DTS readout, SDM Vol.4.
+const IA32_THERM_STATUS: u32 = 0x19C;
+/// `IA32_TEMPERATURE_TARGET`: bits 23:16 hold the TCC activation target.
+const IA32_TEMPERATURE_TARGET: u32 = 0x1A2;
+/// `IA32_THERM_STATUS` bit 26: the digital readout is valid.
+const DTS_VALID: u64 = 1 << 26;
+/// The digital readout field (bits 22:16): degrees below TCC activation.
+const DTS_READOUT_MASK: u64 = 0x7F;
+
+/// TCC activation target in C; 0 means unknown (the bar then shows `--`).
+static TARGET_C: AtomicU8 = AtomicU8::new(0);
+/// The DTS MSR answered at init; a later fault latches it off.
+static DTS_PRESENT: AtomicBool = AtomicBool::new(false);
+
+// --- The Apple SMC --------------------------------------------------------
+
+/// The SMC's data port (Linux `applesmc`: `APPLESMC_DATA_PORT`).
+const SMC_DATA: u16 = 0x300;
+/// The SMC's command/status port (`APPLESMC_CMD_PORT`).
+const SMC_CMD: u16 = 0x304;
+/// The read-key command (`APPLESMC_READ_CMD`).
+const SMC_READ: u8 = 0x10;
+/// Status bit 0: the SMC has data waiting to be read.
+const STATUS_AWAITING_DATA: u8 = 0x01;
+/// Status bit 1: the SMC's input buffer is closed.
+const STATUS_IB_CLOSED: u8 = 0x02;
+/// Status bit 2: a command is in progress.
+const STATUS_BUSY: u8 = 0x04;
+/// Bound on every status wait. The SMC answers in microseconds; a stuck bus
+/// must become "absent" instead of spinning forever.
+const WAIT_SPINS: u32 = 50_000;
+/// Bound on the trailing-byte flush (the SMC may have extra bytes after the
+/// requested data; never trust a count we do not control).
+const FLUSH_LIMIT: usize = 16;
+
+/// The SMC answered at init; any later failure latches it off.
+static SMC_PRESENT: AtomicBool = AtomicBool::new(false);
+
+/// A short settle for the flush loop -- the kernel has no microsecond sleep,
+/// and the flush only needs to let the SMC update its status bits.
+fn delay() {
+    for _ in 0..64 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Read the SMC status port.
+fn status() -> u8 {
+    // SAFETY: 0x304 is the Apple SMC's command/status port (applesmc).
+    unsafe { inb(SMC_CMD) }
+}
+
+/// Wait until `status & mask == value`, bounded.
+fn wait_status(value: u8, mask: u8) -> bool {
+    for _ in 0..WAIT_SPINS {
+        if status() & mask == value {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Bring the SMC state machine to "not busy"; the Apple driver issues a read
+/// command to reset it when busy is stuck high.
+fn sane() -> bool {
+    if wait_status(0, STATUS_BUSY) {
+        return true;
+    }
+    // SAFETY: 0x304 is the SMC's command port (applesmc).
+    unsafe { outb(SMC_CMD, SMC_READ) };
+    wait_status(0, STATUS_BUSY)
+}
+
+/// Write one byte to the SMC's data port with the driver's handshake.
+fn send_byte(byte: u8) -> bool {
+    if !wait_status(0, STATUS_IB_CLOSED) {
+        return false;
+    }
+    // A separate read for BUSY after IB_CLOSED clears: the Apple driver
+    // documents that consolidating the two may skip it.
+    if !wait_status(STATUS_BUSY, STATUS_BUSY) {
+        return false;
+    }
+    // SAFETY: 0x300 is the SMC's data port (applesmc).
+    unsafe { outb(SMC_DATA, byte) };
+    true
+}
+
+/// Read one SMC key into `out` (1..=32 bytes). False on any timeout; the
+/// caller latches the SMC off instead of retrying forever.
+fn read_key(key: [u8; 4], out: &mut [u8]) -> bool {
+    if out.is_empty() || out.len() > 32 {
+        return false;
+    }
+    if !sane() {
+        return false;
+    }
+    if !wait_status(0, STATUS_IB_CLOSED) {
+        return false;
+    }
+    // SAFETY: 0x304 is the SMC's command port (applesmc).
+    unsafe { outb(SMC_CMD, SMC_READ) };
+    for byte in key {
+        if !send_byte(byte) {
+            return false;
+        }
+    }
+    if !send_byte(out.len() as u8) {
+        return false;
+    }
+    for slot in out.iter_mut() {
+        if !wait_status(
+            STATUS_AWAITING_DATA | STATUS_BUSY,
+            STATUS_AWAITING_DATA | STATUS_BUSY,
+        ) {
+            return false;
+        }
+        // SAFETY: 0x300 is the SMC's data port (applesmc).
+        *slot = unsafe { inb(SMC_DATA) };
+    }
+    // Flush whatever trails the data (the length echo), then require the
+    // command to have completed.
+    for _ in 0..FLUSH_LIMIT {
+        delay();
+        if status() & STATUS_AWAITING_DATA == 0 {
+            break;
+        }
+        // SAFETY: as above.
+        let _ = unsafe { inb(SMC_DATA) };
+    }
+    wait_status(0, STATUS_BUSY)
+}
+
+/// The fan tachometer in RPM, or `None` when the SMC did not answer.
+fn fan_rpm() -> Option<u16> {
+    if !SMC_PRESENT.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut raw = [0u8; 2];
+    if !read_key(*b"F0Ac", &mut raw) {
+        SMC_PRESENT.store(false, Ordering::Relaxed);
+        return None;
+    }
+    Some(mmpolicy::smc_fan_rpm(u16::from_be_bytes(raw)))
+}
+
+/// The absolute CPU temperature, or `None` when the DTS is absent, invalid
+/// or has no known target.
+fn celsius() -> Option<u8> {
+    if !DTS_PRESENT.load(Ordering::Relaxed) {
+        return None;
+    }
+    let Some(status) = crate::pstate::read_msr(IA32_THERM_STATUS) else {
+        // A fault after a successful probe: latch off, never retry.
+        DTS_PRESENT.store(false, Ordering::Relaxed);
+        return None;
+    };
+    if status & DTS_VALID == 0 {
+        return None;
+    }
+    let readout = ((status >> 16) & DTS_READOUT_MASK) as u8;
+    let target = TARGET_C.load(Ordering::Relaxed);
+    mmpolicy::dts_celsius(readout, if target == 0 { None } else { Some(target) })
+}
+
+/// One bar row's thermal reading: each field absent when its source did not
+/// answer (`--` in the bar).
+pub(crate) struct Sample {
+    /// CPU temperature in C.
+    pub(crate) temp_c: Option<u8>,
+    /// Fan tachometer in RPM.
+    pub(crate) fan_rpm: Option<u16>,
+}
+
+/// Sample both sources. Bounded and fail-soft: called from the timer path.
+pub(crate) fn sample() -> Sample {
+    Sample {
+        temp_c: celsius(),
+        fan_rpm: fan_rpm(),
+    }
+}
+
+/// Probe both sources once at boot. The DTS probe needs the IDT armed (its
+/// #GP is resumed by the guarded-window fixup), so this runs beside
+/// [`crate::pstate::init`].
+pub(crate) fn init() {
+    // The DTS: probe the status MSR once.
+    if crate::pstate::read_msr(IA32_THERM_STATUS).is_some() {
+        DTS_PRESENT.store(true, Ordering::Relaxed);
+        let from_msr = crate::pstate::read_msr(IA32_TEMPERATURE_TARGET)
+            .map(|value| ((value >> 16) & 0xFF) as u8)
+            .filter(|&target| (40..=125).contains(&target));
+        match from_msr {
+            Some(target) => {
+                TARGET_C.store(target, Ordering::Relaxed);
+                serial_println!("thermal: DTS target {target} C (IA32_TEMPERATURE_TARGET)");
+            }
+            None if crate::cpu::id().merom() => {
+                // The target's documented TjMax; the readout alone is only a
+                // relative offset, so the source is stated, never implied.
+                TARGET_C.store(100, Ordering::Relaxed);
+                serial_println!("thermal: DTS target 100 C (Merom TjMax; no target MSR)");
+            }
+            None => serial_println!("thermal: DTS target unknown - CPU temperature not reported"),
+        }
+    } else {
+        serial_println!("thermal: IA32_THERM_STATUS unavailable - CPU temperature not reported");
+    }
+
+    // The fan: one bounded probe of F0Ac. A timeout latches the SMC off, so
+    // a machine without one pays this probe once and never again.
+    let mut raw = [0u8; 2];
+    if read_key(*b"F0Ac", &mut raw) {
+        SMC_PRESENT.store(true, Ordering::Relaxed);
+        serial_println!(
+            "thermal: Apple SMC fan {} rpm (ports {:#x}/{:#x})",
+            mmpolicy::smc_fan_rpm(u16::from_be_bytes(raw)),
+            SMC_DATA,
+            SMC_CMD
+        );
+    } else {
+        serial_println!("thermal: no Apple SMC fan answer - fan speed not reported");
+    }
+}

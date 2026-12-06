@@ -176,22 +176,30 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The D-54 fixed status bar, parsed:
-/// `idle: NN%  net: tx=T rx=R err=E  dhcp: <outcome>  sshd: <state>`.
+/// `idle: NN%  net: tx=T rx=R err=E  dhcp: <outcome>  sshd: <state>  temp: <t>C fan: <f>rpm`.
 ///
 /// One fixed row carries all observables so the console band keeps the boot
 /// markers on a photograph. The lane parses the shape and asserts the fields
 /// against the state it knows happened (the lazy DHCP lease, the sshd
-/// listener) instead of pinning a number that depends on QEMU's timing.
+/// listener) instead of pinning a number that depends on QEMU's timing. The
+/// thermal tokens are `None` when the row truncated before them or the kernel
+/// did not append them (an older line); the shipped kernel always appends
+/// them, `--` when a source did not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IdleReport {
     percent: u8,
     tx: u64,
     rx: u64,
     err: u64,
-    /// `pending`, `OK <ip>` or `TIMEOUT`.
+    /// `pending`, `OK` or `TIMEOUT` (the address lives in the
+    /// `TABSHELL_DHCP_OK` marker, not the bar).
     dhcp: String,
     /// `up` or `down`.
     sshd: String,
+    /// The temperature token, e.g. `58C`, or `--`.
+    temp: Option<String>,
+    /// The fan token, e.g. `1793rpm`, or `--`.
+    fan: Option<String>,
 }
 
 /// Parse exactly one bar line. Anything else (a marker, a boot line) is
@@ -203,7 +211,14 @@ fn parse_idle_report(line: &str) -> Option<IdleReport> {
     let (tx, rest) = rest.split_once(" rx=")?;
     let (rx, rest) = rest.split_once(" err=")?;
     let (err, rest) = rest.split_once("  dhcp: ")?;
-    let (dhcp, sshd) = rest.split_once("  sshd: ")?;
+    let (dhcp, rest) = rest.split_once("  sshd: ")?;
+    let (sshd, temp, fan) = match rest.split_once("  temp: ") {
+        Some((sshd, rest)) => match rest.split_once(" fan: ") {
+            Some((temp, fan)) => (sshd, Some(temp.to_string()), Some(fan.to_string())),
+            None => (sshd, Some(rest.to_string()), None),
+        },
+        None => (rest, None, None),
+    };
     Some(IdleReport {
         percent: percent.parse().ok()?,
         tx: tx.parse().ok()?,
@@ -211,6 +226,8 @@ fn parse_idle_report(line: &str) -> Option<IdleReport> {
         err: err.parse().ok()?,
         dhcp: dhcp.to_string(),
         sshd: sshd.to_string(),
+        temp,
+        fan,
     })
 }
 
@@ -896,7 +913,14 @@ fn drive(
         // all three are asserted order-independently.
         let timer_pump = "TABSHELL_TIMER_PUMP_OK";
         observer.wait_all(
-            &[model::MARK_FAULT_RESUME, "TABSHELL_DHCP_OK", timer_pump],
+            &[
+                model::MARK_FAULT_RESUME,
+                // The lease's address is asserted here: the bar keeps only
+                // `dhcp: OK` (the row is 80 cells and the thermal fields
+                // need the space), so the marker is the address's proof.
+                "TABSHELL_DHCP_OK 10.0.2.15",
+                timer_pump,
+            ],
             bounded(session, STEP_TIMEOUT),
         )?;
         // D-53: the periodic boot-ring report. The lazy DHCP lease has just
@@ -913,12 +937,14 @@ fn drive(
         let mut first_report = observer.wait_idle_report(report_deadline)?;
         while first_report.tx == 0
             || first_report.rx == 0
-            || first_report.dhcp != "OK 10.0.2.15"
+            || first_report.dhcp != "OK"
             || first_report.sshd != "up"
+            || first_report.temp.is_none()
+            || first_report.fan.is_none()
         {
             if Instant::now() >= report_deadline {
                 return Err(format!(
-                    "no bar report carrying traffic + the lease + sshd up: {first_report:?}"
+                    "no bar report carrying traffic + the lease + sshd up + the thermal fields: {first_report:?}"
                 ));
             }
             first_report = observer.wait_idle_report(report_deadline)?;
@@ -936,13 +962,15 @@ fn drive(
             ));
         }
         println!(
-            "TABSHELL_IDLE_REPORT idle={}% tx={} rx={} err={} dhcp={} sshd={}",
+            "TABSHELL_IDLE_REPORT idle={}% tx={} rx={} err={} dhcp={} sshd={} temp={} fan={}",
             first_report.percent,
             first_report.tx,
             first_report.rx,
             first_report.err,
             first_report.dhcp,
-            first_report.sshd
+            first_report.sshd,
+            first_report.temp.as_deref().unwrap_or("-"),
+            first_report.fan.as_deref().unwrap_or("-")
         );
         // Increment 2: the Home tab and the launcher's keyboard selection.
         expect_scene(
@@ -1375,7 +1403,10 @@ mod tests {
         let window = &source[all..];
         for marker in [
             "model::MARK_FAULT_RESUME",
-            "\"TABSHELL_DHCP_OK\"",
+            // The lease marker carries the address now: the bar's 80-column
+            // row keeps only `dhcp: OK`, so the lease's address is asserted
+            // on the marker itself.
+            "\"TABSHELL_DHCP_OK 10.0.2.15\"",
             "timer_pump",
         ] {
             assert!(
@@ -1680,9 +1711,10 @@ mod tests {
     /// half-written bar is refused rather than accepted.
     #[test]
     fn idle_report_line_is_parsed_exactly() {
-        let report =
-            parse_idle_report("idle: 94%  net: tx=12 rx=3 err=0  dhcp: OK 10.0.2.15  sshd: up\r\n")
-                .expect("the shipped shape must parse (CRLF included)");
+        let report = parse_idle_report(
+            "idle: 94%  net: tx=12 rx=3 err=0  dhcp: OK  sshd: up  temp: 58C fan: 1793rpm\r\n",
+        )
+        .expect("the shipped shape must parse (CRLF included)");
         assert_eq!(
             report,
             IdleReport {
@@ -1690,12 +1722,16 @@ mod tests {
                 tx: 12,
                 rx: 3,
                 err: 0,
-                dhcp: "OK 10.0.2.15".to_string(),
+                dhcp: "OK".to_string(),
                 sshd: "up".to_string(),
+                temp: Some("58C".to_string()),
+                fan: Some("1793rpm".to_string()),
             }
         );
         assert_eq!(
-            parse_idle_report("idle: 0%  net: tx=0 rx=0 err=0  dhcp: pending  sshd: down"),
+            parse_idle_report(
+                "idle: 0%  net: tx=0 rx=0 err=0  dhcp: pending  sshd: down  temp: -- fan: --"
+            ),
             Some(IdleReport {
                 percent: 0,
                 tx: 0,
@@ -1703,6 +1739,8 @@ mod tests {
                 err: 0,
                 dhcp: "pending".to_string(),
                 sshd: "down".to_string(),
+                temp: Some("--".to_string()),
+                fan: Some("--".to_string()),
             })
         );
         assert_eq!(
@@ -1714,7 +1752,16 @@ mod tests {
                 err: 0,
                 dhcp: "TIMEOUT".to_string(),
                 sshd: "up".to_string(),
+                temp: None,
+                fan: None,
             })
+        );
+        // A row truncated after the temperature still parses; the lane only
+        // requires the thermal fields on the first (short) report.
+        assert_eq!(
+            parse_idle_report("idle: 7%  net: tx=1 rx=2 err=0  dhcp: pending  sshd: up  temp: 58C")
+                .map(|report| (report.temp, report.fan)),
+            Some((Some("58C".to_string()), None))
         );
         assert!(parse_idle_report("TABSHELL_DHCP_OK 10.0.2.15").is_none());
         assert!(

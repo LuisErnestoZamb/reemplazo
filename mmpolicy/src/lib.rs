@@ -2606,10 +2606,12 @@ pub struct StatusBar {
     pub err: u64,
     /// One of [`DHCP_PENDING`], [`DHCP_OK`], [`DHCP_TIMEOUT`].
     pub dhcp: u8,
-    /// The leased address; read only when `dhcp == DHCP_OK`.
-    pub dhcp_address: [u8; 4],
     /// The sshd listener is armed.
     pub sshd_up: bool,
+    /// CPU temperature in C, `None` when the DTS gave no valid reading.
+    pub temp_c: Option<u8>,
+    /// Fan tachometer RPM, `None` when the Apple SMC did not answer.
+    pub fan_rpm: Option<u16>,
 }
 
 impl StatusBar {
@@ -2617,7 +2619,7 @@ impl StatusBar {
     /// (never more than `out.len()`; a longer line is truncated, never
     /// wrapped):
     ///
-    /// `idle: NN%  net: tx=T rx=R err=E  dhcp: pending|OK a.b.c.d|TIMEOUT  sshd: up`
+    /// `idle: NN%  net: tx=T rx=R err=E  dhcp: pending|OK|TIMEOUT  sshd: up  temp: NC fan: Nrpm`
     ///
     /// The double spaces are field separators the lane parser relies on.
     /// Every input is a snapshot value, so the function is pure and
@@ -2631,8 +2633,9 @@ impl StatusBar {
             rx,
             err,
             dhcp,
-            dhcp_address,
             sshd_up,
+            temp_c,
+            fan_rpm,
         } = *self;
         let _ = write!(
             writer,
@@ -2640,8 +2643,7 @@ impl StatusBar {
         );
         match dhcp {
             DHCP_OK => {
-                let [a, b, c, d] = dhcp_address;
-                let _ = write!(writer, "OK {a}.{b}.{c}.{d}");
+                let _ = write!(writer, "OK");
             }
             DHCP_TIMEOUT => {
                 let _ = write!(writer, "TIMEOUT");
@@ -2653,6 +2655,24 @@ impl StatusBar {
             }
         }
         let _ = write!(writer, "  sshd: {}", if sshd_up { "up" } else { "down" });
+        // Thermal telemetry last: the row truncates at the console width, so
+        // the boot-critical fields keep their columns on a narrow console.
+        match temp_c {
+            Some(temp) => {
+                let _ = write!(writer, "  temp: {temp}C");
+            }
+            None => {
+                let _ = write!(writer, "  temp: --");
+            }
+        }
+        match fan_rpm {
+            Some(rpm) => {
+                let _ = write!(writer, " fan: {rpm}rpm");
+            }
+            None => {
+                let _ = write!(writer, " fan: --");
+            }
+        }
         writer.len
     }
 }
@@ -2962,6 +2982,63 @@ mod power_thermal_tests {
         assert_eq!(smc_fan_rpm(1793 << 2), 1793);
         assert_eq!(smc_fan_rpm(0), 0);
         assert_eq!(smc_fan_rpm(0xFFFF), 0x3FFF);
+    }
+
+    fn bar(dhcp: u8, sshd_up: bool, temp_c: Option<u8>, fan_rpm: Option<u16>) -> StatusBar {
+        StatusBar {
+            idle_percent: 94,
+            tx: 12,
+            rx: 3,
+            err: 0,
+            dhcp,
+            sshd_up,
+            temp_c,
+            fan_rpm,
+        }
+    }
+
+    fn assert_bar(bar: StatusBar, expected: &str) {
+        let mut out = [0u8; 160];
+        let len = bar.render(&mut out);
+        assert_eq!(core::str::from_utf8(&out[..len]).unwrap(), expected);
+    }
+
+    /// The shipped shape, thermal fields included, exactly as the lane
+    /// parser expects it.
+    #[test]
+    fn the_bar_carries_the_thermal_fields() {
+        assert_bar(
+            bar(DHCP_OK, true, Some(58), Some(1793)),
+            "idle: 94%  net: tx=12 rx=3 err=0  dhcp: OK  sshd: up  temp: 58C fan: 1793rpm",
+        );
+        assert_bar(
+            bar(DHCP_TIMEOUT, false, Some(100), Some(6200)),
+            "idle: 94%  net: tx=12 rx=3 err=0  dhcp: TIMEOUT  sshd: down  temp: 100C fan: 6200rpm",
+        );
+    }
+
+    /// An absent thermal source renders a placeholder, never a fabricated 0.
+    #[test]
+    fn the_bar_shows_placeholders_when_thermal_sources_are_absent() {
+        assert_bar(
+            bar(DHCP_PENDING, false, None, None),
+            "idle: 94%  net: tx=12 rx=3 err=0  dhcp: pending  sshd: down  temp: -- fan: --",
+        );
+        assert_bar(
+            bar(DHCP_OK, true, Some(58), None),
+            "idle: 94%  net: tx=12 rx=3 err=0  dhcp: OK  sshd: up  temp: 58C fan: --",
+        );
+    }
+
+    /// The bar is ONE row: every capacity truncates, never wraps or panics.
+    #[test]
+    fn the_bar_truncates_instead_of_wrapping() {
+        let bar = bar(DHCP_OK, true, Some(58), Some(1793));
+        let mut out = [0u8; 160];
+        for cap in 0..=out.len() {
+            let len = bar.render(&mut out[..cap]);
+            assert!(len <= cap, "cap {cap} wrote {len}");
+        }
     }
 }
 
