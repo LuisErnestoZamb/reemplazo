@@ -2059,6 +2059,18 @@ impl DamageRect {
 
     /// Merge `other` into `self`, producing the union rectangle.
     /// Returns false if either rectangle is empty.
+    ///
+    /// The four union edges are computed **before** any field is written. The
+    /// previous form moved `self.x`/`self.y` first and then derived the right
+    /// and bottom edges from the already-moved origin plus the *old* width, so
+    /// merging a rect that lay left of or above `self` collapsed the result
+    /// instead of growing it: `(100,100,12,18) ∪ (100,96,12,18)` became
+    /// `(100,96,12,18)` and lost the first rect's bottom four rows. The
+    /// compositor merges the erased and the new cursor rectangles on every
+    /// pointer report (D-53), so on real hardware a small upward move never
+    /// damaged — and therefore never flushed — the old pointer's tail rows:
+    /// the pointer left a trail (D-54). Union must be order-independent; the
+    /// tests below pin that.
     pub fn merge(&mut self, other: &Self) -> bool {
         if self.is_empty() {
             *self = *other;
@@ -2067,14 +2079,22 @@ impl DamageRect {
         if other.is_empty() {
             return true;
         }
-        self.x = self.x.min(other.x);
-        self.y = self.y.min(other.y);
-        let self_right = self.x.saturating_add(self.w);
-        let other_right = other.x.saturating_add(other.w);
-        self.w = self_right.max(other_right).saturating_sub(self.x);
-        let self_bottom = self.y.saturating_add(self.h);
-        let other_bottom = other.y.saturating_add(other.h);
-        self.h = self_bottom.max(other_bottom).saturating_sub(self.y);
+        let left = self.x.min(other.x);
+        let top = self.y.min(other.y);
+        let right = self
+            .x
+            .saturating_add(self.w)
+            .max(other.x.saturating_add(other.w));
+        let bottom = self
+            .y
+            .saturating_add(self.h)
+            .max(other.y.saturating_add(other.h));
+        *self = Self::new(
+            left,
+            top,
+            right.saturating_sub(left),
+            bottom.saturating_sub(top),
+        );
         true
     }
 
@@ -2451,7 +2471,7 @@ pub const fn fault_resume(has_parent: bool, has_ready_candidate: bool) -> FaultR
 /// 50-row band from scrolling the boot markers off the panel (12 lines/min).
 pub const IDLE_REPORT_PERIOD_MS: u64 = 5_000;
 
-/// Rolling idle percentage from parked-tick and observed-tick counts.
+/// Rolling idle percentage from **parked-tick** and observed-tick counts.
 ///
 /// The kernel's only preemptible wakeup is IRQ0 (100 Hz), so one `sti; hlt;
 /// cli` park spends at most one tick: `parked / ticks` is the fraction of PIT
@@ -2460,12 +2480,69 @@ pub const IDLE_REPORT_PERIOD_MS: u64 = 5_000;
 ///   never a fabricated 100 %.
 /// - `parked >= ticks` clamps to 100: a park can be woken by an interrupt that
 ///   is not IRQ0 in a future PIC configuration, so the ratio is never > 100.
+///
+/// `parked` must be the **per-tick parked latch** count, never a park-call
+/// count: a busy-spinning loop that never parks reports 0, and a loop that
+/// parks once per tick reports 100. Counting park *calls* made neither
+/// distinction (D-54's honesty gap — the operator's `idle: 100%` with the fan
+/// at full could not tell a park from a spin).
 pub const fn idle_percent(parked: u64, ticks: u64) -> u8 {
     if ticks == 0 {
         return 0;
     }
     let percent = parked.saturating_mul(100) / ticks;
     if percent > 100 { 100 } else { percent as u8 }
+}
+
+/// The honest window arithmetic: `(parked_ticks, total_ticks)` deltas since
+/// the previous report, in percent.
+///
+/// Saturating subtraction makes a wrapped or re-read counter a 0 % window
+/// rather than an enormous ratio (fail-closed: never fabricate idle).
+pub const fn idle_window(
+    previous_parked_ticks: u64,
+    parked_ticks: u64,
+    previous_total_ticks: u64,
+    total_ticks: u64,
+) -> u8 {
+    idle_percent(
+        parked_ticks.saturating_sub(previous_parked_ticks),
+        total_ticks.saturating_sub(previous_total_ticks),
+    )
+}
+
+/// The smallest framebuffer row the pointer may occupy.
+///
+/// The mirrored text console owns rows `0..band_rows`, and both
+/// `flush_full` and `flush_dirty` deliberately skip them so a compositor
+/// flush can never clobber the boot markers the operator photographs. A
+/// pointer drawn inside that band would be restored in the shadow surface but
+/// never flushed — it would smear or vanish at the top of the panel. Clamping
+/// the pointer to `band_rows` (or 0 when no band exists) keeps every drawn
+/// pointer pixel inside a row the flush writes.
+pub const fn cursor_min_y(band_rows: Option<usize>) -> i32 {
+    match band_rows {
+        Some(rows) => rows as i32,
+        None => 0,
+    }
+}
+
+/// Clamp the pointer's row into `[band_rows, framebuffer_height)`, the only
+/// rows the compositor both owns and flushes.
+///
+/// `band_rows` is already bounded by the framebuffer height
+/// ([`console_band_rows`]), but a caller-supplied value may not be: the bounds
+/// are ordered here so `clamp` can never panic on `min > max` (a full-panel
+/// band pins the pointer to the last row instead).
+pub fn clamp_cursor_y(y: i32, band_rows: Option<usize>, framebuffer_height: u32) -> i32 {
+    let last = framebuffer_height.saturating_sub(1) as i32;
+    let min = cursor_min_y(band_rows).min(last);
+    y.clamp(min, last)
+}
+
+/// Clamp the pointer's column into `[0, framebuffer_width)`.
+pub fn clamp_cursor_x(x: i32, framebuffer_width: u32) -> i32 {
+    x.clamp(0, framebuffer_width.saturating_sub(1) as i32)
 }
 
 /// Is the periodic report due at `now_ms`? `last_ms` is the previous report.
@@ -2510,6 +2587,105 @@ pub fn clipped_cursor_rect(
 }
 
 #[cfg(test)]
+mod damage_tests {
+    use super::*;
+
+    /// Every pixel of `rect` must lie inside `union`.
+    fn covers(union: DamageRect, rect: DamageRect) -> bool {
+        union.x <= rect.x
+            && union.y <= rect.y
+            && union.x + union.w >= rect.x + rect.w
+            && union.y + union.h >= rect.y + rect.h
+    }
+
+    fn rect(x: u32, y: u32, w: u32, h: u32) -> DamageRect {
+        DamageRect::new(x, y, w, h)
+    }
+
+    /// D-54, the cursor trail: merging the erased and the new pointer rects
+    /// must always cover **both**. The old form moved the origin before
+    /// deriving the right/bottom edges, so an upward (or leftward) merge
+    /// shrank instead of grew and left the old pointer's tail rows undamaged
+    /// (never flushed). This vector is the exact silicon failure.
+    #[test]
+    fn merge_covers_both_rectangles_when_the_other_is_above_or_left() {
+        let old = rect(100, 100, 12, 18);
+        let up = rect(104, 96, 12, 18);
+        let mut merged = old;
+        assert!(merged.merge(&up));
+        assert!(covers(merged, old), "{merged:?} must cover the old rect");
+        assert!(covers(merged, up), "{merged:?} must cover the new rect");
+        assert!(
+            merged.y + merged.h >= 118,
+            "the old pointer's bottom rows (100..118) must stay damaged: {merged:?}"
+        );
+
+        let left = rect(94, 100, 12, 18);
+        let mut merged = old;
+        assert!(merged.merge(&left));
+        assert!(covers(merged, old), "{merged:?} must cover the old rect");
+        assert!(covers(merged, left), "{merged:?} must cover the new rect");
+    }
+
+    /// Union is order-independent and idempotent for a grid of overlapping,
+    /// adjacent and disjoint pairs — the property the trail fix relies on.
+    #[test]
+    fn merge_is_the_order_independent_union() {
+        let cases = [
+            (rect(10, 10, 12, 18), rect(14, 12, 12, 18)),
+            (rect(10, 10, 12, 18), rect(2, 4, 12, 18)),
+            (rect(0, 0, 12, 18), rect(11, 17, 12, 18)),
+            (rect(0, 0, 1, 1), rect(0, 0, 1, 1)),
+            (rect(500, 400, 12, 18), rect(0, 0, 3, 3)),
+        ];
+        for (a, b) in cases {
+            let mut ab = a;
+            ab.merge(&b);
+            let mut ba = b;
+            ba.merge(&a);
+            assert_eq!(ab, ba, "merge is not commutative for {a:?} / {b:?}");
+            assert!(covers(ab, a) && covers(ab, b), "{ab:?} lost a rect");
+            let mut aa = a;
+            aa.merge(&a);
+            assert_eq!(aa, a, "merge must be idempotent");
+        }
+    }
+
+    /// The tracker merges a chain of small pointer steps and the accumulated
+    /// rect still covers **every** step. At 200 Hz the tracker sees one merge
+    /// per report, so one bad merge is a persistent trail.
+    #[test]
+    fn a_chain_of_small_steps_keeps_every_step_damaged() {
+        let mut tracker = DamageTracker::new();
+        let (w, h) = (1280, 800);
+        let mut steps = [DamageRect::new(0, 0, 0, 0); 8];
+        // A small upward-left drag: every rect overlaps its predecessor.
+        for (step, slot) in steps.iter_mut().enumerate() {
+            let step_rect = rect(600 - step as u32 * 3, 500 - step as u32 * 4, 12, 18);
+            *slot = step_rect;
+            assert!(
+                tracker.add(step_rect, w, h),
+                "a cursor-sized rect must never fill the tracker"
+            );
+        }
+        let union = tracker
+            .iter()
+            .copied()
+            .fold(rect(0, 0, 0, 0), |mut acc, r| {
+                if acc.is_empty() {
+                    r
+                } else {
+                    acc.merge(&r);
+                    acc
+                }
+            });
+        for step_rect in steps {
+            assert!(covers(union, step_rect), "{union:?} lost {step_rect:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod idle_and_cursor_tests {
     use super::*;
 
@@ -2537,6 +2713,43 @@ mod idle_and_cursor_tests {
         assert!(report_due(5_000, 10_000, IDLE_REPORT_PERIOD_MS));
         assert!(!report_due(10_000, 3, IDLE_REPORT_PERIOD_MS), "backwards");
         assert!(!report_due(0, 100_000, 0), "a zero period is refused");
+    }
+
+    /// D-54: the honest meter counts **ticks the CPU spent parked**, so a
+    /// busy-spin window (no park, however many times the loop "yields or
+    /// polls") reads low and a parked window reads high. The old input — park
+    /// *calls* — could not tell the two apart.
+    #[test]
+    fn the_honest_meter_separates_a_busy_spin_from_a_park() {
+        // A parked shell: every tick of the window began with the latch set.
+        assert_eq!(idle_window(0, 500, 0, 500), 100);
+        // A busy-spinning loop: the latch is never set, so no parked tick.
+        assert_eq!(idle_window(0, 0, 0, 500), 0);
+        // Half the window parked.
+        assert_eq!(idle_window(1_000, 1_250, 10_000, 10_500), 50);
+        // A wrapped/re-read counter is a 0 % window, never a huge ratio.
+        assert_eq!(idle_window(10, 5, 100, 50), 0);
+        assert_eq!(idle_window(0, 1, 0, 0), 0, "no window is not idle");
+    }
+
+    /// The pointer never enters the mirrored console band: those rows are
+    /// owned by the text mirror and skipped by both flushes, so a pointer
+    /// there could never be erased on screen (D-54's other half).
+    #[test]
+    fn cursor_clamps_below_the_console_band() {
+        assert_eq!(cursor_min_y(Some(400)), 400);
+        assert_eq!(cursor_min_y(None), 0);
+        assert_eq!(clamp_cursor_y(100, Some(400), 800), 400);
+        assert_eq!(clamp_cursor_y(600, Some(400), 800), 600);
+        assert_eq!(clamp_cursor_y(900, Some(400), 800), 799);
+        assert_eq!(clamp_cursor_y(-5, Some(400), 800), 400);
+        assert_eq!(clamp_cursor_y(-5, None, 800), 0);
+        // A full-panel band pins to the last row instead of panicking on
+        // `min > max`.
+        assert_eq!(clamp_cursor_y(10, Some(800), 800), 799);
+        assert_eq!(clamp_cursor_x(-3, 1280), 0);
+        assert_eq!(clamp_cursor_x(1279, 1280), 1279);
+        assert_eq!(clamp_cursor_x(5000, 1280), 1279);
     }
 
     /// The clipped rect is the cursor's own span, shrunk at the two screen

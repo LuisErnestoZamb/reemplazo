@@ -278,6 +278,33 @@ impl Observer {
         }
     }
 
+    /// Wait for whichever of `markers` appears **first** in stream order and
+    /// return its index. Lines before it are consumed; later lines (including
+    /// the other markers) stay queued, so the caller can wait for the one it
+    /// did not get. This is what makes two independent markers whose order the
+    /// emulator decides (a boot-time timer marker vs the shell's own markers)
+    /// both assertable without a race.
+    fn wait_any(&mut self, markers: &[&str], deadline: Instant) -> Result<usize, String> {
+        loop {
+            while let Some(line) = self.pending.pop_front() {
+                if line.contains("FATAL") || line.contains("PANIC") {
+                    return Err(format!("guest halt before {markers:?}: {line}"));
+                }
+                if let Some(index) = markers.iter().position(|marker| line.contains(marker)) {
+                    return Ok(index);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timed out waiting for any of {markers:?}"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(line) => self.store(line),
+                Err(_) => return Err(format!("timed out waiting for any of {markers:?}")),
+            }
+        }
+    }
+
     /// Wait for the D-53 periodic report (`idle: …% net: …`) in stream order.
     /// Lines before it are consumed; later lines stay queued.
     fn wait_idle_report(&mut self, deadline: Instant) -> Result<IdleReport, String> {
@@ -484,6 +511,71 @@ fn expect_cursor_moved(
                         "tabshell: pointer: cursor moved by ({}, {})",
                         delta.0, delta.1
                     );
+                    return Ok(());
+                }
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        if Instant::now() >= deadline {
+            return Err(last);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// D-54, the trail: a **closed** pointer loop must leave the frame
+/// pixel-identical below the console band.
+///
+/// The loop uses small steps (each `< 12` px across and `< 18` px down), so
+/// consecutive 12×18 pointer rectangles overlap and the damage tracker merges
+/// the erased and the new rect on every report — the exact shape of the
+/// trackpad's ~200 Hz stream. The loop ends with its upward segment: an
+/// upward merge that loses the old rect's bottom rows (the D-54 defect in
+/// `DamageRect::merge`) then leaves those rows unpainted and the comparison
+/// below catches them. A downward-first order would repaint them on the way
+/// back and hide the regression.
+fn assert_no_trail(pre: &Ppm, post: &Ppm) -> Result<(), String> {
+    if pre.width != post.width || pre.height != post.height {
+        return Err("trail: frame size changed between captures".into());
+    }
+    let scan_top = model::BAR_Y.max(0);
+    let mut differing = 0usize;
+    let mut first: Option<(i32, i32)> = None;
+    for y in scan_top..pre.height as i32 {
+        for x in 0..pre.width as i32 {
+            if pre.pixel(x, y) != post.pixel(x, y) {
+                differing += 1;
+                if first.is_none() {
+                    first = Some((x, y));
+                }
+            }
+        }
+    }
+    if differing != 0 {
+        let (x, y) = first.unwrap_or((0, 0));
+        return Err(format!(
+            "trail: {differing} pixels differ after a closed pointer loop (first at {x},{y})"
+        ));
+    }
+    Ok(())
+}
+
+/// Capture until the closed loop's frame matches the pre-loop frame, bounded
+/// by `deadline`.
+fn expect_no_trail(
+    hmp: &mut Hmp,
+    dump_host: &Path,
+    dump_monitor: &str,
+    pre: &Ppm,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut last;
+    loop {
+        last = match capture_window(hmp, dump_host, dump_monitor) {
+            Ok(post) => match assert_no_trail(pre, &post) {
+                Ok(()) => {
+                    println!("tabshell: pointer: closed loop left no trail");
                     return Ok(());
                 }
                 Err(error) => error,
@@ -764,7 +856,21 @@ fn drive(
         // it is asserted first; waiting for it after the lease would have
         // dropped it while scanning to `TABSHELL_DHCP_OK` (the packet's
         // original order predated the module actually being in the ISO).
-        observer.wait(model::MARK_FAULT_RESUME, bounded(session, STEP_TIMEOUT))?;
+        // D-54: the timer-path pump. IRQ0 carries the bounded network slice, so
+        // the parked shell keeps pumping at the tick rate; the kernel prints
+        // this marker once the IRQ0 path has taken its 200th step (~2 s). It
+        // races the shell's own resume marker, so the wait accepts either order
+        // and then consumes the other.
+        let timer_pump = "TABSHELL_TIMER_PUMP_OK";
+        let first = observer.wait_any(
+            &[model::MARK_FAULT_RESUME, timer_pump],
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        if first == 1 {
+            observer.wait(model::MARK_FAULT_RESUME, bounded(session, STEP_TIMEOUT))?;
+        } else {
+            observer.wait(timer_pump, bounded(session, STEP_TIMEOUT))?;
+        }
         observer.wait("TABSHELL_DHCP_OK", bounded(session, STEP_TIMEOUT))?;
         // D-53: the periodic boot-ring report. The lazy DHCP lease has just
         // been proven, so the wire carried frames both ways: `tx` and `rx` must
@@ -997,6 +1103,39 @@ fn drive(
             &pre,
             old,
             (40, 20),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+
+        // D-54, the trail: twelve small steps — overlapping pointer rects, so
+        // the damage tracker merges on every report — walk a closed loop and
+        // must leave the frame pixel-identical below the band. The upward
+        // segment is **last**: a merge that loses the erased rect's bottom
+        // rows (the D-54 defect) then stays visible in the comparison instead
+        // of being repainted by the next downward stroke.
+        let before_loop = capture_window(&mut hmp, dump_host, dump_monitor)
+            .map_err(|error| format!("trail: pre-loop capture: {error}"))?;
+        for (dx, dy) in [
+            (4, 0),
+            (4, 0),
+            (4, 0),
+            (0, 4),
+            (0, 4),
+            (0, 4),
+            (-4, 0),
+            (-4, 0),
+            (-4, 0),
+            (0, -4),
+            (0, -4),
+            (0, -4),
+        ] {
+            hmp.command(&format!("mouse_move {dx} {dy}"))
+                .map_err(|error| format!("trail: mouse_move {dx} {dy}: {error}"))?;
+        }
+        expect_no_trail(
+            &mut hmp,
+            dump_host,
+            dump_monitor,
+            &before_loop,
             bounded(session, STEP_TIMEOUT),
         )?;
 
@@ -1305,9 +1444,44 @@ mod tests {
         assert!(observer.pending.is_empty());
     }
 
+    /// D-54: a boot-time timer marker and the shell's own marker arrive in the
+    /// order the emulator decides. `wait_any` must report the first and keep
+    /// the other queued, so both are assertable — the alternative (a fixed
+    /// order) drops one of them and times out.
+    #[test]
+    fn wait_any_keeps_the_other_marker_queued_in_both_orders() {
+        for (first, second) in [
+            ("TABSHELL_TIMER_PUMP_OK", model::MARK_FAULT_RESUME),
+            (model::MARK_FAULT_RESUME, "TABSHELL_TIMER_PUMP_OK"),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            tx.send("hw: tabshell combined mode".to_string()).unwrap();
+            tx.send(first.to_string()).unwrap();
+            tx.send(second.to_string()).unwrap();
+            drop(tx);
+            let mut observer = Observer::new(rx);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let index = observer
+                .wait_any(
+                    &[model::MARK_FAULT_RESUME, "TABSHELL_TIMER_PUMP_OK"],
+                    deadline,
+                )
+                .unwrap();
+            assert_eq!(index, usize::from(first != model::MARK_FAULT_RESUME));
+            let other = if index == 0 {
+                "TABSHELL_TIMER_PUMP_OK"
+            } else {
+                model::MARK_FAULT_RESUME
+            };
+            observer
+                .wait(other, deadline)
+                .expect("the other marker must still be queued");
+            assert!(observer.pending.is_empty());
+        }
+    }
+
     /// The negative window rejects **every** reboot signature after the
-    /// shell-alive marker — a second `BOOT_OK`, the idle path's
-    /// `USER_RETURN_OK`, and the reboot banner — and passes a quiet window.
+    /// shell-alive marker — a second `BOOT_OK`, the idle path's    /// `USER_RETURN_OK`, and the reboot banner — and passes a quiet window.
     /// Each line is its own case so dropping any one clause turns this red
     /// (the reviewer's TM5/TM6/TM7 mutations).
     #[test]
@@ -1544,6 +1718,34 @@ mod tests {
         // Nothing changed inside the new rect: also refused (the motion half).
         let stale = pointer_fixture(1280, 800, &[(200, 640, 0x0000_00FF)]);
         assert!(assert_cursor_moved(&pre, &stale, old, delta).is_err());
+    }
+
+    /// D-54: the closed-loop trail assertion accepts only a pixel-identical
+    /// frame and refuses any leftover pixel below the console band. Deleting
+    /// the comparison (the regression that let `67b11f2` ship) turns this red.
+    #[test]
+    fn a_closed_pointer_loop_must_leave_no_trail() {
+        let clean = pointer_fixture(1280, 800, &[(700, 640, 0x0000_FF00)]);
+        assert_no_trail(&clean, &clean).expect("an unchanged frame has no trail");
+
+        // One stale pixel where an erased pointer used to be: the trail.
+        let trailed = pointer_fixture(
+            1280,
+            800,
+            &[(700, 640, 0x0000_FF00), (704, 648, 0x00FF_FFFF)],
+        );
+        let error = assert_no_trail(&clean, &trailed)
+            .expect_err("a leftover pointer pixel must fail the closed loop");
+        assert!(error.contains("trail"), "{error}");
+
+        // The mirrored console band is excluded: a serial line there is not a
+        // pointer trail.
+        let band_only = pointer_fixture(
+            1280,
+            800,
+            &[(700, 640, 0x0000_FF00), (3, model::BAR_Y - 1, 0x00FF_FFFF)],
+        );
+        assert_no_trail(&clean, &band_only).expect("the band is not the pointer's scene");
     }
 
     /// The built ELF (when present) must satisfy the loader and the link

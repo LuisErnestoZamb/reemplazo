@@ -62,6 +62,14 @@ struct CursorBackdrop {
     h: u32,
     /// False until the first full render has captured a scene to restore.
     valid: bool,
+    /// The clipped rectangle the pointer is **currently drawn** at in the
+    /// surface. A partial present is legal only while this equals the
+    /// backdrop's own rectangle: that is the proof the erase covers every
+    /// pointer pixel before the new backdrop is captured. If the two ever
+    /// diverge (a draw without its capture, a capture that raced the draw),
+    /// the erase cannot be trusted and the caller degrades to `present()`
+    /// (D-54: a stale backdrop is exactly a trailing pointer).
+    drawn: Option<(u32, u32, u32, u32)>,
 }
 
 impl CursorBackdrop {
@@ -73,7 +81,18 @@ impl CursorBackdrop {
             w: 0,
             h: 0,
             valid: false,
+            drawn: None,
         }
+    }
+
+    /// The backdrop's own rectangle — the region the next erase repaints.
+    const fn rect(&self) -> (u32, u32, u32, u32) {
+        (self.x, self.y, self.w, self.h)
+    }
+
+    /// Does the pointer's drawn footprint coincide with the saved backdrop?
+    fn erase_matches_draw(&self) -> bool {
+        self.valid && self.drawn == Some(self.rect())
     }
 }
 
@@ -355,7 +374,13 @@ impl Compositor {
             return Err(CompositorError::SurfaceMismatch);
         }
         let cursor_x = (info.width / 2) as i32;
-        let cursor_y = (info.height / 2) as i32;
+        // The initial position must also respect the console band: rows above
+        // it are never flushed by the compositor (D-54).
+        let cursor_y = mmpolicy::clamp_cursor_y(
+            (info.height / 2) as i32,
+            crate::fb::console_band_rows(),
+            info.height as u32,
+        );
         Ok(Self {
             framebuffer,
             surface,
@@ -559,23 +584,33 @@ impl Compositor {
     /// failed user blit) degrades to a full [`Self::present`], so a change can
     /// never be dropped.
     pub fn present_cursor(&mut self) -> Result<(), CompositorError> {
-        if !self.cursor_bg.valid || self.dirty || self.full_damage || self.user_blit_failed {
+        // The partial path is legal only when the saved backdrop is a clean
+        // scene **and** it sits exactly under the pointer (`erase_matches_draw`).
+        // Any other pending change — or any divergence between where the
+        // pointer is drawn and what the backdrop saved — degrades to a full
+        // present, so a scene change can never be dropped and a stale backdrop
+        // can never be painted back (D-54's trail).
+        if self.dirty
+            || self.full_damage
+            || self.user_blit_failed
+            || !self.cursor_bg.valid
+            || !self.cursor_bg.erase_matches_draw()
+        {
             return self.present();
         }
         let fb_w = self.surface.width() as u32;
         let fb_h = self.surface.height() as u32;
-        // The pointer left its old place: put the scene back under it.
-        let (old_x, old_y, old_w, old_h) = (
-            self.cursor_bg.x,
-            self.cursor_bg.y,
-            self.cursor_bg.w,
-            self.cursor_bg.h,
-        );
+        // 1. Erase first: put the **clean** scene back under the old pointer.
+        //    The backdrop was captured before the pointer was drawn there, so
+        //    this restores the scene, never the previous pointer.
+        let (old_x, old_y, old_w, old_h) = self.cursor_bg.rect();
         self.restore_cursor_backdrop();
+        self.cursor_bg.drawn = None;
         let _ = self
             .damage
             .add(DamageRect::new(old_x, old_y, old_w, old_h), fb_w, fb_h);
-        // Save the scene at the new position, then draw the pointer over it.
+        // 2. Capture only after the erase, then draw: the saved pixels are the
+        //    scene under the new position with no pointer in it.
         if !self.capture_cursor_backdrop() {
             // Outside the framebuffer: no clean backdrop exists, so repaint.
             return self.present();
@@ -676,14 +711,18 @@ impl Compositor {
             return false;
         }
         let previous = (self.cursor_x, self.cursor_y);
-        self.cursor_x = self
-            .cursor_x
-            .saturating_add(dx)
-            .clamp(0, self.surface.width() as i32 - 1);
-        self.cursor_y = self
-            .cursor_y
-            .saturating_add(dy)
-            .clamp(0, self.surface.height() as i32 - 1);
+        let (width, height) = (self.surface.width() as u32, self.surface.height() as u32);
+        // Both axes clamp into the rows the compositor **owns and flushes**:
+        // the mirrored console band (`0..console_band_rows`) is painted by the
+        // text mirror and deliberately skipped by every flush, so a pointer
+        // there could be drawn and restored in the shadow surface but never on
+        // screen (D-54).
+        self.cursor_x = mmpolicy::clamp_cursor_x(self.cursor_x.saturating_add(dx), width);
+        self.cursor_y = mmpolicy::clamp_cursor_y(
+            self.cursor_y.saturating_add(dy),
+            crate::fb::console_band_rows(),
+            height,
+        );
         if previous == (self.cursor_x, self.cursor_y) {
             return false;
         }
@@ -729,14 +768,16 @@ impl Compositor {
         let old_cursor = (self.cursor_x, self.cursor_y);
         let old_buttons = self.buttons;
         if !event.overflow {
-            self.cursor_x = self
-                .cursor_x
-                .saturating_add(i32::from(event.dx))
-                .clamp(0, self.surface.width() as i32 - 1);
-            self.cursor_y = self
-                .cursor_y
-                .saturating_add(i32::from(event.dy))
-                .clamp(0, self.surface.height() as i32 - 1);
+            // Same owned-and-flushed row clamp as `pointer_move` (D-54).
+            self.cursor_x = mmpolicy::clamp_cursor_x(
+                self.cursor_x.saturating_add(i32::from(event.dx)),
+                self.surface.width() as u32,
+            );
+            self.cursor_y = mmpolicy::clamp_cursor_y(
+                self.cursor_y.saturating_add(i32::from(event.dy)),
+                crate::fb::console_band_rows(),
+                self.surface.height() as u32,
+            );
         }
         self.buttons = event.buttons;
 
@@ -1123,6 +1164,17 @@ impl Compositor {
                 }
             }
         }
+        // Record the footprint that was actually written (the same clip
+        // `capture_cursor_backdrop` saved), so the next partial present can
+        // prove its erase covers it (D-54).
+        self.cursor_bg.drawn = mmpolicy::clipped_cursor_rect(
+            self.cursor_x,
+            self.cursor_y,
+            CURSOR_W,
+            CURSOR_H,
+            self.surface.width() as u32,
+            self.surface.height() as u32,
+        );
     }
 
     /// Independent content checks for the initial proof scene. These expected
