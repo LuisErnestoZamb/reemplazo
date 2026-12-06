@@ -96,6 +96,10 @@ pub enum Error {
     /// No interface is a HID boot *mouse* (class 3, subclass 1,
     /// protocol 2) — the F1.5b pointer path's "try the next port".
     NotBootMouse,
+    /// No interface is the requested Apple geyser 3/4 trackpad interface
+    /// (class 3, protocol 0, that `bInterfaceNumber`) — packet 47's
+    /// composite claim. The walk never falls back to another interface.
+    NotGeyserTrackpad,
     /// The boot-keyboard interface has no interrupt-IN endpoint (zero
     /// endpoints, or endpoints that are interrupt-OUT / bulk / control).
     NoInterruptIn,
@@ -253,6 +257,23 @@ pub struct BootMouse {
     pub hid: HidDescriptor,
 }
 
+/// The Apple geyser 3/4 trackpad interface of a composite device
+/// (`05ac:021a`..`021c`, packet 47). Not a boot mouse: class 3 with
+/// **protocol 0** (none/vendor-specific), a 64-byte interrupt-IN pipe, and
+/// Apple's raw sensor protocol on the wire — the caller must run the geyser
+/// init before polling it, and must not send SET_IDLE/SET_PROTOCOL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeyserTrackpad {
+    /// bConfigurationValue for SET_CONFIGURATION (validated non-zero).
+    pub config_value: u8,
+    /// bInterfaceNumber this record describes (the claimed interface).
+    pub interface_number: u8,
+    /// The interface's interrupt-IN endpoint (`wMaxPacketSize == 64`).
+    pub endpoint: EndpointDescriptor,
+    /// The interface's HID descriptor.
+    pub hid: HidDescriptor,
+}
+
 /// Descriptor type constants used by the walk.
 const DT_DEVICE: u8 = 0x01;
 const DT_CONFIG: u8 = 0x02;
@@ -297,9 +318,9 @@ pub const MAX_REPORT_DESCRIPTOR_LEN: u16 = 1024;
 /// The HID **report descriptor itself is not consumed**: only its
 /// declared length is read, which is exactly what boot protocol needs.
 pub fn find_boot_keyboard(buf: &[u8]) -> Result<BootKeyboard, Error> {
-    match find_boot_interface(buf, 1)? {
-        BootIface::Keyboard(kbd) => Ok(kbd),
-        BootIface::Mouse(_) => Err(Error::NotBootKeyboard),
+    match find_interface(buf, Target::Boot(1))? {
+        Selected::Keyboard(kbd) => Ok(kbd),
+        _ => Err(Error::NotBootKeyboard),
     }
 }
 
@@ -307,21 +328,51 @@ pub fn find_boot_keyboard(buf: &[u8]) -> Result<BootKeyboard, Error> {
 /// protocol 2). Framing and endpoint rules are [`find_boot_keyboard`]'s; a
 /// configuration carrying only a keyboard returns [`Error::NotBootMouse`].
 pub fn find_boot_mouse(buf: &[u8]) -> Result<BootMouse, Error> {
-    match find_boot_interface(buf, 2)? {
-        BootIface::Mouse(mouse) => Ok(mouse),
-        BootIface::Keyboard(_) => Err(Error::NotBootMouse),
+    match find_interface(buf, Target::Boot(2))? {
+        Selected::Mouse(mouse) => Ok(mouse),
+        _ => Err(Error::NotBootMouse),
     }
 }
 
-/// Which boot interface one configuration walk selected.
-enum BootIface {
-    Keyboard(BootKeyboard),
-    Mouse(BootMouse),
+/// Find the **Apple geyser 3/4 trackpad** interface (packet 47): HID class 3,
+/// protocol 0 (none — Linux's `appletouch` binds it, and no HID report
+/// consumer exists for it), alternate setting 0, exactly the requested
+/// `bInterfaceNumber`, carrying a HID descriptor and an interrupt-IN endpoint
+/// with `wMaxPacketSize` **exactly 64** (`geyser4_info.datalen`; any other
+/// size is refused, never guessed).
+///
+/// The interface number is a selector, not a hint: a configuration whose
+/// requested interface is absent or malformed returns
+/// [`Error::NotGeyserTrackpad`] / the structural error, and the walk never
+/// falls back to a different interface. That is what keeps the claim to
+/// interface 1 of the composite (and If 0, the boot keyboard, is protocol 1,
+/// so it can never match).
+pub fn find_geyser_trackpad(buf: &[u8], interface_number: u8) -> Result<GeyserTrackpad, Error> {
+    match find_interface(buf, Target::GeyserTrackpad(interface_number))? {
+        Selected::Trackpad(trackpad) => Ok(trackpad),
+        _ => Err(Error::NotGeyserTrackpad),
+    }
 }
 
-/// The shared descriptor walk: exactly one of `find_boot_keyboard` /
-/// `find_boot_mouse`, selected by `protocol` (1 keyboard, 2 mouse).
-fn find_boot_interface(buf: &[u8], protocol: u8) -> Result<BootIface, Error> {
+/// Which interface one configuration walk selects.
+#[derive(Clone, Copy)]
+enum Target {
+    /// A HID boot interface of this protocol (1 keyboard, 2 mouse).
+    Boot(u8),
+    /// The geyser 3/4 trackpad interface with this `bInterfaceNumber`.
+    GeyserTrackpad(u8),
+}
+
+/// What one walk selected.
+enum Selected {
+    Keyboard(BootKeyboard),
+    Mouse(BootMouse),
+    Trackpad(GeyserTrackpad),
+}
+
+/// The shared descriptor walk: exactly one of the public finders, selected by
+/// [`Target`].
+fn find_interface(buf: &[u8], target: Target) -> Result<Selected, Error> {
     if buf.len() < 9 {
         return Err(Error::Truncated);
     }
@@ -352,7 +403,7 @@ fn find_boot_interface(buf: &[u8], protocol: u8) -> Result<BootIface, Error> {
     // An interface is finalized only when it is *complete* — i.e. when
     // the next interface descriptor starts or the walk ends — so an
     // interface whose HID/endpoints come later is never judged early.
-    let mut result: Option<BootIface> = None;
+    let mut result: Option<Selected> = None;
     let mut first_error: Option<Error> = None;
     let mut cur: Option<CurIface> = None;
     let mut off = 0usize;
@@ -379,7 +430,7 @@ fn find_boot_interface(buf: &[u8], protocol: u8) -> Result<BootIface, Error> {
                 }
                 // The previous interface is complete now.
                 if let Some(prev) = cur.take() {
-                    finalize(prev, config_value, protocol, &mut result, &mut first_error);
+                    finalize(prev, config_value, target, &mut result, &mut first_error);
                 }
                 cur = Some(CurIface {
                     number: desc[2],
@@ -420,7 +471,7 @@ fn find_boot_interface(buf: &[u8], protocol: u8) -> Result<BootIface, Error> {
     }
     // The last interface ends at the declared total.
     if let Some(last) = cur.take() {
-        finalize(last, config_value, protocol, &mut result, &mut first_error);
+        finalize(last, config_value, target, &mut result, &mut first_error);
     }
 
     if let Some(iface) = result {
@@ -429,31 +480,26 @@ fn find_boot_interface(buf: &[u8], protocol: u8) -> Result<BootIface, Error> {
     if let Some(e) = first_error {
         return Err(e); // candidate existed but was structurally broken
     }
-    Err(if protocol == 2 {
-        Error::NotBootMouse
-    } else {
-        Error::NotBootKeyboard
+    Err(match target {
+        Target::Boot(2) => Error::NotBootMouse,
+        Target::Boot(_) => Error::NotBootKeyboard,
+        Target::GeyserTrackpad(_) => Error::NotGeyserTrackpad,
     })
 }
 
-/// Validate one complete interface if it matches the requested boot protocol;
+/// Validate one complete interface if it matches the requested target;
 /// the first success wins, the first failure is remembered for reporting.
 fn finalize(
     iface: CurIface,
     config_value: u8,
-    protocol: u8,
-    result: &mut Option<BootIface>,
+    target: Target,
+    result: &mut Option<Selected>,
     first_error: &mut Option<Error>,
 ) {
-    if !iface.is_boot_candidate(protocol) || result.is_some() {
+    if !iface.matches(target) || result.is_some() {
         return;
     }
-    let outcome = if protocol == 2 {
-        iface.finish_mouse(config_value).map(BootIface::Mouse)
-    } else {
-        iface.finish(config_value).map(BootIface::Keyboard)
-    };
-    match outcome {
+    match iface.finish(config_value, target) {
         Ok(selected) => *result = Some(selected),
         Err(e) => {
             if first_error.is_none() {
@@ -483,18 +529,40 @@ struct CurIface {
 }
 
 impl CurIface {
-    /// A HID boot interface of the requested protocol on alternate
-    /// setting 0 (the boot interface has exactly one setting, HID 1.11
-    /// §7.1; protocol 1 = keyboard, 2 = mouse, §4.3).
-    fn is_boot_candidate(&self, protocol: u8) -> bool {
-        self.class == 0x03
-            && self.subclass == 0x01
-            && self.protocol == protocol
-            && self.alt_setting == 0
+    /// Is this interface the one the caller asked for?
+    ///
+    /// A HID boot interface of the requested protocol on alternate setting 0
+    /// (the boot interface has exactly one setting, HID 1.11 §7.1; protocol
+    /// 1 = keyboard, 2 = mouse, §4.3). The geyser trackpad is HID class 3
+    /// with protocol 0 (none) and is selected by its `bInterfaceNumber`;
+    /// the subclass is deliberately unconstrained (Apple's vendor interface
+    /// declares no meaningful subclass, and Linux's `appletouch` never looks
+    /// at it).
+    fn matches(&self, target: Target) -> bool {
+        if self.alt_setting != 0 {
+            return false;
+        }
+        match target {
+            Target::Boot(protocol) => {
+                self.class == 0x03 && self.subclass == 0x01 && self.protocol == protocol
+            }
+            Target::GeyserTrackpad(number) => {
+                self.class == 0x03 && self.protocol == 0 && self.number == number
+            }
+        }
+    }
+
+    /// Validate the collected descriptors into the selected record.
+    fn finish(&self, config_value: u8, target: Target) -> Result<Selected, Error> {
+        match target {
+            Target::Boot(2) => self.finish_mouse(config_value).map(Selected::Mouse),
+            Target::Boot(_) => self.finish_keyboard(config_value).map(Selected::Keyboard),
+            Target::GeyserTrackpad(_) => self.finish_geyser(config_value).map(Selected::Trackpad),
+        }
     }
 
     /// Validate the collected descriptors into a [`BootKeyboard`].
-    fn finish(&self, config_value: u8) -> Result<BootKeyboard, Error> {
+    fn finish_keyboard(&self, config_value: u8) -> Result<BootKeyboard, Error> {
         // The declared endpoint count must match the walk: a lie in
         // either direction (endpoint descriptors the interface does not
         // claim, or a claim with no descriptor) is malformed.
@@ -529,8 +597,8 @@ impl CurIface {
     }
 
     /// Validate a mouse candidate into a [`BootMouse`]. Identical framing
-    /// and endpoint rules to [`CurIface::finish`]; only the interface
-    /// protocol differs (checked by `is_mouse_candidate`).
+    /// and endpoint rules to [`CurIface::finish_keyboard`]; only the interface
+    /// protocol differs (checked by `matches`).
     fn finish_mouse(&self, config_value: u8) -> Result<BootMouse, Error> {
         if self.endpoint_count != self.declared_endpoints as usize {
             return Err(Error::Malformed);
@@ -551,6 +619,38 @@ impl CurIface {
             return Err(Error::Malformed);
         }
         Ok(BootMouse {
+            config_value,
+            interface_number: self.number,
+            endpoint: *ep,
+            hid,
+        })
+    }
+
+    /// Validate the geyser 3/4 trackpad interface: the same declared-endpoint
+    /// cross-check, HID descriptor and interrupt-IN requirement as the boot
+    /// finders, but the endpoint's `wMaxPacketSize` must be **exactly** the
+    /// 64-byte geyser report ([`crate::geyser::DATALEN`]) — a 8-byte boot
+    /// mouse pipe is refused, never guessed.
+    fn finish_geyser(&self, config_value: u8) -> Result<GeyserTrackpad, Error> {
+        if self.endpoint_count != self.declared_endpoints as usize {
+            return Err(Error::Malformed);
+        }
+        let hid = self.hid.ok_or(Error::Malformed)?;
+        if self.endpoint_count == 0 {
+            return Err(Error::NoInterruptIn);
+        }
+        let ep = self.endpoints[..self.endpoint_count]
+            .iter()
+            .flatten()
+            .find(|e| e.is_interrupt_in())
+            .ok_or(Error::NoInterruptIn)?;
+        if ep.max_packet_size != crate::geyser::DATALEN as u16 {
+            return Err(Error::Malformed);
+        }
+        if ep.interval == 0 {
+            return Err(Error::Malformed);
+        }
+        Ok(GeyserTrackpad {
             config_value,
             interface_number: self.number,
             endpoint: *ep,
@@ -1245,5 +1345,220 @@ mod boot_mouse_tests {
         assert_eq!(parse_boot_mouse(&[0x01, 0, 0, 0, 0]), Err(Error::Malformed));
         // Reserved button bits never reach the caller.
         assert_eq!(parse_boot_mouse(&[0xF8, 0, 0]).expect("masked").buttons, 0);
+    }
+}
+
+/// The composite claim of packet 47: the MacBook2,1's `05ac:021b` exposes
+/// If 0 (boot keyboard), If 1 (Apple's geyser trackpad, protocol 0, 64-byte
+/// interrupt pipe) and If 2 (consumer HID, also protocol 0). The finder must
+/// select **exactly** the requested interface number, never fall back by
+/// class/protocol, and must refuse a 64-byte-test failure rather than guess.
+#[cfg(test)]
+mod geyser_trackpad_tests {
+    use super::*;
+
+    /// If 1 of the composite, parameterised so each refusal is one field.
+    struct Trackpad {
+        present: bool,
+        protocol: u8,
+        max_packet: u16,
+        interval: u8,
+        declared_endpoints: u8,
+        hid: bool,
+    }
+
+    impl Trackpad {
+        fn good() -> Self {
+            Self {
+                present: true,
+                protocol: 0,
+                max_packet: 64,
+                interval: 1,
+                declared_endpoints: 1,
+                hid: true,
+            }
+        }
+    }
+
+    fn push_interface(cfg: &mut std::vec::Vec<u8>, iface: &Iface) {
+        // Interface descriptor (class 3 = HID, subclass 1 = boot).
+        cfg.extend_from_slice(&[
+            9,
+            0x04,
+            iface.number,
+            0,
+            iface.declared_endpoints,
+            0x03,
+            0x01,
+            iface.protocol,
+            0,
+        ]);
+        if iface.hid {
+            // HID descriptor (bcdHID 1.11, one report descriptor, 33 bytes).
+            cfg.extend_from_slice(&[9, 0x21, 0x11, 0x01, 0, 1, 0x22, 0x21, 0]);
+        } else {
+            // A non-HID class descriptor: framing-valid, semantically absent.
+            cfg.extend_from_slice(&[4, 0x24, 0x00, 0x00]);
+        }
+        cfg.extend_from_slice(&[
+            7,
+            0x05,
+            iface.endpoint,
+            0x03,
+            iface.max_packet as u8,
+            (iface.max_packet >> 8) as u8,
+            iface.interval,
+        ]);
+    }
+
+    /// One HID interface of the fixture: 9-byte interface, a HID (or
+    /// non-HID) class descriptor, and one interrupt-IN endpoint.
+    struct Iface {
+        number: u8,
+        protocol: u8,
+        endpoint: u8,
+        max_packet: u16,
+        interval: u8,
+        declared_endpoints: u8,
+        hid: bool,
+    }
+
+    fn composite(trackpad: &Trackpad) -> std::vec::Vec<u8> {
+        let mut body = std::vec::Vec::new();
+        // If 0: the boot keyboard (QEMU-shaped: 8-byte ep, bInterval 10).
+        push_interface(
+            &mut body,
+            &Iface {
+                number: 0,
+                protocol: 1,
+                endpoint: 0x81,
+                max_packet: 8,
+                interval: 10,
+                declared_endpoints: 1,
+                hid: true,
+            },
+        );
+        if trackpad.present {
+            push_interface(
+                &mut body,
+                &Iface {
+                    number: 1,
+                    protocol: trackpad.protocol,
+                    endpoint: 0x82,
+                    max_packet: trackpad.max_packet,
+                    interval: trackpad.interval,
+                    declared_endpoints: trackpad.declared_endpoints,
+                    hid: trackpad.hid,
+                },
+            );
+        }
+        // If 2: the consumer/eject HID — protocol 0 too, 8-byte pipe.
+        push_interface(
+            &mut body,
+            &Iface {
+                number: 2,
+                protocol: 0,
+                endpoint: 0x83,
+                max_packet: 8,
+                interval: 10,
+                declared_endpoints: 1,
+                hid: true,
+            },
+        );
+        let total = 9 + body.len();
+        let mut cfg = std::vec::Vec::new();
+        cfg.extend_from_slice(&[
+            9,
+            0x02,
+            total as u8,
+            (total >> 8) as u8,
+            3,    // bNumInterfaces
+            1,    // bConfigurationValue
+            0,    // iConfiguration
+            0xA0, // bus-powered, remote wakeup
+            50,   // bMaxPower
+        ]);
+        cfg.extend_from_slice(&body);
+        cfg
+    }
+
+    #[test]
+    fn the_composite_claims_interface_1_and_the_keyboard_stays_interface_0() {
+        let cfg = composite(&Trackpad::good());
+        let trackpad = find_geyser_trackpad(&cfg, 1).expect("the geyser trackpad");
+        assert_eq!(trackpad.config_value, 1);
+        assert_eq!(trackpad.interface_number, 1);
+        assert_eq!(trackpad.endpoint.address, 0x82);
+        assert_eq!(trackpad.endpoint.max_packet_size, 64);
+        assert_eq!(trackpad.endpoint.interval, 1);
+        assert_eq!(trackpad.hid.report_descriptor_length, 33);
+
+        // If 0 is the boot keyboard, and the boot mouse walk finds nothing.
+        let kbd = find_boot_keyboard(&cfg).expect("the boot keyboard");
+        assert_eq!(kbd.interface_number, 0);
+        assert_eq!(kbd.endpoint.address, 0x81);
+        assert_eq!(find_boot_mouse(&cfg), Err(Error::NotBootMouse));
+        // If 0 can never be selected as the trackpad: it is protocol 1.
+        assert_eq!(find_geyser_trackpad(&cfg, 0), Err(Error::NotGeyserTrackpad));
+    }
+
+    #[test]
+    fn a_missing_interface_never_falls_back_to_another_protocol_0_interface() {
+        // Without If 1 the request for interface 1 must fail: If 2 is also
+        // class 3 / protocol 0, and a fallback would claim the wrong pipe.
+        let mut trackpad = Trackpad::good();
+        trackpad.present = false;
+        let cfg = composite(&trackpad);
+        assert_eq!(find_geyser_trackpad(&cfg, 1), Err(Error::NotGeyserTrackpad));
+    }
+
+    #[test]
+    fn interface_1_must_declare_protocol_0() {
+        let mut trackpad = Trackpad::good();
+        trackpad.protocol = 1; // a second boot keyboard face — not the trackpad
+        let cfg = composite(&trackpad);
+        assert_eq!(find_geyser_trackpad(&cfg, 1), Err(Error::NotGeyserTrackpad));
+    }
+
+    #[test]
+    fn the_trackpad_endpoint_must_be_exactly_the_64_byte_report() {
+        for max_packet in [8u16, 32, 63, 65, 128] {
+            let mut trackpad = Trackpad::good();
+            trackpad.max_packet = max_packet;
+            let cfg = composite(&trackpad);
+            assert_eq!(
+                find_geyser_trackpad(&cfg, 1),
+                Err(Error::Malformed),
+                "wMaxPacketSize {max_packet} must be refused, not guessed"
+            );
+        }
+    }
+
+    #[test]
+    fn the_trackpad_interface_must_carry_a_hid_descriptor() {
+        let mut trackpad = Trackpad::good();
+        trackpad.hid = false;
+        let cfg = composite(&trackpad);
+        assert_eq!(find_geyser_trackpad(&cfg, 1), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn a_declared_endpoint_lie_or_zero_interval_is_malformed() {
+        let mut trackpad = Trackpad::good();
+        trackpad.declared_endpoints = 2; // one descriptor, a claim of two
+        let cfg = composite(&trackpad);
+        assert_eq!(find_geyser_trackpad(&cfg, 1), Err(Error::Malformed));
+
+        let mut trackpad = Trackpad::good();
+        trackpad.interval = 0; // USB 2.0 §9.6.6: bInterval 1..=255
+        let cfg = composite(&trackpad);
+        assert_eq!(find_geyser_trackpad(&cfg, 1), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn a_truncated_configuration_is_refused() {
+        let cfg = composite(&Trackpad::good());
+        assert_eq!(find_geyser_trackpad(&cfg[..9], 1), Err(Error::Truncated));
+        assert_eq!(find_geyser_trackpad(&cfg[..8], 1), Err(Error::Truncated));
     }
 }
