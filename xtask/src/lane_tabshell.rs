@@ -175,6 +175,36 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(150);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The D-53 periodic boot-ring line, parsed: `idle: NN% net: tx=T rx=R err=E`.
+///
+/// One line carries both observables so the ring's 50-row band keeps the boot
+/// markers on a photograph. The lane parses the shape and asserts the counters
+/// against the traffic it knows happened (the lazy DHCP lease) instead of
+/// pinning a number that depends on QEMU's timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdleReport {
+    percent: u8,
+    tx: u64,
+    rx: u64,
+    err: u64,
+}
+
+/// Parse exactly one report line. Anything else (a marker, a boot line) is
+/// `None`; a malformed *report* is also `None`, so the lane fails by timeout
+/// rather than accepting a half-written line.
+fn parse_idle_report(line: &str) -> Option<IdleReport> {
+    let rest = line.trim_end().strip_prefix("idle: ")?;
+    let (percent, rest) = rest.split_once("% net: tx=")?;
+    let (tx, rest) = rest.split_once(" rx=")?;
+    let (rx, err) = rest.split_once(" err=")?;
+    Some(IdleReport {
+        percent: percent.parse().ok()?,
+        tx: tx.parse().ok()?,
+        rx: rx.parse().ok()?,
+        err: err.parse().ok()?,
+    })
+}
+
 /// Packet 46: the one-shot PPM port published beside the sshd.
 const SHOT_PORT: u16 = 2226;
 /// The ssh/screenshot/fetch phase budget (the sshd session itself is a
@@ -244,6 +274,32 @@ impl Observer {
             match self.rx.recv_timeout(remaining) {
                 Ok(line) => self.store(line),
                 Err(_) => return Err(format!("timed out waiting for {marker}")),
+            }
+        }
+    }
+
+    /// Wait for the D-53 periodic report (`idle: …% net: …`) in stream order.
+    /// Lines before it are consumed; later lines stay queued.
+    fn wait_idle_report(&mut self, deadline: Instant) -> Result<IdleReport, String> {
+        loop {
+            while let Some(line) = self.pending.pop_front() {
+                if line.contains("FATAL") || line.contains("PANIC") {
+                    return Err(format!("guest halt before the idle report: {line}"));
+                }
+                if let Some(report) = parse_idle_report(&line) {
+                    return Ok(report);
+                }
+                if line.starts_with("idle: ") {
+                    return Err(format!("malformed idle report line: {line:?}"));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for the periodic idle report".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(line) => self.store(line),
+                Err(_) => return Err("timed out waiting for the periodic idle report".into()),
             }
         }
     }
@@ -710,6 +766,37 @@ fn drive(
         // original order predated the module actually being in the ISO).
         observer.wait(model::MARK_FAULT_RESUME, bounded(session, STEP_TIMEOUT))?;
         observer.wait("TABSHELL_DHCP_OK", bounded(session, STEP_TIMEOUT))?;
+        // D-53: the periodic boot-ring report. The lazy DHCP lease has just
+        // been proven, so the wire carried frames both ways: `tx` and `rx` must
+        // be non-zero (zero would mean the counters never ran or the OFFFER/ACK
+        // path broke), and `err` must be zero (QEMU's e1000 never fails a
+        // transmit; a failure here is a driver regression, not a flaky run).
+        // The percentage's exact value depends on QEMU's scheduling, so only
+        // its range is pinned — the quantitative idle gate is the existing
+        // `TABSHELL_IDLE_CPU_PM` sample below.
+        let first_report = observer.wait_idle_report(bounded(session, STEP_TIMEOUT))?;
+        if first_report.percent > 100 {
+            return Err(format!(
+                "idle report percentage out of range: {}",
+                first_report.percent
+            ));
+        }
+        if first_report.tx == 0 || first_report.rx == 0 {
+            return Err(format!(
+                "idle report counters saw no DHCP traffic: tx={} rx={} (the lease was proven)",
+                first_report.tx, first_report.rx
+            ));
+        }
+        if first_report.err != 0 {
+            return Err(format!(
+                "idle report counts {} failed transmits on an e1000 that cannot fail",
+                first_report.err
+            ));
+        }
+        println!(
+            "TABSHELL_IDLE_REPORT idle={}% tx={} rx={} err={}",
+            first_report.percent, first_report.tx, first_report.rx, first_report.err
+        );
         // Increment 2: the Home tab and the launcher's keyboard selection.
         expect_scene(
             &mut hmp,
@@ -918,6 +1005,20 @@ fn drive(
                 "idle CPU {permille}‰ exceeds the {IDLE_CPU_PERMILLE_MAX}‰ bound (two live pollers?)"
             ));
         }
+
+        // D-53: a **second** periodic report proves the line is on a cadence
+        // and that the frame counters are cumulative (they only grow). This
+        // runs after the 10 s CPU sample, so at least one more window elapsed.
+        let later_report = observer.wait_idle_report(bounded(session, STEP_TIMEOUT))?;
+        if later_report.tx < first_report.tx || later_report.rx < first_report.rx {
+            return Err(format!(
+                "the frame counters went backwards: {first_report:?} -> {later_report:?}"
+            ));
+        }
+        println!(
+            "TABSHELL_IDLE_REPORT_2 idle={}% tx={} rx={} err={}",
+            later_report.percent, later_report.tx, later_report.rx, later_report.err
+        );
 
         // §8-#10(c), F2: re-open the crash tab — a **fresh spawn after the
         // crash**, with the shell's two surfaces and the demo's one already
@@ -1342,6 +1443,45 @@ mod tests {
         assert_eq!(median_permille(&mut [1000.0, 0.0, 0.0]), 0);
         assert_eq!(median_permille(&mut [250.0, 150.0, 50.0]), 1500);
         assert_eq!(median_permille(&mut []), 0);
+    }
+
+    /// D-53: the periodic report's exact shape is parsed by the lane, so the
+    /// parser is pinned here — a format drift makes the lane wait forever
+    /// instead of silently passing. A marker line is not a report, and a
+    /// half-written report is refused rather than accepted.
+    #[test]
+    fn idle_report_line_is_parsed_exactly() {
+        let report = parse_idle_report("idle: 94% net: tx=12 rx=3 err=0\r\n")
+            .expect("the shipped shape must parse (CRLF included)");
+        assert_eq!(
+            report,
+            IdleReport {
+                percent: 94,
+                tx: 12,
+                rx: 3,
+                err: 0
+            }
+        );
+        assert_eq!(
+            parse_idle_report("idle: 0% net: tx=0 rx=0 err=0"),
+            Some(IdleReport {
+                percent: 0,
+                tx: 0,
+                rx: 0,
+                err: 0
+            })
+        );
+        assert!(parse_idle_report("TABSHELL_DHCP_OK 10.0.2.15").is_none());
+        assert!(
+            parse_idle_report("idle: 94% net: tx=12 rx=3").is_none(),
+            "a truncated report is refused"
+        );
+        assert!(parse_idle_report("idle: 94% net: tx=x rx=3 err=0").is_none());
+        assert!(
+            parse_idle_report("idle: 101% net: tx=1 rx=1 err=0").is_some(),
+            "range is the caller's check"
+        );
+        assert!(parse_idle_report("idle: 94%").is_none());
     }
 
     /// F1.5: the cursor-motion assertion accepts only changes inside the

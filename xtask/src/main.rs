@@ -49,6 +49,7 @@ mod abi;
 #[cfg(test)]
 mod bigstack_asm_test;
 mod build;
+mod d53_pins;
 mod desktop;
 mod disk;
 mod exit_guard;
