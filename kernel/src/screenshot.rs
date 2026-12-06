@@ -86,9 +86,12 @@ struct BuffersInner {
 }
 
 // SAFETY: single core. `arm` writes the header and progress before the
-// listener exists; `pump` is the only reader/writer and runs on the mainline
-// (never from an IRQ handler — `Stack::poll` is mainline-only). One transfer
-// at a time; no reference outlives a call.
+// listener exists; `pump` is the only reader/writer and never overlaps
+// itself: the services pump calls `Stack::poll` either inside the int 0x80
+// gate (yield path) or from the IRQ0 handler (timer path), both with
+// interrupts masked on this core, and the port can only be armed from an
+// sshd exec served by that same pump. One transfer at a time; no
+// reference outlives a call.
 unsafe impl Sync for Buffers {}
 
 static BUFFERS: Buffers = Buffers(UnsafeCell::new(BuffersInner {
@@ -176,7 +179,8 @@ pub(crate) fn abort(stack: &mut Stack, reason: &str) {
 }
 
 /// One bounded row batch of the armed transfer. Called from [`Stack::poll`]
-/// (mainline only); inert — one atomic load — unless armed.
+/// (the yield path and the IRQ0 timer slice); inert — one atomic load —
+/// unless armed.
 pub fn pump(stack: &mut Stack) {
     if !armed() {
         return;
@@ -271,8 +275,9 @@ pub fn pump(stack: &mut Stack) {
     let previous = sent;
     let mut budget = CALL_BUDGET;
 
-    // SAFETY: see `BUFFERS`: single core, mainline-only, one writer (this
-    // function) and no reference outlives the call. `header_len` was set by
+    // SAFETY: see `BUFFERS`: single core, one writer (this function) that
+    // never overlaps another pump, and no reference outlives the call.
+    // `header_len` was set by
     // `begin_transfer` from `ppm_header` on this same buffer.
     let buffers = unsafe { &mut *BUFFERS.0.get() };
 
@@ -371,7 +376,8 @@ fn begin_transfer() -> bool {
         return false;
     };
     let info = fb.info();
-    // SAFETY: see `BUFFERS`; `pump` is the only caller, on the mainline.
+    // SAFETY: see `BUFFERS`; `pump` is the only caller, and it never overlaps
+    // itself (single core; the timer and yield pump paths never run at once).
     let buffers = unsafe { &mut *BUFFERS.0.get() };
     let Some(header_len) = mmpolicy::ppm_header(info.width, info.height, &mut buffers.header)
     else {
