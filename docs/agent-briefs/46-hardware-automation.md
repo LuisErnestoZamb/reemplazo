@@ -248,3 +248,33 @@ slice is QEMU-green, not verified.
 2. **Screenshot transport: the raw port (:2226) armed by an authenticated
    sshd exec** — peer-bound, single transfer, disarmed after; the 256 B exec
    limit is respected (the exec ARMS, the port STREAMS).
+
+---
+
+## §8 Critic amendments (2026-12-06, Mistral Large — verdict READY-WITH-FIXES)
+
+1. **F1 (must fix — the packet's central claim was false for TX)**: the
+   shared `TxToken::consume` (`netstack.rs:220-227`) turns any
+   `send_frame` error into `FATAL` + `halt()`. In tabshell mode the pump's
+   first frame (ARP/DHCP DISCOVER) would be the FIRST TX ever on real
+   silicon — a broken sky2 would freeze the shell inside `sys_yield` with
+   no serial. Fix: a **pump-only soft-TX mode** in `netstack.rs` (in
+   scope; `sky2.rs` stays frozen) — the pump's frames log-and-drop on
+   error instead of halting; every other TX path keeps the fail-closed
+   behavior.
+2. **F2 (must fix) — the :2226 arm/disarm race spec**: the arm window is
+   LAN-exposed; wrong-peer connects abort + re-arm until deadline
+   (modeled on `netlog::pump`, `netlog.rs:210-224`); a named arm
+   deadline; one transfer → disarm (later connects RST). The PPM dump is
+   ~3 MB (3 B/px — not the 4 MB 32-bit framebuffer), row-batched through
+   the 4 KiB socket buffer.
+3. **F3 (precision pins)**: `service_due` is the *complement* of
+   `should_park_yield` (`mmpolicy/src/lib.rs:2267-2269`) — the test
+   vector must match the predicate, not contradict it; the pump placement
+   in `sys_yield` must avoid the half-switched window between
+   `yield_current()` and the park check (the F1-fix's own ordering); pin
+   the pump's stack budget (the caller's 16 KiB kernel stack; the D-48
+   stack-guard fix is still open); pin lanes' marker vectors rather than
+   hardcoded counts.
+
+§7 decisions stand as answered: network in background, the raw :2226 port armed by authenticated exec.
