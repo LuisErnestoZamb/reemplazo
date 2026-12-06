@@ -160,6 +160,37 @@ impl Scheduler {
         self.queue.get(..self.len)?.iter().position(|&p| p == pid)
     }
 
+    /// Drop ring entries that can never be picked again: a pid whose PCB is
+    /// gone (stale generation), `Unused` (reaped) or `Exited` (tombstone).
+    /// `Blocked` entries stay in the ring: `unblock` makes them `Ready`
+    /// without re-enqueueing, so dropping one would strand the process.
+    ///
+    /// `head` is remapped onto the same logical entry, so the round-robin
+    /// order across a compaction is unchanged. Called only before an append
+    /// would overflow the fixed ring; the picker never compacts.
+    fn compact_queue(&mut self) {
+        let mut kept = 0usize;
+        let mut head = 0usize;
+        for read in 0..self.len {
+            if read == self.head {
+                // The first surviving entry at/after the old head is the new
+                // head; if none survives, the modulo below wraps to 0.
+                head = kept;
+            }
+            let pid = self.queue[read];
+            let live = match self.proc(pid) {
+                Some(p) => p.state != State::Exited && p.state != State::Unused,
+                None => false,
+            };
+            if live {
+                self.queue[kept] = pid;
+                kept += 1;
+            }
+        }
+        self.len = kept;
+        self.head = if kept == 0 { 0 } else { head % kept };
+    }
+
     /// Scan at most `len` entries starting at `from`, wrapping. `len == 0`
     /// is handled before any modulo, so no division by zero is possible.
     fn next_ready(&self, from: usize) -> Option<usize> {
@@ -435,10 +466,8 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     let s = sched_mut();
 
     // Find a free slot for spawning (excluding PID0).
-    // The queue is NOT compacted on reap to preserve RR indices;
-    // spawned PIDs are appended at s.len regardless of whether
-    // earlier slots were freed. This keeps O(1) spawn at the cost
-    // of O(n) queue iteration in the picker (n = live count).
+    // The queue is not compacted on reap (RR indices stay stable); it is
+    // compacted only when it is full, right before an append (see below).
     let slot = s.find_free_slot()?;
 
     // Get the current generation for this slot, increment for new allocation
@@ -494,8 +523,21 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     // SAFETY: `p.fpu.0` is 16-byte aligned and 512 writable bytes inside a
     // static PCB; single core, IF=0 (guard held), ring 0.
     unsafe { crate::idt::fxsave(p.fpu.0.as_mut_ptr()) };
+    // The ring is fixed at MAX_PROCS and is never compacted on reap (RR
+    // indices are preserved), so repeated spawn/reap churn fills it with
+    // dead entries. Compact them before appending; if the ring is still
+    // full of live entries, refuse the spawn instead of indexing past it.
+    // `get_mut` is the only writer, so an out-of-bounds append is
+    // structurally impossible and a full ring is an error, never a panic.
+    if s.len >= MAX_PROCS {
+        s.compact_queue();
+    }
+    let Some(entry) = s.queue.get_mut(s.len) else {
+        serial_println!("sched: spawn refused: pid ring full");
+        return None;
+    };
     s.procs[slot] = p;
-    s.queue[s.len] = encoded_pid;
+    *entry = encoded_pid;
     s.len += 1;
     Some(encoded_pid)
 }
@@ -562,8 +604,9 @@ pub fn reap_pcb(pid: u32) {
         let new_generation = p.generation.wrapping_add(1);
         p.generation = new_generation;
         p.state = State::Unused;
-        // Note: the queue entry is NOT removed — future spawns append at
-        // s.len, preserving RR queue indices. The picker skips non-Ready states.
+        // Note: the queue entry is not removed here — RR queue indices stay
+        // stable; `compact_queue` drops dead entries the next time the ring
+        // is full. The picker skips non-Ready states meanwhile.
     }
 }
 
@@ -1125,7 +1168,34 @@ pub fn prove() {
     }
 
     reset();
+    prove_queue_capacity();
+    reset();
     serial_println!("SCHED_OK"); // machine-checked by `cargo xtask smoke`
+}
+
+/// Capacity pin (F-top-1): the pid ring is fixed at `MAX_PROCS` and is never
+/// compacted on reap (RR indices stay stable), so a shell that opens and
+/// closes tabs accumulates dead entries until an append would index past the
+/// array. Seven spawn/exit/reap cycles fill the ring; the eighth spawn must
+/// compact the dead entries and succeed. Before compaction this exact
+/// sequence panicked on `queue[MAX_PROCS]` and halted the machine.
+fn prove_queue_capacity() {
+    for _ in 0..(MAX_PROCS - 1) {
+        let Some(pid) = spawn(0x3000, read_cr3()) else {
+            fatal("queue proof: spawn refused below capacity");
+        };
+        if !exit(pid) {
+            fatal("queue proof: exit refused");
+        }
+        reap_pcb(pid);
+    }
+    let Some(pid) = spawn(0x4000, read_cr3()) else {
+        fatal("queue proof: spawn refused at capacity");
+    };
+    if !exit(pid) {
+        fatal("queue proof: exit refused");
+    }
+    reap_pcb(pid);
 }
 
 /// A CPL3 #PF/#GP kills the offending process.
