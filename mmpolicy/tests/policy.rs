@@ -1805,50 +1805,65 @@ fn stalled_frame_step_is_cadence_independent() {
 
 fn bar(
     idle_percent: u8,
-    tx: u64,
-    rx: u64,
-    err: u64,
+    net: (u64, u64, u64),
     dhcp: u8,
-    dhcp_address: [u8; 4],
     sshd_up: bool,
+    temp_c: Option<u8>,
+    fan_rpm: Option<u16>,
 ) -> mmpolicy::StatusBar {
+    let (tx, rx, err) = net;
     mmpolicy::StatusBar {
         idle_percent,
         tx,
         rx,
         err,
         dhcp,
-        dhcp_address,
         sshd_up,
+        temp_c,
+        fan_rpm,
     }
 }
 
 #[test]
 fn the_status_bar_line_is_exact() {
-    let mut out = [0u8; 80];
-    let n = bar(94, 12, 3, 0, mmpolicy::DHCP_PENDING, [0; 4], true).render(&mut out);
+    let mut out = [0u8; 160];
+    // QEMU's fail-soft placeholders: no DTS target and no SMC answer, so the
+    // thermal fields are absent and render `--`, never a fabricated zero.
+    let n = bar(94, (12, 3, 0), mmpolicy::DHCP_PENDING, true, None, None).render(&mut out);
     assert_eq!(
         &out[..n],
-        b"idle: 94%  net: tx=12 rx=3 err=0  dhcp: pending  sshd: up"
+        b"idle: 94%  net: tx=12 rx=3 err=0  dhcp: pending  sshd: up  temp: -- fan: --"
     );
+    // The bar carries the values the thermal policy derives:
+    // `dts_celsius` turns the DTS readout into an absolute temperature and
+    // `smc_fan_rpm` converts the SMC's quarter-RPM register. The DHCP
+    // address is not a bar field -- it lives in the TABSHELL_DHCP_OK marker.
     let n = bar(
         100,
-        4_294_967_295,
-        7,
-        2,
+        (4_294_967_295, 7, 2),
         mmpolicy::DHCP_OK,
-        [10, 0, 2, 15],
         true,
+        mmpolicy::dts_celsius(42, Some(100)),
+        Some(mmpolicy::smc_fan_rpm(1793 << 2)),
     )
     .render(&mut out);
     assert_eq!(
         &out[..n],
-        b"idle: 100%  net: tx=4294967295 rx=7 err=2  dhcp: OK 10.0.2.15  sshd: up"
+        b"idle: 100%  net: tx=4294967295 rx=7 err=2  dhcp: OK  sshd: up  temp: 58C fan: 1793rpm"
     );
-    let n = bar(0, 0, 0, 0, mmpolicy::DHCP_TIMEOUT, [0; 4], false).render(&mut out);
+    // A genuine zero reading is not an absent one: only `None` renders `--`.
+    let n = bar(
+        0,
+        (0, 0, 0),
+        mmpolicy::DHCP_TIMEOUT,
+        false,
+        Some(0),
+        Some(0),
+    )
+    .render(&mut out);
     assert_eq!(
         &out[..n],
-        b"idle: 0%  net: tx=0 rx=0 err=0  dhcp: TIMEOUT  sshd: down"
+        b"idle: 0%  net: tx=0 rx=0 err=0  dhcp: TIMEOUT  sshd: down  temp: 0C fan: 0rpm"
     );
 }
 
@@ -1857,13 +1872,21 @@ fn the_status_bar_truncates_instead_of_wrapping() {
     // A bar that does not fit is cut at the row width: it must never spill
     // into a second row (that would scroll the console the bar lives in).
     let mut out = [0u8; 24];
-    let n = bar(94, 12, 3, 0, mmpolicy::DHCP_OK, [10, 0, 2, 15], true).render(&mut out);
+    let n = bar(
+        94,
+        (12, 3, 0),
+        mmpolicy::DHCP_OK,
+        true,
+        Some(58),
+        Some(1793),
+    )
+    .render(&mut out);
     assert_eq!(n, 24);
     assert_eq!(&out[..n], b"idle: 94%  net: tx=12 rx");
     // Zero capacity is legal and writes nothing.
     let mut empty = [0u8; 0];
     assert_eq!(
-        bar(94, 1, 1, 0, mmpolicy::DHCP_PENDING, [0; 4], true).render(&mut empty),
+        bar(94, (1, 1, 0), mmpolicy::DHCP_PENDING, true, None, None).render(&mut empty),
         0
     );
 }
