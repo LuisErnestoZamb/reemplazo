@@ -31,7 +31,7 @@ pub(crate) mod tests {
     fn a_pointer_report_presents_only_the_pointer() {
         let compositor = code("kernel/src/gfx/compositor.rs");
         let body = block_after(&compositor, "pub fn present_cursor(", "compositor.rs");
-        for gate in ["!self.cursor_bg.valid", "self.dirty", "self.full_damage"] {
+        for gate in ["self.dirty", "self.full_damage", "erase_matches_draw()"] {
             assert!(
                 body.contains(gate),
                 "present_cursor must degrade to a full present when {gate} is pending"
@@ -69,6 +69,45 @@ pub(crate) mod tests {
         assert!(
             mouse_arm.contains("mouse_ok("),
             "the mouse arm must keep the MOUSE_OK marker"
+        );
+    }
+
+    /// D-54, the trail: the partial present must **erase before it captures**,
+    /// and it must refuse the partial path unless the saved backdrop sits
+    /// exactly where the pointer was drawn (`erase_matches_draw`). A capture
+    /// that runs while the old pointer is still on the surface saves pointer
+    /// pixels and repaints them on the next restore — a trail.
+    #[test]
+    fn the_pointer_backdrop_erases_before_it_captures() {
+        let compositor = code("kernel/src/gfx/compositor.rs");
+        let body = block_after(&compositor, "pub fn present_cursor(", "compositor.rs");
+        let restore = index_of(body, "self.restore_cursor_backdrop()", "present_cursor");
+        let capture = index_of(body, "self.capture_cursor_backdrop()", "present_cursor");
+        let draw = index_of(body, "self.draw_cursor()", "present_cursor");
+        assert!(
+            restore < capture && capture < draw,
+            "present_cursor must erase, then capture, then draw ({restore} < {capture} < {draw})"
+        );
+        assert!(
+            body.contains("self.cursor_bg.drawn = None"),
+            "the erase must clear the drawn footprint before the capture"
+        );
+
+        // The gate itself: the partial path is refused unless the backdrop's
+        // rectangle is the drawn one.
+        let helper = code("kernel/src/gfx/compositor.rs");
+        let check = block_after(&helper, "fn erase_matches_draw(", "compositor.rs");
+        assert!(
+            check.contains("self.drawn == Some(self.rect())"),
+            "the backdrop must prove it sits under the drawn pointer"
+        );
+
+        // The pointer never enters the mirror-owned band, whose rows no flush
+        // writes; a pointer there could never be erased on screen.
+        let moves = block_after(&compositor, "pub fn pointer_move(", "compositor.rs");
+        assert!(
+            moves.contains("mmpolicy::clamp_cursor_y") && moves.contains("console_band_rows()"),
+            "pointer motion must clamp below the mirrored console band"
         );
     }
 
@@ -133,7 +172,7 @@ pub(crate) mod tests {
             "the line must be rate-limited by the pinned period"
         );
         assert!(
-            idle.contains("mmpolicy::idle_percent("),
+            idle.contains("mmpolicy::idle_window("),
             "the percentage comes from the host-tested policy"
         );
         // The shipped line shape, pinned on the raw bytes (the format string is
@@ -145,25 +184,105 @@ pub(crate) mod tests {
         );
     }
 
-    /// The meter counts real parks at both sleep sites; the idle percentage is
-    /// not a guess derived from loop counters.
+    /// The meter's unit is the **parked tick**, not a park call (D-54): a park
+    /// site sets the one-bit latch, IRQ0 consumes it and counts the tick, and
+    /// the line is the parked-ticks-over-ticks window. A busy-spinning loop
+    /// sets no latch, so it can no longer read as idle.
     #[test]
     fn the_idle_meter_counts_the_park_sites() {
         let power = code("kernel/src/power.rs");
         let syscall_park = block_after(&power, "pub(crate) unsafe fn idle_syscall(", "power.rs");
         assert!(
             syscall_park.contains("crate::idle::note_park()"),
-            "the syscall park must be counted"
+            "the syscall park must arm the latch"
         );
-        let idle = block_after(&power, "pub(crate) fn idle(", "power.rs");
+        let idle_step = block_after(&power, "pub(crate) fn idle(", "power.rs");
         assert!(
-            idle.contains("crate::idle::note_park()"),
-            "the kernel-mode sleep must be counted too"
+            idle_step.contains("crate::idle::note_park()"),
+            "the kernel-mode sleep must arm the latch too"
         );
+
+        let idle = code("kernel/src/idle.rs");
+        let latch = block_after(&idle, "pub(crate) fn note_park(", "idle.rs");
+        assert!(
+            latch.contains("PARKED_LATCH.store(true"),
+            "the park site must set the per-tick latch"
+        );
+        let tick = block_after(&idle, "pub(crate) fn on_pit_tick(", "idle.rs");
+        assert!(
+            tick.contains("PARKED_LATCH.swap(false") && tick.contains("PARKED_TICKS.fetch_add"),
+            "the IRQ0 tick must consume the latch and count the parked tick"
+        );
+        assert!(
+            idle.contains("mmpolicy::idle_window("),
+            "the printed percentage is the parked-tick window, not a park count"
+        );
+        // The timer path owns the consumption: counting it anywhere else would
+        // let a tick arrive between the park and its accounting.
+        let pit = code("kernel/src/pit.rs");
+        let on_tick = block_after(&pit, "pub fn tick(", "pit.rs");
+        assert!(
+            on_tick.contains("crate::idle::on_pit_tick()"),
+            "pit::tick must count the parked tick inside the IRQ"
+        );
+
         let events = code("kernel/src/userland/gfx_event.rs");
         assert!(
             events.contains("crate::idle::report_due_now()"),
             "the shell's wait loop is where the periodic line is sampled"
+        );
+    }
+
+    /// D-54: the parked shell must still pump. IRQ0 is the only wakeup a
+    /// `sti; hlt` park sees, so the bounded network slice runs from the timer
+    /// path — before `pit::on_tick`'s PREEMPT_USER_ONLY filter, which skips
+    /// the ring-0 frame the shell parks in.
+    #[test]
+    fn the_timer_path_pumps_services_without_blocking() {
+        let idt = code("kernel/src/idt.rs");
+        let timer_arm = block_after(&idt, "32 => {", "idt.rs");
+        assert!(
+            timer_arm.contains("crate::services::tick_timer()"),
+            "the IRQ0 arm must run the bounded services slice"
+        );
+        let timer_at = index_of(timer_arm, "crate::services::tick_timer()", "idt.rs");
+        let seam_at = index_of(timer_arm, "crate::pit::on_tick(frame)", "idt.rs");
+        assert!(
+            timer_at < seam_at,
+            "the pump must run before the scheduler seam (the parked frame is ring 0)"
+        );
+
+        let services = code("kernel/src/services.rs");
+        let irq_step = block_after(&services, "pub fn tick_timer(", "services.rs");
+        assert!(
+            irq_step.contains("network_step("),
+            "the timer slice must do the bounded network step"
+        );
+        assert!(
+            !irq_step.contains("serve_ready"),
+            "the timer slice must never block on an sshd session"
+        );
+        assert!(
+            irq_step.contains("due(&LAST_TIMER_TICK)"),
+            "the timer slice needs its own per-tick gate"
+        );
+        // The marker is a string literal (blanked by the projection), so the
+        // exact shipped bytes are pinned instead: one site, one line.
+        let text = raw("kernel/src/services.rs");
+        assert!(
+            text.contains("serial_println!(\"TABSHELL_TIMER_PUMP_OK\")"),
+            "the timer slice must prove it ran (the lane's marker)"
+        );
+        assert_eq!(
+            text.matches("\"TABSHELL_TIMER_PUMP_OK\"").count(),
+            1,
+            "exactly one site prints the timer-pump marker"
+        );
+        let yield_step = block_after(&services, "pub fn tick()", "services.rs");
+        assert!(
+            yield_step.contains("due(&LAST_TICK)")
+                && yield_step.contains("crate::sshd::serve_ready"),
+            "the yield slice keeps the sshd session and its own gate"
         );
     }
 }

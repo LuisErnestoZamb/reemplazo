@@ -1,4 +1,5 @@
-//! Idle accounting and the periodic boot-ring report (D-53).
+//! Idle accounting and the periodic boot-ring report (D-53, made honest by
+//! D-54).
 //!
 //! The D-53 fan finding is a **measured** CPU-duty problem: with a live
 //! trackpad the tab shell never leaves the poll path long enough to park. The
@@ -7,13 +8,20 @@
 //! text console (the "boot ring", rows `0..fb::console_band_rows()`) carries
 //! the rolling idle percentage and the driver-boundary frame counters.
 //!
-//! # Why parks, not a timer
+//! # Why a per-tick parked latch, not a park count
 //!
-//! The only preemptible wakeup is IRQ0 at 100 Hz, so one park (`sti; hlt;
-//! cli`) spends at most one PIT tick. `parked / ticks` over a window is the
-//! fraction of ticks the CPU slept through — the same quantity a duty-cycle
-//! meter would report, derived from the real park sites instead of an
-//! estimate. Kernel-mode sleeps count too: they park the same core.
+//! The D-53 meter counted **park calls**. A busy-spinning loop that never
+//! parks still reports a number (and a loop that calls `yield` but never
+//! `hlt` reports 100 %), so the operator's `idle: 100%` with the fan at full
+//! could not distinguish "the CPU sleeps" from "the CPU spins" (D-54's
+//! honesty gap).
+//!
+//! The honest unit is the **tick**: the only preemptible wakeup is IRQ0 at
+//! 100 Hz. A park site sets a one-bit latch immediately before `hlt`; the
+//! IRQ0 handler consumes that latch and counts the tick as parked. So
+//! `parked_ticks / ticks` is the fraction of ticks whose wakeup found the CPU
+//! asleep — the same quantity a duty-cycle meter reports. A busy-spin window
+//! sets no latch and reads 0 %.
 //!
 //! # Why no new syscall
 //!
@@ -23,14 +31,17 @@
 //! The ring-3 shell needs no read path: the operator reads the screen and the
 //! lane reads the serial mirror of the same line.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Parks entered since boot (one per `hlt` sleep).
-static PARKS: AtomicU64 = AtomicU64::new(0);
+/// One-bit per-tick latch: set by a park site immediately before `hlt`,
+/// consumed by the IRQ0 handler on the tick that wakes the CPU.
+static PARKED_LATCH: AtomicBool = AtomicBool::new(false);
+/// Ticks whose wakeup found the latch set (the CPU slept through the tick).
+static PARKED_TICKS: AtomicU64 = AtomicU64::new(0);
 /// PIT tick at the previous report (the window's left edge).
 static LAST_TICKS: AtomicU64 = AtomicU64::new(0);
-/// `PARKS` at the previous report.
-static LAST_PARKS: AtomicU64 = AtomicU64::new(0);
+/// `PARKED_TICKS` at the previous report.
+static LAST_PARKED_TICKS: AtomicU64 = AtomicU64::new(0);
 /// `clock::now_ms()` of the previous report (the cadence gate).
 static LAST_REPORT_MS: AtomicU64 = AtomicU64::new(0);
 /// Second counter-free report guard: the line is printed at most once per
@@ -38,10 +49,24 @@ static LAST_REPORT_MS: AtomicU64 = AtomicU64::new(0);
 /// only happen through a nested syscall path; the guard keeps the ring calm).
 static REPORTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Count one park. Called from the (only) two sleep sites in `power`: the
-/// syscall park and the kernel-mode idle step.
+/// Arm the latch: the caller is about to `hlt`. Called from the (only) two
+/// sleep sites in `power`: the syscall park and the kernel-mode idle step.
+///
+/// The latch is a **bit**, not a counter: two parks inside one tick are one
+/// parked tick, which is exactly the 100 Hz resolution the meter claims.
 pub(crate) fn note_park() {
-    PARKS.fetch_add(1, Ordering::Relaxed);
+    PARKED_LATCH.store(true, Ordering::Relaxed);
+}
+
+/// Consume the latch for the tick that is firing (IRQ0, `pit::tick`).
+///
+/// Runs in the interrupt handler with interrupts masked on the single core, so
+/// the `swap` cannot race a park site. A tick whose wakeup did not come from a
+/// park leaves the latch clear and counts nothing.
+pub(crate) fn on_pit_tick() {
+    if PARKED_LATCH.swap(false, Ordering::Relaxed) {
+        PARKED_TICKS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Print the periodic `idle: NN% net: tx=.. rx=.. err=..` line when the window
@@ -58,13 +83,10 @@ pub(crate) fn report_due_now() {
     }
     LAST_REPORT_MS.store(now, Ordering::Relaxed);
     let ticks = crate::pit::ticks();
-    let parks = PARKS.load(Ordering::Relaxed);
+    let parked_ticks = PARKED_TICKS.load(Ordering::Relaxed);
     let previous_ticks = LAST_TICKS.swap(ticks, Ordering::Relaxed);
-    let previous_parks = LAST_PARKS.swap(parks, Ordering::Relaxed);
-    let percent = mmpolicy::idle_percent(
-        parks.saturating_sub(previous_parks),
-        ticks.saturating_sub(previous_ticks),
-    );
+    let previous_parked = LAST_PARKED_TICKS.swap(parked_ticks, Ordering::Relaxed);
+    let percent = mmpolicy::idle_window(previous_parked, parked_ticks, previous_ticks, ticks);
     let (tx, rx, err) = crate::netstack::frame_counters();
     // ONE line: the ring's 50-row band must keep the boot markers visible on a
     // photograph. 12 lines/minute leaves ~4 minutes of history on the panel.
