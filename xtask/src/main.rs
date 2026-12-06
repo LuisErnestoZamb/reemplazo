@@ -66,6 +66,7 @@ mod lane_tabshell;
 mod lane_user;
 mod log;
 mod mocks;
+mod power_pins;
 mod production;
 mod qemu;
 mod stdhello_test;
