@@ -68,6 +68,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod geyser;
+
 #[cfg(test)]
 extern crate std;
 
