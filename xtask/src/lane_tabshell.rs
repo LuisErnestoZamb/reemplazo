@@ -700,8 +700,16 @@ fn drive(
         )?;
         // Packet 46: combined mode's first real service step — the lazy DHCP
         // proof prints its marker once (and never `DHCP_OK`).
-        observer.wait("TABSHELL_DHCP_OK", bounded(session, STEP_TIMEOUT))?;
+        //
+        // Stream order matters: the observer scans its pending queue from the
+        // front, and the lease is produced by the shell's own first
+        // `sys_yield`s, i.e. **after** the shell's boot markers. The
+        // self-test's resume marker is printed by `run()` before the loop, so
+        // it is asserted first; waiting for it after the lease would have
+        // dropped it while scanning to `TABSHELL_DHCP_OK` (the packet's
+        // original order predated the module actually being in the ISO).
         observer.wait(model::MARK_FAULT_RESUME, bounded(session, STEP_TIMEOUT))?;
+        observer.wait("TABSHELL_DHCP_OK", bounded(session, STEP_TIMEOUT))?;
         // Increment 2: the Home tab and the launcher's keyboard selection.
         expect_scene(
             &mut hmp,
@@ -1063,6 +1071,29 @@ pub(crate) fn tabshell(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Observer::wait` scans its pending queue from the front and drops what
+    /// it passes, so the waits must follow the serial order. The shell's
+    /// self-test prints `TABSHELL_FAULT_RESUME_OK` before its loop starts, and
+    /// the lazy lease is produced by the loop's own `sys_yield`s — so the
+    /// resume wait must come first. Reversing them (packet 46's original
+    /// order, written before the `sshd` module was actually inside the ISO)
+    /// drops the resume line while scanning to the lease and the next wait
+    /// times out.
+    #[test]
+    fn the_resume_wait_precedes_the_dhcp_wait() {
+        let source = include_str!("lane_tabshell.rs");
+        let resume = source
+            .find("observer.wait(model::MARK_FAULT_RESUME, bounded(session, STEP_TIMEOUT))?;")
+            .expect("the resume wait");
+        let dhcp = source
+            .find("observer.wait(\"TABSHELL_DHCP_OK\", bounded(session, STEP_TIMEOUT))?;")
+            .expect("the lease wait");
+        assert!(
+            resume < dhcp,
+            "the order-sensitive observer must wait for the resume marker first"
+        );
+    }
 
     /// The boot vector is pinned in order: reordering it (or dropping a
     /// marker) is a lane change, not a refactor.
