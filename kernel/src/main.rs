@@ -54,7 +54,9 @@ mod platform;
 mod port;
 mod power;
 mod rtc;
+mod screenshot;
 mod sdhost;
+mod services;
 mod shell;
 mod sky2;
 mod smbus;
@@ -466,7 +468,12 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // Hardware bring-up mode: an `sshd` module means "serve sshd on
     // the real LAN instead of running the smoke chain" — the only
     // observability channel this machine has (no serial port).
-    if let Some(len) = sshd_len {
+    // A boot carrying **both** flags is the combined tab-shell mode
+    // (packet 46): the shell wins and owns the services pump, so this
+    // branch is tabshell-exclusive.
+    if let Some(len) = sshd_len
+        && !tabshell
+    {
         // SAFETY: `SSHD_MODULE` is written once by
         // `capture_sshd_module` before the allocator exists; single
         // core, interrupts still off during capture, read-only here.
@@ -592,6 +599,30 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         mouse::init();
         if !mouse::available() && !usb::pointer_available() {
             serial_println!("TABSHELL_MOUSE_UNAVAILABLE");
+        }
+        // Combined mode (packet 46): the same boot carrying the 64-byte
+        // `sshd` module turns the shell into the remote console — static
+        // address, sshd/netlog listeners, lazy DHCP and the service pump
+        // that runs from `sys_yield`. Every failure here is one serial line,
+        // never a halt: the keyboard-only shell is the fallback.
+        if let Some(len) = sshd_len {
+            // SAFETY: `SSHD_MODULE` is written once by
+            // `capture_sshd_module` before the allocator exists; single
+            // core, interrupts still off during capture, read-only here.
+            let raw = unsafe {
+                core::slice::from_raw_parts(core::ptr::addr_of!(SSHD_MODULE) as *const u8, len)
+            };
+            match crate::keyfile::module_config(raw) {
+                Some(cfg) => match stack.as_mut() {
+                    Some(stack) => crate::services::arm(stack, cfg),
+                    None => serial_println!(
+                        "hw: tabshell: no NIC — network services stay off (keyboard-only shell)"
+                    ),
+                },
+                None => serial_println!(
+                    "hw: tabshell: sshd module malformed (want 64 bytes) — network services stay off"
+                ),
+            }
         }
         // The framebuffer mirror and the compositor are installed here, and
         // console ownership transfers to the spawned shell (load.rs).

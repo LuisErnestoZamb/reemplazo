@@ -78,17 +78,9 @@ pub(super) fn take_fail() -> Option<&'static [u8]> {
 pub(crate) fn serve_once(stack: &mut Stack, cfg: &ServerConfig) -> bool {
     // The fingerprint is public material: it is what an operator
     // compares out of band. The seed behind it is never printed.
-    let mut host_seed = cfg.host_seed;
-    let signing = SigningKey::from_bytes(&host_seed);
-    host_seed.fill(0);
-    let mut blob = [0u8; ssh_wire::ED25519_KEY_BLOB_LEN];
-    let blob_len = match ssh_wire::ed25519_key_blob(&signing.verifying_key().to_bytes(), &mut blob)
-    {
-        Some(n) => n,
-        None => {
-            serial_println!("sshd: host key blob does not fit");
-            return false;
-        }
+    let Some((signing, blob, blob_len)) = host_identity(cfg) else {
+        serial_println!("sshd: host key blob does not fit");
+        return false;
     };
     ssh::print_public_key("sshd: host key (ssh-ed25519)", &blob[..blob_len]);
 
@@ -226,5 +218,80 @@ pub(crate) fn serve_once(stack: &mut Stack, cfg: &ServerConfig) -> bool {
             idle();
         }
     }
+    served
+}
+
+/// Derive the host signing key and its wire blob from the disk/module
+/// configuration. The seed is zeroed after the key is built; the blob is
+/// public material (the fingerprint an operator compares out of band).
+fn host_identity(
+    cfg: &ServerConfig,
+) -> Option<(SigningKey, [u8; ssh_wire::ED25519_KEY_BLOB_LEN], usize)> {
+    let mut host_seed = cfg.host_seed;
+    let signing = SigningKey::from_bytes(&host_seed);
+    host_seed.fill(0);
+    let mut blob = [0u8; ssh_wire::ED25519_KEY_BLOB_LEN];
+    let blob_len = ssh_wire::ed25519_key_blob(&signing.verifying_key().to_bytes(), &mut blob)?;
+    Some((signing, blob, blob_len))
+}
+
+/// Serve one client that has **already** completed the TCP handshake —
+/// the combined-mode (`tabshell` + `sshd` module) mirror of [`serve_once`],
+/// called from the service pump (`kernel/src/services.rs`).
+///
+/// Returns `false` immediately unless the listener socket is `Established`
+/// (packet §4 rule 5: the pump never blocks without a peer). With a peer, the
+/// existing [`session`] runs to completion inside the caller's syscall
+/// context — the one deliberate block, bounded by `SESSION_DEADLINE_MS` — and
+/// the listener is re-armed so a later client can connect from a later tick.
+pub(crate) fn serve_ready(stack: &mut Stack, cfg: &ServerConfig) -> bool {
+    let handle = stack.listen_handle;
+    if stack.sockets.get::<tcp::Socket>(handle).state() != tcp::State::Established {
+        // A previous session may have left the socket closing/closed. Re-arm
+        // (only that state; `Listen`/`SynReceived` are preserved untouched so
+        // an in-flight handshake is never aborted).
+        ensure_listener(stack);
+        return false;
+    }
+    let Some((signing, blob, blob_len)) = host_identity(cfg) else {
+        serial_println!("sshd: host key blob does not fit");
+        return false;
+    };
+    if let Some(remote) = stack.sockets.get::<tcp::Socket>(handle).remote_endpoint() {
+        serial_println!("sshd: client connected from {remote}");
+    } else {
+        serial_println!("sshd: client connected");
+    }
+    let outcome = session(stack, handle, &signing, &blob[..blob_len], cfg);
+    let served = match outcome {
+        Ok(interop) => {
+            serial_println!("sshd: session complete");
+            // machine-checked by `cargo xtask smoke-ssh` (server VM)
+            serial_println!("SSHD_SESSION_OK");
+            if interop {
+                serial_println!("SSHD_INTEROP_OK");
+            }
+            true
+        }
+        Err(reason) => {
+            serial_println!("sshd: connection dropped: {reason}");
+            remember_fail(reason);
+            false
+        }
+    };
+    // Close out this connection: abort on a failed session (no data to
+    // drain), orderly FIN otherwise. Either way the listener is re-armed for
+    // the next pump-delivered client.
+    {
+        let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+        if sock.is_open() {
+            if served {
+                sock.close();
+            } else {
+                sock.abort();
+            }
+        }
+    }
+    ensure_listener(stack);
     served
 }

@@ -262,6 +262,15 @@ static LAST_YIELD_TICK: [AtomicU64; super::process::MAX_PROCS] =
 /// `resume_context` before the park and remains valid: no peer can run while
 /// this context holds the CPU.
 fn sys_yield(frame: *mut Frame) -> *mut Frame {
+    // Combined-mode service pump (packet 46 §2 increment 3, §8 F3): one
+    // bounded stack step at most once per PIT tick, only when
+    // `tabshell` + the `sshd` module armed it. Placed at the **top**, on the
+    // caller's own fully switched-in context and **before** `yield_current`
+    // can install a peer's CR3/`current_pid`: running it between the switch
+    // and the park check would spend the step in the half-switched window
+    // the layer-A F1 rule forbids. It is inert (one atomic load) in every
+    // other boot, so no existing marker or path changes.
+    crate::services::tick();
     let now = crate::pit::ticks();
     let pid = super::sched::current_pid();
     let (slot, _generation) = super::process::decode_pid(pid);

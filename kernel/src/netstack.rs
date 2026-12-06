@@ -210,6 +210,25 @@ pub struct Tx<'a> {
     nic: &'a mut Nic,
 }
 
+/// Pump-only **soft-TX** mode (packet 46 §8 F1). The tab-shell service
+/// pump is the first TX ever on the real sky2; a broken transmit ring
+/// there would freeze the shell inside `sys_yield` with no serial. While
+/// this flag is on, a transmit error is logged (bounded) and the frame
+/// dropped; every path outside the pump keeps the fail-closed halt. Set
+/// only around the pump's stack work — the boot chain, sshd in bring-up
+/// mode and every smoke lane never set it.
+static SOFT_TX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Frames dropped in soft-TX mode, and how many of them were logged. A
+/// dead sky2 would otherwise print once per retransmit and crawl.
+static SOFT_TX_DROPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const SOFT_TX_LOG_LIMIT: u32 = 3;
+
+/// Enter/leave the pump's soft-TX window. Single core, one window at a
+/// time (the pump runs in a syscall with IF=0 and never nests).
+pub(crate) fn set_soft_tx(on: bool) {
+    SOFT_TX.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 impl TxToken for Tx<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
@@ -218,12 +237,27 @@ impl TxToken for Tx<'_> {
         let mut buf = [0u8; FRAME];
         let result = f(&mut buf[..len]);
         if let Err(e) = self.nic.send_frame(&buf[..len]) {
-            // Boot-time policy: a ring that never completes is fatal,
-            // exactly as every other transmit path in this driver.
-            // (`kind()` keeps the historical `FATAL: e1000: …` text
-            // on the QEMU path byte-identical.)
-            serial_println!("FATAL: {}: {e}", self.nic.kind());
-            crate::halt();
+            if SOFT_TX.load(core::sync::atomic::Ordering::Relaxed) {
+                // Pump mode: a broken ring must not take the shell down.
+                // Bounded logging keeps a dead NIC from flooding serial.
+                let dropped = SOFT_TX_DROPS
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(1);
+                if dropped <= SOFT_TX_LOG_LIMIT {
+                    serial_println!(
+                        "net: soft-tx drop #{}: {}: {e} (pump mode; shell kept alive)",
+                        dropped,
+                        self.nic.kind()
+                    );
+                }
+            } else {
+                // Boot-time policy: a ring that never completes is fatal,
+                // exactly as every other transmit path in this driver.
+                // (`kind()` keeps the historical `FATAL: e1000: …` text
+                // on the QEMU path byte-identical.)
+                serial_println!("FATAL: {}: {e}", self.nic.kind());
+                crate::halt();
+            }
         }
         result
     }
@@ -276,7 +310,7 @@ pub struct LeaseInfo {
 /// sizes in docs/smoltcp-eval.md §1.6 — ~11 KiB, plus the seven extra
 /// TCP pairs the sequential smoke connections need ≈ +56 KiB).
 pub struct Storage {
-    pub slots: [SocketStorage<'static>; 14],
+    pub slots: [SocketStorage<'static>; 15],
     /// First connection (the plain-HTTP proof).
     pub tcp_rx: [u8; 4096],
     pub tcp_tx: [u8; 4096],
@@ -326,6 +360,12 @@ pub struct Storage {
     /// opens the port and never answers a SYN on it.
     pub tcp11_rx: [u8; 4096],
     pub tcp11_tx: [u8; 4096],
+    /// The one-shot screenshot listener (packet 46, :2226): created
+    /// closed, armed **only** by an authenticated ssh `copy` exec, and
+    /// disarmed after one transfer. +8 KiB of static buffers (D-37 cost
+    /// named in the packet); normal boots never listen on it.
+    pub tcp12_rx: [u8; 4096],
+    pub tcp12_tx: [u8; 4096],
     pub icmp_rx_pkts: [icmp::PacketMetadata; 1],
     pub icmp_rx: [u8; 256],
     pub icmp_tx_pkts: [icmp::PacketMetadata; 1],
@@ -337,7 +377,7 @@ pub struct Storage {
 impl Storage {
     pub const fn new() -> Self {
         Storage {
-            slots: [SocketStorage::EMPTY; 14],
+            slots: [SocketStorage::EMPTY; 15],
             tcp_rx: [0; 4096],
             tcp_tx: [0; 4096],
             tcp2_rx: [0; 4096],
@@ -360,6 +400,8 @@ impl Storage {
             tcp10_tx: [0; 4096],
             tcp11_rx: [0; 4096],
             tcp11_tx: [0; 4096],
+            tcp12_rx: [0; 4096],
+            tcp12_tx: [0; 4096],
             icmp_rx_pkts: [icmp::PacketMetadata::EMPTY; 1],
             icmp_rx: [0; 256],
             icmp_tx_pkts: [icmp::PacketMetadata::EMPTY; 1],
@@ -407,6 +449,10 @@ pub struct Stack {
     /// netlog armed by [`Stack::netlog_listen`]: `pump` returns
     /// after this bool test is `false`, which is every normal boot.
     pub netlog_enabled: bool,
+    /// The one-shot screenshot listener (`:2226`, packet 46): created
+    /// closed and put into `Listen` only by `screenshot::arm`, which
+    /// only the authenticated ssh `screenshot` exec calls.
+    pub shot_handle: SocketHandle,
     /// A netlog client is connected and being streamed (session
     /// state: history replay → live tail → reset on disconnect).
     pub netlog_streaming: bool,
@@ -458,6 +504,8 @@ impl Stack {
             tcp10_tx,
             tcp11_rx,
             tcp11_tx,
+            tcp12_rx,
+            tcp12_tx,
             icmp_rx_pkts,
             icmp_rx,
             icmp_tx_pkts,
@@ -527,6 +575,14 @@ impl Stack {
             tcp::SocketBuffer::new(&mut tcp11_rx[..]),
             tcp::SocketBuffer::new(&mut tcp11_tx[..]),
         ));
+        // The one-shot screenshot listener (packet 46): same
+        // closed-until-armed shape. It is deliberately **not** in the
+        // timeout loop below — its own arm deadline and bounded row
+        // batches are the whole lifecycle.
+        let shot_handle = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut tcp12_rx[..]),
+            tcp::SocketBuffer::new(&mut tcp12_tx[..]),
+        ));
         let icmp_handle = sockets.add(icmp::Socket::new(
             icmp::PacketBuffer::new(&mut icmp_rx_pkts[..], &mut icmp_rx[..]),
             icmp::PacketBuffer::new(&mut icmp_tx_pkts[..], &mut icmp_tx[..]),
@@ -573,6 +629,7 @@ impl Stack {
             netlog_streaming: false,
             netlog_cursor: 0,
             netlog_report: 0,
+            shot_handle,
             icmp_handle,
             dns_handle,
             dhcp_handle: None,
@@ -625,13 +682,30 @@ impl Stack {
         ok
     }
 
+    /// Put the screenshot socket into `Listen` on `port` for the armed
+    /// peer (packet 46). Called only by `screenshot::arm`, i.e. from a
+    /// post-auth ssh `screenshot` exec — never at boot. A short idle
+    /// timeout bounds a peer that connects and stalls; the dump itself
+    /// is bounded by the arm deadline and the row-batch budget.
+    pub fn screenshot_listen(&mut self, port: u16, timeout_secs: u64) -> bool {
+        let sock = self.sockets.get_mut::<tcp::Socket>(self.shot_handle);
+        if sock.is_open() {
+            sock.abort();
+        }
+        sock.set_timeout(Some(Duration::from_secs(timeout_secs)));
+        sock.listen(port).is_ok()
+    }
+
     /// Run one stack iteration: ingress, egress, timers. Every phase
     /// loops on this (docs/smoltcp-eval.md §4-M2). The netlog pump
-    /// runs last — one bool test unless `netlog_listen` armed it.
+    /// runs last — one bool test unless `netlog_listen` armed it — and
+    /// the screenshot pump right after it, likewise inert until an
+    /// authenticated exec armed the one-shot port (packet 46).
     pub fn poll(&mut self) {
         self.iface
             .poll(clock::now(), &mut self.dev, &mut self.sockets);
         crate::netlog::pump(self);
+        crate::screenshot::pump(self);
     }
 
     /// Static addressing for the pre-DHCP phase: the smoke's

@@ -82,6 +82,7 @@ mod auth;
 mod channel;
 
 pub(crate) use accept::serve_once;
+pub(crate) use accept::serve_ready;
 use accept::{banner_reason, take_fail};
 use auth::{AuthOutcome, auth_request};
 use channel::channel_phase;

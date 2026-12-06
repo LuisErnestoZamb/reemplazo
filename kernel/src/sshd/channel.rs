@@ -1,5 +1,7 @@
 //! The single session channel and its bounded internal exec commands.
 
+use alloc::string::ToString;
+
 use super::*;
 
 /// S5b: wait for `CHANNEL_OPEN(session)`, then one `exec` request, run
@@ -228,7 +230,8 @@ fn run_command(
     stack: &mut Stack,
     command: &[u8],
 ) -> ([u8; ssh_wire::EXEC_COMMAND_MAX], usize, u32) {
-    const UNKNOWN: &[u8] = b"sshd: unknown command (echo|sh|logstatus|showcase|reboot)\n";
+    const UNKNOWN: &[u8] =
+        b"sshd: unknown command (echo|sh|logstatus|showcase|screenshot|reboot)\n";
     let mut out = [0u8; ssh_wire::EXEC_COMMAND_MAX];
     let rest = command.trim_ascii();
     if let Some(args) = rest.strip_prefix(b"echo")
@@ -376,6 +379,40 @@ fn run_command(
         );
         let len = text.len().min(out.len());
         out[..len].copy_from_slice(text.as_bytes());
+        return (out, len, 0);
+    }
+    if rest == b"screenshot" {
+        // Packet 46 §7 decision 2 / §4 rule 2: this exec only **arms** the
+        // one-shot port for the authenticated peer; the 3 MB PPM streams
+        // afterwards on :2226, peer-bound and single-transfer. The 256-byte
+        // exec output cap is respected because the exec never carries the
+        // image. `run_command` is reachable only after `USERAUTH_SUCCESS`.
+        let peer = stack
+            .sockets
+            .get::<tcp::Socket>(stack.listen_handle)
+            .remote_endpoint();
+        let text = match peer {
+            Some(endpoint) => {
+                if crate::screenshot::arm(stack, endpoint.addr) {
+                    serial_println!(
+                        "sshd: screenshot armed on :{} for {endpoint}",
+                        crate::screenshot::PORT
+                    );
+                    alloc::format!(
+                        "screenshot: armed on :{} for {}; fetch: nc {} {} > screen.ppm\n",
+                        crate::screenshot::PORT,
+                        endpoint.addr,
+                        endpoint.addr,
+                        crate::screenshot::PORT
+                    )
+                } else {
+                    "screenshot: cannot arm the one-shot port\n".to_string()
+                }
+            }
+            None => "screenshot: no authenticated peer endpoint\n".to_string(),
+        };
+        let len = text.len().min(out.len());
+        out[..len].copy_from_slice(&text.as_bytes()[..len]);
         return (out, len, 0);
     }
     if rest == b"reboot" {
