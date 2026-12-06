@@ -151,6 +151,30 @@ use usbwire::{
     parse_boot_report, parse_device,
 };
 
+// --- The Apple trackpad composite (packet 47) ------------------------------
+/// Apple's USB vendor ID.
+const APPLE_VID: u16 = 0x05AC;
+/// `05ac:021a..021c` — Linux's `atp_table` geyser 3/4 product IDs
+/// (`appletouch.c:132-134`); `021b` is this machine's ISO variant.
+const GEYSER_PID_FIRST: u16 = 0x021A;
+const GEYSER_PID_LAST: u16 = 0x021C;
+/// The trackpad's interface of the composite: If 0 is the boot keyboard and
+/// If 2 the consumer/eject HID. Hard-pinned like Linux's `atp_table` — the
+/// claim is one machine's built-in device, never a heuristic.
+const GEYSER_INTERFACE: u8 = 1;
+/// `ATP_GEYSER_MODE_REQUEST_VALUE` 0x300 / `..._REQUEST_INDEX` **0** — the
+/// feature report index, *not* the interface number (`appletouch.c:174-175`).
+const GEYSER_MODE_VALUE: u16 = 0x0300;
+const GEYSER_MODE_INDEX: u16 = 0;
+/// `ATP_GEYSER_MODE_VENDOR_VALUE` — byte 0 of the report the init writes
+/// back (`appletouch.c:176,290`). The live capture writes the same eight
+/// bytes the read returned, with this value in byte 0.
+const GEYSER_MODE_VENDOR_VALUE: u8 = 0x04;
+/// Attempts for one control-WRITE transfer before the init gives up
+/// (fail-soft: the pointer is disabled, the keyboard never is). Bounded
+/// retries, never a spin — a stall is definitive and is not retried.
+const CONTROL_WRITE_ATTEMPTS: u32 = 3;
+
 // --- PCI probe -------------------------------------------------------------
 // Class 0C/03/00 = serial-bus controller / USB / UHCI (OSDev UHCI wiki;
 // QEMU hcd-uhci.c sets class_id = PCI_CLASS_SERIAL_USB and
@@ -552,6 +576,21 @@ fn alloc_frame(msg: &'static str) -> crate::memory::Frame {
 enum Role {
     Keyboard,
     Pointer,
+    /// The Apple geyser 3/4 trackpad: a 64-byte raw-sensor protocol, not a
+    /// HID boot mouse (packet 47).
+    Trackpad,
+}
+
+/// One completed interrupt report, sized and validated by the pipe's role
+/// (packet 47 §8 F2: each pipe declares its expected report length; a
+/// mismatched length is dropped with a diagnostic, never parsed).
+enum Report {
+    /// A HID 1.11 §7.1 boot keyboard report (exactly 8 bytes).
+    Keyboard([u8; usbwire::BOOT_REPORT_LEN]),
+    /// A HID 1.11 §7.1 boot mouse report (3 bytes, or 4 with a wheel byte).
+    Pointer([u8; usbwire::BOOT_MOUSE_REPORT_LEN + 1]),
+    /// A geyser 3/4 raw sensor report (exactly `usbwire::geyser::DATALEN`).
+    Trackpad([u8; usbwire::geyser::DATALEN]),
 }
 
 struct UsbKbd {
@@ -641,6 +680,10 @@ enum Classified {
         vid: u16,
         pid: u16,
         boot: BootKeyboard,
+        /// The composite's geyser trackpad interface, claimed only for
+        /// `05ac:021a..021c` and only when the descriptor walk confirms
+        /// interface 1 (packet 47). `None` on every other device.
+        trackpad: Option<usbwire::GeyserTrackpad>,
     },
     Pointer {
         vid: u16,
@@ -842,6 +885,7 @@ fn bring_up(dev: &Device) -> Result<Found, &'static str> {
             continue;
         }
         let Some(pipe) = pipes[idx].as_mut() else {
+            serial_println!("usb: port {port} skipped (no free HID pipe)");
             continue;
         };
         let low_speed = sc & PORT_LSDA != 0;
@@ -900,12 +944,26 @@ fn bring_up(dev: &Device) -> Result<Found, &'static str> {
         // SET_ADDRESS 1 for the first responding port, 2 for the second.
         let address = (idx as u8) + 1;
         match classify(pipe, address) {
-            Ok(Classified::Keyboard { vid, pid, boot }) => {
+            Ok(Classified::Keyboard {
+                vid,
+                pid,
+                boot,
+                trackpad,
+            }) => {
                 serial_println!(
                     "usb: boot keyboard {vid:#04x}:{pid:#04x} iface {}, ep {:#04x}",
                     boot.interface_number,
                     boot.endpoint.address
                 );
+                // The trackpad pipe inherits the device's bus state from the
+                // keyboard pipe (same address, same endpoint-0 packet size,
+                // same port speed): capture it before the pipe moves.
+                let (device_addr, device_maxpkt0, device_low_speed) = {
+                    let Some(pipe) = pipes[idx].as_ref() else {
+                        continue;
+                    };
+                    (pipe.addr, pipe.maxpkt0, pipe.low_speed)
+                };
                 // SAFETY: boot-path record, single core.
                 unsafe {
                     KBD_VID = vid;
@@ -914,11 +972,23 @@ fn bring_up(dev: &Device) -> Result<Found, &'static str> {
                     KBD_EP = boot.endpoint.address;
                     KBD_BINTERVAL = boot.endpoint.interval;
                     KBD_MAXPKT = boot.endpoint.max_packet_size;
-                    KBD_MAXPKT0 = pipe.maxpkt0;
-                    KBD_LOWSPEED = pipe.low_speed;
-                    KBD_ADDR = pipe.addr;
+                    KBD_MAXPKT0 = device_maxpkt0;
+                    KBD_LOWSPEED = device_low_speed;
+                    KBD_ADDR = device_addr;
                 }
                 found.keyboard = pipes[idx].take();
+                // Claim interface 1 on the other free pipe, if any. The init
+                // runs here — on that pipe's own arena and before any
+                // interrupt TD exists on it.
+                if let Some(trackpad) = trackpad {
+                    found.pointer = claim_trackpad(
+                        &mut pipes,
+                        device_addr,
+                        device_maxpkt0,
+                        device_low_speed,
+                        trackpad,
+                    );
+                }
             }
             Ok(Classified::Pointer { vid, pid, boot }) => {
                 serial_println!(
@@ -957,6 +1027,66 @@ fn bring_up(dev: &Device) -> Result<Found, &'static str> {
         }
     }
     Ok(found)
+}
+
+/// Is this device the Apple keyboard/trackpad composite whose interface 1 is
+/// a geyser 3/4 trackpad? Hard-pinned by VID/PID, like Linux's `atp_table`
+/// (`appletouch.c:127-139`): the claim is one machine's built-in device, not
+/// a heuristic on class/protocol.
+fn is_geyser_composite(vid: u16, pid: u16) -> bool {
+    vid == APPLE_VID && (GEYSER_PID_FIRST..=GEYSER_PID_LAST).contains(&pid)
+}
+
+/// Claim interface 1 of the composite on the other free HID pipe and run the
+/// geyser init there (packet 47 §2 increment 2/3).
+///
+/// The pipe copies the keyboard pipe's already-addressed bus state (same
+/// device, so the same address / endpoint-0 packet size / port speed) and
+/// gets its own arena and QH, so no control or interrupt transfer of the
+/// trackpad ever shares the keyboard's TD arena — the §1 wedge finding.
+/// The init runs **before any interrupt TD exists on this pipe**, which is
+/// what keeps the keyboard's first TD out of the window entirely.
+///
+/// Failure is soft: one serial line, `LAST_ERROR` records it, no pipe, and
+/// the keyboard/shell are untouched. `USB_TRACKPAD_OK` is additive and
+/// unreachable in QEMU (no `05ac:021b`).
+fn claim_trackpad(
+    pipes: &mut [Option<UsbKbd>],
+    addr: u8,
+    maxpkt0: u8,
+    low_speed: bool,
+    trackpad: usbwire::GeyserTrackpad,
+) -> Option<UsbKbd> {
+    let Some(slot) = pipes.iter().position(|pipe| pipe.is_some()) else {
+        // Both ports occupied: the keyboard wins, the trackpad is skipped
+        // (packet 47 §2).
+        serial_println!("usb: trackpad skipped (no free HID pipe; keyboard first)");
+        return None;
+    };
+    let mut pipe = pipes[slot].take()?;
+    pipe.addr = addr;
+    pipe.maxpkt0 = maxpkt0;
+    pipe.low_speed = low_speed;
+    pipe.endpoint = trackpad.endpoint;
+    pipe.role = Role::Trackpad;
+    pipe.int_toggle = false; // DATA0 at endpoint enable (USB 2.0 §5.6.3)
+    match pipe.geyser_init() {
+        Ok(()) => {
+            serial_println!(
+                "usb: trackpad iface {} ep {:#04x} (geyser raw mode)",
+                trackpad.interface_number,
+                trackpad.endpoint.address
+            );
+            serial_println!("USB_TRACKPAD_OK"); // additive; absent in QEMU
+            Some(pipe)
+        }
+        Err(why) => {
+            serial_println!("usb: trackpad init failed ({why}); keyboard unaffected");
+            // SAFETY: boot-path record, single core.
+            unsafe { LAST_ERROR = Some(why) };
+            None
+        }
+    }
 }
 
 /// Full enumeration + configuration of one HID device (the port is already
@@ -1050,10 +1180,37 @@ fn classify(kbd: &mut UsbKbd, address: u8) -> Result<Classified, EnumErr> {
             );
             // Informational only: record every other HID interface.
             detect_pointers(&cfg[..total], dd.vendor_id, dd.product_id);
+            // The composite claim (packet 47): If 1 of `05ac:021a..021c` is
+            // Apple's geyser trackpad. Decided from the configuration
+            // descriptor only — no control transfer to that interface here
+            // (the §1 wedge finding); `bring_up` claims it on the free pipe,
+            // through that pipe's own arena.
+            let trackpad = if is_geyser_composite(dd.vendor_id, dd.product_id) {
+                match usbwire::find_geyser_trackpad(&cfg[..total], GEYSER_INTERFACE) {
+                    Ok(trackpad) => {
+                        serial_println!(
+                            "usb: geyser trackpad on iface {} ep {:#04x} maxpkt {}",
+                            trackpad.interface_number,
+                            trackpad.endpoint.address,
+                            trackpad.endpoint.max_packet_size
+                        );
+                        Some(trackpad)
+                    }
+                    Err(e) => {
+                        serial_println!(
+                            "usb: composite trackpad not claimed ({e:?}); keyboard unchanged"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             return Ok(Classified::Keyboard {
                 vid: dd.vendor_id,
                 pid: dd.product_id,
                 boot,
+                trackpad,
             });
         }
         Err(usbwire::Error::NotBootKeyboard) => None,
@@ -1545,6 +1702,131 @@ impl UsbKbd {
         Ok(())
     }
 
+    /// Control transfer **with** a data stage, host-to-device: the kernel's
+    /// first downstream-write USB primitive (packet 47 §8 F1 — SET_REPORT,
+    /// which `control_out`'s no-data frame cannot carry; the device would
+    /// stall).
+    ///
+    /// Frame (USB 2.0 §8.5.3): SETUP at DATA0 → one or more OUT TDs chunked at
+    /// `maxpkt0`, the first at **DATA1** and alternating → status IN
+    /// (zero-length, DATA1, `buffer` = the data area). The data is staged in
+    /// this pipe's own arena (`ARENA_DATA`), never the keyboard pipe's.
+    ///
+    /// Bounds and failure policy:
+    /// - `data.len()` must be `1..=DATA_BUF_LEN`; `n_data + 2 <= MAX_TDS`.
+    /// - Every attempt is one bounded `run_specs` (POLL_LIMIT + tick deadline
+    ///   inside `wait_td`), so the retry loop can never spin.
+    /// - A **stall** is definitive (the device refused the request); it is not
+    ///   retried. Any other failure is transient and retried up to
+    ///   [`CONTROL_WRITE_ATTEMPTS`] times, then returned — the caller degrades
+    ///   the driver to disabled and never halts.
+    fn control_write(&mut self, pkt: &[u8; 8], data: &[u8]) -> Result<(), &'static str> {
+        if data.is_empty() || data.len() > DATA_BUF_LEN {
+            return Err("control-write data stage out of bounds");
+        }
+        let maxp = usize::from(self.maxpkt0);
+        let n_data = data.len().div_ceil(maxp);
+        if n_data + 2 > MAX_TDS {
+            return Err("control-write needs too many TDs");
+        }
+        // SAFETY: staging areas inside our arena frame: 8 bytes at
+        // ARENA_SETUP and `data.len() <= DATA_BUF_LEN` at ARENA_DATA.
+        unsafe {
+            core::ptr::copy_nonoverlapping(pkt.as_ptr(), self.arena.add(ARENA_SETUP), 8);
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.arena.add(ARENA_DATA),
+                data.len(),
+            );
+        }
+        let mut specs = [TdSpec {
+            addr: self.addr,
+            ep: 0,
+            pid: PID_SETUP,
+            toggle: false,
+            len: 8,
+            buffer: 0,
+        }; MAX_TDS];
+        specs[0].buffer = self.setup_phys();
+        let mut n = 1usize;
+        let mut off = 0usize;
+        while off < data.len() {
+            let chunk = core::cmp::min(maxp, data.len() - off);
+            specs[n] = TdSpec {
+                addr: self.addr,
+                ep: 0,
+                pid: PID_OUT,
+                // Data stage starts at DATA1 (USB 2.0 §8.5.3), alternating.
+                toggle: (n - 1).is_multiple_of(2),
+                len: chunk,
+                buffer: self.data_phys() + off as u32,
+            };
+            off += chunk;
+            n += 1;
+        }
+        specs[n] = TdSpec {
+            addr: self.addr,
+            ep: 0,
+            pid: PID_IN,
+            toggle: true, // status stage is always DATA1
+            len: 0,
+            buffer: self.data_phys(),
+        };
+
+        let mut attempt = 0u32;
+        loop {
+            match self.run_specs(&specs[..=n], false) {
+                Ok(_) => return Ok(()),
+                Err(why) => {
+                    // A SETUP/data stall is the device refusing the request:
+                    // retrying the same bytes cannot succeed.
+                    // SAFETY: our TD ring, post-unlink, read-only scan.
+                    let stalled = (0..=n).any(|i| {
+                        unsafe { read_volatile(self.td_ptr(i)) }.status & TD_STALL != 0
+                    });
+                    if stalled {
+                        return Err("control write stalled");
+                    }
+                    attempt += 1;
+                    if attempt >= CONTROL_WRITE_ATTEMPTS {
+                        return Err(why);
+                    }
+                    serial_println!(
+                        "usb: control write attempt {attempt} failed ({why}); retrying"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The geyser mode switch (packet 47 §0(b); Linux `atp_geyser_init`,
+    /// `appletouch.c:259-311`; the live capture's first two transfers):
+    /// GET the 8-byte feature report 0x0300, force byte 0 to the vendor value,
+    /// SET it back. `wIndex` is `ATP_GEYSER_MODE_REQUEST_INDEX = 0`, not the
+    /// interface number.
+    ///
+    /// Runs on the trackpad pipe, through its own arena, **before any
+    /// interrupt TD exists on that pipe** (the §1 wedge finding: a control
+    /// transfer through the keyboard's arena left the keyboard enumerated but
+    /// silent on the first hardware run).
+    fn geyser_init(&mut self) -> Result<(), &'static str> {
+        let mut mode = [0u8; 8];
+        let got = self.control_in(
+            &setup(0xA1, 0x01, GEYSER_MODE_VALUE, GEYSER_MODE_INDEX, 8),
+            &mut mode,
+        )?;
+        if got != 8 {
+            return Err("geyser mode read returned a short report");
+        }
+        // The capture writes the same eight bytes back with byte 0 = 0x04
+        // (`04 05 00 00 00 00 00 00`); Linux sets `data[0]` unconditionally.
+        mode[0] = GEYSER_MODE_VENDOR_VALUE;
+        self.control_write(
+            &setup(0x21, 0x09, GEYSER_MODE_VALUE, GEYSER_MODE_INDEX, 8),
+            &mode,
+        )
+    }
+
     fn interrupt_spec(&self) -> TdSpec {
         TdSpec {
             addr: self.addr,
@@ -1557,33 +1839,93 @@ impl UsbKbd {
     }
 
     /// Consume a completed interrupt TD after its QH has been unlinked.
-    fn finish_interrupt(&mut self, st: u32) -> Result<Option<[u8; 8]>, &'static str> {
+    ///
+    /// The report length is validated **by role** (packet 47 §8 F2): the
+    /// keyboard must deliver exactly 8 bytes, a boot mouse 3 or 4, and the
+    /// geyser trackpad exactly 64. A boot-role mismatch is an error (the pipe
+    /// latches dead, as before); a geyser mismatch is *dropped with one
+    /// diagnostic* and the pipe keeps running — a short raw report is a
+    /// transport hiccup, not a reason to give up the pointer.
+    fn finish_interrupt(&mut self, st: u32) -> Result<Option<Report>, &'static str> {
         if let Some(e) = td_error(st) {
             return Err(e);
         }
         let got = actual_len(st);
-        // HID 1.11 §7.1 fixes a boot keyboard report at 8 bytes; a boot
-        // mouse report is 3 (buttons, X, Y) with an optional wheel byte.
-        let valid = match self.role {
-            Role::Keyboard => got == usbwire::BOOT_REPORT_LEN,
-            Role::Pointer => {
-                (usbwire::BOOT_MOUSE_REPORT_LEN..=usbwire::BOOT_MOUSE_REPORT_LEN + 1).contains(&got)
+        match self.role {
+            Role::Keyboard => {
+                // HID 1.11 §7.1 fixes a boot keyboard report at 8 bytes.
+                if got != usbwire::BOOT_REPORT_LEN {
+                    return Err("interrupt transfer was not a boot report");
+                }
+                let mut report = [0u8; usbwire::BOOT_REPORT_LEN];
+                // SAFETY: data staging inside the arena frame; `got == 8` ≤
+                // DATA_BUF_LEN, and the inactive TD plus unlink order the DMA
+                // writes before this read.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.arena.add(ARENA_DATA),
+                        report.as_mut_ptr(),
+                        got,
+                    );
+                }
+                self.last_report_len = got;
+                self.int_toggle = !self.int_toggle;
+                crate::logdisk::log(0xF5, b"usb: hid first report");
+                Ok(Some(Report::Keyboard(report)))
             }
-        };
-        if !valid {
-            return Err("interrupt transfer was not a boot report");
+            Role::Pointer => {
+                // A boot mouse report is 3 (buttons, X, Y) with an optional
+                // wheel byte.
+                let valid = (usbwire::BOOT_MOUSE_REPORT_LEN
+                    ..=usbwire::BOOT_MOUSE_REPORT_LEN + 1)
+                    .contains(&got);
+                if !valid {
+                    return Err("interrupt transfer was not a boot report");
+                }
+                let mut report = [0u8; usbwire::BOOT_MOUSE_REPORT_LEN + 1];
+                // SAFETY: as above; `got <= 4` ≤ the buffer.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.arena.add(ARENA_DATA),
+                        report.as_mut_ptr(),
+                        got,
+                    );
+                }
+                self.last_report_len = got;
+                self.int_toggle = !self.int_toggle;
+                crate::logdisk::log(0xF5, b"usb: hid first report");
+                Ok(Some(Report::Pointer(report)))
+            }
+            Role::Trackpad => {
+                // A completed transfer consumes the endpoint's data toggle
+                // whether or not the length is usable (USB 2.0 §8.6).
+                self.int_toggle = !self.int_toggle;
+                self.last_report_len = got;
+                if got != usbwire::geyser::DATALEN {
+                    // Dropped, never parsed; deliberately NOT written to the
+                    // persistent log (the pad streams at ~200 Hz and this
+                    // machine's disk is the bottleneck, D-37).
+                    serial_println!(
+                        "usb: trackpad report dropped ({got} bytes, expected {})",
+                        usbwire::geyser::DATALEN
+                    );
+                    return Ok(None);
+                }
+                let mut report = [0u8; usbwire::geyser::DATALEN];
+                // SAFETY: `got == DATALEN` and ARENA_DATA + 64 < 0x400; the
+                // inactive TD plus unlink order the DMA writes before this
+                // read (the `control_in` collection pattern).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.arena.add(ARENA_DATA),
+                        report.as_mut_ptr(),
+                        got,
+                    );
+                }
+                // No `0xF5` line here: at 200 Hz it would hammer the disk.
+                Ok(Some(Report::Trackpad(report)))
+            }
         }
-        let mut report = [0u8; usbwire::BOOT_REPORT_LEN];
-        // SAFETY: data staging inside the arena frame; `got <= 8` ≤
-        // DATA_BUF_LEN, and the inactive TD plus unlink order the DMA
-        // writes before this read.
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.arena.add(ARENA_DATA), report.as_mut_ptr(), got);
-        }
-        self.last_report_len = got;
-        self.int_toggle = !self.int_toggle;
-        crate::logdisk::log(0xF5, b"usb: hid first report");
-        Ok(Some(report))
     }
 
     /// Original inline interrupt wait, used by the boot proof, hardware
@@ -1591,7 +1933,7 @@ impl UsbKbd {
     /// still live, first retire that exact TD rather than overwriting
     /// device-owned memory. `NAK_FRAMES` therefore remains the ring-3
     /// bound whether or not the call path changed since the last poll.
-    fn poll_interrupt_sync(&mut self) -> Result<Option<[u8; 8]>, &'static str> {
+    fn poll_interrupt_sync(&mut self) -> Result<Option<Report>, &'static str> {
         let outcome = if self.int_in_flight {
             let done = self.wait_td(1, true);
             self.unlink_specs();
@@ -1639,7 +1981,7 @@ impl UsbKbd {
     /// synchronous wait spins ~40 ms per idle NAK, which is the D-49
     /// ring-3 CPU burn. Sync remains only for the boot proof and
     /// `poll_debug`, which call [`Self::poll_interrupt_sync`] directly.
-    fn poll_interrupt_async(&mut self) -> Result<Option<[u8; 8]>, &'static str> {
+    fn poll_interrupt_async(&mut self) -> Result<Option<Report>, &'static str> {
         if !self.int_in_flight {
             self.arm_interrupt_async()?;
         }
@@ -1709,7 +2051,7 @@ impl UsbKbd {
 
     /// Runtime poll, always the nonblocking form (see
     /// [`Self::poll_interrupt_async`] for the if=0 rationale).
-    fn poll_interrupt(&mut self) -> Result<Option<[u8; 8]>, &'static str> {
+    fn poll_interrupt(&mut self) -> Result<Option<Report>, &'static str> {
         self.poll_interrupt_async()
     }
 
@@ -1733,8 +2075,9 @@ impl UsbKbd {
     /// One pump step: while keyboard bytes are pending, drain those first;
     /// otherwise poll one interrupt-IN transfer and dispatch by role —
     /// keyboard reports translate into set-1 scancodes, pointer reports
-    /// decode into the shared mouse queue (F1.5b). Errors propagate (the
-    /// caller latches `dead` for this pipe only).
+    /// decode into the shared mouse queue (F1.5b; the geyser trackpad's
+    /// raw-sensor decode lands with the parser wiring, packet 47 increment 3).
+    /// Errors propagate (the caller latches `dead` for this pipe only).
     fn pump(&mut self) -> Result<(), &'static str> {
         if self.role == Role::Keyboard && self.pending_pos < self.pending_len {
             return Ok(());
@@ -1743,32 +2086,38 @@ impl UsbKbd {
             self.pending_pos = 0;
             self.pending_len = 0;
         }
-        let Some(raw) = self.poll_interrupt()? else {
+        let Some(report) = self.poll_interrupt()? else {
             return Ok(()); // NAK: idle device
         };
-        match self.role {
-            Role::Keyboard => self.enqueue(&raw),
-            Role::Pointer => {
+        match report {
+            Report::Keyboard(raw) => self.enqueue(&raw),
+            Report::Pointer(raw) => {
                 let len = self.last_report_len.min(raw.len());
-                let report =
-                    parse_boot_mouse(&raw[..len]).map_err(|_| "malformed boot mouse report")?;
-                let accepted = crate::mouse::inject_event(MouseEvent {
+                let report = parse_boot_mouse(&raw[..len])
+                    .map_err(|_| "malformed boot mouse report")?;
+                self.inject_pointer(MouseEvent {
                     dx: i16::from(report.dx),
                     dy: i16::from(report.dy),
                     buttons: MouseButtons::from_bits(report.buttons),
                     // A boot report carries no overflow flag; the decoder
                     // never invents one.
                     overflow: false,
-                });
-                if !accepted {
-                    // The queue refused the report (full, never overwritten).
-                    // On a USB-only machine this is the pointer's only
-                    // channel, so the loss must be observable (layer-A F3).
-                    serial_println!("usb: pointer report dropped (mouse queue full)");
-                }
-                Ok(())
+                })
             }
+            // The geyser decode is wired by the next increment.
+            Report::Trackpad(_raw) => Ok(()),
         }
+    }
+
+    /// Push one decoded pointer event into the shared queue and report a
+    /// refusal. One diagnostic site for every pointer role: on a USB-only
+    /// machine this is the pointer's only channel, so the loss must be
+    /// observable (layer-A F3), never silent.
+    fn inject_pointer(&mut self, event: MouseEvent) -> Result<(), &'static str> {
+        if !crate::mouse::inject_event(event) {
+            serial_println!("usb: pointer report dropped (mouse queue full)");
+        }
+        Ok(())
     }
 }
 
@@ -1890,13 +2239,16 @@ pub fn init(scan: &Scan) {
                         Ok(None) => {
                             serial_println!("usb: interrupt-IN NAKs at idle (schedule live)")
                         }
-                        Ok(Some(raw)) => {
+                        Ok(Some(Report::Keyboard(raw))) => {
                             // A key was already down at boot: translate it
                             // into the queue (the same path the shell drains).
                             if let Err(why) = kbd.enqueue(&raw) {
                                 fatal(why);
                             }
                             serial_println!("usb: interrupt-IN delivered a boot report at idle");
+                        }
+                        Ok(Some(_)) => {
+                            serial_println!("usb: keyboard pipe delivered a non-keyboard report");
                         }
                         Err(why) => fatal(why),
                     }
@@ -1919,7 +2271,7 @@ pub fn init(scan: &Scan) {
                             )
                         }
                         Ok(Some(_)) => {
-                            serial_println!("usb: pointer delivered a boot report at idle")
+                            serial_println!("usb: pointer delivered a report at idle")
                         }
                         Err(why) => {
                             serial_println!("usb: pointer pipe failed its boot poll ({why})");
@@ -2049,12 +2401,14 @@ pub fn poll_debug(iters: u32) -> (bool, bool, u32, u32, Option<&'static str>, Op
                 }
                 nak += 1;
             }
-            Ok(Some(_report)) => {
+            Ok(Some(report)) => {
                 if i == 0 {
                     first_status = kbd.last_status;
                 }
                 complete += 1;
-                let _ = kbd.enqueue(&_report);
+                if let Report::Keyboard(raw) = report {
+                    let _ = kbd.enqueue(&raw);
+                }
                 if first_byte.is_none() {
                     first_byte = next_scancode();
                 }
