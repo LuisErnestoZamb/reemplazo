@@ -2442,6 +2442,131 @@ pub const fn fault_resume(has_parent: bool, has_ready_candidate: bool) -> FaultR
     }
 }
 
+// --- Idle accounting + the periodic boot-ring report (D-53) ----------------
+
+/// Cadence of the on-screen `idle:`/`net:` report, in milliseconds.
+///
+/// The report exists so the operator's photograph proves the idle fix without
+/// any network. One line every five seconds keeps the mirrored console's
+/// 50-row band from scrolling the boot markers off the panel (12 lines/min).
+pub const IDLE_REPORT_PERIOD_MS: u64 = 5_000;
+
+/// Rolling idle percentage from parked-tick and observed-tick counts.
+///
+/// The kernel's only preemptible wakeup is IRQ0 (100 Hz), so one `sti; hlt;
+/// cli` park spends at most one tick: `parked / ticks` is the fraction of PIT
+/// ticks the CPU slept through. Fail-closed rules:
+/// - `ticks == 0` is "no window yet": report 0, never a division by zero and
+///   never a fabricated 100 %.
+/// - `parked >= ticks` clamps to 100: a park can be woken by an interrupt that
+///   is not IRQ0 in a future PIC configuration, so the ratio is never > 100.
+pub const fn idle_percent(parked: u64, ticks: u64) -> u8 {
+    if ticks == 0 {
+        return 0;
+    }
+    let percent = parked.saturating_mul(100) / ticks;
+    if percent > 100 { 100 } else { percent as u8 }
+}
+
+/// Is the periodic report due at `now_ms`? `last_ms` is the previous report.
+///
+/// - `period_ms == 0` would fire on every pass: refused (never a hot loop).
+/// - `now_ms == 0` is "the clock is not armed yet": never report on a frozen
+///   clock, whose `last + period` test could otherwise latch true forever.
+/// - A backwards `now_ms` (a lost update) never fires; the caller keeps its
+///   `last_ms`, so the next forward observation reports normally.
+pub const fn report_due(last_ms: u64, now_ms: u64, period_ms: u64) -> bool {
+    period_ms != 0 && now_ms != 0 && now_ms >= last_ms.saturating_add(period_ms)
+}
+
+/// The pointer's rectangle clipped to the framebuffer, or `None` when it lies
+/// entirely outside.
+///
+/// The compositor saves and restores the scene under the cursor, and damages
+/// exactly that rectangle; clipping here is what keeps a cursor at the right
+/// or bottom edge from indexing past the surface (the `put_pixel` clip is the
+/// second line of defence, never the first).
+pub fn clipped_cursor_rect(
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    fb_width: u32,
+    fb_height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if w == 0 || h == 0 || x < 0 || y < 0 {
+        return None;
+    }
+    let (x, y) = (x as u32, y as u32);
+    if x >= fb_width || y >= fb_height {
+        return None;
+    }
+    let clipped_w = w.min(fb_width - x);
+    let clipped_h = h.min(fb_height - y);
+    if clipped_w == 0 || clipped_h == 0 {
+        return None;
+    }
+    Some((x, y, clipped_w, clipped_h))
+}
+
+#[cfg(test)]
+mod idle_and_cursor_tests {
+    use super::*;
+
+    /// The percentage is exact, refuses a zero window, and never exceeds 100.
+    #[test]
+    fn idle_percent_is_exact_and_bounded() {
+        assert_eq!(idle_percent(0, 0), 0, "no window is not an idle CPU");
+        assert_eq!(idle_percent(0, 100), 0);
+        assert_eq!(idle_percent(94, 100), 94);
+        assert_eq!(idle_percent(100, 100), 100);
+        assert_eq!(idle_percent(99, 100), 99);
+        // A park ratio above one (a foreign wakeup) clamps instead of wrapping.
+        assert_eq!(idle_percent(150, 100), 100);
+        assert_eq!(idle_percent(u64::MAX, 1), 100);
+    }
+
+    /// The report fires once per period, never on a frozen clock, never with a
+    /// zero period, and never on a backwards timestamp.
+    #[test]
+    fn report_due_is_rate_limited() {
+        assert!(!report_due(0, 0, IDLE_REPORT_PERIOD_MS), "frozen clock");
+        assert!(!report_due(0, 4_999, IDLE_REPORT_PERIOD_MS));
+        assert!(report_due(0, 5_000, IDLE_REPORT_PERIOD_MS));
+        assert!(!report_due(5_000, 9_999, IDLE_REPORT_PERIOD_MS));
+        assert!(report_due(5_000, 10_000, IDLE_REPORT_PERIOD_MS));
+        assert!(!report_due(10_000, 3, IDLE_REPORT_PERIOD_MS), "backwards");
+        assert!(!report_due(0, 100_000, 0), "a zero period is refused");
+    }
+
+    /// The clipped rect is the cursor's own span, shrunk at the two screen
+    /// edges and refused when entirely outside.
+    #[test]
+    fn cursor_rect_clips_at_the_edges() {
+        // Fully inside: unchanged.
+        assert_eq!(
+            clipped_cursor_rect(10, 20, 12, 18, 1280, 800),
+            Some((10, 20, 12, 18))
+        );
+        // Right edge: 1280 - 1276 = 4 columns survive.
+        assert_eq!(
+            clipped_cursor_rect(1276, 100, 12, 18, 1280, 800),
+            Some((1276, 100, 4, 18))
+        );
+        // Bottom edge: 800 - 790 = 10 rows survive.
+        assert_eq!(
+            clipped_cursor_rect(100, 790, 12, 18, 1280, 800),
+            Some((100, 790, 12, 10))
+        );
+        // Entirely outside (or a negative origin) is refused, never clamped to
+        // a fabricated edge pixel.
+        assert_eq!(clipped_cursor_rect(1280, 0, 12, 18, 1280, 800), None);
+        assert_eq!(clipped_cursor_rect(0, 800, 12, 18, 1280, 800), None);
+        assert_eq!(clipped_cursor_rect(-1, 0, 12, 18, 1280, 800), None);
+        assert_eq!(clipped_cursor_rect(0, 0, 0, 18, 1280, 800), None);
+    }
+}
+
 #[cfg(test)]
 mod hwauto_tests {
     use super::*;
