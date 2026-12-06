@@ -190,3 +190,25 @@ measurement** (§3); a slice without it is "QEMU-green", not "verified".
    schedule the USB HID pointer increment (F1.5b) now, or leave the pointer
    inert until UAL-9? **Recommended:** schedule F1.5b — otherwise D-49's
    second finding stays open after this packet lands.
+
+---
+
+## §7 Operator decisions (2026-12-05, D-38 confirm-first — ANSWERED)
+
+1. **HLT scope: WIDENED to ring-3** — the parking policy applies to the
+   ring-3 poll loops (the shell and app loops), not PID0 alone: the measured
+   defect (two pollers ping-pong with the Demo tab open) only closes if the
+   yields with runnable peers coalesce. The D-38 semantics extend verbatim:
+   park only when no task is runnable OR the loop has no work; never with
+   IF=0; every wakeup path audited.
+2. **Mouse: the USB HID pointer driver (F1.5b)** — the built-in trackpad is
+   USB HID (`usb.rs:942-944`), so the AUX/i8042 init alone cannot move it.
+   The increment ships the USB HID boot-protocol pointer driver (the
+   interrupt-endpoint poll over the existing `usb.rs` detection), feeding
+   `Compositor::pointer_move`/buttons into the event service. Motion +
+   buttons only (click-to-focus stays deferred — it needs the >60 ABI
+   block). The AUX/i8042 init still lands (external PS/2 mice benefit) but
+   is NOT the primary path.
+3. **Scope note**: the packet's §2 four increments stand, with increment 2's
+   mouse part re-pointed to the USB HID driver and increment 3's AUX init
+   kept as the secondary path.
