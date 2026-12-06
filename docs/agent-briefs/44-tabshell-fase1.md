@@ -411,3 +411,13 @@ byte-for-byte, no redesign):
 8. **F8 (cosmetic)** — the two citation paths regain their prefixes.
 
 §6 decisions stand as answered by the operator (D-48): IPC forwarding, compiled-in roles, singleton + 2 app tabs.
+
+---
+
+## §8 Second critic (2026-12-05, Mistral Large — the superseded dispatch completed late; its findings fold in)
+
+9. **F3 (kernel hazard, recorded + guarded in v1)** — `ipc::handle` (`ipc.rs:73-76`) drops the PID generation, so a stale IPC handle can alias a recycled slot; in v1 ONLY the shell's protocol discipline prevents it. Recorded as a named follow-up fix-slice (the handle must carry the generation like every other per-PID table); v1 keeps the shell as the sole IPC client pair (singleton protocol).
+10. **F2 lane gaps — the implementer adds to the lane**: (a) a **zone-exclusivity pixel probe** (the shell draws only the bar; the app only its area — D-44's zone rule asserted in pixels, not just markers); (b) the **post-marker negative drain** (the packet's own `boot_assert`-style forbidden-drain; note `lane_common.rs:186-191`'s `forbidden` does not cover it by itself); (c) a **post-crash re-open step** (open a new app after the crash — exercises the lazy PCB/surface/IPC reclamation the crash just triggered); (d) `OPEN_FAILED`/`TAB_WEDGED` named host-only (matches §7 F6).
+11. **F1 detail** — the fault-resume must mirror `schedule()`'s install block verbatim (`sched.rs:660-689`); `on_user_fault` installing no context only survives today because `idle_resume` halts. (Supersedes/extends §7 F2; the implementer reads the block, does not paraphrase it.)
+
+Both critics' reports live in the scratch dir (`critic-tabshell-packet.md` = Mistral's latest — it overwrote GLM's earlier draft at the same path; GLM's 8 findings are preserved in §7 above).
