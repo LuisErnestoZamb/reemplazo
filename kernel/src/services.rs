@@ -39,8 +39,19 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static STACK_PTR: AtomicU64 = AtomicU64::new(0);
 /// One-shot latch: the pump does nothing at all in every other boot.
 static ARMED: AtomicBool = AtomicBool::new(false);
-/// Last PIT tick the pump ran on (`service_due`'s left-hand side).
+/// Last PIT tick the **yield** pump ran on (`service_due`'s left-hand side).
 static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+/// Last PIT tick the **IRQ0** pump ran on. A separate gate, not a shared one:
+/// the timer path must never consume the slot the yield path needs for the
+/// blocking sshd session.
+static LAST_TIMER_TICK: AtomicU64 = AtomicU64::new(0);
+/// Bounded network steps taken from the IRQ0 path (the D-54 observable).
+static TIMER_STEPS: AtomicU64 = AtomicU64::new(0);
+/// One-shot marker latch: the timer-path proof prints once per boot.
+static TIMER_MARKER: AtomicBool = AtomicBool::new(false);
+/// Print `TABSHELL_TIMER_PUMP_OK` after this many IRQ0 network steps (~2 s at
+/// 100 Hz): the lane's proof that the parked shell's pump really runs.
+const TIMER_MARKER_AT: u64 = 200;
 
 /// The server configuration, copied out of the captured module at arm time.
 struct ConfigSlot(core::cell::UnsafeCell<Option<ServerConfig>>);
@@ -110,44 +121,114 @@ pub(crate) fn arm(stack: &mut Stack, cfg: ServerConfig) {
 /// One bounded services step, at most once per PIT tick (packet §2
 /// increment 3, §8 F3). Called from the top of `sys_yield`.
 pub fn tick() {
-    if !ARMED.load(Ordering::Relaxed) {
+    if !due(&LAST_TICK) {
         return;
     }
-    let now = crate::pit::ticks();
-    let last = LAST_TICK.load(Ordering::Relaxed);
-    if !mmpolicy::service_due(last, now) {
+    let Some(ptr) = stack_ptr() else {
         return;
-    }
-    LAST_TICK.store(now, Ordering::Relaxed);
-    let ptr = STACK_PTR.load(Ordering::Relaxed);
-    if ptr == 0 {
-        return;
-    }
+    };
     // SAFETY: `arm` stored the address of the pinned stack local that
     // outlives every user syscall. This runs on the single core inside the
     // `int 0x80` gate (IF=0), so no other `&mut Stack` can be live: the
     // pump is the only consumer while it holds the CPU, and no reference
     // outlives this call. The borrow checker cannot see that property of
     // the raw pointer (the `userland::net::with_stack` idiom).
-    let stack = unsafe { &mut *(ptr as *mut Stack) };
-    // Pump-only soft-TX mode (packet §8 F1): a transmit error is logged and
-    // the frame dropped instead of halting, so a broken sky2 cannot freeze
-    // the shell inside `sys_yield`. The window is closed immediately after
-    // the stack work; every other TX path keeps the fail-closed halt.
-    crate::netstack::set_soft_tx(true);
-    // One stack iteration (ingress, egress, timers; netlog and the armed
-    // screenshot pump are inside), then one non-blocking DHCP step. The
-    // step is additive: a lease appends its address beside the static one
-    // and prints `TABSHELL_DHCP_OK` once; a timeout is silent.
-    stack.poll();
-    stack.lazy_dhcp_step();
+    let stack = unsafe { &mut *(ptr) };
+    network_step(stack);
     // The sshd session is the one deliberate block (bounded by the existing
     // `SESSION_DEADLINE_MS`); `serve_ready` returns at once unless a client
-    // completed the TCP handshake.
+    // completed the TCP handshake. Deliberately **not** in the IRQ0 slice.
     // SAFETY: as above; `CONFIG` was written by `arm` before `ARMED`.
     let cfg = unsafe { (*CONFIG.0.get()).as_ref() };
     if let Some(cfg) = cfg {
+        // Pump-only soft-TX mode (packet §8 F1): a transmit error is logged
+        // and the frame dropped instead of halting, so a broken sky2 cannot
+        // freeze the shell inside `sys_yield`. The window is closed
+        // immediately after the stack work; every other TX path keeps the
+        // fail-closed halt.
+        crate::netstack::set_soft_tx(true);
         crate::sshd::serve_ready(stack, cfg);
+        crate::netstack::set_soft_tx(false);
     }
+}
+
+/// The **IRQ0** slice of the same pump (D-54).
+///
+/// # Why the timer path exists
+///
+/// The yield hook only fires when the shell yields. A parked shell spends its
+/// time inside `gfx_wait_event` → `power::idle_syscall` (`sti; hlt; cli`), so
+/// the pump ran at roughly the shell's loop rate, not the tick rate, and a
+/// real LAN router (seconds to OFFER, unlike slirp's instant answer) could
+/// retransmit past it — the operator's `tx=2 rx=11` with no lease.
+///
+/// IRQ0 is the *only* wakeup a park sees, so the bounded network slice runs
+/// there too: at most one step per tick, ingress + timers + the non-blocking
+/// DHCP step. It never serves an sshd session (that can block for the session
+/// deadline) and never prints except its one-shot marker.
+///
+/// # Reentrancy with the yield hook
+///
+/// Both paths run with interrupts masked: the `int 0x80` gate returns from the
+/// IRQ handler with IF=0, and the IRQ handler itself runs on an interrupt
+/// gate. Neither can preempt the other, so the single `&mut Stack` has exactly
+/// one consumer at a time. Each path has its **own** `service_due` gate, so
+/// neither starves the other.
+pub fn tick_timer() {
+    if !due(&LAST_TIMER_TICK) {
+        return;
+    }
+    let Some(ptr) = stack_ptr() else {
+        return;
+    };
+    // SAFETY: identical to `tick` — same pinned stack, single core, IF=0 in
+    // both call sites, no reference escapes this call.
+    let stack = unsafe { &mut *(ptr) };
+    network_step(stack);
+    let steps = TIMER_STEPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if steps == TIMER_MARKER_AT && !TIMER_MARKER.swap(true, Ordering::Relaxed) {
+        // One line, once, from the interrupt context: the lane's proof that
+        // the parked shell's pump runs on the timer path (D-54). A serial
+        // write is a bounded port loop with IF=0 and no lock.
+        serial_println!("TABSHELL_TIMER_PUMP_OK");
+    }
+}
+
+/// The cadence gate shared by both pump paths: has **this** path already run
+/// on this tick? A zero tick is "the PIT is not armed" and never fires.
+fn due(last_tick: &AtomicU64) -> bool {
+    if !ARMED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let now = crate::pit::ticks();
+    let last = last_tick.load(Ordering::Relaxed);
+    if !mmpolicy::service_due(last, now) {
+        return false;
+    }
+    last_tick.store(now, Ordering::Relaxed);
+    true
+}
+
+fn stack_ptr() -> Option<*mut Stack> {
+    let ptr = STACK_PTR.load(Ordering::Relaxed);
+    if ptr == 0 {
+        None
+    } else {
+        Some(ptr as *mut Stack)
+    }
+}
+
+/// One bounded, non-blocking network step: ingress, egress, timers (netlog and
+/// the armed screenshot pump are inside `poll`), then one DHCP step. Safe from
+/// the IRQ0 handler because nothing here waits on a peer.
+fn network_step(stack: &mut Stack) {
+    // Pump-only soft-TX mode (packet §8 F1): a transmit error is logged and
+    // the frame dropped instead of halting, so a broken sky2 cannot freeze the
+    // shell (nor the IRQ). The step is additive: a lease appends its address
+    // beside the static one and prints `TABSHELL_DHCP_OK` once; a timeout is
+    // silent.
+    crate::netstack::set_soft_tx(true);
+    stack.poll();
+    stack.lazy_dhcp_step();
     crate::netstack::set_soft_tx(false);
 }

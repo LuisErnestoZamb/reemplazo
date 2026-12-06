@@ -360,9 +360,15 @@ mod tests {
         assert!(apply.contains("contains(&cidr)"));
         assert!(!apply.contains("addrs.clear()"));
         let services = code("kernel/src/services.rs");
-        let tick = block_after(&services, "pub fn tick()", "services::tick");
-        assert!(tick.contains("stack.lazy_dhcp_step()"));
+        let step = block_after(&services, "fn network_step(", "network_step");
+        assert!(step.contains("stack.lazy_dhcp_step()"));
         assert!(services.contains("stack.enable_lazy_dhcp()"));
+        // D-54: both pump paths (yield and IRQ0) run the same bounded step, so
+        // a lease can complete while the shell is parked.
+        let tick = block_after(&services, "pub fn tick()", "services::tick");
+        assert!(tick.contains("network_step("));
+        let timer = block_after(&services, "pub fn tick_timer(", "services::tick_timer");
+        assert!(timer.contains("network_step("));
     }
 
     // --- increment 4: the screenshot authorization boundary & port ----------
@@ -433,7 +439,8 @@ mod tests {
     // --- the soft-TX window -------------------------------------------------
 
     /// The pump-only soft-TX mode: `TxToken::consume` still halts outside the
-    /// flag, and the pump opens the window around its stack work only.
+    /// flag, and the bounded network step opens the window around its stack
+    /// work only (D-54: both pump paths share this one step).
     #[test]
     fn soft_tx_mode_is_pump_only() {
         let netstack = code("kernel/src/netstack.rs");
@@ -444,50 +451,76 @@ mod tests {
             "the fail-closed halt must remain the default path"
         );
         let services = code("kernel/src/services.rs");
-        let tick = block_after(&services, "pub fn tick()", "services::tick");
-        let on = index_of(tick, "set_soft_tx(true)", "services::tick");
-        let poll = index_of(tick, "stack.poll()", "services::tick");
-        let off = index_of(tick, "set_soft_tx(false)", "services::tick");
+        let step = block_after(&services, "fn network_step(", "network_step");
+        let on = index_of(step, "set_soft_tx(true)", "network_step");
+        let poll = index_of(step, "stack.poll()", "network_step");
+        let off = index_of(step, "set_soft_tx(false)", "network_step");
         assert!(
             on < poll && poll < off,
-            "the soft window must wrap the pump"
+            "the soft window must wrap the bounded stack step"
         );
     }
 
     // --- IRQ-context rule ---------------------------------------------------
 
-    /// No network work in an interrupt handler (packet §4 rule 4): the IRQ0
-    /// and IDT paths never name the stack pump, and the pump has exactly one
-    /// caller (`sys_yield`).
+    /// Bounded network work from the timer path, nothing else (D-54 amendment
+    /// of packet §4 rule 4).
+    ///
+    /// Packet 46 banned *all* network work in an IRQ handler because the pump
+    /// then also served the **blocking** sshd session. D-54 measured the cost
+    /// of that ban: a shell parked in `gfx_wait_event` (`sti; hlt; cli`) only
+    /// pumps when it yields, so a real router's DHCP timeline ran past it.
+    /// The rule is therefore narrowed, not dropped:
+    ///
+    /// - the IRQ sources still never name `netstack::`, `stack.poll`,
+    ///   `lazy_dhcp_step` or `screenshot::pump` directly;
+    /// - the **only** IRQ-visible entry point is `services::tick_timer()`;
+    /// - that slice does the non-blocking `network_step` and never the
+    ///   blocking `serve_ready` (pinned in `d53_pins`);
+    /// - the yield pump keeps exactly one caller (`sys_yield`).
     #[test]
     fn no_network_poll_in_an_irq_handler() {
         for path in ["kernel/src/idt.rs", "kernel/src/pit.rs"] {
             let source = code(path);
             for needle in [
                 "netstack::",
-                "services::tick",
-                "lazy_dhcp_step",
                 "stack.poll",
+                "lazy_dhcp_step",
                 "screenshot::pump",
+                "serve_ready",
             ] {
                 assert!(
                     !source.contains(needle),
-                    "{path} must not run network work ({needle})"
+                    "{path} must not run network work directly ({needle})"
                 );
             }
         }
-        let mut tick_sites = Vec::new();
+        let idt = code("kernel/src/idt.rs");
+        assert!(
+            idt.contains("crate::services::tick_timer()"),
+            "the timer path's only network entry point is the bounded slice"
+        );
+        let mut yield_sites = Vec::new();
+        let mut timer_sites = Vec::new();
         for (name, source) in kernel_sources() {
             for line in source.lines() {
                 if line.contains("services::tick(") {
-                    tick_sites.push(name.clone());
+                    yield_sites.push(name.clone());
+                }
+                if line.contains("services::tick_timer(") {
+                    timer_sites.push(name.clone());
                 }
             }
         }
         assert_eq!(
-            tick_sites,
+            yield_sites,
             vec!["kernel/src/userland/syscall.rs".to_string()],
-            "the pump must have exactly one caller"
+            "the yield pump must have exactly one caller"
+        );
+        assert_eq!(
+            timer_sites,
+            vec!["kernel/src/idt.rs".to_string()],
+            "the timer pump must have exactly one caller: the IRQ0 arm"
         );
     }
 

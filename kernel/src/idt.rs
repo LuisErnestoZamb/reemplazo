@@ -397,6 +397,13 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
             // PIT timer: account the tick, EOI so IRQ0 can fire again.
             crate::pit::tick();
             crate::pic::eoi(0);
+            // D-54: the services pump's bounded **network** slice from the
+            // timer path. A shell parked in `gfx_wait_event` (`sti; hlt; cli`)
+            // produces a ring-0 frame, which `pit::on_tick`'s PREEMPT_USER_ONLY
+            // filter skips — so this call sits *before* that seam and runs on
+            // every tick. Inert (one atomic load) unless the tabshell combined
+            // mode armed it.
+            crate::services::tick_timer();
             Some(crate::pit::on_tick(frame))
         }
         vector @ 33..=47 => {
