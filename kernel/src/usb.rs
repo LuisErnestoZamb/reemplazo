@@ -297,11 +297,11 @@ const NAK_TICKS: u64 = 4;
 const NAK_FRAMES: u16 = 40;
 /// Frame-counter wait bound: one frame is 1 ms; 5 ticks = 50 ms.
 const FRAME_TICKS: u64 = 5;
-/// Consecutive nonblocking polls with no FRNUM progress before a runtime
-/// pipe is declared dead. The PIT is frozen at IF=0 (the ring-3 path), so
-/// this is the only liveness bound there; a healthy controller advances
-/// FRNUM every 1 ms and resets it.
-const STALLED_POLL_LIMIT: u32 = 64;
+// The liveness bound is `mmpolicy::STALLED_FRAME_LIMIT` distinct controller
+// frames (each ≈1 ms), applied by `mmpolicy::stalled_frame_step` — one step
+// per observed frame value, so a burst of polls inside one frame adds one
+// step only and a public `gfx_event_read` busy-poller can never latch the
+// pipe dead (layer-A F2).
 /// HCRESET self-clear and post-reset/start waits: 50 ms each (the USB
 /// reset-signaling minimum is 10 ms; 50 clears it with margin).
 const RESET_TICKS: u64 = 5;
@@ -433,17 +433,6 @@ fn disable_legacy(loc: pci::Location, vendor: u16) -> u16 {
 }
 
 // --- Timing ----------------------------------------------------------------
-
-/// Consecutive stalled polls: increment while FRNUM has not advanced, reset
-/// when it has. Returns `(next count, limit reached)`.
-fn stalled_after(count: u32, no_progress: bool) -> (u32, bool) {
-    if no_progress {
-        let next = count.saturating_add(1);
-        (next, next >= STALLED_POLL_LIMIT)
-    } else {
-        (0, false)
-    }
-}
 
 /// Sleep for `ticks` PIT ticks. With IF=1 a live IRQ0 is the wakeup and
 /// the tick deadline is the effective bound; with IF=0 `POLL_LIMIT`
@@ -607,10 +596,14 @@ struct UsbKbd {
     int_nak_seen: bool,
     int_frame: u16,
     int_deadline: u64,
-    /// Consecutive nonblocking polls with no frame-counter progress. The
-    /// ring-3 path runs with IF=0, so `int_deadline` (a PIT tick) is frozen
-    /// there; this counter is the fail-closed liveness bound in that mode.
-    int_stalled_polls: u32,
+    /// Distinct controller frames observed while the transfer was active but
+    /// untouched (≈1 ms each, cadence-independent). The ring-3 path runs with
+    /// IF=0, so `int_deadline` (a PIT tick) is frozen there; this counter is
+    /// the liveness bound in that mode (`mmpolicy::stalled_frame_step`).
+    int_stalled_frames: u32,
+    /// The frame value already counted in `int_stalled_frames`
+    /// (`mmpolicy::STALLED_FRAME_NONE` before the first observation).
+    int_stalled_frame: u16,
     /// HID usage → set-1 diff engine (`usbwire`).
     translator: Translator,
     /// Translated bytes waiting for `keyboard.rs`.
@@ -688,7 +681,8 @@ fn new_pipe(
         int_nak_seen: false,
         int_frame: 0,
         int_deadline: 0,
-        int_stalled_polls: 0,
+        int_stalled_frames: 0,
+        int_stalled_frame: mmpolicy::STALLED_FRAME_NONE,
         translator: Translator::new(),
         pending: [0; PENDING_LEN],
         pending_pos: 0,
@@ -1628,14 +1622,16 @@ impl UsbKbd {
         self.int_nak_seen = false;
         self.int_frame = reg_read(self.io, FRNUM) & 0x7FF;
         self.int_deadline = crate::pit::ticks().saturating_add(TRANSFER_TICKS);
-        self.int_stalled_polls = 0;
+        self.int_stalled_frames = 0;
+        self.int_stalled_frame = mmpolicy::STALLED_FRAME_NONE;
         Ok(())
     }
 
     /// Nonblocking runtime poll. The interrupt TD stays scheduled over an
     /// idle NAK, so each pass costs only volatile reads. The first NAK
     /// proves the schedule ran; before that, TRANSFER_TICKS (IF=1) or
-    /// `STALLED_POLL_LIMIT` (IF=0, frozen PIT) is the fail-closed bound.
+    /// `STALLED_FRAME_LIMIT` distinct frames (IF=0, frozen PIT) is the
+    /// cadence-independent liveness bound.
     /// Afterwards a frozen FRNUM fails the same way instead of accepting
     /// a stale NAK forever.
     ///
@@ -1666,18 +1662,27 @@ impl UsbKbd {
             return Ok(report);
         }
 
-        let stalled = stalled_after(self.int_stalled_polls, frame == self.int_frame);
-        self.int_stalled_polls = stalled.0;
-
         if !self.int_nak_seen {
             if st & TD_NAK != 0 {
                 self.int_nak_seen = true;
                 self.int_frame = frame;
                 self.int_deadline = now.saturating_add(FRAME_TICKS);
-                self.int_stalled_polls = 0;
+                self.int_stalled_frames = 0;
+                self.int_stalled_frame = mmpolicy::STALLED_FRAME_NONE;
                 return Ok(None);
             }
-            if now >= self.int_deadline || stalled.1 {
+            // The TD is active but neither complete nor NAKing: the
+            // controller has not touched it. Count **distinct** frame values
+            // so a burst of polls inside one 1 ms frame adds one step only
+            // (layer-A F2); with IRQ0 armed the PIT deadline trips first.
+            let (count, counted, stalled) = mmpolicy::stalled_frame_step(
+                self.int_stalled_frames,
+                self.int_stalled_frame,
+                frame,
+            );
+            self.int_stalled_frames = count;
+            self.int_stalled_frame = counted;
+            if now >= self.int_deadline || stalled {
                 self.unlink_specs();
                 self.int_in_flight = false;
                 return Err("transfer never completed (schedule not running?)");
@@ -1688,8 +1693,13 @@ impl UsbKbd {
         if frame != self.int_frame {
             self.int_frame = frame;
             self.int_deadline = now.saturating_add(FRAME_TICKS);
-            self.int_stalled_polls = 0;
-        } else if now >= self.int_deadline || stalled.1 {
+            self.int_stalled_frames = 0;
+            self.int_stalled_frame = mmpolicy::STALLED_FRAME_NONE;
+        } else if now >= self.int_deadline {
+            // An idle NAKing device is normal; only the PIT deadline bounds
+            // it. At ring-3 `IF=0` there is no wall clock, so the pipe stays
+            // armed (input silence) instead of being latched dead by a
+            // cadence-dependent poll count.
             self.unlink_specs();
             self.int_in_flight = false;
             return Err("frame counter not advancing (controller dead?)");
@@ -1742,7 +1752,7 @@ impl UsbKbd {
                 let len = self.last_report_len.min(raw.len());
                 let report =
                     parse_boot_mouse(&raw[..len]).map_err(|_| "malformed boot mouse report")?;
-                crate::mouse::inject_event(MouseEvent {
+                let accepted = crate::mouse::inject_event(MouseEvent {
                     dx: i16::from(report.dx),
                     dy: i16::from(report.dy),
                     buttons: MouseButtons::from_bits(report.buttons),
@@ -1750,6 +1760,12 @@ impl UsbKbd {
                     // never invents one.
                     overflow: false,
                 });
+                if !accepted {
+                    // The queue refused the report (full, never overwritten).
+                    // On a USB-only machine this is the pointer's only
+                    // channel, so the loss must be observable (layer-A F3).
+                    serial_println!("usb: pointer report dropped (mouse queue full)");
+                }
                 Ok(())
             }
         }

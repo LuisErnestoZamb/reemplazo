@@ -177,14 +177,19 @@ impl PacketQueue {
         }
     }
 
-    fn push(&mut self, event: MouseEvent) {
+    /// Returns `false` when the queue is full: the newest report is refused
+    /// (never an overwrite) and the drop is counted. Callers that own a
+    /// diagnostic channel report the refusal (layer-A F3: the USB pointer
+    /// path used to drop silently).
+    fn push(&mut self, event: MouseEvent) -> bool {
         if self.len == PACKET_QUEUE_CAP {
             self.dropped = self.dropped.saturating_add(1);
-            return;
+            return false;
         }
         let tail = (self.head + self.len) % PACKET_QUEUE_CAP;
         self.entries[tail] = event;
         self.len += 1;
+        true
     }
 
     fn pop(&mut self) -> Option<MouseEvent> {
@@ -310,7 +315,9 @@ pub(crate) fn on_aux_byte(byte: u8) {
     // accesses STATE, so the mutable reference cannot alias another borrower.
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     if let Some(event) = state.decoder.push(byte) {
-        state.queue.push(event);
+        // The PS/2 path has no diagnostic channel of its own; `dropped_packets`
+        // reports the shared counter.
+        let _ = state.queue.push(event);
     }
 }
 
@@ -340,13 +347,17 @@ pub fn available() -> bool {
 /// into the same FIFO the PS/2 decoder fills. One queue, one consumer
 /// ordering: `gfx_event` cannot observe PS/2 and USB reports out of order.
 ///
+/// Returns `false` when the report was refused (queue full). The USB caller
+/// reports the refusal on the serial line — the dropped report must never be
+/// silent on a machine whose only pointer is USB (layer-A F3).
+///
 /// SAFETY contract (single consumer): called from the polled `gfx_event`
 /// pump only — never an IRQ handler (USBINTR stays 0, IRQ12 stays masked).
-pub(crate) fn inject_event(event: MouseEvent) {
+pub(crate) fn inject_event(event: MouseEvent) -> bool {
     // SAFETY: single-core polled input; `gfx_event::pump` is the only caller
     // and no IRQ handler touches STATE, so this mutable borrow cannot alias.
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
-    state.queue.push(event);
+    state.queue.push(event)
 }
 
 /// Pop the oldest complete report from the shared (PS/2 ∪ USB) queue.
@@ -363,10 +374,11 @@ pub fn next_event() -> Option<MouseEvent> {
 /// Diagnostics for the WM serial summary. Saturation avoids wrap after a long
 /// run; dropping a complete new report is preferable to overwriting an unseen
 /// button transition already in the queue.
+///
+/// Reports the **union** of both sources: the USB HID pointer feeds the same
+/// queue via [`inject_event`], so a machine with no i8042 AUX (the MacBook's
+/// own trackpad) must still see its drops counted (layer-A F3).
 pub fn dropped_packets() -> u32 {
-    if !AVAILABLE.load(Ordering::Relaxed) {
-        return 0;
-    }
     // SAFETY: read-only under the same polled, single-core contract.
     unsafe { (*core::ptr::addr_of!(STATE)).queue.dropped }
 }

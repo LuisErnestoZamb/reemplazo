@@ -2268,6 +2268,56 @@ pub const fn should_park_yield(last_tick: u64, now_tick: u64) -> bool {
     now_tick != 0 && last_tick == now_tick
 }
 
+/// Should this yield hand control to the scheduler?
+///
+/// The coalescing decision is the **complement** of the park policy: a
+/// same-tick repeat yield must not hand off, so the park it takes is on the
+/// caller's own, unswitched context. Handing off first and parking after
+/// would leave the peer's CR3, `current_pid` and FPU installed while the
+/// caller's kernel RSP is still live — the layer-A F1 identity violation.
+pub const fn yield_should_switch(last_tick: u64, now_tick: u64) -> bool {
+    !should_park_yield(last_tick, now_tick)
+}
+
+/// May this yield park? `switched` means the scheduler performed the
+/// hardware half of a switch for this yield (`sched::resume_context` installed
+/// the peer's CR3/`current_pid`/FPU) and has not yet swapped `rsp`/`iretq`.
+///
+/// **Never on a switched context.** The park would spend up to one tick in a
+/// half-switched context, on the caller's kernel stack while `current_pid`
+/// names the peer, and would delay the peer's start by up to a tick
+/// (layer-A F1). A park is legal only when the scheduler returned the
+/// caller's own frame.
+pub const fn may_park_yield(switched: bool) -> bool {
+    !switched
+}
+
+// --- USB stalled-frame policy (layer-A F2) ----------------------------------
+
+/// Distinct controller frames (each ≈ 1 ms on the UHCI 1 kHz frame timer) a
+/// transfer may stay untouched before the pipe is declared dead.
+pub const STALLED_FRAME_LIMIT: u32 = 64;
+
+/// "No frame observed yet" sentinel: FRNUM is 11 bits, so no real value.
+pub const STALLED_FRAME_NONE: u16 = u16::MAX;
+
+/// One **cadence-independent** stall step over the controller's frame number.
+///
+/// The counter increments at most once per observed frame value, so a burst
+/// of polls inside one 1 ms frame can never reach the limit — the layer-A F2
+/// defect, where a public non-blocking `gfx_event_read` busy-poller latched
+/// the USB keyboard/pointer dead for the rest of the boot. A healthy
+/// controller changes the frame number every 1 ms; the caller resets the step
+/// on completion, on NAK progress, and on NAK entry.
+pub const fn stalled_frame_step(count: u32, counted_frame: u16, frame: u16) -> (u32, u16, bool) {
+    if frame == counted_frame {
+        (count, frame, false)
+    } else {
+        let next = count.saturating_add(1);
+        (next, frame, next >= STALLED_FRAME_LIMIT)
+    }
+}
+
 // --- Fault-resume policy (tab-shell packet §7-F1, D-47) ---------------------
 
 /// Which frame a CPL3 fault must resume.

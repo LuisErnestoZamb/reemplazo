@@ -286,10 +286,12 @@ mod tests {
     fn sys_yield_parks_through_the_ring3_safe_primitive() {
         let policy = code("mmpolicy/src/lib.rs");
         assert!(policy.contains("pub const fn should_park_yield"));
+        assert!(policy.contains("pub const fn yield_should_switch"));
+        assert!(policy.contains("pub const fn may_park_yield"));
 
         let syscall = code("kernel/src/userland/syscall.rs");
         let body = block_after(&syscall, "fn sys_yield(", "syscall.rs");
-        assert!(body.contains("mmpolicy::should_park_yield"));
+        assert!(body.contains("mmpolicy::yield_should_switch"));
         assert!(body.contains("crate::power::idle_syscall()"));
         // The HLT is never taken inside the scheduler's IrqGuard: the park
         // call site must be in `sys_yield`, not in `schedule`.
@@ -298,6 +300,94 @@ mod tests {
         assert!(
             !schedule.contains("idle_syscall"),
             "the HLT must not move into schedule()'s IrqGuard"
+        );
+    }
+
+    /// Layer-A F1 (HIGH): a park is legal **only** on a context the scheduler
+    /// did not switch. `yield_should_switch` must gate the switch (a coalesced
+    /// yield never hands off), and `may_park_yield(next != frame)` must gate
+    /// the park. Re-introducing the F1.5 `|| coalesce` park turns this red.
+    #[test]
+    fn sys_yield_parks_only_on_an_unswitched_context() {
+        let syscall = code("kernel/src/userland/syscall.rs");
+        let body = block_after(&syscall, "fn sys_yield(", "syscall.rs");
+        assert!(
+            body.contains("let switched = next != frame;"),
+            "the park decision must be derived from the scheduler's own outcome"
+        );
+        let gate = index_of(body, "mmpolicy::yield_should_switch(", "sys_yield");
+        let switch = index_of(body, "yield_current(", "sys_yield");
+        assert!(
+            gate < switch,
+            "the coalescing decision must gate the switch, not follow it"
+        );
+        let policy = index_of(body, "mmpolicy::may_park_yield(", "sys_yield");
+        let park = index_of(body, "idle_syscall(", "sys_yield");
+        assert!(
+            policy < park,
+            "the park must be gated by the policy, never taken directly"
+        );
+        // The guard must be **exactly** the policy call: `if switched ||
+        // may_park_yield(switched)` would re-open the violation while keeping
+        // the symbol present.
+        let guard = index_of(body, "if mmpolicy::may_park_yield(", "sys_yield");
+        let after_guard = &body[guard + "if ".len()..];
+        let brace = after_guard
+            .find('{')
+            .expect("the park guard must open a block");
+        assert_eq!(
+            after_guard[..brace].trim(),
+            "mmpolicy::may_park_yield(switched)",
+            "the park guard must be exactly the policy call"
+        );
+        assert!(
+            !body.contains("|| coalesce"),
+            "a switched context must never park (the layer-A F1 identity violation)"
+        );
+    }
+
+    /// Layer-A F2: the USB stall bound is cadence-independent. The poll body
+    /// must use `mmpolicy::stalled_frame_step` (one step per observed frame
+    /// value) and must not reintroduce a poll counter.
+    #[test]
+    fn usb_stall_bound_is_cadence_independent() {
+        let usb = code("kernel/src/usb.rs");
+        let body = block_after(&usb, "fn poll_interrupt_async(", "usb.rs");
+        assert!(
+            body.contains("mmpolicy::stalled_frame_step("),
+            "the stall bound must be the distinct-frame step"
+        );
+        assert!(
+            !body.contains("int_stalled_polls"),
+            "a poll-count bound latches the USB pipe dead inside one frame"
+        );
+        let policy = code("mmpolicy/src/lib.rs");
+        assert!(policy.contains("pub const fn stalled_frame_step"));
+        assert!(policy.contains("pub const STALLED_FRAME_LIMIT"));
+    }
+
+    /// Layer-A F3: a refused pointer report on the USB path is observable,
+    /// and `dropped_packets` reports the union of both sources.
+    #[test]
+    fn the_usb_pointer_drop_is_observable() {
+        let usb = code("kernel/src/usb.rs");
+        // The diagnostic's message is a string literal (blanked by the
+        // projection); the refusal branch and the print are code.
+        let refusal = block_after(&usb, "if !accepted {", "usb.rs pointer drop");
+        assert!(
+            refusal.contains("serial_println!"),
+            "a refused USB pointer report must print one diagnostic"
+        );
+        let mouse = code("kernel/src/mouse.rs");
+        let dropped = block_after(&mouse, "pub fn dropped_packets(", "mouse.rs");
+        assert!(
+            !dropped.contains("AVAILABLE"),
+            "dropped_packets must report the USB source too, not be PS/2-gated"
+        );
+        let inject = block_after(&mouse, "pub(crate) fn inject_event(", "mouse.rs");
+        assert!(
+            inject.contains("state.queue.push(event)") && !inject.contains("let _ ="),
+            "inject_event must return the push result to its caller"
         );
     }
 

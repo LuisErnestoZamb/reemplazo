@@ -237,10 +237,14 @@ fn sys_exit(code: i64) -> i64 {
 
 /// Per-PCB tick of the last `yield`, indexed by slot. The generation is not
 /// part of the index: a recycled slot starts a new process whose first yield
-/// sees whatever tick the previous occupant left, which can only make the
-/// policy *less* likely to park on its first yield (fail-open for the
-/// handoff), never park on a stale same-tick read that would starve a peer.
-/// A matching entry is only ever read immediately after the same process ran.
+/// sees whatever tick the previous occupant left. If that is the *current*
+/// tick, `should_park_yield` is true and the new process parks on its first
+/// yield — the skew makes parking **more** likely, not less (the opposite of
+/// what an earlier comment claimed, corrected by layer-A F3). The bound is a
+/// single ≤10 ms park on the process's own unswitched context, so it cannot
+/// starve a peer; clearing the slot on exit would only make the first yield
+/// hand off. A matching entry is only ever read immediately after the same
+/// process ran.
 static LAST_YIELD_TICK: [AtomicU64; super::process::MAX_PROCS] =
     [const { AtomicU64::new(0) }; super::process::MAX_PROCS];
 
@@ -269,18 +273,34 @@ fn sys_yield(frame: *mut Frame) -> *mut Frame {
         Some(cell) => cell.swap(now, Ordering::Relaxed),
         None => now, // out-of-range slot: treat as a first yield (no park)
     };
-    let coalesce = mmpolicy::should_park_yield(last, now);
-
-    let next = super::sched::yield_current(frame);
-    if next == frame || coalesce {
-        // No peer was runnable, or this is the second yield of the tick:
-        // sleep until IRQ0 instead of burning a core. A first-yield handoff
-        // with a runnable peer never sleeps.
+    // A same-tick repeat yield must **not** hand off: skipping the switch is
+    // what makes the park below legal. `yield_current` -> `resume_context`
+    // installs the peer's CR3, `current_pid` and FPU *before* returning, while
+    // this kernel RSP is still the caller's; parking after such a switch would
+    // spend the tick in a half-switched context (layer-A F1). A coalesced
+    // yield therefore parks on its own context and lets the peer run on the
+    // next tick.
+    let next = if mmpolicy::yield_should_switch(last, now) {
+        super::sched::yield_current(frame)
+    } else {
+        frame
+    };
+    // `next == frame` is exactly "the scheduler performed no hardware switch
+    // for this yield": `resume_context` returns a peer's frame only after it
+    // installed that peer's CR3/`current_pid`/FPU. Only that context may park
+    // (the policy states the same rule and is host-tested).
+    let switched = next != frame;
+    if mmpolicy::may_park_yield(switched) {
+        // No peer was runnable, or this yield was coalesced: sleep until IRQ0
+        // instead of burning a core. The context is the caller's own, so the
+        // park cannot run in the peer's address space.
         // SAFETY: this is the int 0x80 path, entered with IF=0 after the IDT,
-        // PIC and PIT were armed. `yield_current` has returned, so its guard
-        // and scheduler borrows are gone. IRQ0 sees a ring-0 nested frame and
-        // cannot preempt or mutate the outer user syscall frame. `idle_syscall`
-        // restores IF=0 on return.
+        // PIC and PIT were armed. Nothing was switched out: `yield_current`
+        // either was not called (coalesced) or returned this same frame, so
+        // its guard and scheduler borrows are gone and CR3/`current_pid`/FPU
+        // are still this process's. IRQ0 sees a ring-0 nested frame and
+        // cannot preempt or mutate the outer user syscall frame.
+        // `idle_syscall` restores IF=0 on return.
         unsafe { crate::power::idle_syscall() };
     }
     next

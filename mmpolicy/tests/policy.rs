@@ -1707,7 +1707,7 @@ fn full_screen_damage_triggers_full_flush() {
     );
 }
 
-// --- should_park_yield: F1.5 increment 1, D-38 widened ----------------------
+// --- mmpolicy::should_park_yield: F1.5 increment 1, D-38 widened ----------------------
 
 /// The yield-park policy is the kernel backstop against two pollers
 /// ping-ponging at full speed (D-49). The table is exhaustive over the
@@ -1740,4 +1740,63 @@ fn fault_resume_never_resumes_an_orphan_app() {
     // §7-F1: a faulting shell (no parent) with a live app must NOT resume it.
     assert_eq!(fault_resume(false, true), FaultResume::Idle);
     assert_eq!(fault_resume(false, false), FaultResume::Idle);
+}
+
+// --- yield park policy: the layer-A F1 identity invariant -------------------
+
+/// The park is legal **only** on a context the scheduler did not switch, and
+/// the coalescing policy must therefore suppress the switch instead of
+/// parking after it. This is the machine-checkable form of the layer-A F1
+/// finding: making `mmpolicy::may_park_yield` return true reds this test.
+#[test]
+fn yield_parks_only_on_an_unswitched_context() {
+    for last in [0u64, 1, 7, 10, u64::MAX] {
+        for now in [0u64, 1, 7, 10, u64::MAX] {
+            let park = mmpolicy::should_park_yield(last, now);
+            // The decision is a partition: switch or park, never both.
+            assert_eq!(mmpolicy::yield_should_switch(last, now), !park);
+            if park {
+                // A coalesced yield does not call the scheduler, so it can
+                // only ever park on its own (unswitched) context.
+                assert!(mmpolicy::may_park_yield(false));
+            }
+        }
+    }
+    assert!(
+        !mmpolicy::may_park_yield(true),
+        "a switched context must never park: the peer's CR3/current_pid/FPU          are installed while the caller's kernel RSP is still live"
+    );
+    assert!(mmpolicy::may_park_yield(false));
+}
+
+// --- USB stalled-frame policy: cadence independence (layer-A F2) -----------
+
+#[test]
+fn stalled_frame_step_is_cadence_independent() {
+    // A 10 000-poll burst inside ONE 1 ms frame adds exactly one step (the
+    // layer-A F2 defect counted every poll and latched the pipe dead).
+    let mut count = 0u32;
+    let mut counted = mmpolicy::STALLED_FRAME_NONE;
+    for _ in 0..10_000 {
+        let (next, frame, tripped) = mmpolicy::stalled_frame_step(count, counted, 7);
+        count = next;
+        counted = frame;
+        assert!(!tripped, "a poll burst inside one frame must not trip");
+    }
+    assert_eq!(count, 1, "one distinct frame = one step");
+    // Re-observing the same value never double-counts.
+    let (same, _, tripped) = mmpolicy::stalled_frame_step(count, counted, 7);
+    assert_eq!(same, count);
+    assert!(!tripped);
+    // 62 further distinct frames do not trip; the limit is 64.
+    for frame in 8u16..70 {
+        let (next, counted_next, tripped) = mmpolicy::stalled_frame_step(count, counted, frame);
+        count = next;
+        counted = counted_next;
+        assert!(!tripped, "frame {frame} tripped below the limit");
+    }
+    assert_eq!(count, mmpolicy::STALLED_FRAME_LIMIT - 1);
+    let (next, _, tripped) = mmpolicy::stalled_frame_step(count, counted, 70);
+    assert_eq!(next, mmpolicy::STALLED_FRAME_LIMIT);
+    assert!(tripped, "the 64th distinct frame must trip");
 }
