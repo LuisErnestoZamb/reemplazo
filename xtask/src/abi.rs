@@ -1543,4 +1543,53 @@ mod mm_source {
             "{KERNEL_MM}: map_surface must map NoFrames and TableLimit to ENOMEM exactly once"
         );
     }
+
+    /// D-56 / packet 48: the kernel↔userland ABI version is a fourth fact
+    /// pinned across kernel, userlib, mmpolicy (canonical), and the docs.
+    /// The staged path needs no runtime handshake (one checkout builds both);
+    /// the fetched path carries the version in the payload manifest and
+    /// refuses on mismatch (fail-closed).
+    #[test]
+    fn abi_version_agrees_across_kernel_userlib_mmpolicy_and_docs() {
+        let root = repo_root();
+        let read_version = |relative: &str| -> String {
+            let text = read_repo_file(&root, relative);
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("pub const ABI_VERSION: u32 = ") {
+                    let value = rest.trim_end_matches(';').trim();
+                    if !value.is_empty() {
+                        return value.to_owned();
+                    }
+                }
+            }
+            panic!("{relative}: missing `pub const ABI_VERSION: u32 = ...;`");
+        };
+        let kernel = read_version("kernel/src/userland/mod.rs");
+        let userlib = read_version("userlib/src/lib.rs");
+        let mmpolicy = read_version("mmpolicy/src/lib.rs");
+
+        assert_eq!(
+            mmpolicy, "1",
+            "mmpolicy/src/lib.rs: ABI_VERSION must be the canonical literal `1` (bump only by ratified D-15 amendment)"
+        );
+        assert!(
+            kernel == "1" || kernel == "mmpolicy::ABI_VERSION",
+            "kernel/src/userland/mod.rs: ABI_VERSION must be `1` or `mmpolicy::ABI_VERSION`, got `{kernel}`"
+        );
+        assert_eq!(
+            userlib, "1",
+            "userlib/src/lib.rs: ABI_VERSION must equal the canonical mmpolicy value (got `{userlib}`)"
+        );
+
+        let doc = read_repo_file(&root, "docs/syscall-abi.md");
+        assert!(
+            doc.contains("`ABI_VERSION = 1`"),
+            "docs/syscall-abi.md: missing `ABI_VERSION = 1` declaration (the §0 version row)"
+        );
+        assert!(
+            doc.contains("## 0. ABI version"),
+            "docs/syscall-abi.md: missing §0 ABI version section"
+        );
+    }
 }

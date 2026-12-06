@@ -119,6 +119,20 @@ pub const MAX_SURFACE_MAPPING_BYTES: u64 = MAX_SURFACE_PAGES_PER_MAPPING as u64 
 /// Unmapping releases live pages but never rewinds this span.
 pub const MAX_SURFACE_SPAN_BYTES: u64 = 4096 * PAGE_SIZE;
 
+/// ABI version for the kernel↔userland boundary (D-56, packet 48).
+///
+/// Bumped only by a ratified ledger amendment (D-15's block rule). The
+/// syscall numbers themselves stay 0..=41; this version gates
+/// **fetched** payloads whose userland ELF was built from a different
+/// checkout than the running kernel. The staged path (one checkout)
+/// is consistent by construction and is enforced by `xtask/src/abi.rs`.
+///
+/// Pinned equal in `kernel/src/userland/mod.rs`, `userlib/src/lib.rs`,
+/// and `docs/syscall-abi.md` by the host `abi` guard.
+pub const ABI_VERSION: u32 = 1;
+
+pub mod urepo;
+
 /// The two-bit shared-surface handle tag in bits 30..=31.
 ///
 /// Volume-fd and socket handles carry only one of those bits and therefore

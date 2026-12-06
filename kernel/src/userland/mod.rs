@@ -35,6 +35,12 @@ pub mod userptr;
 pub mod vfs;
 pub mod vgaservice;
 
+/// ABI version for the kernel↔userland boundary (D-56, packet 48).
+/// Must equal `mmpolicy::ABI_VERSION` and `userlib::ABI_VERSION`; the
+/// `xtask` abi guard pins all four representations (kernel / userlib /
+/// mmpolicy / docs). Bumped only by a ratified D-15 ledger amendment.
+pub const ABI_VERSION: u32 = mmpolicy::ABI_VERSION;
+
 /// Boot-time proof that the staged user ELF parses and maps (U1).
 pub(crate) fn boot_proof() {
     load::boot_proof()

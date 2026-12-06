@@ -9,6 +9,20 @@ The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsyst
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
 whole live surface is the 49 numbers spanning `0..=72`.
 
+## 0. ABI version (D-56)
+
+`ABI_VERSION = 1` (u32) — the kernel↔userland boundary version, defined in
+`kernel/src/userland/mod.rs`, mirrored in `userlib/src/lib.rs`, and canonical in
+`mmpolicy::ABI_VERSION`. The `xtask` abi guard pins all four representations.
+
+- The **staged** path (one checkout builds kernel + userland) needs no runtime
+  handshake: consistency is by construction and the abi guard is the enforcer.
+- The **fetched** path (a payload.tar fetched from a different checkout) carries
+  the version in a manifest line (`name abi-version len`). The kernel refuses the
+  whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
+  loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
+  `0..=72`.
+
 ## 1. Mechanism
 
 `int $0x80`, not `syscall`/`sysret`.

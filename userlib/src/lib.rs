@@ -18,6 +18,11 @@
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+/// ABI version for the kernel↔userland boundary (D-56, packet 48).
+/// Must equal the kernel's `userland::ABI_VERSION` and `mmpolicy::ABI_VERSION`;
+/// pinned by the `xtask` abi guard. Bumped only by a ratified D-15 amendment.
+pub const ABI_VERSION: u32 = 1;
+
 // --- Stable syscall numbers (mirror kernel/src/userland/syscall.rs) ------
 pub const NR_WRITE: u64 = 0;
 pub const NR_EXIT: u64 = 1;
