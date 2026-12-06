@@ -139,13 +139,17 @@
 //! **LEGSUP @ `C0h`** (above), which is what [`disable_legacy`] writes.
 //! That deviation is recorded in the commit message.
 
+use crate::mouse::{MouseButtons, MouseEvent};
 use crate::pci::{Scan, read32, write32};
 use crate::port::inw;
 use alloc::format;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 use pci::Device;
-use usbwire::{BootKeyboard, Translator, find_boot_keyboard, parse_boot_report, parse_device};
+use usbwire::{
+    BootKeyboard, BootMouse, Translator, find_boot_keyboard, find_boot_mouse, parse_boot_mouse,
+    parse_boot_report, parse_device,
+};
 
 // --- PCI probe -------------------------------------------------------------
 // Class 0C/03/00 = serial-bus controller / USB / UHCI (OSDev UHCI wiki;
@@ -293,6 +297,11 @@ const NAK_TICKS: u64 = 4;
 const NAK_FRAMES: u16 = 40;
 /// Frame-counter wait bound: one frame is 1 ms; 5 ticks = 50 ms.
 const FRAME_TICKS: u64 = 5;
+/// Consecutive nonblocking polls with no FRNUM progress before a runtime
+/// pipe is declared dead. The PIT is frozen at IF=0 (the ring-3 path), so
+/// this is the only liveness bound there; a healthy controller advances
+/// FRNUM every 1 ms and resets it.
+const STALLED_POLL_LIMIT: u32 = 64;
 /// HCRESET self-clear and post-reset/start waits: 50 ms each (the USB
 /// reset-signaling minimum is 10 ms; 50 clears it with margin).
 const RESET_TICKS: u64 = 5;
@@ -311,12 +320,21 @@ const PENDING_LEN: usize = 64;
 /// a single relaxed load when there is no USB keyboard.
 static AVAILABLE: AtomicBool = AtomicBool::new(false);
 
+/// Set once [`init`] configured a USB HID pointer (F1.5b). Independent of
+/// `AVAILABLE`: a machine can have a pointer without a keyboard, or vice
+/// versa.
+static POINTER_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
 /// The live controller + keyboard. Raw pointers into DMA memory shared
 /// with the device — accessed through volatile reads/writes only, and
 /// only from the shell's poll path (no IRQ handler touches USB:
 /// `USBINTR` stays 0). `static mut` + `addr_of_mut!` mirrors
 /// `keyboard::DECODER`'s documented single-consumer contract.
 static mut KBD: Option<UsbKbd> = None;
+
+/// The live USB HID pointer pipe (the same controller, a second chained
+/// QH). Same ownership contract as [`KBD`].
+static mut POINTER: Option<UsbKbd> = None;
 
 // --- Register access -------------------------------------------------------
 
@@ -416,18 +434,15 @@ fn disable_legacy(loc: pci::Location, vendor: u16) -> u16 {
 
 // --- Timing ----------------------------------------------------------------
 
-/// RFLAGS.IF selects the nonblocking shell poll versus the synchronous
-/// ring-3 wait. `power::idle` makes the same distinction internally, but
-/// keeps its helper private; this path must choose before entering it.
-#[inline]
-fn interrupts_enabled() -> bool {
-    let flags: u64;
-    // SAFETY: `pushfq; pop` only snapshots RFLAGS into this function's
-    // own stack frame and changes no flags.
-    unsafe {
-        core::arch::asm!("pushfq", "pop {flags}", flags = out(reg) flags, options(preserves_flags));
+/// Consecutive stalled polls: increment while FRNUM has not advanced, reset
+/// when it has. Returns `(next count, limit reached)`.
+fn stalled_after(count: u32, no_progress: bool) -> (u32, bool) {
+    if no_progress {
+        let next = count.saturating_add(1);
+        (next, next >= STALLED_POLL_LIMIT)
+    } else {
+        (0, false)
     }
-    flags & (1 << 9) != 0
 }
 
 /// Sleep for `ticks` PIT ticks. With IF=1 a live IRQ0 is the wakeup and
@@ -541,13 +556,33 @@ fn alloc_frame(msg: &'static str) -> crate::memory::Frame {
 /// Owns two DMA frames (frame list + arena) for the machine's lifetime,
 /// exactly like `e1000`'s rings — never freed while the controller
 /// runs.
+/// What kind of HID boot pipe this record drives. The transport (TD/QH,
+/// control transfers, interrupt polling) is identical; only the report
+/// decode and the destination queue differ (F1.5b).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Keyboard,
+    Pointer,
+}
+
 struct UsbKbd {
     io: u16,
-    /// Frame-list frame (1024 × 4 B = 4 KiB), kept for ownership.
-    _fl_frame: crate::memory::Frame,
+    /// Frame-list frame (1024 × 4 B = 4 KiB). Only the **first** pipe on a
+    /// controller owns it; secondary pipes chain after this pipe's QH.
+    _fl_frame: Option<crate::memory::Frame>,
     /// Arena frame: QH + TDs + SETUP/data staging (phys == virt).
     _arena_frame: crate::memory::Frame,
     arena: *mut u8,
+    /// The QH this pipe's descriptor lives in, and the horizontal link to
+    /// the **next** pipe's QH (or `LINK_TERM`). Both `schedule_specs` and
+    /// `unlink_specs` write this link, so chaining a second device never
+    /// severs it.
+    chain_next: u32,
+    /// Keyboard or pointer report decode.
+    role: Role,
+    /// Byte length of the last completed interrupt report (a boot keyboard
+    /// is exactly 8; a boot mouse 3, or 4 with a wheel). Used by `pump`.
+    last_report_len: usize,
     /// Device address (0 until SET_ADDRESS lands).
     addr: u8,
     /// Endpoint-0 max packet size (8 until the first descriptor read).
@@ -572,6 +607,10 @@ struct UsbKbd {
     int_nak_seen: bool,
     int_frame: u16,
     int_deadline: u64,
+    /// Consecutive nonblocking polls with no frame-counter progress. The
+    /// ring-3 path runs with IF=0, so `int_deadline` (a PIT tick) is frozen
+    /// there; this counter is the fail-closed liveness bound in that mode.
+    int_stalled_polls: u32,
     /// HID usage → set-1 diff engine (`usbwire`).
     translator: Translator,
     /// Translated bytes waiting for `keyboard.rs`.
@@ -590,15 +629,88 @@ enum EnumErr {
     Broken(&'static str),
 }
 
-/// Bring one UHCI function up and enumerate a boot keyboard on it.
+/// What one controller's port scan found.
+#[derive(Default)]
+struct Found {
+    keyboard: Option<UsbKbd>,
+    pointer: Option<UsbKbd>,
+}
+
+impl Found {
+    fn is_empty(&self) -> bool {
+        self.keyboard.is_none() && self.pointer.is_none()
+    }
+}
+
+/// Which boot interface a device turned out to expose.
+enum Classified {
+    Keyboard {
+        vid: u16,
+        pid: u16,
+        boot: BootKeyboard,
+    },
+    Pointer {
+        vid: u16,
+        pid: u16,
+        boot: BootMouse,
+    },
+}
+
+/// Build one HID pipe record over an arena frame. `chain_next` is the
+/// horizontal link to the next pipe's QH (or [`LINK_TERM`] for the tail).
+fn new_pipe(
+    io: u16,
+    fl: Option<crate::memory::Frame>,
+    arena: crate::memory::Frame,
+    chain_next: u32,
+) -> UsbKbd {
+    UsbKbd {
+        low_speed: false, // set by the port scan, before enumeration
+        last_status: 0,
+        io,
+        _fl_frame: fl,
+        _arena_frame: arena,
+        arena: arena.start_phys() as *mut u8,
+        chain_next,
+        role: Role::Keyboard,
+        last_report_len: 0,
+        addr: 0,
+        maxpkt0: 8, // USB 2.0 §9.2.6.1: the first descriptor read is 8 bytes
+        endpoint: usbwire::EndpointDescriptor {
+            address: 0,
+            attributes: 0,
+            max_packet_size: 0,
+            interval: 0,
+        },
+        int_toggle: false,
+        last_unlink_frame: None,
+        int_in_flight: false,
+        int_nak_seen: false,
+        int_frame: 0,
+        int_deadline: 0,
+        int_stalled_polls: 0,
+        translator: Translator::new(),
+        pending: [0; PENDING_LEN],
+        pending_pos: 0,
+        pending_len: 0,
+        dead: false,
+    }
+}
+
+/// Bring one UHCI function up and enumerate up to two HID boot devices
+/// (a keyboard and a pointer) on it.
 ///
-/// `Ok(Some(kbd))` — a boot keyboard is enumerated and configured.
-/// `Ok(None)` — the controller is healthy but has no keyboard on any
-/// port (try the next controller; on the MacBook the keyboard is on
-/// the first one, `00:1d.0`).
-/// `Err` — present-but-broken (bad BAR, dead controller, a device that
-/// fails enumeration): the boot path fails closed.
-fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
+/// F1.5b: the MacBook's built-in trackpad is a USB HID device, so the port
+/// scan no longer stops at the first keyboard. Both devices share the one
+/// controller: their QHs are chained horizontally from the frame list
+/// (`fl → keyboard-QH → pointer-QH`), each with its own TD arena, so one
+/// device's NAK never stalls the other.
+///
+/// `Ok(Found)` — zero, one or both interfaces configured.
+/// `Err` — present-but-broken *controller* (bad BAR, dead controller): the
+/// boot path fails closed. A single device that fails enumeration is logged
+/// and skipped (the other device, and the keyboard-only boot, survive).
+fn bring_up(dev: &Device) -> Result<Found, &'static str> {
     let loc = dev.location;
 
     // Enable I/O space + bus master (PCI Local Bus Spec §6.2.1 bits;
@@ -644,23 +756,34 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
     }
     reg_write(io, USBSTS, USBSTS_CLEAR); // ack stale status, keep HCH
 
-    // DMA memory: the frame list (every entry → our QH, so the
-    // schedule runs every frame instead of only frame 0 of 1024) and
-    // the arena (QH + TDs + staging).
+    // DMA memory: the frame list (every entry → the first QH, so the
+    // schedule runs every frame instead of only frame 0 of 1024) and one
+    // arena per HID pipe. F1.5b: the first pipe (keyboard) owns the frame
+    // list and chains horizontally to the second (pointer), so the two
+    // interrupt pipes are both serviced each frame from one controller.
     let fl_frame = alloc_frame("out of frames (UHCI frame list)");
-    let arena_frame = alloc_frame("out of frames (UHCI arena)");
+    let arena0 = alloc_frame("out of frames (UHCI arena 0)");
+    let arena1 = alloc_frame("out of frames (UHCI arena 1)");
+    let qh0 = arena0.start_phys() + ARENA_QH as u64;
+    let qh1 = arena1.start_phys() + ARENA_QH as u64;
     // SAFETY: fresh frames from the identity-mapped allocator (phys ==
     // virt, < 4 GiB); zeroed/filled before the device can read them.
     unsafe {
         let fl = fl_frame.start_phys() as *mut u32;
-        let qh_phys = arena_frame.start_phys() + ARENA_QH as u64;
-        let entry = (qh_phys as u32) | LINK_QH;
+        let entry = (qh0 as u32) | LINK_QH;
         for i in 0..1024usize {
             write_volatile(fl.add(i), entry);
         }
-        let arena = arena_frame.start_phys() as *mut u8;
+        // pipe0 → pipe1 → terminate (UHCI horizontal queue chain).
         write_volatile(
-            arena.cast::<Qh>(),
+            (arena0.start_phys() as *mut u8).cast::<Qh>(),
+            Qh {
+                link: (qh1 as u32) | LINK_QH,
+                element: LINK_TERM,
+            },
+        );
+        write_volatile(
+            (arena1.start_phys() as *mut u8).cast::<Qh>(),
             Qh {
                 link: LINK_TERM,
                 element: LINK_TERM,
@@ -668,33 +791,10 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
         );
     }
 
-    let mut kbd = UsbKbd {
-        low_speed: false, // set by the port scan below, before enumeration
-        last_status: 0,
-        io,
-        _fl_frame: fl_frame,
-        _arena_frame: arena_frame,
-        arena: arena_frame.start_phys() as *mut u8,
-        addr: 0,
-        maxpkt0: 8, // USB 2.0 §9.2.6.1: the first descriptor read is 8 bytes
-        endpoint: usbwire::EndpointDescriptor {
-            address: 0,
-            attributes: 0,
-            max_packet_size: 0,
-            interval: 0,
-        },
-        int_toggle: false,
-        last_unlink_frame: None,
-        int_in_flight: false,
-        int_nak_seen: false,
-        int_frame: 0,
-        int_deadline: 0,
-        translator: Translator::new(),
-        pending: [0; PENDING_LEN],
-        pending_pos: 0,
-        pending_len: 0,
-        dead: false,
-    };
+    let mut pipes = [
+        Some(new_pipe(io, Some(fl_frame), arena0, (qh1 as u32) | LINK_QH)),
+        Some(new_pipe(io, None, arena1, LINK_TERM)),
+    ];
 
     // Program the schedule: FRBASEADD (two 16-bit halves — QEMU's
     // `UHCI_USBFLBASEADD`/`+2` handlers and Linux's `uhci_writel`
@@ -724,9 +824,12 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
     }
     serial_println!("usb: running, frame list at {fl_phys:#010x}");
 
-    // Port scan → enumeration, one port at a time: a valid device that
-    // isn't a boot keyboard moves the search on; a transfer failure is
-    // controller/device breakage and fails closed.
+    // Port scan → enumeration, one port at a time. Each responding port
+    // takes the next pipe (keyboard first, then pointer); a device that is
+    // neither is logged and skipped, and a single device failing to
+    // enumerate never sinks the other one or the keyboard-only boot.
+    let mut found = Found::default();
+    let mut used = 0usize;
     for port in 0..UHCI_PORTS {
         let sc = reg_read(io, PORTSC1 + 2 * port);
         // Raw status in the log first: every later decision is read
@@ -738,13 +841,22 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
             record_port(sc, 0);
             continue; // nothing connected
         }
+        let idx = used;
+        used += 1;
+        if idx >= pipes.len() {
+            serial_println!("usb: port {port} ignored (only {} HID pipes)", pipes.len());
+            continue;
+        }
+        let Some(pipe) = pipes[idx].as_mut() else {
+            continue;
+        };
         let low_speed = sc & PORT_LSDA != 0;
         if low_speed {
             // Real keyboards are often low-speed HID (the MacBook's
             // is); enumerate them with the TD low-speed bit set.
             serial_println!("usb: port {port} low-speed device — enumerating");
         }
-        kbd.low_speed = low_speed;
+        pipe.low_speed = low_speed;
         // Reset the port: PR is write-triggered and read-only in
         // PORTSC (QEMU `UHCI_PORT_READ_ONLY` includes bit 9; real
         // hardware clears it itself), so: assert PR, hold 50 ms (USB
@@ -790,8 +902,11 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
             continue; // no device survived — try next port
         }
 
-        match enumerate(&mut kbd) {
-            Ok((vid, pid, boot)) => {
+        // Unique USB address per device on the bus (USB 2.0 §9.4.6):
+        // SET_ADDRESS 1 for the first responding port, 2 for the second.
+        let address = (idx as u8) + 1;
+        match classify(pipe, address) {
+            Ok(Classified::Keyboard { vid, pid, boot }) => {
                 serial_println!(
                     "usb: boot keyboard {vid:#04x}:{pid:#04x} iface {}, ep {:#04x}",
                     boot.interface_number,
@@ -805,41 +920,59 @@ fn bring_up(dev: &Device) -> Result<Option<UsbKbd>, &'static str> {
                     KBD_EP = boot.endpoint.address;
                     KBD_BINTERVAL = boot.endpoint.interval;
                     KBD_MAXPKT = boot.endpoint.max_packet_size;
-                    KBD_MAXPKT0 = kbd.maxpkt0;
-                    KBD_LOWSPEED = kbd.low_speed;
-                    KBD_ADDR = kbd.addr;
+                    KBD_MAXPKT0 = pipe.maxpkt0;
+                    KBD_LOWSPEED = pipe.low_speed;
+                    KBD_ADDR = pipe.addr;
                 }
-                return Ok(Some(kbd));
+                found.keyboard = pipes[idx].take();
+            }
+            Ok(Classified::Pointer { vid, pid, boot }) => {
+                serial_println!(
+                    "usb: boot pointer {vid:#04x}:{pid:#04x} iface {}, ep {:#04x}",
+                    boot.interface_number,
+                    boot.endpoint.address
+                );
+                found.pointer = pipes[idx].take();
             }
             Err(EnumErr::NotKeyboard) => {
-                serial_println!("usb: port {port} device is not a boot keyboard");
+                serial_println!("usb: port {port} device is not a boot keyboard/pointer");
                 record_port(sc, 1);
-                continue;
             }
             Err(EnumErr::Broken(why)) => {
+                serial_println!("usb: port {port} enumeration failed (continuing): {why}");
                 record_port(sc, 2);
-                return Err(why);
             }
         }
     }
 
-    // Healthy controller, no keyboard: reclaim the DMA frames only after
-    // the controller proves it halted. On timeout, deliberately leak the
-    // two frames (`Frame` has no Drop): hardware may still reference them.
-    if let Err(why) = stop_controller(io) {
-        serial_println!("usb: {why}; retaining two DMA frames against in-flight DMA");
-        return Err(why);
+    // Healthy controller, no HID device: reclaim the DMA frames only after
+    // the controller proves it halted. On timeout, deliberately leak them
+    // (`Frame` has no Drop): hardware may still reference them.
+    if found.is_empty() {
+        if let Err(why) = stop_controller(io) {
+            serial_println!("usb: {why}; retaining DMA frames against in-flight DMA");
+            return Err(why);
+        }
+        for slot in pipes.iter_mut() {
+            if let Some(pipe) = slot.take() {
+                if let Some(fl) = pipe._fl_frame {
+                    crate::memory::free(fl);
+                }
+                crate::memory::free(pipe._arena_frame);
+            }
+        }
     }
-    crate::memory::free(kbd._fl_frame);
-    crate::memory::free(kbd._arena_frame);
-    Ok(None)
+    Ok(found)
 }
 
-/// Full enumeration + configuration of the boot keyboard (the port is
-/// already reset/ready). Fails closed on any transfer error; returns
-/// [`EnumErr::NotKeyboard`] only when a *valid* device answers but
-/// isn't a HID boot keyboard.
-fn enumerate(kbd: &mut UsbKbd) -> Result<(u16, u16, BootKeyboard), EnumErr> {
+/// Full enumeration + configuration of one HID device (the port is already
+/// reset/ready). Fails closed on any transfer error; returns
+/// [`EnumErr::NotKeyboard`] only when a *valid* device answers but exposes
+/// neither a HID boot keyboard nor a HID boot pointer (F1.5b).
+///
+/// `address` is the device's unique bus address (1 or 2); two devices on one
+/// UHCI controller must not both claim address 1.
+fn classify(kbd: &mut UsbKbd, address: u8) -> Result<Classified, EnumErr> {
     // Fresh start per port (a previous port's failed/partial
     // enumeration must not leak its address or packet size).
     kbd.addr = 0;
@@ -859,11 +992,11 @@ fn enumerate(kbd: &mut UsbKbd) -> Result<(u16, u16, BootKeyboard), EnumErr> {
         return Err(EnumErr::Broken("illegal bMaxPacketSize0"));
     }
 
-    // 2. SET_ADDRESS 1 — its status stage still travels to address 0
-    // (the device switches when the transfer completes).
-    kbd.control_out(&setup(0x00, 0x05, 1, 0, 0))
+    // 2. SET_ADDRESS `address` — its status stage still travels to
+    // address 0 (the device switches when the transfer completes).
+    kbd.control_out(&setup(0x00, 0x05, u16::from(address), 0, 0))
         .map_err(EnumErr::Broken)?;
-    kbd.addr = 1;
+    kbd.addr = address;
     kbd.maxpkt0 = max0;
 
     // 3. Full device descriptor (18 bytes) — `usbwire` validates it.
@@ -905,48 +1038,141 @@ fn enumerate(kbd: &mut UsbKbd) -> Result<(u16, u16, BootKeyboard), EnumErr> {
     if got != total {
         return Err(EnumErr::Broken("short configuration descriptor"));
     }
-    let boot = find_boot_keyboard(&cfg[..total]).map_err(|e| match e {
-        // A well-formed device that simply isn't a boot keyboard
-        // (mouse, storage, …): not fatal, keep searching ports.
-        usbwire::Error::NotBootKeyboard => EnumErr::NotKeyboard,
-        // Structurally wrong for a device claiming to be our keyboard:
-        // fail closed rather than drive garbage.
-        other => {
-            serial_println!("usb: config descriptor refused: {other:?}");
-            EnumErr::Broken("boot-keyboard config refused")
+    // 5. Pick the interface. A boot keyboard wins when present; otherwise a
+    // boot pointer (F1.5b). A malformed device that claims to be a
+    // keyboard is still refused (fail closed), but a device that is
+    // simply neither is skipped so the scan can reach the other port.
+    let kb_error = match find_boot_keyboard(&cfg[..total]) {
+        Ok(boot) => {
+            configure_interface(kbd, boot.config_value, boot.interface_number)?;
+            kbd.endpoint = boot.endpoint;
+            kbd.int_toggle = false; // DATA0 at endpoint enable (USB 2.0 §5.6.3)
+            kbd.role = Role::Keyboard;
+            log_enumerated(
+                kbd,
+                boot.endpoint.address,
+                boot.endpoint.max_packet_size,
+                "kbd",
+            );
+            // Informational only: record every other HID interface.
+            detect_pointers(&cfg[..total], dd.vendor_id, dd.product_id);
+            return Ok(Classified::Keyboard {
+                vid: dd.vendor_id,
+                pid: dd.product_id,
+                boot,
+            });
         }
-    })?;
+        Err(usbwire::Error::NotBootKeyboard) => None,
+        Err(other) => Some(other),
+    };
 
-    // 5. Configure: SET_CONFIGURATION, then HID boot protocol +
-    // infinite idle (HID 1.11 §7.2.4 Set_Protocol boot = 0,
-    // §7.2.2 Set_Idle 0; bmRequestType 0x21 = host-to-device, class,
-    // interface).
-    kbd.control_out(&setup(0x00, 0x09, boot.config_value as u16, 0, 0))
-        .map_err(EnumErr::Broken)?;
-    kbd.control_out(&setup(0x21, 0x0B, 0, boot.interface_number as u16, 0))
-        .map_err(EnumErr::Broken)?;
-    kbd.control_out(&setup(0x21, 0x0A, 0, boot.interface_number as u16, 0))
-        .map_err(EnumErr::Broken)?;
+    match find_boot_mouse(&cfg[..total]) {
+        Ok(boot) => {
+            configure_interface(kbd, boot.config_value, boot.interface_number)?;
+            kbd.endpoint = boot.endpoint;
+            kbd.int_toggle = false;
+            kbd.role = Role::Pointer;
+            log_enumerated(
+                kbd,
+                boot.endpoint.address,
+                boot.endpoint.max_packet_size,
+                "ptr",
+            );
+            Ok(Classified::Pointer {
+                vid: dd.vendor_id,
+                pid: dd.product_id,
+                boot,
+            })
+        }
+        Err(usbwire::Error::NotBootMouse) => match kb_error {
+            // Neither interface class: a valid device we do not drive.
+            None => {
+                let mut ifaces = [usbwire::HidPointer {
+                    interface_number: 0,
+                    protocol: 0,
+                    report_descriptor_length: 0,
+                }; 4];
+                if let Ok(n) = usbwire::find_hid_interfaces(&cfg[..total], &mut ifaces) {
+                    serial_println!(
+                        "usb: unclassified {:#06x}:{:#06x} hid ifaces={n} total={total}",
+                        dd.vendor_id,
+                        dd.product_id
+                    );
+                    for iface in &ifaces[..n] {
+                        serial_println!(
+                            "usb: unclassified {:#06x}:{:#06x} iface {} protocol {}",
+                            dd.vendor_id,
+                            dd.product_id,
+                            iface.interface_number,
+                            iface.protocol
+                        );
+                    }
+                } else {
+                    serial_println!(
+                        "usb: unclassified {:#06x}:{:#06x} (no HID walk)",
+                        dd.vendor_id,
+                        dd.product_id
+                    );
+                }
+                Err(EnumErr::NotKeyboard)
+            }
+            Some(other) => {
+                serial_println!("usb: config descriptor refused: {other:?}");
+                Err(EnumErr::Broken("boot-keyboard config refused"))
+            }
+        },
+        Err(other) => {
+            serial_println!(
+                "usb: mouse walk refused ({other:?}) for {:#06x}:{:#06x}",
+                dd.vendor_id,
+                dd.product_id
+            );
+            let mut ifaces = [usbwire::HidPointer {
+                interface_number: 0,
+                protocol: 0,
+                report_descriptor_length: 0,
+            }; 4];
+            if let Ok(n) = usbwire::find_hid_interfaces(&cfg[..total], &mut ifaces) {
+                for iface in &ifaces[..n] {
+                    serial_println!(
+                        "usb: iface {} protocol {} report {}",
+                        iface.interface_number,
+                        iface.protocol,
+                        iface.report_descriptor_length
+                    );
+                }
+            }
+            Err(EnumErr::NotKeyboard)
+        }
+    }
+}
 
-    kbd.endpoint = boot.endpoint;
-    kbd.int_toggle = false; // DATA0 at endpoint enable (USB 2.0 §5.6.3)
+/// SET_CONFIGURATION, then HID boot protocol + infinite idle (HID 1.11
+/// §7.2.4 Set_Protocol boot = 0, §7.2.2 Set_Idle 0; bmRequestType 0x21 =
+/// host-to-device, class, interface). Shared by the keyboard and pointer.
+fn configure_interface(
+    kbd: &mut UsbKbd,
+    config_value: u8,
+    interface_number: u8,
+) -> Result<(), EnumErr> {
+    kbd.control_out(&setup(0x00, 0x09, u16::from(config_value), 0, 0))
+        .map_err(EnumErr::Broken)?;
+    kbd.control_out(&setup(0x21, 0x0B, 0, u16::from(interface_number), 0))
+        .map_err(EnumErr::Broken)?;
+    kbd.control_out(&setup(0x21, 0x0A, 0, u16::from(interface_number), 0))
+        .map_err(EnumErr::Broken)?;
+    Ok(())
+}
+
+fn log_enumerated(kbd: &UsbKbd, ep: u8, maxpkt: u16, kind: &str) {
     crate::logdisk::log(
         0xF3,
         format!(
-            "usb: kbd enumerated addr={} ep={:#x} maxpkt={}",
-            kbd.addr, boot.endpoint.address, boot.endpoint.max_packet_size
+            "usb: {kind} enumerated addr={} ep={ep:#x} maxpkt={maxpkt}",
+            kbd.addr
         )
         .as_bytes(),
     );
-
-    // 6. Pointer detection (mouse/trackpad): record every other HID
-    // interface in the same configuration and classify it from its
-    // report descriptor. Detection only — no pointer driver, no
-    // scheduling changes, and a failure here logs and moves on (the
-    // keyboard path above is already fully configured).
-    detect_pointers(&cfg[..total], dd.vendor_id, dd.product_id);
-
-    Ok((dd.vendor_id, dd.product_id, boot))
 }
 
 /// Walk the configuration for HID interfaces and record the
@@ -1133,7 +1359,9 @@ impl UsbKbd {
             write_volatile(
                 self.qh(),
                 Qh {
-                    link: LINK_TERM,
+                    // Preserve the horizontal chain to the next pipe: a
+                    // keyboard TD write must not unlink the pointer QH.
+                    link: self.chain_next,
                     element: self.td_phys(0),
                 },
             )
@@ -1150,7 +1378,7 @@ impl UsbKbd {
             write_volatile(
                 self.qh(),
                 Qh {
-                    link: LINK_TERM,
+                    link: self.chain_next,
                     element: LINK_TERM,
                 },
             )
@@ -1340,24 +1568,27 @@ impl UsbKbd {
             return Err(e);
         }
         let got = actual_len(st);
-        if got != usbwire::BOOT_REPORT_LEN {
-            // HID 1.11 §7.1 fixes the boot report at 8 bytes; anything
-            // else means we are not talking to one.
-            return Err("interrupt transfer was not an 8-byte boot report");
+        // HID 1.11 §7.1 fixes a boot keyboard report at 8 bytes; a boot
+        // mouse report is 3 (buttons, X, Y) with an optional wheel byte.
+        let valid = match self.role {
+            Role::Keyboard => got == usbwire::BOOT_REPORT_LEN,
+            Role::Pointer => {
+                (usbwire::BOOT_MOUSE_REPORT_LEN..=usbwire::BOOT_MOUSE_REPORT_LEN + 1).contains(&got)
+            }
+        };
+        if !valid {
+            return Err("interrupt transfer was not a boot report");
         }
         let mut report = [0u8; usbwire::BOOT_REPORT_LEN];
-        // SAFETY: data staging inside the arena frame; `got == 8` ≤
+        // SAFETY: data staging inside the arena frame; `got <= 8` ≤
         // DATA_BUF_LEN, and the inactive TD plus unlink order the DMA
         // writes before this read.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                self.arena.add(ARENA_DATA),
-                report.as_mut_ptr(),
-                usbwire::BOOT_REPORT_LEN,
-            );
+            core::ptr::copy_nonoverlapping(self.arena.add(ARENA_DATA), report.as_mut_ptr(), got);
         }
+        self.last_report_len = got;
         self.int_toggle = !self.int_toggle;
-        crate::logdisk::log(0xF5, b"usb: kbd first report");
+        crate::logdisk::log(0xF5, b"usb: hid first report");
         Ok(Some(report))
     }
 
@@ -1386,10 +1617,10 @@ impl UsbKbd {
         }
     }
 
-    /// Arm the next IF=1 interrupt TD. Called before the first shell
-    /// poll and, crucially, immediately after each completed report is
-    /// copied — not only after its scancodes drain. That leaves no
-    /// multi-report window in which QEMU can overwrite an unseen report.
+    /// Arm the next nonblocking interrupt TD. Called before the first
+    /// runtime poll and, crucially, immediately after each completed
+    /// report is copied — not only after its scancodes drain. That leaves
+    /// no multi-report window in which QEMU can overwrite an unseen report.
     fn arm_interrupt_async(&mut self) -> Result<(), &'static str> {
         let spec = self.interrupt_spec();
         self.schedule_specs(core::slice::from_ref(&spec), true)?;
@@ -1397,15 +1628,21 @@ impl UsbKbd {
         self.int_nak_seen = false;
         self.int_frame = reg_read(self.io, FRNUM) & 0x7FF;
         self.int_deadline = crate::pit::ticks().saturating_add(TRANSFER_TICKS);
+        self.int_stalled_polls = 0;
         Ok(())
     }
 
-    /// Nonblocking IF=1 shell poll. The interrupt TD stays scheduled over
-    /// an idle NAK, so each shell pass costs only volatile reads. The
-    /// first NAK proves the schedule ran; before that, TRANSFER_TICKS is
-    /// the original fail-closed transfer bound. Afterwards, a frozen
-    /// FRNUM still fails within FRAME_TICKS instead of accepting a stale
-    /// NAK forever.
+    /// Nonblocking runtime poll. The interrupt TD stays scheduled over an
+    /// idle NAK, so each pass costs only volatile reads. The first NAK
+    /// proves the schedule ran; before that, TRANSFER_TICKS (IF=1) or
+    /// `STALLED_POLL_LIMIT` (IF=0, frozen PIT) is the fail-closed bound.
+    /// Afterwards a frozen FRNUM fails the same way instead of accepting
+    /// a stale NAK forever.
+    ///
+    /// This is used for **every** runtime poll, at IF=1 and IF=0: the
+    /// synchronous wait spins ~40 ms per idle NAK, which is the D-49
+    /// ring-3 CPU burn. Sync remains only for the boot proof and
+    /// `poll_debug`, which call [`Self::poll_interrupt_sync`] directly.
     fn poll_interrupt_async(&mut self) -> Result<Option<[u8; 8]>, &'static str> {
         if !self.int_in_flight {
             self.arm_interrupt_async()?;
@@ -1429,25 +1666,30 @@ impl UsbKbd {
             return Ok(report);
         }
 
+        let stalled = stalled_after(self.int_stalled_polls, frame == self.int_frame);
+        self.int_stalled_polls = stalled.0;
+
         if !self.int_nak_seen {
             if st & TD_NAK != 0 {
                 self.int_nak_seen = true;
                 self.int_frame = frame;
                 self.int_deadline = now.saturating_add(FRAME_TICKS);
+                self.int_stalled_polls = 0;
                 return Ok(None);
             }
-            if now >= self.int_deadline {
+            if now >= self.int_deadline || stalled.1 {
                 self.unlink_specs();
                 self.int_in_flight = false;
                 return Err("transfer never completed (schedule not running?)");
             }
-            return Ok(None); // armed; the shell's idle lets UHCI run
+            return Ok(None); // armed; UHCI runs between polls
         }
 
         if frame != self.int_frame {
             self.int_frame = frame;
             self.int_deadline = now.saturating_add(FRAME_TICKS);
-        } else if now >= self.int_deadline {
+            self.int_stalled_polls = 0;
+        } else if now >= self.int_deadline || stalled.1 {
             self.unlink_specs();
             self.int_in_flight = false;
             return Err("frame counter not advancing (controller dead?)");
@@ -1455,16 +1697,10 @@ impl UsbKbd {
         Ok(None) // ACTIVE|NAK: idle device, still scheduled
     }
 
-    /// One polled interrupt-IN transfer on the keyboard endpoint.
-    /// `Ok(Some(report))` — 8 bytes received (HID boot report);
-    /// `Ok(None)` — NAK, or an IF=1 transfer armed for the next pass;
-    /// `Err` — schedule/device failure (caller decides fatal vs. latch).
+    /// Runtime poll, always the nonblocking form (see
+    /// [`Self::poll_interrupt_async`] for the if=0 rationale).
     fn poll_interrupt(&mut self) -> Result<Option<[u8; 8]>, &'static str> {
-        if interrupts_enabled() {
-            self.poll_interrupt_async()
-        } else {
-            self.poll_interrupt_sync()
-        }
+        self.poll_interrupt_async()
     }
 
     /// Move a translated report into the pending byte queue (bounded:
@@ -1484,19 +1720,39 @@ impl UsbKbd {
         Ok(())
     }
 
-    /// One pump step: while bytes are pending, drain those first;
-    /// otherwise poll one interrupt-IN transfer and enqueue a fresh
-    /// report. Errors propagate (caller latches `dead`).
+    /// One pump step: while keyboard bytes are pending, drain those first;
+    /// otherwise poll one interrupt-IN transfer and dispatch by role —
+    /// keyboard reports translate into set-1 scancodes, pointer reports
+    /// decode into the shared mouse queue (F1.5b). Errors propagate (the
+    /// caller latches `dead` for this pipe only).
     fn pump(&mut self) -> Result<(), &'static str> {
-        if self.pending_pos < self.pending_len {
+        if self.role == Role::Keyboard && self.pending_pos < self.pending_len {
             return Ok(());
         }
-        self.pending_pos = 0;
-        self.pending_len = 0;
+        if self.role == Role::Keyboard {
+            self.pending_pos = 0;
+            self.pending_len = 0;
+        }
         let Some(raw) = self.poll_interrupt()? else {
-            return Ok(()); // NAK: idle keyboard
+            return Ok(()); // NAK: idle device
         };
-        self.enqueue(&raw)
+        match self.role {
+            Role::Keyboard => self.enqueue(&raw),
+            Role::Pointer => {
+                let len = self.last_report_len.min(raw.len());
+                let report =
+                    parse_boot_mouse(&raw[..len]).map_err(|_| "malformed boot mouse report")?;
+                crate::mouse::inject_event(MouseEvent {
+                    dx: i16::from(report.dx),
+                    dy: i16::from(report.dy),
+                    buttons: MouseButtons::from_bits(report.buttons),
+                    // A boot report carries no overflow flag; the decoder
+                    // never invents one.
+                    overflow: false,
+                });
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1606,33 +1862,67 @@ pub fn init(scan: &Scan) {
             dev.device_id
         );
         match bring_up(dev) {
-            Ok(Some(mut kbd)) => {
-                // Boot-phase proof that the *interrupt* schedule runs
-                // too: QEMU's usb-kbd NAKs an idle endpoint (dev-hid.c
-                // `USB_RET_NAK`), which sets the TD's NAK bit — a live
-                // schedule, no key needed. A timeout or error here is
-                // present-but-broken: fail closed before the marker.
-                match kbd.poll_interrupt_sync() {
-                    Ok(None) => serial_println!("usb: interrupt-IN NAKs at idle (schedule live)"),
-                    Ok(Some(raw)) => {
-                        // A key was already down at boot: translate it
-                        // into the queue (the same path the shell drains).
-                        if let Err(why) = kbd.enqueue(&raw) {
-                            fatal(why);
+            Ok(found) => {
+                let mut installed = false;
+                if let Some(mut kbd) = found.keyboard {
+                    // Boot-phase proof that the *interrupt* schedule runs
+                    // too: QEMU's usb-kbd NAKs an idle endpoint (dev-hid.c
+                    // `USB_RET_NAK`), which sets the TD's NAK bit — a live
+                    // schedule, no key needed. A timeout or error here is
+                    // present-but-broken: fail closed before the marker.
+                    match kbd.poll_interrupt_sync() {
+                        Ok(None) => {
+                            serial_println!("usb: interrupt-IN NAKs at idle (schedule live)")
                         }
-                        serial_println!("usb: interrupt-IN delivered a boot report at idle");
+                        Ok(Some(raw)) => {
+                            // A key was already down at boot: translate it
+                            // into the queue (the same path the shell drains).
+                            if let Err(why) = kbd.enqueue(&raw) {
+                                fatal(why);
+                            }
+                            serial_println!("usb: interrupt-IN delivered a boot report at idle");
+                        }
+                        Err(why) => fatal(why),
                     }
-                    Err(why) => fatal(why),
+                    // SAFETY: single-threaded boot path; `AVAILABLE` gates
+                    // every later access and no IRQ handler touches USB
+                    // (USBINTR = 0). Stored exactly once.
+                    unsafe { *core::ptr::addr_of_mut!(KBD) = Some(kbd) };
+                    AVAILABLE.store(true, Ordering::Relaxed);
+                    serial_println!("USB_KBD_OK"); // machine-checked by `cargo xtask smoke`
+                    installed = true;
                 }
-                // SAFETY: single-threaded boot path; `AVAILABLE` gates
-                // every later access and no IRQ handler touches USB
-                // (USBINTR = 0). Stored exactly once.
-                unsafe { *core::ptr::addr_of_mut!(KBD) = Some(kbd) };
-                AVAILABLE.store(true, Ordering::Relaxed);
-                serial_println!("USB_KBD_OK"); // machine-checked by `cargo xtask smoke`
-                return;
+                if let Some(mut pointer) = found.pointer {
+                    // Prove the pointer pipe's schedule is live the same
+                    // way (an idle HID endpoint NAKs). A pointer probe
+                    // failure is soft: the cursor simply stays inert.
+                    match pointer.poll_interrupt_sync() {
+                        Ok(None) => {
+                            serial_println!(
+                                "usb: pointer interrupt-IN NAKs at idle (schedule live)"
+                            )
+                        }
+                        Ok(Some(_)) => {
+                            serial_println!("usb: pointer delivered a boot report at idle")
+                        }
+                        Err(why) => {
+                            serial_println!("usb: pointer pipe failed its boot poll ({why})");
+                            unsafe { LAST_ERROR = Some(why) };
+                        }
+                    }
+                    // SAFETY: as `KBD` above — single-threaded boot path,
+                    // stored exactly once, polled only (USBINTR = 0).
+                    unsafe { *core::ptr::addr_of_mut!(POINTER) = Some(pointer) };
+                    POINTER_AVAILABLE.store(true, Ordering::Relaxed);
+                    serial_println!("USB_MOUSE_OK");
+                    installed = true;
+                }
+                if installed {
+                    return;
+                }
+                // Healthy controller, no HID device: try the next UHCI.
+                continue;
             }
-            Ok(None) => continue, // healthy, no keyboard: try next UHCI
             Err(why) => {
                 // A controller/transfer failure must not strand the
                 // machine: without a serial port the only way out is
@@ -1652,6 +1942,37 @@ pub fn init(scan: &Scan) {
         serial_println!("usb: no HID boot keyboard enumerated (continuing)");
     }
     // No UHCI at all: silent no-op (documented in the module header).
+}
+
+/// Poll one step of the USB HID pointer (F1.5b). Called from the ring-3
+/// event pump *before* consuming the shared mouse queue, so a USB report
+/// is queued before the pump drains it. Runtime failures latch this pipe
+/// dead with one line and leave the keyboard untouched.
+pub fn poll_pointer() {
+    if !POINTER_AVAILABLE.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: single consumer (the ring-3 event pump, never an IRQ handler
+    // — USBINTR stays 0), stored once by `init` before `POINTER_AVAILABLE`
+    // was set; `addr_of_mut!` avoids a direct reference to the `static mut`.
+    let pointer = unsafe { (*core::ptr::addr_of_mut!(POINTER)).as_mut() };
+    let Some(pointer) = pointer else {
+        return;
+    };
+    if pointer.dead {
+        return;
+    }
+    if let Err(why) = pointer.pump() {
+        serial_println!("usb: pointer disabled ({why})");
+        crate::logdisk::log(0xF6, format!("usb: ptr dead: {why}").as_bytes());
+        pointer.dead = true;
+    }
+}
+
+/// Did `init` enumerate a USB HID pointer? Read by the tab-shell branch to
+/// decide whether to print `TABSHELL_MOUSE_UNAVAILABLE`.
+pub fn pointer_available() -> bool {
+    POINTER_AVAILABLE.load(Ordering::Relaxed)
 }
 
 /// Pump one step of the USB keyboard (poll one interrupt-IN transfer

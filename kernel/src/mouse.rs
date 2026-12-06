@@ -73,6 +73,13 @@ impl MouseButtons {
     pub const fn middle(self) -> bool {
         self.0 & Self::MIDDLE != 0
     }
+
+    /// Mask a raw HID boot-mouse button byte down to the three defined bits.
+    /// Unknown bits are dropped rather than invented (the event service
+    /// refuses unknown button bits anyway).
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(bits & (Self::LEFT | Self::RIGHT | Self::MIDDLE))
+    }
 }
 
 /// One real, complete three-byte PS/2 report. `dx`/`dy` are screen-relative:
@@ -322,11 +329,32 @@ pub fn poll() {
     }
 }
 
-/// Pop the oldest complete report, if one is queued.
+/// Is the i8042 AUX controller initialized and reporting? The USB HID
+/// pointer path does **not** set this flag: it has its own source
+/// (`usb::pointer_available`), and this answers only the PS/2 question.
+pub fn available() -> bool {
+    AVAILABLE.load(Ordering::Relaxed)
+}
+
+/// Push one already-decoded pointer report (the USB HID boot mouse, F1.5b)
+/// into the same FIFO the PS/2 decoder fills. One queue, one consumer
+/// ordering: `gfx_event` cannot observe PS/2 and USB reports out of order.
+///
+/// SAFETY contract (single consumer): called from the polled `gfx_event`
+/// pump only — never an IRQ handler (USBINTR stays 0, IRQ12 stays masked).
+pub(crate) fn inject_event(event: MouseEvent) {
+    // SAFETY: single-core polled input; `gfx_event::pump` is the only caller
+    // and no IRQ handler touches STATE, so this mutable borrow cannot alias.
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    state.queue.push(event);
+}
+
+/// Pop the oldest complete report from the shared (PS/2 ∪ USB) queue.
+///
+/// Unlike [`poll`]/[`next_event`]'s historical gate, this is **not** gated
+/// on `AVAILABLE`: a machine with no i8042 AUX can still have a USB pointer,
+/// and its reports must be delivered.
 pub fn next_event() -> Option<MouseEvent> {
-    if !AVAILABLE.load(Ordering::Relaxed) {
-        return None;
-    }
     // SAFETY: same single-consumer contract as `on_aux_byte`; no IRQ access.
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     state.queue.pop()

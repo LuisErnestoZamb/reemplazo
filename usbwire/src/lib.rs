@@ -91,6 +91,9 @@ pub enum Error {
     /// protocol 1) — including when the interface claims to be one but
     /// carries no HID descriptor (that case is [`Error::Malformed`]).
     NotBootKeyboard,
+    /// No interface is a HID boot *mouse* (class 3, subclass 1,
+    /// protocol 2) — the F1.5b pointer path's "try the next port".
+    NotBootMouse,
     /// The boot-keyboard interface has no interrupt-IN endpoint (zero
     /// endpoints, or endpoints that are interrupt-OUT / bulk / control).
     NoInterruptIn,
@@ -233,6 +236,21 @@ pub struct BootKeyboard {
     pub hid: HidDescriptor,
 }
 
+/// The one interface + endpoint of a HID boot **mouse** (F1.5b, the
+/// built-in trackpad path). Structurally identical to [`BootKeyboard`];
+/// only bInterfaceProtocol differs (2 instead of 1, HID 1.11 §4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootMouse {
+    /// bConfigurationValue for SET_CONFIGURATION (validated non-zero).
+    pub config_value: u8,
+    /// bInterfaceNumber (SET_PROTOCOL/SET_IDLE wIndex).
+    pub interface_number: u8,
+    /// The interface's interrupt-IN endpoint.
+    pub endpoint: EndpointDescriptor,
+    /// The interface's HID descriptor.
+    pub hid: HidDescriptor,
+}
+
 /// Descriptor type constants used by the walk.
 const DT_DEVICE: u8 = 0x01;
 const DT_CONFIG: u8 = 0x02;
@@ -277,6 +295,31 @@ pub const MAX_REPORT_DESCRIPTOR_LEN: u16 = 1024;
 /// The HID **report descriptor itself is not consumed**: only its
 /// declared length is read, which is exactly what boot protocol needs.
 pub fn find_boot_keyboard(buf: &[u8]) -> Result<BootKeyboard, Error> {
+    match find_boot_interface(buf, 1)? {
+        BootIface::Keyboard(kbd) => Ok(kbd),
+        BootIface::Mouse(_) => Err(Error::NotBootKeyboard),
+    }
+}
+
+/// Find the HID boot **mouse** interface (F1.5b; class 3 / subclass 1 /
+/// protocol 2). Framing and endpoint rules are [`find_boot_keyboard`]'s; a
+/// configuration carrying only a keyboard returns [`Error::NotBootMouse`].
+pub fn find_boot_mouse(buf: &[u8]) -> Result<BootMouse, Error> {
+    match find_boot_interface(buf, 2)? {
+        BootIface::Mouse(mouse) => Ok(mouse),
+        BootIface::Keyboard(_) => Err(Error::NotBootMouse),
+    }
+}
+
+/// Which boot interface one configuration walk selected.
+enum BootIface {
+    Keyboard(BootKeyboard),
+    Mouse(BootMouse),
+}
+
+/// The shared descriptor walk: exactly one of `find_boot_keyboard` /
+/// `find_boot_mouse`, selected by `protocol` (1 keyboard, 2 mouse).
+fn find_boot_interface(buf: &[u8], protocol: u8) -> Result<BootIface, Error> {
     if buf.len() < 9 {
         return Err(Error::Truncated);
     }
@@ -307,7 +350,7 @@ pub fn find_boot_keyboard(buf: &[u8]) -> Result<BootKeyboard, Error> {
     // An interface is finalized only when it is *complete* — i.e. when
     // the next interface descriptor starts or the walk ends — so an
     // interface whose HID/endpoints come later is never judged early.
-    let mut result: Option<BootKeyboard> = None;
+    let mut result: Option<BootIface> = None;
     let mut first_error: Option<Error> = None;
     let mut cur: Option<CurIface> = None;
     let mut off = 0usize;
@@ -334,7 +377,7 @@ pub fn find_boot_keyboard(buf: &[u8]) -> Result<BootKeyboard, Error> {
                 }
                 // The previous interface is complete now.
                 if let Some(prev) = cur.take() {
-                    finalize(prev, config_value, &mut result, &mut first_error);
+                    finalize(prev, config_value, protocol, &mut result, &mut first_error);
                 }
                 cur = Some(CurIface {
                     number: desc[2],
@@ -375,31 +418,41 @@ pub fn find_boot_keyboard(buf: &[u8]) -> Result<BootKeyboard, Error> {
     }
     // The last interface ends at the declared total.
     if let Some(last) = cur.take() {
-        finalize(last, config_value, &mut result, &mut first_error);
+        finalize(last, config_value, protocol, &mut result, &mut first_error);
     }
 
-    if let Some(kbd) = result {
-        return Ok(kbd);
+    if let Some(iface) = result {
+        return Ok(iface);
     }
     if let Some(e) = first_error {
         return Err(e); // candidate existed but was structurally broken
     }
-    Err(Error::NotBootKeyboard)
+    Err(if protocol == 2 {
+        Error::NotBootMouse
+    } else {
+        Error::NotBootKeyboard
+    })
 }
 
-/// Validate one complete interface if it is a boot-keyboard candidate;
+/// Validate one complete interface if it matches the requested boot protocol;
 /// the first success wins, the first failure is remembered for reporting.
 fn finalize(
     iface: CurIface,
     config_value: u8,
-    result: &mut Option<BootKeyboard>,
+    protocol: u8,
+    result: &mut Option<BootIface>,
     first_error: &mut Option<Error>,
 ) {
-    if !iface.is_candidate() || result.is_some() {
+    if !iface.is_boot_candidate(protocol) || result.is_some() {
         return;
     }
-    match iface.finish(config_value) {
-        Ok(kbd) => *result = Some(kbd),
+    let outcome = if protocol == 2 {
+        iface.finish_mouse(config_value).map(BootIface::Mouse)
+    } else {
+        iface.finish(config_value).map(BootIface::Keyboard)
+    };
+    match outcome {
+        Ok(selected) => *result = Some(selected),
         Err(e) => {
             if first_error.is_none() {
                 *first_error = Some(e);
@@ -428,12 +481,13 @@ struct CurIface {
 }
 
 impl CurIface {
-    /// A HID boot keyboard on alternate setting 0 (the boot interface
-    /// has exactly one setting; HID 1.11 §7.1).
-    fn is_candidate(&self) -> bool {
+    /// A HID boot interface of the requested protocol on alternate
+    /// setting 0 (the boot interface has exactly one setting, HID 1.11
+    /// §7.1; protocol 1 = keyboard, 2 = mouse, §4.3).
+    fn is_boot_candidate(&self, protocol: u8) -> bool {
         self.class == 0x03
             && self.subclass == 0x01
-            && self.protocol == 0x01
+            && self.protocol == protocol
             && self.alt_setting == 0
     }
 
@@ -465,6 +519,36 @@ impl CurIface {
             return Err(Error::Malformed);
         }
         Ok(BootKeyboard {
+            config_value,
+            interface_number: self.number,
+            endpoint: *ep,
+            hid,
+        })
+    }
+
+    /// Validate a mouse candidate into a [`BootMouse`]. Identical framing
+    /// and endpoint rules to [`CurIface::finish`]; only the interface
+    /// protocol differs (checked by `is_mouse_candidate`).
+    fn finish_mouse(&self, config_value: u8) -> Result<BootMouse, Error> {
+        if self.endpoint_count != self.declared_endpoints as usize {
+            return Err(Error::Malformed);
+        }
+        let hid = self.hid.ok_or(Error::Malformed)?;
+        if self.endpoint_count == 0 {
+            return Err(Error::NoInterruptIn);
+        }
+        let ep = self.endpoints[..self.endpoint_count]
+            .iter()
+            .flatten()
+            .find(|e| e.is_interrupt_in())
+            .ok_or(Error::NoInterruptIn)?;
+        if ep.max_packet_size == 0 || ep.max_packet_size > 64 {
+            return Err(Error::Malformed);
+        }
+        if ep.interval == 0 {
+            return Err(Error::Malformed);
+        }
+        Ok(BootMouse {
             config_value,
             interface_number: self.number,
             endpoint: *ep,
@@ -696,6 +780,44 @@ pub fn parse_boot_report(buf: &[u8]) -> Result<BootReport, Error> {
         modifiers: buf[0],
         keys,
         phantom,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Boot-protocol mouse report (HID 1.11 §7.1)
+// ---------------------------------------------------------------------------
+
+/// Size of the mandatory part of a boot mouse report: buttons, X, Y
+/// (HID 1.11 §7.1). A fourth byte (wheel) is tolerated and ignored; a
+/// 5th+ byte is refused because it is not a boot report.
+pub const BOOT_MOUSE_REPORT_LEN: usize = 3;
+
+/// One boot-protocol mouse report, decoded but not interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootMouseReport {
+    /// Button bitmask: bit 0 left, 1 right, 2 middle. Bits 3..7 are
+    /// reserved and masked off (never invented).
+    pub buttons: u8,
+    /// X displacement, positive right (HID 1.11 §7.1).
+    pub dx: i8,
+    /// Y displacement, positive **down** (HID 1.11 §7.1) — already the
+    /// screen convention `mouse::MouseEvent` uses, so no negation.
+    pub dy: i8,
+}
+
+/// Parse one boot mouse report (3 bytes, or 4 with a wheel byte that is
+/// ignored). Shorter is truncation; longer than 4 is not a boot report.
+pub fn parse_boot_mouse(buf: &[u8]) -> Result<BootMouseReport, Error> {
+    if buf.len() < BOOT_MOUSE_REPORT_LEN {
+        return Err(Error::Truncated);
+    }
+    if buf.len() > BOOT_MOUSE_REPORT_LEN + 1 {
+        return Err(Error::Malformed);
+    }
+    Ok(BootMouseReport {
+        buttons: buf[0] & 0x07,
+        dx: buf[1] as i8,
+        dy: buf[2] as i8,
     })
 }
 
@@ -1035,5 +1157,91 @@ impl Translator {
 impl Default for Translator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod boot_mouse_tests {
+    use super::*;
+
+    /// Append one config header plus one HID boot interface of `protocol`
+    /// (1 keyboard, 2 mouse): 9-byte interface + 9-byte HID + 7-byte EP.
+    fn push_interface(cfg: &mut std::vec::Vec<u8>, protocol: u8, ep_addr: u8) {
+        // Interface descriptor (9, DT_INTERFACE).
+        cfg.extend_from_slice(&[9, 0x04, 0, 0, 1, 0x03, 0x01, protocol, 0]);
+        // HID descriptor (9, DT_HID, bcdHID 1.11, country 0, 1 report, 52 B).
+        cfg.extend_from_slice(&[9, 0x21, 0x10, 0x01, 0, 1, 0x22, 52, 0]);
+        // Interrupt-IN endpoint (7, DT_ENDPOINT).
+        cfg.extend_from_slice(&[7, 0x05, ep_addr, 0x03, 4, 0, 8]);
+    }
+
+    fn config(protocols: &[u8]) -> std::vec::Vec<u8> {
+        let mut body = std::vec::Vec::new();
+        for (index, &protocol) in protocols.iter().enumerate() {
+            let ep = if protocol == 1 {
+                0x81
+            } else {
+                0x82 + index as u8
+            };
+            push_interface(&mut body, protocol, ep);
+        }
+        let total = 9 + body.len();
+        let mut cfg = std::vec::Vec::new();
+        cfg.extend_from_slice(&[
+            9,
+            0x02,
+            total as u8,
+            (total >> 8) as u8,
+            protocols.len() as u8,
+            1,
+            0,
+            0xA0,
+            50,
+        ]);
+        cfg.extend_from_slice(&body);
+        cfg
+    }
+
+    #[test]
+    fn finds_a_boot_mouse_and_refuses_it_as_a_keyboard() {
+        let cfg = config(&[2]);
+        let mouse = find_boot_mouse(&cfg).expect("a boot mouse");
+        assert_eq!(mouse.config_value, 1);
+        assert_eq!(mouse.interface_number, 0);
+        assert_eq!(mouse.endpoint.address, 0x82);
+        assert_eq!(mouse.endpoint.max_packet_size, 4);
+        assert_eq!(find_boot_keyboard(&cfg), Err(Error::NotBootKeyboard));
+    }
+
+    #[test]
+    fn a_composite_keyboard_mouse_config_yields_both() {
+        let cfg = config(&[1, 2]);
+        let kbd = find_boot_keyboard(&cfg).expect("a boot keyboard");
+        assert_eq!(kbd.endpoint.address, 0x81);
+        let mouse = find_boot_mouse(&cfg).expect("a boot mouse");
+        assert_eq!(mouse.endpoint.address, 0x83);
+        assert_eq!(find_boot_mouse(&config(&[1])), Err(Error::NotBootMouse));
+    }
+
+    #[test]
+    fn boot_mouse_report_semantics() {
+        let report = parse_boot_mouse(&[0x05, 0xFF, 0x02]).expect("valid report");
+        assert_eq!(report.buttons, 0x05); // left (bit 0) + middle (bit 2)
+        assert_eq!(report.dx, -1);
+        assert_eq!(report.dy, 2);
+        assert_eq!(report.buttons & 0x03, 0x01);
+        // A wheel byte is tolerated and ignored.
+        assert_eq!(
+            parse_boot_mouse(&[0x01, 4, 0xFB, 0x7F]).expect("wheel report"),
+            BootMouseReport {
+                buttons: 1,
+                dx: 4,
+                dy: -5
+            }
+        );
+        assert_eq!(parse_boot_mouse(&[0x01, 0]), Err(Error::Truncated));
+        assert_eq!(parse_boot_mouse(&[0x01, 0, 0, 0, 0]), Err(Error::Malformed));
+        // Reserved button bits never reach the caller.
+        assert_eq!(parse_boot_mouse(&[0xF8, 0, 0]).expect("masked").buttons, 0);
     }
 }
