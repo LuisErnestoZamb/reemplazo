@@ -7,27 +7,15 @@
 //! reaps net handles on exit/kill. See `mm::teardown_pid` + `net::release_pid`
 //! in the termination path.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use super::net;
-use super::process::{decode_pid, MAX_PROCS};
+use super::process::MAX_PROCS;
 use super::sched::current_pid;
-use super::syscall::{EINVAL, EPERM};
+use super::syscall::{
+    EINVAL, EPERM, NR_SOCK_ACCEPT, NR_SOCK_BIND, NR_SOCK_CLOSE2, NR_SOCK_LISTEN, NR_SOCK_RECV2,
+    NR_SOCK_SEND2,
+};
 use super::userptr;
-
-// --- Stable syscall numbers (mirrored in `userlib`) -----------------------
-/// `SockBind(handle, ip, port) -> 0 | EAGAIN` (67).
-pub const NR_SOCK_BIND: u64 = 67;
-/// `SockListen(handle, backlog) -> 0` (68).
-pub const NR_SOCK_LISTEN: u64 = 68;
-/// `SockAccept(handle) -> fd` (69).
-pub const NR_SOCK_ACCEPT: u64 = 69;
-/// `SockSend2(fd, buf, len) -> bytes` (70) — server-mode send.
-pub const NR_SOCK_SEND2: u64 = 70;
-/// `SockRecv2(fd, buf, len) -> bytes | EAGAIN` (71) — server-mode recv.
-pub const NR_SOCK_RECV2: u64 = 71;
-/// `SockClose2(fd) -> 0` (72) — server-mode close.
-pub const NR_SOCK_CLOSE2: u64 = 72;
 
 // --- Per-PID socket handle table -----------------------------------------
 const SOCK_TAG: u64 = 0x8002_0000;
@@ -81,7 +69,11 @@ fn claim_socket(handle: i64) -> Result<usize, i64> {
         return Err(EPERM);
     }
     let entry = &SOCK_TABLE[slot];
-    if entry.used.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+    if entry
+        .used
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
         entry.handle.store(handle as u64, Ordering::Relaxed);
         Ok(slot)
     } else {
@@ -106,38 +98,39 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port_ptr: u64) -> i64 {
     if let Err(e) = userptr::validated_slice(port_ptr, 2) {
         return e;
     }
-    
-    let ip_bytes = unsafe { core::slice::from_raw_parts(ip_ptr as *const u8, ip_len as usize) };
-    let port = u16::from_be_bytes([
-        ip_bytes[0], ip_bytes[1],
-        unsafe { core::ptr::read(port_ptr as *const u8) },
-        unsafe { core::ptr::read(port_ptr.add(1) as *const u8) },
-    ]);
-    
+
+    // SAFETY: both ranges were validated above to lie inside registered user
+    // VMAs within the user window; the CPL3 process cannot run concurrently
+    // (single core, IF=0 in the `int 0x80` gate), so the bytes stay mapped.
+    let _ip = unsafe { core::slice::from_raw_parts(ip_ptr as *const u8, ip_len as usize) };
+    let _port = u16::from_be_bytes([unsafe { core::ptr::read(port_ptr as *const u8) }, unsafe {
+        core::ptr::read((port_ptr + 1) as *const u8)
+    }]);
+
     // Scope: ONE accepted connection per listen handle
     // For first slice, we use the existing netstack's listen_ssh pattern
     // This is a placeholder - actual implementation depends on netstack integration
-    Err(EPERM)
+    EPERM
 }
 
 pub fn sys_listen(handle: i64, backlog: u64) -> i64 {
     // Scope: ONE accepted connection per listen handle
     // For first slice, backlog is 1
     let _ = (handle, backlog);
-    Err(EPERM)
+    EPERM
 }
 
 pub fn sys_accept(handle: i64) -> i64 {
     let pid = current_pid();
-    let index = match decode_socket(handle, pid) {
+    let _index = match decode_socket(handle, pid) {
         Some(i) => i,
         None => return EINVAL,
     };
-    
+
     // Scope: ONE accepted connection per listen handle
     // Return a new fd that can be used with send/recv/close
     // This is a placeholder for the actual accept implementation
-    Err(EPERM)
+    EPERM
 }
 
 pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
@@ -145,30 +138,30 @@ pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
     if len > userptr::MAX_IO_LEN as u64 {
         return EINVAL;
     }
-    
+
     let pid = current_pid();
-    let index = match decode_socket(fd, pid) {
+    let _index = match decode_socket(fd, pid) {
         Some(i) => i,
         None => return EINVAL,
     };
-    
+
     let _ = (buf, len);
-    Err(EPERM)
+    EPERM
 }
 
 pub fn sys_recv(fd: i64, buf: u64, len: u64) -> i64 {
     if len > userptr::MAX_IO_LEN as u64 {
         return EINVAL;
     }
-    
+
     let pid = current_pid();
-    let index = match decode_socket(fd, pid) {
+    let _index = match decode_socket(fd, pid) {
         Some(i) => i,
         None => return EINVAL,
     };
-    
+
     let _ = (buf, len);
-    Err(EPERM)
+    EPERM
 }
 
 pub fn sys_close(fd: i64) -> i64 {
@@ -177,7 +170,7 @@ pub fn sys_close(fd: i64) -> i64 {
         Some(i) => i,
         None => return EINVAL,
     };
-    
+
     release_socket(index);
     0
 }

@@ -89,6 +89,8 @@ pub const NR_SOCK_CLOSE2: u64 = 72;
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
 pub const NR_SPAWN: u64 = 22;
+/// `SpawnPath(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
+pub const NR_SPAWN_PATH: u64 = 61;
 /// `Waitpid(pid: u32, opts: u64) -> exit_code`
 pub const NR_WAITPID: u64 = 23;
 /// `Kill(pid: u32) -> i64` (`pid == 0` means self)

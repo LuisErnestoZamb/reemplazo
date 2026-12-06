@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 42 numbers `0..=41`.
+whole live surface is the 49 numbers spanning `0..=72`.
 
 ## 1. Mechanism
 
