@@ -2377,7 +2377,8 @@ pub fn ppm_row(pixels: &[u32], out: &mut [u8]) -> Option<usize> {
     if out.len() < needed {
         return None;
     }
-    for (pixel, chunk) in pixels.iter().zip(out.chunks_exact_mut(3)) {
+    let (chunks, _rest) = out.as_chunks_mut::<3>();
+    for (pixel, chunk) in pixels.iter().zip(chunks.iter_mut()) {
         chunk[0] = ((pixel >> 16) & 0xFF) as u8;
         chunk[1] = ((pixel >> 8) & 0xFF) as u8;
         chunk[2] = (pixel & 0xFF) as u8;
