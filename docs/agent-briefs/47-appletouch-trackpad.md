@@ -247,3 +247,33 @@ role validation; the pins' negative controls.
 hold only 32-byte prefixes (a binary-usbmon re-capture would let the
 real-vector test cover X too, but the hardware gate is the real proof), and
 the Y-axis sign is an implementation constant settled by that gate.
+---
+
+## §8 Critic amendments (2026-12-06, Laguna — verdict NOT-READY; F1/F2/F3 valid, 2 premises refuted)
+
+1. **F1 — the `control_write` spec must be complete before implementation**: name
+   the data-stage buffer bound (8 B suffices for SET_REPORT), the DATA0/DATA1
+   toggle behavior for a control transfer WITH a data stage (the existing
+   `control_out`/`control_in` only handle the no-data form), the NAK/stall
+   handling (bounded retries → fail-soft: the init failure degrades the driver
+   to disabled, never halts), and the fact that this is the kernel's FIRST
+   downstream-write USB primitive — pin it (`xtask`) with a negative control.
+2. **F2 — the 64-byte role validation needs named anchors**: the packet states
+   `finish_interrupt` returns `[u8; 8]` — the delta must name the exact
+   role-based length validation (each pipe declares its expected report length;
+   a mismatched length is dropped with a diagnostic, never parsed). The parser
+   vectors: 32-byte prefixes from the captures + synthetic full-64 fixtures
+   (the author's own correction stands).
+3. **F3 — the If-0 isolation must be ENFORCED, not documented**: a lane
+   assertion/pin that the composite enumeration claims interface 1 ONLY (If 0
+   and If 2 stay unclaimed), plus the keyboard route proof (`TABSHELL_KEY_ROUTED`
+   remains green after the trackpad init in the lane).
+4. **Parser placement**: the geyser3/4 parser is PURE SAFE code (no unsafe
+   needed) — place it where it can be host-tested without dragging kernel
+   unsafe context; `usbwire` has `#![forbid(unsafe_code)]`, so the parser is
+   fine there ONLY if it stays 100% safe — verify, else a small standalone
+   host-test crate.
+5. **REFUTED premises** (not amendments): packet 46 (the automation slice) IS
+   verified — Laguna ran its own layer-A PASS — and pushed (`4126f09..0d4844f`);
+   the real gate's dependency is on VERIFIED code. The `9aec245` commit is the
+   author's own 1-line fixup, normal hygiene, not a defect signal.
