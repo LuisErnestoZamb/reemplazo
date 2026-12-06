@@ -2292,6 +2292,99 @@ pub const fn may_park_yield(switched: bool) -> bool {
     !switched
 }
 
+// --- Combined-mode service pump policy (packet 46, §8 F3) -------------------
+
+/// Whether one bounded services step is due in this PIT tick.
+///
+/// This is the cadence gate for the tabshell combined-mode pump (packet 46
+/// §2 increment 3): at most **one** stack poll per PIT tick, on the shell's
+/// own yield. The packet pins the exact predicate — `now != 0 && last != now`
+/// — so the tick-gate vectors below are written against those two clauses,
+/// not against a re-derived rule (the critic's F3).
+///
+/// Fail-closed rules:
+/// - `now_tick == 0` is "the PIT is not armed": a frozen clock never fires.
+/// - `last_tick == now_tick` is "already pumped this tick": never twice.
+/// - Any other pair is a new observation and fires **once**; `last` is then
+///   updated to `now`, so even a wrapped/backwards tick cannot make the pump
+///   fire repeatedly inside one tick. The raw boolean complement of
+///   [`should_park_yield`] would fire on a frozen clock; this does not, which
+///   is exactly why the two clauses are written out.
+pub const fn service_due(last_tick: u64, now_tick: u64) -> bool {
+    now_tick != 0 && last_tick != now_tick
+}
+
+// --- PPM screenshot encoding (packet 46 §2 increment 1) ---------------------
+
+/// Largest supported dump width in pixels. The validated framebuffer is
+/// bounded by [`crate::fb`]'s 2048-pixel ceiling
+/// (`kernel/src/fb.rs::MAX_WIDTH`); the row helper is width-agnostic, the
+/// caller's row buffer is not.
+pub const PPM_MAX_WIDTH: usize = 2048;
+
+/// Encode the binary P6 header `P6\n<width> <height>\n255\n` into `out`.
+///
+/// Returns the header length, or `None` when the geometry is unusable
+/// (a zero dimension or a width above [`PPM_MAX_WIDTH`]) or `out` is too
+/// small. A short buffer is **refused**, never silently truncated: a
+/// truncated header would make the client's parser read pixels as a width.
+pub fn ppm_header(width: usize, height: usize, out: &mut [u8]) -> Option<usize> {
+    if width == 0 || height == 0 || width > PPM_MAX_WIDTH {
+        return None;
+    }
+    let mut len = 0usize;
+    for byte in b"P6\n" {
+        *out.get_mut(len)? = *byte;
+        len += 1;
+    }
+    len = put_decimal(out, len, width)?;
+    *out.get_mut(len)? = b' ';
+    len += 1;
+    len = put_decimal(out, len, height)?;
+    for byte in b"\n255\n" {
+        *out.get_mut(len)? = *byte;
+        len += 1;
+    }
+    Some(len)
+}
+
+/// Decimal text for `value`, high digit first, into `out[len..]`.
+/// `None` only when `out` cannot hold the digits.
+fn put_decimal(out: &mut [u8], mut len: usize, mut value: usize) -> Option<usize> {
+    let mut digits = [0u8; 20];
+    let mut count = 0usize;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for index in (0..count).rev() {
+        *out.get_mut(len)? = digits[index];
+        len += 1;
+    }
+    Some(len)
+}
+
+/// Encode one framebuffer row: each `0x00RRGGBB` pixel becomes the three
+/// bytes `R, G, B` P6 requires (3 bytes per pixel, not the 4-byte
+/// framebuffer element). Returns the bytes written, or `None` when `out`
+/// cannot hold `pixels.len() * 3` — refused whole, never partially.
+pub fn ppm_row(pixels: &[u32], out: &mut [u8]) -> Option<usize> {
+    let needed = pixels.len().checked_mul(3)?;
+    if out.len() < needed {
+        return None;
+    }
+    for (pixel, chunk) in pixels.iter().zip(out.chunks_exact_mut(3)) {
+        chunk[0] = ((pixel >> 16) & 0xFF) as u8;
+        chunk[1] = ((pixel >> 8) & 0xFF) as u8;
+        chunk[2] = (pixel & 0xFF) as u8;
+    }
+    Some(needed)
+}
+
 // --- USB stalled-frame policy (layer-A F2) ----------------------------------
 
 /// Distinct controller frames (each ≈ 1 ms on the UHCI 1 kHz frame timer) a
@@ -2345,5 +2438,91 @@ pub const fn fault_resume(has_parent: bool, has_ready_candidate: bool) -> FaultR
         FaultResume::Ready
     } else {
         FaultResume::Idle
+    }
+}
+
+#[cfg(test)]
+mod hwauto_tests {
+    use super::*;
+
+    /// The pump fires once per tick, never on a frozen clock, never twice in
+    /// one tick, and never on a tick that did not change. The `now == 0` row
+    /// is the precision F3 asks for: the raw complement of
+    /// `should_park_yield` would fire there, a service pump must not.
+    #[test]
+    fn service_due_matches_the_pump_predicate() {
+        assert!(service_due(0, 1));
+        assert!(service_due(41, 42));
+        assert!(!service_due(0, 0), "a frozen PIT must not pump");
+        assert!(!service_due(42, 42), "one pump per tick, not per yield");
+        // The packet's exact predicate is `last != now`; a wrapped/backwards
+        // tick is one new observation (the caller then stores `now`, so it
+        // cannot repeat inside the tick).
+        assert!(service_due(7, 5));
+        assert!(!service_due(u64::MAX, u64::MAX));
+        // Both functions share the same-tick rule; they disagree only at
+        // `now == 0`, by design.
+        for (last, now) in [(0u64, 0u64), (0, 1), (3, 3), (3, 4), (9, 2)] {
+            if now != 0 {
+                assert_eq!(service_due(last, now), !should_park_yield(last, now));
+            }
+        }
+    }
+
+    /// The header bytes are exact at both framebuffer sizes this kernel
+    /// boots: QEMU's 1024×768 and the MacBook's 1280×800.
+    #[test]
+    fn ppm_header_is_exact_p6() {
+        let mut out = [0u8; 64];
+        let n = ppm_header(1024, 768, &mut out).expect("1024x768 header");
+        assert_eq!(&out[..n], b"P6\n1024 768\n255\n");
+        let n = ppm_header(1280, 800, &mut out).expect("1280x800 header");
+        assert_eq!(&out[..n], b"P6\n1280 800\n255\n");
+        // No leading zeros, no spaces around the separator.
+        let n = ppm_header(7, 9, &mut out).expect("small header");
+        assert_eq!(&out[..n], b"P6\n7 9\n255\n");
+    }
+
+    /// Unusable geometry is refused, and a short buffer is refused whole —
+    /// a truncated header is never returned with a positive length.
+    #[test]
+    fn ppm_header_refuses_zero_oversize_and_short() {
+        let mut out = [0u8; 64];
+        assert!(ppm_header(0, 768, &mut out).is_none());
+        assert!(ppm_header(1024, 0, &mut out).is_none());
+        assert!(ppm_header(PPM_MAX_WIDTH + 1, 1, &mut out).is_none());
+        let mut tiny = [0u8; 8];
+        assert!(ppm_header(1024, 768, &mut tiny).is_none());
+    }
+
+    /// `0x00123456` → `12 34 56`: the framebuffer's native 0x00RRGGBB
+    /// element becomes the P6 triple, three bytes per pixel.
+    #[test]
+    fn ppm_row_packs_rgb_in_order() {
+        let mut out = [0u8; 9];
+        let pixels = [0x0012_3456u32, 0x00FF_FF00, 0x0000_00FF];
+        let n = ppm_row(&pixels, &mut out).expect("row fits");
+        assert_eq!(n, 9);
+        assert_eq!(
+            &out[..n],
+            &[0x12, 0x34, 0x56, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF]
+        );
+        // The high byte is alpha/padding, never emitted.
+        let mut out = [0u8; 3];
+        assert_eq!(ppm_row(&[0xAB12_3456], &mut out), Some(3));
+        assert_eq!(out, [0x12, 0x34, 0x56]);
+    }
+
+    /// A row buffer that cannot hold `pixels.len() * 3` is refused, not
+    /// partially written.
+    #[test]
+    fn ppm_row_refuses_a_short_output() {
+        let pixels = [0x0011_2233u32; 4];
+        let mut out = [0u8; 11];
+        assert!(ppm_row(&pixels, &mut out).is_none());
+        let mut exact = [0u8; 12];
+        assert_eq!(ppm_row(&pixels, &mut exact), Some(12));
+        let mut empty = [0u8; 0];
+        assert!(ppm_row(&pixels[..1], &mut empty).is_none());
     }
 }
