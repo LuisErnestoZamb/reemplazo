@@ -52,6 +52,7 @@ mod build;
 mod desktop;
 mod disk;
 mod exit_guard;
+mod f15_pins;
 mod git;
 mod git_real;
 mod gpui_font_guard;
