@@ -54,6 +54,7 @@ mod pit;
 mod platform;
 mod port;
 mod power;
+mod pstate;
 mod rtc;
 mod screenshot;
 mod sdhost;
@@ -73,6 +74,7 @@ mod vga;
 // e1000 is the phy::Device, the old per-protocol drivers are gone.
 mod clock;
 mod console;
+mod cpu;
 mod drivers;
 mod ehci;
 mod fb;
@@ -232,6 +234,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     arm_interrupts();
     crate::rtc::trace(0x03); // IDT/GDT/PIT armed
     crate::logdisk::early(0x13); // IDT/GDT/PIT armed
+    // CPU power management (the fan fix): probe SpeedStep after the IDT is
+    // armed -- the probe's #GP on a CPU without IA32_PERF_CTL is resumed by the
+    // guarded-window fixup -- then let the park path clamp the multiplier.
+    // Fail-soft: a missing MSR or firmware-disabled EIST only logs.
+    crate::pstate::init();
     // Userland boundary (GDT6/TSS + int 0x80 gate already installed by
     // entry.S/idt.rs): register the syscall and scheduler callbacks.
     crate::userland::install_hooks();
@@ -1072,6 +1079,9 @@ fn test_interrupts() {
 
 /// Park the CPU forever (interrupts off; nothing can wake us).
 pub(crate) fn halt() -> ! {
+    // A fault dump or a final park must never hold a low P-state: put the
+    // firmware's multiplier back first (idempotent, fail-soft).
+    crate::pstate::restore();
     loop {
         // SAFETY: `hlt` with interrupts disabled is the canonical idle; it
         // cannot violate memory safety.
@@ -1083,6 +1093,9 @@ pub(crate) fn halt() -> ! {
 fn panic(info: &PanicInfo) -> ! {
     // Re-init is idempotent; the panic may fire before kernel_main did.
     serial::SerialPort::COM1.init();
+    // Restore before the dump: the machine must never print a fault at a low
+    // multiplier (halt restores again as the final backstop).
+    crate::pstate::restore();
     serial_println!("PANIC: {}", info);
     halt()
 }

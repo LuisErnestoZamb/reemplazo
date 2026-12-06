@@ -2657,6 +2657,43 @@ impl StatusBar {
     }
 }
 
+// --- CPU power and thermal policy (the fan fix) ---------------------------
+
+/// `IA32_PERF_CTL`'s FID (bus ratio) field, bits 15:8 (SDM Vol.4).
+pub const fn perf_ctl_fid(perf_ctl: u64) -> u8 {
+    ((perf_ctl >> 8) & 0xFF) as u8
+}
+
+/// The same `IA32_PERF_CTL` value with the FID clamped to `fid`, keeping the
+/// VID (bits 7:0) the firmware programmed and every higher bit untouched.
+///
+/// This is a **frequency** clamp, never a voltage guess: without ACPI `_PSS`
+/// the lowest P-state's VID is unknown, so the voltage the current state
+/// needs is kept and only the multiplier drops.
+pub const fn perf_ctl_low(perf_ctl: u64, fid: u8) -> u64 {
+    (perf_ctl & !0xFF00) | ((fid as u64) << 8)
+}
+
+/// Absolute CPU temperature from the DTS readout (`IA32_THERM_STATUS` bits
+/// 22:16: degrees below TCC activation) and the TCC target.
+///
+/// `None` when no target is known -- the readout alone is a *relative*
+/// offset, not a temperature, and reporting `100 - readout` without knowing
+/// 100 would be inventing the target -- or when the readout exceeds it (a
+/// sensor value that cannot be a temperature is refused, not clamped).
+pub const fn dts_celsius(readout: u8, target_c: Option<u8>) -> Option<u8> {
+    match target_c {
+        Some(target) if readout <= target => Some(target - readout),
+        _ => None,
+    }
+}
+
+/// The Apple SMC's fan tachometer register is a 16-bit big-endian value in
+/// 4-RPM units (the Linux `applesmc` driver: `((b0 << 8) | b1) >> 2`).
+pub const fn smc_fan_rpm(raw: u16) -> u16 {
+    raw >> 2
+}
+
 /// The pointer's rectangle clipped to the framebuffer, or `None` when it lies
 /// entirely outside.
 ///
@@ -2878,6 +2915,53 @@ mod idle_and_cursor_tests {
         assert_eq!(clipped_cursor_rect(0, 800, 12, 18, 1280, 800), None);
         assert_eq!(clipped_cursor_rect(-1, 0, 12, 18, 1280, 800), None);
         assert_eq!(clipped_cursor_rect(0, 0, 0, 18, 1280, 800), None);
+    }
+}
+
+#[cfg(test)]
+mod power_thermal_tests {
+    use super::*;
+
+    /// The P-state clamp lowers only the FID: the VID the firmware chose and
+    /// every higher bit survive, so the same voltage is never guessed down.
+    #[test]
+    fn the_pstate_clamp_keeps_the_firmware_vid() {
+        assert_eq!(perf_ctl_fid(0x0A0A), 10);
+        assert_eq!(perf_ctl_fid(0x060C), 6, "FID is bits 15:8");
+        assert_eq!(perf_ctl_low(0x0A0A, 6), 0x060A);
+        assert_eq!(perf_ctl_low(0xFFFF_0A0A, 6), 0xFFFF_060A);
+        assert_eq!(
+            perf_ctl_low(0x060A, 6),
+            0x060A,
+            "an already-low value is stable"
+        );
+        // The clamp never raises the multiplier of a lower value.
+        assert_eq!(perf_ctl_fid(perf_ctl_low(0x0505, 6)), 6);
+    }
+
+    /// The DTS readout is relative to TCC activation: without a target there
+    /// is no absolute temperature to report, and an impossible readout is
+    /// refused rather than wrapped.
+    #[test]
+    fn dts_needs_the_target_and_refuses_an_impossible_readout() {
+        assert_eq!(dts_celsius(42, Some(100)), Some(58));
+        assert_eq!(dts_celsius(0, Some(100)), Some(100));
+        assert_eq!(dts_celsius(100, Some(100)), Some(0));
+        assert_eq!(
+            dts_celsius(42, None),
+            None,
+            "the readout alone is not a temperature"
+        );
+        assert_eq!(dts_celsius(120, Some(100)), None, "above TCC is not 236 C");
+        assert_eq!(dts_celsius(42, Some(0)), None, "a zero target is unusable");
+    }
+
+    /// The SMC fan register is in 4-RPM units.
+    #[test]
+    fn the_smc_fan_register_is_quarter_rpm() {
+        assert_eq!(smc_fan_rpm(1793 << 2), 1793);
+        assert_eq!(smc_fan_rpm(0), 0);
+        assert_eq!(smc_fan_rpm(0xFFFF), 0x3FFF);
     }
 }
 

@@ -383,6 +383,10 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
             Some(on_user_fault(kind))
         }
         // --- fatal ring-0 exceptions: dump and park (never resume) ---
+        // A #GP raised inside a guarded MSR access (pstate's probe window) is
+        // resumed by skipping the faulting rdmsr/wrmsr; the guard only
+        // mutates the frame when it recognizes its own 2-byte instruction.
+        13 if crate::pstate::on_probe_fault(frame) => None,
         vector @ 0..=31 => {
             serial_println!(
                 "FATAL: exception {vector} err={:#x} rip={:#x} cr2={:#x}",

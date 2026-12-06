@@ -45,12 +45,16 @@ pub(crate) fn idle() {
         // The idle meter counts every real sleep, so the measured percentage
         // is derived from the park sites themselves (D-53).
         crate::idle::note_park();
+        // The fan fix: clamp the multiplier for the sleep, restore the
+        // firmware's value before any work runs on the wake.
+        crate::pstate::park();
         // SAFETY: `hlt` with IF=1 sleeps until the next interrupt;
         // harmless if that interrupt already raced in (the caller's
         // loop re-checks its condition). Same pattern as
         // `main::test_interrupts`; the kernel is single-core, so no
         // other context can observe the sleep.
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }
+        crate::pstate::restore();
     } else {
         // With IF=0 no maskable interrupt can wake a `hlt` — only an
         // NMI would, and this kernel raises none — so it would sleep
@@ -73,12 +77,16 @@ pub(crate) unsafe fn idle_syscall() {
     // The park is the metric's unit: one `sti; hlt; cli` spends at most one
     // PIT tick, so `parked / ticks` is the CPU's idle duty cycle (D-53).
     crate::idle::note_park();
+    // The fan fix: the multiplier drops for the sleep and is restored on the
+    // wake, still with IF=0 (the `cli` above re-established the gate).
+    crate::pstate::park();
     // SAFETY: `sti` has a one-instruction interrupt shadow, so `sti; hlt`
     // cannot lose an interrupt between enabling IRQs and sleeping. IRQ entry
     // clears IF and uses the current (lower) kernel RSP, leaving the outer
     // syscall frame untouched; IRQ0's `iretq` restores IF=1 only briefly
     // before `cli` re-establishes the syscall gate's return state.
     unsafe { core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)) }
+    crate::pstate::restore();
 }
 
 /// RFLAGS.IF: is the CPU accepting maskable interrupts right now?
