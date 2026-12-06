@@ -37,6 +37,15 @@ pub const PORT: u16 = 2226;
 /// immediately after the `screenshot` exec, so a minute is generous; the
 /// deadline bounds a port left armed on a LAN.
 const ARM_DEADLINE_MS: u64 = 60_000;
+/// Hard wall-clock budget for the **transfer itself**, measured from the
+/// first byte queued. A peer that stops reading, or a window that never
+/// opens, aborts the dump with a diagnostic instead of leaving the port
+/// half-streamed forever (the operator-measured 3 MB stall at ~1 %).
+const TRANSFER_DEADLINE_MS: u64 = 120_000;
+/// Progress bound: no byte accepted for this long aborts the transfer. The
+/// pump is non-blocking, so a stalled receiver normally shows up as a run of
+/// `Ok(0)` writes — this is the explicit per-write progress check.
+const STALL_DEADLINE_MS: u64 = 10_000;
 /// Per-[`pump`] send budget: two 1280-pixel rows plus the header. The shell
 /// yields at 100 Hz, so a 3 MB dump takes ~4 s while every call returns.
 const CALL_BUDGET: usize = 8 * 1024;
@@ -60,6 +69,10 @@ static SENT: AtomicU64 = AtomicU64::new(0);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 static HEADER_LEN: AtomicU32 = AtomicU32::new(0);
 static WRONG_PEERS: AtomicU32 = AtomicU32::new(0);
+/// Wall-clock budget of the current transfer and the timestamp of the last
+/// accepted byte (the progress check above).
+static TRANSFER_END_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
 
 struct Buffers(UnsafeCell<BuffersInner>);
 
@@ -151,6 +164,17 @@ fn relisten_or_disarm(stack: &mut Stack, reason: &str) {
     }
 }
 
+/// Abort an armed or streaming transfer and close the port with a
+/// diagnostic. Fail-soft: the screenshot is optional, so a stall degrades to
+/// "no screenshot" and the shell/boot continues (packet §4.4).
+pub(crate) fn abort(stack: &mut Stack, reason: &str) {
+    let phase = PHASE.load(Ordering::Relaxed);
+    disarm(stack);
+    if phase != PHASE_IDLE {
+        serial_println!("screenshot: aborted ({reason}); port :{PORT} closed");
+    }
+}
+
 /// One bounded row batch of the armed transfer. Called from [`Stack::poll`]
 /// (mainline only); inert — one atomic load — unless armed.
 pub fn pump(stack: &mut Stack) {
@@ -190,6 +214,12 @@ pub fn pump(stack: &mut Stack) {
             if clock::now_ms() > DEADLINE_MS.load(Ordering::Relaxed) {
                 disarm(stack);
                 serial_println!("screenshot: arm expired before the transfer");
+                return;
+            }
+            if PHASE.load(Ordering::Relaxed) == PHASE_STREAMING
+                && clock::now_ms() > TRANSFER_END_MS.load(Ordering::Relaxed)
+            {
+                abort(stack, "transfer deadline exceeded");
                 return;
             }
             if PHASE.load(Ordering::Relaxed) == PHASE_ARMED && !begin_transfer() {
@@ -238,6 +268,7 @@ pub fn pump(stack: &mut Stack) {
     let total = TOTAL.load(Ordering::Relaxed);
     let header_len = HEADER_LEN.load(Ordering::Relaxed) as usize;
     let mut sent = SENT.load(Ordering::Relaxed);
+    let previous = sent;
     let mut budget = CALL_BUDGET;
 
     // SAFETY: see `BUFFERS`: single core, mainline-only, one writer (this
@@ -309,6 +340,18 @@ pub fn pump(stack: &mut Stack) {
     }
 
     SENT.store(sent, Ordering::Relaxed);
+    let now = clock::now_ms();
+    if sent > previous {
+        LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
+    } else if sent < total
+        && now.saturating_sub(LAST_PROGRESS_MS.load(Ordering::Relaxed)) > STALL_DEADLINE_MS
+    {
+        // Per-write progress check: the pump itself never blocks (smoltcp's
+        // `send_slice` returns `Ok(0)` when the window is shut), so a peer
+        // that stopped reading is caught here instead of holding the port.
+        abort(stack, "no progress (receiver stalled)");
+        return;
+    }
     if sent >= total {
         // Every byte is queued in the socket; FIN flushes it and the next
         // polls complete the close. The arm ends here (one transfer only).
@@ -345,9 +388,12 @@ fn begin_transfer() -> bool {
         return false;
     };
     buffers.encoded_len = 0;
+    let now = clock::now_ms();
     HEADER_LEN.store(header_len as u32, Ordering::Relaxed);
     TOTAL.store(total as u64, Ordering::Relaxed);
     SENT.store(0, Ordering::Relaxed);
+    LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
+    TRANSFER_END_MS.store(now.saturating_add(TRANSFER_DEADLINE_MS), Ordering::Relaxed);
     PHASE.store(PHASE_STREAMING, Ordering::Relaxed);
     serial_println!(
         "screenshot: streaming {}x{} P6 ({} bytes) to {}",

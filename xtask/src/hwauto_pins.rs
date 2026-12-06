@@ -537,6 +537,45 @@ mod tests {
         assert!(raw("xtask/src/lane_tabshell.rs").contains("TABSHELL_DHCP_OK"));
     }
 
+    /// The operator-measured 3 MB stall: the dump must be **driven** on the
+    /// boot-chain serve path (no periodic pump there), and every layer —
+    /// kernel transfer, kernel progress, lane fetch — must be bounded.
+    #[test]
+    fn screenshot_transfer_and_fetch_are_bounded() {
+        let accept = code("kernel/src/sshd/accept.rs");
+        let served = block_after(accept.as_str(), "pub(crate) fn serve_once(", "serve_once");
+        assert!(
+            served.contains("crate::screenshot::armed()"),
+            "serve_once must drive an armed dump (the boot chain has no pump)"
+        );
+        assert!(
+            served.contains("crate::screenshot::abort("),
+            "the drive loop must abort at its deadline"
+        );
+        assert!(
+            !block_after(accept.as_str(), "pub(crate) fn serve_ready(", "serve_ready")
+                .contains("screenshot::pump"),
+            "serve_ready is driven by the services pump, not a second loop"
+        );
+
+        let shot = code("kernel/src/screenshot.rs");
+        assert!(shot.contains("TRANSFER_DEADLINE_MS"));
+        assert!(shot.contains("STALL_DEADLINE_MS"));
+        assert!(shot.contains("pub(crate) fn abort("));
+        assert!(shot.contains("LAST_PROGRESS_MS"));
+
+        // Four sequential connections: VM2, interop, screenshot, reboot.
+        assert!(code("kernel/src/sshd.rs").contains("const SESSIONS_PER_CALL: u32 = 4;"));
+
+        let ssh = code("xtask/src/lane_ssh.rs");
+        assert!(ssh.contains("SSH_FETCH_TIMEOUT_SECS"));
+        assert!(raw("xtask/src/lane_ssh.rs").contains("\"timeout\""));
+        let tab = code("xtask/src/lane_tabshell.rs");
+        assert!(tab.contains("FETCH_TIMEOUT_SECS"));
+        assert!(tab.contains("set_read_timeout"));
+        assert!(raw("xtask/src/lane_tabshell.rs").contains("\"timeout\""));
+    }
+
     /// The kernel arm leaves the screenshot socket closed until the exec:
     /// the boot branch never names the screenshot service.
     #[test]

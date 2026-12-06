@@ -180,6 +180,10 @@ const SHOT_PORT: u16 = 2226;
 /// The ssh/screenshot/fetch phase budget (the sshd session itself is a
 /// blocking session in the guest; a cold connect retries inside this).
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The PPM fetch's hard budget: the reader runs under the container's
+/// `timeout` (and with a socket read timeout on the host backend), so a
+/// stalled stream fails the lane loudly instead of hanging it.
+const FETCH_TIMEOUT_SECS: u64 = 90;
 
 struct Observer {
     rx: mpsc::Receiver<String>,
@@ -579,7 +583,15 @@ fn screenshot_scene(iso_dir: &Path, container: Option<&str>) -> Result<(), Strin
             let script =
                 format!("exec 3<>/dev/tcp/127.0.0.1/{SHOT_PORT}; cat <&3 > /iso/tabshell-shot.ppm");
             let out = Command::new("docker")
-                .args(["exec", name, "bash", "-c", &script])
+                .args([
+                    "exec",
+                    name,
+                    "timeout",
+                    &FETCH_TIMEOUT_SECS.to_string(),
+                    "bash",
+                    "-c",
+                    &script,
+                ])
                 .output()
                 .map_err(|error| format!("cannot run the PPM fetch: {error}"))?;
             if !out.status.success() {
@@ -592,6 +604,9 @@ fn screenshot_scene(iso_dir: &Path, container: Option<&str>) -> Result<(), Strin
         None => {
             let mut stream = TcpStream::connect(("127.0.0.1", SHOT_PORT))
                 .map_err(|error| format!("cannot connect :{SHOT_PORT}: {error}"))?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(FETCH_TIMEOUT_SECS)))
+                .map_err(|error| format!("cannot bound the PPM read: {error}"))?;
             let mut bytes = Vec::new();
             stream
                 .read_to_end(&mut bytes)

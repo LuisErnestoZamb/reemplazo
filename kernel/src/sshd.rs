@@ -104,18 +104,25 @@ const WINDOW_LISTEN_TIMEOUT_SECS: u64 = 20;
 /// of an identical boot chain, so a window absorbs the skew between
 /// the two VMs plus a few probe retries — see `ssh::probe_server`).
 const ACCEPT_DEADLINE_MS: u64 = 45_000;
+/// Wall-clock bound for driving one armed screenshot dump inside
+/// [`serve_once`] (packet 46 fix). A 3 MB PPM needs a few seconds at the
+/// 100 Hz poll cadence; 30 s covers a slow receiver, after which the arm is
+/// aborted and the boot (or the next accept window) proceeds.
+const SCREENSHOT_DRIVE_DEADLINE_MS: u64 = 30_000;
 /// Connections served per [`serve_once`] call. The smoke path calls
 /// it once, so this is the whole budget `cargo xtask smoke-ssh` gets:
 /// window 0 normally takes VM2's own client, a later window the
 /// **OpenSSH interop** phase — a real `ssh` run by xtask from inside
 /// the tools container against the same sshd, whose completed session
 /// is what prints `SSHD_INTEROP_OK` (keyed by [`INTEROP_USER`], not
-/// by window index). One spare window absorbs a client that missed
-/// the first one, so the interop is still served after it. Each
-/// window gets its own bounded accept deadline and re-listens when it
-/// expires, so a quiet window never wedges the boot — and a client
-/// that never comes just spends the windows and moves on.
-const SESSIONS_PER_CALL: u32 = 3;
+/// by window index). Packet 46 adds two more real-OpenSSH connections to
+/// the same boot: the authenticated `screenshot` exec (which arms :2226)
+/// and the remote `reboot`. One spare window absorbs a client that missed
+/// the first one, so a later phase is still served after it. Each window
+/// gets its own bounded accept deadline and re-listens when it expires,
+/// so a quiet window never wedges the boot — and a client that never
+/// comes just spends the windows and moves on.
+const SESSIONS_PER_CALL: u32 = 4;
 /// Per-receive budget inside a session: a client that stalls is
 /// dropped, never wedged into the boot.
 const STEP_DEADLINE_MS: u64 = OP_DEADLINE_MS;

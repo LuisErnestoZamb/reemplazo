@@ -199,9 +199,13 @@ pub(crate) const INTEROP_COMMAND: &str = "echo INTEROP_OK";
 pub(crate) const INTEROP_TOKEN: &str = "INTEROP_OK";
 /// Packet 46: the one-shot PPM port the server VM publishes beside :2222.
 pub(crate) const SHOT_PORT: u16 = 2226;
-/// Budget for the screenshot exec + PPM fetch (the sshd may still be closing
-/// the previous session or opening its next window).
+/// Budget for arming the screenshot exec (the sshd may still be closing the
+/// previous session or opening its next window).
 pub(crate) const SSH_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Budget for the whole :2226 fetch. The reader runs under the container's
+/// `timeout`, so a stalled kernel-side write fails the phase loudly instead
+/// of hanging the lane (the operator-measured 48-minute hang).
+pub(crate) const SSH_FETCH_TIMEOUT_SECS: u64 = 90;
 /// Budget for the reboot verdict: the guest serial lines and the `-no-reboot`
 /// QEMU exit must both be observed inside it (packet 46 §2 increment 5).
 pub(crate) const SSH_REBOOT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -476,13 +480,21 @@ pub(crate) fn run_screenshot_probe(container: &str, iso_dir: &Path) -> bool {
 
     let script =
         format!("exec 3<>/dev/tcp/127.0.0.1/{SHOT_PORT}; cat <&3 > /iso/smoke-ssh-shot.ppm");
+    // The reader is bounded: without `timeout` a stalled kernel-side stream
+    // blocks `cat` forever (the operator-measured hang). A partial file then
+    // fails the length check below loudly.
+    let timeout = SSH_FETCH_TIMEOUT_SECS.to_string();
     match Command::new("docker")
-        .args(["exec", container, "bash", "-c", &script])
+        .args([
+            "exec", container, "timeout", &timeout, "bash", "-c", &script,
+        ])
         .status()
     {
         Ok(status) if status.success() => {}
         Ok(status) => {
-            eprintln!("smoke-ssh: FAIL — the PPM fetch exited {status}");
+            eprintln!(
+                "smoke-ssh: FAIL — the PPM fetch exited {status} (timeout {SSH_FETCH_TIMEOUT_SECS} s)"
+            );
             return false;
         }
         Err(e) => {
@@ -567,8 +579,12 @@ pub(crate) fn run_reboot_probe(container: &str, server_log: &Path) -> bool {
         return false;
     }
     // `-no-reboot`: a guest reset ends the server QEMU process. Scan /proc
-    // rather than depend on `pgrep` being installed in the tools image.
-    let scan = "for p in /proc/[0-9]*; do grep -qa sshd-server.img \"$p/cmdline\" 2>/dev/null && exit 0; done; exit 1";
+    // rather than depend on `pgrep`. The scan must **not** match its own
+    // command line: grepping every cmdline for the literal `sshd-server.img`
+    // always matched the scanning `sh -c` itself, so the old form reported
+    // the VM alive forever. Filter on `comm` first (sh/grep are not QEMU),
+    // then match the disk path in QEMU's cmdline.
+    let scan = "for p in /proc/[0-9]*; do c=$(cat \"$p/comm\" 2>/dev/null || true); if [ \"$c\" = qemu-system-x86 ]; then if grep -qa sshd-server.img \"$p/cmdline\" 2>/dev/null; then exit 0; fi; fi; done; exit 1";
     let deadline = Instant::now() + SSH_REBOOT_TIMEOUT;
     loop {
         let status = Command::new("docker")

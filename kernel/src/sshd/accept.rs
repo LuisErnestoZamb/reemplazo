@@ -217,6 +217,30 @@ pub(crate) fn serve_once(stack: &mut Stack, cfg: &ServerConfig) -> bool {
             // loop above) rather than spin until the close completes.
             idle();
         }
+
+        // Packet 46 fix (operator-measured 3 MB stall at ~1 %): an
+        // authenticated `screenshot` exec armed the one-shot port, but this
+        // boot path (disk keys / the `sshd` module) has **no periodic
+        // services pump** — the boot chain only polls the stack in its own
+        // network phases and the interactive shell does not poll at all.
+        // Without a driver the dump stopped the moment those phases ended,
+        // while the lane's reader blocked forever on a socket nobody closed.
+        // Drive the transfer here, bounded by a hard wall clock: each
+        // `screenshot::pump` is one non-blocking row batch, and the arm,
+        // transfer and stall deadlines (kernel/src/screenshot.rs) guarantee
+        // this loop cannot hold the boot for a slow or absent reader.
+        if crate::screenshot::armed() {
+            let drive_deadline = clock::now_ms() + SCREENSHOT_DRIVE_DEADLINE_MS;
+            while crate::screenshot::armed() && clock::now_ms() < drive_deadline {
+                stack.poll();
+                if crate::screenshot::armed() {
+                    idle();
+                }
+            }
+            if crate::screenshot::armed() {
+                crate::screenshot::abort(stack, "drive deadline");
+            }
+        }
     }
     served
 }
