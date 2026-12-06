@@ -5,13 +5,14 @@
 //! `sys_mmap`/`sys_munmap` implement.
 
 use mmpolicy::{
-    ClientFrame, Errno, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
-    MAX_SURFACE_HANDLE_GENERATION, MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING,
-    MAX_SURFACE_PAGES_PER_PROCESS, MAX_WINDOW_GENERATION, MAX_WINDOW_SPAN, MAX_WINDOWS,
-    MappingRequest, PAGE_SIZE, Region, RegionKind, SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG,
-    SurfaceInfo, UnmapRequest, VmaSet, WINDOW_GENERATION_EXHAUSTED, WINDOW_TITLE_CAP, WindowRect,
-    checked_mapping_end, checked_surface_info, client_frame, client_frame_avoids_console_band,
-    client_frame_fits, console_band_rows, decode_i32, mapping_len, mapping_window, ranges_overlap,
+    ClientFrame, Errno, FaultResume, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES,
+    MAX_PAGES_PER_MAPPING, MAX_SURFACE_HANDLE_GENERATION, MAX_SURFACE_MAPPING_BYTES,
+    MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_PROCESS, MAX_WINDOW_GENERATION,
+    MAX_WINDOW_SPAN, MAX_WINDOWS, MappingRequest, PAGE_SIZE, Region, RegionKind,
+    SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG, SurfaceInfo, UnmapRequest, VmaSet,
+    WINDOW_GENERATION_EXHAUSTED, WINDOW_TITLE_CAP, WindowRect, checked_mapping_end,
+    checked_surface_info, client_frame, client_frame_avoids_console_band, client_frame_fits,
+    console_band_rows, decode_i32, fault_resume, mapping_len, mapping_window, ranges_overlap,
     retire_window_generation, surface_handle_decode, surface_handle_encode,
     surface_handle_generation_is_usable, text_scale, title_fits, title_is_printable_ascii,
     window_generation_is_usable, window_id_decode, window_id_encode,
@@ -1704,4 +1705,39 @@ fn full_screen_damage_triggers_full_flush() {
         tracker.should_full_flush(fb_w, fb_h),
         "full screen damage should trigger full flush"
     );
+}
+
+// --- should_park_yield: F1.5 increment 1, D-38 widened ----------------------
+
+/// The yield-park policy is the kernel backstop against two pollers
+/// ping-ponging at full speed (D-49). The table is exhaustive over the
+/// decision classes the packet names.
+#[test]
+fn yield_park_only_on_a_same_tick_repeat() {
+    // (0, 0): the PIT is not armed — a frozen clock must never park.
+    assert!(!mmpolicy::should_park_yield(0, 0));
+    // (5, 5): the second yield inside tick 5 — park.
+    assert!(mmpolicy::should_park_yield(5, 5));
+    // (4, 5): the first yield in tick 5 — hand off, do not park.
+    assert!(!mmpolicy::should_park_yield(4, 5));
+    // (5, 4): a backwards tick must never park (fail-closed).
+    assert!(!mmpolicy::should_park_yield(5, 4));
+    // A fresh tick after a park is a handoff again.
+    assert!(!mmpolicy::should_park_yield(5, 6));
+    // Tick 0 as the *last* tick with a live now is a normal first yield.
+    assert!(!mmpolicy::should_park_yield(0, 1));
+}
+
+// --- fault_resume: the tab-shell packet's §7-F1 has_parent gate -------------
+
+/// The gate is the packet's "one real hole": without it a faulting shell
+/// resumes an unrelated Ready app and leaves an orphan UI. The
+/// `(false, true)` row is the invariant the kernel's fault path must keep.
+#[test]
+fn fault_resume_never_resumes_an_orphan_app() {
+    assert_eq!(fault_resume(true, true), FaultResume::Ready);
+    assert_eq!(fault_resume(true, false), FaultResume::Idle);
+    // §7-F1: a faulting shell (no parent) with a live app must NOT resume it.
+    assert_eq!(fault_resume(false, true), FaultResume::Idle);
+    assert_eq!(fault_resume(false, false), FaultResume::Idle);
 }

@@ -35,8 +35,18 @@ const BOOT_MARKERS: [&str; 12] = [
     model::MARK_LAUNCH,
 ];
 
+/// The closed crash tab's chip slot must read the bar background: a stale
+/// chip is a `draw_bar` "clear before repaint" regression, and no other probe
+/// covers that slot.
+const CLOSED_CRASH_CHIP: (i32, i32, u32) = (
+    model::chip_probe(model::tab_chip_index(1)).0,
+    model::chip_probe(model::tab_chip_index(1)).1,
+    model::BAR_BG,
+);
+
 /// The Home scene: the content background, the bar background, the Home chip
-/// active and the first launcher row selected.
+/// active, the first launcher row selected, and the second tab's chip slot
+/// empty (every lane use of this scene has at most the demo tab open).
 const HOME_SCENE: &[(i32, i32, u32)] = &[
     (
         model::PROBE_CONTENT.0,
@@ -59,6 +69,7 @@ const HOME_SCENE: &[(i32, i32, u32)] = &[
         model::list_row_probe(1).1,
         model::HOME_BG,
     ),
+    CLOSED_CRASH_CHIP,
 ];
 
 /// The same scene after `Down`: the selection moved to the second row.
@@ -95,7 +106,31 @@ const APP_SCENE: &[(i32, i32, u32)] = &[
     ),
 ];
 
-/// The crash tab focused: its content and its own chip active, Demo inactive.
+/// The demo tab alone after the crash: the crashed tab's chip slot must read
+/// the bar background (a stale chip would fail), and the bar zone must still
+/// be the shell's while the demo owns the content.
+const APP_AFTER_CRASH_SCENE: &[(i32, i32, u32)] = &[
+    (
+        model::PROBE_CONTENT.0,
+        model::PROBE_CONTENT.1,
+        model::APP_BG,
+    ),
+    (model::PROBE_BAR_BG.0, model::PROBE_BAR_BG.1, model::BAR_BG),
+    (
+        model::chip_probe(model::tab_chip_index(0)).0,
+        model::chip_probe(model::tab_chip_index(0)).1,
+        model::ACTIVE_TAB_BG,
+    ),
+    (
+        model::chip_probe(model::HOME_CHIP_INDEX).0,
+        model::chip_probe(model::HOME_CHIP_INDEX).1,
+        model::INACTIVE_TAB_BG,
+    ),
+    CLOSED_CRASH_CHIP,
+];
+
+/// The crash tab focused: its content and its own chip active, Demo inactive,
+/// and the bar zone still the shell's (the zone rule for *this* app).
 const CRASH_SCENE: &[(i32, i32, u32)] = &[
     (
         model::PROBE_CONTENT.0,
@@ -117,12 +152,24 @@ const CRASH_SCENE: &[(i32, i32, u32)] = &[
         model::chip_probe(model::HOME_CHIP_INDEX).1,
         model::INACTIVE_TAB_BG,
     ),
+    (model::PROBE_BAR_BG.0, model::PROBE_BAR_BG.1, model::BAR_BG),
 ];
 
-/// F4: the negative no-reboot window must exceed the kernel's 5 s reboot
+/// §7-F4: the window must be **at least 6 s** (a 5.5 s window fails); the
+/// kernel's reboot timer is 5 s. A machine that rebooted re-prints `BOOT_OK`,
+/// `USER_RETURN_OK` or the idle banner, and QEMU's `-no-reboot` exits.
 /// timer with margin. A machine that rebooted re-prints `BOOT_OK` or the idle
 /// banner, and QEMU's `-no-reboot` would exit; both are caught.
 const NO_REBOOT_WINDOW: Duration = Duration::from_secs(6);
+
+/// F1.5: the idle bound is one tenth of a core (100‰ of one CPU). Two
+/// full-speed pollers measure near 1000‰; the parked shell measures ~0.
+const IDLE_CPU_PERMILLE_MAX: u32 = 100;
+/// The compositor's cursor bitmap (`CURSOR_OUTLINE` / `CURSOR_FILL` are
+/// 18 rows × 12 columns in `wmtest`), used to bound the pointer scene's
+/// changed-pixel rectangle.
+const CURSOR_W: i32 = 12;
+const CURSOR_H: i32 = 18;
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(150);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -292,6 +339,145 @@ fn expect_scene(
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Is `(x, y)` inside a cursor rectangle whose top-left is `origin`?
+fn in_cursor(x: i32, y: i32, origin: (i32, i32)) -> bool {
+    x >= origin.0 && x < origin.0 + CURSOR_W && y >= origin.1 && y < origin.1 + CURSOR_H
+}
+
+/// Assert the cursor moved by `(dx, dy)` from its initial centre: some pixel
+/// inside the new cursor rect changed, and no pixel outside the old∪new
+/// rects did. Pure over two frames, so the retry loop stays in `drive`.
+fn assert_cursor_moved(
+    pre: &Ppm,
+    post: &Ppm,
+    dx: i32,
+    dy: i32,
+) -> Result<(), String> {
+    if pre.width != post.width || pre.height != post.height {
+        return Err("pointer: frame size changed between captures".into());
+    }
+    if pre.width == 0 || pre.height == 0 {
+        return Err("pointer: empty capture".into());
+    }
+    // `Compositor::new` seeds the cursor at `(width/2, height/2)`.
+    let old = ((pre.width / 2) as i32, (pre.height / 2) as i32);
+    let new = (old.0 + dx, old.1 + dy);
+    let mut moved = false;
+    let mut outside = 0usize;
+    for y in 0..pre.height as i32 {
+        for x in 0..pre.width as i32 {
+            if pre.pixel(x, y) == post.pixel(x, y) {
+                continue;
+            }
+            if in_cursor(x, y, new) {
+                moved = true;
+            } else if !in_cursor(x, y, old) {
+                outside += 1;
+            }
+        }
+    }
+    if !moved {
+        return Err(format!(
+            "pointer: no pixel changed inside the expected cursor rect at {new:?}"
+        ));
+    }
+    if outside != 0 {
+        return Err(format!(
+            "pointer: {outside} pixels changed outside the old∪new cursor rects"
+        ));
+    }
+    Ok(())
+}
+
+/// Capture until the cursor assertion holds, bounded by `deadline`.
+fn expect_cursor_moved(
+    hmp: &mut Hmp,
+    dump_host: &Path,
+    dump_monitor: &str,
+    pre: &Ppm,
+    dx: i32,
+    dy: i32,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut last;
+    loop {
+        last = match capture_window(hmp, dump_host, dump_monitor) {
+            Ok(post) => match assert_cursor_moved(pre, &post, dx, dy) {
+                Ok(()) => {
+                    println!("tabshell: pointer: cursor moved by ({dx}, {dy})");
+                    return Ok(());
+                }
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        if Instant::now() >= deadline {
+            return Err(last);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Parse a `docker stats`/`ps` percentage (`"3.25%"` or `"3.2"`) into a
+/// number. Pure, so the sampler's arithmetic is host-tested.
+fn parse_percent(text: &str) -> Result<f64, String> {
+    let trimmed = text.trim().trim_end_matches('%').trim();
+    trimmed
+        .parse::<f64>()
+        .map_err(|error| format!("cannot parse CPU percentage {text:?}: {error}"))
+}
+
+/// Median of the samples, in permille of one core, rounded.
+fn median_permille(samples: &mut [f64]) -> u32 {
+    if samples.is_empty() {
+        return 0;
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = samples[samples.len() / 2];
+    (median * 10.0).round().max(0.0) as u32
+}
+
+/// Sample the live QEMU VM's CPU usage for ~10 s and return the median in
+/// permille of one core. The container backend measures the whole container
+/// (`docker stats` = current usage, not a lifetime average); the host
+/// backend falls back to `ps` (a lifetime average on macOS, which still
+/// separates idle from a busy loop by a wide margin).
+fn sample_idle_cpu(container: Option<&str>, child: &Child) -> Result<u32, String> {
+    let mut samples = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let command = match container {
+            Some(name) => {
+                let mut command = Command::new("docker");
+                command.args(["stats", "--no-stream", "--format", "{{.CPUPerc}}", name]);
+                command
+            }
+            None => {
+                let mut command = Command::new("ps");
+                command.args(["-o", "%cpu=", "-p", &child.id().to_string()]);
+                command
+            }
+        };
+        let output = command
+            .output()
+            .map_err(|error| format!("pointer: cannot sample idle CPU: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "pointer: idle CPU sample failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let line = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .ok_or("pointer: idle CPU sample was empty")?;
+        samples.push(parse_percent(line)?);
+        std::thread::sleep(Duration::from_millis(900));
+    }
+    Ok(median_permille(&mut samples))
 }
 
 fn drive(
@@ -502,8 +688,92 @@ fn drive(
             &mut observer,
             dump_host,
             dump_monitor,
-            APP_SCENE,
+            APP_AFTER_CRASH_SCENE,
             "app-survives-crash",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+
+        // F1.5 increment 4: the pointer scene. Capture the cursor at its
+        // initial centre, send one HMP relative move, and require the cursor
+        // at centre + delta with **every** changed pixel inside the old∪new
+        // 12×18 cursor rectangles (nothing else may move). HMP `mouse_move`
+        // reaches whichever pointer QEMU routes (PS/2 AUX or the USB HID
+        // mouse the lane attaches); both feed the same compositor cursor.
+        let pre = capture_window(&mut hmp, dump_host, dump_monitor)
+            .map_err(|error| format!("pointer: pre-move capture: {error}"))?;
+        hmp.command("mouse_move 40 20")
+            .map_err(|error| format!("pointer: mouse_move: {error}"))?;
+        observer.wait(model::MARK_MOUSE_OK, bounded(session, STEP_TIMEOUT))?;
+        expect_cursor_moved(
+            &mut hmp,
+            dump_host,
+            dump_monitor,
+            &pre,
+            40,
+            20,
+            bounded(session, STEP_TIMEOUT),
+        )?;
+
+        // F1.5 increment 4: the idle sample. The Demo tab is open (the
+        // measured two-poller case); sample the QEMU process CPU for ~10 s
+        // and require the median to stay under one tenth of a core.
+        let permille = sample_idle_cpu(container.as_deref(), &child)?;
+        println!("TABSHELL_IDLE_CPU_PM {permille}");
+        if permille > IDLE_CPU_PERMILLE_MAX {
+            return Err(format!(
+                "idle CPU {permille}‰ exceeds the {IDLE_CPU_PERMILLE_MAX}‰ bound (two live pollers?)"
+            ));
+        }
+
+        // §8-#10(c), F2: re-open the crash tab — a **fresh spawn after the
+        // crash**, with the shell's two surfaces and the demo's one already
+        // live. It exercises three reclamation invariants at once:
+        //   * the crashed tab's surface must be pruned by `prune_dead` before
+        //     the new create (2 + 1 + 1 == the registry's MAX_SURFACES = 4;
+        //     a missed prune is ENOMEM → `TABSHELL_OPEN_FAILED -12`);
+        //   * the crashed PCB slot is recycled with a new generation, so the
+        //     masked IPC handle is exercised again on a second recycled slot;
+        //   * the PCB slot itself is reused by the new spawn.
+        hmp.key("esc")
+            .map_err(|error| format!("send Esc: {error}"))?;
+        observer.wait(model::MARK_FOCUS_HOME, bounded(session, STEP_TIMEOUT))?;
+        hmp.key("down")
+            .map_err(|error| format!("send Down (crash row): {error}"))?;
+        hmp.key("ret")
+            .map_err(|error| format!("send Enter (re-open crash): {error}"))?;
+        observer.wait(
+            &format!("{} crash", model::MARK_OPEN),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            CRASH_SCENE,
+            "crash-reopened",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        // The re-opened tab lives on the crashed slot's next generation: a key
+        // round-trip proves the recycled-slot IPC handle again.
+        hmp.key("y").map_err(|error| format!("send y: {error}"))?;
+        observer.wait("TABSHELL_KEY_ROUTED 79", bounded(session, STEP_TIMEOUT))?;
+
+        // Close the re-opened crash tab: the demo becomes the neighbour again.
+        hmp.key("delete")
+            .map_err(|error| format!("send Delete (re-opened crash): {error}"))?;
+        observer.wait(model::MARK_CLOSE, bounded(session, STEP_TIMEOUT))?;
+        observer.wait(
+            &format!("{} app", model::MARK_TAB_ACTIVE),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            APP_SCENE,
+            "app-after-reopen-close",
             bounded(session, STEP_TIMEOUT),
         )?;
 
@@ -560,12 +830,24 @@ pub(crate) fn tabshell(root: &Path) -> bool {
     } else {
         "/iso/tabshell.ppm".to_string()
     };
-    let Some(invocation) =
+    let Some((prog, mut args, container, mock)) =
         qemu_invocation(root, &iso_path, &vm_container(root, "tabshell"), &[], &[])
     else {
         return false;
     };
-    match drive(root, &iso_dir, &dump_host, &dump_monitor, invocation) {
+    // F1.5b: attach a USB HID mouse to the same UHCI controller the boot
+    // keyboard uses, so `usb::init` exercises the chained second pipe and
+    // `USB_MOUSE_OK`. Only this lane gets the extra device; the shared
+    // smoke/wm device set is untouched (`wmtest` keeps its PS/2 pointer).
+    args.push("-device".into());
+    args.push("usb-mouse".into());
+    match drive(
+        root,
+        &iso_dir,
+        &dump_host,
+        &dump_monitor,
+        (prog, args, container, mock),
+    ) {
         Ok(()) => {
             println!("tabshell: PASS — bar + Home rendered, the fault self-test resumed the shell");
             true
@@ -627,12 +909,24 @@ mod tests {
         assert_eq!(model::list_row_probe(0), (414, 535));
         assert_eq!(model::list_row_probe(1), (414, 571));
         assert_eq!(model::chip_probe(model::HOME_CHIP_INDEX), (116, 441));
-        assert_eq!(HOME_SCENE.len(), 5);
+        assert_eq!(HOME_SCENE.len(), 6);
         assert_eq!(HOME_SCENE_ROW2.len(), 2);
         assert_eq!(model::chip_probe(model::tab_chip_index(0)), (244, 441));
         assert_eq!(model::chip_probe(model::tab_chip_index(1)), (372, 441));
         assert_eq!(APP_SCENE.len(), 4);
-        assert_eq!(CRASH_SCENE.len(), 4);
+        // F4: the crash scene probes the bar zone while the crash app owns the
+        // content, and the closed crash chip slot is asserted in the
+        // post-crash/post-close scenes.
+        assert_eq!(CRASH_SCENE.len(), 5);
+        assert!(CRASH_SCENE.contains(&(
+            model::PROBE_BAR_BG.0,
+            model::PROBE_BAR_BG.1,
+            model::BAR_BG
+        )));
+        assert_eq!(CLOSED_CRASH_CHIP, (372, 441, model::BAR_BG));
+        assert!(APP_AFTER_CRASH_SCENE.contains(&CLOSED_CRASH_CHIP));
+        assert!(HOME_SCENE.contains(&CLOSED_CRASH_CHIP));
+        assert_eq!(APP_AFTER_CRASH_SCENE.len(), 5);
         // The singleton line the lane waits for is the crate's own format.
         let mut line = model::role_line(model::MARK_SINGLETON, model::Role::App);
         assert_eq!(line.finish(), "TABSHELL_SINGLETON_OK app\n");
@@ -673,24 +967,32 @@ mod tests {
         assert!(observer.pending.is_empty());
     }
 
-    /// The negative window rejects a reboot banner that arrives after the
-    /// shell-alive marker, and passes a quiet window.
+    /// The negative window rejects **every** reboot signature after the
+    /// shell-alive marker — a second `BOOT_OK`, the idle path's
+    /// `USER_RETURN_OK`, and the reboot banner — and passes a quiet window.
+    /// Each line is its own case so dropping any one clause turns this red
+    /// (the reviewer's TM5/TM6/TM7 mutations).
     #[test]
-    fn observer_no_reboot_window_rejects_a_second_boot_ok() {
-        let (tx, rx) = mpsc::channel();
-        tx.send(model::MARK_SHELL_ALIVE.to_string()).unwrap();
-        let mut observer = Observer::new(rx);
-        observer
-            .wait(
-                model::MARK_SHELL_ALIVE,
-                Instant::now() + Duration::from_secs(1),
-            )
-            .unwrap();
-        tx.send("reemplazo kernel: long mode".to_string()).unwrap();
-        tx.send("BOOT_OK".to_string()).unwrap();
-        let result = observer.expect_no_reboot(Duration::from_millis(500));
-        assert!(result.is_err(), "a second BOOT_OK must fail the window");
-        drop(tx);
+    fn observer_no_reboot_window_rejects_every_reboot_signature() {
+        for line in [
+            "BOOT_OK",
+            "USER_RETURN_OK — user process exited",
+            "user: demo finished — rebooting to the previous system",
+        ] {
+            let (tx, rx) = mpsc::channel();
+            tx.send(model::MARK_SHELL_ALIVE.to_string()).unwrap();
+            let mut observer = Observer::new(rx);
+            observer
+                .wait(
+                    model::MARK_SHELL_ALIVE,
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .unwrap();
+            tx.send(line.to_string()).unwrap();
+            let result = observer.expect_no_reboot(Duration::from_millis(500));
+            assert!(result.is_err(), "{line:?} must fail the negative window");
+            drop(tx);
+        }
 
         let (tx, rx) = mpsc::channel();
         tx.send(model::MARK_SHELL_ALIVE.to_string()).unwrap();
@@ -705,13 +1007,120 @@ mod tests {
         drop(tx);
     }
 
-    /// F4: the no-reboot window must outlast the kernel's 5 s reboot timer.
+    /// §7-F1 / F1: the `has_parent` gate must be **consulted** at the fault
+    /// path, not merely exist. The kernel is cross-built and never
+    /// host-tested (D-11), so this reads its source and pins the call shape:
+    /// `on_user_fault` must route the resume decision through
+    /// `mmpolicy::fault_resume(super::spawn::has_parent(pid), …)` and handle
+    /// both variants. Resuming unconditionally — the reviewer's LM1 — turns
+    /// this red (and the mmpolicy decision matrix red if the predicate itself
+    /// drops the gate).
     #[test]
-    fn no_reboot_window_exceeds_the_kernel_reboot_timer() {
+    fn fault_path_consults_the_has_parent_gate() {
+        fn block_after<'a>(source: &'a str, anchor: &str, context: &str) -> &'a str {
+            let anchor_at = source
+                .find(anchor)
+                .unwrap_or_else(|| panic!("{context}: missing {anchor:?}"));
+            let after = &source[anchor_at + anchor.len()..];
+            let open = after
+                .find('{')
+                .unwrap_or_else(|| panic!("{context}: no block after {anchor:?}"));
+            let body = &after[open + 1..];
+            let mut depth = 1usize;
+            for (offset, character) in body.char_indices() {
+                match character {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &body[..offset];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("{context}: unclosed block after {anchor:?}")
+        }
+
+        let source =
+            std::fs::read_to_string(crate::repo_root().join("kernel/src/userland/sched.rs"))
+                .expect("kernel/src/userland/sched.rs must be readable");
+        let body = block_after(&source, "pub fn on_user_fault", "on_user_fault");
+        let decision_at = body
+            .find("fault_resume(")
+            .unwrap_or_else(|| panic!("on_user_fault no longer consults mmpolicy::fault_resume"));
+        let after = &body[decision_at + "fault_resume(".len()..];
+        let close = after.find(')').expect("fault_resume call must close");
+        let arguments = &after[..close];
         assert!(
-            NO_REBOOT_WINDOW > Duration::from_secs(5),
-            "the 5 s reboot timer would race the negative window"
+            arguments.contains("has_parent("),
+            "the resume decision must consult has_parent, not a constant: {arguments:?}"
         );
+        assert!(
+            body.contains("FaultResume::Ready"),
+            "the fault path must handle the Ready branch"
+        );
+        assert!(
+            body.contains("FaultResume::Idle"),
+            "the fault path must handle the Idle fallback branch"
+        );
+    }
+
+    /// §8-#10(b) / F5: the lane itself must run the drain exactly once. The
+    /// needle is assembled at run time so this assertion cannot be satisfied
+    /// by its own literal text; deleting the call site turns it red (LM3).
+    #[test]
+    fn lane_runs_the_post_marker_negative_drain() {
+        let source = include_str!("lane_tabshell.rs");
+        let needle = ["expect_no_reboot(", "NO_REBOOT_WINDOW"].concat();
+        assert_eq!(
+            source.matches(&needle).count(),
+            1,
+            "the crash sequence must call the post-marker negative drain exactly once"
+        );
+    }
+
+    /// §7-F4: the amendment says **>= 6 s**, not "> 5 s". A 5.5 s window
+    /// must fail this pin (the reviewer's LM2 mutation).
+    #[test]
+    fn no_reboot_window_is_at_least_six_seconds() {
+        assert!(
+            NO_REBOOT_WINDOW >= Duration::from_secs(6),
+            "the §7-F4 amendment requires >= 6 s; a 5.5 s window races the 5 s reboot timer"
+        );
+    }
+
+    /// F1.5: the pointer marker is pinned exactly (`TABSHELL_MOUSE_OK 1`);
+    /// the shell prints it once, on the first mouse record.
+    #[test]
+    fn mouse_marker_format_is_pinned_in_the_lane() {
+        let mut line = model::mouse_ok(1);
+        assert_eq!(line.finish(), "TABSHELL_MOUSE_OK 1\n");
+        assert_eq!(model::MARK_MOUSE_OK, "TABSHELL_MOUSE_OK");
+    }
+
+    /// F1.5: the idle bound is one tenth of a core, and the sampler's
+    /// arithmetic is pure and pinned.
+    #[test]
+    fn idle_cpu_bound_and_median_arithmetic() {
+        assert_eq!(IDLE_CPU_PERMILLE_MAX, 100);
+        assert_eq!(parse_percent("3.25%\n").expect("percent"), 3.25);
+        assert_eq!(parse_percent(" 12 ").expect("bare percent"), 12.0);
+        assert!(parse_percent("n/a").is_err());
+        assert_eq!(median_permille(&mut [1000.0, 0.0, 0.0]), 0);
+        assert_eq!(median_permille(&mut [250.0, 150.0, 50.0]), 1500);
+        assert_eq!(median_permille(&mut []), 0);
+    }
+
+    /// F1.5: the cursor-motion assertion accepts only changes inside the
+    /// old∪new 12×18 rectangles.
+    #[test]
+    fn cursor_rects_are_the_compositor_bitmap() {
+        assert!(in_cursor(512, 384, (512, 384)));
+        assert!(in_cursor(523, 401, (512, 384)));
+        assert!(!in_cursor(524, 402, (512, 384)));
+        assert!(!in_cursor(511, 384, (512, 384)));
+        assert_eq!((CURSOR_W, CURSOR_H), (12, 18));
     }
 
     /// The built ELF (when present) must satisfy the loader and the link

@@ -1181,17 +1181,23 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
             // Release console ownership so the next process can claim it.
             super::console::release_pid(pid);
         }
-        // F1: only a spawned child hands control back to its parent. The scan
-        // starts after the dead slot and can only pick `Ready` states, so the
-        // tombstoned PCB is never resumed.
-        let resumed = if super::spawn::has_parent(pid) {
+        // F1: only a spawned child hands control back to its parent, and only
+        // when a `Ready` candidate exists. The decision is pure policy in
+        // `mmpolicy::fault_resume`, so its `(false, true) -> Idle` row (never
+        // resume an orphan app) is host-tested; the scan starts after the dead
+        // slot and can only pick `Ready` states, so the tombstoned PCB is
+        // never resumed.
+        let resumed = {
             let start = s
                 .queue_index(pid)
                 .map_or(0, |index| (index + 1) % s.len.max(1));
-            let next_idx = s.next_ready(start).or_else(|| s.next_ready(0));
-            next_idx.and_then(|index| resume_context(s, index))
-        } else {
-            None
+            let candidate = s.next_ready(start).or_else(|| s.next_ready(0));
+            match mmpolicy::fault_resume(super::spawn::has_parent(pid), candidate.is_some()) {
+                mmpolicy::FaultResume::Ready => {
+                    candidate.and_then(|index| resume_context(s, index))
+                }
+                mmpolicy::FaultResume::Idle => None,
+            }
         };
         (pid, resumed)
     };

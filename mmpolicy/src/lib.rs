@@ -2245,3 +2245,55 @@ pub fn split_at_band(rect: &DamageRect, band_rows: u32) -> Option<(DamageRect, D
         None
     }
 }
+
+// --- Yield-park policy (F1.5 §2 increment 1, D-38 widened, D-49) ------------
+
+/// Should a second yield **in the same PIT tick** park instead of handing the
+/// CPU to a runnable peer?
+///
+/// The measured D-49 defect is two poll loops (the shell and the Demo app)
+/// ping-ponging at full speed. `sys_yield` already parks a *lone* poller
+/// (`next == frame`); this policy extends the idle window to a yield that has
+/// a runnable peer but is the **second** yield of the tick. The first yield
+/// still hands off (so no peer is starved); a repeat inside the same tick
+/// parks one `sti; hlt; cli` step, and IRQ0 (100 Hz) ends it. Result: at most
+/// one context-switch round per tick per process, never a busy loop.
+///
+/// Fail-closed rules (packet §4):
+/// - `now_tick == 0` is "the PIT is not armed": never park on a frozen clock.
+/// - `last_tick > now_tick` is a backwards tick (a wrap or a lost update):
+///   never treat it as "same tick".
+/// - Only an exact same-tick repeat parks. Everything else yields normally.
+pub const fn should_park_yield(last_tick: u64, now_tick: u64) -> bool {
+    now_tick != 0 && last_tick == now_tick
+}
+
+// --- Fault-resume policy (tab-shell packet §7-F1, D-47) ---------------------
+
+/// Which frame a CPL3 fault must resume.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FaultResume {
+    /// Resume the next `Ready` process with a full context switch: a spawned
+    /// child's fault hands control back to the process tree (the shell).
+    Ready,
+    /// PID0's idle frame — the `load::idle_resume` 5 s reboot path.
+    Idle,
+}
+
+/// The fault-resume decision, pure and host-testable (D-12: kernel-side policy
+/// that must be host-testable lives here).
+///
+/// A **spawned child's** fault resumes the process tree, but only when a
+/// `Ready` candidate actually exists. A faulting process with **no parent**
+/// (the shell, or the boot proof) keeps the PID0 idle-frame last resort
+/// **even when an unrelated `Ready` app exists**: resuming that app would
+/// leave a live UI with no shell and no diagnostics — the packet's §4.1
+/// orphan. The `(false, true) -> Idle` row is the invariant; a resume scan
+/// that ignored `has_parent` would make it `Ready`.
+pub const fn fault_resume(has_parent: bool, has_ready_candidate: bool) -> FaultResume {
+    if has_parent && has_ready_candidate {
+        FaultResume::Ready
+    } else {
+        FaultResume::Idle
+    }
+}
