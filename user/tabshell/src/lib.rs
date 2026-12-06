@@ -439,6 +439,12 @@ impl Tabs {
     }
 }
 
+impl Default for Tabs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The launcher's selection, a pure index into [`Role::ALL`].
 #[derive(Clone, Copy)]
 pub struct Launcher {
@@ -471,6 +477,12 @@ impl Launcher {
     /// Esc from an app returns Home with the selector on the first row.
     pub fn reset(&mut self) {
         self.selection = 0;
+    }
+}
+
+impl Default for Launcher {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -639,6 +651,12 @@ pub fn encode_child(msg: ChildMsg) -> ([u8; MSG_MAX], usize) {
     }
 }
 
+impl Default for AppParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Feed {
     /// An opcode was consumed; its payload byte is still outstanding.
@@ -677,6 +695,12 @@ impl ChildParser {
             // Unreachable: `op` is only ever `E` or `k`.
             Some(other) => Feed::Unknown(other),
         }
+    }
+}
+
+impl Default for ChildParser {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -790,6 +814,12 @@ impl Line {
             self.buf[LINE_CAP - 1] = b'\n';
         }
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("TABSHELL_LINE_INVALID\n")
+    }
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

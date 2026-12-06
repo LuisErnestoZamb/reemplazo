@@ -119,6 +119,11 @@ const CRASH_SCENE: &[(i32, i32, u32)] = &[
     ),
 ];
 
+/// F4: the negative no-reboot window must exceed the kernel's 5 s reboot
+/// timer with margin. A machine that rebooted re-prints `BOOT_OK` or the idle
+/// banner, and QEMU's `-no-reboot` would exit; both are caught.
+const NO_REBOOT_WINDOW: Duration = Duration::from_secs(6);
+
 const SESSION_TIMEOUT: Duration = Duration::from_secs(150);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -176,6 +181,35 @@ impl Observer {
                 Err(_) => return Err(format!("timed out waiting for {marker}")),
             }
         }
+    }
+}
+
+impl Observer {
+    /// Drain for `window` and fail if any line names a reboot. Used after
+    /// `TABSHELL_SHELL_ALIVE` to prove the crash did not take the machine down.
+    fn expect_no_reboot(&mut self, window: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + window;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Ok(line) = self
+                .rx
+                .recv_timeout(remaining.min(Duration::from_millis(250)))
+            else {
+                continue;
+            };
+            let rebooted = line.contains("USER_RETURN_OK")
+                || line.contains("rebooting")
+                || line.contains("BOOT_OK");
+            if rebooted {
+                self.record(line.clone());
+                return Err(format!("the machine rebooted after the crash: {line:?}"));
+            }
+            self.record(line);
+            if self.fatal {
+                return Err("guest halt after TABSHELL_SHELL_ALIVE".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -439,6 +473,47 @@ fn drive(
             "crash-by-right",
             bounded(session, STEP_TIMEOUT),
         )?;
+
+        // Increment 4: the crash closes only the crash tab; the shell lives.
+        // The kernel's own `USER_FAULT_OK` is expected — only a return to PID0
+        // (the reboot) is forbidden.
+        hmp.key("b").map_err(|error| format!("send b: {error}"))?;
+        observer.wait("USER_FAULT_OK", bounded(session, STEP_TIMEOUT))?;
+        observer.wait(
+            &format!("{} code=1", model::MARK_CRASH_CLOSED),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        observer.wait(
+            &format!("{} app", model::MARK_TAB_ACTIVE),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        observer.wait(model::MARK_SHELL_ALIVE, bounded(session, STEP_TIMEOUT))?;
+        // F4: the 5 s reboot timer would fire inside this window.
+        observer.expect_no_reboot(NO_REBOOT_WINDOW)?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            APP_SCENE,
+            "app-survives-crash",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+
+        // Delete closes the surviving tab (hide → kill → reap 0 → Home).
+        hmp.key("delete")
+            .map_err(|error| format!("send Delete: {error}"))?;
+        observer.wait(model::MARK_CLOSE, bounded(session, STEP_TIMEOUT))?;
+        observer.wait(model::MARK_FOCUS_HOME, bounded(session, STEP_TIMEOUT))?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            HOME_SCENE,
+            "home-after-close",
+            bounded(session, STEP_TIMEOUT),
+        )?;
         Ok(())
     })();
 
@@ -554,6 +629,17 @@ mod tests {
         // The singleton line the lane waits for is the crate's own format.
         let mut line = model::role_line(model::MARK_SINGLETON, model::Role::App);
         assert_eq!(line.finish(), "TABSHELL_SINGLETON_OK app\n");
+        let mut line = model::crash_closed(1);
+        assert_eq!(line.finish(), "TABSHELL_CRASH_TAB_CLOSED code=1\n");
+    }
+
+    /// F4: the no-reboot window must outlast the kernel's 5 s reboot timer.
+    #[test]
+    fn no_reboot_window_exceeds_the_kernel_reboot_timer() {
+        assert!(
+            NO_REBOOT_WINDOW > Duration::from_secs(5),
+            "the 5 s reboot timer would race the negative window"
+        );
     }
 
     /// The built ELF (when present) must satisfy the loader and the link

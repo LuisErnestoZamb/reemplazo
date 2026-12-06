@@ -214,3 +214,56 @@ acquisition, no WM marker, and no change to the normal network/application/
 shell marker sequence. `reemplazo`, `reemplazo-desktop`, `demo`, and `shell`
 remain separate modes. Combining unrelated mode flags is not a supported test
 configuration.
+
+## The Fase-1 tab shell: shell↔app protocol and key map
+
+A Multiboot2 module whose **entire command line is `tabshell`** selects the
+Fase-1 ring-3 tab shell (`user/tabshell`, D-40/D-44/D-48; lane
+`cargo xtask tabshell`). This section is the durable contract the packet that
+built it will not carry.
+
+**Zones.** The shell owns the bar (`(0, 400, 1024×60)` outer frame, the one
+rectangle valid on both the QEMU and the MacBook console bands) and the Home
+tab; an app owns everything inside its content frame (`(0, 460, 1024×308)`).
+Exactly **one content window exists at any moment** — never two, never a
+floating window, no drag, no z-order dependence. Transitions are ordered
+`hide → hidden-ack → show → shown-ack`; a 2 s ack timeout closes that tab with
+`TABSHELL_TAB_WEDGED` instead of leaving an overlap.
+
+**Lifecycle.** Open = `Spawn("/GIT.ELF", argv)` (the one image `Spawn`
+resolves today) and a tab exists only after the child's `S` ack; close =
+`Kill` followed by `waitpid` reaping code 0. A death with a nonzero code is a
+crash: it closes **only** that tab, focuses its neighbour (or Home), and prints
+`TABSHELL_SHELL_ALIVE`. The app list is the roles compiled into the staged
+image (`app`, `crash`), a role is a singleton, and the hard cap is two app tabs
+(the shell's bar + Home surfaces plus one per app fill the registry's four).
+
+**Wire format (IPC 25/26, no dedicated focus syscall — D-48).** One-byte
+opcodes; `E` and `k` carry one payload byte (≤ 2 bytes per message). The
+inbox is a byte stream, so both sides parse incrementally and never mistake a
+payload byte for an opcode.
+
+| Direction | Message | Meaning |
+|---|---|---|
+| shell → app | `s` | show: create the window if hidden, present, ack `S` |
+| shell → app | `h` | hide: destroy the window (keep the surface), ack `H` |
+| shell → app | `k` + byte | a forwarded printable key |
+| app → shell | `S` / `H` | the show / hide ack |
+| app → shell | `E` + errno (i8) | startup refused before any window: `TABSHELL_OPEN_FAILED <errno>`, no tab, child exits 0 |
+| app → shell | `k` + byte | the key was received (echo) → `TABSHELL_KEY_ROUTED <hh>` |
+
+`TABSHELL_KEY_ROUTED` prints the byte in **lowercase hex** (`x` = `78`).
+
+**Key map (keyboard-first, v1).** The shell is the only console reader; an app
+that called `key_read` would be `EPERM`.
+
+| Key | Home focused | App focused |
+|---|---|---|
+| Up / Down | move the launcher selection | — |
+| Enter | open the selected app | — |
+| Left / Right | previous / next tab | previous / next tab |
+| Esc | — | focus Home (selector reset to row 0) |
+| Delete | — | close the focused tab (`Kill`) |
+| printable | ignored | forwarded as `k` + byte |
+
+Mouse/AUX input is not read in v1 and the pointer does not move.
