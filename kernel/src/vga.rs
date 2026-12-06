@@ -347,7 +347,22 @@ pub fn status_row(text: &str) {
         let Some(offset) = cell_offset(console.cols, console.rows, col, row) else {
             return;
         };
+        // Only cells that changed are written: a full row is 80 glyphs and,
+        // at text scale 2, ~20 000 framebuffer stores per redraw. Under QEMU
+        // (MMIO traps) and on the 2007 GPU that is real CPU; one or two
+        // changed digits per idle window are not. The read-back also repairs
+        // any cell another path clobbered.
         // SAFETY: cell_offset proved the cell is inside the buffer.
+        let (current, current_attr) = unsafe {
+            (
+                core::ptr::read_volatile(console.base.add(offset)),
+                core::ptr::read_volatile(console.base.add(offset + 1)),
+            )
+        };
+        if current == glyph && current_attr == BAR_ATTR {
+            continue;
+        }
+        // SAFETY: as above.
         unsafe {
             core::ptr::write_volatile(console.base.add(offset), glyph);
             core::ptr::write_volatile(console.base.add(offset + 1), BAR_ATTR);
