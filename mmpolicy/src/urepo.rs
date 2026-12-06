@@ -98,11 +98,9 @@ pub fn parse_manifest<'a>(
         }
 
         // No duplicate names (case-sensitive: tar names are case-sensitive).
-        for slot in out.iter().take(count) {
-            if let Some(prev) = slot {
-                if prev.name == name {
-                    return Err(ManifestError::DuplicateName);
-                }
+        for prev in out.iter().take(count).flatten() {
+            if prev.name == name {
+                return Err(ManifestError::DuplicateName);
             }
         }
 
@@ -128,10 +126,10 @@ pub fn manifest_find<'a>(
 ) -> Option<ManifestEntry<'a>> {
     let mut i = 0usize;
     while i < count {
-        if let Some(e) = entries[i] {
-            if e.name == name {
-                return Some(e);
-            }
+        if let Some(e) = entries[i]
+            && e.name == name
+        {
+            return Some(e);
         }
         i += 1;
     }
@@ -203,7 +201,7 @@ fn parse_u32(s: &str) -> Option<u32> {
     }
     let mut v: u32 = 0;
     for &b in s.as_bytes() {
-        if !(b'0'..=b'9').contains(&b) {
+        if !b.is_ascii_digit() {
             return None;
         }
         v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
@@ -217,7 +215,7 @@ fn parse_u64(s: &str) -> Option<u64> {
     }
     let mut v: u64 = 0;
     for &b in s.as_bytes() {
-        if !(b'0'..=b'9').contains(&b) {
+        if !b.is_ascii_digit() {
             return None;
         }
         v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;

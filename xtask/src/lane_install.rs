@@ -192,9 +192,18 @@ pub(crate) fn smoke_urepo(root: &Path) -> bool {
     if !crate::build::iso(root) {
         return false;
     }
+    if !crate::build::build_user(root) {
+        eprintln!("xtask: smoke-urepo: cannot build user-hello");
+        return false;
+    }
     let iso_dir = root.join("target/iso-root");
     let disk = iso_dir.join("disk.img");
     let target = iso_dir.join("target.img");
+
+    let disks: [&Path; 2] = [&disk, &target];
+    let ahci_disks: [&Path; 0] = [];
+
+    // Case 1: wrong ABI version -> loud refusal.
     if let Err(e) = crate::disk::write_disk_image(&disk) {
         eprintln!("xtask: cannot create {}: {e}", disk.display());
         return false;
@@ -208,25 +217,35 @@ pub(crate) fn smoke_urepo(root: &Path) -> bool {
         eprintln!("xtask: cannot stage UREPO.URL: {e}");
         return false;
     }
-
-    let disks: [&Path; 2] = [&disk, &target];
-    let ahci_disks: [&Path; 0] = [];
-
-    // Case 1: wrong ABI version -> loud refusal.
+    let iso_dir_canon = match iso_dir.canonicalize() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("xtask: cannot resolve target/iso-root: {e}");
+            return false;
+        }
+    };
+    let Some(invocation) = crate::qemu::qemu_invocation(
+        root,
+        &iso_dir_canon,
+        &vm_container(root, "smoke-urepo-badver"),
+        &disks,
+        &ahci_disks,
+    ) else {
+        return false;
+    };
+    // qemu_invocation writes the normal payload-http.txt mock; overwrite it
+    // with the UREPO payload for this lane (same URL the kernel fetches).
     if let Err(e) = crate::mocks::write_urepo_payload_mock(root, &iso_dir, 2) {
         eprintln!("xtask: cannot write urepo mock: {e}");
         return false;
     }
-    if !boot_assert(
+    if !drive_vm(
         root,
         "smoke-urepo-badver",
         &["UREPO_REFUSED"],
-        &[],
-        &[],
         INSTALL_TIMEOUT,
-        &disks,
-        &ahci_disks,
         false,
+        invocation,
     ) {
         return false;
     }
@@ -246,20 +265,26 @@ pub(crate) fn smoke_urepo(root: &Path) -> bool {
         eprintln!("xtask: cannot stage UREPO.URL: {e}");
         return false;
     }
+    let Some(invocation) = crate::qemu::qemu_invocation(
+        root,
+        &iso_dir_canon,
+        &vm_container(root, "smoke-urepo-ok"),
+        &disks,
+        &ahci_disks,
+    ) else {
+        return false;
+    };
     if let Err(e) = crate::mocks::write_urepo_payload_mock(root, &iso_dir, 1) {
         eprintln!("xtask: cannot write urepo mock: {e}");
         return false;
     }
-    if !boot_assert(
+    if !drive_vm(
         root,
         "smoke-urepo-ok",
         &["UREPO_OK"],
-        &[],
-        &[],
         INSTALL_TIMEOUT,
-        &disks,
-        &ahci_disks,
         false,
+        invocation,
     ) {
         return false;
     }

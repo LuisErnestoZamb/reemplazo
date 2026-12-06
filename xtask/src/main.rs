@@ -107,7 +107,7 @@ const TOOLS_IMAGE: &str = "reemplazo-tools";
 
 /// The user-facing subcommand list; the usage line and the dispatch `match`
 /// below must agree (pinned by `usage_lists_every_dispatch_word`).
-const USAGE: &str = "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|tabshell|wmtest|stdhello-test|provisionlog|readlog|logtest>";
+const USAGE: &str = "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-urepo|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|tabshell|wmtest|stdhello-test|provisionlog|readlog|logtest>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -135,6 +135,7 @@ fn main() {
         "iso" => iso(&root),
         "smoke" => lane_smoke::smoke(&root),
         "smoke-install" => lane_install::smoke_install(&root),
+        "smoke-urepo" => lane_install::smoke_urepo(&root),
         "smoke-ssh" => lane_ssh::smoke_ssh(&root),
         "smoke-git-real" => git_real::smoke_git_real(&root),
         "smoke-netinstall-real" => lane_install::smoke_netinstall_real(&root),
@@ -197,6 +198,7 @@ mod tests {
             "smoke-git-real",
             "smoke-production",
             "smoke-install",
+            "smoke-urepo",
             "smoke-ssh",
             "smoke-netinstall-real",
             "run",
