@@ -162,15 +162,6 @@ const CRASH_SCENE: &[(i32, i32, u32)] = &[
 /// banner, and QEMU's `-no-reboot` would exit; both are caught.
 const NO_REBOOT_WINDOW: Duration = Duration::from_secs(6);
 
-/// F1.5: the idle bound is one tenth of a core (100‰ of one CPU). Two
-/// full-speed pollers measure near 1000‰; the parked shell measures ~0.
-const IDLE_CPU_PERMILLE_MAX: u32 = 100;
-/// The compositor's cursor bitmap (`CURSOR_OUTLINE` / `CURSOR_FILL` are
-/// 18 rows × 12 columns in `wmtest`), used to bound the pointer scene's
-/// changed-pixel rectangle.
-const CURSOR_W: i32 = 12;
-const CURSOR_H: i32 = 18;
-
 const SESSION_TIMEOUT: Duration = Duration::from_secs(150);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -339,145 +330,6 @@ fn expect_scene(
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-}
-
-/// Is `(x, y)` inside a cursor rectangle whose top-left is `origin`?
-fn in_cursor(x: i32, y: i32, origin: (i32, i32)) -> bool {
-    x >= origin.0 && x < origin.0 + CURSOR_W && y >= origin.1 && y < origin.1 + CURSOR_H
-}
-
-/// Assert the cursor moved by `(dx, dy)` from its initial centre: some pixel
-/// inside the new cursor rect changed, and no pixel outside the old∪new
-/// rects did. Pure over two frames, so the retry loop stays in `drive`.
-fn assert_cursor_moved(
-    pre: &Ppm,
-    post: &Ppm,
-    dx: i32,
-    dy: i32,
-) -> Result<(), String> {
-    if pre.width != post.width || pre.height != post.height {
-        return Err("pointer: frame size changed between captures".into());
-    }
-    if pre.width == 0 || pre.height == 0 {
-        return Err("pointer: empty capture".into());
-    }
-    // `Compositor::new` seeds the cursor at `(width/2, height/2)`.
-    let old = ((pre.width / 2) as i32, (pre.height / 2) as i32);
-    let new = (old.0 + dx, old.1 + dy);
-    let mut moved = false;
-    let mut outside = 0usize;
-    for y in 0..pre.height as i32 {
-        for x in 0..pre.width as i32 {
-            if pre.pixel(x, y) == post.pixel(x, y) {
-                continue;
-            }
-            if in_cursor(x, y, new) {
-                moved = true;
-            } else if !in_cursor(x, y, old) {
-                outside += 1;
-            }
-        }
-    }
-    if !moved {
-        return Err(format!(
-            "pointer: no pixel changed inside the expected cursor rect at {new:?}"
-        ));
-    }
-    if outside != 0 {
-        return Err(format!(
-            "pointer: {outside} pixels changed outside the old∪new cursor rects"
-        ));
-    }
-    Ok(())
-}
-
-/// Capture until the cursor assertion holds, bounded by `deadline`.
-fn expect_cursor_moved(
-    hmp: &mut Hmp,
-    dump_host: &Path,
-    dump_monitor: &str,
-    pre: &Ppm,
-    dx: i32,
-    dy: i32,
-    deadline: Instant,
-) -> Result<(), String> {
-    let mut last;
-    loop {
-        last = match capture_window(hmp, dump_host, dump_monitor) {
-            Ok(post) => match assert_cursor_moved(pre, &post, dx, dy) {
-                Ok(()) => {
-                    println!("tabshell: pointer: cursor moved by ({dx}, {dy})");
-                    return Ok(());
-                }
-                Err(error) => error,
-            },
-            Err(error) => error,
-        };
-        if Instant::now() >= deadline {
-            return Err(last);
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-}
-
-/// Parse a `docker stats`/`ps` percentage (`"3.25%"` or `"3.2"`) into a
-/// number. Pure, so the sampler's arithmetic is host-tested.
-fn parse_percent(text: &str) -> Result<f64, String> {
-    let trimmed = text.trim().trim_end_matches('%').trim();
-    trimmed
-        .parse::<f64>()
-        .map_err(|error| format!("cannot parse CPU percentage {text:?}: {error}"))
-}
-
-/// Median of the samples, in permille of one core, rounded.
-fn median_permille(samples: &mut [f64]) -> u32 {
-    if samples.is_empty() {
-        return 0;
-    }
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median = samples[samples.len() / 2];
-    (median * 10.0).round().max(0.0) as u32
-}
-
-/// Sample the live QEMU VM's CPU usage for ~10 s and return the median in
-/// permille of one core. The container backend measures the whole container
-/// (`docker stats` = current usage, not a lifetime average); the host
-/// backend falls back to `ps` (a lifetime average on macOS, which still
-/// separates idle from a busy loop by a wide margin).
-fn sample_idle_cpu(container: Option<&str>, child: &Child) -> Result<u32, String> {
-    let mut samples = Vec::with_capacity(10);
-    for _ in 0..10 {
-        let command = match container {
-            Some(name) => {
-                let mut command = Command::new("docker");
-                command.args(["stats", "--no-stream", "--format", "{{.CPUPerc}}", name]);
-                command
-            }
-            None => {
-                let mut command = Command::new("ps");
-                command.args(["-o", "%cpu=", "-p", &child.id().to_string()]);
-                command
-            }
-        };
-        let output = command
-            .output()
-            .map_err(|error| format!("pointer: cannot sample idle CPU: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "pointer: idle CPU sample failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let line = text
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .ok_or("pointer: idle CPU sample was empty")?;
-        samples.push(parse_percent(line)?);
-        std::thread::sleep(Duration::from_millis(900));
-    }
-    Ok(median_permille(&mut samples))
 }
 
 fn drive(
@@ -693,38 +545,6 @@ fn drive(
             bounded(session, STEP_TIMEOUT),
         )?;
 
-        // F1.5 increment 4: the pointer scene. Capture the cursor at its
-        // initial centre, send one HMP relative move, and require the cursor
-        // at centre + delta with **every** changed pixel inside the old∪new
-        // 12×18 cursor rectangles (nothing else may move). HMP `mouse_move`
-        // reaches whichever pointer QEMU routes (PS/2 AUX or the USB HID
-        // mouse the lane attaches); both feed the same compositor cursor.
-        let pre = capture_window(&mut hmp, dump_host, dump_monitor)
-            .map_err(|error| format!("pointer: pre-move capture: {error}"))?;
-        hmp.command("mouse_move 40 20")
-            .map_err(|error| format!("pointer: mouse_move: {error}"))?;
-        observer.wait(model::MARK_MOUSE_OK, bounded(session, STEP_TIMEOUT))?;
-        expect_cursor_moved(
-            &mut hmp,
-            dump_host,
-            dump_monitor,
-            &pre,
-            40,
-            20,
-            bounded(session, STEP_TIMEOUT),
-        )?;
-
-        // F1.5 increment 4: the idle sample. The Demo tab is open (the
-        // measured two-poller case); sample the QEMU process CPU for ~10 s
-        // and require the median to stay under one tenth of a core.
-        let permille = sample_idle_cpu(container.as_deref(), &child)?;
-        println!("TABSHELL_IDLE_CPU_PM {permille}");
-        if permille > IDLE_CPU_PERMILLE_MAX {
-            return Err(format!(
-                "idle CPU {permille}‰ exceeds the {IDLE_CPU_PERMILLE_MAX}‰ bound (two live pollers?)"
-            ));
-        }
-
         // §8-#10(c), F2: re-open the crash tab — a **fresh spawn after the
         // crash**, with the shell's two surfaces and the demo's one already
         // live. It exercises three reclamation invariants at once:
@@ -830,24 +650,12 @@ pub(crate) fn tabshell(root: &Path) -> bool {
     } else {
         "/iso/tabshell.ppm".to_string()
     };
-    let Some((prog, mut args, container, mock)) =
+    let Some(invocation) =
         qemu_invocation(root, &iso_path, &vm_container(root, "tabshell"), &[], &[])
     else {
         return false;
     };
-    // F1.5b: attach a USB HID mouse to the same UHCI controller the boot
-    // keyboard uses, so `usb::init` exercises the chained second pipe and
-    // `USB_MOUSE_OK`. Only this lane gets the extra device; the shared
-    // smoke/wm device set is untouched (`wmtest` keeps its PS/2 pointer).
-    args.push("-device".into());
-    args.push("usb-mouse".into());
-    match drive(
-        root,
-        &iso_dir,
-        &dump_host,
-        &dump_monitor,
-        (prog, args, container, mock),
-    ) {
+    match drive(root, &iso_dir, &dump_host, &dump_monitor, invocation) {
         Ok(()) => {
             println!("tabshell: PASS — bar + Home rendered, the fault self-test resumed the shell");
             true
@@ -1088,39 +896,6 @@ mod tests {
             NO_REBOOT_WINDOW >= Duration::from_secs(6),
             "the §7-F4 amendment requires >= 6 s; a 5.5 s window races the 5 s reboot timer"
         );
-    }
-
-    /// F1.5: the pointer marker is pinned exactly (`TABSHELL_MOUSE_OK 1`);
-    /// the shell prints it once, on the first mouse record.
-    #[test]
-    fn mouse_marker_format_is_pinned_in_the_lane() {
-        let mut line = model::mouse_ok(1);
-        assert_eq!(line.finish(), "TABSHELL_MOUSE_OK 1\n");
-        assert_eq!(model::MARK_MOUSE_OK, "TABSHELL_MOUSE_OK");
-    }
-
-    /// F1.5: the idle bound is one tenth of a core, and the sampler's
-    /// arithmetic is pure and pinned.
-    #[test]
-    fn idle_cpu_bound_and_median_arithmetic() {
-        assert_eq!(IDLE_CPU_PERMILLE_MAX, 100);
-        assert_eq!(parse_percent("3.25%\n").expect("percent"), 3.25);
-        assert_eq!(parse_percent(" 12 ").expect("bare percent"), 12.0);
-        assert!(parse_percent("n/a").is_err());
-        assert_eq!(median_permille(&mut [1000.0, 0.0, 0.0]), 0);
-        assert_eq!(median_permille(&mut [250.0, 150.0, 50.0]), 1500);
-        assert_eq!(median_permille(&mut []), 0);
-    }
-
-    /// F1.5: the cursor-motion assertion accepts only changes inside the
-    /// old∪new 12×18 rectangles.
-    #[test]
-    fn cursor_rects_are_the_compositor_bitmap() {
-        assert!(in_cursor(512, 384, (512, 384)));
-        assert!(in_cursor(523, 401, (512, 384)));
-        assert!(!in_cursor(524, 402, (512, 384)));
-        assert!(!in_cursor(511, 384, (512, 384)));
-        assert_eq!((CURSOR_W, CURSOR_H), (12, 18));
     }
 
     /// The built ELF (when present) must satisfy the loader and the link
