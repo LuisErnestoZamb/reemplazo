@@ -18,6 +18,16 @@
 //!   the config but never fetched or parsed (`usbwire` carries their
 //!   length only) — the boot interface fixes the report at 8 bytes
 //!   (HID 1.11 §7.1).
+//! - **The Apple trackpad is a second, vendor-specific pipe (packet 47).**
+//!   Interface 1 of the `05ac:021a..021c` composite is Apple's geyser 3/4
+//!   raw-sensor protocol, not a HID boot mouse: 64-byte interrupt reports
+//!   decoded by `usbwire::geyser` into relative deltas. Its claim, the
+//!   GET/SET 0x0300 init and its polls all run on the **pointer pipe's own
+//!   arena and QH** — never the keyboard's — and the init runs before any
+//!   interrupt TD exists on it (the first hardware run's wedge: a control
+//!   transfer through the keyboard's arena left the keyboard enumerated but
+//!   silent). One HID pipe per UHCI port: both ports occupied ⇒ the
+//!   keyboard wins and the trackpad is skipped with one line.
 //! - **Decoded key events feed `keyboard.rs`'s existing set-1
 //!   decoder**: this driver translates HID reports into set-1
 //!   make/break bytes (`usbwire::Translator`) and hands them to the
@@ -89,6 +99,10 @@
 //!   remote observation once sky2/sshd land; validate by Option/C DVD
 //!   boot (AGENTS.md). Nothing here has run on the real ICH7 UHCI yet
 //!   — hardware-gated.
+//! - **The trackpad** has no QEMU model: `USB_TRACKPAD_OK` can never appear
+//!   in a lane (no `05ac:021b`), so the lanes prove only that the new code
+//!   is inert there. The parser is host-tested in `usbwire`; the proof that
+//!   the pointer moves is the operator's hardware gate (packet 47 §3).
 //!
 //! # Register-level sources (nothing here is remembered)
 //!
@@ -649,6 +663,9 @@ struct UsbKbd {
     pending: [u8; PENDING_LEN],
     pending_pos: usize,
     pending_len: usize,
+    /// The geyser 3/4 raw-sensor decoder (packet 47). Only the trackpad role
+    /// reads it; every other pipe carries an unused, zeroed state.
+    geyser: usbwire::geyser::Geyser,
     /// Runtime failure latch: one message, then USB input stops.
     dead: bool,
 }
@@ -730,6 +747,7 @@ fn new_pipe(
         pending: [0; PENDING_LEN],
         pending_pos: 0,
         pending_len: 0,
+        geyser: usbwire::geyser::Geyser::new(),
         dead: false,
     }
 }
@@ -1733,11 +1751,7 @@ impl UsbKbd {
         // ARENA_SETUP and `data.len() <= DATA_BUF_LEN` at ARENA_DATA.
         unsafe {
             core::ptr::copy_nonoverlapping(pkt.as_ptr(), self.arena.add(ARENA_SETUP), 8);
-            core::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                self.arena.add(ARENA_DATA),
-                data.len(),
-            );
+            core::ptr::copy_nonoverlapping(data.as_ptr(), self.arena.add(ARENA_DATA), data.len());
         }
         let mut specs = [TdSpec {
             addr: self.addr,
@@ -1781,9 +1795,8 @@ impl UsbKbd {
                     // A SETUP/data stall is the device refusing the request:
                     // retrying the same bytes cannot succeed.
                     // SAFETY: our TD ring, post-unlink, read-only scan.
-                    let stalled = (0..=n).any(|i| {
-                        unsafe { read_volatile(self.td_ptr(i)) }.status & TD_STALL != 0
-                    });
+                    let stalled = (0..=n)
+                        .any(|i| unsafe { read_volatile(self.td_ptr(i)) }.status & TD_STALL != 0);
                     if stalled {
                         return Err("control write stalled");
                     }
@@ -1876,8 +1889,7 @@ impl UsbKbd {
             Role::Pointer => {
                 // A boot mouse report is 3 (buttons, X, Y) with an optional
                 // wheel byte.
-                let valid = (usbwire::BOOT_MOUSE_REPORT_LEN
-                    ..=usbwire::BOOT_MOUSE_REPORT_LEN + 1)
+                let valid = (usbwire::BOOT_MOUSE_REPORT_LEN..=usbwire::BOOT_MOUSE_REPORT_LEN + 1)
                     .contains(&got);
                 if !valid {
                     return Err("interrupt transfer was not a boot report");
@@ -2093,8 +2105,8 @@ impl UsbKbd {
             Report::Keyboard(raw) => self.enqueue(&raw),
             Report::Pointer(raw) => {
                 let len = self.last_report_len.min(raw.len());
-                let report = parse_boot_mouse(&raw[..len])
-                    .map_err(|_| "malformed boot mouse report")?;
+                let report =
+                    parse_boot_mouse(&raw[..len]).map_err(|_| "malformed boot mouse report")?;
                 self.inject_pointer(MouseEvent {
                     dx: i16::from(report.dx),
                     dy: i16::from(report.dy),
@@ -2104,8 +2116,25 @@ impl UsbKbd {
                     overflow: false,
                 })
             }
-            // The geyser decode is wired by the next increment.
-            Report::Trackpad(_raw) => Ok(()),
+            // The geyser trackpad: the parser turns the raw sensor frame into
+            // relative deltas and feeds the same shared queue. No runtime
+            // clamp — the parser's own bounds are the bound.
+            Report::Trackpad(raw) => match self.geyser.report(&raw) {
+                Ok(Some(event)) => self.inject_pointer(MouseEvent {
+                    dx: event.dx,
+                    dy: event.dy,
+                    buttons: if event.left {
+                        MouseButtons::from_bits(MouseButtons::LEFT)
+                    } else {
+                        MouseButtons::empty()
+                    },
+                    overflow: false,
+                }),
+                // A base update, a still finger, or no button change: the
+                // report was consumed, nothing to inject.
+                Ok(None) => Ok(()),
+                Err(_) => Err("malformed geyser report"),
+            },
         }
     }
 
