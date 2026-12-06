@@ -461,3 +461,62 @@ image, capacity = singleton per role + 2 app tabs**. Its load-bearing
 correction: **crash isolation did NOT land with F1-0** — a user fault still
 reboots (`idle_resume` → `power::reboot()`); the packet makes the
 fault-resume fix its increment 1.
+
+---
+
+## D-49 — FIRST REAL-HARDWARE BOOT: the tab shell runs on the MacBook2,1 (operator, 2026-12-05)
+
+**Result.** The operator booted Reemplazo on the actual MacBook2,1 (Debian's
+GRUB chainloading the four staged artifacts from `/boot/reemplazo/` — no USB,
+no installer; Debian remains the default boot, D-9 intact). **The ring-3 tab
+shell with its graphical interface runs on real silicon:**
+
+- The **tab bar** (Inicio/Demo tabs) and the **Demo app window** render on
+  the real GMA950 at 1280×800 — the compositor + damage tracking on real
+  silicon, not QEMU's emulated display.
+- **The real i8042 keyboard works**: keys route through the shell's IPC
+  forwarding to the focused app (`TABSHELL_KEY_ROUTED` visible in the boot
+  ring); the Demo tab's echo showed typed characters (`eco: h`).
+- **The fault-resume fix works on hardware**: the operator triggered the
+  crash test (`page_fault … killing task` in the boot ring) and the shell
+  **resumed** (`TABSHELL_FAULT_RESUME_OK`) — the machine did not reboot.
+- The real **hwtest** saw hardware QEMU lacks (bluetooth present/disabled).
+
+**Measured findings (the operator's first real-hardware report):**
+1. **The fan spins up after minutes** — the D-38 idle/HLT policy is ratified
+   but not fully implemented across all paths; the busy-poll at 100 Hz PIT
+   is now a MEASURED problem, not a theoretical one. Priority #1 of the D-44
+   polish queue.
+2. **The mouse does not move** — the tabshell mode does not initialize the
+   i8042 AUX controller (only the `wm` mode does); the pointer renders but
+   is inert. Small fix, queued with the F1.5 polish.
+
+**The evidence is the operator's photograph** (held out-of-tree, never in
+the repository — same boundary as D-35). The boot path was Debian's GRUB
+chainloading the four staged artifacts; the connection details for the
+target host are out-of-tree secrets under the D-35-class boundary.
+
+---
+
+## D-50 — the batched delta re-review + the hardware-automation slice (operator, 2026-12-06)
+
+**Decision.** Two accelerations, ratified after the measured cadence review:
+
+1. **Test-only delta re-reviews are BATCHED**: a delta that touches ONLY
+   tests/pins/projections (no product behavior change) no longer gets a
+   dedicated re-review cycle — it is folded into the NEXT feature's review,
+   which re-verifies the pins as part of its own pass. Rationale: the pins
+   only strengthen proofs; the batching risk (a broken pin briefly
+   unverified) is bounded by the next review. Product-behavior deltas
+   (kernel/scheduler/unsafe) KEEP their dedicated fresh sign-off (the F1
+   HIGH class).
+2. **The hardware-automation slice** (the operator's request: less manual
+   intervention per validation): (a) **network bring-up in tabshell mode**
+   (sky2+DHCP at boot — which is also the FIRST real-silicon test of the
+   sky2 driver); (b) a **framebuffer screenshot over the network** (the
+   kernel dumps the 4 MB framebuffer as PPM via netlog/sshd to the host —
+   the operator reads the desktop state remotely); (c) a **`reboot`
+   command via sshd** (the OS had no self-reboot — a genuine missing
+   feature). The operator's intervention per validation session drops to:
+   boot → touch the trackpad → report (the trackpad verification stays
+   human by explicit operator request).
