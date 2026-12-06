@@ -305,6 +305,29 @@ impl Observer {
         }
     }
 
+    /// Wait until **every** marker in `markers` has been seen, in whatever
+    /// order the guest emits them. Each pass consumes up to the next unseen
+    /// marker, so no marker is dropped by a wait that passed it (D-54: the
+    /// lease, the shell's resume and the boot-time timer marker race).
+    fn wait_all(&mut self, markers: &[&str], deadline: Instant) -> Result<(), String> {
+        let mut seen = vec![false; markers.len()];
+        let mut remaining = markers.len();
+        while remaining > 0 {
+            let mut wanted = Vec::new();
+            let mut original = Vec::new();
+            for (index, marker) in markers.iter().enumerate() {
+                if !seen[index] {
+                    wanted.push(*marker);
+                    original.push(index);
+                }
+            }
+            let found = self.wait_any(&wanted, deadline)?;
+            seen[original[found]] = true;
+            remaining -= 1;
+        }
+        Ok(())
+    }
+
     /// Wait for the D-53 periodic report (`idle: …% net: …`) in stream order.
     /// Lines before it are consumed; later lines stay queued.
     fn wait_idle_report(&mut self, deadline: Instant) -> Result<IdleReport, String> {
@@ -858,20 +881,15 @@ fn drive(
         // original order predated the module actually being in the ISO).
         // D-54: the timer-path pump. IRQ0 carries the bounded network slice, so
         // the parked shell keeps pumping at the tick rate; the kernel prints
-        // this marker once the IRQ0 path has taken its 200th step (~2 s). It
-        // races the shell's own resume marker, so the wait accepts either order
-        // and then consumes the other.
+        // this marker once the IRQ0 path has taken its 200th step (~2 s). The
+        // shell's resume marker, the lease and the timer marker race each other
+        // (the lease is emitted by whichever pump path gets the OFFER first), so
+        // all three are asserted order-independently.
         let timer_pump = "TABSHELL_TIMER_PUMP_OK";
-        let first = observer.wait_any(
-            &[model::MARK_FAULT_RESUME, timer_pump],
+        observer.wait_all(
+            &[model::MARK_FAULT_RESUME, "TABSHELL_DHCP_OK", timer_pump],
             bounded(session, STEP_TIMEOUT),
         )?;
-        if first == 1 {
-            observer.wait(model::MARK_FAULT_RESUME, bounded(session, STEP_TIMEOUT))?;
-        } else {
-            observer.wait(timer_pump, bounded(session, STEP_TIMEOUT))?;
-        }
-        observer.wait("TABSHELL_DHCP_OK", bounded(session, STEP_TIMEOUT))?;
         // D-53: the periodic boot-ring report. The lazy DHCP lease has just
         // been proven, so the wire carried frames both ways: `tx` and `rx` must
         // be non-zero (zero would mean the counters never ran or the OFFER/ACK
@@ -1317,26 +1335,35 @@ pub(crate) fn tabshell(root: &Path) -> bool {
 mod tests {
     use super::*;
 
-    /// `Observer::wait` scans its pending queue from the front and drops what
-    /// it passes, so the waits must follow the serial order. The shell's
-    /// self-test prints `TABSHELL_FAULT_RESUME_OK` before its loop starts, and
-    /// the lazy lease is produced by the loop's own `sys_yield`s — so the
-    /// resume wait must come first. Reversing them (packet 46's original
-    /// order, written before the `sshd` module was actually inside the ISO)
-    /// drops the resume line while scanning to the lease and the next wait
-    /// times out.
+    /// D-54 replaced the order-sensitive resume→lease pair with one
+    /// order-independent `wait_all` (the lease is now emitted by whichever pump
+    /// path sees the OFFER first, and the timer marker races both). `Observer`
+    /// scans its pending queue from the front and drops what it passes, so the
+    /// pairing used to be a real hazard (packet 46's original order dropped the
+    /// resume line while scanning to the lease). This pin keeps the rule the
+    /// old test protected — no marker may be swallowed — by requiring the
+    /// three-way wait and no leftover order-sensitive pair.
     #[test]
-    fn the_resume_wait_precedes_the_dhcp_wait() {
+    fn the_boot_markers_are_waited_order_independently() {
         let source = include_str!("lane_tabshell.rs");
-        let resume = source
-            .find("observer.wait(model::MARK_FAULT_RESUME, bounded(session, STEP_TIMEOUT))?;")
-            .expect("the resume wait");
-        let dhcp = source
-            .find("observer.wait(\"TABSHELL_DHCP_OK\", bounded(session, STEP_TIMEOUT))?;")
-            .expect("the lease wait");
+        let all = source
+            .find("observer.wait_all(")
+            .expect("the order-independent marker wait");
+        let window = &source[all..];
+        for marker in [
+            "model::MARK_FAULT_RESUME",
+            "\"TABSHELL_DHCP_OK\"",
+            "timer_pump",
+        ] {
+            assert!(
+                window[..window.find(")?;").unwrap_or(window.len())].contains(marker),
+                "the combined wait must include {marker}"
+            );
+        }
         assert!(
-            resume < dhcp,
-            "the order-sensitive observer must wait for the resume marker first"
+            !source
+                .contains("observer.wait(\"TABSHELL_DHCP_OK\", bounded(session, STEP_TIMEOUT))?;"),
+            "the order-sensitive lease wait would drop the timer marker"
         );
     }
 
@@ -1746,6 +1773,49 @@ mod tests {
             &[(700, 640, 0x0000_FF00), (3, model::BAR_Y - 1, 0x00FF_FFFF)],
         );
         assert_no_trail(&clean, &band_only).expect("the band is not the pointer's scene");
+    }
+
+    /// D-54: a boot-time timer marker, the shell's resume marker and the lease
+    /// arrive in the order the emulator decides. `wait_all` must see all three
+    /// without dropping the ones a later wait passed over.
+    #[test]
+    fn wait_all_accepts_every_marker_order() {
+        for order in [
+            [
+                model::MARK_FAULT_RESUME,
+                "TABSHELL_DHCP_OK",
+                "TABSHELL_TIMER_PUMP_OK",
+            ],
+            [
+                "TABSHELL_TIMER_PUMP_OK",
+                "TABSHELL_DHCP_OK",
+                model::MARK_FAULT_RESUME,
+            ],
+            [
+                "TABSHELL_DHCP_OK",
+                model::MARK_FAULT_RESUME,
+                "TABSHELL_TIMER_PUMP_OK",
+            ],
+        ] {
+            let (tx, rx) = mpsc::channel();
+            for line in order {
+                tx.send(line.to_string()).unwrap();
+            }
+            drop(tx);
+            let mut observer = Observer::new(rx);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            observer
+                .wait_all(
+                    &[
+                        model::MARK_FAULT_RESUME,
+                        "TABSHELL_DHCP_OK",
+                        "TABSHELL_TIMER_PUMP_OK",
+                    ],
+                    deadline,
+                )
+                .expect("every marker must be seen in any order");
+            assert!(observer.pending.is_empty());
+        }
     }
 
     /// The built ELF (when present) must satisfy the loader and the link
