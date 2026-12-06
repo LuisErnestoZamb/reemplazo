@@ -772,14 +772,20 @@ mod appletouch_pins {
         }
     }
 
-    /// The finder requires protocol 0 and **exactly** the 64-byte report — the
-    /// boot-mouse bound (1..=64) must not be reused for the trackpad.
+    /// The finder requires the `atp_table` protocol (2) and **exactly** the
+    /// 64-byte report — the boot-mouse bound (1..=64) must not be reused for
+    /// the trackpad, and the protocol-0 face must not be accepted (critic F1:
+    /// `ATP_DEVICE` matches `bInterfaceProtocol = 0x02`, `appletouch.c:96-105`).
     #[test]
-    fn the_finder_requires_protocol_0_and_the_exact_64_byte_endpoint() {
+    fn the_finder_requires_the_atp_protocol_and_the_exact_64_byte_endpoint() {
         let lib = code("usbwire/src/lib.rs");
         assert!(
-            lib.contains("self.protocol == 0 && self.number == number"),
-            "the geyser interface is protocol 0, selected by interface number"
+            lib.contains("self.protocol == 2 && self.number == number"),
+            "the geyser interface is protocol 2 (the face atp_table claims), selected by number"
+        );
+        assert!(
+            !lib.contains("self.protocol == 0 && self.number == number"),
+            "a protocol-0 interface is not the trackpad (the D-51 failure mode)"
         );
         let finish = block_after(&lib, "fn finish_geyser(", "usbwire");
         assert!(

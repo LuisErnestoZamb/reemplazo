@@ -19,8 +19,9 @@
 //!   length only) — the boot interface fixes the report at 8 bytes
 //!   (HID 1.11 §7.1).
 //! - **The Apple trackpad is a second, vendor-specific pipe (packet 47).**
-//!   Interface 1 of the `05ac:021a..021c` composite is Apple's geyser 3/4
-//!   raw-sensor protocol, not a HID boot mouse: 64-byte interrupt reports
+//!   Interface 1 of the `05ac:021a..021c` composite (class 3 / protocol 2,
+//!   the face `atp_table` claims) is Apple's geyser 3/4 raw-sensor protocol,
+//!   not a HID boot mouse: 64-byte interrupt reports
 //!   decoded by `usbwire::geyser` into relative deltas. Its claim, the
 //!   GET/SET 0x0300 init and its polls all run on the **pointer pipe's own
 //!   arena and QH** — never the keyboard's — and the init runs before any
@@ -166,12 +167,6 @@ use usbwire::{
 };
 
 // --- The Apple trackpad composite (packet 47) ------------------------------
-/// Apple's USB vendor ID.
-const APPLE_VID: u16 = 0x05AC;
-/// `05ac:021a..021c` — Linux's `atp_table` geyser 3/4 product IDs
-/// (`appletouch.c:132-134`); `021b` is this machine's ISO variant.
-const GEYSER_PID_FIRST: u16 = 0x021A;
-const GEYSER_PID_LAST: u16 = 0x021C;
 /// The trackpad's interface of the composite: If 0 is the boot keyboard and
 /// If 2 the consumer/eject HID. Hard-pinned like Linux's `atp_table` — the
 /// claim is one machine's built-in device, never a heuristic.
@@ -1047,14 +1042,6 @@ fn bring_up(dev: &Device) -> Result<Found, &'static str> {
     Ok(found)
 }
 
-/// Is this device the Apple keyboard/trackpad composite whose interface 1 is
-/// a geyser 3/4 trackpad? Hard-pinned by VID/PID, like Linux's `atp_table`
-/// (`appletouch.c:127-139`): the claim is one machine's built-in device, not
-/// a heuristic on class/protocol.
-fn is_geyser_composite(vid: u16, pid: u16) -> bool {
-    vid == APPLE_VID && (GEYSER_PID_FIRST..=GEYSER_PID_LAST).contains(&pid)
-}
-
 /// Claim interface 1 of the composite on the other free HID pipe and run the
 /// geyser init there (packet 47 §2 increment 2/3).
 ///
@@ -1203,7 +1190,10 @@ fn classify(kbd: &mut UsbKbd, address: u8) -> Result<Classified, EnumErr> {
             // descriptor only — no control transfer to that interface here
             // (the §1 wedge finding); `bring_up` claims it on the free pipe,
             // through that pipe's own arena.
-            let trackpad = if is_geyser_composite(dd.vendor_id, dd.product_id) {
+            // VID/PID is the device half of Linux's `atp_table`
+            // (`appletouch.c:132-134`); the interface half is the finder's
+            // class 3 / protocol 2 / exact-64-byte contract.
+            let trackpad = if usbwire::is_geyser_product(dd.vendor_id, dd.product_id) {
                 match usbwire::find_geyser_trackpad(&cfg[..total], GEYSER_INTERFACE) {
                     Ok(trackpad) => {
                         serial_println!(
@@ -1370,8 +1360,10 @@ fn detect_pointers(cfg: &[u8], vid: u16, pid: u16) {
     // interface of the composite keyboard+trackpad device shares the
     // keyboard's TD arena and can wedge its interrupt pipe — the
     // first hardware run left the keyboard enumerated but silent.
-    // Detection stays honest: protocol 2 = mouse, 1 = keyboard, 0 =
-    // vendor-specific (Apple trackpads report here).
+    // Detection stays honest: protocol 1 = keyboard, protocol 2 = mouse
+    // *or the Apple geyser trackpad* (`atp_table` matches class 3 +
+    // protocol 0x02, `appletouch.c:96-105`, so this walk surfaces If 1 as
+    // a "pointer" — the geyser claim is the strict one), 0 = none.
     let mut pointers = 0usize;
     for iface in &ifaces[..n] {
         let is_mouse = iface.protocol == 2;

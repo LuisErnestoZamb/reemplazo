@@ -97,7 +97,7 @@ pub enum Error {
     /// protocol 2) — the F1.5b pointer path's "try the next port".
     NotBootMouse,
     /// No interface is the requested Apple geyser 3/4 trackpad interface
-    /// (class 3, protocol 0, that `bInterfaceNumber`) — packet 47's
+    /// (class 3, **protocol 2**, that `bInterfaceNumber`) — packet 47's
     /// composite claim. The walk never falls back to another interface.
     NotGeyserTrackpad,
     /// The boot-keyboard interface has no interrupt-IN endpoint (zero
@@ -257,11 +257,32 @@ pub struct BootMouse {
     pub hid: HidDescriptor,
 }
 
+/// Apple's USB vendor ID.
+pub const APPLE_VENDOR_ID: u16 = 0x05AC;
+
+/// The `05ac:021a..021c` geyser 3/4 keyboard/trackpad composites
+/// (`appletouch.c:132-134` — ANSI/ISO/JIS; `021b` is the MacBook2,1's ISO
+/// variant). `0229/022a/022b` are the separate "Geyser 4 HF" products of
+/// later machines and are deliberately not admitted: the claim is one
+/// machine's built-in device, not a family heuristic.
+pub const GEYSER_PRODUCT_IDS: core::ops::RangeInclusive<u16> = 0x021A..=0x021C;
+
+/// Is this device the Apple composite whose interface 1 is a geyser 3/4
+/// trackpad? VID/PID only, exactly like the device half of Linux's
+/// `atp_table`; the interface half is [`find_geyser_trackpad`]'s class 3 /
+/// protocol 2 / exact-64-byte contract.
+pub fn is_geyser_product(vendor_id: u16, product_id: u16) -> bool {
+    vendor_id == APPLE_VENDOR_ID && GEYSER_PRODUCT_IDS.contains(&product_id)
+}
+
 /// The Apple geyser 3/4 trackpad interface of a composite device
-/// (`05ac:021a`..`021c`, packet 47). Not a boot mouse: class 3 with
-/// **protocol 0** (none/vendor-specific), a 64-byte interrupt-IN pipe, and
-/// Apple's raw sensor protocol on the wire — the caller must run the geyser
-/// init before polling it, and must not send SET_IDLE/SET_PROTOCOL.
+/// (`05ac:021a`..`021c`, packet 47). Class 3 with **protocol 2** — Linux's
+/// `atp_table` matches `USB_DEVICE_ID_MATCH_INT_CLASS | ..._INT_PROTOCOL`
+/// with `bInterfaceClass = 0x03, bInterfaceProtocol = 0x02`
+/// (`appletouch.c:96-105`), which is why `usbhid` never binds this interface.
+/// A 64-byte interrupt-IN pipe, and Apple's raw sensor protocol on the wire
+/// — the caller must run the geyser init before polling it, and must not
+/// send SET_IDLE/SET_PROTOCOL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GeyserTrackpad {
     /// bConfigurationValue for SET_CONFIGURATION (validated non-zero).
@@ -335,11 +356,12 @@ pub fn find_boot_mouse(buf: &[u8]) -> Result<BootMouse, Error> {
 }
 
 /// Find the **Apple geyser 3/4 trackpad** interface (packet 47): HID class 3,
-/// protocol 0 (none — Linux's `appletouch` binds it, and no HID report
-/// consumer exists for it), alternate setting 0, exactly the requested
-/// `bInterfaceNumber`, carrying a HID descriptor and an interrupt-IN endpoint
-/// with `wMaxPacketSize` **exactly 64** (`geyser4_info.datalen`; any other
-/// size is refused, never guessed).
+/// **protocol 2** (Apple's `atp_table` match — the interface `appletouch`
+/// claims; a protocol-0 interface is a different face and is refused),
+/// alternate setting 0, exactly the requested `bInterfaceNumber`, carrying a
+/// HID descriptor and an interrupt-IN endpoint with `wMaxPacketSize`
+/// **exactly 64** (`geyser4_info.datalen`; any other size is refused, never
+/// guessed).
 ///
 /// The interface number is a selector, not a hint: a configuration whose
 /// requested interface is absent or malformed returns
@@ -534,10 +556,12 @@ impl CurIface {
     /// A HID boot interface of the requested protocol on alternate setting 0
     /// (the boot interface has exactly one setting, HID 1.11 §7.1; protocol
     /// 1 = keyboard, 2 = mouse, §4.3). The geyser trackpad is HID class 3
-    /// with protocol 0 (none) and is selected by its `bInterfaceNumber`;
-    /// the subclass is deliberately unconstrained (Apple's vendor interface
-    /// declares no meaningful subclass, and Linux's `appletouch` never looks
-    /// at it).
+    /// with protocol 2 (Apple's `atp_table` match) and is selected by its
+    /// `bInterfaceNumber`; the subclass is deliberately unconstrained
+    /// (Apple's vendor interface declares no meaningful subclass, and
+    /// Linux's `appletouch` never looks at it). Protocol 2 alone does not
+    /// make an interface the trackpad — the interface number does, and the
+    /// caller only asks for interface 1 of the Apple composite.
     fn matches(&self, target: Target) -> bool {
         if self.alt_setting != 0 {
             return false;
@@ -547,7 +571,7 @@ impl CurIface {
                 self.class == 0x03 && self.subclass == 0x01 && self.protocol == protocol
             }
             Target::GeyserTrackpad(number) => {
-                self.class == 0x03 && self.protocol == 0 && self.number == number
+                self.class == 0x03 && self.protocol == 2 && self.number == number
             }
         }
     }
@@ -1349,10 +1373,11 @@ mod boot_mouse_tests {
 }
 
 /// The composite claim of packet 47: the MacBook2,1's `05ac:021b` exposes
-/// If 0 (boot keyboard), If 1 (Apple's geyser trackpad, protocol 0, 64-byte
-/// interrupt pipe) and If 2 (consumer HID, also protocol 0). The finder must
-/// select **exactly** the requested interface number, never fall back by
-/// class/protocol, and must refuse a 64-byte-test failure rather than guess.
+/// If 0 (boot keyboard), If 1 (Apple's geyser trackpad: class 3, **protocol
+/// 2**, 64-byte interrupt pipe — the face `atp_table` claims) and If 2
+/// (consumer HID, protocol 0). The finder must select **exactly** the
+/// requested interface number, never fall back by class/protocol, and must
+/// refuse a 64-byte-test failure rather than guess.
 #[cfg(test)]
 mod geyser_trackpad_tests {
     use super::*;
@@ -1371,7 +1396,8 @@ mod geyser_trackpad_tests {
         fn good() -> Self {
             Self {
                 present: true,
-                protocol: 0,
+                // The interface `atp_table` claims: class 3 / protocol 2.
+                protocol: 2,
                 max_packet: 64,
                 interval: 1,
                 declared_endpoints: 1,
@@ -1493,11 +1519,18 @@ mod geyser_trackpad_tests {
         assert_eq!(trackpad.endpoint.interval, 1);
         assert_eq!(trackpad.hid.report_descriptor_length, 33);
 
-        // If 0 is the boot keyboard, and the boot mouse walk finds nothing.
+        // If 0 is the boot keyboard.
         let kbd = find_boot_keyboard(&cfg).expect("the boot keyboard");
         assert_eq!(kbd.interface_number, 0);
         assert_eq!(kbd.endpoint.address, 0x81);
-        assert_eq!(find_boot_mouse(&cfg), Err(Error::NotBootMouse));
+        // With protocol 2, If 1 *also* looks like a HID boot mouse (class 3,
+        // subclass 1, protocol 2, 64-byte pipe) — the face F1.5b's
+        // `find_boot_mouse` would have claimed and then failed to parse.
+        // The kernel's keyboard-first order plus this finder's stricter
+        // contract (interface number, exactly 64 bytes) is what separates
+        // them; the geyser claim is never a boot-mouse claim.
+        let mouse_shaped = find_boot_mouse(&cfg).expect("If 1 is boot-mouse-shaped");
+        assert_eq!(mouse_shaped.interface_number, 1);
         // If 0 can never be selected as the trackpad: it is protocol 1.
         assert_eq!(find_geyser_trackpad(&cfg, 0), Err(Error::NotGeyserTrackpad));
     }
@@ -1505,7 +1538,7 @@ mod geyser_trackpad_tests {
     #[test]
     fn a_missing_interface_never_falls_back_to_another_protocol_0_interface() {
         // Without If 1 the request for interface 1 must fail: If 2 is also
-        // class 3 / protocol 0, and a fallback would claim the wrong pipe.
+        // class 3 (protocol 0), and a fallback would claim the wrong pipe.
         let mut trackpad = Trackpad::good();
         trackpad.present = false;
         let cfg = composite(&trackpad);
@@ -1513,11 +1546,24 @@ mod geyser_trackpad_tests {
     }
 
     #[test]
-    fn interface_1_must_declare_protocol_0() {
-        let mut trackpad = Trackpad::good();
-        trackpad.protocol = 1; // a second boot keyboard face — not the trackpad
-        let cfg = composite(&trackpad);
-        assert_eq!(find_geyser_trackpad(&cfg, 1), Err(Error::NotGeyserTrackpad));
+    fn interface_1_must_declare_the_atp_protocol_and_nothing_else_matches() {
+        // The 2026-12-06 critic's F1: Linux's `ATP_DEVICE` matches
+        // `bInterfaceProtocol = 0x02` (`appletouch.c:96-105`). A
+        // protocol-0 interface is a different face (a plain HID interface
+        // `usbhid` would own) and must be refused, never guessed.
+        for protocol in [0u8, 1, 3, 0xFF] {
+            let mut trackpad = Trackpad::good();
+            trackpad.protocol = protocol;
+            let cfg = composite(&trackpad);
+            assert_eq!(
+                find_geyser_trackpad(&cfg, 1),
+                Err(Error::NotGeyserTrackpad),
+                "interface 1 with protocol {protocol} is not the geyser trackpad"
+            );
+        }
+        // Protocol 2 with the wrong interface number is not the trackpad either.
+        let cfg = composite(&Trackpad::good());
+        assert_eq!(find_geyser_trackpad(&cfg, 0), Err(Error::NotGeyserTrackpad));
     }
 
     #[test]
@@ -1553,6 +1599,23 @@ mod geyser_trackpad_tests {
         trackpad.interval = 0; // USB 2.0 §9.6.6: bInterval 1..=255
         let cfg = composite(&trackpad);
         assert_eq!(find_geyser_trackpad(&cfg, 1), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn the_device_half_is_the_atp_table_row_for_this_machine() {
+        // The MacBook2,1's ISO composite.
+        assert!(is_geyser_product(0x05AC, 0x021B));
+        // The ANSI/JIS siblings of the same geyser 4 row.
+        assert!(is_geyser_product(0x05AC, 0x021A));
+        assert!(is_geyser_product(0x05AC, 0x021C));
+        // Not this family: the Geyser 4 HF products, other Apple devices,
+        // other vendors, and the QEMU keyboard.
+        assert!(!is_geyser_product(0x05AC, 0x0229));
+        assert!(!is_geyser_product(0x05AC, 0x022A));
+        assert!(!is_geyser_product(0x05AC, 0x021D));
+        assert!(!is_geyser_product(0x05AC, 0x0219));
+        assert!(!is_geyser_product(0x1234, 0x021B));
+        assert!(!is_geyser_product(0x0627, 0x0001));
     }
 
     #[test]
