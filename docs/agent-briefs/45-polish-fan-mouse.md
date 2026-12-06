@@ -141,6 +141,7 @@ This is the only gate that can accept the feature; QEMU proves the mechanism.
   gate is the lane's printed permille (record the pre-fix run on `638fd5f`
   first) **and** the native re-boot. A post-fix QEMU sample that does not drop
   by ≥ 50 % is a STOP (the damage tracker is the named next suspect).
+  **Measured (operator, 2026-12-05, `tabshell` lane): `TABSHELL_IDLE_CPU_PM 73` — the QEMU-container figure (`docker stats` on the VM), an upper bound on the guest (no QEMU-baseline subtraction) and not a D-44 number; the native MacBook re-boot is deferred to the operator and stays the acceptance measurement.**
 
 ## §4 Fail-closed rules and STOP
 

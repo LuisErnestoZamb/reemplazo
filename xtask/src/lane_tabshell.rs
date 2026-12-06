@@ -1148,6 +1148,52 @@ mod tests {
         assert_eq!((CURSOR_W, CURSOR_H), (12, 18));
     }
 
+    /// A P6 fixture with `pixels` painted on an otherwise black frame.
+    fn pointer_fixture(width: usize, height: usize, pixels: &[(i32, i32, u32)]) -> Ppm {
+        let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+        let mut raster = vec![0u8; width * height * 3];
+        for &(x, y, rgb) in pixels {
+            let at = (y as usize * width + x as usize) * 3;
+            raster[at] = (rgb >> 16) as u8;
+            raster[at + 1] = (rgb >> 8) as u8;
+            raster[at + 2] = rgb as u8;
+        }
+        bytes.extend(raster);
+        Ppm::parse(&bytes).expect("valid pointer fixture")
+    }
+
+    /// D-44 / layer-B F3 (B): the cursor scene's **exclusivity** half is a
+    /// pure assertion over two frames, so it is host-tested here. Deleting the
+    /// "nothing outside the old∪new cursor rects may change" check (MUT-B)
+    /// turns this red, and with it the lane's only pixel proof of the
+    /// motion-only rule.
+    #[test]
+    fn cursor_exclusivity_rejects_a_change_outside_the_cursor_rects() {
+        let old = (600, 500);
+        let delta = (40, 20);
+        let new = (old.0 + delta.0, old.1 + delta.1);
+        let pre = pointer_fixture(1280, 800, &[]);
+
+        // A change inside the new cursor rect only: accepted.
+        let moved = pointer_fixture(1280, 800, &[(new.0 + 2, new.1 + 2, 0x0000_FF00)]);
+        assert_cursor_moved(&pre, &moved, old, delta).expect("a cursor-only change must pass");
+
+        // One extra pixel far outside both rects: refused by the exclusivity
+        // half (this is the assertion MUT-B deletes).
+        let leak = pointer_fixture(
+            1280,
+            800,
+            &[(new.0 + 2, new.1 + 2, 0x0000_FF00), (100, 500, 0x0000_00FF)],
+        );
+        let error = assert_cursor_moved(&pre, &leak, old, delta)
+            .expect_err("a change outside the cursor rects must fail");
+        assert!(error.contains("outside"), "{error}");
+
+        // Nothing changed inside the new rect: also refused (the motion half).
+        let stale = pointer_fixture(1280, 800, &[(200, 640, 0x0000_00FF)]);
+        assert!(assert_cursor_moved(&pre, &stale, old, delta).is_err());
+    }
+
     /// The built ELF (when present) must satisfy the loader and the link
     /// contract the ISO stages; this is the same validator the ISO build runs.
     #[test]
