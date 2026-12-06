@@ -115,18 +115,32 @@ impl Nic {
 
     /// Send one Ethernet frame through the active driver.
     pub fn send_frame(&mut self, frame: &[u8]) -> Result<(), &'static str> {
-        match self {
+        let sent = match self {
             Nic::E1000 { dev, .. } => dev.transmit(frame),
             Nic::Sky2 { dev, .. } => dev.transmit(frame),
+        };
+        // Driver-boundary counters (D-53): the first real sky2 frame had no
+        // observer, so a silent TX or a silent RX was indistinguishable from a
+        // dead link. Counted here, at the only place both NICs share, so the
+        // number is "frames the wire saw", not "frames smoltcp asked for".
+        if sent.is_ok() {
+            TX_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        } else {
+            TX_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
+        sent
     }
 
     /// Poll one Ethernet frame from the active driver.
     pub fn recv_frame(&mut self, buf: &mut [u8]) -> Option<usize> {
-        match self {
+        let len = match self {
             Nic::E1000 { dev, .. } => dev.receive(buf),
             Nic::Sky2 { dev, .. } => dev.receive(buf),
+        };
+        if len.is_some() {
+            RX_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
+        len
     }
 
     /// Did the gateway's ARP reply pass through the driver yet?
@@ -222,6 +236,25 @@ static SOFT_TX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 /// dead sky2 would otherwise print once per retransmit and crawl.
 static SOFT_TX_DROPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const SOFT_TX_LOG_LIMIT: u32 = 3;
+
+/// Driver-boundary frame counters (D-53). Incremented at `Nic::send_frame`
+/// and `Nic::recv_frame` — the one place every NIC shares — so `tx` counts
+/// frames the driver accepted and the wire left, and `rx` counts frames the
+/// driver really produced. A zero on the real machine therefore localises the
+/// failure: `tx>0, rx=0` is a receive-path or link problem, `tx=0` a stack that
+/// never transmitted, `err>0` a transmit ring that refused the frame.
+static TX_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RX_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TX_ERRORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `(tx frames, rx frames, failed transmits)` since boot.
+pub fn frame_counters() -> (u64, u64, u64) {
+    (
+        TX_FRAMES.load(core::sync::atomic::Ordering::Relaxed),
+        RX_FRAMES.load(core::sync::atomic::Ordering::Relaxed),
+        TX_ERRORS.load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
 
 /// Enter/leave the pump's soft-TX window. Single core, one window at a
 /// time (the pump runs in a syscall with IF=0 and never nests).
@@ -767,8 +800,19 @@ impl Stack {
     /// One non-blocking DHCP step (one socket `poll`, no loop). On
     /// `Configured`, **append** the lease address and its DNS servers via
     /// [`Self::apply_lease_additive`] and print `TABSHELL_DHCP_OK <ip>`
-    /// once; on timeout, stop silently. Never prints `DHCP_OK` — that marker
-    /// means slirp's exact asserted lease in the 27-marker boot chain.
+    /// once; on timeout, print `TABSHELL_DHCP_TIMEOUT` once and **stop**.
+    /// Never prints `DHCP_OK` — that marker means slirp's exact asserted lease
+    /// in the 27-marker boot chain.
+    ///
+    /// # Why the socket is removed on give-up (D-53)
+    ///
+    /// Clearing `lazy_dhcp_active` only stopped *this* step; the socket stays
+    /// in the set, and `Stack::poll` keeps dispatching it — smoltcp's DHCP
+    /// socket retransmits DISCOVER/REQUEST on its own timer forever. With the
+    /// real sky2 that meant packets leaving the wire minutes after the
+    /// giveaway, each one paying the driver's bounded TX wait, and no
+    /// observable evidence that the attempt had ended. Removing the socket
+    /// makes the give-up final and silent on the wire.
     pub fn lazy_dhcp_step(&mut self) {
         if !self.lazy_dhcp_active {
             return;
@@ -812,9 +856,16 @@ impl Stack {
             return;
         }
         if clock::now_ms() > self.lazy_dhcp_deadline {
-            // Silence is deliberate: the static address already works, and
-            // `DHCP_OK` (slirp's asserted lease) must never appear here.
+            // One visible line instead of the old deliberate silence: on the
+            // real machine this is the only evidence that DHCP gave up (the
+            // static address keeps working, so the shell survives).
             self.lazy_dhcp_active = false;
+            self.dhcp_handle = None;
+            // Free the socket so `Stack::poll` stops dispatching (and
+            // retransmitting) it. The handle was just polled above, so it
+            // names a live socket in this set; `SocketSet::remove` refunds it.
+            self.sockets.remove(handle);
+            serial_println!("TABSHELL_DHCP_TIMEOUT");
         }
     }
 
