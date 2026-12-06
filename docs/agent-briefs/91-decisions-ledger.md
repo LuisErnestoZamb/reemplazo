@@ -545,3 +545,49 @@ second tree-sweep day cannot be survived by luck; (2) the re-dispatched
 continuation builds from HEAD, not the draft; (3) the sweep's culprit is
 UNATTRIBUTED (the second unattributed sweep day — the 2026-12-05 six-sweep
 incident is the precedent).
+
+**D-54 addendum #6 — the sched-lane HIGH + the second attributed reset (2026-12-06):**
+(1) the sched review lane (SubQ) found a HIGH: `sched.rs:498`'s spawn queue
+(`[u32; 8]`, never compacted) panics → halt on the 8th spawn since boot —
+reachable from the tab shell; the fix dispatched to the finder (SubQ).
+Also confirmed: the packet-44 §8-9 IPC-generation hazard is still open, and
+`mm.rs`'s "pids are not re-issued" safety comment is false under F1-0.
+(2) A second `git reset` (15:28:24, `HEAD~1`, content preserved and
+re-committed as `810ec71`) — ATTRIBUTED this time: the Laguna packet-r2
+session's amend-by-recommit. The ban stands; the pattern (the 14:07 sweep +
+this) makes the M5 git-guard hook the top infrastructure priority.
+
+---
+
+## D-58 — session #6: the remote cycle is 90% alive; the data-stream accept is the last break (orchestrator, 2026-12-06)
+
+**What worked 100% remotely (no operator at the machine):** the OS's sshd
+accepted the orchestrator's ssh (the lease at 192.168.1.79 — the timer-pump
+DHCP WORKS on the real router, twice), the exec allow-list fired
+(screenshot armed — the peer-binding and the OWN-IP hint fix verified on
+silicon), and the artifact staging + the grub-reboot + the boot were driven
+entirely over the network.
+
+**The one break (precisely localized):** the :2226 screenshot's ACCEPT lives
+in the sshd's serve window (`serve_once`) — the fetch arriving after the
+window closes is never accepted (0 bytes, twice, with the arm verified). The
+netlog :2224 also streams 0 bytes on hardware (the same class — the
+serial-ring tap may not exist without a UART; diagnose with the same fix).
+**The fix (next slice): the accept + the dump + the netlog tap live on the
+TIMER path — the exec only sets the armed flag + the peer. The D-54 rule
+applies to data streams: "the yield path adds state, the timer path prints
+(and streams) it."**
+
+**The other session-#6 findings:** (1) the OS `reboot` exec FROZE the machine
+— the 8042 reset line does not exist on this hardware (the boot ring says so);
+the ACPI `RESET_REG`/0xCF9 path is required (HIGH — it breaks the loop-back);
+(2) the fan at full sustained with honest `idle: 100%` — the thermal source is
+NOT CPU work (the SMC/P-state investigation queued); (3) the click
+hit-testing gap confirmed twice (queued — the shell's mouse-click wiring);
+(4) the spawn-queue HIGH fix landed (`d326d3f`, SubQ — compact-then-append,
+fail-soft, the boot proof; cross-review pending).
+
+**The free-fleet verdict (D-54 addendum #4 extended):** SubQ built the whole
+status-bar slice + fixed the socket stubs; Iceman delivered the netstack lane
+(16 halts inventoried), the status-bar review (PASS), and the packet-49
+critique (10 findings). The free tier is a productive fleet layer.
