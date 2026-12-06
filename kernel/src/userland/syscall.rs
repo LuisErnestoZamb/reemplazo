@@ -235,20 +235,52 @@ fn sys_exit(code: i64) -> i64 {
     crate::halt()
 }
 
+/// Per-PCB tick of the last `yield`, indexed by slot. The generation is not
+/// part of the index: a recycled slot starts a new process whose first yield
+/// sees whatever tick the previous occupant left, which can only make the
+/// policy *less* likely to park on its first yield (fail-open for the
+/// handoff), never park on a stale same-tick read that would starve a peer.
+/// A matching entry is only ever read immediately after the same process ran.
+static LAST_YIELD_TICK: [AtomicU64; super::process::MAX_PROCS] =
+    [const { AtomicU64::new(0) }; super::process::MAX_PROCS];
+
 /// `yield`: hand the CPU to the next runnable process through the same
 /// scheduler entry point used by the tick (`sched::yield_current`). The
 /// returned frame is the one the `int 0x80` hook must resume; `dispatch`
 /// (used by the current adapter) still returns only the `0` result.
+///
+/// The D-38 idle policy widened to ring-3 (D-49, packet §7 answer 1): a lone
+/// poller already parked; now a **repeat yield inside one PIT tick** also
+/// parks, so two poll loops (the shell and the Demo tab) cannot ping-pong at
+/// full speed. The park is after `yield_current` returned — no `IrqGuard`,
+/// no `sched_mut()` borrow live — and `idle_syscall` is `sti; hlt; cli`, so
+/// IRQ0 always ends it. The returned `next` frame was snapshotted by
+/// `resume_context` before the park and remains valid: no peer can run while
+/// this context holds the CPU.
 fn sys_yield(frame: *mut Frame) -> *mut Frame {
+    let now = crate::pit::ticks();
+    let pid = super::sched::current_pid();
+    let (slot, _generation) = super::process::decode_pid(pid);
+    // `swap` records this yield before the decision so the *next* same-tick
+    // yield sees `last == now`. `decode_pid` masks 8 bits, so a slot can
+    // exceed MAX_PROCS; `get` guards the index fail-closed and an absent cell
+    // behaves like a first yield (never parks).
+    let last = match LAST_YIELD_TICK.get(slot as usize) {
+        Some(cell) => cell.swap(now, Ordering::Relaxed),
+        None => now, // out-of-range slot: treat as a first yield (no park)
+    };
+    let coalesce = mmpolicy::should_park_yield(last, now);
+
     let next = super::sched::yield_current(frame);
-    if next == frame {
-        // No peer was runnable: the scheduler resumed this same saved frame.
-        // Sleep until IRQ0 instead of letting a sole polling process burn a
-        // core. A real handoff returns another PCB's frame and never sleeps.
+    if next == frame || coalesce {
+        // No peer was runnable, or this is the second yield of the tick:
+        // sleep until IRQ0 instead of burning a core. A first-yield handoff
+        // with a runnable peer never sleeps.
         // SAFETY: this is the int 0x80 path, entered with IF=0 after the IDT,
         // PIC and PIT were armed. `yield_current` has returned, so its guard
         // and scheduler borrows are gone. IRQ0 sees a ring-0 nested frame and
-        // cannot preempt or mutate the outer user syscall frame.
+        // cannot preempt or mutate the outer user syscall frame. `idle_syscall`
+        // restores IF=0 on return.
         unsafe { crate::power::idle_syscall() };
     }
     next
