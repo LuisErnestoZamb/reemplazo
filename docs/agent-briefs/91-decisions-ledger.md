@@ -43,6 +43,7 @@ truth for the rest.
 | **D-34** | **OpenCode Go GLM (`opencode-go/glm-5.3-flash`) is the exceptional last code route** — only when NVIDIA GLM, Laguna and OpenRouter are all exhausted; never first choice. | operator |
 | **D-35** | The real-git test's credentials and target repo live **out-of-tree** (scratch, `0600`) and must **never appear in the repository** — no file, log, commit, test or doc, not even a naming placeholder. The key is deleted after the test. | operator |
 | **D-36** | The **12 free `opencode` routes are admitted** (`deepseek-v4.1-flash-free` first for docs/code fallback; `nemotron-3.5-lightning-free` = triage; `nemotron-3.5-super-vl-free` = visual QA). The **2 free OpenCode Go routes are privacy-blocked** (only the operator may enable the training toggle). Free routes are rate-limited: never the only path for a timing-critical gate. | `c7ae7c4` |
+| **D-47** | `spawn_path` ABI move: moved from **58** to **61** (collision avoidance with socket syscalls 67–72 per §9 amendments). The socket syscalls (bind, listen, accept, send2, recv2, close2) occupy **67–72**; spawn_path at 61 does not conflict with reserved block 40–60 (D-15). | packet 49-r2 |
 
 ---
 
@@ -520,3 +521,27 @@ target host are out-of-tree secrets under the D-35-class boundary.
    feature). The operator's intervention per validation session drops to:
    boot → touch the trackpad → report (the trackpad verification stays
    human by explicit operator request).
+
+**D-56 addendum — a D-28 VIOLATION by the orchestrator (2026-12-06):** packet 48
+was double-dispatched on the SAME file (GLM first, then Laguna when GLM froze;
+GLM delivered late and collided with Laguna's committed version). Resolution
+(D-20, judged against the dispatch): GLM's 238-line version stands (`8a33b20`)
+— a superset with the anchor corrections the Laguna draft lacked; both are in
+history. LESSON: a frozen dispatch is not dead until pinged AND its session
+error is observed — never overlap same-file dispatches. The provenance
+correction (`69cab73`) named the wrong author for the surviving version and is
+superseded by `8a33b20`'s own provenance statement (GLM-5.3-Flash authored the
+surviving packet).
+**Tooling note (the operator, 2026-12-06):** blaze discarded (the backend is
+AArch64-only; the kernel is x86_64 cross-compiled; the gates stay cargo).
+
+**D-54 addendum #5 — a WORKING-TREE SWEEP erased the in-flight draft (2026-12-06 ~14:07):** the
+status-bar author (DeepSeek, died on the Go weekly limit) left 12+ uncommitted
+files; at 14:06-14:07 the working tree was restored to HEAD byte-exact (a
+checkout/restore — no reflog trace; the window coincides with the GLM
+packet-48 session's collision report). The 80%-done draft is lost from disk.
+Consequences: (1) the M5 git-guard hook moves from pending to URGENT — a
+second tree-sweep day cannot be survived by luck; (2) the re-dispatched
+continuation builds from HEAD, not the draft; (3) the sweep's culprit is
+UNATTRIBUTED (the second unattributed sweep day — the 2026-12-05 six-sweep
+incident is the precedent).

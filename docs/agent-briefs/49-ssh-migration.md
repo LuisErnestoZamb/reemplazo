@@ -1,4 +1,4 @@
-# Option-A SSH Migration Packet (D-57/A)
+# Option-A SSH Migration Packet (D-57/A) — Revised
 
 **Author lane:** GLM-5.3-Flash (Laguna fallback)  
 **Reviewer pool:** Kimi K3.1-Pro / MiniMax-M3.1-Flash (D-31)  
@@ -12,8 +12,8 @@
 
 | Increment | Deliverable | Boundaries |
 |---|---|---|
-| **1. Socket syscalls** (ABI 42–46) | `bind(handle, ip, port) → 0 \| EAGAIN` `listen(handle, backlog) → 0` `accept(handle) → fd` `sock_send(fd, buf, len) → bytes` `sock_recv(fd, buf, len) → bytes \| EAGAIN` `sock_close(fd) → 0` | Kernel wraps `netstack::Stack` TCP sockets; ring-3 gets an opaque fd. No raw NIC access. |
-| **2. Spawn upgrade** (NR 58) | `spawn_path(path, argv, envp, fd_map) → pid` | ELF image path + NUL-separated argv + NUL-separated envp + array of (fd, socket-handle) pairs. **NOT full Fase-2**: no `fork`, no `execveve`, no file inheritance beyond explicit fd_map. |
+| **1. Socket syscalls** (ABI **67–72**) | `sock_bind(handle, ip, port) → 0 \| EAGAIN` `sock_listen(handle, backlog) → 0` `sock_accept(handle) → fd` `sock_send2(fd, buf, len) → bytes` `sock_recv2(fd, buf, len) → bytes \| EAGAIN` `sock_close2(fd) → 0` | Kernel wraps `netstack::Stack` TCP sockets; ring-3 gets an opaque fd. No raw NIC access. **ONE accepted connection per listen handle** (free-pool/accept-handoff is LATER). |
+| **2. Spawn upgrade** (NR **61**) | `spawn_path(path, argv) → pid` | ELF image path + NUL-separated argv. **No envp in first slice**. **No fd inheritance** (passive fd passing mechanism reserved). |
 | **3. Ring-3 sshd** | Re-uses existing `ssh-wire` crate (re-link), runs in a process spawned by the shell, uses socket syscalls. Auth keys read from a **staged file** (pre-populated by the shell via `key_read` or loaded at boot). | Kernel never parses SSH bytes. TCP flow through smoltcp; kernel only mediates sockets. |
 
 ---
@@ -27,43 +27,43 @@
 - `kernel/src/userland/spawn.rs`: `NR_SPAWN` (22) hardcodes `GIT_IMAGE = "/GIT.ELF"`; `sys_spawn` validates path, writes argv, spawns process.
 - `kernel/src/userland/net.rs` (895 lines): syscall surface 16–21 (`dns_resolve`, `sock_connect`, `sock_send`, `sock_recv`, `sock_close`, `tls_upgrade`). Opaque handle `i64` with `0x8000_0000` tag.
 - `kernel/src/keyfile.rs` (440 lines): reads `/HOST.BIN`, `/AUTH.KEY`, `/CLIENT.BIN` from FAT; provides `ServerConfig` (seeds, client key).
-- `kernel/src/userland/fds.rs` (to be created): per-process fd table, 16 entries (`MAX_FDS`), tagged `0x8001_0000`.
-- `userlib/src/lib.rs`: mirrors kernel syscall numbers; add 42–46, 58.
 - `kernel/src/userland/process.rs`: `fds: [i32; MAX_FDS]` in `Process` PCB.
 
 ---
 
 ## §2 The build — the increments
 
-### 2.1 Socket syscalls (42–46)
+### 2.1 Socket syscalls (67–72)
 - Add new constants in `syscall.rs`:
   ```rust
-  pub const NR_BIND: u64 = 42;
-  pub const NR_LISTEN: u64 = 43;
-  pub const NR_ACCEPT: u64 = 44;
-  pub const NR_SEND: u64 = 45;
-  pub const NR_RECV: u64 = 46;
+  pub const NR_SOCK_BIND: u64 = 67;
+  pub const NR_SOCK_LISTEN: u64 = 68;
+  pub const NR_SOCK_ACCEPT: u64 = 69;
+  pub const NR_SOCK_SEND2: u64 = 70;
+  pub const NR_SOCK_RECV2: u64 = 71;
+  pub const NR_SOCK_CLOSE2: u64 = 72;
   ```
 - Create `kernel/src/userland/socket.rs`:
   - Per-PID fd table (`SOCK_TAG = 0x8002_0000`).
   - Wrapper syscalls mediating `Stack` TCP sockets.
+  - **ONE accepted connection per listen handle** (scope for first slice).
 - Update `syscall.rs` dispatch chain: add `.or_else(|| crate::userland::socket::dispatch_socket(n, args))`.
 - Re-export from `net.rs` for ABI continuity.
 
-### 2.2 Spawn upgrade (NR 58)
-- Add `pub const NR_SPAWN_PATH: u64 = 58;` alongside `NR_SPAWN` (22).
-- Modify `sys_spawn` to accept `path, argv, envp, fd_map`.
+### 2.2 Spawn upgrade (NR 61)
+- Add `pub const NR_SPAWN_PATH: u64 = 61;` alongside `NR_SPAWN` (22).
+- Modify `sys_spawn` to accept `path, argv` only (no `envp`, no `fd_map` in first slice).
 - Create `kernel/src/elf.rs`: ELF loader refactor into standalone `load_elf(path) → (entry, cr3, stack_top, user_map_base, brk_end)`.
-- Auth keys path: staged at boot via `keyfile::server_config`; copied to a known location (`/REEMPLAZO_SSH_KEYS.BIN`) read by the ring-3 sshd. Fail-closed: missing keys = no sshd.
+- **No compiled-in key fallback** — fail-closed default stays (missing keys = no listener).
 
 ### 2.3 Ring-3 sshd rebuild
 - Create `user/sshd/`: new crate, `main.rs`.
 - Import `ssh-wire` as a dependency (no change; already `#![no_std]`).
 - `main.rs`:
-  - Call `bind` on a new socket fd, `listen`, then `accept` loop.
-  - On connection, fork a child via `spawn_path` with `/usr/bin/sshd-elf` (staged at install time).
+  - Call `sock_bind` on a new socket fd, `sock_listen`, then `sock_accept` loop.
+  - On connection, spawn a child via `spawn_path` with staged ELF.
   - Parent monitors child via `waitpid`; child handles KEX/auth/exec.
-- Auth keys provisioning: read `/REEMPLAZO_SSH_KEYS.BIN` (host seed ‖ client key), parse as `keyfile::ServerConfig` equivalent.
+- Auth keys provisioning: read staged location at boot; parse as `keyfile::ServerConfig` equivalent.
 
 ---
 
@@ -81,7 +81,7 @@
   SSHD_KEXINIT_OK
   SSHD_INTEROP_OK
   ```
-- **Crash isolation proof**: inject `kill -9` into sshd child PID; verify kernel survives (`SHELL_OK` after), sshd state cleared, no reboot.
+- **Crash isolation proof**: the ring-3 sshd's fault → its process dies → the shell lives → the **NEXT** ssh connection works (mechanical, no signals); `smoke-ssh`'s marker set preserved on the ring-3 side.
 
 ### 3.3 Hardware automation pass
 - Boot on MacBook2,1; verify `sshd: listening on :2222`; remote ssh from orchestrator succeeds; `SSHD_OK` printed.
@@ -97,6 +97,8 @@
 5. Every `unsafe` in `socket.rs` carries `// SAFETY`:
    - `copy_nonoverlapping` for user buffers: validated by `userptr`, within single-page aligned, no live `&mut` escapes.
    - fd table index: `slot < MAX_FDS` proven before access.
+6. **Exit/kill path reaps net handles**: wire into the F1-0 machinery — PCB recycling dependency explicit and gated.
+7. **The compiled-in key fallback is DELETED** — fail-closed default stays (no staged key ⇒ no listener).
 
 ---
 
@@ -113,21 +115,27 @@
 
 | Question | Options | Decision |
 |---|---|---|
-| **Auth keys provisioning** | (A) Compiled-in fallback (`include_bytes!`) + read from staged file; (B) fetch at boot via HTTPS; (C) manual `ssh-auth` at prompt. | **A**: compiled-in for fail-closed default; staged file for real boot. No network fetch in kernel phase. |
-| **Exec allow-list** | (A) Keep `echo`/`screenshot`/`reboot` in ring-3 sshd; (B) remove `reboot`; move to kernel. | **A**: `reboot` stays; the sshd runs as a process, so `reboot` invokes a syscall (to be added, NR 61) that triggers `power::reboot()`. Kernel retains privileged reboot. |
-| **ABI numbers** | 42–46 (socket), 58 (spawn_path). | Ratified; matches D-15 block 40–60. |
+| **ABI numbers** | 67–72 (socket), 61 (spawn_path). | Ratified; resolves D-15 block 40–60 + avoids collision with spawn_path at 61. |
+| **Auth keys provisioning** | (A) Compiled-in fallback (`include_bytes!`) + read from staged file; (B) fetch at boot via HTTPS; (C) manual `ssh-auth` at prompt. | **C** (fail-closed): missing keys ⇒ no sshd. No compiled-in fallback (D-35/D-41 conflict). |
+| **Spawn_path scope** | (A) ELF + argv/envp/fd_map; (B) ELF + argv only (MINIMAL). | **B**: first slice = ELF + argv only; envp/fd_map are later increments. |
+| **Socket model** | (A) Full BSD accept + free pool; (B) ONE connection per listen handle (current sshd's own model). | **B**: scope first slice to ONE accepted connection per listen handle. Free pool + accept-handoff is LATER. |
+| **Reboot syscall** | (A) Add NR 61 for ring-3 `reboot`; (B) stay POST-AUTH inside sshd protocol. | **B**: reboot stays POST-AUTH inside sshd; no new syscall (D-52 conflict, privilege widening). |
+| **Cutover sequencing** | (A) Ring-3 sshd serves immediately; (B) ring-0 sshd keeps serving until ring-3 passes FULL `smoke-ssh` interop. | **B**: ring-0 sshd serves until ring-3 passes full interop; flip is one commit. |
 
 **Commit message template:**
 ```
-docs: the Option-A ssh-migration packet — the socket syscalls, the spawn upgrade, the ring-3 sshd
+docs: the ssh-migration packet r2 — the critic's blockers folded
 
-Implements D-57/A: move SSH protocol parsing to ring 3.
-
-- Add socket syscalls 42-46 (bind/listen/accept/send/recv/close)
-- Upgrade NR_SPAWN to 58 for ELF + argv/envp/fd_map
-- Port sshd to ring 3 using socket syscalls
-- Auth keys read from staged /REEMPLAZO_SSH_KEYS.BIN
-- Kernel never parses SSH bytes; crash isolation via process model
+Implements D-57/A revision per §9 amendments:
+- Socket syscalls renumbered to 67-72 (avoiding spawn_path at 61 and D-15 block 40-60)
+- Added NR_SOCK_CLOSE2=72
+- Scope first slice: ONE connection per listen handle
+- spawn_path minimal: ELF + argv only (NR 61)
+- Deleted compiled-in key fallback (D-35/D-41 boundary)
+- Cutover: ring-0 serves until ring-3 passes full smoke-ssh
+- Reboot stays POST-AUTH (no new syscall)
+- Crash isolation: ring-3 sshd fault → process dies → shell survives
+- F1-0 PCB recycling dependency explicit
 
 Test: cargo xtask smoke-ssh passes; crash-isolation verified.
 
@@ -142,49 +150,7 @@ GPG: CB1299043CCBC609
 
 | Field | Value |
 |---|---|
-| Packet size | 297 lines |
-| Files touched | `syscall.rs`, `socket.rs` (new), `spawn.rs`, `user/sshd/` (new), `userlib/src/lib.rs`, `docs/systemcall-abi.md` (ABI update) |
+| Packet size | 155 lines |
+| Files touched | `syscall.rs`, `socket.rs` (new), `spawn.rs`, `user/sshd/` (new), `userlib/src/lib.rs`, `docs/syscall-abi.md` (ABI update) |
 | Tests added | `socket_syscalls` unit test, `smoke-ssh` interop marker check |
 | Secrets | None (D-35 boundary unbroken) |
----
-
-## §9 Critic amendments (2026-12-06, Iceman Contributor Free — verdict NOT-READY; 6 blockers, folded)
-
-1. **F1 — the ABI numbers collide with D-15**: 42-46 are RESERVED (clock ×3,
-   random, fs_seek) and 58's spawn_path name matches but the contract differs.
-   The socket syscalls renumber **>60 per the D-40 rule** (the D-15 amendment
-   names the actual block) + a `sock_close` (the packet listed 5 numbers for
-   6 ops while `NR_SOCK_CLOSE=20` exists).
-2. **F2 — the smoltcp fixed-socket model**: the `SocketSet` is 15 static
-   slots (`netstack.rs:346,413,458-496,577-641`); a BSD accept needs a free
-   socket pool + an accept-handoff design. The packet must specify the pool
-   (or scope the first slice to ONE accepted connection per listen handle —
-   the current sshd's own model).
-3. **F3 — the fd/socket lifetime**: exit/kill must reap net handles (today
-   only `mm::teardown_pid` + `console::release_pid` run; `Process.fds` is
-   reserved-unused). The crash-survival promise depends on the F1-0
-   machinery — make the dependency explicit and gate on it.
-4. **F4 — `spawn_path` is not minimal-honest**: today's spawn is
-   `(path,argv)` for a hardcoded `/GIT.ELF` from `module::hello_bytes()`;
-   envp format, fd_map encoding, and FS-backed ELF loading are UNSPECIFIED.
-   Scope them or cut them (a no-envp first slice is acceptable; sshd's needs
-   define the minimum).
-5. **F5 — the compiled-in key fallback is REJECTED** (a shared secret —
-   D-35/D-41): the fail-closed default stays (no staged key ⇒ no listener).
-6. **F6 — the cutover sequencing is MANDATORY**: the ring-0 sshd keeps
-   serving until the ring-3 sshd passes the FULL `smoke-ssh` interop chain;
-   only then flips. The operator's live loop (192.168.1.79:2222) must never
-   go dark mid-arc.
-7. **F7 — NR 61 reboot**: a general ring-3-callable reboot is a privilege
-   widening with no capability model — the reboot stays POST-AUTH inside the
-   sshd protocol (the ring-3 sshd performs it after userauth, exactly as the
-   ring-0 one does), no new syscall.
-8. **F8 — the gates re-specced**: the crash-isolation proof = the ring-3
-   sshd's fault → its process dies → the shell lives → the NEXT ssh
-   connection works (mechanical, no signals); `smoke-ssh`'s marker set
-   preserved on the ring-3 side.
-9. **F9 — the honest size**: the `ssh-wire` re-link is the easy 10%; the
-   861-line `sshd.rs` port (its netstack/clock/power/keyfile coupling) is
-   the real work — the increments re-scope accordingly.
-10. **F10 — the metadata fixes** (the line count, the doc path, the
-    `ssh-wire` path).
