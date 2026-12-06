@@ -2556,6 +2556,107 @@ pub const fn report_due(last_ms: u64, now_ms: u64, period_ms: u64) -> bool {
     period_ms != 0 && now_ms != 0 && now_ms >= last_ms.saturating_add(period_ms)
 }
 
+// --- The fixed status bar (D-54) -------------------------------------------
+
+/// DHCP outcome shown by the status bar: the lazy attempt is armed and no
+/// answer has arrived yet.
+pub const DHCP_PENDING: u8 = 0;
+/// DHCP outcome: a lease was accepted; the address is meaningful.
+pub const DHCP_OK: u8 = 1;
+/// DHCP outcome: the attempt's deadline passed without a lease.
+pub const DHCP_TIMEOUT: u8 = 2;
+
+/// Status-bar redraw cadence in PIT ticks (100 Hz → one redraw every five
+/// seconds, the same window the idle percentage averages over).
+pub const STATUS_BAR_PERIOD_TICKS: u64 = 500;
+
+/// Is the status-bar redraw due at `now_tick`? Units are PIT ticks; the
+/// rules are [`report_due`]'s: zero now (the PIT is not armed) never draws,
+/// and a backwards tick never fires.
+pub const fn status_bar_due(last_tick: u64, now_tick: u64) -> bool {
+    report_due(last_tick, now_tick, STATUS_BAR_PERIOD_TICKS)
+}
+
+/// Fixed-capacity writer for the status-bar row: writes what fits and drops
+/// the rest. The bar is ONE screen row, so truncation is the only
+/// alternative to wrapping into a scroll.
+struct BarWriter<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl core::fmt::Write for BarWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let room = self.buf.len().saturating_sub(self.len);
+        let n = s.len().min(room);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// One status-bar snapshot: the values the kernel sampled for this redraw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusBar {
+    /// The parked-tick window, 0..=100.
+    pub idle_percent: u8,
+    /// Driver-boundary frame counters.
+    pub tx: u64,
+    pub rx: u64,
+    pub err: u64,
+    /// One of [`DHCP_PENDING`], [`DHCP_OK`], [`DHCP_TIMEOUT`].
+    pub dhcp: u8,
+    /// The leased address; read only when `dhcp == DHCP_OK`.
+    pub dhcp_address: [u8; 4],
+    /// The sshd listener is armed.
+    pub sshd_up: bool,
+}
+
+impl StatusBar {
+    /// Compose the fixed bar into `out`, returning the written length
+    /// (never more than `out.len()`; a longer line is truncated, never
+    /// wrapped):
+    ///
+    /// `idle: NN%  net: tx=T rx=R err=E  dhcp: pending|OK a.b.c.d|TIMEOUT  sshd: up`
+    ///
+    /// The double spaces are field separators the lane parser relies on.
+    /// Every input is a snapshot value, so the function is pure and
+    /// host-testable; the kernel draws the row and mirrors it to serial.
+    pub fn render(&self, out: &mut [u8]) -> usize {
+        use core::fmt::Write as _;
+        let mut writer = BarWriter { buf: out, len: 0 };
+        let Self {
+            idle_percent,
+            tx,
+            rx,
+            err,
+            dhcp,
+            dhcp_address,
+            sshd_up,
+        } = *self;
+        let _ = write!(
+            writer,
+            "idle: {idle_percent}%  net: tx={tx} rx={rx} err={err}  dhcp: "
+        );
+        match dhcp {
+            DHCP_OK => {
+                let [a, b, c, d] = dhcp_address;
+                let _ = write!(writer, "OK {a}.{b}.{c}.{d}");
+            }
+            DHCP_TIMEOUT => {
+                let _ = write!(writer, "TIMEOUT");
+            }
+            // Pending, and any unknown state, reads as pending: the bar never
+            // claims a lease it does not have.
+            _ => {
+                let _ = write!(writer, "pending");
+            }
+        }
+        let _ = write!(writer, "  sshd: {}", if sshd_up { "up" } else { "down" });
+        writer.len
+    }
+}
+
 /// The pointer's rectangle clipped to the framebuffer, or `None` when it lies
 /// entirely outside.
 ///
