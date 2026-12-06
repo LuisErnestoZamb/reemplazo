@@ -41,6 +41,12 @@
 //!    first-sensor count and the "drop > threshold" descent rule included),
 //!    four `(prev + 2·cur + next)/4` smoothing passes over a 4-zero-padded
 //!    array, and the `pcum · fact / psum` centroid (`appletouch.c:332-429`).
+//!    Linux calls it with the **array maxima**: `(0, ATP_XSENSORS)` and
+//!    `(ATP_XSENSORS, ATP_YSENSORS)` — offsets 0/26, counts 26/16, *not* the
+//!    live 20/10 (`appletouch.c:714-717`). The port matches those counts; it
+//!    is numerically identical to 20/10 because the reorder never writes the
+//!    maxima cells, and a test pins that equivalence on the captured
+//!    prefixes rather than leaving the assumption unstated.
 //!    **Deviation:** `pcum`/`psum` are `i64` here — the C `int` form
 //!    overflows at maximum pressure (`pcum·fact` reaches ~1.2e10) and only
 //!    survives by wrapping. The quotient is identical for real inputs, and
@@ -267,9 +273,11 @@ impl Geyser {
         //    that is why pressure persists while the finger rests.
         self.xy_acc = deltas(&cur, &self.xy_old);
 
-        // 3. Per-axis centroid and hump count.
-        let (mut x, x_fingers) = self.calculate_abs(0, LIVE_XSENSORS, XFACT);
-        let (mut y, y_fingers) = self.calculate_abs(XSENSORS, LIVE_YSENSORS, YFACT);
+        // 3. Per-axis centroid and hump count. Linux's own call shape: the
+        //    array maxima (26/16), not the live counts — identical because the
+        //    maxima cells are always zero (see `reorder`), pinned by a test.
+        let (mut x, x_fingers) = self.calculate_abs(0, XSENSORS, XFACT);
+        let (mut y, y_fingers) = self.calculate_abs(XSENSORS, YSENSORS, YFACT);
         let fingers = x_fingers.max(y_fingers);
 
         // 4. Finger gate and 7/8 EMA (`appletouch.c:723-743`).
@@ -331,6 +339,7 @@ impl Geyser {
     /// of one axis, smooth it, and return `(centroid, fingers)`. `(0, 0)` when
     /// no finger is present or no pressure survives smoothing.
     fn calculate_abs(&mut self, offset: usize, count: usize, fact: i32) -> (i32, i32) {
+        // `count <= XSENSORS` by construction (26 for X, 16 for Y).
         let mut sensors = [0i32; XSENSORS];
         sensors[..count].copy_from_slice(&self.xy_acc[offset..offset + count]);
 
@@ -734,13 +743,14 @@ mod tests {
 
     #[test]
     fn max_pressure_matches_an_independent_i128_centroid() {
-        // All 20 live X sensors at the maximum legal change (127). The C
+        // All live X sensors at the maximum legal change (127), evaluated with
+        // Linux's own call shape `(0, ATP_XSENSORS)` = 26 cells. The C
         // `pcum * fact` step overflows a 32-bit int here; the port's i64 must
         // return the arithmetic quotient, and the wrapped 32-bit form must
         // visibly differ (the documented deviation).
         let mut geyser = Geyser::new();
         geyser.xy_acc[..LIVE_XSENSORS].fill(127);
-        let (position, fingers) = geyser.calculate_abs(0, LIVE_XSENSORS, XFACT);
+        let (position, fingers) = geyser.calculate_abs(0, XSENSORS, XFACT);
         assert_eq!(fingers, 1);
 
         let mut smooth = [0i128; SMOOTHSIZE];
@@ -750,15 +760,15 @@ mod tests {
         for _ in 0..SMOOTH_PASSES {
             let mut tmp = [0i128; SMOOTHSIZE];
             tmp[0] = (smooth[0] + smooth[1]) / 2;
-            for i in 1..LIVE_XSENSORS + 7 {
+            for i in 1..XSENSORS + 7 {
                 tmp[i] = (smooth[i - 1] + smooth[i] * 2 + smooth[i + 1]) / 4;
             }
-            tmp[LIVE_XSENSORS + 7] = (smooth[LIVE_XSENSORS + 6] + smooth[LIVE_XSENSORS + 7]) / 2;
+            tmp[XSENSORS + 7] = (smooth[XSENSORS + 6] + smooth[XSENSORS + 7]) / 2;
             smooth = tmp;
         }
         let mut reference_pcum = 0i128;
         let mut reference_psum = 0i128;
-        for (i, &value) in smooth.iter().enumerate().take(LIVE_XSENSORS + 8) {
+        for (i, &value) in smooth.iter().enumerate().take(XSENSORS + 8) {
             if (value >> SCALE) > 0 {
                 reference_pcum += value * i as i128;
                 reference_psum += value;
@@ -774,6 +784,48 @@ mod tests {
         assert_ne!(
             wrapped, expected,
             "the 32-bit C form must actually overflow here, or this test proves nothing"
+        );
+    }
+
+    #[test]
+    fn linuxs_26_16_counts_equal_the_live_20_10_counts() {
+        // Linux calls `atp_calculate_abs` with the array maxima (offset 0/26,
+        // counts 26/16, `appletouch.c:714-717`), and this port matches it.
+        // The reorder never writes the maxima cells, so the two forms must be
+        // numerically identical on every real vector — this is what makes the
+        // live counts a safe mental model, stated instead of assumed.
+        for (n, prefix) in PREFIXES.iter().enumerate() {
+            let cur = reorder(&frame(prefix));
+            let acc = deltas(&cur, &[0i8; SENSORS]);
+            let mut geyser = Geyser::new();
+            geyser.xy_acc = acc;
+            assert_eq!(
+                geyser.calculate_abs(0, LIVE_XSENSORS, XFACT),
+                geyser.calculate_abs(0, XSENSORS, XFACT),
+                "prefix {n}: the X live-count and array-maxima calls must agree"
+            );
+            assert_eq!(
+                geyser.calculate_abs(XSENSORS, LIVE_YSENSORS, YFACT),
+                geyser.calculate_abs(XSENSORS, YSENSORS, YFACT),
+                "prefix {n}: the Y live-count and array-maxima calls must agree"
+            );
+        }
+        // A hump on the last live pair of each axis (the boundary where a
+        // missing read could differ), plus a max-pressure cell.
+        let mut acc = [0i32; SENSORS];
+        acc[18] = 40;
+        acc[19] = 100;
+        acc[XSENSORS + 8] = 40;
+        acc[XSENSORS + 9] = 90;
+        let mut geyser = Geyser::new();
+        geyser.xy_acc = acc;
+        assert_eq!(
+            geyser.calculate_abs(0, LIVE_XSENSORS, XFACT),
+            geyser.calculate_abs(0, XSENSORS, XFACT)
+        );
+        assert_eq!(
+            geyser.calculate_abs(XSENSORS, LIVE_YSENSORS, YFACT),
+            geyser.calculate_abs(XSENSORS, YSENSORS, YFACT)
         );
     }
 

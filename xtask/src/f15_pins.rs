@@ -772,6 +772,29 @@ mod appletouch_pins {
         }
     }
 
+    /// Critic F2: the parser evaluates each axis with Linux's own shape —
+    /// `(0, ATP_XSENSORS)` and `(ATP_XSENSORS, ATP_YSENSORS)`, the array
+    /// maxima 26/16 (`appletouch.c:714-717`) — not the live 20/10. The
+    /// equivalence is host-pinned in `usbwire`; this pin keeps the call shape
+    /// from drifting back to the live counts.
+    #[test]
+    fn the_parser_uses_the_linux_array_maxima_call_shape() {
+        let geyser = code("usbwire/src/geyser.rs");
+        assert!(
+            geyser.contains("self.calculate_abs(0, XSENSORS, XFACT)"),
+            "the X axis is passed the array maximum, as Linux does"
+        );
+        assert!(
+            geyser.contains("self.calculate_abs(XSENSORS, YSENSORS, YFACT)"),
+            "the Y axis starts at XSENSORS and spans YSENSORS"
+        );
+        assert!(
+            !geyser.contains("calculate_abs(0, LIVE_XSENSORS, XFACT)")
+                || geyser.contains("fn linuxs_26_16_counts_equal_the_live_20_10_counts"),
+            "the live-count call may only survive in the equivalence test"
+        );
+    }
+
     /// The finder requires the `atp_table` protocol (2) and **exactly** the
     /// 64-byte report — the boot-mouse bound (1..=64) must not be reused for
     /// the trackpad, and the protocol-0 face must not be accepted (critic F1:
