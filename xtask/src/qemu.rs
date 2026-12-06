@@ -3,9 +3,8 @@ use super::mocks::{
 };
 use super::*;
 
-/// Standard QEMU arguments for booting `iso` headless with serial on
-/// stdio **and an HMP monitor on `monitor`** (a
-/// `tcp:HOST:PORT,server,nowait` spec — see [`monitor_port`]).
+/// Standard QEMU arguments for booting `iso` headless with the serial
+/// destination `serial` and an optional `hostfwd` rule.
 ///
 /// Why a TCP monitor endpoint: serial stdio is already taken by the
 /// console, so key injection (`sendkey`) needs a second channel, and
@@ -18,10 +17,7 @@ use super::*;
 /// the container's *eth0*, so QEMU must bind `0.0.0.0` inside (a
 /// service on the container's loopback is unreachable via `-p`),
 /// while a host QEMU binds `127.0.0.1` directly.
-fn qemu_std_args(iso: &str, monitor: &str) -> Vec<String> {
-    qemu_std_args_ex(iso, monitor, "stdio", None)
-}
-
+///
 /// [`qemu_std_args_ex`] with the serial destination and an optional
 /// `hostfwd` rule (S5's two-VM harness: the server VM publishes guest
 /// :2222 on the container's loopback, so the client VM's slirp gateway
@@ -165,6 +161,22 @@ pub(crate) fn qemu_invocation(
     disks: &[&Path],
     ahci_disks: &[&Path],
 ) -> Option<Invocation> {
+    qemu_invocation_fw(root, iso_path, container, disks, ahci_disks, &[])
+}
+
+/// [`qemu_invocation`] with slirp `hostfwd` rules (packet 46: the tabshell
+/// combined mode publishes guest :2222/:2226 on the container loopback so
+/// the lane's real OpenSSH client and the PPM fetch reach the guest through
+/// `10.0.2.15`). Empty slice = the established invocation, byte-identical.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qemu_invocation_fw(
+    root: &Path,
+    iso_path: &Path,
+    container: &str,
+    disks: &[&Path],
+    ahci_disks: &[&Path],
+    hostfwds: &[(&str, u16, u16)],
+) -> Option<Invocation> {
     // The A3 mock response and the I2 payload response must exist
     // before the VM starts: written after `iso()` wiped the dir (the
     // `disk.img` precedent).
@@ -192,7 +204,7 @@ pub(crate) fn qemu_invocation(
     if host_qemu() {
         let iso = iso_path.display().to_string();
         let monitor = format!("tcp:127.0.0.1:{port},server,nowait");
-        let mut args = qemu_std_args(&iso, &monitor);
+        let mut args = qemu_std_args_fw(&iso, &monitor, "stdio", hostfwds);
         for d in disks {
             args.push("-drive".into());
             args.push(format!("file={},if=ide,format=raw", d.display()));
@@ -242,7 +254,7 @@ pub(crate) fn qemu_invocation(
         "qemu-system-x86_64".into(),
     ];
     let monitor = format!("tcp:0.0.0.0:{port},server,nowait");
-    args.extend(qemu_std_args("/iso/os.iso", &monitor));
+    args.extend(qemu_std_args_fw("/iso/os.iso", &monitor, "stdio", hostfwds));
     for d in disks {
         // The iso dir is bind-mounted at /iso and the images were
         // created inside it (see `smoke_install`), so they're visible

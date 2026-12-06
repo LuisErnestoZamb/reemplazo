@@ -175,6 +175,12 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(150);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Packet 46: the one-shot PPM port published beside the sshd.
+const SHOT_PORT: u16 = 2226;
+/// The ssh/screenshot/fetch phase budget (the sshd session itself is a
+/// blocking session in the guest; a cold connect retries inside this).
+const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+
 struct Observer {
     rx: mpsc::Receiver<String>,
     /// Lines received but not yet consumed by a marker wait. A wait consumes
@@ -491,6 +497,144 @@ fn sample_idle_cpu(container: Option<&str>, child: &Child) -> Result<u32, String
     Ok(median_permille(&mut samples))
 }
 
+/// Run one command in the guest through the container's real OpenSSH client
+/// (the `smoke-ssh` interop flags), or the host's `ssh` on the host backend.
+fn run_guest_ssh(
+    container: Option<&str>,
+    key: &str,
+    command: &str,
+) -> Result<std::process::Output, String> {
+    let mut cmd = match container {
+        Some(name) => {
+            let mut cmd = Command::new("docker");
+            cmd.args(["exec", "-e", "LANG=en_US.UTF-8", name, "ssh"]);
+            cmd
+        }
+        None => Command::new("ssh"),
+    };
+    cmd.args([
+        "-i",
+        key,
+        "-p",
+        "2222",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "GlobalKnownHostsFile=/dev/null",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "PreferredAuthentications=publickey",
+        "-o",
+        "ConnectTimeout=3",
+        "reemplazo@127.0.0.1",
+        command,
+    ]);
+    cmd.output()
+        .map_err(|error| format!("cannot run the guest ssh: {error}"))
+}
+
+/// Packet 46 increment 5 / §3: the real screenshot scene. An authenticated
+/// `ssh … screenshot` ARMS the one-shot port for this peer; the PPM is then
+/// fetched off the raw port (never an HMP `screendump`), and its header,
+/// exact length (`header + w*h*3`) and the lane's own Home-scene probes are
+/// asserted against the streamed bytes.
+fn screenshot_scene(iso_dir: &Path, container: Option<&str>) -> Result<(), String> {
+    let host_key = iso_dir.join(INTEROP_KEY_FILE);
+    let key = if container.is_some() {
+        "/iso/interop_key".to_string()
+    } else {
+        host_key.display().to_string()
+    };
+    let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
+    loop {
+        let out = run_guest_ssh(container, &key, "screenshot")?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for line in text.lines() {
+            println!("tabshell|screenshot| {line}");
+        }
+        if out.status.success() && text.contains("screenshot: armed") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the screenshot exec never armed :{SHOT_PORT} within {SCREENSHOT_TIMEOUT:?}"
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    let path = iso_dir.join("tabshell-shot.ppm");
+    let _ = std::fs::remove_file(&path);
+    match container {
+        Some(name) => {
+            let script =
+                format!("exec 3<>/dev/tcp/127.0.0.1/{SHOT_PORT}; cat <&3 > /iso/tabshell-shot.ppm");
+            let out = Command::new("docker")
+                .args(["exec", name, "bash", "-c", &script])
+                .output()
+                .map_err(|error| format!("cannot run the PPM fetch: {error}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "the PPM fetch failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        None => {
+            let mut stream = TcpStream::connect(("127.0.0.1", SHOT_PORT))
+                .map_err(|error| format!("cannot connect :{SHOT_PORT}: {error}"))?;
+            let mut bytes = Vec::new();
+            stream
+                .read_to_end(&mut bytes)
+                .map_err(|error| format!("cannot read the PPM: {error}"))?;
+            std::fs::write(&path, &bytes)
+                .map_err(|error| format!("cannot save {}: {error}", path.display()))?;
+        }
+    }
+    let bytes =
+        std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let frame =
+        Ppm::parse(&bytes).map_err(|error| format!("the fetched dump is not a P6 PPM: {error}"))?;
+    let header = format!("P6\n{} {}\n255\n", frame.width, frame.height);
+    if !bytes.starts_with(header.as_bytes()) {
+        return Err("the fetched dump's header is not `P6\\n<w> <h>\\n255\\n`".into());
+    }
+    let expected = header.len() + frame.width * frame.height * 3;
+    if bytes.len() != expected {
+        return Err(format!(
+            "PPM length {} != header + w*h*3 ({expected})",
+            bytes.len()
+        ));
+    }
+    // The lane's own Home scene must hold in the **streamed** image: the
+    // content background and the tab bar, not an HMP screendump.
+    let probes = [
+        (
+            model::PROBE_CONTENT.0,
+            model::PROBE_CONTENT.1,
+            model::HOME_BG,
+        ),
+        (model::PROBE_BAR_BG.0, model::PROBE_BAR_BG.1, model::BAR_BG),
+    ];
+    wmtest::assert_pixels(&frame, &probes).map_err(|error| format!("screenshot: {error}"))?;
+    println!(
+        "tabshell: screenshot: {}x{} P6, {} bytes, Home probes exact",
+        frame.width,
+        frame.height,
+        bytes.len()
+    );
+    Ok(())
+}
+
 fn drive(
     root: &Path,
     iso_dir: &Path,
@@ -539,6 +683,9 @@ fn drive(
             "bar",
             bounded(session, STEP_TIMEOUT),
         )?;
+        // Packet 46: combined mode's first real service step — the lazy DHCP
+        // proof prints its marker once (and never `DHCP_OK`).
+        observer.wait("TABSHELL_DHCP_OK", bounded(session, STEP_TIMEOUT))?;
         observer.wait(model::MARK_FAULT_RESUME, bounded(session, STEP_TIMEOUT))?;
         // Increment 2: the Home tab and the launcher's keyboard selection.
         expect_scene(
@@ -815,6 +962,11 @@ fn drive(
             "home-after-close",
             bounded(session, STEP_TIMEOUT),
         )?;
+
+        // Packet 46 increment 5: the screenshot over the real port. The
+        // Home scene is on screen, the authenticated exec arms :2226, and
+        // the PPM is asserted from the socket read.
+        screenshot_scene(iso_dir, container.as_deref())?;
         Ok(())
     })();
 
@@ -854,9 +1006,18 @@ pub(crate) fn tabshell(root: &Path) -> bool {
     } else {
         "/iso/tabshell.ppm".to_string()
     };
-    let Some((prog, args, container, mock)) =
-        qemu_invocation(root, &iso_path, &vm_container(root, "tabshell"), &[], &[])
-    else {
+    let Some((prog, args, container, mock)) = crate::qemu::qemu_invocation_fw(
+        root,
+        &iso_path,
+        &vm_container(root, "tabshell"),
+        &[],
+        &[],
+        // Combined mode (packet 46): guest sshd and the one-shot screenshot
+        // port are published on the container loopback, where the lane's
+        // real OpenSSH client (docker exec) and the PPM fetch reach them via
+        // slirp's guest address 10.0.2.15.
+        &[("0.0.0.0", 2222, 2222), ("0.0.0.0", SHOT_PORT, SHOT_PORT)],
+    ) else {
         return false;
     };
     // F1.5b note: `-device usb-mouse` is deliberately NOT added here. QEMU's

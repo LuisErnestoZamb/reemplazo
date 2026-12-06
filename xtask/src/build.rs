@@ -616,10 +616,81 @@ pub(crate) fn iso_wm(root: &Path) -> bool {
 /// `hello` slot plus the `tabshell` mode flag. The kernel's tab-shell branch
 /// needs no NIC (it precedes the network chain), so the lane asserts only
 /// `BOOT_OK … E1000_OK` and then the shell's own markers.
+///
+/// Packet 46: the same ISO also stages the 64-byte `sshd` module, so the boot
+/// is the **combined mode** (shell + sshd/netlog/screenshot). The shipped
+/// kernel therefore runs the service pump, and the lane proves the PPM dump
+/// over the real port. One keypair serves as the host key and the lane's
+/// `interop_key` client key (the hwtest ISO does the same).
 pub(crate) fn iso_tabshell(root: &Path) -> bool {
-    iso_inner_ex(
+    if !iso_inner_ex(
         root, false, false, false, false, false, false, false, false, true,
-    )
+    ) {
+        return false;
+    }
+    stage_tabshell_sshd_module(root)
+}
+
+/// Stage the combined-mode `sshd.bin` (64 B: host seed ‖ authorized key) and
+/// insert its `module2 … sshd` line into the tab-shell ISO's GRUB config.
+fn stage_tabshell_sshd_module(root: &Path) -> bool {
+    let iso_root = root.join("target/iso-root");
+    let mut client_seed = [0u8; 32];
+    let mut server_seed = [0u8; 32];
+    let mut authorized = Vec::new();
+    if let Err(e) = generate_ssh_smoke_keys(
+        &iso_root,
+        &mut client_seed,
+        &mut server_seed,
+        &mut authorized,
+    ) {
+        eprintln!("xtask tabshell: cannot write the sshd keys: {e}");
+        return false;
+    }
+    let key_file = iso_root.join(INTEROP_KEY_FILE);
+    let raw_key = match std::fs::read(&key_file) {
+        Ok(raw) => raw,
+        Err(e) => {
+            eprintln!("xtask tabshell: cannot read {}: {e}", key_file.display());
+            return false;
+        }
+    };
+    let (seed, public) = match parse_openssh_ed25519(&raw_key) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("xtask tabshell: cannot parse {}: {e}", key_file.display());
+            return false;
+        }
+    };
+    let mut module = [0u8; 64];
+    module[..32].copy_from_slice(&seed);
+    module[32..].copy_from_slice(&public);
+    if let Err(e) = std::fs::write(iso_root.join("boot/sshd.bin"), module) {
+        eprintln!("xtask tabshell: cannot write boot/sshd.bin: {e}");
+        return false;
+    }
+    let cfg_path = iso_root.join("boot/grub/grub.cfg");
+    let cfg = match std::fs::read_to_string(&cfg_path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("xtask tabshell: cannot read {}: {e}", cfg_path.display());
+            return false;
+        }
+    };
+    let cfg = cfg.replacen(
+        "    module2 /boot/tabshell.flag tabshell\n    boot\n",
+        "    module2 /boot/tabshell.flag tabshell\n    module2 /boot/sshd.bin sshd\n    boot\n",
+        1,
+    );
+    if !cfg.contains("module2 /boot/sshd.bin sshd") {
+        eprintln!("xtask tabshell: base grub.cfg has no tabshell insertion point");
+        return false;
+    }
+    if let Err(e) = std::fs::write(&cfg_path, cfg) {
+        eprintln!("xtask tabshell: cannot write {}: {e}", cfg_path.display());
+        return false;
+    }
+    true
 }
 
 /// Hito 6: stage the actual `user-git` ELF in the loader's one `hello`

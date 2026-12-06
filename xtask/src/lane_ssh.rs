@@ -15,7 +15,7 @@ use crate::lane_common::{
     vm_container, wait_for_markers,
 };
 use crate::mocks::write_chat_mock;
-use crate::qemu::{host_qemu, qemu_std_args_ex, rm_container, stop_vm};
+use crate::qemu::{host_qemu, qemu_std_args_ex, qemu_std_args_fw, rm_container, stop_vm};
 use crate::{TOOLS_IMAGE, sh};
 
 /// S5 + the OpenSSH interop phase: the two-VM sshd proof
@@ -197,6 +197,21 @@ pub(crate) const INTEROP_COMMAND: &str = "echo INTEROP_OK";
 /// The token the remote `echo` must produce back on the client's
 /// stdout.
 pub(crate) const INTEROP_TOKEN: &str = "INTEROP_OK";
+/// Packet 46: the one-shot PPM port the server VM publishes beside :2222.
+pub(crate) const SHOT_PORT: u16 = 2226;
+/// Budget for the screenshot exec + PPM fetch (the sshd may still be closing
+/// the previous session or opening its next window).
+pub(crate) const SSH_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Budget for the reboot verdict: the guest serial lines and the `-no-reboot`
+/// QEMU exit must both be observed inside it (packet 46 §2 increment 5).
+pub(crate) const SSH_REBOOT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The server serial lines a remote reboot must produce, in order. The
+/// second is `power::reboot`'s own first line (the 8042 reset path), so the
+/// command is proven to have reached the self-reset rather than a stub.
+pub(crate) const SSH_REBOOT_SERIAL: [&str; 2] = [
+    "sshd: reboot requested over ssh",
+    "power: reboot via the 8042 reset line",
+];
 
 /// One ed25519 keypair for the harness, from **one** `ssh-keygen`
 /// invocation: the OpenSSH private-key file (`<iso>/interop_key`,
@@ -421,6 +436,158 @@ pub(crate) fn parse_openssh_ed25519(file: &[u8]) -> std::io::Result<([u8; 32], [
     Ok((seed, public))
 }
 
+/// Packet 46 increment 5: the third connection — `ssh screenshot` arms the
+/// one-shot port for this authenticated peer, the PPM is fetched off the raw
+/// port inside the container's namespace, and the bytes are validated on the
+/// host (never an HMP screendump).
+pub(crate) fn run_screenshot_probe(container: &str, iso_dir: &Path) -> bool {
+    let deadline = Instant::now() + SSH_SCREENSHOT_TIMEOUT;
+    let mut armed = false;
+    while Instant::now() < deadline {
+        match docker_ssh_command(container, "2222", "screenshot").output() {
+            Ok(output) => {
+                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&output.stderr));
+                for line in text.lines() {
+                    println!("smoke-ssh|screenshot| {line}");
+                }
+                if output.status.success() && text.contains("screenshot: armed") {
+                    armed = true;
+                    break;
+                }
+                if text.contains("Permission denied") {
+                    eprintln!(
+                        "smoke-ssh: FAIL — OpenSSH got a publickey verdict for the screenshot exec"
+                    );
+                    return false;
+                }
+            }
+            Err(e) => {
+                eprintln!("smoke-ssh: cannot run the screenshot ssh: {e}");
+                return false;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if !armed {
+        eprintln!("smoke-ssh: FAIL — the screenshot exec never armed :{SHOT_PORT}");
+        return false;
+    }
+
+    let script =
+        format!("exec 3<>/dev/tcp/127.0.0.1/{SHOT_PORT}; cat <&3 > /iso/smoke-ssh-shot.ppm");
+    match Command::new("docker")
+        .args(["exec", container, "bash", "-c", &script])
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!("smoke-ssh: FAIL — the PPM fetch exited {status}");
+            return false;
+        }
+        Err(e) => {
+            eprintln!("smoke-ssh: FAIL — cannot run the PPM fetch: {e}");
+            return false;
+        }
+    }
+    let path = iso_dir.join("smoke-ssh-shot.ppm");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("smoke-ssh: FAIL — cannot read {}: {e}", path.display());
+            return false;
+        }
+    };
+    match validate_shot_dump(&bytes) {
+        Ok((width, height)) => {
+            println!(
+                "smoke-ssh: screenshot PASS — {width}x{height} P6, {} bytes over :{SHOT_PORT}",
+                bytes.len()
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!("smoke-ssh: FAIL — {e}");
+            false
+        }
+    }
+}
+
+/// Header and size validation for one fetched P6 dump: the exact
+/// `P6\n<w> <h>\n255\n` header and `len == header + w*h*3` (3 bytes per
+/// pixel, not the 4-byte framebuffer element). Host-tested with fixtures.
+pub(crate) fn validate_shot_dump(bytes: &[u8]) -> Result<(usize, usize), String> {
+    let frame = crate::wmtest::Ppm::parse(bytes)
+        .map_err(|e| format!("the fetched screenshot is not a P6 PPM: {e}"))?;
+    let header = format!("P6\n{} {}\n255\n", frame.width, frame.height);
+    if !bytes.starts_with(header.as_bytes()) {
+        return Err("the screenshot header is not `P6\\n<w> <h>\\n255\\n`".into());
+    }
+    let expected = header.len() + frame.width * frame.height * 3;
+    if bytes.len() != expected {
+        return Err(format!(
+            "screenshot length {} != header + w*h*3 ({expected})",
+            bytes.len()
+        ));
+    }
+    Ok((frame.width, frame.height))
+}
+
+/// Packet 46 increment 5: the remote `reboot`. The exec must reach
+/// `power::reboot` (both serial lines), and `-no-reboot` must end the server
+/// QEMU process within [`SSH_REBOOT_TIMEOUT`]. It never installs: the command
+/// path in `sshd/channel.rs` only calls `crate::power::reboot`.
+pub(crate) fn run_reboot_probe(container: &str, server_log: &Path) -> bool {
+    match docker_ssh_command(container, "2222", "reboot").output() {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            for line in text.lines() {
+                println!("smoke-ssh|reboot| {line}");
+            }
+            if text.contains("Permission denied") {
+                eprintln!("smoke-ssh: FAIL — OpenSSH got a publickey verdict for reboot");
+                return false;
+            }
+        }
+        Err(e) => {
+            eprintln!("smoke-ssh: cannot run the reboot ssh: {e}");
+            return false;
+        }
+    }
+    if !wait_for_file_markers(
+        server_log,
+        &SSH_REBOOT_SERIAL,
+        Instant::now() + SSH_REBOOT_TIMEOUT,
+    ) {
+        eprintln!(
+            "smoke-ssh: FAIL — server serial did not show {:?} within {SSH_REBOOT_TIMEOUT:?}",
+            SSH_REBOOT_SERIAL
+        );
+        return false;
+    }
+    // `-no-reboot`: a guest reset ends the server QEMU process. Scan /proc
+    // rather than depend on `pgrep` being installed in the tools image.
+    let scan = "for p in /proc/[0-9]*; do grep -qa sshd-server.img \"$p/cmdline\" 2>/dev/null && exit 0; done; exit 1";
+    let deadline = Instant::now() + SSH_REBOOT_TIMEOUT;
+    loop {
+        let status = Command::new("docker")
+            .args(["exec", container, "sh", "-c", scan])
+            .status();
+        if matches!(status, Ok(s) if !s.success()) {
+            println!("smoke-ssh: reboot PASS — the 8042 reset exited the server VM (-no-reboot)");
+            return true;
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "smoke-ssh: FAIL — the server VM is still running {SSH_REBOOT_TIMEOUT:?} after the reboot request"
+            );
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// Build and run the two QEMUs in one container; assert the client's
 /// markers on stdout and the server's on its serial file. Every exit
 /// path kills the container (the orphan discipline).
@@ -465,12 +632,13 @@ pub(crate) fn run_two_vm_ssh(
     };
 
     // VM1: serial to the bind-mounted iso dir, guest :2222 published on
-    // the container's loopback (VM2's slirp gateway).
-    let mut server_args = qemu_std_args_ex(
+    // the container's loopback (VM2's slirp gateway), plus packet 46's
+    // one-shot screenshot port :2226 for the third phase.
+    let mut server_args = qemu_std_args_fw(
         "/iso/os.iso",
         &format!("tcp:0.0.0.0:{},server,nowait", monitor_port_n(root, 1)),
         "file:/iso/sshd-server-serial.log",
-        Some(("0.0.0.0", 2222, 2222)),
+        &[("0.0.0.0", 2222, 2222), ("0.0.0.0", SHOT_PORT, SHOT_PORT)],
     );
     server_args.push("-drive".into());
     server_args.push(format!("file=/iso/{server_name},if=ide,format=raw"));
@@ -551,6 +719,22 @@ pub(crate) fn run_two_vm_ssh(
         eprintln!("smoke-ssh: interop skipped (the client VM's chain failed first)");
         false
     };
+    // Packet 46 increment 5: the third/fourth connections of the same boot.
+    // The screenshot exec arms :2226 (authenticated, peer-bound) and the PPM
+    // is fetched off the raw port; then `reboot` must reach the 8042 reset
+    // and exit the server VM (`-no-reboot`).
+    let screenshot_ok = if interop_ok {
+        run_screenshot_probe(&container, iso_dir)
+    } else {
+        eprintln!("smoke-ssh: screenshot skipped (no authenticated interop session)");
+        false
+    };
+    let reboot_ok = if screenshot_ok {
+        run_reboot_probe(&container, &server_log)
+    } else {
+        eprintln!("smoke-ssh: reboot skipped (the screenshot phase failed first)");
+        false
+    };
     if interop_ok {
         // The kernel prints SSHD_INTEROP_OK only after the interop
         // session completed; get it into the bind-mounted serial file
@@ -593,7 +777,8 @@ pub(crate) fn run_two_vm_ssh(
     let client_forbidden = forbidden_ssh_serial_marker(&client_serial);
     let server_forbidden = forbidden_ssh_serial_marker(&server_serial);
     let serials_ok = client_forbidden.is_none() && server_forbidden.is_none();
-    let positive_ok = client_ok && interop_ok && server_ok && serials_ok;
+    let positive_ok =
+        client_ok && interop_ok && screenshot_ok && reboot_ok && server_ok && serials_ok;
 
     // A successful run must leave its server stream available for independent
     // review. Do not call the lane green if that evidence cannot be retained.
@@ -610,7 +795,8 @@ pub(crate) fn run_two_vm_ssh(
 
     if let Some(retained) = retained_server_log {
         println!(
-            "smoke-ssh: PASS — client {}; server {}; interop OpenSSH echoed {INTEROP_TOKEN}",
+            "smoke-ssh: PASS — client {}; server {}; interop OpenSSH echoed {INTEROP_TOKEN}; \
+             screenshot PPM over :{SHOT_PORT}; remote reboot reset the VM",
             SSH_CLIENT_MARKERS.join(" + "),
             SSH_SERVER_MARKERS.join(" + ")
         );
@@ -635,6 +821,12 @@ pub(crate) fn run_two_vm_ssh(
             "smoke-ssh: FAIL — OpenSSH interop phase failed within {SSH_INTEROP_TIMEOUT:?} \
              (server verdicts are in the serial dump below)"
         );
+    }
+    if interop_ok && !screenshot_ok {
+        eprintln!("smoke-ssh: FAIL — the screenshot exec/fetch phase failed");
+    }
+    if screenshot_ok && !reboot_ok {
+        eprintln!("smoke-ssh: FAIL — the remote reboot did not reset the server VM");
     }
     if !server_ok {
         eprintln!(
@@ -684,6 +876,49 @@ pub(crate) fn retain_ssh_server_serial(root: &Path, server_log: &Path) -> std::i
     Ok(retained)
 }
 
+/// One real-OpenSSH invocation inside the tools container, with the
+/// interop phase's exact flags. Shared by the interop `echo`, the
+/// screenshot exec and the remote reboot so all three exercise the same
+/// client path (packet 46 §2 increment 5).
+///
+/// The macOS client sends `env LANG=…` before `exec` (its ssh_config has
+/// `SendEnv LANG LC_*`); the container shipped without LANG, so the env
+/// request never happened here and a server that drops on it (the
+/// `TrailingGarbage` bug behind the live-hardware exec failure) passed
+/// QEMU. Setting LANG makes this harness exercise the same request path
+/// as the real machine.
+fn docker_ssh_command(container: &str, port: &str, command: &str) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.args([
+        "exec",
+        "-e",
+        "LANG=en_US.UTF-8",
+        container,
+        "ssh",
+        "-i",
+        INTEROP_KEY_CONTAINER,
+        "-p",
+        port,
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "GlobalKnownHostsFile=/dev/null",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "PreferredAuthentications=publickey",
+        "-o",
+        "ConnectTimeout=3",
+        "reemplazo@127.0.0.1",
+        command,
+    ]);
+    cmd
+}
+
 /// The OpenSSH interop phase of `smoke-ssh`: run a **real** OpenSSH
 /// client (the tools container's `ssh`, Debian's own package) against
 /// VM1's sshd as its *second* connection, and require the exec output
@@ -715,45 +950,11 @@ pub(crate) fn run_openssh_interop(container: &str, port: &str) -> bool {
         .stderr(Stdio::null())
         .status();
 
-    let ssh_args = [
-        "exec",
-        // The macOS client sends `env LANG=…` before `exec` (its
-        // ssh_config has `SendEnv LANG LC_*`); the container shipped
-        // without LANG, so the env request never happened here and a
-        // server that drops on it (the `TrailingGarbage` bug behind
-        // the live-hardware exec failure) passed QEMU. Setting LANG
-        // makes this harness exercise the same request path as the
-        // real machine.
-        "-e",
-        "LANG=en_US.UTF-8",
-        container,
-        "ssh",
-        "-i",
-        INTEROP_KEY_CONTAINER,
-        "-p",
-        port,
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "GlobalKnownHostsFile=/dev/null",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "IdentitiesOnly=yes",
-        "-o",
-        "PreferredAuthentications=publickey",
-        "-o",
-        "ConnectTimeout=3",
-        "reemplazo@127.0.0.1",
-        INTEROP_COMMAND,
-    ];
     let deadline = Instant::now() + SSH_INTEROP_TIMEOUT;
     let mut attempt = 0usize;
     loop {
         attempt += 1;
-        let out = Command::new("docker").args(ssh_args).output();
+        let out = docker_ssh_command(container, port, INTEROP_COMMAND).output();
         match out {
             Ok(o) => {
                 let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -1021,5 +1222,47 @@ mod tests {
         ];
         let serial = allowed.join("\n");
         assert_eq!(forbidden_ssh_serial_marker(&serial), None);
+    }
+
+    /// Packet 46: the screenshot validation accepts exactly a P6 with the
+    /// header it prints and `header + w*h*3` bytes, and refuses a short body
+    /// or a non-P6 header (the two ways a truncated/teed dump could look
+    /// "close enough").
+    #[test]
+    fn screenshot_dump_validation_is_header_and_size_exact() {
+        let mut valid = b"P6\n4 3\n255\n".to_vec();
+        valid.extend(std::iter::repeat_n(0u8, 4 * 3 * 3));
+        assert_eq!(validate_shot_dump(&valid), Ok((4, 3)));
+
+        let mut short = valid.clone();
+        short.pop();
+        assert!(
+            validate_shot_dump(&short).is_err(),
+            "a short body must be refused (by the parser or the length check)"
+        );
+
+        let mut wrong_magic = valid.clone();
+        wrong_magic[1] = b'3';
+        assert!(validate_shot_dump(&wrong_magic).is_err());
+
+        // 4 B/px (the framebuffer element) is not a P6 body.
+        let mut four_byte = b"P6\n4 3\n255\n".to_vec();
+        four_byte.extend(std::iter::repeat_n(0u8, 4 * 3 * 4));
+        assert!(validate_shot_dump(&four_byte).is_err());
+    }
+
+    /// Packet 46: the reboot verdict strings are the kernel's own, pinned so
+    /// a reworded `channel.rs`/`power.rs` cannot silently turn the phase into
+    /// a no-op assertion.
+    #[test]
+    fn reboot_serial_vector_is_pinned() {
+        assert_eq!(
+            SSH_REBOOT_SERIAL,
+            [
+                "sshd: reboot requested over ssh",
+                "power: reboot via the 8042 reset line"
+            ]
+        );
+        assert_eq!(SHOT_PORT, 2226);
     }
 }
