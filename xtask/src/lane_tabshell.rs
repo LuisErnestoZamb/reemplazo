@@ -768,23 +768,28 @@ fn drive(
         observer.wait("TABSHELL_DHCP_OK", bounded(session, STEP_TIMEOUT))?;
         // D-53: the periodic boot-ring report. The lazy DHCP lease has just
         // been proven, so the wire carried frames both ways: `tx` and `rx` must
-        // be non-zero (zero would mean the counters never ran or the OFFFER/ACK
+        // be non-zero (zero would mean the counters never ran or the OFFER/ACK
         // path broke), and `err` must be zero (QEMU's e1000 never fails a
         // transmit; a failure here is a driver regression, not a flaky run).
+        // The first report of the boot may predate the lease, so a report is
+        // only accepted once it carries real traffic — bounded by one deadline.
         // The percentage's exact value depends on QEMU's scheduling, so only
-        // its range is pinned — the quantitative idle gate is the existing
+        // its range is pinned; the quantitative idle gate is the existing
         // `TABSHELL_IDLE_CPU_PM` sample below.
-        let first_report = observer.wait_idle_report(bounded(session, STEP_TIMEOUT))?;
+        let report_deadline = bounded(session, STEP_TIMEOUT);
+        let mut first_report = observer.wait_idle_report(report_deadline)?;
+        while first_report.tx == 0 || first_report.rx == 0 {
+            if Instant::now() >= report_deadline {
+                return Err(format!(
+                    "no periodic report after the proven lease carried traffic: {first_report:?}"
+                ));
+            }
+            first_report = observer.wait_idle_report(report_deadline)?;
+        }
         if first_report.percent > 100 {
             return Err(format!(
                 "idle report percentage out of range: {}",
                 first_report.percent
-            ));
-        }
-        if first_report.tx == 0 || first_report.rx == 0 {
-            return Err(format!(
-                "idle report counters saw no DHCP traffic: tx={} rx={} (the lease was proven)",
-                first_report.tx, first_report.rx
             ));
         }
         if first_report.err != 0 {
