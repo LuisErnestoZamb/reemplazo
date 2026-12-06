@@ -30,6 +30,16 @@ against the dispatch and the tree:
    `kernel/src`, `userlib`, `xtask`): `mbi::check_module` (`mbi/src/lib.rs:116`)
    validates only null/reversed/empty/too-large. The handshake is genuinely new.
 
+**Re-verification pass (2026-12-06, at `c1336fa`).** The re-dispatched author
+(GLM-5.3-Flash) re-read every §1 anchor and every §0(c)/(d) claim at HEAD:
+all hold — ABI `0..=41`, no version concept anywhere; `HELLO_MODULE_CAP`
+4 MiB on both sides (`module.rs:16` / `build.rs:759`); `DOWNLOAD_CAP` 4 MiB
+(`mock.rs:25`); `MAX_PAYLOAD_FILES = 8` (`payload.rs:5`);
+`user/hello/src/main.rs` = 29 lines; `GIT_IMAGE = b"/GIT.ELF"` (`spawn.rs:66`);
+`netprove_https` opt-in only (`install.rs:864`); the runtime-staged URL +
+redaction pattern (`git_real.rs`); D-48/D-50 as cited; `Cargo.toml:3,11`.
+Secret-boundary grep over this file: zero URL/name matches. No lane was run.
+
 ## §0 Scope — the split design
 
 ### (a) The crate inventory
