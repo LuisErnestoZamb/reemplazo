@@ -259,8 +259,8 @@ pub(crate) mod tests {
             "the timer slice must do the bounded network step"
         );
         assert!(
-            !irq_step.contains("serve_ready"),
-            "the timer slice must never block on an sshd session"
+            irq_step.contains("serve_ready"),
+            "the timer slice pumps the non-blocking sshd step (wedge fix: serve_ready never blocks)"
         );
         assert!(
             irq_step.contains("due(&LAST_TIMER_TICK)"),

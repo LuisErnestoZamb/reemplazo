@@ -190,6 +190,16 @@ pub fn tick_timer() {
     // both call sites, no reference escapes this call.
     let stack = unsafe { &mut *(ptr) };
     network_step(stack);
+    // Non-blocking sshd step (wedge fix): safe from the timer path because
+    // serve_ready never spins on a clock deadline — it stores progress and
+    // returns. Both pump paths advance the session.
+    // SAFETY: as above; `CONFIG` was written by `arm` before `ARMED`.
+    let cfg = unsafe { (*CONFIG.0.get()).as_ref() };
+    if let Some(cfg) = cfg {
+        crate::netstack::set_soft_tx(true);
+        crate::sshd::serve_ready(stack, cfg);
+        crate::netstack::set_soft_tx(false);
+    }
     // D-54 amendment: the bar's draw lives on the timer path, right after the
     // step that refreshed the DHCP state. A parked shell still reports.
     crate::status_bar::tick(stack);

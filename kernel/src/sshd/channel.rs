@@ -226,7 +226,7 @@ pub(super) fn channel_phase(stack: &mut Stack, wire: &mut Conn<'_, '_>) -> Wire 
 /// The S5b internal command handler: `echo <args>` only. A real shell
 /// (pipes, builtins, git-upload-pack) is the later shell/session
 /// milestone; this exists so bytes demonstrably cross the channel.
-fn run_command(
+pub(super) fn run_command(
     stack: &mut Stack,
     command: &[u8],
 ) -> ([u8; ssh_wire::EXEC_COMMAND_MAX], usize, u32) {
