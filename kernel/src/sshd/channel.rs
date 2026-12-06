@@ -401,6 +401,13 @@ fn run_command(
             .sockets
             .get::<tcp::Socket>(stack.listen_handle)
             .remote_endpoint();
+        // The operator dials OUR address (the local side of this authenticated
+        // connection), never the peer's: the old hint echoed the client's IP
+        // back and `nc <client> 2226` could only ever fail.
+        let local = stack
+            .sockets
+            .get::<tcp::Socket>(stack.listen_handle)
+            .local_endpoint();
         let text = match peer {
             Some(endpoint) => {
                 if crate::screenshot::arm(stack, endpoint.addr) {
@@ -408,12 +415,21 @@ fn run_command(
                         "sshd: screenshot armed on :{} for {endpoint}",
                         crate::screenshot::PORT
                     );
+                    let fetch = match local {
+                        Some(local) => alloc::format!(
+                            "fetch: nc {} {} > screen.ppm",
+                            local.addr,
+                            crate::screenshot::PORT
+                        ),
+                        None => alloc::format!(
+                            "fetch: nc <this-host-ip> {} > screen.ppm",
+                            crate::screenshot::PORT
+                        ),
+                    };
                     alloc::format!(
-                        "screenshot: armed on :{} for {}; fetch: nc {} {} > screen.ppm\n",
+                        "screenshot: armed on :{} for {}; {fetch}\n",
                         crate::screenshot::PORT,
-                        endpoint.addr,
-                        endpoint.addr,
-                        crate::screenshot::PORT
+                        endpoint.addr
                     )
                 } else {
                     "screenshot: cannot arm the one-shot port\n".to_string()
