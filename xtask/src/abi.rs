@@ -1195,6 +1195,38 @@ mod tests {
         }
     }
 
+    /// The IPC handle is part of the ABI's cross-representation contract:
+    /// `userlib::ipc_handle` must encode exactly what kernel `ipc::handle`
+    /// encodes (`IPC_TAG | slot`, slot only). A full PID leaked its
+    /// generation bits into the handle, the kernel read them as a huge slot
+    /// index and refused every send with EPERM — the tab shell's
+    /// shell→recycled-child key forward (the `tabshell` lane's F1).
+    #[test]
+    fn userlib_ipc_handle_encodes_the_slot_only() {
+        // Kernel `src/userland/process.rs`: MAX_PROCS = 8, PID_SLOT_BITS = 8.
+        const MAX_PROCS: u64 = 8;
+        const SLOT_BITS: u32 = 8;
+        assert_eq!(userlib::PID_SLOT_BITS, SLOT_BITS);
+        for generation in 0..8u32 {
+            for slot in 1..MAX_PROCS as u32 {
+                let pid = (generation << SLOT_BITS) | slot;
+                let handle = userlib::ipc_handle(pid);
+                assert_eq!(handle, userlib::IPC_TAG | u64::from(slot));
+                // The kernel decodes `handle - IPC_TAG` as the slot and
+                // refuses anything outside `1..MAX_PROCS`; every generation
+                // must decode to the same valid slot.
+                let decoded = handle - userlib::IPC_TAG;
+                assert!(
+                    (1..MAX_PROCS).contains(&decoded),
+                    "generation {generation} slot {slot} decoded to {decoded}"
+                );
+            }
+        }
+        // The exact regression: slot 2 with generation 1 (a recycled slot)
+        // must still address slot 2, never (1 << 8) | 2.
+        assert_eq!(userlib::ipc_handle(0x0102) - userlib::IPC_TAG, 2);
+    }
+
     /// The prose summary is a second, human-facing statement of the table's
     /// size and lower/upper bounds. Its wording may change, but deleting it or
     /// leaving stale count/range values after adding a syscall is ABI drift.

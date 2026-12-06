@@ -438,6 +438,10 @@ impl Shell {
         }
         match target {
             Content::Home => {
+                // Focus landing on Home always shows the list from row 0 —
+                // Esc, a close and a crash all return here with the same
+                // scene (the lane pins it as HOME_SCENE).
+                self.launcher.reset();
                 self.show_home()?;
                 self.shown = Some(Content::Home);
                 Ok(())

@@ -1621,6 +1621,7 @@ dependencies = [
  "ssh-wire",
  "user-gpui",
  "user-tabshell",
+ "userlib",
 ]
 
 [[package]]

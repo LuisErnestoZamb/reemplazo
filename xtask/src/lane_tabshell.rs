@@ -130,6 +130,12 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct Observer {
     rx: mpsc::Receiver<String>,
+    /// Lines received but not yet consumed by a marker wait. A wait consumes
+    /// the stream **in order up to its marker** and keeps the rest: markers
+    /// that arrive together must never be dropped by a drain (the crash
+    /// sequence emits `USER_FAULT_OK`, `CRASH_TAB_CLOSED`, `TAB_ACTIVE` and
+    /// `SHELL_ALIVE` in one burst).
+    pending: std::collections::VecDeque<String>,
     lines: Vec<String>,
     fatal: bool,
 }
@@ -138,73 +144,74 @@ impl Observer {
     fn new(rx: mpsc::Receiver<String>) -> Self {
         Self {
             rx,
+            pending: std::collections::VecDeque::new(),
             lines: Vec::new(),
             fatal: false,
         }
     }
 
-    fn record(&mut self, line: String) {
+    /// Record one received line: print it, keep it for the failure dump and
+    /// queue it for the marker waits.
+    fn store(&mut self, line: String) {
         println!("tabshell| {line}");
         self.fatal |= line.contains("FATAL") || line.contains("PANIC");
-        self.lines.push(line);
+        self.lines.push(line.clone());
+        self.pending.push_back(line);
     }
 
-    fn drain(&mut self) {
+    /// Move every currently-available line into the pending queue (used by
+    /// the scene and no-reboot checks, which must observe without consuming).
+    fn pump(&mut self) {
         while let Ok(line) = self.rx.try_recv() {
-            self.record(line);
+            self.store(line);
         }
     }
 
-    /// Wait for `marker` (substring) in order. A guest halt or a timeout is a
-    /// named failure, never a skipped assertion.
+    /// Wait for `marker` (substring) in stream order. Every earlier line is
+    /// consumed; later lines stay queued for the next wait. A guest halt or a
+    /// timeout is a named failure, never a skipped assertion.
     fn wait(&mut self, marker: &str, deadline: Instant) -> Result<(), String> {
         loop {
-            if self.fatal {
-                return Err(format!("guest halt before {marker}"));
+            while let Some(line) = self.pending.pop_front() {
+                if line.contains("FATAL") || line.contains("PANIC") {
+                    return Err(format!("guest halt before {marker}: {line}"));
+                }
+                if line.contains(marker) {
+                    return Ok(());
+                }
             }
             if Instant::now() >= deadline {
                 return Err(format!("timed out waiting for {marker}"));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(remaining) {
-                Ok(line) => {
-                    let matched = line.contains(marker);
-                    self.record(line);
-                    if matched {
-                        if self.fatal {
-                            return Err(format!("guest halt on the {marker} line"));
-                        }
-                        self.drain();
-                        return Ok(());
-                    }
-                }
+                Ok(line) => self.store(line),
                 Err(_) => return Err(format!("timed out waiting for {marker}")),
             }
         }
     }
-}
 
-impl Observer {
-    /// Drain for `window` and fail if any line names a reboot. Used after
-    /// `TABSHELL_SHELL_ALIVE` to prove the crash did not take the machine down.
+    /// Drain newly-received lines into the pending queue and fail if any line
+    /// (pending or new) names a reboot. Used after `TABSHELL_SHELL_ALIVE` to
+    /// prove the crash did not take the machine down; nothing is consumed, so
+    /// the following waits still see their markers.
     fn expect_no_reboot(&mut self, window: Duration) -> Result<(), String> {
         let deadline = Instant::now() + window;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let Ok(line) = self
+            if let Ok(line) = self
                 .rx
                 .recv_timeout(remaining.min(Duration::from_millis(250)))
-            else {
-                continue;
-            };
-            let rebooted = line.contains("USER_RETURN_OK")
-                || line.contains("rebooting")
-                || line.contains("BOOT_OK");
-            if rebooted {
-                self.record(line.clone());
+            {
+                self.store(line);
+            }
+            if let Some(line) = self.pending.iter().find(|line| {
+                line.contains("USER_RETURN_OK")
+                    || line.contains("rebooting")
+                    || line.contains("BOOT_OK")
+            }) {
                 return Err(format!("the machine rebooted after the crash: {line:?}"));
             }
-            self.record(line);
             if self.fatal {
                 return Err("guest halt after TABSHELL_SHELL_ALIVE".into());
             }
@@ -263,7 +270,7 @@ fn expect_scene(
 ) -> Result<(), String> {
     let mut last;
     loop {
-        observer.drain();
+        observer.pump();
         if observer.fatal {
             return Err(format!("{label}: guest halt before the scene was proved"));
         }
@@ -517,7 +524,7 @@ fn drive(
         Ok(())
     })();
 
-    observer.drain();
+    observer.pump();
     stop_vm(&mut child, container.as_deref(), &mut mock);
     let log = observer.lines.join("\n");
     let log_path = iso_dir.join("tabshell-serial.log");
@@ -631,6 +638,71 @@ mod tests {
         assert_eq!(line.finish(), "TABSHELL_SINGLETON_OK app\n");
         let mut line = model::crash_closed(1);
         assert_eq!(line.finish(), "TABSHELL_CRASH_TAB_CLOSED code=1\n");
+    }
+
+    /// The crash sequence emits its markers in one burst. A wait must consume
+    /// the stream up to *its* marker and keep the rest: the first version
+    /// drained the channel after a match, swallowed `CRASH_TAB_CLOSED` and
+    /// failed a green guest (operator run 1 of this lane).
+    #[test]
+    fn observer_waits_keep_a_marker_burst_in_order() {
+        let (tx, rx) = mpsc::channel();
+        for line in [
+            "hw: tabshell mode",
+            model::MARK_LAUNCH,
+            "USER_FAULT_OK",
+            "TABSHELL_CRASH_TAB_CLOSED code=1",
+            "TABSHELL_TAB_ACTIVE app",
+            model::MARK_SHELL_ALIVE,
+        ] {
+            tx.send(line.to_string()).unwrap();
+        }
+        drop(tx);
+        let mut observer = Observer::new(rx);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        observer.wait(model::MARK_LAUNCH, deadline).unwrap();
+        observer.wait("USER_FAULT_OK", deadline).unwrap();
+        observer
+            .wait(&format!("{} code=1", model::MARK_CRASH_CLOSED), deadline)
+            .unwrap();
+        observer
+            .wait(&format!("{} app", model::MARK_TAB_ACTIVE), deadline)
+            .unwrap();
+        observer.wait(model::MARK_SHELL_ALIVE, deadline).unwrap();
+        assert!(!observer.fatal);
+        assert!(observer.pending.is_empty());
+    }
+
+    /// The negative window rejects a reboot banner that arrives after the
+    /// shell-alive marker, and passes a quiet window.
+    #[test]
+    fn observer_no_reboot_window_rejects_a_second_boot_ok() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(model::MARK_SHELL_ALIVE.to_string()).unwrap();
+        let mut observer = Observer::new(rx);
+        observer
+            .wait(
+                model::MARK_SHELL_ALIVE,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+        tx.send("reemplazo kernel: long mode".to_string()).unwrap();
+        tx.send("BOOT_OK".to_string()).unwrap();
+        let result = observer.expect_no_reboot(Duration::from_millis(500));
+        assert!(result.is_err(), "a second BOOT_OK must fail the window");
+        drop(tx);
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(model::MARK_SHELL_ALIVE.to_string()).unwrap();
+        let mut observer = Observer::new(rx);
+        observer
+            .wait(
+                model::MARK_SHELL_ALIVE,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert!(observer.expect_no_reboot(Duration::from_millis(50)).is_ok());
+        drop(tx);
     }
 
     /// F4: the no-reboot window must outlast the kernel's 5 s reboot timer.

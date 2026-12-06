@@ -350,7 +350,9 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Four decoding helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
-handle for a pid), and `EventRecord::from_bytes` (one fixed event record,
+handle for a pid — the kernel encodes only the low PID **slot**, so the
+generation bits of a recycled pid never enter the handle),
+and `EventRecord::from_bytes` (one fixed event record,
 including kind/flags/reserved-field validation).
 
 The raw `int $0x80` wrapper is the crate's only `unsafe` code, isolated in a

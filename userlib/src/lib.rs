@@ -647,12 +647,26 @@ pub const IPC_CAP: usize = 4 * 1024;
 /// `ipc::IPC_TAG`).
 pub const IPC_TAG: u64 = 0x5000_0000;
 
+/// Number of low PID bits that carry the slot index (the kernel's
+/// `process::PID_SLOT_BITS`). The generation lives in the upper 24 bits and is
+/// deliberately **not** part of an IPC handle.
+pub const PID_SLOT_BITS: u32 = 8;
+
 /// Opaque IPC handle for `pid` (kernel `ipc::handle`). The user only ever
 /// passes this value back; it is not a table index, and no user code can
 /// construct an inbox address from it.
+///
+/// The handle carries the **slot only** — `IPC_TAG | (pid & 0xff)` — exactly
+/// like the kernel's `ipc::handle`, which decodes `handle - IPC_TAG` as a slot
+/// index in `1..MAX_PROCS`. The generation bits of a recycled PID must never
+/// reach the handle: the kernel would read them as a huge slot index and
+/// refuse every send with `EPERM`. This was a real defect — the tab shell's
+/// first app landed on the slot its boot self-test had just recycled, so
+/// every shell→app key forward failed with `EPERM` while the app→shell
+/// direction (the shell is slot 1, generation 0) worked.
 #[inline]
 pub fn ipc_handle(pid: u32) -> u64 {
-    IPC_TAG | u64::from(pid)
+    IPC_TAG | u64::from(pid & ((1 << PID_SLOT_BITS) - 1))
 }
 
 /// Spawn a child process from the kernel's one registered user executable.
