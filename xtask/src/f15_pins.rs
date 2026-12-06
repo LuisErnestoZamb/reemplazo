@@ -185,7 +185,7 @@ mod tests {
 
     /// The exact projection: comments stripped with state carried across
     /// lines, literal bodies blanked, every physical line kept separate.
-    fn projection(source: &str) -> String {
+    pub(crate) fn projection(source: &str) -> String {
         let mut normalizer = CodeNormalizer::default();
         source
             .lines()
@@ -195,13 +195,13 @@ mod tests {
     }
 
     /// Read a shipped source file through the projection.
-    fn code(relative: &str) -> String {
+    pub(crate) fn code(relative: &str) -> String {
         let text = std::fs::read_to_string(repo_root().join(relative))
             .unwrap_or_else(|error| panic!("cannot read {relative}: {error}"));
         projection(&text)
     }
 
-    fn index_of(haystack: &str, needle: &str, label: &str) -> usize {
+    pub(crate) fn index_of(haystack: &str, needle: &str, label: &str) -> usize {
         haystack
             .find(needle)
             .unwrap_or_else(|| panic!("{label}: missing `{needle}`"))
@@ -211,7 +211,7 @@ mod tests {
     /// the sanitized text (a brace inside a comment or a literal cannot close
     /// it). Used instead of "the rest of the file", which silently widens a
     /// pin when a later function is appended (layer-B F2, low half).
-    fn block_after<'a>(source: &'a str, anchor: &str, label: &str) -> &'a str {
+    pub(crate) fn block_after<'a>(source: &'a str, anchor: &str, label: &str) -> &'a str {
         let anchor_at = index_of(source, anchor, label);
         let anchor = anchor.trim_end();
         // An anchor that already ends at the opening brace (`if x {`) must not
@@ -516,6 +516,298 @@ mod tests {
         assert!(
             body.contains("self.dirty = true"),
             "a motion must still request the cursor repaint"
+        );
+    }
+}
+
+// --- packet 47: the appletouch trackpad -------------------------------------
+//
+// The parser is host-tested in `usbwire` (the captured prefixes and the
+// synthetic arithmetic); the real motion proof is the operator's hardware
+// gate. These pins guard the **wiring** the host cannot execute: the new
+// control-WRITE primitive's completeness (§8 F1), the role-based length
+// validation (§8 F2), and the If-0 isolation (§8 F3) — plus a negative
+// control proving the projection cannot be satisfied by a comment or a
+// literal, which is the whole point of inspecting source.
+
+#[cfg(test)]
+mod appletouch_pins {
+    use super::tests::{block_after, code, index_of, projection};
+
+    /// §8 F1: the control-WRITE primitive is a complete data-stage transfer —
+    /// SETUP, an OUT data stage starting at DATA1 and alternating, a status IN
+    /// — staged in the calling pipe's own arena, bounded by `DATA_BUF_LEN`,
+    /// retried a bounded number of times, and a stall is never retried.
+    #[test]
+    fn control_write_is_the_complete_bounded_data_stage_primitive() {
+        let usb = code("kernel/src/usb.rs");
+        let body = block_after(&usb, "fn control_write(", "usb.rs");
+        assert!(
+            body.contains("PID_OUT"),
+            "the data stage must be an OUT chain (control_out alone has no data stage)"
+        );
+        assert!(
+            body.contains("(n - 1).is_multiple_of(2)"),
+            "the data stage must start at DATA1 and alternate per TD"
+        );
+        assert!(body.contains("PID_IN"), "the status stage is IN");
+        assert!(
+            body.contains("self.data_phys()"),
+            "the data must be staged in this pipe's own arena, never the keyboard's"
+        );
+        assert!(
+            body.contains("DATA_BUF_LEN"),
+            "the data stage must be bounded"
+        );
+        assert!(
+            body.contains("CONTROL_WRITE_ATTEMPTS"),
+            "retries must be bounded (fail-soft, never a spin)"
+        );
+        assert!(
+            body.contains("TD_STALL"),
+            "a definitive stall must not be retried"
+        );
+
+        // Negative control: the same needles inside comments and literals.
+        let spoof = r#"
+            fn control_write(pkt: &[u8; 8], data: &[u8]) -> Result<(), &'static str> {
+                /* PID_OUT PID_IN self.data_phys() DATA_BUF_LEN CONTROL_WRITE_ATTEMPTS TD_STALL */
+                let _ = "PID_OUT (n - 1).is_multiple_of(2)";
+                Ok(())
+            }
+        "#;
+        let projected = projection(spoof);
+        let spoofed = block_after(&projected, "fn control_write(", "spoof");
+        for needle in [
+            "PID_OUT",
+            "PID_IN",
+            "self.data_phys()",
+            "DATA_BUF_LEN",
+            "CONTROL_WRITE_ATTEMPTS",
+            "TD_STALL",
+            "(n - 1).is_multiple_of(2)",
+        ] {
+            assert!(
+                !spoofed.contains(needle),
+                "a comment or literal satisfied `{needle}`: {spoofed:?}"
+            );
+        }
+    }
+
+    /// §0(b): the init is the capture's sequence — GET 0xa1/0x01 and SET
+    /// 0x21/0x09 of the 0x0300 feature report, index **0** (not the interface
+    /// number), 8 bytes, byte 0 forced to the vendor value — and the read must
+    /// return exactly 8 bytes.
+    #[test]
+    fn the_init_is_the_captured_get_set_0x0300_sequence() {
+        let usb = code("kernel/src/usb.rs");
+        let body = block_after(&usb, "fn geyser_init(", "usb.rs");
+        assert!(
+            body.contains("0xA1") && body.contains("0x01"),
+            "GET_REPORT bmRequestType 0xa1 / bRequest 0x01"
+        );
+        assert!(
+            body.contains("0x21") && body.contains("0x09"),
+            "SET_REPORT bmRequestType 0x21 / bRequest 0x09"
+        );
+        assert!(
+            body.contains("GEYSER_MODE_VALUE") && body.contains("GEYSER_MODE_INDEX"),
+            "wValue 0x0300 / wIndex 0 must come from the captured constants"
+        );
+        assert!(
+            body.contains("GEYSER_MODE_VENDOR_VALUE"),
+            "byte 0 must be forced to the vendor value before the write-back"
+        );
+        assert!(
+            body.contains("got != 8"),
+            "a short mode read is a failure, not a zero-extended write"
+        );
+        let read = index_of(body, "self.control_in(", "geyser_init");
+        let write = index_of(body, "self.control_write(", "geyser_init");
+        assert!(read < write, "the read must precede the write-back");
+    }
+
+    /// §8 F2: every pipe declares its own expected report length, and a
+    /// mismatched trackpad report is **dropped with a diagnostic, never
+    /// parsed** (the pipe keeps running; the boot roles keep their old
+    /// dead-latch behaviour).
+    #[test]
+    fn every_role_validates_its_own_report_length() {
+        let usb = code("kernel/src/usb.rs");
+        let body = block_after(&usb, "fn finish_interrupt(", "usb.rs");
+        assert!(body.contains("Role::Keyboard") && body.contains("usbwire::BOOT_REPORT_LEN"));
+        assert!(body.contains("usbwire::BOOT_MOUSE_REPORT_LEN"));
+        assert!(
+            body.contains("Role::Trackpad") && body.contains("usbwire::geyser::DATALEN"),
+            "the trackpad's expected length is the geyser report, not a boot report"
+        );
+        let mismatch = index_of(
+            body,
+            "if got != usbwire::geyser::DATALEN",
+            "finish_interrupt",
+        );
+        let after = &body[mismatch..];
+        let close = after
+            .find('}')
+            .expect("the mismatch branch must be a block");
+        assert!(
+            after[..close].contains("return Ok(None)"),
+            "a mismatched trackpad report must be dropped (Ok(None)), not parsed or fatal"
+        );
+        assert!(
+            after[..close].contains("serial"),
+            "the drop must carry one diagnostic"
+        );
+    }
+
+    /// §8 F3 / §2-6: the keyboard route never touches the geyser decoder, and
+    /// the trackpad arm never reuses the boot-mouse parser.
+    #[test]
+    fn the_keyboard_route_is_isolated_from_the_trackpad_decoder() {
+        let usb = code("kernel/src/usb.rs");
+        let pump = block_after(&usb, "fn pump(", "usb.rs");
+        let keyboard = index_of(pump, "Report::Keyboard(raw) =>", "pump");
+        let trackpad = index_of(pump, "Report::Trackpad(raw) =>", "pump");
+        assert!(
+            keyboard < trackpad,
+            "the keyboard arm must be the first dispatch arm"
+        );
+        assert!(
+            !pump[keyboard..trackpad].contains("geyser"),
+            "the keyboard arm must not reach the geyser decoder"
+        );
+        assert!(
+            pump[trackpad..].contains("self.geyser.report("),
+            "the trackpad arm must call the geyser parser"
+        );
+        assert!(
+            !pump[trackpad..].contains("parse_boot_mouse"),
+            "the geyser report is not a boot mouse report"
+        );
+    }
+
+    /// §8 F3: the composite claims **interface 1 only**, on a pipe of its own,
+    /// and the init runs before any interrupt TD exists on that pipe. If 0 (the
+    /// keyboard) and If 2 (consumer) stay unclaimed: the claim is the single
+    /// `find_geyser_trackpad(cfg, GEYSER_INTERFACE)` call with that constant 1.
+    #[test]
+    fn the_composite_claims_interface_1_only_on_its_own_pipe() {
+        let usb = code("kernel/src/usb.rs");
+        assert!(
+            usb.contains("const GEYSER_INTERFACE: u8 = 1;"),
+            "the claimed interface is the composite's interface 1"
+        );
+        assert_eq!(
+            usb.matches("find_geyser_trackpad(").count(),
+            1,
+            "exactly one claim site: a second call could request another interface"
+        );
+        assert!(
+            usb.contains("usbwire::find_geyser_trackpad(&cfg[..total], GEYSER_INTERFACE)"),
+            "the claim must pass the pinned interface number"
+        );
+
+        let claim = block_after(&usb, "fn claim_trackpad(", "usb.rs");
+        // The init's *result* must decide: a `match pipe.geyser_init()` whose
+        // success arm returns the pipe and whose failure arm returns `None`.
+        // A present-but-ignored call (`if false { pipe.geyser_init(); }`) must
+        // not satisfy the pin, so the shape is asserted, not just the token.
+        let init = index_of(claim, "match pipe.geyser_init() {", "claim_trackpad");
+        assert!(
+            !claim.contains("poll_interrupt") && !claim.contains("arm_interrupt"),
+            "the init must run before any interrupt TD exists on the trackpad pipe"
+        );
+        for copied in [
+            "pipe.addr = addr",
+            "pipe.maxpkt0 = maxpkt0",
+            "pipe.low_speed = low_speed",
+        ] {
+            assert!(
+                claim.contains(copied),
+                "the trackpad pipe must inherit the keyboard pipe's addressed bus state: {copied}"
+            );
+        }
+        // The marker's name is a string literal, which the projection blanks by
+        // design; the success arm must print, and the raw-source check below
+        // proves no lane expects it.
+        let failed = index_of(claim, "Err(why) =>", "claim_trackpad");
+        assert!(
+            claim[init..failed].contains("serial_println!"),
+            "a claimed trackpad prints its own additive marker line"
+        );
+        assert!(
+            claim[init..failed].contains("Some(pipe)"),
+            "the success arm must return the claimed pipe"
+        );
+        assert!(
+            claim[failed..].contains("None"),
+            "an init failure must return no pipe (fail-soft)"
+        );
+        assert_eq!(
+            claim.matches("Some(pipe)").count(),
+            1,
+            "the pipe must be returned from exactly one place: the init success"
+        );
+        assert!(
+            !usb.contains("configure_interface(kbd, boot.config_value, GEYSER_INTERFACE)"),
+            "no SET_IDLE/SET_PROTOCOL may target interface 1"
+        );
+
+        // The claim's QEMU neutrality: no lane may expect the new marker.
+        // Raw source, not the projection: the lanes' marker lists are string
+        // literals and the projection blanks literal bodies.
+        for lane in [
+            "xtask/src/lane_smoke.rs",
+            "xtask/src/lane_tabshell.rs",
+            "xtask/src/lane_install.rs",
+            "xtask/src/lane_ssh.rs",
+            "xtask/src/lane_user.rs",
+        ] {
+            let source = std::fs::read_to_string(crate::repo_root().join(lane))
+                .unwrap_or_else(|error| panic!("cannot read {lane}: {error}"));
+            assert!(
+                !source.contains("USB_TRACKPAD"),
+                "{lane} must stay untouched (QEMU has no 05ac:021b)"
+            );
+        }
+    }
+
+    /// The finder requires protocol 0 and **exactly** the 64-byte report — the
+    /// boot-mouse bound (1..=64) must not be reused for the trackpad.
+    #[test]
+    fn the_finder_requires_protocol_0_and_the_exact_64_byte_endpoint() {
+        let lib = code("usbwire/src/lib.rs");
+        assert!(
+            lib.contains("self.protocol == 0 && self.number == number"),
+            "the geyser interface is protocol 0, selected by interface number"
+        );
+        let finish = block_after(&lib, "fn finish_geyser(", "usbwire");
+        assert!(
+            finish.contains("crate::geyser::DATALEN as u16"),
+            "wMaxPacketSize must equal the geyser report length exactly"
+        );
+        assert!(
+            !finish.contains("max_packet_size > 64"),
+            "the boot-mouse 1..=64 bound must not replace the exact-64 check"
+        );
+    }
+
+    /// §4-3: no new syscall, no installer path, and a parser that stays 100%
+    /// safe (the crate is `forbid(unsafe_code)`; this pins the intent even if
+    /// the crate attribute were ever loosened).
+    #[test]
+    fn the_slice_adds_no_syscall_and_no_installer_path() {
+        let usb = code("kernel/src/usb.rs");
+        for forbidden in ["install::", "ata::", "ahci::", "NR_"] {
+            assert!(
+                !usb.contains(forbidden),
+                "the trackpad slice must not touch {forbidden}"
+            );
+        }
+        let geyser = code("usbwire/src/geyser.rs");
+        assert!(
+            !geyser.contains("unsafe"),
+            "the geyser parser must stay 100% safe code"
         );
     }
 }

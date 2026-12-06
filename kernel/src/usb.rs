@@ -2143,7 +2143,8 @@ impl UsbKbd {
     /// machine this is the pointer's only channel, so the loss must be
     /// observable (layer-A F3), never silent.
     fn inject_pointer(&mut self, event: MouseEvent) -> Result<(), &'static str> {
-        if !crate::mouse::inject_event(event) {
+        let accepted = crate::mouse::inject_event(event);
+        if !accepted {
             serial_println!("usb: pointer report dropped (mouse queue full)");
         }
         Ok(())
