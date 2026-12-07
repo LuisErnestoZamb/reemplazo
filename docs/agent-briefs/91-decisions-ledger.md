@@ -603,3 +603,18 @@ D-47-adjacent socket ratification row gets its own id (D-47 is TAKEN by the
 slice-unit decision). The ABI gate (`xtask/src/abi.rs`) still checks only
 kernel↔userlib↔docs — the ledger-reservation check remains a named gap (the
 fuzz/pen-test program's item).
+
+**D-54 addendum #7 — the double-dispatch resolution + the canary that does not reproduce (2026-12-06):**
+the sshd wedge fix was double-dispatched (the orchestrator's error — SubQ first,
+Iceman on the silent-death re-dispatch; BOTH delivered). Resolution: **Iceman's
+`ca45850` stands** (committed, reviewed PASS by Laguna, pushed, and the
+orchestrator's 3 reproduction runs of `tabshell` on HEAD are clean — zero
+canary hits). **SubQ's parallel `5782349` (worktree `sshd-bounded-step`) is
+QUARANTINED**: its own lane runs hit `FATAL: sched: kernel stack canary pid=0`
+in 8/10 runs (the auth-step corruption of `KERNEL_STACKS[0]`'s guard — its own
+honest finding, never attributed to a mechanism, needing a QEMU watchpoint).
+NEVER merge `5782349` as-is; the worktree is kept for the record. The
+orchestrator's double-dispatch pattern (packets 48, the wedge, the cleanup ×2)
+is now the top process finding — the dispatch ledger must gate same-file
+re-dispatches on the FIRST dispatch's observed death (the ping + the session
+error), not on silence alone.
