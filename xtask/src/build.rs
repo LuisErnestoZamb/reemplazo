@@ -1256,6 +1256,13 @@ fn iso_inner_ex(
             return false;
         }
     }
+    // F0: the netinstall flag file is always staged (the grub.cfg carries a
+    // second "reemplazo (netinstall)" menuentry that loads it). The default
+    // entry does NOT reference it, so default boot behavior is unchanged.
+    if let Err(e) = std::fs::write(iso_root.join("boot/install.flag"), b"install") {
+        eprintln!("xtask: cannot write install.flag: {e}");
+        return false;
+    }
     // I1b: the config embedded in the installed disk's core.img.
     if let Err(e) = std::fs::write(iso_root.join("boot/early.cfg"), GRUB_EARLY_CFG) {
         eprintln!("xtask: cannot write early.cfg: {e}");
@@ -1646,5 +1653,35 @@ mod tests {
         );
         assert!(helper_c.contains(&"target-cpu=x86-64"));
         assert!(helper_c.contains(&"relocation-model=static"));
+    }
+
+    /// F0: the GRUB template must expose the netinstall menu entry as a
+    /// second entry while keeping "reemplazo" first/default (timeout=0).
+    #[test]
+    fn grub_template_has_netinstall_menuentry_as_second_entry() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let cfg = std::fs::read_to_string(root.join("iso/boot/grub/grub.cfg"))
+            .expect("grub.cfg readable");
+        let first = cfg.find("menuentry \"reemplazo\"").expect("default entry");
+        let second = cfg
+            .find("menuentry \"reemplazo (netinstall)\"")
+            .expect("netinstall entry");
+        assert!(
+            first < second,
+            "default entry must come before netinstall entry"
+        );
+        assert!(cfg.contains("set timeout=0"));
+        assert!(cfg.contains("set default=0"));
+        // The netinstall entry must carry the payload modules and the install flag.
+        let net = &cfg[second..];
+        assert!(net.contains("module2 /boot/grubpayload.bin grubpayload"));
+        assert!(net.contains("module2 /boot/kernel.elf payload"));
+        assert!(net.contains("module2 /boot/install.flag install"));
+        // The default entry must NOT reference the install flag.
+        let default_entry = &cfg[first..second];
+        assert!(
+            !default_entry.contains("install.flag"),
+            "default entry must not reference install.flag"
+        );
     }
 }

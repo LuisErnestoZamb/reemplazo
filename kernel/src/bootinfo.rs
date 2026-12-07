@@ -204,6 +204,8 @@ pub(crate) enum ModuleKind {
     TabShell,
     Wm,
     Production,
+    /// Netinstall mode (F0): boot the installer path directly.
+    Install,
     /// Any other module. Its range is still reserved; nothing reads it.
     Other,
 }
@@ -223,6 +225,7 @@ impl ModuleKind {
             "tabshell" => Self::TabShell,
             "wm" => Self::Wm,
             "production" => Self::Production,
+            "install" => Self::Install,
             _ => Self::Other,
         }
     }

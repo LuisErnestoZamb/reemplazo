@@ -1079,6 +1079,19 @@ are untouched; this code is never called by the boot chain today.
   download remains for the hardware cycle after the URL is wired in and
   the artifact published.
 
+### 8.11 F0 — GRUB menu netinstall entry (packet 51, in progress)
+
+The ISO grub.cfg now carries a **second** menuentry, `reemplazo (netinstall)`,
+after the default `reemplazo` entry. The default entry and `timeout=0` /
+`default=0` are unchanged (Debian remains the default boot on the real machine;
+D-9). The netinstall entry loads the same `grubpayload.bin` + `kernel.elf payload`
+modules plus `module2 /boot/install.flag install` (an opt-in boot-mode flag,
+classified as `ModuleKind::Install`). Selecting it boots the kernel into the
+F0 netinstall path (no smoke-proof gauntlet); the normal boot path is untouched.
+
+Status: F0 implementation in progress (not cross-reviewed, not operator-lane
+verified in this packet yet).
+
 ---
 
 ## 9. Open questions / risks

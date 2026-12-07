@@ -160,6 +160,13 @@ fn production_mode(info: &BootInfo) -> bool {
     info.modules.contains(ModuleKind::Production)
 }
 
+/// True when GRUB passed an `install` module: boot the F0 netinstall path
+/// directly (no smoke-proof gauntlet). The module's bytes are unused; its
+/// exact command line is the opt-in flag, like `production`/`demo`.
+fn install_mode(info: &BootInfo) -> bool {
+    info.modules.contains(ModuleKind::Install)
+}
+
 /// Called from `entry.S` with System V AMD64 args.
 ///
 /// # Safety
@@ -213,12 +220,16 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // Copied before the frame allocator for the same reason as
     // the installer payloads.
     let sshd_len = capture_sshd_module(&boot);
+    let install = install_mode(&boot);
     let demo = demo_mode(&boot);
     let desktop = desktop_mode(&boot);
     let shell = shell_mode(&boot);
     let tabshell = tabshell_mode(&boot);
     let wm = wm_mode(&boot);
     let production = production_mode(&boot);
+    if install {
+        serial_println!("netinstall: mode=flag");
+    }
     // U1: capture the userland ELF module before the frame
     // allocator exists — GRUB module frames are not in the MBI
     // memory map (same reason as the sshd/payload modules).
