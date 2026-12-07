@@ -281,6 +281,12 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
             scale,
         });
     }
+    // The aperture must be UC, not WB: entry.S maps the first 4 GiB as WB
+    // (PAT index 0), so CPU writes can sit in cache while the GMA950 scans
+    // DRAM — which leaves the real panel black even though a CPU readback
+    // passes (cache hit). Remap the covering 2 MiB PDEs to UC before the
+    // first pixel store. No-op when already UC; harmless on QEMU.
+    crate::display::remap_framebuffer_uc(desc.base, bytes);
     clear(0x000000);
     // Pixel round-trip proof: write a sentinel and read it back.
     put_pixel(0, 0, 0x112233);

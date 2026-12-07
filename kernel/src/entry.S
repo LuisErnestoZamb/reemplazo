@@ -216,9 +216,13 @@ gdt64_ptr:
 .global pml4                           /* the ELF loader must map PML4[1] */
 pml4: .skip 4096
 pdpt: .skip 4096
+.global pd0
 pd0:  .skip 4096
+.global pd1
 pd1:  .skip 4096
+.global pd2
 pd2:  .skip 4096
+.global pd3
 pd3:  .skip 4096
 
 boot_magic: .skip 4

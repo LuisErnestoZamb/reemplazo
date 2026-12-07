@@ -76,6 +76,7 @@ mod vga;
 mod clock;
 mod console;
 mod cpu;
+mod display;
 mod drivers;
 mod ehci;
 mod fb;
@@ -527,6 +528,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     if let Some(len) = sshd_len
         && !tabshell
     {
+        // Black-screen diagnosis (MacBook2,1 GMA950): dump MTRR/PAT/PCI-BAR
+        // state and run an aperture readback test. The output lands in the
+        // netlog ring (captured from the first serial line) so the next
+        // hardware cycle answers the cache-vs-pipeline question over TCP.
+        crate::display::log_boot_diagnostics(&scan);
         // SAFETY: `SSHD_MODULE` is written once by
         // `capture_sshd_module` before the allocator exists; single
         // core, interrupts still off during capture, read-only here.

@@ -47,6 +47,14 @@ const SERVE_BUDGET_MS: u64 = 600_000; // 10 minutes
 /// Run the bring-up service loop. Never returns: it either keeps
 /// serving connections or reboots the machine.
 pub fn run(stack: &mut Stack, cfg: &ServerConfig) -> ! {
+    // The MacBook2,1 has no serial port: the panel is the only local output.
+    // The pixel mirror is normally off during boot proofs; enable it here so
+    // the boot log (and these hwtest lines) are painted to the framebuffer.
+    // If the framebuffer path is broken (e.g. WB-cached aperture), the MTRR/PAT
+    // diagnostics already logged to netlog will explain why; gfxpayload=text in
+    // the GRUB entry is the guaranteed-visible fallback (keeps 0xB8000 text).
+    crate::fb::enable_mirror();
+    crate::vga::idle_flush();
     serial_println!("hw: bring-up mode (sshd module present)");
     stack.set_static_ipv4_at(ADDR, PREFIX, GW);
     // QEMU's `hostfwd` targets the slirp guest address (10.0.2.15),
@@ -94,6 +102,8 @@ pub fn run(stack: &mut Stack, cfg: &ServerConfig) -> ! {
 /// No NIC at all: wait a grace period (in case the link training is
 /// slow), then reboot. `-> !` keeps the caller honest.
 pub fn no_nic() -> ! {
+    crate::fb::enable_mirror();
+    crate::vga::idle_flush();
     serial_println!(
         "hw: no NIC came up (sky2 silent) — rebooting in {} s",
         NO_NIC_GRACE_MS / 1000
