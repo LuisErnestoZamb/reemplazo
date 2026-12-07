@@ -609,7 +609,7 @@ fn interactions(h: &mut Harness<'_>, geometry: Geometry) -> Result<(), String> {
                 (0, 0, DESKTOP_RUN),
                 (72, 72, TITLE_ACTIVE),
                 (650, 252, TITLE_INACTIVE),
-                (400, 260, TERMINAL_BG),
+                (560, 260, TERMINAL_BG),
                 (650, 300, 0xE7E2D5),
                 (16, geometry.height as i32 - 24, CURSOR_WHITE),
             ],
@@ -637,7 +637,7 @@ fn interactions(h: &mut Harness<'_>, geometry: Geometry) -> Result<(), String> {
             &[
                 (72, 72, TITLE_INACTIVE),
                 (650, 252, TITLE_ACTIVE),
-                (400, 260, TITLE_ACTIVE),
+                (560, 260, TITLE_ACTIVE),
             ],
         )
     })?;

@@ -172,6 +172,16 @@ Each dirty frame is completely rebuilt in RAM:
    focused-title color;
 4. the black/white software cursor, **last**.
 
+Window titles draw through the scalable antialiased path (`AaFont` over the
+compiled-in DejaVu Sans Latin-1 subset in `gfx/font.rs`; the 8×8 bitmap is the
+loud `TITLE_FONT_FAIL` fallback) while terminal and note-client text stay on the
+8×8 path whose exact glyph pixels `wmtest` reads. The title run starts
+`theme::TITLE_TEXT_INSET` (8 px) into the bar, its line box is centered by
+`theme::title_baseline`, and its ink stays below the bar's top three rows.
+`wmtest`'s focus-color probes therefore sample the bar **background** (never
+glyph ink), rows 0 and 8 included, and `xtask`'s visual pin re-runs the same
+host-side rasterization to keep every probed title pixel ink-free.
+
 The complete RAM frame is then flushed row by row. `Surface` excludes its
 stride padding and `Framebuffer::write_row` applies the hardware byte pitch.
 Rebuilding the whole scene overwrites every previous cursor pixel, so there is

@@ -183,51 +183,101 @@ mod pin_tests {
     }
 
     /// The real geometric gate: rasterize the two proof titles with the font
-    /// the kernel links and check the ink cannot collide with the pixels
-    /// `wmtest` asserts (the title bar's top rows) nor leave the title bar.
+    /// the kernel links and check the ink cannot collide with **any** pixel
+    /// `wmtest` probes on a title bar (rows 0 and 8 included), nor leave the
+    /// bar. The probe list is the lane's, not the pin's invention: `wmtest`
+    /// assertion 01/03/04/05/06/07 each samples a title bar's background to
+    /// prove its focus color, so an AA glyph that grew into one of those
+    /// pixels would silently turn the lane red at runtime.
     #[test]
     fn the_title_ink_clears_the_wmtest_probe_rows_and_fits_its_bar() {
         const BAR: u32 = mmpolicy::WINDOW_TITLE_HEIGHT;
         const PX: u8 = mmpolicy::theme::TITLE_TEXT_SIZE;
         const INSET: i32 = mmpolicy::theme::TITLE_TEXT_INSET as i32;
+        // The narrowest window `wmtest` probes is the 420 px info frame; its
+        // title bar is that frame inset by the 2 px border on both sides.
+        const BAR_W: i32 = 420 - 2 * mmpolicy::WINDOW_BORDER as i32;
         let font = fontkit::embedded_font().expect("the shipped subset parses");
         let baseline =
             mmpolicy::theme::title_baseline(BAR, font.ascent_px(PX), font.descent_px(PX));
         let mut scratch = fontkit::GlyphBitmap::empty();
 
-        // `wmtest` probes `(title.x, title.y)` and `(title.x + 20,
-        // title.y + 2)` for the title background color, and the drag probe at
-        // `title.x + 20, title.y + 2`. The seam clients draw under their own
-        // titles must stay clear too.
+        // Every title-bar pixel `wmtest` asserts a color on, as (column, row)
+        // local to the title rect (frame origin + 2 px border), with the lane
+        // site that samples it.
+        const PROBES: [(i32, i32, &str); 5] = [
+            (0, 0, "01/07 (72,72): the terminal title's top-left"),
+            (
+                18,
+                0,
+                "04/06 (frame.x+20, frame.y+2): title row 0 after a drag",
+            ),
+            (
+                98,
+                0,
+                "05 (100,2): title row 0 with the frame clamped to (0,0)",
+            ),
+            (
+                198,
+                8,
+                "03 (560,260): the raised info title bar mid-bar (frame 360,250)",
+            ),
+            (
+                288,
+                0,
+                "01/03 (650,252): the inactive/active info title row 0",
+            ),
+        ];
+
         for title in ["kernel terminal", "Window stack / input"] {
             let mut pen_q6 = 0i32;
             let mut ink_top = i32::MAX;
             let mut ink_bottom = i32::MIN;
+            let mut ink: Vec<(i32, i32)> = Vec::new();
             for codepoint in title.chars() {
                 font.rasterize(codepoint, PX, &mut scratch)
                     .unwrap_or_else(|error| panic!("{title:?}: {error:?}"));
                 if scratch.width > 0 {
-                    let top = baseline - i32::from(scratch.top);
-                    ink_top = ink_top.min(top);
-                    ink_bottom = ink_bottom.max(top + i32::from(scratch.height));
+                    let origin_x = INSET + (pen_q6 >> 6) + i32::from(scratch.left);
+                    let origin_y = baseline - i32::from(scratch.top);
+                    ink_top = ink_top.min(origin_y);
+                    ink_bottom = ink_bottom.max(origin_y + i32::from(scratch.height));
+                    for row in 0..i32::from(scratch.height) {
+                        for column in 0..i32::from(scratch.width) {
+                            if scratch.coverage_at(column as usize, row as usize) > 0 {
+                                ink.push((origin_x + column, origin_y + row));
+                            }
+                        }
+                    }
                 }
                 pen_q6 += scratch.advance_q6;
             }
             assert!(
                 ink_top >= 3,
-                "{title:?}: ink starts at bar row {ink_top}; the probe row is 2"
+                "{title:?}: ink starts at bar row {ink_top}; rows 0..2 must stay clear"
             );
             assert!(
                 ink_bottom <= BAR as i32,
                 "{title:?}: ink ends at {ink_bottom}, past the {BAR}px bar"
             );
-            // The whole run stays inside the narrowest window's title bar
-            // (the note window is 420 px wide) with room for its inset.
+            // The run plus its inset stays inside the narrowest title bar.
             let width = (pen_q6 >> 6) + INSET;
             assert!(
-                width < 420,
-                "{title:?}: {width} px does not fit the 420 px note window"
+                width <= BAR_W,
+                "{title:?}: {width} px does not fit the {BAR_W} px note title bar"
             );
+            // The load-bearing guard: no glyph may cover a probed background
+            // pixel, at any row the lane samples — not only the top rows.
+            for (column, row, site) in PROBES {
+                assert!(
+                    !ink.contains(&(column, row)),
+                    "{title:?}: ink covers wmtest's title probe {site} at local ({column},{row})"
+                );
+                assert!(
+                    column < BAR_W,
+                    "{title:?}: probe column {column} leaves the {BAR_W} px bar"
+                );
+            }
         }
         // The inset itself never moves the run left of the title bar.
         const { assert!(INSET > 0 && INSET <= 12) };

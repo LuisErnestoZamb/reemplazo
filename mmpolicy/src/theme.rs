@@ -249,6 +249,10 @@ mod tests {
             assert!(TEXT_INVERSE == 0x252A30);
             assert!(CURSOR_FILL == 0xFFFFFF);
             assert!(CURSOR_OUTLINE == 0x000000);
+            // The title text itself: `wmtest` samples title-bar backgrounds, so
+            // a future `TEXT` change would move no probe but would silently
+            // restyle every title. Pin its word here.
+            assert!(TEXT == 0xF4F7FA);
         }
     }
 
