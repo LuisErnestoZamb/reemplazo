@@ -106,3 +106,16 @@ Verified against this tree (2026-12-07). The tree survived a history rewrite —
 - Any change to the Debian disk or its GRUB default.
 
 *End of packet.*
+
+---
+
+## §7 Critic amendments (2026-12-07, Laguna — verdict READY-WITH-FIXES; the 5 fixes are binding)
+
+1. **The default boot path is SACRED**: `timeout=0`, `menuentry "reemplazo"` first, Debian untouched — the packet must state this with the emphasis §7 of its trip-wires demands; the netinstall entry is ADDITIONAL-ONLY (a secondary menuentry; the ISO variant builds an EXTRA image, never mutates the default grub.cfg).
+2. **The anchor line numbers** cited in §2 need correction against the live tree (the critic's verified list).
+3. **I2's shape A**: build `iso()` then modify the grub.cfg as a post-step (NOT an 11th parameter on `iso_inner_ex` — avoid the parameter-bloat trip-wire).
+4. **`NETINSTALL_NO_TARGET` diagnostic format**: define it explicitly (the print inventory + the drop-to-shell behavior — no write attempt).
+5. **`ModuleKind::Install`** documented in the enum's doc comment alongside the other opt-in flags.
+6. **Add the `NETINSTALL_MODE_OK` marker**: the proof that the flag path actually ran (the flag-boot proof's assertable line — the implementer's trip-wire #3).
+
+The critic's report: `/private/var/folders/zn/chbj86x928j6x72pfgnsccwr0000gn/T/opencode/critic-f0netinstall.md`.
