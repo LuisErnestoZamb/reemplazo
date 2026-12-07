@@ -8,8 +8,14 @@ author, tests with the code, 3–5 increments, ONE cross-model review of the who
 Mid-session the D-56 split moved `user/*` + `userlib/` to the sibling repository
 `../userland` (commit `49fd62e` there); every ring-3 anchor was **re-read at the new
 paths after the move — line numbers identical** (a pure move). Ring-3 paths are written
-`userland:user/…`, kernel paths `kernel/src/…`. **No lane was run by this author** —
-every lane claim in §2/§3 is a plan. The tree carries another slice's in-flight edits
+`userland:user/…`, kernel paths `kernel/src/…`; in this checkout the same files are
+readable at `vendor/userland/user/…` (the gitignored copy that
+`lane_common::userland_root` auto-syncs from the sibling), so the two spellings are one
+source. **No lane was run by this author** —
+every lane claim in §2/§3 is a plan. A **delta pass** re-read every anchor against the
+live tree at `df54007` (2026-12-07): the two drifted anchors are corrected below
+(`xtask/src/build.rs` tabshell cap, the HMP `mouse_move` precedent), and the shared
+crate's post-D-56 home is pinned in §2. The tree carries another slice's in-flight edits
 (`kernel/src/userland/socket.rs`, the D-56 move itself); this packet touches only its own file.
 
 ## §0 Scope — the WM parity deliverable, the windows are tabs
@@ -110,24 +116,36 @@ host-tested capacity/refusal). Host tests: parser refusals (truncated, overflowi
 hostile tables) + **golden glyphs** — checked-in expected coverage grids for `A`, `ñ`, `?`
 at two sizes, compared byte-exact. **A D-57 fuzz target lands in the same increment**
 (`fontkit/tests/fuzz_ttf.rs`, the seeded xorshift64* + catch_unwind pattern of `01792fa`).
-Consumers: `gfx/font.rs` gains a raster variant for **kernel chrome** (titles first; the
-PSF `WM_OK` probe and the `fb.rs` console band stay byte-identical), and
-`Canvas::draw_text` (`canvas.rs:141`) switches to the same rasterizer — **every ring-3
-app improves at once** (desktop, tabshell, gpui widgets). `gpui_font_guard` stays green:
-the 8×8 table remains the documented fallback.
+Consumers: `gfx/font.rs` gains a raster variant for **kernel chrome title text only** —
+the terminal/client text stays on the 8×8 path in this packet because `wmtest`'s
+`assert_terminal_text` (`xtask/src/wmtest.rs:381`) reads its glyph pixels; the title-bar
+`assert_pixels` probes check colors, not glyphs — while the PSF `WM_OK` probe and the
+`fb.rs` console band stay byte-identical. `Canvas::draw_text` (`canvas.rs:141`) switches
+to the same rasterizer — **every ring-3 app improves at once** (desktop, tabshell, gpui
+widgets). `gpui_font_guard` stays green: the 8×8 table remains the documented fallback.
 
 **The load-bearing design fact (kernel vs ring-3).** The tabshell does **not** draw text
 through a kernel glyph API — there is none: `gfx_surface` only creates/maps/reads/unmaps
 memory, and the shell writes pixels itself through `Canvas` into the surface mapped by
 syscall 34; the kernel separately draws its own chrome text (`gfx/font.rs`). So the font
 is **two renderers over one shared crate**, and **no glyph syscall is needed or added**.
-Since D-56 the ring-3 half lives in the sibling `../userland` repository: `fontkit` must
-be path-dependable from both sides (xtask's `../../userland/…` path precedent exists).
+
+**The crate's home (post-D-56) — both sides stated.** `fontkit` is a **root-workspace
+member of this repository**, beside `mmpolicy`: the kernel manifest must resolve it
+without depending on the generated, gitignored `vendor/userland/` tree (a path dep there
+fails before xtask's sync can run), and the kernel is the lower layer. The sibling
+`../userland` repo consumes it through the **same symlink it already uses for
+`mmpolicy`** (`../userland/mmpolicy -> ../reemplazo/mmpolicy`, `c4866e9`): it adds
+`../userland/fontkit -> ../reemplazo/fontkit`, so the ring-3 side needs **no copy and no
+drift**. Consequence for the increments: the crate, its golden/fuzz tests and the kernel
+title switch land in **this** repo; the `Canvas::draw_text` switch and every ring-3 app
+improvement land in **the new repo's** commits, visible here through the vendored copy.
 
 **Increment 2 — the theme.** The palette + spacing struct (colors, insets, corner radius,
 state deltas base/hover/press/focus) as **pure constants + invariants in `mmpolicy`** —
 it already owns `WINDOW_BORDER`, `WINDOW_TITLE_HEIGHT` and the damage tracker; it is
-host-tested, `forbid(unsafe)`, and consumable from kernel and ring 3. Host tests: hover ≠
+host-tested, `forbid(unsafe)`, and consumable from kernel and ring 3 (the `mmpolicy`
+symlink, §2's home note). Host tests: hover ≠
 base ≠ press ≠ focus per interactive role, active ≠ inactive titles, chip/list rects never
 overlap, a contrast floor fg-vs-every-bg. Both hardcoded sets become re-exports.
 **Shadow = software alpha blend** (a new pure src-over function over the existing `u32`
@@ -136,8 +154,8 @@ corner loop in `Canvas`/`Surface`.
 
 **Increment 3 — the interactive states.** (i) The shell can finally see the pointer: the
 event record gains an **absolute position** — a new `kind = 3` record (x, y, buttons)
-with kinds 1–2 unchanged, or the same bytes repurposed; **no new syscall number**
-(0..=41 stands), but the record format is documented ABI (`docs/syscall-abi.md:261-265`)
+with kinds 1–2 unchanged, or the same bytes repurposed; **no new syscall number** (the
+gfx range 33–41 stands), but the record format is documented ABI (`docs/syscall-abi.md:261-265`)
 and must be mirrored there + in `userlib::EventRecord` + tests in the **same commit**
 (the `syscall-abi.md:420` rule). Operator ratification: §6.4. The fallback (shell-side
 delta integration) drifts, because the kernel clamps (`compositor.rs:720-724`) and the
@@ -161,7 +179,7 @@ format parser in this packet**). One app adopts each primitive so the lanes can 
 - Per increment: `cargo xtask check` (fmt + clippy host **and** kernel target, host tests,
   cross-build) — Docker up first.
 - `cargo xtask tabshell` — extended with the **hover scene**: HMP `mouse_move` onto a chip
-  (`xtask/src/lane_tabshell.rs:1158` precedent) → probe the chip pixel at the hover color;
+  (`xtask/src/lane_tabshell.rs:1161` precedent) → probe the chip pixel at the hover color;
   a press scene via HMP `mouse_button`. Existing markers and probes unchanged — extended,
   never removed.
 - `cargo xtask desktoptest` — cell/pixel assertions extended to the new chrome; the five
@@ -190,10 +208,11 @@ format parser in this packet**). One app adopts each primitive so the lanes can 
 - **D-9:** this packet writes no disk, no partition, no bootloader; dialogs reach files
   only through the existing fs syscalls with the app's own bounds; no wipe-marker or
   install path is touched.
-- **No new syscall.** Numbers 0..=41 stand; the font needs **zero** (§2); the
-  pointer-record amendment is a record-format change mirrored in `docs/syscall-abi.md` +
-  `userlib` + tests in one commit (§6.4) — if it is not ratified, increment 3 falls back
-  to delta integration and its drift is **reported, not hidden**.
+- **No new syscall.** The gfx numbers **33–41 stand** and no number is added (the live
+  ABI's later `spawn_path 61` and sockets `67–72` are untouched); the font needs **zero**
+  (§2); the pointer-record amendment is a record-format change mirrored in
+  `docs/syscall-abi.md` + `userlib` + tests in one commit (§6.4) — if it is not ratified,
+  increment 3 falls back to delta integration and its drift is **reported, not hidden**.
 - **No gate is weakened:** `gpui_font_guard`, the `WM_OK` PSF probe, and every existing
   desktoptest/tabshell/smoke assertion keeps its strength; probe colors change **with**
   the theme increment, count and meaning unchanged.
@@ -219,7 +238,7 @@ the lanes run once at the feature boundary (§3).
 1. **Font delivery.** (a) **compiled-in TTF subset** in the shared crate — recommended:
    `smoke` runs **with no disk**, so kernel chrome can never fetch a font, and a Latin
    subset is tens of KB against the 4 MiB module cap (`kernel/src/userland/module.rs:16`,
-   enforced on the tabshell ELF at `xtask/src/build.rs:407`); (b) a pre-rasterized AA
+   enforced on the tabshell ELF at `xtask/src/build.rs:432-443`); (b) a pre-rasterized AA
    atlas — no parser, no fuzz surface, but fixed sizes and no scaling; (c) a fetched font
    file — rejected for chrome (no disk in `smoke`), possible later as an app-side opt-in.
 2. **Theme identity.** Two disagreeing palettes exist (§1). Unify + refine the current
