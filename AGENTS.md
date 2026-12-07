@@ -131,6 +131,7 @@ Report a **table** of role → model → what it did → verdict; then the **ope
 
 ## Workflow
 
+- **Commit identity (FIXED RULE, operator 2026-12-07):** the ONLY author and committer on every commit, in every repository of this project (kernel + userland), is `Luis Zambrano <luisezamb@gmail.com>` signed with `CB1299043CCBC609` — i.e. the local git defaults. No agent overrides `user.email`/`user.signingkey`; no commit message may carry `Co-authored-by` or any model/service attribution trailer (fabricated `noreply@anthropic.com` trailers were stripped TWICE — kernel and userland); a push is rejected if any commit in the pushed range fails an email/signer/trailer scan.
 - Git: branch `main`, remote `git@github.com:LuisErnestoZamb/reemplazo.git`. Commits: conventional (`feat:`, `fix:`, `docs:`, `build:`), one milestone per commit, message records what was actually verified.
 - **Living roadmap:** `docs/roadmap.md` owns cross-system sequencing, portability debt, target profiles, and acceptance gates. Update it when a portability milestone lands; keep MacBook2,1 completion primary and do not mix the UEFI/AArch64 ports into the reference target's boot chain.
 - **Before every commit:** `cargo xtask check` (fmt + clippy for host crates *and* kernel target + host tests + kernel cross-build). Kernel is never linted/tested for the host — it is `x86_64-unknown-none` only.
