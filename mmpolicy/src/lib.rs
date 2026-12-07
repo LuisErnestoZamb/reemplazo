@@ -2708,22 +2708,86 @@ pub const fn perf_ctl_low(perf_ctl: u64, fid: u8) -> u64 {
     (perf_ctl & !0xFF00) | ((fid as u64) << 8)
 }
 
+/// Idle-tick decay budget: how many consecutive parked (idle) PIT ticks the
+/// mini-governor waits before dropping from the firmware's max P-state back to
+/// the low P-state. 100 ticks = 1 s at 100 Hz — long enough to cover a user
+/// input burst or a network response round trip, short enough to settle the
+/// Core2 at the low multiplier (FID 6, ~1.0 GHz, Debian-verified idle) during
+/// real idle instead of restoring to 2.16 GHz on every PIT wake.
+pub const GOVERNOR_DECAY_TICKS: u16 = 100;
+
+/// The mini-governor's decision for one PIT-tick sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GovernorAction {
+    /// Keep the current P-state (no MSR write).
+    Hold,
+    /// Raise to the firmware's boot (max) P-state and reset the decay budget.
+    Raise,
+    /// Drop to the low P-state (the decay budget just reached zero).
+    Lower,
+}
+
+/// Advance the P-state decay counter by one PIT tick.
+///
+/// - `busy` (the CPU was not parked during this tick — real work, e.g. a
+///   user-input event or a network packet burst kept it awake): reset the
+///   budget and request [`GovernorAction::Raise`] so the work runs at the
+///   firmware's max multiplier.
+/// - idle (the tick woke a parked CPU): count down; request
+///   [`GovernorAction::Lower`] only on the transition to zero so the MSR is
+///   written once, not on every idle tick.
+///
+/// Returns `(new_remaining, action)`. Pure, saturating, no overflow.
+pub const fn governor_decay(remaining: u16, busy: bool) -> (u16, GovernorAction) {
+    if busy {
+        return (GOVERNOR_DECAY_TICKS, GovernorAction::Raise);
+    }
+    if remaining == 0 {
+        return (0, GovernorAction::Hold);
+    }
+    let next = remaining - 1;
+    if next == 0 {
+        (0, GovernorAction::Lower)
+    } else {
+        (next, GovernorAction::Hold)
+    }
+}
+
+/// Sanity range for an `IA32_TEMPERATURE_TARGET` TCC activation value (C).
+/// Values outside this range are treated as invalid/absent (a zero/garbage
+/// MSR read must not fabricate a temperature).
+pub const fn tjmax_valid(target_c: u8) -> bool {
+    target_c >= 40 && target_c <= 125
+}
+
+/// Merom's (Core 2 Duo, 65 nm, family 6 model 15) documented TCC activation
+/// temperature (TjMax), in C. Intel's digital thermal sensor readout is the
+/// number of degrees below TjMax; the Linux `coretemp` driver uses 100 C for
+/// this generation when `IA32_TEMPERATURE_TARGET` (MSR 0x1A2) is absent or
+/// reads zero/invalid. Source: Intel SDM Vol.3B §14.5.2 / Linux
+/// `drivers/hwmon/coretemp.c` (core2 TjMax table).
+pub const MEROM_TJMAX_C: u8 = 100;
+
 /// Absolute CPU temperature from the DTS readout (`IA32_THERM_STATUS` bits
 /// 22:16: degrees below TCC activation) and the TCC target.
 ///
-/// `None` when no target is known -- the readout alone is a *relative*
-/// offset, not a temperature, and reporting `100 - readout` without knowing
-/// 100 would be inventing the target -- or when the readout exceeds it (a
-/// sensor value that cannot be a temperature is refused, not clamped).
+/// `None` when no target is known (or the target is invalid) -- the readout
+/// alone is a *relative* offset, not a temperature, and reporting
+/// `100 - readout` without knowing 100 would be inventing the target -- or
+/// when the readout exceeds it (a sensor value that cannot be a temperature
+/// is refused, not clamped).
 pub const fn dts_celsius(readout: u8, target_c: Option<u8>) -> Option<u8> {
     match target_c {
-        Some(target) if readout <= target => Some(target - readout),
+        Some(target) if tjmax_valid(target) && readout <= target => Some(target - readout),
         _ => None,
     }
 }
 
-/// The Apple SMC's fan tachometer register is a 16-bit big-endian value in
-/// 4-RPM units (the Linux `applesmc` driver: `((b0 << 8) | b1) >> 2`).
+/// The Apple SMC's fan tachometer register (`F0Ac`, "ui16"/fpe2-style) is a
+/// 16-bit big-endian value in 4-RPM units, so RPM = raw >> 2. This matches
+/// the Linux `applesmc` driver (`drivers/hwmon/applesmc.c`, fan speed read:
+/// `speed = (buffer[0] << 8 | buffer[1]) >> 2`) and Debian's `fan1_input`
+/// (RPM direct) on the target MacBook2,1 (1,799 RPM observed at idle).
 pub const fn smc_fan_rpm(raw: u16) -> u16 {
     raw >> 2
 }
@@ -2990,12 +3054,63 @@ mod power_thermal_tests {
         assert_eq!(dts_celsius(42, Some(0)), None, "a zero target is unusable");
     }
 
-    /// The SMC fan register is in 4-RPM units.
+    /// The SMC fan register is in 4-RPM units (raw >> 2 = RPM), matching the
+    /// Linux applesmc driver and Debian's fan1_input on the target MacBook2,1.
     #[test]
     fn the_smc_fan_register_is_quarter_rpm() {
+        // Debian idle reference on this MacBook2,1: fan1_input = 1799 RPM.
+        assert_eq!(smc_fan_rpm(1799 << 2), 1799);
         assert_eq!(smc_fan_rpm(1793 << 2), 1793);
         assert_eq!(smc_fan_rpm(0), 0);
+        // Max raw value saturates naturally (no invented scaling).
         assert_eq!(smc_fan_rpm(0xFFFF), 0x3FFF);
+        // A raw that would represent 6188 RPM (the hot observed value).
+        assert_eq!(smc_fan_rpm(6188 << 2), 6188);
+    }
+
+    /// The mini-governor: busy ticks raise and reset the decay budget; parked
+    /// (idle) ticks count down and lower exactly once on the zero transition.
+    #[test]
+    fn governor_decays_on_idle_ticks_and_raises_on_busy() {
+        // A busy tick (real work: input / net burst) raises and resets.
+        assert_eq!(
+            governor_decay(0, true),
+            (GOVERNOR_DECAY_TICKS, GovernorAction::Raise)
+        );
+        assert_eq!(
+            governor_decay(7, true),
+            (GOVERNOR_DECAY_TICKS, GovernorAction::Raise)
+        );
+        // Idle ticks count down but hold until the transition to zero.
+        assert_eq!(governor_decay(3, false), (2, GovernorAction::Hold));
+        assert_eq!(governor_decay(2, false), (1, GovernorAction::Hold));
+        // The single lowering write happens exactly on the zero transition.
+        assert_eq!(governor_decay(1, false), (0, GovernorAction::Lower));
+        // Once low, idle ticks hold (no repeated MSR writes).
+        assert_eq!(governor_decay(0, false), (0, GovernorAction::Hold));
+        // A full window of idle ticks ends at low after exactly N ticks.
+        let mut remaining = GOVERNOR_DECAY_TICKS;
+        for _ in 0..(GOVERNOR_DECAY_TICKS - 1) {
+            let (next, action) = governor_decay(remaining, false);
+            assert_eq!(action, GovernorAction::Hold);
+            remaining = next;
+        }
+        assert_eq!(governor_decay(remaining, false), (0, GovernorAction::Lower));
+    }
+
+    /// TjMax validity: zero/garbage targets are rejected (so a bad 0x1A2 read
+    /// falls back to the Merom default rather than fabricating a temperature).
+    #[test]
+    fn tjmax_validity_rejects_zero_and_garbage() {
+        assert!(!tjmax_valid(0));
+        assert!(!tjmax_valid(39));
+        assert!(tjmax_valid(40));
+        assert!(tjmax_valid(100));
+        assert!(tjmax_valid(125));
+        assert!(!tjmax_valid(126));
+        assert_eq!(MEROM_TJMAX_C, 100);
+        // A zero target is unusable even if the readout would "fit".
+        assert_eq!(dts_celsius(0, Some(0)), None);
     }
 
     fn bar(dhcp: u8, sshd_up: bool, temp_c: Option<u8>, fan_rpm: Option<u16>) -> StatusBar {

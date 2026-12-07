@@ -1,16 +1,27 @@
-//! Idle P-state drop: clamp `IA32_PERF_CTL` to the lowest bus ratio while the
-//! CPU is parked in `hlt`, and put the firmware's value back on wake. This is
-//! the CPU half of the fan fix.
+//! Mini-governor for CPU P-state: park the multiplier at the lowest bus
+//! ratio during real idle and raise it only when real work demands it.
 //!
 //! # Why
 //!
 //! The measured D-53/D-54 finding is that our OS runs hot while idle: the CPU
-//! stays at its maximum multiplier (2.16 GHz on the T7400) even when parked,
-//! and the MacBook's fan answers at full speed. Debian on the same machine
-//! idles at ~1.2 GHz with the fan at 1793 RPM (the operator's 2026-12-06
-//! capture). The Core2 (Merom, family 6 model 15) supports Enhanced Intel
-//! SpeedStep, and the OS can use it without ACPI `_PSS` tables:
-//! `IA32_PERF_CTL` (0x199) takes a target (FID:VID) pair.
+//! stayed at its maximum multiplier (2.16 GHz on the T7400) even when parked,
+//! and the MacBook's fan answered at full speed. Debian on the same machine
+//! idles at ~1.0 GHz (FID 6, the lowest Merom bus ratio) with the fan at 1793
+//! RPM (the operator's 2026-12-06 capture). The Core2 (Merom, family 6 model
+//! 15) supports Enhanced Intel SpeedStep, and the OS can use it without ACPI
+//! `_PSS` tables: `IA32_PERF_CTL` (0x199) takes a target (FID:VID) pair.
+//!
+//! # The governor (replaces the per-wake park/restore pair)
+//!
+//! The old park/restore pair wrote the low FID on every `hlt` and restored the
+//! firmware's max on EVERY wake. The machine wakes 100+/s (the PIT) + 200/s
+//! (USB input), so the effective frequency was ~max always and the fan ran near
+//! 6200 RPM. This governor instead sets the low P-state PERSISTENTLY at boot
+//! and never touches the MSR on the park path. It raises to the firmware's max
+//! only when real work demands it (a busy PIT tick — user input / a network
+//! packet burst keeps the CPU awake) and decays back to low after
+//! [`mmpolicy::GOVERNOR_DECAY_TICKS`] consecutive idle ticks. The decay
+//! counter and its decision are pure policy in [`mmpolicy`] (host-tested).
 //!
 //! # The conservative clamp
 //!
@@ -18,8 +29,8 @@
 //! invented: the VID the firmware programmed (bits 7:0) is kept, so the
 //! voltage never drops below what the current state needs, and only the FID
 //! (bits 15:8) is lowered to [`LOW_FID`] = 6, Merom's lowest bus ratio
-//! (1.0 GHz at the 166 MHz FSB). The firmware's exact value is read FIRST and
-//! restored verbatim on wake -- never an assumed maximum
+//! (1.0 GHz at the 166 MHz FSB, Debian-verified). The firmware's exact value
+//! is read FIRST and restored verbatim on a forced raise/panic
 //! ([`mmpolicy::perf_ctl_low`] is the host-tested bit policy).
 //!
 //! # Fail-soft MSR access
@@ -28,10 +39,10 @@
 //! Every access runs inside a guarded window ([`PROBING`]); `idt.rs` resumes
 //! such a #GP by skipping the 2-byte instruction ([`on_probe_fault`]). One
 //! fault disables the feature with one log line -- never a halt, never a
-//! retry loop. A boot-time probe of `IA32_PERF_CTL` decides whether the park
-//! path ever touches the MSR.
+//! retry loop. A boot-time probe of `IA32_PERF_CTL` decides whether the
+//! governor ever touches the MSR.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 /// `IA32_PERF_CTL`: the target performance state (FID:VID), SDM Vol.4.
 const IA32_PERF_CTL: u32 = 0x199;
@@ -44,12 +55,16 @@ const EIST_ENABLE: u64 = 1 << 16;
 /// multiplier is a CPU-model property (SDM Vol.3B, 14.1), not a platform one.
 const LOW_FID: u8 = 6;
 
-/// The probe succeeded and the park path may write the MSR.
+/// The probe succeeded and the governor may write the MSR.
 static ENABLED: AtomicBool = AtomicBool::new(false);
-/// A park wrote the low value and the boot value has not been put back yet.
-static PARKED_LOW: AtomicBool = AtomicBool::new(false);
-/// `IA32_PERF_CTL` exactly as boot found it: the value every restore writes.
+/// The governor currently holds the firmware's max P-state (else low).
+static HIGH: AtomicBool = AtomicBool::new(false);
+/// Idle PIT ticks remaining before the governor drops back to low.
+static DECAY: AtomicU16 = AtomicU16::new(0);
+/// `IA32_PERF_CTL` exactly as boot found it: the value every raise writes.
 static BOOT_PERF_CTL: AtomicU64 = AtomicU64::new(0);
+/// `IA32_PERF_CTL` with the low FID: the value set persistently at boot.
+static LOW_PERF_CTL: AtomicU64 = AtomicU64::new(0);
 /// A guarded MSR access is in flight (the #GP fixup window).
 static PROBING: AtomicBool = AtomicBool::new(false);
 /// The in-flight guarded access faulted.
@@ -106,9 +121,8 @@ fn wrmsr(msr: u32, value: u64) {
 /// Disable the feature after a fault: one log line, no retry.
 fn disable(reason: &str) {
     ENABLED.store(false, Ordering::Relaxed);
-    PARKED_LOW.store(false, Ordering::Relaxed);
     if !FAULT_LOGGED.swap(true, Ordering::Relaxed) {
-        serial_println!("pstate: {reason} - P-state drop disabled");
+        serial_println!("pstate: {reason} - P-state governor disabled");
     }
 }
 
@@ -163,11 +177,11 @@ pub(crate) fn on_probe_fault(frame: *mut crate::idt::Frame) -> bool {
 }
 
 /// Probe SpeedStep once at boot (after the IDT is armed: the probe's #GP
-/// needs the fixup). Fail-soft: a missing MSR or firmware-disabled EIST
-/// leaves the park path untouched.
+/// needs the fixup), then set the low P-state PERSISTENTLY. Fail-soft: a
+/// missing MSR or firmware-disabled EIST leaves the multiplier untouched.
 pub(crate) fn init() {
     if !crate::cpu::id().intel {
-        serial_println!("pstate: not an Intel CPU - P-state drop off");
+        serial_println!("pstate: not an Intel CPU - P-state governor off");
         return;
     }
     let Some(perf_ctl) = read_msr(IA32_PERF_CTL) else {
@@ -179,44 +193,107 @@ pub(crate) fn init() {
         return;
     };
     if misc & EIST_ENABLE == 0 {
-        serial_println!("pstate: EIST disabled by firmware (IA32_MISC_ENABLE) - P-state drop off");
+        serial_println!(
+            "pstate: EIST disabled by firmware (IA32_MISC_ENABLE) - P-state governor off"
+        );
         return;
     }
     let fid = mmpolicy::perf_ctl_fid(perf_ctl);
     if fid <= LOW_FID {
-        serial_println!("pstate: already at FID {fid} - P-state drop not needed");
+        serial_println!("pstate: already at FID {fid} - P-state governor not needed");
         return;
     }
+    let low = mmpolicy::perf_ctl_low(perf_ctl, LOW_FID);
     BOOT_PERF_CTL.store(perf_ctl, Ordering::Relaxed);
+    LOW_PERF_CTL.store(low, Ordering::Relaxed);
     ENABLED.store(true, Ordering::Relaxed);
-    serial_println!("pstate: enabled (IA32_PERF_CTL={perf_ctl:#x} FID={fid} park FID={LOW_FID})");
+    // Set the low P-state persistently: the park path no longer touches the
+    // MSR on every wake (the old pair restored to max on every PIT/USB wake,
+    // so the effective frequency was ~max always). The governor raises it
+    // only when real work demands it.
+    if write_msr(IA32_PERF_CTL, low) {
+        HIGH.store(false, Ordering::Relaxed);
+        DECAY.store(0, Ordering::Relaxed);
+        serial_println!(
+            "pstate: governor enabled (IA32_PERF_CTL={perf_ctl:#x} FID={fid} -> low FID={LOW_FID}, persistent; decay={} ticks)",
+            mmpolicy::GOVERNOR_DECAY_TICKS
+        );
+    } else {
+        disable("the initial low write faulted (#GP)");
+    }
 }
 
-/// Drop to the lowest bus ratio before parking in `hlt`. Idempotent and
-/// fail-soft: a fault disables the feature instead of halting the park.
-pub(crate) fn park() {
+/// Raise to the firmware's max P-state (idempotent). Used by the governor on
+/// a busy tick and by the panic/halt path to keep a fault dump responsive.
+fn raise() {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    if PARKED_LOW.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    let low = mmpolicy::perf_ctl_low(BOOT_PERF_CTL.load(Ordering::Relaxed), LOW_FID);
-    if !write_msr(IA32_PERF_CTL, low) {
-        PARKED_LOW.store(false, Ordering::Relaxed);
-        disable("the park write faulted (#GP)");
-    }
-}
-
-/// Put the boot P-state back: after every park's wake, and on every
-/// panic/halt path so the machine never sits at a low multiplier while it
-/// dumps a fault or waits for the power button.
-pub(crate) fn restore() {
-    if !PARKED_LOW.swap(false, Ordering::Relaxed) {
+    if HIGH.swap(true, Ordering::Relaxed) {
         return;
     }
     let boot = BOOT_PERF_CTL.load(Ordering::Relaxed);
     if !write_msr(IA32_PERF_CTL, boot) {
-        disable("the restore write faulted (#GP)");
+        HIGH.store(false, Ordering::Relaxed);
+        disable("the raise write faulted (#GP)");
     }
+}
+
+/// Drop to the low P-state (idempotent).
+fn lower() {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if !HIGH.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let low = LOW_PERF_CTL.load(Ordering::Relaxed);
+    if !write_msr(IA32_PERF_CTL, low) {
+        HIGH.store(true, Ordering::Relaxed);
+        disable("the lower write faulted (#GP)");
+    }
+}
+
+/// One PIT-tick governor step (IRQ0, single core). A busy tick (the CPU was
+/// not parked — real work) raises to max and resets the decay budget; an idle
+/// tick counts down and lowers once when the budget reaches zero. The MSR is
+/// never written on the park/wake path itself.
+pub(crate) fn on_tick(busy: bool) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let remaining = DECAY.load(Ordering::Relaxed);
+    let (next, action) = mmpolicy::governor_decay(remaining, busy);
+    DECAY.store(next, Ordering::Relaxed);
+    match action {
+        mmpolicy::GovernorAction::Raise => raise(),
+        mmpolicy::GovernorAction::Lower => lower(),
+        mmpolicy::GovernorAction::Hold => {}
+    }
+}
+
+/// An explicit boost signal (a user-input event or a network packet burst).
+/// Raises to the firmware's max P-state and resets the decay budget. No-op
+/// when the governor is off. The PIT busy-tick path also raises, but this
+/// lets a source that knows it saw input/traffic boost immediately.
+pub(crate) fn boost() {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    DECAY.store(mmpolicy::GOVERNOR_DECAY_TICKS, Ordering::Relaxed);
+    raise();
+}
+
+/// Force the firmware's max P-state: used on panic/halt paths so a fault dump
+/// or a final park never sits at the low multiplier. Idempotent, fail-soft.
+pub(crate) fn restore() {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    DECAY.store(0, Ordering::Relaxed);
+    // Force the write even if we think we're high: the halt path is the last
+    // word and must not trust cached state.
+    HIGH.store(false, Ordering::Relaxed);
+    raise();
+    // Mark as high so a stray subsequent lower is harmless; raise() set it.
 }

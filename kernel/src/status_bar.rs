@@ -90,6 +90,11 @@ pub fn tick(stack: &Stack) {
 /// text to the UART.
 fn draw(dhcp_state: u8, sshd_up: bool) {
     let (idle_percent, tx, rx, err) = crate::idle::window();
+    // A network packet burst (rx/tx activity in this window) is real work;
+    // boost the P-state governor so the response path runs at max.
+    if rx > 0 || tx > 0 {
+        crate::pstate::boost();
+    }
     let thermal = crate::thermal::sample();
     let snapshot = mmpolicy::StatusBar {
         idle_percent,

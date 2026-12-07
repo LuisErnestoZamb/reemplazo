@@ -1,13 +1,14 @@
-//! The fan fix's source projections: the idle P-state drop and the thermal
-//! telemetry.
+//! The fan fix's source projections: the idle P-state governor and the
+//! thermal telemetry.
 //!
 //! The host cannot execute MSR or SMC I/O (D-11), and QEMU has neither the
 //! Core2's SpeedStep nor an Apple SMC, so the lanes can only prove the bar's
 //! shape with fail-soft values. These pins guard the wiring the lanes cannot
-//! see: both park sites clamp before `hlt` and restore after, the clamp keeps
-//! the firmware's VID and restores the value boot read, the #GP probe is
-//! resumed (and only for rdmsr/wrmsr), the fault paths put the multiplier
-//! back, and every SMC wait is bounded.
+//! see: the park path never touches the MSR (the governor owns the P-state),
+//! the governor sets the low FID persistently at boot and raises/lowers by the
+//! host-tested decay policy, the #GP probe is resumed (and only for
+//! rdmsr/wrmsr), the fault paths force the max multiplier back, and every SMC
+//! wait is bounded.
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -20,57 +21,93 @@ pub(crate) mod tests {
             .unwrap_or_else(|error| panic!("cannot read {relative}: {error}"))
     }
 
-    /// Both sleep sites clamp before `hlt` and restore after it: a wake must
-    /// never run at the low multiplier, and a park must never skip the drop.
+    /// The park path must NOT touch the MSR: the old per-wake park/restore pair
+    /// restored to max on every PIT/USB wake (100+/s) so the effective
+    /// frequency was ~max always. The governor manages the P-state; the idle
+    /// sites only arm the meter and hlt.
     #[test]
-    fn every_park_clamps_and_every_wake_restores() {
+    fn the_park_path_does_not_touch_the_msr() {
         let power = code("kernel/src/power.rs");
         let idle = block_after(&power, "pub(crate) fn idle(", "power.rs");
-        let park = index_of(idle, "crate::pstate::park()", "idle");
+        let note = index_of(idle, "crate::idle::note_park()", "idle");
         let hlt = index_of(idle, "core::arch::asm!", "idle");
-        let restore = index_of(idle, "crate::pstate::restore()", "idle");
         assert!(
-            park < hlt && hlt < restore,
-            "idle must clamp, then hlt, then restore ({park} < {hlt} < {restore})"
+            note < hlt,
+            "idle must arm the meter before hlt ({note} < {hlt})"
+        );
+        assert!(
+            !idle.contains("crate::pstate::park()") && !idle.contains("crate::pstate::restore()"),
+            "idle must not park/restore the P-state on every wake"
         );
 
         let syscall = block_after(&power, "pub(crate) unsafe fn idle_syscall(", "power.rs");
-        let park = index_of(syscall, "crate::pstate::park()", "idle_syscall");
+        let note = index_of(syscall, "crate::idle::note_park()", "idle_syscall");
         let hlt = index_of(syscall, "core::arch::asm!", "idle_syscall");
-        let restore = index_of(syscall, "crate::pstate::restore()", "idle_syscall");
         assert!(
-            park < hlt && hlt < restore,
-            "idle_syscall must clamp, then hlt, then restore ({park} < {hlt} < {restore})"
+            note < hlt,
+            "idle_syscall must arm the meter before hlt ({note} < {hlt})"
+        );
+        assert!(
+            !syscall.contains("crate::pstate::park()")
+                && !syscall.contains("crate::pstate::restore()"),
+            "idle_syscall must not park/restore the P-state on every wake"
         );
     }
 
-    /// The clamp lowers only the FID and the boot value is what restore
-    /// writes: no hardcoded maximum anywhere in the module.
+    /// The governor sets the low FID persistently at boot (not per-wake) and
+    /// drives raise/lower from the host-tested decay policy over the boot
+    /// value. No hardcoded maximum anywhere in the module.
     #[test]
-    fn the_drop_is_a_conservative_clamp_of_the_boot_value() {
+    fn the_governor_clamps_persistently_and_decays_by_policy() {
         let pstate = code("kernel/src/pstate.rs");
         let init = block_after(&pstate, "pub(crate) fn init(", "pstate.rs");
         assert!(
             init.contains("BOOT_PERF_CTL.store(perf_ctl"),
             "init must record IA32_PERF_CTL exactly as read"
         );
-        let park = block_after(&pstate, "pub(crate) fn park(", "pstate.rs");
         assert!(
-            park.contains("mmpolicy::perf_ctl_low") && park.contains("BOOT_PERF_CTL.load"),
-            "the park clamp is the host-tested policy over the boot value"
+            init.contains("mmpolicy::perf_ctl_low") && init.contains("LOW_FID"),
+            "init computes the low P-state from the boot value (conservative clamp)"
         );
-        let restore = block_after(&pstate, "pub(crate) fn restore(", "pstate.rs");
         assert!(
-            restore.contains("BOOT_PERF_CTL.load"),
-            "restore must write the boot value, never an assumed maximum"
+            init.contains("write_msr(IA32_PERF_CTL, low)"),
+            "init sets the low P-state persistently (once at boot)"
         );
-        // The probe reads before it enables, and EIST must be on.
         let probe = index_of(init, "read_msr(IA32_PERF_CTL)", "init");
         let enable = index_of(init, "ENABLED.store(true", "init");
         assert!(probe < enable, "the probe precedes the enable");
         assert!(
             init.contains("EIST_ENABLE"),
             "firmware-disabled EIST is refused"
+        );
+
+        let tick = block_after(&pstate, "pub(crate) fn on_tick(", "pstate.rs");
+        assert!(
+            tick.contains("mmpolicy::governor_decay") && tick.contains("mmpolicy::GovernorAction"),
+            "the governor decision is the host-tested mmpolicy"
+        );
+        assert!(
+            tick.contains("raise()") && tick.contains("lower()"),
+            "the governor applies the decided raise/lower"
+        );
+
+        let raise = block_after(&pstate, "fn raise(", "pstate.rs");
+        assert!(
+            raise.contains("BOOT_PERF_CTL.load"),
+            "raise writes the boot (max) value, never an assumed maximum"
+        );
+        let lower = block_after(&pstate, "fn lower(", "pstate.rs");
+        assert!(
+            lower.contains("LOW_PERF_CTL.load"),
+            "lower writes the persistent low value"
+        );
+
+        // The honest busy/idle signal is wired at the PIT tick.
+        let idle = code("kernel/src/idle.rs");
+        let on_tick = block_after(&idle, "pub(crate) fn on_pit_tick(", "idle.rs");
+        assert!(
+            on_tick.contains("crate::pstate::on_tick(!parked)"),
+            "the PIT tick drives the governor with the parked/busy signal"
         );
     }
 
@@ -103,7 +140,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A panic or a halt restores the boot multiplier before parking.
+    /// A panic or a halt forces the max P-state before parking.
     #[test]
     fn the_fault_paths_restore_the_boot_pstate() {
         let main = code("kernel/src/main.rs");

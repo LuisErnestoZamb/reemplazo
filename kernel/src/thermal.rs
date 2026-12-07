@@ -3,14 +3,16 @@
 //!
 //! # The CPU temperature
 //!
-//! `IA32_THERM_STATUS` (0x19C) carries a valid bit (26) and a digital readout
-//! (bits 22:16) in degrees **below** the Thermal Control Circuit activation
-//! target. The absolute temperature therefore needs that target
-//! (`IA32_TEMPERATURE_TARGET`, 0x1A2, when the CPU implements it). On the
-//! target's Merom (family 6 model 15) the documented TCC activation is 100 C
-//! -- the same TjMax Linux's coretemp applies to that model -- so the absolute
-//! value is still reported there, and the source is logged once. Any other
-//! CPU without 0x1A2 reports "unknown" instead of inventing a target.
+//! `IA32_THERM_STATUS` (0x19C) carries a Reading Valid bit (31) and a digital
+//! readout (bits 22:16) in degrees **below** the Thermal Control Circuit (TCC)
+//! activation target. The absolute temperature therefore needs that target
+//! (`IA32_TEMPERATURE_TARGET`, 0x1A2, bits 23:16) when the CPU implements it.
+//! On the target's Merom (Core 2, 65 nm, family 6 model 15) the documented TCC
+//! activation (TjMax) is 100 C -- the same TjMax the Linux `coretemp` driver
+//! applies to this generation when 0x1A2 is absent or reads zero/invalid
+//! (Intel SDM Vol.3B §14.5.2; Linux `drivers/hwmon/coretemp.c`) -- so the
+//! absolute value is still reported there, and the source is logged once. The
+//! `--` bar value is reserved for a faulted/absent DTS MSR read.
 //!
 //! # The fan
 //!
@@ -33,8 +35,9 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 const IA32_THERM_STATUS: u32 = 0x19C;
 /// `IA32_TEMPERATURE_TARGET`: bits 23:16 hold the TCC activation target.
 const IA32_TEMPERATURE_TARGET: u32 = 0x1A2;
-/// `IA32_THERM_STATUS` bit 26: the digital readout is valid.
-const DTS_VALID: u64 = 1 << 26;
+/// `IA32_THERM_STATUS` bit 31: Reading Valid (the digital readout is valid).
+/// Intel SDM Vol.3B §14.5.2 / Vol.4 MSR table (IA32_THERM_STATUS, 19Ch).
+const DTS_VALID: u64 = 1 << 31;
 /// The digital readout field (bits 22:16): degrees below TCC activation.
 const DTS_READOUT_MASK: u64 = 0x7F;
 
@@ -221,19 +224,27 @@ pub(crate) fn init() {
         DTS_PRESENT.store(true, Ordering::Relaxed);
         let from_msr = crate::pstate::read_msr(IA32_TEMPERATURE_TARGET)
             .map(|value| ((value >> 16) & 0xFF) as u8)
-            .filter(|&target| (40..=125).contains(&target));
+            .filter(|&target| mmpolicy::tjmax_valid(target));
         match from_msr {
             Some(target) => {
                 TARGET_C.store(target, Ordering::Relaxed);
                 serial_println!("thermal: DTS target {target} C (IA32_TEMPERATURE_TARGET)");
             }
             None if crate::cpu::id().merom() => {
-                // The target's documented TjMax; the readout alone is only a
-                // relative offset, so the source is stated, never implied.
-                TARGET_C.store(100, Ordering::Relaxed);
-                serial_println!("thermal: DTS target 100 C (Merom TjMax; no target MSR)");
+                // Merom (Core 2, 65 nm, family 6 model 15): IA32_TEMPERATURE_TARGET
+                // is absent or reads zero/invalid, so fall back to the documented
+                // TjMax = 100 C (Intel SDM Vol.3B §14.5.2; Linux coretemp driver).
+                TARGET_C.store(mmpolicy::MEROM_TJMAX_C, Ordering::Relaxed);
+                serial_println!(
+                    "thermal: DTS target {} C (Merom TjMax fallback; IA32_TEMPERATURE_TARGET zero/invalid)",
+                    mmpolicy::MEROM_TJMAX_C
+                );
             }
-            None => serial_println!("thermal: DTS target unknown - CPU temperature not reported"),
+            None => {
+                // Non-Merom without a valid target: report unknown rather than
+                // inventing a TjMax.
+                serial_println!("thermal: DTS target unknown - CPU temperature not reported");
+            }
         }
     } else {
         serial_println!("thermal: IA32_THERM_STATUS unavailable - CPU temperature not reported");

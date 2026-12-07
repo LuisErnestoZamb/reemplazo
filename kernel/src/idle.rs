@@ -63,10 +63,19 @@ pub(crate) fn note_park() {
 /// Runs in the interrupt handler with interrupts masked on the single core, so
 /// the `swap` cannot race a park site. A tick whose wakeup did not come from a
 /// park leaves the latch clear and counts nothing.
+///
+/// This is also the mini-governor's sampling point: a parked tick (the CPU
+/// slept) advances the decay counter toward the low P-state, a busy tick
+/// (real work — e.g. user input or a network packet burst kept the CPU
+/// awake) raises to max and resets the decay budget (D-54 governor).
 pub(crate) fn on_pit_tick() {
-    if PARKED_LATCH.swap(false, Ordering::Relaxed) {
+    let parked = PARKED_LATCH.swap(false, Ordering::Relaxed);
+    if parked {
         PARKED_TICKS.fetch_add(1, Ordering::Relaxed);
     }
+    // Drive the P-state governor from the same honest parked/busy signal.
+    // `busy` = the CPU was not parked during this tick.
+    crate::pstate::on_tick(!parked);
 }
 
 /// Sample the idle window now: `(percent, tx, rx, err)`.
