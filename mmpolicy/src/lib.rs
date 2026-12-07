@@ -2348,6 +2348,28 @@ pub const fn service_due(last_tick: u64, now_tick: u64) -> bool {
     now_tick != 0 && last_tick != now_tick
 }
 
+// --- Listener half-open policy (D-58) ---------------------------------------
+
+/// How long a service listener may sit in the half-open state (SYN received,
+/// handshake not completed) before its pump must release the connection.
+///
+/// smoltcp only aborts a socket on a timer when one is configured, and the
+/// netlog listener deliberately configures **no** idle timeout (a quiet
+/// established client must live between log lines). That leaves one
+/// unbounded state: an abandoned handshake keeps the listener's 4-tuple
+/// pinned, so every later SYN from a new endpoint matches no socket and the
+/// service is deaf for the rest of the boot. Ten seconds is far above any
+/// legitimate LAN handshake (the initial RTO is 1 s) and covers several
+/// SYN-ACK retransmissions before the connection is declared dead.
+pub const HALF_OPEN_DEADLINE_MS: u64 = 10_000;
+
+/// Has a half-open listener's deadline expired? `deadline_ms == 0` means
+/// "no half-open observed", so a zeroed field never fires — the same
+/// frozen-clock fail-closed rule as [`service_due`].
+pub const fn half_open_expired(deadline_ms: u64, now_ms: u64) -> bool {
+    deadline_ms != 0 && now_ms >= deadline_ms
+}
+
 // --- PPM screenshot encoding (packet 46 §2 increment 1) ---------------------
 
 /// Largest supported dump width in pixels. The validated framebuffer is
@@ -3197,6 +3219,32 @@ mod hwauto_tests {
                 assert_eq!(service_due(last, now), !should_park_yield(last, now));
             }
         }
+    }
+
+    /// The half-open listener bound: a zeroed deadline never fires (the
+    /// field's "none observed" value), the deadline itself is inclusive at
+    /// its instant, and a backwards clock never makes it fire. Without this
+    /// bound an abandoned SYN-ACK holds the netlog listener's 4-tuple for
+    /// the rest of the boot: smoltcp only aborts a socket on a configured
+    /// timer, and the netlog deliberately has none (quiet established
+    /// clients must live).
+    #[test]
+    fn the_half_open_listener_expires_instead_of_wedging() {
+        assert!(
+            !half_open_expired(0, 0),
+            "no half-open observed: never fire"
+        );
+        assert!(
+            !half_open_expired(0, u64::MAX),
+            "a zeroed field never fires"
+        );
+        assert!(!half_open_expired(10_000, 9_999), "before the deadline");
+        assert!(half_open_expired(10_000, 10_000), "at the deadline");
+        assert!(half_open_expired(10_000, 10_001), "after the deadline");
+        assert!(
+            HALF_OPEN_DEADLINE_MS >= 1_000,
+            "the bound must exceed the 1 s initial RTO"
+        );
     }
 
     /// The header bytes are exact at both framebuffer sizes this kernel
