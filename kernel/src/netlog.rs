@@ -167,11 +167,11 @@ fn overrun_line(out: &mut [u8], lost: u64) -> usize {
 }
 
 /// Return the one netlog listener to `Listen`: abort whatever connection
-/// state is open (smoltcp's `listen` refuses an open socket), then listen.
-/// `true` when the socket is listening again.
+/// state is not `Closed` (smoltcp's `listen` refuses a socket in any
+/// other state), then listen. `true` when the socket is listening again.
 fn rearm(stack: &mut Stack, handle: SocketHandle) -> bool {
     let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
-    if sock.is_open() {
+    if sock.state() != tcp::State::Closed {
         sock.abort();
     }
     sock.listen(PORT).is_ok()

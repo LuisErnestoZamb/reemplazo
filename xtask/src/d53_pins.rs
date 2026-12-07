@@ -528,4 +528,74 @@ pub(crate) mod tests {
             "arming the listener must clear a stale half-open deadline"
         );
     }
+
+    /// D-58 FIX: Fast clients leave sockets in `CloseWait`, `FinWait`, or
+    /// `TimeWait` states where `is_open()` returns `false` but `listen()`
+    /// would fail or be ignored. The `rearm` function must check `state()`
+    /// and abort any non-`Closed` state to guarantee the socket can be
+    /// re-listed. This pins the fix that prevents the "0 bytes" flapping
+    /// issue observed on real hardware.
+    #[test]
+    fn the_netlog_rearm_handles_all_non_closed_states() {
+        let log = code("kernel/src/netlog.rs");
+        let rearm = block_after(&log, "fn rearm(", "netlog.rs");
+
+        // The key fix: check state != Closed, not is_open()
+        // is_open() returns false for both Closed and TimeWait,
+        // so we need to explicitly check for Closed to catch CloseWait,
+        // FinWait, etc.
+        assert!(
+            rearm.contains("sock.state() != tcp::State::Closed"),
+            "rearm must check for Closed state, not is_open(), to catch CloseWait/FinWait"
+        );
+
+        // Abort when not closed
+        assert!(
+            rearm.contains("sock.abort()"),
+            "rearm must abort sockets in non-Closed states"
+        );
+
+        // Only then listen
+        assert!(
+            rearm.contains("sock.listen(PORT)"),
+            "rearm must call listen after abort for a clean listen"
+        );
+    }
+
+    /// D-58 FIX: When the framebuffer tag is Unparsable or Unknown, the kernel
+    /// was previously disabling VGA entirely, causing a black screen. The fix
+    /// treats these cases the same as Indexed: initialize a RAM text buffer,
+    /// restate the boot banner, attempt pixel mirroring, and proceed to VGA_OK.
+    /// This ensures the operator can always see the boot console on real hardware.
+    #[test]
+    fn the_vga_sync_keeps_text_console_for_unparsable_framebuffer() {
+        let main = code("kernel/src/main.rs");
+        let sync_vga = block_after(&main, "fn sync_vga(", "sync_vga");
+
+        // Unparsable and Unknown should NOT disable VGA
+        assert!(
+            !sync_vga.contains("Unparsable => {\n                vga::disable()"),
+            "Unparsable must not disable VGA; it should keep the RAM text path"
+        );
+
+        // All non-Text framebuffer kinds should initialize RAM console
+        assert!(
+            sync_vga.contains(
+                "FramebufferKind::Unparsable | FramebufferKind::Unknown | FramebufferKind::Indexed"
+            ),
+            "Unparsable, Unknown, and Indexed should all use the RAM text path"
+        );
+
+        // The RAM path should initialize RAM console
+        assert!(
+            sync_vga.contains("vga::init_ram()"),
+            "the RAM text path must initialize RAM console"
+        );
+
+        // And attempt pixel mirror initialization
+        assert!(
+            sync_vga.contains("fb::init(info, &desc)"),
+            "the RAM text path must attempt pixel mirroring"
+        );
+    }
 }

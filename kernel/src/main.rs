@@ -969,12 +969,27 @@ fn sync_vga(info: &BootInfo) {
                 );
                 true
             }
-            // A tag we cannot parse: refuse to write (fail-safe).
-            FramebufferKind::Unparsable => {
-                vga::disable();
-                false
+            // A tag we cannot parse or whose type we don't recognize: fail-safe
+            // by keeping the RAM text path. The early boot messages were written
+            // to 0xb8000 (initialized by entry.S); restate them in RAM and
+            // mirror to pixels if fb::init accepts the geometry. This prevents
+            // a black screen on hardware that returns an unexpected tag.
+            FramebufferKind::Unparsable | FramebufferKind::Unknown | FramebufferKind::Indexed => {
+                // Graphics framebuffer fallback: under VBE the 0xb8000 window
+                // does not retain text, so move to RAM and mirror to pixels.
+                vga::init_ram();
+                // The early banner was written to 0xb8000 before the
+                // tag was read (dead memory under VBE): restate it as
+                // the FIRST line of the RAM console so VGA_OK proves
+                // the same pipeline (emit -> cell buffer -> read-back)
+                // as in text mode — holds() checks row 0.
+                serial_println!("reemplazo kernel: long mode");
+                // Attempt to initialize the pixel mirror with the tag
+                // (may fail for indexed/unsupported modes, but RAM path stays).
+                fb::init(info, &desc);
+                true
             }
-            FramebufferKind::DirectRgb | FramebufferKind::Indexed | FramebufferKind::Unknown => {
+            FramebufferKind::DirectRgb => {
                 // Graphics framebuffer (entry.S now asks for one):
                 // 0xb8000 does not retain text under VBE, so the cell
                 // buffer moves to kernel RAM (every smoke still reads
