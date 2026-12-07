@@ -61,6 +61,8 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static HIGH: AtomicBool = AtomicBool::new(false);
 /// Idle PIT ticks remaining before the governor drops back to low.
 static DECAY: AtomicU16 = AtomicU16::new(0);
+/// The one-shot "governor actually engaged" line has been printed.
+static ACTIVE_LOGGED: AtomicBool = AtomicBool::new(false);
 /// `IA32_PERF_CTL` exactly as boot found it: the value every raise writes.
 static BOOT_PERF_CTL: AtomicU64 = AtomicU64::new(0);
 /// `IA32_PERF_CTL` with the low FID: the value set persistently at boot.
@@ -193,10 +195,15 @@ pub(crate) fn init() {
         return;
     };
     if misc & EIST_ENABLE == 0 {
+        let before = misc;
+        let after = misc | EIST_ENABLE;
         serial_println!(
-            "pstate: EIST disabled by firmware (IA32_MISC_ENABLE) - P-state governor off"
+            "pstate: EIST was disabled - enabling (IA32_MISC_ENABLE {before:#x} -> {after:#x})"
         );
-        return;
+        if !write_msr(IA32_MISC_ENABLE, after) {
+            disable("enabling EIST faulted (#GP)");
+            return;
+        }
     }
     let fid = mmpolicy::perf_ctl_fid(perf_ctl);
     if fid <= LOW_FID {
@@ -251,6 +258,13 @@ fn lower() {
     if !write_msr(IA32_PERF_CTL, low) {
         HIGH.store(true, Ordering::Relaxed);
         disable("the lower write faulted (#GP)");
+        return;
+    }
+    // One-shot engagement evidence: the governor actually transitioned to the
+    // low P-state (not just probed). The operator reads this from the
+    // boot-ring photo on the real MacBook2,1.
+    if !ACTIVE_LOGGED.swap(true, Ordering::Relaxed) {
+        serial_println!("pstate: governor active - FID={LOW_FID} (997 MHz)");
     }
 }
 

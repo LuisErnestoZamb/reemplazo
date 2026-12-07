@@ -219,13 +219,51 @@ pub(crate) fn sample() -> Sample {
 /// #GP is resumed by the guarded-window fixup), so this runs beside
 /// [`crate::pstate::init`].
 pub(crate) fn init() {
-    // The DTS: probe the status MSR once.
-    if crate::pstate::read_msr(IA32_THERM_STATUS).is_some() {
+    // Read both raw MSRs up front so the diagnostic line can report them
+    // even when one is absent/faulted (the operator reads this from the
+    // boot-ring photo on real hardware, which has no serial).
+    let therm_raw = crate::pstate::read_msr(IA32_THERM_STATUS);
+    let target_raw = crate::pstate::read_msr(IA32_TEMPERATURE_TARGET);
+
+    // Determine the TjMax we will use (and why).
+    let target_from_msr = target_raw
+        .map(|value| ((value >> 16) & 0xFF) as u8)
+        .filter(|&target| mmpolicy::tjmax_valid(target));
+    let (tjmax, _tjmax_source) = match target_from_msr {
+        Some(target) => (target, "msr"),
+        None if crate::cpu::id().merom() => (mmpolicy::MEROM_TJMAX_C, "merom-fallback"),
+        None => (0, "unknown"),
+    };
+
+    let valid_bit = therm_raw.is_some_and(|v| (v & DTS_VALID) != 0);
+    let readout = therm_raw.map(|v| ((v >> 16) & DTS_READOUT_MASK) as u8);
+
+    // The one diagnostic line (boot-ring / photo evidence): raw values so the
+    // operator's next photo shows exactly why `temp:` is `--` (valid bit?
+    // readout? TjMax? a faulted MSR read?).
+    match (therm_raw, target_raw) {
+        (Some(t), Some(tgt)) => serial_println!(
+            "thermal: 19C={t:#x} 1A2={tgt:#x} tjmax={tjmax} valid={valid_bit} readout={}",
+            readout.unwrap_or(0)
+        ),
+        (Some(t), None) => serial_println!(
+            "thermal: 19C={t:#x} 1A2=fault tjmax={tjmax} valid={valid_bit} readout={}",
+            readout.unwrap_or(0)
+        ),
+        (None, Some(tgt)) => {
+            serial_println!(
+                "thermal: 19C=fault 1A2={tgt:#x} tjmax={tjmax} valid=false readout=fault"
+            )
+        }
+        (None, None) => {
+            serial_println!("thermal: 19C=fault 1A2=fault tjmax={tjmax} valid=false readout=fault")
+        }
+    }
+
+    // Apply the DTS source.
+    if therm_raw.is_some() {
         DTS_PRESENT.store(true, Ordering::Relaxed);
-        let from_msr = crate::pstate::read_msr(IA32_TEMPERATURE_TARGET)
-            .map(|value| ((value >> 16) & 0xFF) as u8)
-            .filter(|&target| mmpolicy::tjmax_valid(target));
-        match from_msr {
+        match target_from_msr {
             Some(target) => {
                 TARGET_C.store(target, Ordering::Relaxed);
                 serial_println!("thermal: DTS target {target} C (IA32_TEMPERATURE_TARGET)");
