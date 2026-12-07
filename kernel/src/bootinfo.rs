@@ -318,11 +318,12 @@ pub(crate) enum FramebufferKind {
     /// driver refuses it, so the RAM text path is kept — the PORT-1 contract
     /// for a tag whose geometry is real but whose type byte is unrecognized.
     Unknown,
-    /// A framebuffer tag that could not be parsed at all. Fail-closed: the
-    /// text console is disabled rather than writing to invented memory.
+    /// A framebuffer tag that could not be parsed at all. The RAM text path
+    /// is kept (VGA_OK passes from the RAM buffer) but pixel mirroring is
+    /// skipped; the screen may stay black while the marker path succeeds.
     /// No Multiboot2 adapter can produce it (`get_tag` yields every tag the
     /// tag walk validated, so a present tag is always "parsed"); it is
-    /// `sync_vga`'s fail-closed arm for loader adapters that cannot obtain
+    /// `sync_vga`'s defensive path for loader adapters that cannot obtain
     /// any framebuffer description.
     #[allow(dead_code)] // first consumer is a non-Multiboot2 loader adapter
     Unparsable,

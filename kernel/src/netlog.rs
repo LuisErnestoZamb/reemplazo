@@ -169,16 +169,9 @@ fn overrun_line(out: &mut [u8], lost: u64) -> usize {
 /// Return the one netlog listener to `Listen`: abort whatever connection
 /// state is open (smoltcp's `listen` refuses an open socket), then listen.
 /// `true` when the socket is listening again.
-///
-/// State transitions we must handle:
-/// - `CloseWait`, `FinWait`, etc.: `is_open()` = true → abort first
-/// - `TimeWait`: `is_open()` = false but we can listen directly (documented)
-/// - `Closed`: nothing to do, just listen
 fn rearm(stack: &mut Stack, handle: SocketHandle) -> bool {
     let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
-    // TimeWait can transition to Listen directly (documented behavior)
-    // but everything else must be aborted first.
-    if sock.state() != tcp::State::Closed && sock.state() != tcp::State::TimeWait {
+    if sock.is_open() {
         sock.abort();
     }
     sock.listen(PORT).is_ok()

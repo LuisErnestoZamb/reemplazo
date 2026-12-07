@@ -529,52 +529,55 @@ pub(crate) mod tests {
         );
     }
 
-    /// D-58 FIX: Fast clients leave sockets in `CloseWait`, `FinWait`, or
-    /// `TimeWait` states where `is_open()` behavior differs. The `rearm`
-    /// function must check state and only abort non-`Closed`, non-`TimeWait`
-    /// states; TimeWait listens directly per documentation.
+    /// D-58 NETLOG PIN: The rearm function must restore the socket to Listen
+    /// state from any terminal state. The invariant: after calling rearm(),
+    /// the netlog socket is listening on PORT for new connections.
+    ///
+    /// smoltcp 0.14 semantics: is_open() is false for Closed and TimeWait only;
+    /// abort() = set_state(Closed); listen() from TimeWait succeeds.
+    /// The original guard `is_open()` already handles CloseWait/FinWait (is_open=true),
+    /// and TimeWait listens directly. This pins the documented contract.
     #[test]
-    fn the_netlog_rearm_handles_all_non_closed_states() {
+    fn the_netlog_rearm_succeeds_from_terminal_states() {
         let log = code("kernel/src/netlog.rs");
         let rearm = block_after(&log, "fn rearm(", "netlog.rs");
 
-        // The key fix: check state != Closed AND state != TimeWait
-        // This preserves documented TimeWait-direct-listen behavior
-        // while fixing CloseWait/FinWait which is_open() = false for TimeWait
+        // The invariant: abort if open, then listen - succeeds from any state
+        // Check for the is_open() guard which is correct per smoltcp semantics
         assert!(
-            rearm.contains(
-                "sock.state() != tcp::State::Closed && sock.state() != tcp::State::TimeWait"
-            ),
-            "rearm must check for both Closed and TimeWait to handle CloseWait/FinWait differently"
+            rearm.contains("sock.is_open()"),
+            "rearm must check is_open() to handle all non-Closed states per smoltcp 0.14"
         );
 
-        // Abort when not closed and not TimeWait
+        // Abort when open
         assert!(
             rearm.contains("sock.abort()"),
-            "rearm must abort sockets in non-Closed, non-TimeWait states"
+            "rearm must abort sockets where is_open() is true"
         );
 
-        // Only then listen
+        // Always call listen after (or without) abort
         assert!(
             rearm.contains("sock.listen(PORT)"),
-            "rearm must call listen after abort for a clean listen"
+            "rearm must call listen to transition to Listen state"
         );
     }
 
-    /// D-58 FIX: When the framebuffer tag is Unparsable or Unknown, the kernel
-    /// was previously disabling VGA entirely, causing a black screen. The fix
-    /// treats these cases the same as Indexed: initialize a RAM text buffer,
-    /// restate the boot banner, attempt pixel mirroring, and proceed to VGA_OK.
-    /// This ensures the operator can always see the boot console on real hardware.
+    /// D-58 VGA PIN: sync_vga must keep the RAM text path for Unparsable
+    /// framebuffer tags. The invariant: Unparsable/Unknown/Indexed framebuffer
+    /// kinds initialize a RAM text buffer (0xb8000 or TEXT_RAM) and proceed to
+    /// VGA_OK verification, preventing a black screen.
+    ///
+    /// This pins the contract: the boot banner must be readable in the text
+    /// buffer regardless of whether the pixel mirror succeeds.
     #[test]
     fn the_vga_sync_keeps_text_console_for_unparsable_framebuffer() {
         let main = code("kernel/src/main.rs");
         let sync_vga = block_after(&main, "fn sync_vga(", "sync_vga");
 
-        // Unparsable and Unknown should NOT disable VGA
+        // Unparsable must NOT disable VGA - must keep RAM text path
         assert!(
             !sync_vga.contains("Unparsable => {\n                vga::disable()"),
-            "Unparsable must not disable VGA; it should keep the RAM text path"
+            "Unparsable must not disable VGA; it must keep the RAM text path"
         );
 
         // All non-Text framebuffer kinds should initialize RAM console
@@ -585,13 +588,13 @@ pub(crate) mod tests {
             "Unparsable, Unknown, and Indexed should all use the RAM text path"
         );
 
-        // The RAM path should initialize RAM console
+        // The RAM path must initialize RAM console
         assert!(
             sync_vga.contains("vga::init_ram()"),
             "the RAM text path must initialize RAM console"
         );
 
-        // And attempt pixel mirror initialization
+        // The RAM path must attempt pixel mirroring (which may fail, but RAM stays)
         assert!(
             sync_vga.contains("fb::init(info, &desc)"),
             "the RAM text path must attempt pixel mirroring"
