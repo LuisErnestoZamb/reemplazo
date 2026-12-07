@@ -12,7 +12,7 @@
 
 | Increment | Deliverable | Boundaries |
 |---|---|---|
-| **1. Socket syscalls** (ABI **67–72**) | `sock_bind(handle, ip, port) → 0 \| EAGAIN` `sock_listen(handle, backlog) → 0` `sock_accept(handle) → fd` `sock_send2(fd, buf, len) → bytes` `sock_recv2(fd, buf, len) → bytes \| EAGAIN` `sock_close2(fd) → 0` | Kernel wraps `netstack::Stack` TCP sockets; ring-3 gets an opaque fd. No raw NIC access. **ONE accepted connection per listen handle** (free-pool/accept-handoff is LATER). |
+| **1. Socket syscalls** (ABI **67–72**) | `sock_bind(handle, ip_ptr, ip_len, port) → 0` `sock_listen(handle, backlog) → 0` `sock_accept(handle) → fd` `sock_send2(fd, buf, len) → bytes` `sock_recv2(fd, buf, len) → bytes \| EAGAIN` `sock_close2(fd) → 0` | Kernel wraps `netstack::Stack` TCP sockets; ring-3 gets an opaque fd. No raw NIC access. **ONE accepted connection per listen handle** (free-pool/accept-handoff is LATER). |
 | **2. Spawn upgrade** (NR **61**) | `spawn_path(path, argv) → pid` | ELF image path + NUL-separated argv. **No envp in first slice**. **No fd inheritance** (passive fd passing mechanism reserved). |
 | **3. Ring-3 sshd** | Re-uses existing `ssh-wire` crate (re-link), runs in a process spawned by the shell, uses socket syscalls. Auth keys read from a **staged file** (pre-populated by the shell via `key_read` or loaded at boot). | Kernel never parses SSH bytes. TCP flow through smoltcp; kernel only mediates sockets. |
 

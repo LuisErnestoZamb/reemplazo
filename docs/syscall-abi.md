@@ -140,7 +140,7 @@ lists the errno values the handler can actually return.
 | 40 | `gfx_event_read` | `buf: *mut u8, len: u64` | `16` (one record), or `0` when nothing is waiting | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 41 | `gfx_wait_event` | `buf: *mut u8, len: u64, timeout_ms: u64` | `16` (one record), or `0` on timeout | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 68 | `sock_listen` | `handle: i64, backlog: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
 | 69 | `sock_accept` | `handle: i64` | fd (opaque handle), or `-11` `EAGAIN` if no connection pending | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 70 | `sock_send2` | `fd: i64, buf: *const u8, len: u64` | bytes sent | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
@@ -293,18 +293,25 @@ the table above records.
   interface. They are dispatched when `socket::register(stack)` is called, which
   occurs in desktop mode (ring-3 desktop app) and in tabshell+sshd combined mode.
   **In the normal boot path, socket syscalls are NOT registered** — the sshd in
-  combined mode owns the listen_handle and ring-3 processes cannot bind to the
-  same port.
+  combined mode owns the `listen_handle` and the netstack socket is bound to port
+  2222 (ssh) by the kernel's `sshd::listen`. Ring-3 processes **can** call `sock_bind`,
+  but the shared `listen_handle` is already bound by sshd; the bind call will
+  succeed in registering the handle in the process's table, but attempting to
+  `listen()` on an already-bound port fails silently (bind returns 0, but the
+  socket state is not usable for accepting new connections).
 
   Handles are tagged `0x8002_0000 | (generation << 32) | index`, with the index
   matching the process's PID slot (0–7 for `MAX_PROCS = 8`). Each process gets
   exactly one server-mode socket handle; the first slice implements a sequential
   accept model where one connection slot per handle is supported.
 
-  **`sock_bind`** (67) binds the shared `listen_handle` to the specified IP and
-  port. Per ABI, `port` is passed as a **value** (`u64`), not a pointer. The
-  handle must be valid for the current PID with matching generation. The IP
-  pointer validates to exactly 4 bytes for IPv4.
+  **`sock_bind`** (67) validates the handle and attempts to bind the shared
+  `listen_handle` to the specified port. Per ABI, `port` is passed as a **value**
+  (`u64`), not a pointer. The handle must be valid for the current PID with
+  matching generation. The IP pointer validates to exactly 4 bytes for IPv4
+  (currently **ignored** — the local IP is always used). The call always
+  returns 0 on successful validation; the actual bind may fail silently if the
+  port is already in use (e.g., by sshd's early listener).
 
   **`sock_accept`** (69) uses the smoltcp 0.14 semantics where the listening socket
   transitions to `Established` state when a connection is fully accepted. There
