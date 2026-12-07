@@ -8,6 +8,12 @@
 //! (syscalls 17-21 in `net.rs`), these syscalls follow the bind/listen/accept
 //! pattern with a handle table separate from the client sockets.
 //!
+//! **smoltcp 0.14 design:** The listening socket transitions to `Established`
+//! when a SYN is fully accepted. There is no separate accept handle — the same
+//! handle is used for both listening and data transfer. `accept()` in this
+//! module is a state-check syscall: it verifies a connection is ready and
+//! returns the same handle (now bound to the connection).
+//!
 //! The fd/socket lifetime is integrated with F1-0 machinery: [`release_pid`]
 //! runs in `spawn::terminate`'s reap chain, and every release retires the
 //! slot's generation so a closed numeric handle can never name its
@@ -17,7 +23,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
-use smoltcp::wire::{IpEndpoint, Ipv4Address};
+use smoltcp::wire::Ipv4Address;
 
 use crate::clock;
 use crate::netstack::Stack;
@@ -174,18 +180,21 @@ fn release_socket(index: usize) {
 
 // --- Socket syscalls --------------------------------------------------------
 
-/// `sock_bind(handle, ip_ptr, ip_len, port_ptr)` (67).
+/// `sock_bind(handle, ip_ptr, ip_len, port)` (67).
 ///
 /// Binds a listening socket to the specified IP and port. The handle must be
 /// valid (owned by this PID, with matching generation). The IP and port are
 /// read from user memory after validation.
 ///
+/// Per ABI: port is passed as a value (u64), not a pointer.
+///
 /// Returns 0 on success, or a negative errno:
+///
 /// - `-1` EINVAL: bad handle, bad pointer, or invalid IP/port length
 /// - `-2` EFAULT: user pointer not in valid VMA
 /// - `-13` EPERM: handle not owned by this PID
-pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port_ptr: u64) -> i64 {
-    // Validate handle
+pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
+    // Validate handle - must be a valid socket handle for this PID
     let index = match decode_socket(handle, current_pid()) {
         Some(i) => i,
         None => return EPERM,
@@ -201,12 +210,11 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port_ptr: u64) -> i64 {
     };
     let _ip = Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);
 
-    // Validate port pointer - must be exactly 2 bytes
-    if let Err(e) = userptr::validated_slice(port_ptr, 2) {
-        return e;
+    // Validate port - ABI says port is u64 (value), must be valid u16
+    if port == 0 || port > u16::MAX as u64 {
+        return EINVAL;
     }
-    // SAFETY: validated_slice proved the range is in a user VMA
-    let port = unsafe { core::ptr::read(port_ptr as *const u16).to_be() };
+    let port = port as u16;
 
     // Get the socket handle and bind to the netstack
     with_stack(|stack| {
@@ -233,6 +241,7 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port_ptr: u64) -> i64 {
 /// valid and previously bound via `sock_bind`.
 ///
 /// Returns 0 on success, or a negative errno:
+///
 /// - `-1` EINVAL: bad handle
 /// - `-13` EPERM: handle not valid
 pub fn sys_listen(handle: i64, backlog: u64) -> i64 {
@@ -253,16 +262,20 @@ pub fn sys_listen(handle: i64, backlog: u64) -> i64 {
 
 /// `sock_accept(handle)` (69).
 ///
-/// Accepts ONE pending connection on a listening socket. Returns a NEW socket
-/// handle for the accepted connection, or EAGAIN if no connection is pending.
+/// Waits for a connection to be established on the listening socket.
+/// In smoltcp 0.14, the listening socket transitions to `Established` state
+/// when a connection is fully accepted — there is no separate accept handle.
 ///
-/// This implements the sequential accept model: only one connection slot per
-/// listen handle. After accepting, the listener is in TIME_WAIT until the
-/// accepted connection is closed.
+/// Returns the same handle on success (now bound to the connection), or
+/// EAGAIN if no connection is pending.
 ///
-/// Returns the new handle on success, or a negative errno:
+/// **Important smoltcp semantics:** After `accept()`, the same handle is
+/// used for send/recv. The listener is NOT a separate socket.
+///
+/// Returns the handle on success, or a negative errno:
+///
 /// - `-1` EINVAL: bad handle
-/// `-11` EAGAIN: no pending connection
+/// - `-11` EAGAIN: no pending connection
 /// - `-13` EPERM: handle not valid or not listening
 pub fn sys_accept(handle: i64) -> i64 {
     let index = match decode_socket(handle, current_pid()) {
@@ -276,72 +289,41 @@ pub fn sys_accept(handle: i64) -> i64 {
         None => return EPERM,
     };
 
-    // Try to accept a connection
-    // Use a static to communicate the result since we can't return it from with_stack
-    // SAFETY: static is only written in this syscall path with interrupts masked
-    static mut ACCEPT_RESULT_BUF: Option<(SocketHandle, Option<IpEndpoint>)> = None;
-
+    // Poll for connection establishment. In smoltcp 0.14, the listening
+    // socket transitions to Established when a SYN is fully accepted.
     with_stack(|stack| {
-        // Poll first for network progress
         stack.poll();
-
-        let state = stack.sockets.get::<tcp::Socket>(listener_handle).state();
-
-        // In smoltcp's TCP socket:
-        // - After listen(), socket is in Listen state
-        // - When SYN arrives, it transitions to SYNReceived
-        // - After handshake completes, it's Established
-        // - The sshd model uses the SAME handle for the entire connection
-        //
-        // For userland, we need to check if a connection is established
-        // and use tcp6_handle for the accepted connection.
-        if state == tcp::State::Established {
-            // Get the handle for the accepted connection (tcp6)
-            let accepted_handle: SocketHandle = stack.tcp6_handle;
-            let peer: Option<IpEndpoint> = stack
-                .sockets
-                .get::<tcp::Socket>(listener_handle)
-                .remote_endpoint();
-
-            // Abort the listener so we don't reuse it
-            stack
-                .sockets
-                .get_mut::<tcp::Socket>(listener_handle)
-                .abort();
-
-            // Store result in static
-            unsafe {
-                ACCEPT_RESULT_BUF = Some((accepted_handle, peer));
-            }
-        }
     });
 
-    // Get the result and clean up using raw pointer operations
-    // SAFETY: static mut is only accessed in this syscall path with interrupts masked
-    let result = unsafe {
-        let ptr = core::ptr::addr_of_mut!(ACCEPT_RESULT_BUF);
-        (*ptr).take()
+    let state = with_stack(|stack| stack.sockets.get::<tcp::Socket>(listener_handle).state());
+
+    let state = match state {
+        Some(s) => s,
+        None => return EINVAL,
     };
 
-    // Check if we got a connection
-    let (accepted_handle, peer_addr) = match result {
-        Some(inner) => inner,
-        None => return EAGAIN, // No pending connection
-    };
+    if state != tcp::State::Established {
+        return EAGAIN;
+    }
 
-    // Store the accepted handle in the same slot (sequential model)
+    // The accepted handle is the same as the listener - in smoltcp 0.14,
+    // the listening socket becomes the connected socket.
+    // We keep the same generation for this slice.
     let new_generation = SOCK_TABLE[index].generation.load(Ordering::Relaxed);
-    store_handle(index, accepted_handle);
-
-    // Mark as used
-    mark_used(index);
 
     // Report accepted connection for smoke testing
-    if let Some(peer) = peer_addr {
+    let peer = with_stack(|stack| {
+        stack
+            .sockets
+            .get::<tcp::Socket>(listener_handle)
+            .remote_endpoint()
+    });
+
+    if let Some(peer) = peer.flatten() {
         crate::serial_println!("SOCK_ACCEPT_OK from {}", peer);
     }
 
-    // Return the new handle (same index, same generation for first slice)
+    // Return the same handle (now bound to the connection)
     encode_socket(index, new_generation)
 }
 
@@ -350,6 +332,7 @@ pub fn sys_accept(handle: i64) -> i64 {
 /// Sends up to `len` bytes from the user buffer on the connected socket.
 ///
 /// Returns bytes sent on success (may be less than requested), or a negative errno:
+///
 /// - `-1` EINVAL: bad handle
 /// - `-2` EFAULT: bad user pointer
 /// - `-11` EAGAIN: no progress possible (would block)
@@ -380,19 +363,28 @@ pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
     const STAGING_CAP: usize = 512;
     static mut STAGING: [u8; STAGING_CAP] = [0; STAGING_CAP];
 
+    // Iteration budget: PIT deadline is inert at IF=0, so use bounded iterations
+    // Like net.rs's MAX_NET_ITERS pattern
+    const MAX_NET_ITERS: u32 = 2_000_000;
+
     let sent = with_stack(|stack| {
         let deadline = clock::now_ms().saturating_add(5000);
         let mut total_sent = 0usize;
+        let mut iters = 0u32;
 
         while total_sent < bytes.len() {
             stack.poll();
 
+            // Calculate how much to send this iteration
+            let remaining = bytes.len() - total_sent;
+            let to_send = STAGING_CAP.min(remaining);
+
             // SAFETY: STAGING is a static buffer only accessed in this function
             // with IF=0 (interrupts masked), so no other code can touch it.
-            let staging = unsafe { &mut STAGING[..STAGING_CAP.min(bytes.len() - total_sent)] };
+            let staging = unsafe { &mut STAGING[..to_send] };
 
             // Copy data to staging
-            staging[..bytes.len() - total_sent].copy_from_slice(&bytes[total_sent..bytes.len()]);
+            staging[..remaining].copy_from_slice(&bytes[total_sent..bytes.len()]);
 
             match stack
                 .sockets
@@ -405,8 +397,9 @@ pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
                     if stack.sockets.get::<tcp::Socket>(sock_handle).state() == tcp::State::Closed {
                         break;
                     }
-                    // Would block or error
-                    if clock::now_ms() > deadline {
+                    // Would block or error - check deadline and iteration budget
+                    iters += 1;
+                    if iters > MAX_NET_ITERS || clock::now_ms() > deadline {
                         break;
                     }
                     core::hint::spin_loop();
@@ -424,6 +417,7 @@ pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
 /// Receives up to `len` bytes into the user buffer from the connected socket.
 ///
 /// Returns bytes received on success (may be 0 on orderly close), or a negative errno:
+///
 /// - `-1` EINVAL: bad handle or buffer
 /// - `-2` EFAULT: bad user pointer
 /// - `-11` EAGAIN: no data available yet
@@ -534,9 +528,16 @@ pub fn dispatch_socket(nr: u64, args: [u64; 6]) -> Option<i64> {
 
 /// Release the socket handle a dying process owns. Called from
 /// `spawn::terminate`'s reap chain (F1-0), like `net::release_pid`.
+/// This also aborts any active connection to prevent leaks.
 pub fn release_pid(pid: u32) {
     let slot = (pid & 0xFF) as usize;
     if slot < SOCK_HANDLES && SOCK_TABLE[slot].used.load(Ordering::Relaxed) != 0 {
+        // Abort the socket if it's open before releasing
+        if let Some(sock_handle) = socket_handle(slot) {
+            with_stack(|stack| {
+                stack.sockets.get_mut::<tcp::Socket>(sock_handle).abort();
+            });
+        }
         release_socket(slot);
     }
 }

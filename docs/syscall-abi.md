@@ -288,6 +288,30 @@ the table above records.
   advances, but no other process is scheduled during this bounded kernel-side
   wait. The scheduler's unwired `Blocked` state is deliberately not used.
 
+- **67–72 socket syscalls** (`sock_bind`, `sock_listen`, `sock_accept`,
+  `sock_send2`, `sock_recv2`, `sock_close2`) implement the server-mode TCP
+  interface. They are dispatched when `socket::register(stack)` is called, which
+  occurs in desktop mode (ring-3 desktop app) and in tabshell+sshd combined mode.
+  **In the normal boot path, socket syscalls are NOT registered** — the sshd in
+  combined mode owns the listen_handle and ring-3 processes cannot bind to the
+  same port.
+
+  Handles are tagged `0x8002_0000 | (generation << 32) | index`, with the index
+  matching the process's PID slot (0–7 for `MAX_PROCS = 8`). Each process gets
+  exactly one server-mode socket handle; the first slice implements a sequential
+  accept model where one connection slot per handle is supported.
+
+  **`sock_bind`** (67) binds the shared `listen_handle` to the specified IP and
+  port. Per ABI, `port` is passed as a **value** (`u64`), not a pointer. The
+  handle must be valid for the current PID with matching generation. The IP
+  pointer validates to exactly 4 bytes for IPv4.
+
+  **`sock_accept`** (69) uses the smoltcp 0.14 semantics where the listening socket
+  transitions to `Established` state when a connection is fully accepted. There
+  is no separate accept handle — the same handle is used for both listening and
+  data transfer. The syscall polls once and returns EAGAIN if state is not
+  `Established`. On success, the handle now works for `sock_send2`/`sock_recv2`.
+
 ## 5. Errno values
 
 | Value | Name | Defined in | Meaning |

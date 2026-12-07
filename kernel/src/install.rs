@@ -1155,6 +1155,7 @@ pub(crate) fn urepo_fetch_run(stack: &mut Stack, source: Option<&ata::Disk>) {
 ///   the bare shell (no write attempt, ever).
 /// - >1 marked targets: print `FATAL: netinstall: ambiguous ...` and halt.
 /// - missing NIC/stack is handled by the caller.
+///
 /// This reuses `netinstall_run`/`install_payload` (no duplicated install logic)
 /// and the existing wipe-marker/capacity gates inside them.
 pub(crate) fn netinstall_flag_boot(
@@ -1211,7 +1212,7 @@ pub(crate) fn netinstall_flag_boot(
     for e in &entries {
         let model = core::str::from_utf8(&e.model)
             .unwrap_or("?")
-            .trim_end_matches(|c: char| c == '\0' || c == ' ');
+            .trim_end_matches(['\0', ' ']);
         let sectors = u64::from(e.sectors);
         serial_println!(
             "netinstall: disk {} '{}' {} sectors ({} MiB) marker={}",

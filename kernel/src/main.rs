@@ -437,16 +437,14 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     };
     // F0 netinstall mode skips the smoke-proof gauntlet (fs/install proofs
     // are not the install path; the install is done explicitly below).
-    if !install {
-        if let Some(disk) = source_disk.as_ref() {
-            crate::fs::prove(disk); // FAT_OK + FS_WRITE_OK — or `FATAL: fs:` + halt
-            // Installer I1 (docs/installer.md §8.3): GPT + format p2 +
-            // payload copy + byte-exact re-read → INST_OK. Silent when no
-            // *marked* target disk is attached (single-disk and diskless
-            // boots print nothing extra); with one, every failure is
-            // `FATAL: install:` + halt.
-            crate::install::prove(disk, target_disk.as_ref(), &payloads);
-        }
+    if !install && let Some(disk) = source_disk.as_ref() {
+        crate::fs::prove(disk); // FAT_OK + FS_WRITE_OK — or `FATAL: fs:` + halt
+        // Installer I1 (docs/installer.md §8.3): GPT + format p2 +
+        // payload copy + byte-exact re-read → INST_OK. Silent when no
+        // *marked* target disk is attached (single-disk and diskless
+        // boots print nothing extra); with one, every failure is
+        // `FATAL: install:` + halt.
+        crate::install::prove(disk, target_disk.as_ref(), &payloads);
     }
 
     // S5 (docs/git-ssh-deps.md §B.4 row S5): the two key-file reads ran
@@ -725,6 +723,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // Hito 5: expose the live network stack to user processes via
         // the syscall boundary (opaque handles only).
         crate::userland::net::register(stack);
+        // Socket syscalls are registered separately for server-mode.
+        // In combined mode (sshd_config), the ring-0 sshd owns the listen_handle
+        // and ring-3 processes cannot bind to the same port.
         stack.set_static_ipv4();
         stack.prove_ping(); // NET_OK (ARP sniff) + PING_OK
         stack.wait_lease(); // DHCP_OK — slirp values asserted
