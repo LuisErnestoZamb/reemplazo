@@ -140,9 +140,9 @@ lists the errno values the handler can actually return.
 | 40 | `gfx_event_read` | `buf: *mut u8, len: u64` | `16` (one record), or `0` when nothing is waiting | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 41 | `gfx_wait_event` | `buf: *mut u8, len: u64, timeout_ms: u64` | `16` (one record), or `0` on timeout | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 68 | `sock_listen` | `handle: i64, backlog: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
-| 69 | `sock_accept` | `handle: i64` | fd (opaque handle) | `-1` `EINVAL`, `-13` `EPERM` |
+| 69 | `sock_accept` | `handle: i64` | fd (opaque handle), or `-11` `EAGAIN` if no connection pending | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 70 | `sock_send2` | `fd: i64, buf: *const u8, len: u64` | bytes sent | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 71 | `sock_recv2` | `fd: i64, buf: *mut u8, len: u64` | bytes copied, `0` on close | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 72 | `sock_close2` | `fd: i64` | `0` | `-1` `EINVAL` |

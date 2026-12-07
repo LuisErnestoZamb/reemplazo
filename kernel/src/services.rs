@@ -71,6 +71,8 @@ pub(crate) fn arm(stack: &mut Stack, cfg: ServerConfig) {
     // no network call: the pool then names this same stack, so a later app
     // cannot observe a half-configured boundary.
     crate::userland::net::register(stack);
+    // Register the socket syscalls (bind, listen, accept, send, recv, close)
+    crate::userland::socket::register(stack);
     // The `hwtest` bring-up constants: the same /24 the real machine lives
     // on, reachable from the first tick (packet §7 decision 1 — the shell
     // paints immediately, the network is in the background).

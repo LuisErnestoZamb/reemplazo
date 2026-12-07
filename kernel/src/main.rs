@@ -582,6 +582,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             halt();
         };
         crate::userland::net::register(stack);
+        crate::userland::socket::register(stack);
         if stack.dev.kind() == "e1000" {
             stack.set_static_ipv4();
         } else {
