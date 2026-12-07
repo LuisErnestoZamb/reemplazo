@@ -483,8 +483,10 @@ pub struct Stack {
     /// after this bool test is `false`, which is every normal boot.
     pub netlog_enabled: bool,
     /// The one-shot screenshot listener (`:2226`, packet 46): created
-    /// closed and put into `Listen` only by `screenshot::arm`, which
-    /// only the authenticated ssh `screenshot` exec calls.
+    /// closed and put into `Listen` only by `screenshot::arm` (boots
+    /// without the services pump) or `screenshot::pump` (the combined
+    /// mode's timer slice) — both reachable only after the authenticated
+    /// ssh `screenshot` exec records the arm.
     pub shot_handle: SocketHandle,
     /// A netlog client is connected and being streamed (session
     /// state: history replay → live tail → reset on disconnect).
@@ -494,6 +496,14 @@ pub struct Stack {
     /// Bytes that fell out of the ring but are not yet reported to
     /// the client (the report line waits for tx-buffer space).
     pub netlog_report: u64,
+    /// Deadline (ms) of the netlog listener's half-open connection
+    /// (D-58): set when the socket is first seen in `SynReceived`,
+    /// cleared on `Listen`/`Established`. The service has no idle
+    /// timeout (a quiet established client must live), so this is the
+    /// only bound on an abandoned handshake — without it the listener's
+    /// 4-tuple stays pinned and the service is deaf for the rest of the
+    /// boot.
+    pub netlog_syn_deadline: u64,
     pub icmp_handle: SocketHandle,
     pub dns_handle: SocketHandle,
     /// Added only after PING_OK (R7 — see module docs).
@@ -678,6 +688,7 @@ impl Stack {
             netlog_streaming: false,
             netlog_cursor: 0,
             netlog_report: 0,
+            netlog_syn_deadline: 0,
             shot_handle,
             icmp_handle,
             dns_handle,
@@ -728,6 +739,7 @@ impl Stack {
         if sock.is_open() {
             sock.abort();
         }
+        self.netlog_syn_deadline = 0;
         let ok = sock.listen(port).is_ok();
         if ok {
             self.netlog_enabled = true;
@@ -736,10 +748,12 @@ impl Stack {
     }
 
     /// Put the screenshot socket into `Listen` on `port` for the armed
-    /// peer (packet 46). Called only by `screenshot::arm`, i.e. from a
-    /// post-auth ssh `screenshot` exec — never at boot. A short idle
-    /// timeout bounds a peer that connects and stalls; the dump itself
-    /// is bounded by the arm deadline and the row-batch budget.
+    /// peer (packet 46). Called only from `screenshot` (the module owns
+    /// the whole lifecycle): `arm` for a boot without the services pump,
+    /// `pump` for the combined mode's timer slice — never at boot. A
+    /// short idle timeout bounds a peer that connects and stalls; the
+    /// dump itself is bounded by the arm deadline and the row-batch
+    /// budget.
     pub fn screenshot_listen(&mut self, port: u16, timeout_secs: u64) -> bool {
         let sock = self.sockets.get_mut::<tcp::Socket>(self.shot_handle);
         if sock.is_open() {

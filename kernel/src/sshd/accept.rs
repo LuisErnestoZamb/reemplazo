@@ -227,17 +227,23 @@ pub(crate) fn serve_once(stack: &mut Stack, cfg: &ServerConfig) -> bool {
         }
 
         // Packet 46 fix (operator-measured 3 MB stall at ~1 %): an
-        // authenticated `screenshot` exec armed the one-shot port, but this
-        // boot path (disk keys / the `sshd` module) has **no periodic
-        // services pump** — the boot chain only polls the stack in its own
-        // network phases and the interactive shell does not poll at all.
-        // Without a driver the dump stopped the moment those phases ended,
-        // while the lane's reader blocked forever on a socket nobody closed.
-        // Drive the transfer here, bounded by a hard wall clock: each
-        // `screenshot::pump` is one non-blocking row batch, and the arm,
-        // transfer and stall deadlines (kernel/src/screenshot.rs) guarantee
-        // this loop cannot hold the boot for a slow or absent reader.
-        if crate::screenshot::armed() {
+        // authenticated `screenshot` exec armed the one-shot port, but a boot
+        // path **without** the services pump (the disk-key chain / the `sshd`
+        // module) has no periodic stack poll — the boot chain only polls in
+        // its own network phases and the interactive shell does not poll at
+        // all. Without a driver the dump stopped the moment those phases
+        // ended, while the lane's reader blocked forever on a socket nobody
+        // closed. Drive the transfer here in that case, bounded by a hard
+        // wall clock: each `screenshot::pump` is one non-blocking row batch,
+        // and the arm, transfer and stall deadlines (kernel/src/screenshot.rs)
+        // guarantee this loop cannot hold the boot for a slow or absent
+        // reader.
+        //
+        // D-58 ownership: the **combined** mode arms `services::tick_timer`,
+        // whose bounded step owns the listener, the accept and the row
+        // batches — this loop is for the boots that have no such pump, so it
+        // must not take over the port there.
+        if crate::screenshot::armed() && !crate::services::timer_pump_armed() {
             let drive_deadline = clock::now_ms() + SCREENSHOT_DRIVE_DEADLINE_MS;
             while crate::screenshot::armed() && clock::now_ms() < drive_deadline {
                 stack.poll();

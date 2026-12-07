@@ -2363,6 +2363,10 @@ pub const fn service_due(last_tick: u64, now_tick: u64) -> bool {
 /// SYN-ACK retransmissions before the connection is declared dead.
 pub const HALF_OPEN_DEADLINE_MS: u64 = 10_000;
 
+/// The bound must exceed TCP's 1 s initial RTO, or a normal LAN handshake
+/// could be cut; checked at compile time so the constant cannot drift.
+const _: () = assert!(HALF_OPEN_DEADLINE_MS >= 1_000);
+
 /// Has a half-open listener's deadline expired? `deadline_ms == 0` means
 /// "no half-open observed", so a zeroed field never fires — the same
 /// frozen-clock fail-closed rule as [`service_due`].
@@ -3241,10 +3245,6 @@ mod hwauto_tests {
         assert!(!half_open_expired(10_000, 9_999), "before the deadline");
         assert!(half_open_expired(10_000, 10_000), "at the deadline");
         assert!(half_open_expired(10_000, 10_001), "after the deadline");
-        assert!(
-            HALF_OPEN_DEADLINE_MS >= 1_000,
-            "the bound must exceed the 1 s initial RTO"
-        );
     }
 
     /// The header bytes are exact at both framebuffer sizes this kernel

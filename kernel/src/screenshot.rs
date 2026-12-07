@@ -24,7 +24,7 @@
 use crate::clock;
 use crate::netstack::Stack;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use mmpolicy::PPM_MAX_WIDTH;
 use smoltcp::socket::tcp;
 use smoltcp::wire::{IpAddress, Ipv4Address};
@@ -60,6 +60,12 @@ const PHASE_ARMED: u8 = 1;
 const PHASE_STREAMING: u8 = 2;
 
 static PHASE: AtomicU8 = AtomicU8::new(PHASE_IDLE);
+/// Has the one-shot listener been put into smoltcp's `Listen` for the
+/// current arm? The combined mode defers that one state write to the timer
+/// path (see [`arm`] / [`pump`]); boots without the services pump arm it
+/// directly from the exec, so this is already `true` when the pump first
+/// sees the window.
+static LISTENED: AtomicBool = AtomicBool::new(false);
 /// The authenticated peer's IPv4 address, packed big-endian.
 static PEER: AtomicU32 = AtomicU32::new(0);
 static DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
@@ -117,8 +123,15 @@ fn peer_matches(addr: IpAddress) -> bool {
 
 /// Arm the one-shot listener for `peer` — called **only** from the sshd's
 /// post-auth `exec` handler, which is the whole authorization boundary.
-/// Returns `false` when the listen itself fails (the caller reports it, the
-/// shell is never halted).
+/// Returns `false` when the listener cannot be armed (the caller reports it,
+/// the shell is never halted).
+///
+/// **Ownership (D-58).** The exec records the arm; it never accepts a
+/// connection or streams a byte. In the combined mode the services pump owns
+/// the listener lifecycle too: the socket goes into `Listen` on the next
+/// timer slice (one smoltcp state write, no I/O in the session step). Boots
+/// without that pump (the disk-key chain and `hwtest`) arm it here, because
+/// `serve_once` is their only poller.
 pub fn arm(stack: &mut Stack, peer: IpAddress) -> bool {
     // The kernel enables smoltcp's `proto-ipv4` only, so this is the sole
     // `IpAddress` variant; the arm comes from an IPv4 ssh session.
@@ -134,10 +147,18 @@ pub fn arm(stack: &mut Stack, peer: IpAddress) -> bool {
         clock::now_ms().saturating_add(ARM_DEADLINE_MS),
         Ordering::Relaxed,
     );
+    if crate::services::timer_pump_armed() {
+        // The timer path owns it: `pump` puts the socket into `Listen` on its
+        // next slice, still inside the arm deadline.
+        LISTENED.store(false, Ordering::Relaxed);
+        PHASE.store(PHASE_ARMED, Ordering::Relaxed);
+        return true;
+    }
     if !stack.screenshot_listen(PORT, SOCKET_TIMEOUT_SECS) {
         PHASE.store(PHASE_IDLE, Ordering::Relaxed);
         return false;
     }
+    LISTENED.store(true, Ordering::Relaxed);
     PHASE.store(PHASE_ARMED, Ordering::Relaxed);
     true
 }
@@ -147,6 +168,7 @@ pub fn arm(stack: &mut Stack, peer: IpAddress) -> bool {
 /// the §8 F2 "one transfer → disarm" contract.
 fn disarm(stack: &mut Stack) {
     PHASE.store(PHASE_IDLE, Ordering::Relaxed);
+    LISTENED.store(false, Ordering::Relaxed);
     let sock = stack.sockets.get_mut::<tcp::Socket>(stack.shot_handle);
     if sock.is_open() {
         sock.abort();
@@ -181,8 +203,30 @@ pub(crate) fn abort(stack: &mut Stack, reason: &str) {
 /// One bounded row batch of the armed transfer. Called from [`Stack::poll`]
 /// (the yield path and the IRQ0 timer slice); inert — one atomic load —
 /// unless armed.
+///
+/// This is also where the **listener** is armed for an intent the exec
+/// recorded in the combined mode: the services timer calls it on every tick,
+/// so the accept and the dump are the timer path's work end to end (D-58).
 pub fn pump(stack: &mut Stack) {
     if !armed() {
+        return;
+    }
+    // Deferred listener (combined mode): one smoltcp state write, no I/O.
+    // A stale socket from a previous window must not hold the port.
+    if PHASE.load(Ordering::Relaxed) == PHASE_ARMED && !LISTENED.swap(true, Ordering::Relaxed) {
+        if clock::now_ms() > DEADLINE_MS.load(Ordering::Relaxed) {
+            disarm(stack);
+            serial_println!("screenshot: arm expired before the listener; port :{PORT} closed");
+            return;
+        }
+        let sock = stack.sockets.get_mut::<tcp::Socket>(stack.shot_handle);
+        if sock.is_open() {
+            sock.abort();
+        }
+        if !stack.screenshot_listen(PORT, SOCKET_TIMEOUT_SECS) {
+            disarm(stack);
+            serial_println!("screenshot: cannot listen on :{PORT}; port closed");
+        }
         return;
     }
     let handle = stack.shot_handle;

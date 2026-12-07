@@ -21,6 +21,7 @@
 
 use crate::netstack::Stack;
 use core::ptr::addr_of_mut;
+use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 
 /// Ring capacity: 32 KiB of serial history. Bounded on purpose —
@@ -165,6 +166,17 @@ fn overrun_line(out: &mut [u8], lost: u64) -> usize {
     len
 }
 
+/// Return the one netlog listener to `Listen`: abort whatever connection
+/// state is open (smoltcp's `listen` refuses an open socket), then listen.
+/// `true` when the socket is listening again.
+fn rearm(stack: &mut Stack, handle: SocketHandle) -> bool {
+    let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+    if sock.is_open() {
+        sock.abort();
+    }
+    sock.listen(PORT).is_ok()
+}
+
 /// Recoveries performed by [`pump`] (a client that left the socket
 /// in a terminal state): printed to serial so the *next* netlog
 /// session's history shows exactly when and from which state the
@@ -185,6 +197,11 @@ static mut RE_LISTENS: u32 = 0;
 /// starts at 0 per session), then the live tail; when the client
 /// leaves, the session resets and the socket listens again.
 ///
+/// The data source is the **in-memory ring** ([`push`]), never the
+/// UART: the real machine has no COM1, so a FIFO tap would stream
+/// nothing. `push` runs from `SerialPort::write_str` on every print,
+/// which makes the ring the only record of hardware output.
+///
 /// Recovery is **unconditional** from every non-`Listen`,
 /// non-`SynReceived`, non-`Established` state — with or without a
 /// streamed session. A fast client (`nc -z`: connect, then FIN
@@ -200,10 +217,20 @@ static mut RE_LISTENS: u32 = 0;
 /// harness repro (`xtask hwtest`: two fast connect-and-hang-ups
 /// before the reading sessions) failed exactly there.
 ///
-/// `SynReceived` is *not* recovered: a handshake is in flight and
-/// aborting it would kill every legitimate connect. `Listen` is the
-/// steady state. Everything else (CloseWait, Closed, TimeWait,
-/// FinWait*, LastAck, Closing — an RST, a FIN with or without a
+/// `SynReceived` is **not** recovered immediately: a handshake is in
+/// flight and aborting it would kill every legitimate connect. It is
+/// bounded instead: this service deliberately sets **no** socket
+/// timeout (a quiet established client must live between log lines),
+/// and smoltcp only aborts a socket on a configured timer, so an
+/// abandoned handshake would otherwise pin the listener's 4-tuple for
+/// the rest of the boot — every later SYN from a new endpoint matches
+/// no socket, and the service is deaf (D-58). The pump therefore
+/// stamps `Stack::netlog_syn_deadline` the first time it sees
+/// `SynReceived` and re-listens once [`mmpolicy::half_open_expired`]
+/// says the handshake is dead.
+///
+/// `Listen` is the steady state. Everything else (CloseWait, Closed,
+/// TimeWait, FinWait*, LastAck, Closing — an RST, a FIN with or without a
 /// session) re-arms the listener, the `listen_ssh` pattern: abort
 /// whatever is open first (`listen` refuses an open socket),
 /// TimeWait and Closed listen directly.
@@ -213,9 +240,37 @@ pub fn pump(stack: &mut Stack) {
     }
     let handle = stack.netlog_handle;
     let state = stack.sockets.get::<tcp::Socket>(handle).state();
-    if state == tcp::State::Listen || state == tcp::State::SynReceived {
-        return; // no client yet / handshake in flight
+    if state == tcp::State::Listen {
+        stack.netlog_syn_deadline = 0;
+        return; // no client yet
     }
+    if state == tcp::State::SynReceived {
+        // Half-open bound (see the doc above): stamp on first sight, then
+        // release the listener once the handshake has provably died.
+        let now = crate::clock::now_ms();
+        if stack.netlog_syn_deadline == 0 {
+            stack.netlog_syn_deadline = now.saturating_add(mmpolicy::HALF_OPEN_DEADLINE_MS);
+            return; // handshake in flight
+        }
+        if !mmpolicy::half_open_expired(stack.netlog_syn_deadline, now) {
+            return;
+        }
+        stack.netlog_syn_deadline = 0;
+        stack.netlog_streaming = false;
+        stack.netlog_cursor = 0;
+        stack.netlog_report = 0;
+        if rearm(stack, handle) {
+            // SAFETY: see RE_LISTENS — pump-only writer.
+            let n = unsafe {
+                let c = &mut *addr_of_mut!(RE_LISTENS);
+                *c = c.wrapping_add(1);
+                *c
+            };
+            serial_println!("netlog: re-listen after an abandoned handshake (#{n})");
+        }
+        return;
+    }
+    stack.netlog_syn_deadline = 0;
     if state != tcp::State::Established {
         // Terminal or half-closed: the client is gone (FIN/RST) or
         // was never observed connected (the fast-client race
@@ -224,11 +279,7 @@ pub fn pump(stack: &mut Stack) {
         stack.netlog_streaming = false;
         stack.netlog_cursor = 0;
         stack.netlog_report = 0;
-        let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
-        if sock.is_open() {
-            sock.abort();
-        }
-        if sock.listen(PORT).is_ok() {
+        if rearm(stack, handle) {
             // One line per recovery into the ring (never recurses:
             // `push` does not print): the next session's history
             // carries it — `netlog: re-listen after CLOSE-WAIT (#n)`.

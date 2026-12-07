@@ -227,6 +227,14 @@ fn due(last_tick: &AtomicU64) -> bool {
     true
 }
 
+/// Is the combined-mode services pump armed? Modules whose work the timer
+/// path owns (the screenshot listener/stream, D-58) ask this instead of
+/// re-deriving the boot mode; every other boot leaves it `false`, so their
+/// own poller keeps the legacy behaviour.
+pub(crate) fn timer_pump_armed() -> bool {
+    ARMED.load(Ordering::Relaxed)
+}
+
 fn stack_ptr() -> Option<*mut Stack> {
     let ptr = STACK_PTR.load(Ordering::Relaxed);
     if ptr == 0 {
