@@ -178,7 +178,7 @@ agents' areas, and any git history operation (no amend/stash/reset/checkout/
 `add -A`; explicit paths only). Parallelism: I1 and I2's kernel half share
 `main.rs` → sequence them; I2's ring-3 half, I4 and the lanes may run beside I1
 only on disjoint files. Commit identity is fixed: `Luis Zambrano
-<luisezambrano@gmail.com>` signed with `CB1299043CCBC609` (local git defaults), NO
+<luisezamb@gmail.com>` signed with `CB1299043CCBC609` (local git defaults), NO
 `Co-authored-by` or model/service attribution trailers.
 
 **I1 — the layout fixes (bug fixes riding the feature slice).**
