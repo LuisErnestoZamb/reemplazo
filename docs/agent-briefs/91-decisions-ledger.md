@@ -591,3 +591,15 @@ fail-soft, the boot proof; cross-review pending).
 status-bar slice + fixed the socket stubs; Iceman delivered the netstack lane
 (16 halts inventoried), the status-bar review (PASS), and the packet-49
 critique (10 findings). The free tier is a productive fleet layer.
+
+**D-57/A ABI amendment (the ratification recorded, 2026-12-06):** the two
+independent socket-impl reviews (GLM + Iceman) RATIFIED the numbering:
+`spawn_path = 61` (the D-40 per-slice extension pool — 61 is NOT pre-claimed
+for focus/activation; that pool assigns per-slice), the socket syscalls
+`67-72`, the reserved/unassigned ranges `42-60` (except the moved spawn_path)
+and `62-66` stay unassigned. The ledger corrections: D-15's `spawn_path 58`
+row → 61; D-40's item-6 wording → the per-slice extension statement; the
+D-47-adjacent socket ratification row gets its own id (D-47 is TAKEN by the
+slice-unit decision). The ABI gate (`xtask/src/abi.rs`) still checks only
+kernel↔userlib↔docs — the ledger-reservation check remains a named gap (the
+fuzz/pen-test program's item).
