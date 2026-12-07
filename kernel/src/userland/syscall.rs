@@ -48,7 +48,7 @@ pub const NR_MMAP: u64 = 31;
 pub const NR_MUNMAP: u64 = 32;
 
 // --- Socket syscalls (ABI 67–72, renumbered per D-15 + D-40) --------------
-/// `sock_bind(handle, ip, port) -> 0 | EAGAIN` (67).
+/// `sock_bind(handle, ip_ptr, ip_len, port) -> 0` (67).
 pub const NR_SOCK_BIND: u64 = 67;
 /// `sock_listen(handle, backlog) -> 0` (68).
 pub const NR_SOCK_LISTEN: u64 = 68;

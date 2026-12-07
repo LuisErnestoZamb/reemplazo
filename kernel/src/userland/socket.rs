@@ -377,14 +377,14 @@ pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
 
             // Calculate how much to send this iteration
             let remaining = bytes.len() - total_sent;
-            let to_send = STAGING_CAP.min(remaining);
+            let chunk = STAGING_CAP.min(remaining);
 
             // SAFETY: STAGING is a static buffer only accessed in this function
             // with IF=0 (interrupts masked), so no other code can touch it.
-            let staging = unsafe { &mut STAGING[..to_send] };
+            let staging = unsafe { &mut STAGING[..chunk] };
 
             // Copy data to staging
-            staging[..remaining].copy_from_slice(&bytes[total_sent..bytes.len()]);
+            staging.copy_from_slice(&bytes[total_sent..total_sent + chunk]);
 
             match stack
                 .sockets
