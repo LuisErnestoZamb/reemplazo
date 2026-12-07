@@ -349,4 +349,178 @@ pub(crate) mod tests {
             "the shipped bar shape changed; the lane's parser would time out"
         );
     }
+
+    /// D-58: the two data streams (`netlog` :2224, the one-shot
+    /// `screenshot` :2226) are reached from the **timer path** — IRQ0 →
+    /// `services::tick_timer` → `network_step` → `Stack::poll` → both pumps.
+    ///
+    /// The parked shell's only wakeup is IRQ0 (D-54), so a stream that is
+    /// only pumped by a boot-phase loop or an sshd session step dies the
+    /// moment the machine sits at the prompt. This is the ownership the
+    /// operator's hardware session needed; the chain is pinned so a future
+    /// `Stack::poll` refactor cannot silently drop either pump.
+    #[test]
+    fn the_data_streams_are_reached_from_the_timer_path() {
+        let idt = code("kernel/src/idt.rs");
+        let timer_irq = block_after(&idt, "32 => {", "idt.rs");
+        assert!(
+            timer_irq.contains("crate::services::tick_timer()"),
+            "IRQ0 must run the bounded services slice"
+        );
+
+        let services = code("kernel/src/services.rs");
+        let timer = block_after(&services, "pub fn tick_timer(", "services.rs");
+        assert!(
+            timer.contains("network_step("),
+            "the timer slice must take the bounded network step"
+        );
+        let step = block_after(&services, "fn network_step(", "services.rs");
+        assert!(
+            step.contains("stack.poll()"),
+            "the network step must poll the one stack"
+        );
+
+        let netstack = code("kernel/src/netstack.rs");
+        let poll = block_after(&netstack, "pub fn poll(", "netstack.rs");
+        assert!(
+            poll.contains("crate::netlog::pump(self)"),
+            "Stack::poll must pump the netlog stream (:2224)"
+        );
+        assert!(
+            poll.contains("crate::screenshot::pump(self)"),
+            "Stack::poll must pump the one-shot screenshot stream (:2226)"
+        );
+    }
+
+    /// D-58: the exec only **records** the screenshot arm. In the combined
+    /// mode the listener is put into `Listen` by the pump (the timer slice),
+    /// so the accept and every row batch are the timer path's work; the exec
+    /// runs inside an sshd session step and never accepts a connection.
+    ///
+    /// The listener still arms directly in `serve_once`'s boot (the disk-key
+    /// chain / `hwtest`), which has no services pump: there the boot serve
+    /// loop is the only poller. Both call sites live in the screenshot
+    /// module, which owns the whole lifecycle.
+    #[test]
+    fn the_screenshot_listener_is_armed_by_the_pump_in_combined_mode() {
+        let shot = code("kernel/src/screenshot.rs");
+        let arm = block_after(&shot, "pub fn arm(", "screenshot.rs");
+        assert!(
+            arm.contains("crate::services::timer_pump_armed()"),
+            "the exec must ask whether the timer pump owns the stream"
+        );
+        assert!(
+            arm.contains("LISTENED.store(false"),
+            "the combined-mode arm must defer the listen to the pump"
+        );
+        assert!(
+            arm.contains("screenshot_listen(PORT"),
+            "a boot without the pump still arms the listener from the exec"
+        );
+        assert!(
+            arm.contains("PHASE_ARMED"),
+            "the arm must enter the armed phase"
+        );
+
+        let pump = block_after(&shot, "pub fn pump(", "screenshot.rs");
+        assert!(
+            pump.contains("screenshot_listen(PORT"),
+            "the pump must arm the deferred listener on the timer slice"
+        );
+        assert!(
+            pump.contains("PHASE_ARMED && !LISTENED.swap"),
+            "the deferred listen must happen exactly once per arm"
+        );
+        let disarm = block_after(&shot, "fn disarm(", "screenshot.rs");
+        assert!(
+            disarm.contains("LISTENED.store(false"),
+            "a disarm must clear the deferred-listen latch"
+        );
+
+        // The serve loop's drive is for boots **without** the services pump.
+        let accept = code("kernel/src/sshd/accept.rs");
+        let served = block_after(accept.as_str(), "pub(crate) fn serve_once(", "serve_once");
+        assert!(
+            served.contains("!crate::services::timer_pump_armed()"),
+            "serve_once's dump drive must not take over the combined-mode port"
+        );
+    }
+
+    /// D-58: the netlog stream's source is the **in-memory** serial ring
+    /// (`netlog::push`, hooked from `SerialPort::write_str`), never the UART.
+    /// The real MacBook has no COM1, so a tap that read the UART FIFO would
+    /// stream nothing at all — this pins the ring as the source and keeps a
+    /// future "simplification" from moving the tap back to the port.
+    #[test]
+    fn the_netlog_tap_is_the_in_memory_ring() {
+        let serial = code("kernel/src/serial.rs");
+        let write = block_after(&serial, "fn write_str(", "serial.rs");
+        assert!(
+            write.contains("crate::netlog::push(s.as_bytes())"),
+            "every serial print must reach the ring (the panic path too)"
+        );
+
+        let log = code("kernel/src/netlog.rs");
+        assert!(
+            log.contains("static mut RING: Ring"),
+            "the ring must stay an in-memory static"
+        );
+        let read = block_after(&log, "fn read_from(", "netlog.rs");
+        assert!(
+            read.contains("ring.written") && read.contains("&ring.buf["),
+            "read_from must copy from the ring buffer, not a device"
+        );
+        let pump = block_after(&log, "pub fn pump(", "netlog.rs");
+        assert!(
+            pump.contains("read_from("),
+            "the pump's data source must be the ring"
+        );
+        assert!(
+            pump.contains("send_slice("),
+            "the pump must write to the TCP socket"
+        );
+        assert!(
+            !log.contains("SerialPort") && !log.contains("read_byte"),
+            "the netlog must never read the UART: the target has none"
+        );
+    }
+
+    /// D-58: a listener with **no** socket timeout (the netlog: a quiet
+    /// established client must live) loses smoltcp's only timer-driven abort,
+    /// so an abandoned handshake would pin its 4-tuple for the rest of the
+    /// boot and every later SYN would match no socket. The pump must bound
+    /// exactly that state, and the bound is the host-tested policy.
+    #[test]
+    fn the_netlog_half_open_handshake_is_bounded() {
+        let log = code("kernel/src/netlog.rs");
+        let pump = block_after(&log, "pub fn pump(", "netlog.rs");
+        assert!(
+            pump.contains("tcp::State::SynReceived"),
+            "the pump must name the half-open state it bounds"
+        );
+        assert!(
+            pump.contains("mmpolicy::HALF_OPEN_DEADLINE_MS")
+                && pump.contains("mmpolicy::half_open_expired("),
+            "the half-open bound must come from the host-tested policy"
+        );
+        assert!(
+            pump.contains("netlog_syn_deadline") && pump.contains("rearm(stack, handle)"),
+            "an expired half-open must release and re-arm the listener"
+        );
+
+        let netstack = code("kernel/src/netstack.rs");
+        assert!(
+            netstack.contains("pub netlog_syn_deadline: u64"),
+            "the deadline is per-session state on the stack"
+        );
+        let listen = block_after(&netstack, "pub fn netlog_listen(", "netstack.rs");
+        assert!(
+            !listen.contains("set_timeout"),
+            "the service must keep its no-idle-timeout contract (quiet clients live)"
+        );
+        assert!(
+            listen.contains("netlog_syn_deadline = 0"),
+            "arming the listener must clear a stale half-open deadline"
+        );
+    }
 }
