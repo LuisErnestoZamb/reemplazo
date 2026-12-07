@@ -530,29 +530,28 @@ pub(crate) mod tests {
     }
 
     /// D-58 FIX: Fast clients leave sockets in `CloseWait`, `FinWait`, or
-    /// `TimeWait` states where `is_open()` returns `false` but `listen()`
-    /// would fail or be ignored. The `rearm` function must check `state()`
-    /// and abort any non-`Closed` state to guarantee the socket can be
-    /// re-listed. This pins the fix that prevents the "0 bytes" flapping
-    /// issue observed on real hardware.
+    /// `TimeWait` states where `is_open()` behavior differs. The `rearm`
+    /// function must check state and only abort non-`Closed`, non-`TimeWait`
+    /// states; TimeWait listens directly per documentation.
     #[test]
     fn the_netlog_rearm_handles_all_non_closed_states() {
         let log = code("kernel/src/netlog.rs");
         let rearm = block_after(&log, "fn rearm(", "netlog.rs");
 
-        // The key fix: check state != Closed, not is_open()
-        // is_open() returns false for both Closed and TimeWait,
-        // so we need to explicitly check for Closed to catch CloseWait,
-        // FinWait, etc.
+        // The key fix: check state != Closed AND state != TimeWait
+        // This preserves documented TimeWait-direct-listen behavior
+        // while fixing CloseWait/FinWait which is_open() = false for TimeWait
         assert!(
-            rearm.contains("sock.state() != tcp::State::Closed"),
-            "rearm must check for Closed state, not is_open(), to catch CloseWait/FinWait"
+            rearm.contains(
+                "sock.state() != tcp::State::Closed && sock.state() != tcp::State::TimeWait"
+            ),
+            "rearm must check for both Closed and TimeWait to handle CloseWait/FinWait differently"
         );
 
-        // Abort when not closed
+        // Abort when not closed and not TimeWait
         assert!(
             rearm.contains("sock.abort()"),
-            "rearm must abort sockets in non-Closed states"
+            "rearm must abort sockets in non-Closed, non-TimeWait states"
         );
 
         // Only then listen
