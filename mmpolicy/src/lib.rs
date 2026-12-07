@@ -131,6 +131,7 @@ pub const MAX_SURFACE_SPAN_BYTES: u64 = 4096 * PAGE_SIZE;
 /// and `docs/syscall-abi.md` by the host `abi` guard.
 pub const ABI_VERSION: u32 = 1;
 
+pub mod theme;
 pub mod urepo;
 
 /// The two-bit shared-surface handle tag in bits 30..=31.
