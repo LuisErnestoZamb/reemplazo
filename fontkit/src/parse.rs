@@ -633,7 +633,24 @@ impl<'a> Font<'a> {
     /// A control codepoint or a codepoint the font does not cover draws the
     /// font's own `?` glyph; a font without `?` refuses. `MIN_PX..=MAX_PX` is
     /// the only size range the cache and the renderer allocate for.
+    ///
+    /// A refusal always leaves `out` **empty** (`width == height == 0`, zero
+    /// advance, zeroed coverage): a caller that ignores the `Err` can never
+    /// draw a partially-rasterized glyph.
     pub fn rasterize(
+        &self,
+        codepoint: char,
+        px: u8,
+        out: &mut GlyphBitmap,
+    ) -> Result<(), FontError> {
+        let outcome = self.rasterize_into(codepoint, px, out);
+        if outcome.is_err() {
+            out.reset(0);
+        }
+        outcome
+    }
+
+    fn rasterize_into(
         &self,
         codepoint: char,
         px: u8,

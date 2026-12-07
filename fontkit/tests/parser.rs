@@ -513,6 +513,34 @@ fn a_composite_cycle_is_bounded() {
 }
 
 #[test]
+fn a_refused_rasterization_leaves_an_empty_bitmap() {
+    // The synthetic font has no `?` glyph, so an uncovered codepoint refuses.
+    let bytes = build(&Spec::valid());
+    let font = Font::parse(&bytes).expect("valid");
+    let mut glyph = GlyphBitmap::empty();
+    font.rasterize('A', 16, &mut glyph).expect("A rasterizes");
+    assert!(glyph.width > 0 && glyph.height > 0);
+    assert_eq!(
+        font.rasterize('B', 16, &mut glyph),
+        Err(FontError::MissingGlyph)
+    );
+    assert_eq!((glyph.width, glyph.height), (0, 0));
+    assert_eq!((glyph.left, glyph.top, glyph.advance_q6), (0, 0, 0));
+    assert!(
+        glyph.coverage.iter().all(|&value| value == 0),
+        "a refusal must not leave a partially-rasterized glyph behind"
+    );
+    // Same for an out-of-range size on a covered codepoint.
+    font.rasterize('A', 16, &mut glyph).expect("A again");
+    assert_eq!(
+        font.rasterize('A', 2, &mut glyph),
+        Err(FontError::SizeOutOfRange)
+    );
+    assert_eq!((glyph.width, glyph.height), (0, 0));
+    assert!(glyph.coverage.iter().all(|&value| value == 0));
+}
+
+#[test]
 fn the_size_range_is_enforced() {
     let bytes = build(&Spec::valid());
     let font = Font::parse(&bytes).expect("valid");

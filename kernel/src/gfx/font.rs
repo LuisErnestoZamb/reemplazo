@@ -230,37 +230,41 @@ impl AaFont {
         let mut pen_q6 = 0i32;
         let mut drawn = 0usize;
         for codepoint in text.chars().take(MAX_TEXT_CHARS) {
-            let draw = match self.font.rasterize(codepoint, px, &mut self.scratch) {
-                Ok(()) => true,
-                Err(_) => false,
-            };
-            if draw {
-                let origin_x = x
-                    .saturating_add(pen_q6 >> 6)
-                    .saturating_add(i32::from(self.scratch.left));
-                let origin_y = baseline.saturating_sub(i32::from(self.scratch.top));
-                let width = u32::from(self.scratch.width);
-                let height = u32::from(self.scratch.height);
-                for row in 0..height {
-                    let py = origin_y.saturating_add(row as i32);
-                    for column in 0..width {
-                        let coverage = self.scratch.coverage_at(column as usize, row as usize);
-                        if coverage == 0 {
-                            continue;
-                        }
-                        let pixel_x = origin_x.saturating_add(column as i32);
-                        if pixel_x < 0 || py < 0 {
-                            continue;
-                        }
-                        if let Some(destination) = surface.pixel(pixel_x as usize, py as usize) {
-                            let blended = blend_over(coverage, foreground, destination);
-                            surface.put_pixel(pixel_x, py, blended);
+            match self.font.rasterize(codepoint, px, &mut self.scratch) {
+                Ok(()) => {
+                    let origin_x = x
+                        .saturating_add(pen_q6 >> 6)
+                        .saturating_add(i32::from(self.scratch.left));
+                    let origin_y = baseline.saturating_sub(i32::from(self.scratch.top));
+                    let width = u32::from(self.scratch.width);
+                    let height = u32::from(self.scratch.height);
+                    for row in 0..height {
+                        let py = origin_y.saturating_add(row as i32);
+                        for column in 0..width {
+                            let coverage = self.scratch.coverage_at(column as usize, row as usize);
+                            if coverage == 0 {
+                                continue;
+                            }
+                            let pixel_x = origin_x.saturating_add(column as i32);
+                            if pixel_x < 0 || py < 0 {
+                                continue;
+                            }
+                            if let Some(destination) = surface.pixel(pixel_x as usize, py as usize)
+                            {
+                                let blended = blend_over(coverage, foreground, destination);
+                                surface.put_pixel(pixel_x, py, blended);
+                            }
                         }
                     }
+                    drawn += 1;
+                    pen_q6 = pen_q6.saturating_add(self.scratch.advance_q6);
                 }
-                drawn += 1;
+                Err(_) => {
+                    // A refusal draws no ink but keeps the run's spacing: the
+                    // advance is layout, and the font can still answer it.
+                    pen_q6 = pen_q6.saturating_add(self.font.advance_q6(codepoint, px));
+                }
             }
-            pen_q6 = pen_q6.saturating_add(self.scratch.advance_q6);
         }
         drawn
     }
