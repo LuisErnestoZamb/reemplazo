@@ -12,6 +12,13 @@ mbi = { path = "../mbi" }
 # into a host-testable `no_std` crate because the kernel is only ever built
 # for x86_64-unknown-none and can therefore not be unit-tested on the host.
 mmpolicy = { path = "../mmpolicy" }
+# The scalable text stack (packet 50 §2): a bounded TrueType parser + software
+# antialiased rasterizer + glyph cache. `no_std`, `forbid(unsafe_code)`, zero
+# dependencies, host-tested (golden grids + the D-57 fuzz target) and consumed
+# by the ring-3 apps through the same `mmpolicy`-style symlink in the sibling
+# `userland` repository. The font is compiled in (`include_bytes!`): the boot
+# smoke runs with no disk, so kernel chrome text can never be fetched.
+fontkit = { path = "../fontkit" }
 # 8x8 bitmap glyphs for the framebuffer text mirror (M1 of the desktop
 # plan): MIT, `no_std` with default features off (basic latin only — the
 # console is ASCII). No runtime allocation.

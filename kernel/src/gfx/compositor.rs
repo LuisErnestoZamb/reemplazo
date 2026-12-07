@@ -15,7 +15,7 @@ use mmpolicy::{
     window_id_encode,
 };
 
-use super::font::{BitmapFont, Scale, TextStyle, psf_probe_font};
+use super::font::{AaFont, BitmapFont, Scale, TextStyle, psf_probe_font};
 use super::input::Event;
 use super::surface::{Color, Rect, Surface};
 
@@ -27,18 +27,25 @@ const TERMINAL_COLS: usize = 56;
 const TERMINAL_ROWS: usize = 14;
 const TITLE_CAP: usize = mmpolicy::WINDOW_TITLE_CAP;
 
-const DESKTOP: Color = 0x17324A;
-const DESKTOP_RUN: Color = 0x21445F;
-const BORDER_COLOR: Color = 0x9CB2C5;
-const TITLE_ACTIVE: Color = 0x2266AA;
-const TITLE_INACTIVE: Color = 0x465565;
-const TITLE_TEXT: Color = 0xF4F7FA;
-const TERMINAL_BG: Color = 0x080D12;
-const TERMINAL_FG: Color = 0xB7E3C0;
-const INFO_BG: Color = 0xE7E2D5;
-const INFO_FG: Color = 0x252A30;
-const CURSOR_BLACK: Color = 0x000000;
-const CURSOR_WHITE: Color = 0xFFFFFF;
+// The palette is the theme's (`mmpolicy::theme`, packet 50 increment 2): the
+// compositor names roles, never literals, so the kernel chrome and the ring-3
+// apps cannot drift apart again. The words are unchanged, which is why the
+// `wmtest` pixel probes keep their meaning.
+const DESKTOP: Color = mmpolicy::theme::DESKTOP;
+const DESKTOP_RUN: Color = mmpolicy::theme::DESKTOP_RUN;
+const BORDER_COLOR: Color = mmpolicy::theme::BORDER;
+const TITLE_ACTIVE: Color = mmpolicy::theme::ACCENT;
+const TITLE_INACTIVE: Color = mmpolicy::theme::ACCENT_IDLE;
+const TITLE_TEXT: Color = mmpolicy::theme::TEXT;
+const TERMINAL_BG: Color = mmpolicy::theme::SURFACE_SUNKEN;
+const TERMINAL_FG: Color = mmpolicy::theme::TERMINAL_TEXT;
+const INFO_BG: Color = mmpolicy::theme::NOTE_BG;
+const INFO_FG: Color = mmpolicy::theme::TEXT_INVERSE;
+const CURSOR_BLACK: Color = mmpolicy::theme::CURSOR_OUTLINE;
+const CURSOR_WHITE: Color = mmpolicy::theme::CURSOR_FILL;
+/// Title text size and inset come from the theme's type scale.
+const TITLE_TEXT_SIZE: u8 = mmpolicy::theme::TITLE_TEXT_SIZE;
+const TITLE_TEXT_INSET: i32 = mmpolicy::theme::TITLE_TEXT_INSET as i32;
 /// Pointer bitmap geometry: twelve columns by eighteen rows (the masks in
 /// [`Compositor::draw_cursor`]).
 const CURSOR_W: u32 = 12;
@@ -359,6 +366,10 @@ pub struct Compositor {
     /// changed — with any scene change it degrades to a full present instead
     /// of silently dropping that change.
     cursor_moved: bool,
+    /// The antialiased title font (packet 50 §2). `None` means the compiled-in
+    /// subset failed to parse; titles then fall back to the 8x8 bitmap font
+    /// and `install_compositor` has already printed `TITLE_FONT_FAIL`.
+    title_font: Option<AaFont>,
 }
 
 impl Compositor {
@@ -372,6 +383,17 @@ impl Compositor {
         }
         if info.width != surface.width() || info.height != surface.height() {
             return Err(CompositorError::SurfaceMismatch);
+        }
+        // The chrome title font is compiled in (no disk in the boot smoke).
+        // A broken asset is loud and fails soft to the bitmap font.
+        let title_font = AaFont::embedded();
+        match &title_font {
+            Some(font) => serial_println!(
+                "TITLE_FONT_OK px={} upem={}",
+                TITLE_TEXT_SIZE,
+                font.units_per_em()
+            ),
+            None => serial_println!("TITLE_FONT_FAIL"),
         }
         let cursor_x = (info.width / 2) as i32;
         // The initial position must also respect the console band: rows above
@@ -400,6 +422,7 @@ impl Compositor {
             full_damage: false,
             cursor_bg: CursorBackdrop::new(),
             cursor_moved: false,
+            title_font,
         })
     }
 
@@ -1020,21 +1043,46 @@ impl Compositor {
                 TITLE_INACTIVE
             },
         );
-        BitmapFont::Builtin8x8.draw_text(
-            &mut self.surface,
-            title.x.saturating_add(7),
-            title.y.saturating_add(7),
-            window.title(),
-            TextStyle {
-                fg: TITLE_TEXT,
-                bg: if focused {
-                    TITLE_ACTIVE
-                } else {
-                    TITLE_INACTIVE
+        // Title text: the scalable antialiased path (packet 50 §2). Only the
+        // title switches — the terminal and info clients below, the console
+        // band and the PSF probe stay on their bitmap path, whose exact glyph
+        // pixels `wmtest` asserts.
+        let title_background = if focused {
+            TITLE_ACTIVE
+        } else {
+            TITLE_INACTIVE
+        };
+        match self.title_font.as_mut() {
+            Some(font) => {
+                let px = TITLE_TEXT_SIZE;
+                // Centering the line box is theme policy, not compositor
+                // arithmetic: the host pins assert the same function.
+                let baseline = title.y.saturating_add(mmpolicy::theme::title_baseline(
+                    TITLE_HEIGHT,
+                    font.ascent(px),
+                    font.descent(px),
+                ));
+                font.draw_text(
+                    &mut self.surface,
+                    title.x.saturating_add(TITLE_TEXT_INSET),
+                    baseline,
+                    window.title(),
+                    px,
+                    TITLE_TEXT,
+                );
+            }
+            None => BitmapFont::Builtin8x8.draw_text(
+                &mut self.surface,
+                title.x.saturating_add(7),
+                title.y.saturating_add(7),
+                window.title(),
+                TextStyle {
+                    fg: TITLE_TEXT,
+                    bg: title_background,
+                    scale: Scale::X1,
                 },
-                scale: Scale::X1,
-            },
-        );
+            ),
+        }
         let client = window.client_rect();
         match window.client {
             Client::Terminal(terminal) => {
