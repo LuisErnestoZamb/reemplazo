@@ -196,6 +196,20 @@ pub(crate) fn hwtest(root: &Path) -> bool {
             }
             Err(e) => eprintln!("hwtest: netlog FAIL — {e}"),
         }
+        // Rapid-fire fast clients with no settle time, then one reading
+        // session: the listener must recover from *every* fast client's
+        // state transition, not only from a spaced pair.
+        if netlog_ok {
+            match netlog_rapid_probe(&container) {
+                Ok(bytes) => println!(
+                    "hwtest: netlog rapid PASS — {bytes} bytes after 3 back-to-back fast clients"
+                ),
+                Err(e) => {
+                    eprintln!("hwtest: netlog rapid FAIL — {e}");
+                    netlog_ok = false;
+                }
+            }
+        }
         // 1. An abrupt mid-KEX connection (open the TCP stream, say
         //    nothing, hang up): the server's step deadline fires and
         //    stores the failure reason — the input the banner replay
@@ -246,11 +260,38 @@ pub(crate) fn hwtest(root: &Path) -> bool {
             }
             during
         });
+        // The live-hardware concurrency pattern: a netlog reader connects
+        // and HOLDS while both OpenSSH phases run — its stream must carry
+        // the sessions' live lines (the exact observation that failed on
+        // the MacBook: a live sshd session's prints never reached :2224).
+        let concurrent = if netlog_ok {
+            match netlog_concurrent_start(&container) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("hwtest: netlog concurrent FAIL (start) — {e}");
+                    netlog_ok = false;
+                    false
+                }
+            }
+        } else {
+            false
+        };
         ok = run_openssh_interop(&container, "2223");
         // Remote console: only meaningful once the interop proved the
         // auth/exec path; two extra exec sessions on the same server.
         if ok {
             ok = run_openssh_sh(&container, "2223");
+        }
+        if concurrent {
+            match netlog_concurrent_assert(&container) {
+                Ok(bytes) => println!(
+                    "hwtest: netlog concurrent PASS — {bytes} bytes incl. the live session lines"
+                ),
+                Err(e) => {
+                    eprintln!("hwtest: netlog concurrent FAIL — {e}");
+                    netlog_ok = false;
+                }
+            }
         }
         if let Ok(extra) = collector.join() {
             eprintln!("hwtest-diag: collector delivered {} lines", extra.len());
@@ -373,6 +414,107 @@ pub(crate) fn netlog_probe(container: &str) -> Result<usize, String> {
     std::thread::sleep(Duration::from_secs(1));
     let second = netlog_session(container, "session 2", 8)?;
     Ok(first + second)
+}
+
+/// Rapid-fire fast clients (the live-hardware pattern: the MacBook run
+/// had *many* quick connects with no settle time between them) followed
+/// by one reading session. The three connects land back-to-back with
+/// **no** sleep between them — harsher than the 500 ms-spaced rounds in
+/// [`netlog_probe`] — and the reader that follows must still receive the
+/// history: a listener wedged by any of the fast clients' state
+/// transitions fails here, and the error names the round that broke it.
+pub(crate) fn netlog_rapid_probe(container: &str) -> Result<usize, String> {
+    for round in 1..=3 {
+        let script = "exec 3<>/dev/tcp/127.0.0.1/2224 || exit 11; exec 3>&-";
+        let out = Command::new("docker")
+            .args(["exec", container, "bash", "-c", script])
+            .output()
+            .map_err(|e| format!("rapid close {round}: cannot run docker exec: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "rapid close {round}: connect failed (status: {}; stderr: {}) — the listener did not recover from the previous fast client",
+                out.status,
+                stderr.trim()
+            ));
+        }
+    }
+    // One settle tick (a single poll round) before the reading session:
+    // the last fast client's FIN must be processed and the listener
+    // re-armed, exactly the recovery the reading session then proves.
+    std::thread::sleep(Duration::from_millis(300));
+    netlog_session(container, "rapid session", 8)
+}
+
+/// Where the held concurrent reader buffers its stream (inside the
+/// tools container — the same filesystem the later `docker exec cat`
+/// reads back).
+const NETLOG_CONCURRENT_FILE: &str = "/tmp/netlog-concurrent.txt";
+
+/// Start the **held** netlog reader of the concurrency probe: a
+/// detached `cat` connected to guest :2224 that stays connected across
+/// the whole OpenSSH phase (the exact client the live run used —
+/// `nc` with stdin held open). Returns after the connection had a
+/// settle tick to establish; [`netlog_concurrent_assert`] reads the
+/// stream back once the ssh phases are done.
+pub(crate) fn netlog_concurrent_start(container: &str) -> Result<(), String> {
+    let script = format!(
+        "rm -f {f}; exec 3<>/dev/tcp/127.0.0.1/2224 || exit 11; timeout 120 cat <&3 > {f}",
+        f = NETLOG_CONCURRENT_FILE
+    );
+    let out = Command::new("docker")
+        .args(["exec", "-d", container, "bash", "-c", &script])
+        .output()
+        .map_err(|e| format!("concurrent start: cannot run docker exec: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "concurrent start: docker exec refused (status: {}; stderr: {})",
+            out.status,
+            stderr.trim()
+        ));
+    }
+    // One settle tick so the reader's TCP handshake is established
+    // before the first ssh phase dials: everything the sessions print
+    // after this point must reach the held client as the live tail.
+    std::thread::sleep(Duration::from_millis(800));
+    Ok(())
+}
+
+/// Assert the held reader's stream: it must carry the ssh sessions'
+/// **live** lines. No `sshd: session complete` exists in the history at
+/// the moment the reader connects (the netlog probes never run ssh), so
+/// every occurrence in this stream is a line printed *while the reader
+/// held* — the live tail the MacBook run never produced (a concurrent
+/// sshd session's prints never reached :2224).
+pub(crate) fn netlog_concurrent_assert(container: &str) -> Result<usize, String> {
+    // Let the last prints drain through the ~10 ms poll cadence and the
+    // segment emission before reading the file back.
+    std::thread::sleep(Duration::from_secs(2));
+    let out = Command::new("docker")
+        .args(["exec", container, "cat", NETLOG_CONCURRENT_FILE])
+        .output()
+        .map_err(|e| format!("concurrent assert: cannot run docker exec: {e}"))?;
+    if out.stdout.is_empty() {
+        return Err(
+            "concurrent assert: 0 bytes — the held client received nothing while the ssh sessions ran (the live defect)".to_string(),
+        );
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let completes = text.matches("sshd: session complete").count();
+    if completes < 2 {
+        return Err(format!(
+            "concurrent assert: only {completes} live `session complete` lines reached the held client (want the interop's and both sh sessions') — the tail stalled; got {} bytes",
+            out.stdout.len()
+        ));
+    }
+    if !text.contains("SSHD_INTEROP_OK") {
+        return Err(format!(
+            "concurrent assert: the interop's final marker never reached the held client; got {} bytes",
+            out.stdout.len()
+        ));
+    }
+    Ok(out.stdout.len())
 }
 /// QEMU repro of the hardware `reemplazo-shell` GRUB entry: boots the
 /// shell-mode ISO (a `shell` module flag — no sshd, no user ELF, no

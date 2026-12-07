@@ -600,4 +600,46 @@ pub(crate) mod tests {
             "the RAM text path must attempt pixel mirroring"
         );
     }
+
+    /// Defect B (MacBook2,1 black panel) — the operator-visibility half. The
+    /// dispatch must never reach `vga::disable()` at all (every non-Text kind
+    /// falls back to the RAM text path), both graphics fallbacks must restate
+    /// the early banner (written to 0xb8000 before the tag was read — dead
+    /// memory under VBE), and the bring-up mode must enable the pixel mirror
+    /// so the boot log is painted to the panel. A keyboard-less machine whose
+    /// panel is black is unusable for an operator standing in front of it.
+    #[test]
+    fn the_display_paths_always_leave_visible_evidence() {
+        let main = code("kernel/src/main.rs");
+        let sync_vga = block_after(&main, "fn sync_vga(", "sync_vga");
+        assert!(
+            !sync_vga.contains("vga::disable()"),
+            "sync_vga must never disable the console: an unparsable tag falls back to the RAM text path"
+        );
+        // The banner restate is a string literal: the projection blanks
+        // literals, so this reads the shipped bytes. Both graphics fallbacks
+        // (the Unparsable family and DirectRgb) must restate it.
+        let raw_main = raw("kernel/src/main.rs");
+        let span = raw_main
+            .split_once("fn sync_vga(")
+            .and_then(|(_, rest)| rest.split_once("fn report_boot_info("))
+            .map(|(body, _)| body)
+            .expect("main.rs: sync_vga span");
+        assert!(
+            span.matches("reemplazo kernel: long mode").count() >= 2,
+            "both graphics fallbacks (Unparsable-family and DirectRgb) must restate the early banner"
+        );
+
+        let hw = code("kernel/src/hwtest.rs");
+        let run_body = block_after(&hw, "pub fn run(", "hwtest.rs");
+        assert!(
+            run_body.contains("fb::enable_mirror()") && run_body.contains("vga::idle_flush()"),
+            "bring-up mode must enable the pixel mirror and flush it before its first line: the panel is the only local output"
+        );
+        let no_nic_body = block_after(&hw, "pub fn no_nic(", "hwtest.rs");
+        assert!(
+            no_nic_body.contains("fb::enable_mirror()"),
+            "the no-NIC path must also paint (its reboot countdown goes to the panel)"
+        );
+    }
 }
