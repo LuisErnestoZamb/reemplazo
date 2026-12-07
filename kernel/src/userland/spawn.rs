@@ -198,6 +198,7 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     super::fs::release_pid(pid);
     super::ipc::release_pid(pid);
     super::console::release_pid(pid);
+    super::socket::release_pid(pid);
     publish_exit(pid, code);
     true
 }
