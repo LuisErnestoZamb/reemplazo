@@ -755,6 +755,113 @@ pub(crate) fn type_echo_command(root: &Path, deadline: Instant) -> bool {
     true
 }
 
+/// The in-repo vendored userland copy (gitignored). Holds `user/` and
+/// `userlib/` in the same layout as the sibling userland repository.
+pub(crate) fn vendor_userland_dir(root: &Path) -> std::path::PathBuf {
+    root.join("vendor/userland")
+}
+
+/// The sibling userland repository checkout (the source of truth after D-56).
+fn sibling_userland_dir(root: &Path) -> Option<std::path::PathBuf> {
+    let p = root.join("../userland");
+    let p = std::fs::canonicalize(&p).unwrap_or(p);
+    (p.join("user/hello/Cargo.toml").is_file() && p.join("userlib/src/lib.rs").is_file())
+        .then_some(p)
+}
+
+/// Resolve the userland source root (the directory that contains `user/` and
+/// `userlib/`). Prefers the in-repo vendored copy, then the sibling checkout.
+/// If the vendor copy is missing but the sibling exists, syncs the vendor copy
+/// so builds are reproducible within this checkout.
+pub(crate) fn userland_root(root: &Path) -> Result<std::path::PathBuf, String> {
+    let vendor = vendor_userland_dir(root);
+    if vendor.join("user/hello/Cargo.toml").is_file() {
+        return Ok(vendor);
+    }
+    let Some(sibling) = sibling_userland_dir(root) else {
+        return Err(format!(
+            "userland source not found: neither {} nor ../userland exist; \
+             clone the userland repo next to this checkout or run `cargo xtask vendor-sync`",
+            vendor.display()
+        ));
+    };
+    sync_vendor_userland(root, &sibling)?;
+    if vendor.join("user/hello/Cargo.toml").is_file() {
+        Ok(vendor)
+    } else {
+        Err(format!(
+            "vendor sync from {} did not produce {}",
+            sibling.display(),
+            vendor.display()
+        ))
+    }
+}
+
+/// Copy the sibling userland checkout into `vendor/userland/` (gitignored).
+pub(crate) fn sync_vendor_userland(root: &Path, sibling: &Path) -> Result<(), String> {
+    let vendor = vendor_userland_dir(root);
+    if vendor.exists() {
+        std::fs::remove_dir_all(&vendor)
+            .map_err(|e| format!("cannot clear {}: {e}", vendor.display()))?;
+    }
+    copy_dir_recursive(sibling, &vendor)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+    for entry in
+        std::fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?
+    {
+        let entry = entry.map_err(|e| format!("cannot read entry in {}: {e}", src.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Skip VCS and build outputs; the vendor copy is source-only.
+        if name == ".git" || name == "target" || name == ".DS_Store" {
+            continue;
+        }
+        let ty = entry
+            .file_type()
+            .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
+        let to = dst.join(name.as_ref());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else if ty.is_file() {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            std::fs::copy(entry.path(), &to).map_err(|e| {
+                format!(
+                    "cannot copy {} -> {}: {e}",
+                    entry.path().display(),
+                    to.display()
+                )
+            })?;
+        } else if ty.is_symlink() {
+            let target = std::fs::read_link(entry.path())
+                .map_err(|e| format!("cannot readlink {}: {e}", entry.path().display()))?;
+            let _ = std::fs::remove_file(&to);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &to).map_err(|e| {
+                format!(
+                    "cannot symlink {} -> {}: {e}",
+                    to.display(),
+                    target.display()
+                )
+            })?;
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+                return Err(format!(
+                    "symlink copy unsupported: {}",
+                    entry.path().display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

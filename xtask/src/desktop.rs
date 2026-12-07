@@ -1134,7 +1134,9 @@ mod tests {
     #[test]
     fn built_images_satisfy_the_runtime_parsers_when_present() {
         let root = repo_root();
-        let desktop = root.join("user/desktop/target/x86_64-unknown-none/release/user-desktop");
+        let uroot = crate::lane_common::userland_root(&root)
+            .unwrap_or_else(|_| root.join("vendor/userland"));
+        let desktop = uroot.join("user/desktop/target/x86_64-unknown-none/release/user-desktop");
         if desktop.is_file() {
             let bytes = std::fs::read(desktop).expect("built desktop ELF");
             validate_user_elf(&bytes).expect("desktop ring-3 layout");

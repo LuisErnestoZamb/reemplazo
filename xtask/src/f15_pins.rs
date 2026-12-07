@@ -194,9 +194,15 @@ pub(crate) mod tests {
             .join("\n")
     }
 
-    /// Read a shipped source file through the projection.
+    /// Read a shipped source file through the projection. Tries the kernel
+    /// checkout root first, then the vendored/sibling userland root (D-56).
     pub(crate) fn code(relative: &str) -> String {
-        let text = std::fs::read_to_string(repo_root().join(relative))
+        let root = repo_root();
+        let text = std::fs::read_to_string(root.join(relative))
+            .or_else(|_| {
+                let uroot = crate::lane_common::userland_root(&root)?;
+                std::fs::read_to_string(uroot.join(relative)).map_err(|e| e.to_string())
+            })
             .unwrap_or_else(|error| panic!("cannot read {relative}: {error}"));
         projection(&text)
     }

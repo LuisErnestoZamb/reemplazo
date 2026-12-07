@@ -240,13 +240,15 @@ pub(crate) fn write_urepo_payload_mock(
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
 
-    let candidates = [
+    let mut candidates = vec![
         root.join("target/x86_64-unknown-none/release/user-hello"),
         root.join("target/x86_64-unknown-none/release/hello"),
-        root.join("user/hello/target/x86_64-unknown-none/release/user-hello"),
-        root.join("user/hello/target/x86_64-unknown-none/release/hello"),
         root.join("boot/hello.elf"),
     ];
+    if let Ok(uroot) = crate::lane_common::userland_root(root) {
+        candidates.push(uroot.join("user/hello/target/x86_64-unknown-none/release/user-hello"));
+        candidates.push(uroot.join("user/hello/target/x86_64-unknown-none/release/hello"));
+    }
     let hello_src = candidates.iter().find(|p| p.is_file()).ok_or_else(|| {
         std::io::Error::other("urepo mock: hello ELF not found (run iso/build first)")
     })?;

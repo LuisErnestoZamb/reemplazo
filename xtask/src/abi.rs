@@ -40,6 +40,10 @@ mod tests {
 
     pub(super) fn read_repo_file(root: &Path, relative: &str) -> String {
         std::fs::read_to_string(root.join(relative))
+            .or_else(|_| {
+                let uroot = crate::lane_common::userland_root(root)?;
+                std::fs::read_to_string(uroot.join(relative)).map_err(|e| e.to_string())
+            })
             .unwrap_or_else(|error| panic!("failed to read {relative}: {error}"))
     }
 
@@ -1080,7 +1084,17 @@ mod tests {
     fn live_syscall_numbers_agree_across_kernel_userlib_and_docs() {
         let root = repo_root();
         let kernel = kernel_constants(&root);
-        let userlib = parse_constants(&root, &root.join(USERLIB));
+        let userlib_path = {
+            let p = root.join(USERLIB);
+            if p.is_file() {
+                p
+            } else {
+                crate::lane_common::userland_root(&root)
+                    .unwrap()
+                    .join(USERLIB)
+            }
+        };
+        let userlib = parse_constants(&root, &userlib_path);
         assert!(
             !userlib.is_empty(),
             "{USERLIB}: no syscall constants found; the user-side ABI mirror is missing or moved"

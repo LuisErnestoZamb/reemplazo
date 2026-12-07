@@ -415,7 +415,14 @@ fn bounded(session: Instant, step: Duration) -> Instant {
 
 /// Run the crate's host model tests; a red model fails the lane closed.
 fn host_model_tests(root: &Path) -> bool {
-    let manifest = root.join("user/tabshell/Cargo.toml");
+    let uroot = match crate::lane_common::userland_root(root) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("tabshell: {e}");
+            return false;
+        }
+    };
+    let manifest = uroot.join("user/tabshell/Cargo.toml");
     match Command::new("cargo")
         .args(["test", "--manifest-path"])
         .arg(&manifest)
@@ -1916,7 +1923,9 @@ mod tests {
     #[test]
     fn built_tabshell_satisfies_the_loader_contract_when_present() {
         let root = repo_root();
-        let elf = root.join("user/tabshell/target/x86_64-unknown-none/release/user-tabshell");
+        let uroot = crate::lane_common::userland_root(&root)
+            .unwrap_or_else(|_| root.join("vendor/userland"));
+        let elf = uroot.join("user/tabshell/target/x86_64-unknown-none/release/user-tabshell");
         if elf.is_file() {
             let bytes = std::fs::read(&elf).expect("built tab-shell ELF");
             crate::desktop::validate_user_elf(&bytes).expect("tab-shell ring-3 layout");

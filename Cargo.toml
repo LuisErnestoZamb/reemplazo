@@ -1,17 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["ahci-wire", "aiwire", "editorbuf", "fat", "git-pack", "git-pktline", "git-store", "gptwire", "kernel", "mbi", "mmpolicy", "net", "pci", "rtc", "sky2-wire", "ssh-wire", "usbwire", "user/hello", "userlib", "xtask"]
-# `user/gpui` is a standalone workspace root, exactly like `user/net` and
-# `user/desktop`: it builds on its own `Cargo.lock` for the ring-3 target.
-# `xtask` dev-depends on it by path for G1's font guard, and cargo refuses a
-# path dependency that points into a nested workspace root unless that root is
-# excluded here ("multiple workspace roots found in the same workspace").
-# `user/tabshell` is the same shape (D-47 F3): the `tabshell` lane shares its
-# marker/geometry constants through an xtask dev-dependency.
-exclude = ["user/gpui", "user/tabshell"]
+members = ["ahci-wire", "aiwire", "editorbuf", "fat", "git-pack", "git-pktline", "git-store", "gptwire", "kernel", "mbi", "mmpolicy", "net", "pci", "rtc", "sky2-wire", "ssh-wire", "usbwire", "xtask"]
+# The ring-3 tenants (`user/*`, `userlib/`) moved to the sibling `userland`
+# repository (D-56). `xtask` resolves them via the gitignored `vendor/userland/`
+# copy (auto-synced from `../userland`) and the ABI gate reads the vendored
+# `userlib` source.
 # Bare `cargo build` at the repo root must not try to build `kernel` for the
 # host: it is no_std and only valid for x86_64-unknown-none (built via xtask).
-default-members = ["ahci-wire", "aiwire", "editorbuf", "fat", "git-pack", "git-pktline", "git-store", "gptwire", "mbi", "mmpolicy", "net", "pci", "rtc", "sky2-wire", "ssh-wire", "userlib", "usbwire", "xtask"]
+default-members = ["ahci-wire", "aiwire", "editorbuf", "fat", "git-pack", "git-pktline", "git-store", "gptwire", "mbi", "mmpolicy", "net", "pci", "rtc", "sky2-wire", "ssh-wire", "usbwire", "xtask"]
 
 [workspace.package]
 edition = "2024"

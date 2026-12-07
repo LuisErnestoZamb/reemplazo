@@ -19,7 +19,12 @@ pub(crate) mod tests {
     /// by the projection, so the exact emitted line and its marker are pinned
     /// against the shipped bytes instead.
     fn raw(relative: &str) -> String {
-        std::fs::read_to_string(crate::repo_root().join(relative))
+        let root = crate::repo_root();
+        std::fs::read_to_string(root.join(relative))
+            .or_else(|_| {
+                let uroot = crate::lane_common::userland_root(&root)?;
+                std::fs::read_to_string(uroot.join(relative)).map_err(|e| e.to_string())
+            })
             .unwrap_or_else(|error| panic!("cannot read {relative}: {error}"))
     }
 

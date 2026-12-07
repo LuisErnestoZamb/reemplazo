@@ -41,11 +41,33 @@ fn ring3_elf_path(target_dir: &Path, binary: &str) -> PathBuf {
     target_dir.join("x86_64-unknown-none/release").join(binary)
 }
 
+/// Resolve the userland source root (vendored copy or sibling checkout).
+fn userland_src(root: &Path) -> Option<PathBuf> {
+    match super::lane_common::userland_root(root) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("xtask userland: {e}");
+            None
+        }
+    }
+}
+
 /// Run the shared ring-3 cargo invocation. `target_dir` is explicit because
 /// `user/hello` belongs to the root workspace while every standalone crate
 /// must use its own crate-local target directory.
 fn run_ring3_build(root: &Path, crate_dir: &str, target_dir: &Path) -> bool {
-    let manifest = root.join("user").join(crate_dir).join("Cargo.toml");
+    // Prefer the resolved userland root (vendor copy / sibling repo, D-56).
+    // Fall back to the in-tree layout for scratch/temp roots used by tests.
+    let manifest = if let Some(uroot) = userland_src(root) {
+        let m = uroot.join("user").join(crate_dir).join("Cargo.toml");
+        if m.is_file() {
+            m
+        } else {
+            root.join("user").join(crate_dir).join("Cargo.toml")
+        }
+    } else {
+        root.join("user").join(crate_dir).join("Cargo.toml")
+    };
     if !manifest.is_file() {
         eprintln!(
             "xtask ring-3 crate user/{crate_dir}: missing manifest {}",
@@ -117,6 +139,9 @@ fn build_ring3_gate_crate(
 }
 
 fn check_ring3_format(root: &Path) -> bool {
+    let Some(uroot) = userland_src(root) else {
+        return false;
+    };
     for &(crate_dir, _) in RING3_GATE_CRATES {
         if let Some((_, reason)) = RING3_FMT_EXCLUSIONS
             .iter()
@@ -125,7 +150,7 @@ fn check_ring3_format(root: &Path) -> bool {
             println!("xtask check: ring-3 crate user/{crate_dir}: fmt excluded: {reason}");
             continue;
         }
-        let directory = root.join("user").join(crate_dir);
+        let directory = uroot.join("user").join(crate_dir);
         match Command::new("cargo")
             .args(["fmt", "--check"])
             .current_dir(&directory)
@@ -151,8 +176,11 @@ fn check_ring3_format(root: &Path) -> bool {
 }
 
 fn check_ring3_builds(root: &Path) -> bool {
+    let Some(uroot) = userland_src(root) else {
+        return false;
+    };
     for &(crate_dir, binary) in RING3_GATE_CRATES {
-        let target_dir = root.join("user").join(crate_dir).join("target");
+        let target_dir = uroot.join("user").join(crate_dir).join("target");
         if !build_ring3_gate_crate(root, crate_dir, binary, &target_dir) {
             eprintln!("xtask check: ring-3 crate user/{crate_dir}: build failed");
             return false;
@@ -345,18 +373,20 @@ pub(crate) fn build_user(root: &Path) -> bool {
 /// `USER_CONSOLE_OK`/`USER_SHELL_OK`/`USER_FS_OK`/`USER_EDITOR_OK` markers
 /// keep working.
 fn build_user_net(root: &Path) -> Option<PathBuf> {
-    build_ring3(root, "net", "user-net", &root.join("user/net/target"))
+    let uroot = userland_src(root)?;
+    build_ring3(root, "net", "user-net", &uroot.join("user/net/target"))
 }
 
 /// Build the committed four-tab desktop in its own workspace. Its target dir
 /// is deliberately crate-local (the demo staging rule), and its ELF is
 /// validated before it can become a boot module.
 fn build_user_desktop(root: &Path) -> Option<PathBuf> {
+    let uroot = userland_src(root)?;
     let elf = build_ring3(
         root,
         "desktop",
         "user-desktop",
-        &root.join("user/desktop/target"),
+        &uroot.join("user/desktop/target"),
     )?;
     let bytes = match std::fs::read(&elf) {
         Ok(bytes) => bytes,
@@ -385,11 +415,12 @@ fn build_user_desktop(root: &Path) -> Option<PathBuf> {
 /// `PT_LOAD`, no `.bss`): the U1 loader maps exactly this shape, and the
 /// shell/image is reloaded by `Spawn` for every app tab.
 fn build_user_tabshell(root: &Path) -> Option<PathBuf> {
+    let uroot = userland_src(root)?;
     let elf = build_ring3(
         root,
         "tabshell",
         "user-tabshell",
-        &root.join("user/tabshell/target"),
+        &uroot.join("user/tabshell/target"),
     )?;
     let bytes = match std::fs::read(&elf) {
         Ok(bytes) => bytes,
@@ -418,7 +449,8 @@ fn build_user_tabshell(root: &Path) -> Option<PathBuf> {
 /// seeded-static contract: exactly one writable, fully file-backed PT_LOAD
 /// and no non-empty NOBITS/.bss section for the U1 loader to trip over.
 fn build_user_git(root: &Path) -> Option<PathBuf> {
-    let elf = build_ring3(root, "git", "user-git", &root.join("user/git/target"))?;
+    let uroot = userland_src(root)?;
+    let elf = build_ring3(root, "git", "user-git", &uroot.join("user/git/target"))?;
     let bytes = match std::fs::read(&elf) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -456,11 +488,12 @@ fn build_user_git(root: &Path) -> Option<PathBuf> {
 /// That is the same shape the kernel's loader (`kernel/src/userland/elf.rs`)
 /// accepts, so no kernel change is needed to boot it.
 fn build_user_stdhello(root: &Path) -> Option<PathBuf> {
+    let uroot = userland_src(root)?;
     let elf = build_ring3(
         root,
         "stdhello",
         "user-stdhello",
-        &root.join("user/stdhello/target"),
+        &uroot.join("user/stdhello/target"),
     )?;
     let bytes = match std::fs::read(&elf) {
         Ok(bytes) => bytes,
@@ -487,7 +520,9 @@ fn build_user_stdhello(root: &Path) -> Option<PathBuf> {
 /// Where the ALLOC_P0 ELF is built. The lane's ISA scan reads this exact
 /// file, so the scanned bytes are the bytes that get staged.
 pub(crate) fn stdhello_elf_path(root: &Path) -> PathBuf {
-    ring3_elf_path(&root.join("user/stdhello/target"), "user-stdhello")
+    let uroot =
+        super::lane_common::userland_root(root).unwrap_or_else(|_| root.join("vendor/userland"));
+    ring3_elf_path(&uroot.join("user/stdhello/target"), "user-stdhello")
 }
 
 /// Hito 5 counterpart of [`stage_hello_module`]: stage the `user-net` ELF
@@ -1142,7 +1177,14 @@ fn iso_inner_ex(
             } else {
                 ("edit", "user-edit")
             };
-            let target_dir = root.join(format!("user/{crate_dir}/target"));
+            let uroot = match super::lane_common::userland_root(root) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("demo: {e}");
+                    return false;
+                }
+            };
+            let target_dir = uroot.join(format!("user/{crate_dir}/target"));
             let Some(elf) = build_ring3(root, crate_dir, binary, &target_dir) else {
                 eprintln!("demo: cannot build user-{crate_dir}");
                 return false;
@@ -1377,7 +1419,9 @@ mod tests {
     #[test]
     fn ring3_gate_list_matches_the_tree_and_pins_every_exclusion() {
         let root = crate::repo_root();
-        let entries = std::fs::read_dir(root.join("user"))
+        let uroot = crate::lane_common::userland_root(&root)
+            .expect("ring-3 gate must be able to resolve the userland source root");
+        let entries = std::fs::read_dir(uroot.join("user"))
             .expect("ring-3 gate must be able to enumerate user/");
         let mut discovered = BTreeSet::new();
         for entry in entries {

@@ -41,16 +41,18 @@ git-store = { path = "../git-store" }
 # `gpui_font_guard` precedent, but a **runtime** dependency: the lane's marker
 # and probe vectors are built from these constants, not only compared in a
 # test). Root `Cargo.toml` excludes the crate's nested workspace root (F3).
-user-tabshell = { path = "../user/tabshell" }
+# D-56: source moved to the sibling userland repo; vendor/userland is the
+# gitignored in-repo sync but cargo manifest deps need a stable path.
+user-tabshell = { path = "../../userland/user/tabshell" }
 
 [dev-dependencies]
 # G1's font guard compares the embedded 1024 bytes directly against both
 # font8x8 tables. font8x8 is already locked through the kernel; user-gpui is a
 # path-only ring-3 library whose sole dependency is userlib.
 font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
-user-gpui = { path = "../user/gpui" }
+user-gpui = { path = "../../userland/user/gpui" }
 # The ABI guard calls the pure user-side helpers directly. `ipc_handle`'s
 # encoding is a fourth representation the D-4 check must pin: a full PID
 # leaking its generation bits into the handle made every send to a recycled
 # slot EPERM (the tab-shell lane's F1). host build only, no syscall executed.
-userlib = { path = "../userlib" }
+userlib = { path = "../../userland/userlib" }
