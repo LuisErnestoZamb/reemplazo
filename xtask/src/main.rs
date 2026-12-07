@@ -73,6 +73,7 @@ mod stdhello_test;
 mod surface_release_pins;
 mod ual6_pins;
 mod userland_guard;
+mod visual_pins;
 mod wmtest;
 
 // Every crate-root name the pre-existing submodules inherit through

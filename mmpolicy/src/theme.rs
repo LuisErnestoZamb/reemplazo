@@ -105,6 +105,17 @@ pub const MIN_CHIP_W: u32 = 36;
 
 /// Window title text, in pixels (the compositor's antialiased title path).
 pub const TITLE_TEXT_SIZE: u8 = 15;
+
+/// Baseline of one line inside an `bar_height`-tall bar: the line box
+/// (`ascent + descent`) is centered and the baseline sits `ascent` below the
+/// box's top. Saturating, so a hostile metric cannot underflow a title bar.
+pub const fn title_baseline(bar_height: u32, ascent: i32, descent: i32) -> i32 {
+    let line = ascent.saturating_add(descent);
+    (bar_height as i32)
+        .saturating_sub(line)
+        .saturating_div(2)
+        .saturating_add(ascent)
+}
 /// UI/body text in ring-3 chrome.
 pub const UI_TEXT_SIZE: u8 = 13;
 /// Caption/hint text.
@@ -384,6 +395,20 @@ mod tests {
                 "chip {index} overlaps its neighbour"
             );
         }
+    }
+
+    /// The title baseline centers the line box and stays inside the bar.
+    #[test]
+    fn the_title_baseline_centers_the_line_box() {
+        const BAR: u32 = crate::WINDOW_TITLE_HEIGHT;
+        // DejaVu at 15 px: ascent 13, descent 3 (the real numbers come from
+        // `fontkit`; these are the pinned ones the kernel probe uses).
+        const { assert!(title_baseline(BAR, 13, 3) == 16) };
+        // A taller line box moves the baseline down, a shorter one up, and the
+        // baseline always leaves room for both metrics.
+        assert!(title_baseline(BAR, 10, 2) < title_baseline(BAR, 13, 3));
+        assert!(title_baseline(BAR, 13, 3) > 13);
+        assert!(title_baseline(BAR, 40, 10) >= 0);
     }
 
     #[test]

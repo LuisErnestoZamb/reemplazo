@@ -56,3 +56,10 @@ user-gpui = { path = "../../userland/user/gpui" }
 # leaking its generation bits into the handle made every send to a recycled
 # slot EPERM (the tab-shell lane's F1). host build only, no syscall executed.
 userlib = { path = "../../userland/userlib" }
+# The visual pins execute the shared font crate on the host: the proof titles
+# are rasterized with the exact `fontkit` the kernel links and checked against
+# the theme's geometry, so a size/inset/font change that would cover a
+# `wmtest` probe pixel fails before any VM boots. `mmpolicy` supplies the real
+# title-bar height, inset and baseline function — not copies of them.
+fontkit = { path = "../fontkit" }
+mmpolicy = { path = "../mmpolicy" }

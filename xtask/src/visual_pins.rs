@@ -1,0 +1,235 @@
+//! Host-side source projections for the visual modernization, part 1 (packet
+//! 50: the font stack and the theme).
+//!
+//! The kernel is never host-tested (D-11), so — like `f15_pins` — these tests
+//! inspect the shipped source through the comment/literal-aware projection and
+//! pin **where** the AA title path, the theme re-exports and the compiled-in
+//! font are wired. The runtime proof stays the QEMU lanes
+//! (`cargo xtask wmtest` / `smoke`) and the operator's eyeball.
+//!
+//! The one test that executes real code executes the **shared crate**: the
+//! title strings are rasterized on the host with the same `fontkit` the kernel
+//! links, and the resulting ink is checked against the theme's geometry — so a
+//! font, size or inset change that would cover a `wmtest` probe pixel fails
+//! here, before any VM boots.
+
+#[cfg(test)]
+mod pin_tests {
+    use crate::f15_pins::tests::{block_after, code, index_of};
+
+    /// §2 increment 1: the kernel's **title** text draws through the scalable
+    /// antialiased path, and only the title does.
+    #[test]
+    fn the_title_text_uses_the_scalable_antialiased_path() {
+        let font = code("kernel/src/gfx/font.rs");
+        assert!(
+            font.contains("pub struct AaFont"),
+            "the kernel needs the AA renderer in gfx/font.rs"
+        );
+        assert!(font.contains("fontkit::embedded_font()"));
+        assert!(
+            font.contains("blend_over("),
+            "coverage must be blended source-over, not thresholded"
+        );
+        assert!(
+            font.contains("take(MAX_TEXT_CHARS)"),
+            "the AA path keeps the 128-codepoint bound"
+        );
+
+        let compositor = code("kernel/src/gfx/compositor.rs");
+        let draw = block_after(&compositor, "fn draw_window(", "compositor.rs");
+        assert!(
+            draw.contains("self.title_font.as_mut()"),
+            "the title bar must draw through the AA font"
+        );
+        assert_eq!(
+            draw.matches("font.draw_text(").count(),
+            1,
+            "exactly one AA draw site: the title"
+        );
+        // The terminal and note clients keep the 8x8 bitmap path, whose exact
+        // glyph pixels `wmtest::assert_terminal_text` reads; the third bitmap
+        // draw is the title's own fail-soft arm.
+        assert_eq!(
+            draw.matches("BitmapFont::Builtin8x8.draw_text(").count(),
+            3,
+            "the two client draws and the title fallback stay on the bitmap path"
+        );
+        assert!(
+            draw.contains("None => BitmapFont::Builtin8x8.draw_text("),
+            "the AA title's fallback must be the bitmap font, not a hidden substitute"
+        );
+        assert!(draw.contains("Client::Terminal(terminal)"));
+        // The AA draw must be the title's, not a client's.
+        let title = index_of(draw, "self.title_font.as_mut()", "draw_window");
+        let clients = index_of(draw, "let client = window.client_rect()", "draw_window");
+        assert!(title < clients, "the title draws before the client area");
+    }
+
+    /// §3 neutrality: the PSF probe (the `WM_OK` readback) and the console band
+    /// are untouched by the title switch.
+    #[test]
+    fn the_psf_probe_and_console_paths_are_untouched() {
+        let compositor = code("kernel/src/gfx/compositor.rs");
+        let render = block_after(&compositor, "pub fn render(", "compositor.rs");
+        assert!(
+            render.contains("psf_probe_font()"),
+            "the WM_OK probe line must stay in render()"
+        );
+        assert!(render.contains("Scale::X2"));
+        // The compositor's own hardcoded palette is gone: every role is the
+        // theme's.
+        for role in [
+            "DESKTOP",
+            "DESKTOP_RUN",
+            "BORDER",
+            "ACCENT",
+            "ACCENT_IDLE",
+            "TEXT",
+            "SURFACE_SUNKEN",
+            "TERMINAL_TEXT",
+            "NOTE_BG",
+            "TEXT_INVERSE",
+            "CURSOR_FILL",
+            "CURSOR_OUTLINE",
+        ] {
+            assert!(
+                compositor.contains(&format!("mmpolicy::theme::{role}")),
+                "the compositor must re-export theme::{role}, not a literal"
+            );
+        }
+        for literal in [
+            "const DESKTOP: Color = 0x",
+            "const TITLE_ACTIVE: Color = 0x",
+        ] {
+            assert!(
+                !compositor.contains(literal),
+                "a hardcoded palette survived: {literal}"
+            );
+        }
+    }
+
+    /// §6.1: the font is compiled in — no disk, no network, no fetch. The boot
+    /// smoke runs with no disk at all.
+    #[test]
+    fn the_font_is_compiled_in() {
+        let lib = code("fontkit/src/lib.rs");
+        // The path is a string literal, which the projection blanks by
+        // design: read the raw source for the embedding itself.
+        let raw = std::fs::read_to_string(crate::repo_root().join("fontkit/src/lib.rs"))
+            .expect("fontkit/src/lib.rs");
+        assert!(
+            raw.contains("include_bytes!(\"../assets/DejaVuSans-latin1.ttf\")"),
+            "the subset must be embedded, not read at runtime"
+        );
+        for forbidden in ["fs::read", "std::fs", "net::http", "TcpStream"] {
+            assert!(
+                !lib.contains(forbidden),
+                "fontkit must not reach for {forbidden}"
+            );
+        }
+        let manifest = std::fs::read_to_string(crate::repo_root().join("kernel/Cargo.toml"))
+            .expect("kernel manifest");
+        assert!(
+            manifest.contains("fontkit = { path = \"../fontkit\" }"),
+            "the kernel must depend on the workspace crate"
+        );
+        let workspace = std::fs::read_to_string(crate::repo_root().join("Cargo.toml"))
+            .expect("workspace manifest");
+        assert!(
+            workspace.contains("\"fontkit\""),
+            "fontkit must be a root-workspace member (packet 50 §2: beside mmpolicy)"
+        );
+        // The license travels with the bytes.
+        let license = crate::repo_root().join("fontkit/assets/LICENSE-DejaVu.txt");
+        assert!(license.is_file(), "the bundled font's license must ship");
+    }
+
+    /// §4 / D-57: the parser lands **with** its fuzz target.
+    #[test]
+    fn the_parser_lands_with_its_fuzz_target() {
+        let path = crate::repo_root().join("fontkit/tests/fuzz_ttf.rs");
+        let source = std::fs::read_to_string(&path).expect("fontkit fuzz target");
+        assert!(
+            source.contains("catch_unwind"),
+            "a panic must be a test failure, not a crash"
+        );
+        assert!(
+            source.contains("xorshift"),
+            "the generator must be the seeded xorshift64* of the 01792fa pattern"
+        );
+        assert!(
+            source.contains("const ITERATIONS: usize = 20_000"),
+            "the iteration count is pinned, not incidental"
+        );
+        let golden = crate::repo_root().join("fontkit/tests/golden/A-20.txt");
+        assert!(golden.is_file(), "the golden grids are checked in");
+    }
+
+    /// §4: no new syscall, no ABI record change — the font needs neither.
+    #[test]
+    fn the_font_adds_no_syscall_and_no_pointer_record_change() {
+        for path in [
+            "kernel/src/userland/gfx_surface.rs",
+            "kernel/src/userland/gfx_window.rs",
+            "kernel/src/userland/gfx_event.rs",
+        ] {
+            let source = code(path);
+            assert!(
+                !source.contains("fontkit"),
+                "{path}: the font must not become a syscall"
+            );
+        }
+    }
+
+    /// The real geometric gate: rasterize the two proof titles with the font
+    /// the kernel links and check the ink cannot collide with the pixels
+    /// `wmtest` asserts (the title bar's top rows) nor leave the title bar.
+    #[test]
+    fn the_title_ink_clears_the_wmtest_probe_rows_and_fits_its_bar() {
+        const BAR: u32 = mmpolicy::WINDOW_TITLE_HEIGHT;
+        const PX: u8 = mmpolicy::theme::TITLE_TEXT_SIZE;
+        const INSET: i32 = mmpolicy::theme::TITLE_TEXT_INSET as i32;
+        let font = fontkit::embedded_font().expect("the shipped subset parses");
+        let baseline =
+            mmpolicy::theme::title_baseline(BAR, font.ascent_px(PX), font.descent_px(PX));
+        let mut scratch = fontkit::GlyphBitmap::empty();
+
+        // `wmtest` probes `(title.x, title.y)` and `(title.x + 20,
+        // title.y + 2)` for the title background color, and the drag probe at
+        // `title.x + 20, title.y + 2`. The seam clients draw under their own
+        // titles must stay clear too.
+        for title in ["kernel terminal", "Window stack / input"] {
+            let mut pen_q6 = 0i32;
+            let mut ink_top = i32::MAX;
+            let mut ink_bottom = i32::MIN;
+            for codepoint in title.chars() {
+                font.rasterize(codepoint, PX, &mut scratch)
+                    .unwrap_or_else(|error| panic!("{title:?}: {error:?}"));
+                if scratch.width > 0 {
+                    let top = baseline - i32::from(scratch.top);
+                    ink_top = ink_top.min(top);
+                    ink_bottom = ink_bottom.max(top + i32::from(scratch.height));
+                }
+                pen_q6 += scratch.advance_q6;
+            }
+            assert!(
+                ink_top >= 3,
+                "{title:?}: ink starts at bar row {ink_top}; the probe row is 2"
+            );
+            assert!(
+                ink_bottom <= BAR as i32,
+                "{title:?}: ink ends at {ink_bottom}, past the {BAR}px bar"
+            );
+            // The whole run stays inside the narrowest window's title bar
+            // (the note window is 420 px wide) with room for its inset.
+            let width = (pen_q6 >> 6) + INSET;
+            assert!(
+                width < 420,
+                "{title:?}: {width} px does not fit the 420 px note window"
+            );
+        }
+        // The inset itself never moves the run left of the title bar.
+        assert!(INSET > 0 && INSET <= 12);
+    }
+}
