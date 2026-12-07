@@ -62,6 +62,11 @@ impl Outline {
         self.point_len == 0
     }
 
+    /// Every decoded point, in path order.
+    pub(crate) fn points(&self) -> &[Pt] {
+        &self.points[..self.point_len]
+    }
+
     /// Append one contour. `points` and `on_curve` must describe the same
     /// points in path order; the contour ends at the last appended point.
     pub(crate) fn push_contour(
@@ -390,6 +395,19 @@ pub(crate) fn rasterize(
         return Ok(());
     }
     let (x_min, y_min, x_max, y_max) = bbox;
+    // The glyph header's box must contain the glyph's own outline: the spec
+    // defines it as the extreme points, so a point outside it is corrupt or
+    // hostile. Refusing here is what keeps the Q8.8 flattening arithmetic in
+    // range: with a tiny legal `upem` (16) and a far point, `q8()` can reach
+    // ~16.7M and the quadratic weights would overflow `i32` before the
+    // device-space narrowing in `Segs::push` ever sees them.
+    let outside = outline
+        .points()
+        .iter()
+        .any(|point| point.x < x_min || point.x > x_max || point.y < y_min || point.y > y_max);
+    if outside {
+        return Err(FontError::BadOutline);
+    }
     let scale = ((i64::from(px)) << 16) / i64::from(upem);
     let left_px = Xf::q8(scale, i32::from(x_min)) >> 8;
     let right_px = (Xf::q8(scale, i32::from(x_max)) + 255) >> 8;

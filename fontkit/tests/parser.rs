@@ -409,6 +409,61 @@ fn an_absurd_point_count_is_refused() {
 }
 
 #[test]
+fn points_outside_the_declared_box_are_refused_before_flattening() {
+    // F1: a structurally valid font may declare a tiny `upem` (16 is legal)
+    // and a small box while its outline points sit at the far end of `i16`.
+    // Device-space Q8.8 then reaches ~16.7M and the quadratic weights used to
+    // overflow `i32` in a debug build (a wrong segment in release). The outline
+    // is refused as `BadOutline` before any flattening arithmetic runs.
+    let mut glyph = Vec::new();
+    push16(&mut glyph, 1); // numberOfContours
+    push16(&mut glyph, 0); // xMin — a box that does not contain the points
+    push16(&mut glyph, 0); // yMin
+    push16(&mut glyph, 16); // xMax
+    push16(&mut glyph, 16); // yMax
+    push16(&mut glyph, 3); // endPtsOfContours: four points
+    push16(&mut glyph, 0); // instructionLength
+    // on, off, on, on; both deltas are i16 words (0x01/0x00 clear the
+    // x-short/x-same/y-short/y-same bits).
+    glyph.extend_from_slice(&[0x01, 0x00, 0x01, 0x01]);
+    // x deltas: 32752, 0, 0, 0 — every point lands at (32752, 32752).
+    push16(&mut glyph, 32752);
+    push16(&mut glyph, 0);
+    push16(&mut glyph, 0);
+    push16(&mut glyph, 0);
+    // y deltas: 32752, 0, 0, 0.
+    push16(&mut glyph, 32752);
+    push16(&mut glyph, 0);
+    push16(&mut glyph, 0);
+    push16(&mut glyph, 0);
+
+    let mut spec = Spec::valid();
+    spec.units_per_em = 16;
+    spec.glyph = glyph.clone();
+    spec.loca = [0, 0, glyph.len().div_ceil(2) as u16];
+    let bytes = build(&spec);
+    let font = Font::parse(&bytes).expect("the hostile font is structurally valid");
+
+    let mut out = GlyphBitmap::empty();
+    // The declared box is 32 px wide at 32 px/em, so the size check passes and
+    // only the point-vs-box refusal stands between the outline and `quad()`.
+    assert_eq!(
+        font.rasterize('A', 32, &mut out),
+        Err(FontError::BadOutline)
+    );
+    assert_eq!((out.width, out.height), (0, 0));
+    assert!(out.coverage.iter().all(|&value| value == 0));
+    // The same refusal at every accepted size, not just the widest.
+    for px in [8u8, 12, 16, 24] {
+        assert_eq!(
+            font.rasterize('A', px, &mut out),
+            Err(FontError::BadOutline),
+            "px {px}"
+        );
+    }
+}
+
+#[test]
 fn a_flag_repeat_that_overruns_the_contour_is_refused() {
     let mut spec = Spec::valid();
     // endPts = [3] (four points); the first flag repeats 200 more times.

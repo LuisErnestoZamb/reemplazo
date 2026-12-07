@@ -13,7 +13,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use fontkit::{Font, GlyphBitmap, MAX_PX, MIN_PX, embedded_font_bytes};
+use fontkit::{Font, FontError, GlyphBitmap, MAX_PX, MIN_PX, embedded_font_bytes};
 
 /// Seeded xorshift64\* — tiny, deterministic, and printable for reproduction.
 struct Rng(u64);
@@ -151,6 +151,151 @@ fn hostile_bytes_never_panic() {
     );
     assert!(parsed > 0, "no mutation ever parsed");
     println!("fontkit fuzz: {ITERATIONS} iterations, {parsed} parsed, {refused} refused");
+}
+
+/// The extreme-scale hostile shape the mutation corpus lacked: a structurally
+/// valid font with the smallest legal `upem` (16), a 16-unit box, and one
+/// contour whose points all sit at 32752. Device-space Q8.8 then reaches
+/// ~16.7M at 32 px and the quadratic weights used to overflow `i32`; the
+/// rasterizer must refuse the outline (the header box is the bound), not panic.
+fn hostile_extreme_font() -> Vec<u8> {
+    fn be16(value: i16) -> [u8; 2] {
+        (value as u16).to_be_bytes()
+    }
+    fn push16(out: &mut Vec<u8>, value: i16) {
+        out.extend_from_slice(&be16(value));
+    }
+    fn push32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+
+    let mut glyph = Vec::new();
+    push16(&mut glyph, 1); // numberOfContours
+    push16(&mut glyph, 0); // xMin
+    push16(&mut glyph, 0); // yMin
+    push16(&mut glyph, 16); // xMax
+    push16(&mut glyph, 16); // yMax
+    push16(&mut glyph, 3); // endPtsOfContours: four points
+    push16(&mut glyph, 0); // instructionLength
+    glyph.extend_from_slice(&[0x01, 0x00, 0x01, 0x01]); // on, off, on, on
+    for index in 0..4 {
+        push16(&mut glyph, if index == 0 { 32752 } else { 0 });
+    }
+    for index in 0..4 {
+        push16(&mut glyph, if index == 0 { 32752 } else { 0 });
+    }
+
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&16u16.to_be_bytes());
+    head[50..52].copy_from_slice(&0i16.to_be_bytes());
+
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+
+    let mut hhea = vec![0u8; 36];
+    hhea[4..6].copy_from_slice(&be16(800));
+    hhea[6..8].copy_from_slice(&be16(-200));
+    hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+    let mut hmtx = vec![0u8; 8];
+    hmtx[0..2].copy_from_slice(&500u16.to_be_bytes());
+    hmtx[4..6].copy_from_slice(&600u16.to_be_bytes());
+
+    let mut loca = Vec::new();
+    for entry in [0u16, 0, (glyph.len() / 2) as u16] {
+        loca.extend_from_slice(&entry.to_be_bytes());
+    }
+
+    // One format-4 subtable: 'A' → glyph 1 plus the 0xFFFF terminator.
+    let mut sub = Vec::new();
+    for value in [
+        4i16,
+        32,
+        0,
+        4,
+        4,
+        1,
+        0,
+        0x41,
+        -1,
+        0,
+        0x41,
+        -1,
+        1 - 0x41,
+        1,
+        0,
+        0,
+    ] {
+        push16(&mut sub, value);
+    }
+    let mut cmap = Vec::new();
+    push16(&mut cmap, 0);
+    push16(&mut cmap, 1);
+    push16(&mut cmap, 3);
+    push16(&mut cmap, 1);
+    push32(&mut cmap, 12);
+    cmap.extend_from_slice(&sub);
+
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"cmap", cmap),
+        (b"glyf", glyph),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", loca),
+        (b"maxp", maxp),
+    ];
+    let mut out = Vec::new();
+    push32(&mut out, 0x0001_0000);
+    push16(&mut out, tables.len() as i16);
+    push16(&mut out, 128);
+    push16(&mut out, 0);
+    push16(&mut out, 0);
+    let mut data = Vec::new();
+    let mut offset = 12 + 16 * tables.len();
+    for (tag, table) in tables.iter_mut() {
+        out.extend_from_slice(*tag);
+        push32(&mut out, 0);
+        push32(&mut out, offset as u32);
+        push32(&mut out, table.len() as u32);
+        while !table.len().is_multiple_of(4) {
+            table.push(0);
+        }
+        data.extend_from_slice(table);
+        offset += table.len();
+    }
+    out.extend_from_slice(&data);
+    out
+}
+
+#[test]
+fn the_extreme_scale_shape_reaches_the_corpus_and_is_refused() {
+    let hostile = hostile_extreme_font();
+    let font = Font::parse(&hostile).expect("the shape is structurally valid");
+    let mut glyph = GlyphBitmap::empty();
+    assert_eq!(
+        font.rasterize('A', MAX_PX, &mut glyph),
+        Err(FontError::BadOutline),
+        "the outline leaves its declared box: a refusal, not a panic"
+    );
+    assert_eq!((glyph.width, glyph.height), (0, 0));
+
+    // The exact shape and its mutations run through the same `catch_unwind`
+    // exercise as the rest of the fuzz corpus.
+    let mut rng = Rng::new(0x0F1E_2D3C_4B5A_6978);
+    let mut buffer = hostile.clone();
+    for iteration in 0..2_000 {
+        let outcome = catch_unwind(AssertUnwindSafe(|| exercise(&buffer)));
+        assert!(
+            outcome.is_ok(),
+            "extreme-shape iteration {iteration} panicked"
+        );
+        let at = rng.below(buffer.len());
+        buffer[at] = rng.byte();
+    }
 }
 
 #[test]
