@@ -48,6 +48,8 @@ pub(crate) use std::time::{Duration, Instant};
 mod abi;
 #[cfg(test)]
 mod bigstack_asm_test;
+#[cfg(test)]
+mod bigstack_pins;
 mod build;
 mod d53_pins;
 mod desktop;

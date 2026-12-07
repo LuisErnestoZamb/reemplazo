@@ -9,6 +9,9 @@
 //!
 //! - Only one consumer at a time, enforced by the BUSY latch.
 //! - `on_big_stack` returns `None` if BUSY is set (stack in use).
+//! - **Overflow guard**: the base of the stack carries a canary, written on
+//!   entry and checked after the switch back; a smash is a loud `FATAL` +
+//!   halt (the same fail-closed idea as the boot stack's guard gap).
 //! - Interrupt safety: syscall path runs with IF=0 (vector 0x80 is an
 //!   interrupt gate), so the switch is not preemptible.
 //! - **Panic path**: a panic in the worker reaches `main.rs:997–1003` (print
@@ -17,6 +20,10 @@
 #![allow(clippy::doc_lazy_continuation)]
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+/// Size of the deep-work stack. The inline asm below hardcodes `65536`; the
+/// const assert right after the array ties the two together.
+const STACK_LEN: usize = 64 * 1024;
 
 /// Reserved deep-work stack: 64 KiB in .bss. Only one consumer at a time,
 /// enforced by the BUSY latch below (TLS upgrades are already serialized by
@@ -29,7 +36,93 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 /// by name in inline asm (RIP-relative addressing). Without it, the linker
 /// would not export the symbol and asm couldn't reference it.
 #[unsafe(no_mangle)]
-static mut BIG_STACK: [u8; 64 * 1024] = [0; 64 * 1024];
+static mut BIG_STACK: [u8; STACK_LEN] = [0; STACK_LEN];
+const _: () = assert!(STACK_LEN == 65536, "the asm below adds 65536");
+
+/// Guard canary at the very base (lowest address) of BIG_STACK: written on
+/// entry, checked after the switch back. A stack overflow grows downwards
+/// past the base into the neighbouring `.bss`; in some links that neighbour
+/// is `install::payloads::KERNEL_COPY` (the installer's captured kernel
+/// image), so a silent overflow would corrupt the payload. A mismatch is a
+/// loud `FATAL: bigstack overflow` + halt (fail-closed), mirroring the boot
+/// stack's guard gap (`entry.S` / `main.rs::guard`).
+const CANARY: [u8; 8] = *b"BSTKCNRY";
+
+/// Fill byte for the depth probe: everything above the canary is painted
+/// before the switch and scanned after it, so the deepest touched byte (and
+/// hence the peak stack use of this call) is visible as a diagnostic.
+const PAINT: u8 = 0xCD;
+
+/// High-water mark of the depth probe across calls (bytes used). The canary
+/// is the safety gate; this is only telemetry for sizing the 64 KiB stack.
+static DEEPEST_USED: AtomicU64 = AtomicU64::new(0);
+
+// --- guarded `.bss` neighbours -------------------------------------------
+//
+// BIG_STACK shares `.bss` with other kernel statics. In the production link
+// the installer's captured kernel image (`install::payloads::KERNEL_COPY`,
+// 4 MiB) ends exactly where BIG_STACK starts, so an overflow past the canary
+// would silently corrupt the bytes the installer writes. A consumer
+// registers such a range once it is immutable; every switch-back re-reads it
+// and compares against the registration-time hash (fail-closed).
+
+/// The one registered range (start, length, FNV-1a hash) and its state:
+/// 0 = unregistered, 1 = armed.
+static GUARDED_START: AtomicU64 = AtomicU64::new(0);
+static GUARDED_LEN: AtomicU64 = AtomicU64::new(0);
+static GUARDED_HASH: AtomicU64 = AtomicU64::new(0);
+static GUARDED_STATE: AtomicU8 = AtomicU8::new(0);
+
+/// FNV-1a 64-bit constants (cheap, dependency-free range hash).
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn hash_range(start: *const u8, len: usize) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for offset in 0..len {
+        // SAFETY: the range registered by `guard_range` is readable and
+        // immutable for the rest of the boot (single core). Volatile so the
+        // compiler cannot cache it across two checks.
+        let byte = unsafe { start.add(offset).read_volatile() };
+        hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Register an immutable range that must survive every bigstack use.
+/// Called once, after the range is final and before its consumer runs.
+pub(crate) fn guard_range(start: *const u8, len: usize) {
+    GUARDED_START.store(start as u64, Ordering::Relaxed);
+    GUARDED_LEN.store(len as u64, Ordering::Relaxed);
+    GUARDED_HASH.store(hash_range(start, len), Ordering::Relaxed);
+    GUARDED_STATE.store(1, Ordering::Release);
+}
+
+/// Re-read the registered range and compare it with the registration-time
+/// hash. A mismatch is `FATAL` + halt. Returns `false` when nothing was
+/// registered (the common boot) and `true` when the range is intact.
+pub(crate) fn guarded_range_intact() -> bool {
+    if GUARDED_STATE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let start = GUARDED_START.load(Ordering::Relaxed) as *const u8;
+    let len = GUARDED_LEN.load(Ordering::Relaxed) as usize;
+    let expected = GUARDED_HASH.load(Ordering::Relaxed);
+    let got = hash_range(start, len);
+    if got != expected {
+        // Direct UART, like the canary: the corrupted range may be what a
+        // normal print path depends on.
+        let mut port = crate::serial::SerialPort::COM1;
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            port,
+            "FATAL: bigstack neighbour corrupted: {:#018x} != {:#018x}",
+            got, expected
+        );
+        crate::halt();
+    }
+    true
+}
 
 /// Latch ensuring exclusive access to BIG_STACK.
 /// True when a switch is in progress or has completed (the stack is "busy").
@@ -43,6 +136,77 @@ static RESULT_STATUS: AtomicU8 = AtomicU8::new(0);
 /// Worker function pointer set by caller before invoking `run_work`.
 /// The worker reads this and calls it on the big stack.
 static WORKER_PTR: AtomicU64 = AtomicU64::new(0);
+
+/// Lowest byte of BIG_STACK (the end a stack overflow reaches first).
+fn stack_base() -> *mut u8 {
+    // &raw avoids creating a reference to the mutable static.
+    core::ptr::addr_of_mut!(BIG_STACK).cast::<u8>()
+}
+
+/// Arm the guard and the depth paint: canary at the base, paint above it.
+/// Runs on the small stack, under the BUSY latch, before the switch.
+fn arm() {
+    // SAFETY: the BUSY latch is held (one user at a time), the machine is
+    // single-core and the syscall path runs with IF=0. Every write stays
+    // inside BIG_STACK.
+    unsafe {
+        let base = stack_base();
+        for (offset, byte) in CANARY.iter().enumerate() {
+            base.add(offset).write_volatile(*byte);
+        }
+        core::ptr::write_bytes(base.add(CANARY.len()), PAINT, STACK_LEN - CANARY.len());
+    }
+}
+
+/// Check the canary and report the depth probe. Runs after the switch back,
+/// while the BUSY latch is still held (RSP is on the small stack again).
+fn check() {
+    let base = stack_base();
+    let mut intact = true;
+    // SAFETY: the worker returned, so no one else is using BIG_STACK, and
+    // the BUSY latch is still held. Read-only over the static.
+    unsafe {
+        for (offset, expected) in CANARY.iter().enumerate() {
+            intact &= base.add(offset).read_volatile() == *expected;
+        }
+    }
+    if !intact {
+        // Direct UART, mirroring `guard::check`: a normal print path could
+        // depend on the very memory the overflow corrupted.
+        let mut port = crate::serial::SerialPort::COM1;
+        use core::fmt::Write as _;
+        let _ = writeln!(port, "FATAL: bigstack overflow (canary smashed)");
+        crate::halt();
+    }
+    // Depth probe: the lowest byte above the canary the worker did not
+    // leave painted. Diagnostic only (a worker that writes the paint value
+    // at its deepest address can under-report); the canary is the gate.
+    let mut deepest = STACK_LEN;
+    // SAFETY: as above, read-only over BIG_STACK.
+    unsafe {
+        for offset in CANARY.len()..STACK_LEN {
+            if base.add(offset).read_volatile() != PAINT {
+                deepest = offset;
+                break;
+            }
+        }
+    }
+    let used = STACK_LEN - deepest;
+    let peak = DEEPEST_USED
+        .fetch_max(used as u64, Ordering::Relaxed)
+        .max(used as u64);
+    // Re-read any registered neighbour (the installer's kernel image in
+    // `install::payloads`): a bigstack overflow is the known way it could
+    // have been corrupted. `KERNEL_COPY_OK` is printed by that consumer.
+    let neighbour = guarded_range_intact();
+    serial_println!(
+        "bigstack: used {} B of {} (peak {}){}",
+        used,
+        STACK_LEN,
+        peak,
+        if neighbour { ", neighbour ok" } else { "" }
+    );
+}
 
 /// Execute work on the dedicated 64 KiB kernel stack.
 ///
@@ -94,6 +258,9 @@ pub(crate) fn on_big_stack() -> Option<u8> {
     // - All caller-saved registers clobbered by the call are declared as outputs.
     //   Per SysV ABI, `call` clobbers: rax, rcx, rdx, rsi, rdi, r8–r11, and flags.
     // - r12 is callee-saved; we save it ourselves and restore it after the call.
+    // Arm the overflow guard and paint the stack for the depth probe before
+    // the first deep use; both are verified by `check()` after the switch back.
+    arm();
     let mut _discard: u64 = 0;
     unsafe {
         core::arch::asm!(
@@ -120,8 +287,10 @@ pub(crate) fn on_big_stack() -> Option<u8> {
         );
     }
 
-    // Read the result status.
+    // Read the result status, verify the guard while the latch is still
+    // held, then release it.
     let status = RESULT_STATUS.load(Ordering::Relaxed);
+    check();
     BUSY.store(false, Ordering::Relaxed);
     Some(status)
 }

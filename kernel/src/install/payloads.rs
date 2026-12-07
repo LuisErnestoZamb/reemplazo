@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::bootinfo::{BootInfo, ModuleKind};
+use core::sync::atomic::AtomicBool;
 
 // --- I1b: GRUB boot code on the target (docs/installer.md §4, §8.6) -----
 
@@ -40,6 +41,29 @@ const KERNEL_MODULE_NAME: ModuleKind = ModuleKind::KernelPayload;
 static mut GRUB_COPY: [u8; GRUB_MODULE_CAP] = [0; GRUB_MODULE_CAP];
 /// Captured `payload` module: the running kernel's own ELF file.
 static mut KERNEL_COPY: [u8; KERNEL_MODULE_CAP] = [0; KERNEL_MODULE_CAP];
+
+// --- the KERNEL_COPY range guard -----------------------------------------
+//
+// `KERNEL_COPY` is a 4 MiB `.bss` static; the 64 KiB `bigstack` lives in the
+// same section and in some links sits immediately after it (the production
+// link: `KERNEL_COPY` ends exactly where `BIG_STACK` starts). A bigstack
+// overflow would therefore silently corrupt the installer's kernel image, so
+// the range is registered with the bigstack guard right after the capture and
+// re-read before any use.
+
+/// Re-read `KERNEL_COPY` against the registration-time hash (the bigstack
+/// guard owns the baseline). A mismatch is `FATAL` + halt: the bytes the
+/// installer would write are not the bytes the bootloader handed over, and
+/// continuing would install a corrupted kernel. Prints `KERNEL_COPY_OK` on
+/// the first successful check (a marker the smoke log can assert).
+pub(crate) fn verify_kernel_copy() {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if crate::bigstack::guarded_range_intact()
+        && !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed)
+    {
+        serial_println!("KERNEL_COPY_OK");
+    }
+}
 
 /// What [`capture_modules`] found (lengths into the statics; `0` means
 /// the module was absent — a disk-boot of the installed system has no
@@ -81,6 +105,9 @@ impl Payloads {
         if self.kernel_len == 0 {
             return None;
         }
+        // The install path is the consumer: verify the range is exactly what
+        // the capture wrote (FATAL + halt otherwise) before handing it out.
+        verify_kernel_copy();
         // SAFETY: as `grub()`: validated length, single-use static.
         Some(unsafe {
             core::slice::from_raw_parts(addr_of!(KERNEL_COPY) as *const u8, self.kernel_len)
@@ -175,6 +202,11 @@ pub(crate) fn capture_modules(info: &BootInfo) -> Payloads {
     unsafe {
         addr_of_mut!(CAPTURED_PAYLOADS).write(payloads);
     }
+    // Register the kernel-image static with the bigstack overflow guard:
+    // the range is final now and read-only for the rest of the boot, and the
+    // guard re-reads it after every bigstack use (and before the install
+    // path consumes it; see `kernel_image`).
+    crate::bigstack::guard_range(addr_of!(KERNEL_COPY) as *const u8, KERNEL_MODULE_CAP);
     PAYLOADS_READY.store(true, core::sync::atomic::Ordering::Release);
     payloads
 }
