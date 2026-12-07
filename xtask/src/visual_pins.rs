@@ -230,6 +230,6 @@ mod pin_tests {
             );
         }
         // The inset itself never moves the run left of the title bar.
-        assert!(INSET > 0 && INSET <= 12);
+        const { assert!(INSET > 0 && INSET <= 12) };
     }
 }
