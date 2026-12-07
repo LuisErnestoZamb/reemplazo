@@ -225,6 +225,14 @@ pub(crate) fn init() {
             "pstate: governor enabled (IA32_PERF_CTL={perf_ctl:#x} FID={fid} -> low FID={LOW_FID}, persistent; decay={} ticks)",
             mmpolicy::GOVERNOR_DECAY_TICKS
         );
+        // One-shot engagement evidence: the governor actually engaged (the low
+        // P-state is now persistent). Printed here — not in lower() — because
+        // the decay guard makes the first transition unreachable at boot
+        // (init sets HIGH=false, so lower()'s idempotency guard returns early).
+        // The operator reads this from the boot-ring photo on the real MacBook2,1.
+        if !ACTIVE_LOGGED.swap(true, Ordering::Relaxed) {
+            serial_println!("pstate: governor active - FID={LOW_FID} (997 MHz)");
+        }
     } else {
         disable("the initial low write faulted (#GP)");
     }
@@ -258,13 +266,6 @@ fn lower() {
     if !write_msr(IA32_PERF_CTL, low) {
         HIGH.store(true, Ordering::Relaxed);
         disable("the lower write faulted (#GP)");
-        return;
-    }
-    // One-shot engagement evidence: the governor actually transitioned to the
-    // low P-state (not just probed). The operator reads this from the
-    // boot-ring photo on the real MacBook2,1.
-    if !ACTIVE_LOGGED.swap(true, Ordering::Relaxed) {
-        serial_println!("pstate: governor active - FID={LOW_FID} (997 MHz)");
     }
 }
 
