@@ -514,6 +514,19 @@ pub(crate) fn netlog_concurrent_assert(container: &str) -> Result<usize, String>
             out.stdout.len()
         ));
     }
+    // First-hand evidence for the report: the live lines the held client
+    // actually received (everything printed after its connect).
+    for line in text
+        .lines()
+        .filter(|l| {
+            l.contains("session complete")
+                || l.contains("SSHD_")
+                || l.contains("hw: serve round ended")
+        })
+        .take(6)
+    {
+        eprintln!("hwtest: netlog concurrent| {line}");
+    }
     Ok(out.stdout.len())
 }
 /// QEMU repro of the hardware `reemplazo-shell` GRUB entry: boots the
