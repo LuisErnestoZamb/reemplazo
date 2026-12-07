@@ -435,14 +435,18 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         }
         None => None,
     };
-    if let Some(disk) = source_disk.as_ref() {
-        crate::fs::prove(disk); // FAT_OK + FS_WRITE_OK — or `FATAL: fs:` + halt
-        // Installer I1 (docs/installer.md §8.3): GPT + format p2 +
-        // payload copy + byte-exact re-read → INST_OK. Silent when no
-        // *marked* target disk is attached (single-disk and diskless
-        // boots print nothing extra); with one, every failure is
-        // `FATAL: install:` + halt.
-        crate::install::prove(disk, target_disk.as_ref(), &payloads);
+    // F0 netinstall mode skips the smoke-proof gauntlet (fs/install proofs
+    // are not the install path; the install is done explicitly below).
+    if !install {
+        if let Some(disk) = source_disk.as_ref() {
+            crate::fs::prove(disk); // FAT_OK + FS_WRITE_OK — or `FATAL: fs:` + halt
+            // Installer I1 (docs/installer.md §8.3): GPT + format p2 +
+            // payload copy + byte-exact re-read → INST_OK. Silent when no
+            // *marked* target disk is attached (single-disk and diskless
+            // boots print nothing extra); with one, every failure is
+            // `FATAL: install:` + halt.
+            crate::install::prove(disk, target_disk.as_ref(), &payloads);
+        }
     }
 
     // S5 (docs/git-ssh-deps.md §B.4 row S5): the two key-file reads ran
@@ -462,6 +466,32 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             | u64::from(crate::entropy::boot_entropy());
         netstack::Stack::new(dev, seed)
     });
+
+    if install {
+        // F0 netinstall (packet 51): focused install path, no smoke-proof
+        // gauntlet. NETINSTALL_MODE_OK proves the flag branch ran.
+        serial_println!("NETINSTALL_MODE_OK");
+        match stack.as_mut() {
+            Some(stack) => {
+                // Bring up the network (slirp static for QEMU e1000; static
+                // hwtest address otherwise). netinstall_run fetches from the
+                // slirp gateway by IP (the mock/lab path).
+                if stack.dev.kind() == "e1000" {
+                    stack.set_static_ipv4();
+                } else {
+                    stack.set_static_ipv4_at(hwtest::ADDR, hwtest::PREFIX, hwtest::GW);
+                }
+                serial_println!("netinstall: dhcp=ok (static)");
+                crate::install::netinstall_flag_boot(stack, &payloads, &scan);
+            }
+            None => {
+                serial_println!("netinstall: target=none");
+                serial_println!("FATAL: netinstall: no NIC/stack available");
+                crate::power::wait_ms(5_000);
+                crate::power::reboot();
+            }
+        }
+    }
 
     if production {
         // PORT-0's local-only lane: the supported NIC is still required by

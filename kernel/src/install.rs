@@ -1148,3 +1148,131 @@ pub(crate) fn urepo_fetch_run(stack: &mut Stack, source: Option<&ata::Disk>) {
         }
     }
 }
+
+/// F0 (packet 51): netinstall-flag boot path. Enumerates disks, selects the
+/// single wipe-marked target, and runs `netinstall_run`. Fail-closed:
+/// - 0 marked targets: print inventory + `NETINSTALL_NO_TARGET` and drop to
+///   the bare shell (no write attempt, ever).
+/// - >1 marked targets: print `FATAL: netinstall: ambiguous ...` and halt.
+/// - missing NIC/stack is handled by the caller.
+/// This reuses `netinstall_run`/`install_payload` (no duplicated install logic)
+/// and the existing wipe-marker/capacity gates inside them.
+pub(crate) fn netinstall_flag_boot(
+    stack: &mut crate::netstack::Stack,
+    payloads: &crate::install::Payloads,
+    scan: &crate::pci::Scan,
+) -> ! {
+    use alloc::vec::Vec;
+    use mmpolicy::{NetinstallTargetPick, pick_netinstall_target};
+
+    struct Entry {
+        id: alloc::string::String,
+        disk: ata::Disk,
+        marker: &'static str,
+        is_target: bool,
+        model: [u8; 40],
+        sectors: u32,
+    }
+
+    let mut entries: Vec<Entry> = Vec::new();
+    for drive in ata::list().into_iter().flatten() {
+        let id = alloc::format!("ide{}", drive.unit());
+        let disk = ata::Disk::Ide(drive);
+        let (marker, is_target) = marker_state(&disk);
+        let mut model = [0u8; 40];
+        let _ = disk.model_name(&mut model);
+        let sectors = disk.sectors();
+        entries.push(Entry {
+            id,
+            disk,
+            marker,
+            is_target,
+            model,
+            sectors,
+        });
+    }
+    for disk in crate::ahci::list(scan) {
+        let id = alloc::format!("ahci{}", disk.port());
+        let disk = ata::Disk::ahci(disk);
+        let (marker, is_target) = marker_state(&disk);
+        let mut model = [0u8; 40];
+        let _ = disk.model_name(&mut model);
+        let sectors = disk.sectors();
+        entries.push(Entry {
+            id,
+            disk,
+            marker,
+            is_target,
+            model,
+            sectors,
+        });
+    }
+
+    for e in &entries {
+        let model = core::str::from_utf8(&e.model)
+            .unwrap_or("?")
+            .trim_end_matches(|c: char| c == '\0' || c == ' ');
+        let sectors = u64::from(e.sectors);
+        serial_println!(
+            "netinstall: disk {} '{}' {} sectors ({} MiB) marker={}",
+            e.id,
+            model,
+            sectors,
+            sectors / 2048,
+            e.marker
+        );
+    }
+    if entries.is_empty() {
+        serial_println!("netinstall: disk (none)");
+    }
+
+    let marks: Vec<bool> = entries.iter().map(|e| e.is_target).collect();
+    match pick_netinstall_target(&marks) {
+        NetinstallTargetPick::None => {
+            serial_println!("netinstall: target=none");
+            serial_println!("NETINSTALL_NO_TARGET");
+            serial_println!(
+                "netinstall: no wipe-marked target ({}); refusing to write anything — dropping to shell",
+                ata::TARGET_MARKER_TEXT
+            );
+            crate::shell::run_bare(stack, payloads)
+        }
+        NetinstallTargetPick::Ambiguous(n) => {
+            serial_println!("netinstall: target=ambiguous");
+            serial_println!(
+                "FATAL: netinstall: ambiguous — {n} wipe-marked targets; refusing to write"
+            );
+            crate::halt();
+        }
+        NetinstallTargetPick::One(idx) => {
+            let e = &entries[idx];
+            serial_println!("netinstall: target={}", e.id);
+            match netinstall_run(stack, &e.disk, payloads) {
+                Ok(()) => {
+                    serial_println!("netinstall: ok");
+                    serial_println!("NETINST_OK"); // machine-checked (same meaning)
+                    crate::halt();
+                }
+                Err(err) => {
+                    serial_println!("netinstall: err {err}");
+                    serial_println!("FATAL: netinstall: {err}");
+                    crate::halt();
+                }
+            }
+        }
+    }
+}
+
+fn marker_state(disk: &ata::Disk) -> (&'static str, bool) {
+    let mut sector = [0u8; 512];
+    if !disk.read_sectors(0, &mut sector) {
+        return ("unreadable", false);
+    }
+    if ata::has_magic(&sector) {
+        ("source", false)
+    } else if ata::has_target_magic(&sector) {
+        ("target", true)
+    } else {
+        ("unmarked", false)
+    }
+}

@@ -3198,6 +3198,42 @@ mod power_thermal_tests {
     }
 }
 
+// --- F0 netinstall target selection (packet 51) ---------------------------
+
+/// Netinstall target selection (F0): pick exactly one wipe-marked target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetinstallTargetPick {
+    /// Exactly one marked target at this index.
+    One(usize),
+    /// No marked target.
+    None,
+    /// More than one marked target (count).
+    Ambiguous(usize),
+}
+
+/// Select the netinstall target from a slice where `true` means the disk
+/// carries the `reemplazo-target-v1` wipe marker. Fail-closed: 0 => None,
+/// >1 => Ambiguous (never guess).
+pub fn pick_netinstall_target(is_target: &[bool]) -> NetinstallTargetPick {
+    let mut found: Option<usize> = None;
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < is_target.len() {
+        if is_target[i] {
+            count += 1;
+            if found.is_none() {
+                found = Some(i);
+            }
+        }
+        i += 1;
+    }
+    match (count, found) {
+        (1, Some(idx)) => NetinstallTargetPick::One(idx),
+        (0, _) => NetinstallTargetPick::None,
+        (n, _) => NetinstallTargetPick::Ambiguous(n),
+    }
+}
+
 #[cfg(test)]
 mod hwauto_tests {
     use super::*;
@@ -3303,5 +3339,51 @@ mod hwauto_tests {
         assert_eq!(ppm_row(&pixels, &mut exact), Some(12));
         let mut empty = [0u8; 0];
         assert!(ppm_row(&pixels[..1], &mut empty).is_none());
+    }
+}
+
+#[cfg(test)]
+mod netinstall_target_tests {
+    use super::{NetinstallTargetPick, pick_netinstall_target};
+
+    #[test]
+    fn pick_netinstall_target_none_when_empty_or_unmarked() {
+        assert_eq!(pick_netinstall_target(&[]), NetinstallTargetPick::None);
+        assert_eq!(
+            pick_netinstall_target(&[false, false, false]),
+            NetinstallTargetPick::None
+        );
+    }
+
+    #[test]
+    fn pick_netinstall_target_one_when_exactly_one_marked() {
+        assert_eq!(
+            pick_netinstall_target(&[true]),
+            NetinstallTargetPick::One(0)
+        );
+        assert_eq!(
+            pick_netinstall_target(&[false, true, false]),
+            NetinstallTargetPick::One(1)
+        );
+        assert_eq!(
+            pick_netinstall_target(&[false, false, true]),
+            NetinstallTargetPick::One(2)
+        );
+    }
+
+    #[test]
+    fn pick_netinstall_target_ambiguous_when_more_than_one_marked() {
+        assert_eq!(
+            pick_netinstall_target(&[true, true]),
+            NetinstallTargetPick::Ambiguous(2)
+        );
+        assert_eq!(
+            pick_netinstall_target(&[true, false, true]),
+            NetinstallTargetPick::Ambiguous(2)
+        );
+        assert_eq!(
+            pick_netinstall_target(&[true, true, true]),
+            NetinstallTargetPick::Ambiguous(3)
+        );
     }
 }
