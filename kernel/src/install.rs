@@ -1089,10 +1089,7 @@ pub(crate) fn urepo_fetch_run(stack: &mut Stack, source: Option<&ata::Disk>) {
             p += 1;
         }
     }
-    let host_str = match core::str::from_utf8(&host_buf[..p]) {
-        Ok(s) => s,
-        Err(_) => "0.0.0.0",
-    };
+    let host_str = core::str::from_utf8(&host_buf[..p]).unwrap_or("0.0.0.0");
 
     let n = match mock::download_http(stack, ip, host_str, port, path) {
         Ok(n) => n,
