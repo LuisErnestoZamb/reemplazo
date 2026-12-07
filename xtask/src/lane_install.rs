@@ -181,6 +181,52 @@ pub(crate) fn smoke_install(root: &Path) -> bool {
         DISK_BOOT_MARKERS[1],
         DISK_BOOT_MARKERS[DISK_BOOT_MARKERS.len() - 1]
     );
+
+    // F0 (packet 51): flag-boot netinstall proof. Rebuild the ISO with the
+    // netinstall menuentry as default (shape A, post-step), re-stage fresh
+    // disks, and assert the flag path ran (NETINSTALL_MODE_OK) and the real
+    // install completed (NETINST_OK). Existing assertions above are unchanged.
+    if !crate::build::iso_netinstall(root) {
+        return false;
+    }
+    if let Err(e) = write_disk_image(&disk) {
+        eprintln!("xtask: cannot create {}: {e}", disk.display());
+        return false;
+    }
+    if let Err(e) = write_target_image(&target) {
+        eprintln!("xtask: cannot create {}: {e}", target.display());
+        return false;
+    }
+    if let Err(e) = std::fs::copy(&disk, &ahci_disk) {
+        eprintln!(
+            "xtask: cannot create {} from {}: {e}",
+            ahci_disk.display(),
+            disk.display()
+        );
+        return false;
+    }
+    let disks: [&Path; 2] = [&disk, &target];
+    let ahci_disks: [&Path; 1] = [&ahci_disk];
+    if !boot_assert(
+        root,
+        "smoke-install-netinstall-flag",
+        &["BLK_OK", "AHCI_OK", "NETINSTALL_MODE_OK", "NETINST_OK"],
+        &[],
+        &[],
+        INSTALL_TIMEOUT,
+        &disks,
+        &ahci_disks,
+        false,
+    ) {
+        return false;
+    }
+    // The flag-boot install must leave a host-verifiable image too.
+    if !verify_installed_image(&target) {
+        return false;
+    }
+    println!(
+        "smoke-install: netinstall flag boot ok — NETINSTALL_MODE_OK + NETINST_OK (default entry unchanged)"
+    );
     true
 }
 

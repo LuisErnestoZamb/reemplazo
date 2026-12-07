@@ -631,6 +631,41 @@ pub(crate) fn iso(root: &Path) -> bool {
     iso_inner(root, false, false, false, false)
 }
 
+/// Dedicated ISO for the F0 flag-boot netinstall proof (packet 51, shape A).
+/// Builds the normal ISO, then makes the netinstall menuentry the default
+/// (default=1, timeout=0) as a post-step so the normal ISO build and its
+/// default entry remain untouched. The netinstall entry is the same second
+/// menuentry carried by the template; no iso_inner_ex parameter is added.
+pub(crate) fn iso_netinstall(root: &Path) -> bool {
+    if !iso(root) {
+        return false;
+    }
+    let cfg_path = root.join("target/iso-root/boot/grub/grub.cfg");
+    let cfg = match std::fs::read_to_string(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "xtask netinstall-iso: cannot read {}: {e}",
+                cfg_path.display()
+            );
+            return false;
+        }
+    };
+    let cfg = cfg.replacen("set default=0", "set default=1", 1);
+    if !cfg.contains("set default=1") || !cfg.contains("menuentry \"reemplazo (netinstall)\"") {
+        eprintln!("xtask netinstall-iso: could not make netinstall entry the default");
+        return false;
+    }
+    if let Err(e) = std::fs::write(&cfg_path, cfg) {
+        eprintln!(
+            "xtask netinstall-iso: cannot write {}: {e}",
+            cfg_path.display()
+        );
+        return false;
+    }
+    true
+}
+
 /// Dedicated ISO whose one GRUB entry is `reemplazo-desktop` and whose
 /// `hello` module is the actual standalone `user-desktop` ELF.
 pub(crate) fn iso_desktop(root: &Path) -> bool {
@@ -1683,5 +1718,26 @@ mod tests {
             !default_entry.contains("install.flag"),
             "default entry must not reference install.flag"
         );
+    }
+
+    /// F0 shape A (critic #3): the netinstall ISO post-step makes the
+    /// netinstall menuentry the default without touching the default entry.
+    #[test]
+    fn netinstall_iso_poststep_makes_second_entry_default() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let cfg = std::fs::read_to_string(root.join("iso/boot/grub/grub.cfg"))
+            .expect("grub.cfg readable");
+        let cfg = cfg.replacen("set default=0", "set default=1", 1);
+        assert!(cfg.contains("set timeout=0"));
+        assert!(cfg.contains("set default=1"));
+        assert!(cfg.contains("menuentry \"reemplazo\""));
+        assert!(cfg.contains("menuentry \"reemplazo (netinstall)\""));
+        // The default entry is still present and still comes first.
+        let first = cfg.find("menuentry \"reemplazo\"").unwrap();
+        let second = cfg.find("menuentry \"reemplazo (netinstall)\"").unwrap();
+        assert!(first < second);
+        // The netinstall entry still carries the install flag.
+        let net = &cfg[second..];
+        assert!(net.contains("module2 /boot/install.flag install"));
     }
 }
