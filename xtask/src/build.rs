@@ -254,21 +254,28 @@ pub(crate) fn check(root: &Path) -> bool {
                 "warnings",
             ],
         )
-        && sh(
-            root,
-            "cargo",
-            &[
-                "clippy",
-                "-p",
-                "user-hello",
-                "--release",
-                "--target",
-                "x86_64-unknown-none",
-                "--",
-                "-D",
-                "warnings",
-            ],
-        )
+        // D-56: `user-hello` lives in the userland workspace (root workspace
+        // member there) — the ring-3 cross-clippy pass must run in ITS
+        // workspace, not the kernel's (where the package no longer resolves).
+        && userland_src(root)
+            .map(|uroot| {
+                sh(
+                    &uroot,
+                    "cargo",
+                    &[
+                        "clippy",
+                        "-p",
+                        "user-hello",
+                        "--release",
+                        "--target",
+                        "x86_64-unknown-none",
+                        "--",
+                        "-D",
+                        "warnings",
+                    ],
+                )
+            })
+            .unwrap_or(false)
         && sh(
             root,
             "cargo",
