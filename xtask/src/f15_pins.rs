@@ -18,6 +18,13 @@
 //! lines — the layer-B review's F2 (`MUT-D`: moving the policy call and the
 //! park into a block comment left all five pins green). The negative
 //! controls below are committed with the projection.
+//!
+//! The projection also carries `ual6_pins`' **cfg-gate and brace-depth**
+//! rules (the F1.5 delta review's R1): a needle inside a `#[cfg(...)]` item
+//! (fail-closed: every predicate is treated as false on the target), inside
+//! an item nested in the pinned block, or inside an `if false` / `while
+//! false` branch does **not** satisfy a pin. Brace depth scopes each dead
+//! region to its matching close, so live code after it is still seen.
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -207,8 +214,9 @@ pub(crate) mod tests {
         projection(&text)
     }
 
-    pub(crate) fn index_of(haystack: &str, needle: &str, label: &str) -> usize {
+    pub(crate) fn index_of(haystack: impl AsRef<str>, needle: &str, label: &str) -> usize {
         haystack
+            .as_ref()
             .find(needle)
             .unwrap_or_else(|| panic!("{label}: missing `{needle}`"))
     }
@@ -247,6 +255,161 @@ pub(crate) mod tests {
         panic!("{label}: unclosed block after `{anchor}`")
     }
 
+    // --- the live-code filter (R1): `ual6_pins`' cfg-gate + depth rules -----
+
+    /// A statically-dead region inside a pinned block. It starts at `base`,
+    /// the brace depth of the live code around it, and ends when its own
+    /// block closes or its statement terminates.
+    struct DeadRegion {
+        base: i64,
+        open_seen: bool,
+    }
+
+    fn paren_delta(line: &str) -> i64 {
+        let opens = line.matches(['(', '[']).count() as i64;
+        let closes = line.matches([')', ']']).count() as i64;
+        opens - closes
+    }
+
+    /// Consume one line of a dead region; returns whether it is still dead
+    /// after it. Brace depth scopes a block-shaped region to its matching
+    /// close; a statement-shaped region (a `#[cfg]`'d `let`, a match arm)
+    /// ends at its `;`/`,` once parentheses are balanced.
+    fn consume_dead(
+        region: &mut DeadRegion,
+        line: &str,
+        depth: &mut i64,
+        parens: &mut i64,
+    ) -> bool {
+        let opens = line.matches('{').count() as i64;
+        let closes = line.matches('}').count() as i64;
+        if region.open_seen || opens > 0 {
+            region.open_seen = true;
+            *depth += opens - closes;
+            *depth > region.base
+        } else {
+            *parens += paren_delta(line);
+            *parens > 0 || !(line.contains(';') || line.trim_end().ends_with(','))
+        }
+    }
+
+    /// Whether a sanitized line starts a nested item (`fn`, `mod`, `impl`,
+    /// ...), after any visibility or qualifier. `ual6_pins` rejects arms
+    /// nested in a decoy `match`; the f15 analogue is an item nested inside
+    /// the pinned block, whose body is not active code.
+    fn item_opener(line: &str) -> bool {
+        let mut rest = line.trim_start();
+        loop {
+            let (word, tail) = match rest.split_once(char::is_whitespace) {
+                Some((word, tail)) => (word, tail.trim_start()),
+                None => (rest, ""),
+            };
+            match word {
+                "pub" => {
+                    rest = tail;
+                    if rest.starts_with('(') {
+                        let Some(close) = rest.find(')') else {
+                            return false;
+                        };
+                        rest = rest[close + 1..].trim_start();
+                    }
+                }
+                "unsafe" | "async" | "default" => rest = tail,
+                "extern" => {
+                    rest = tail;
+                    if let Some(abi) = rest.strip_prefix('"') {
+                        let Some(close) = abi.find('"') else {
+                            return false;
+                        };
+                        rest = abi[close + 1..].trim_start();
+                    }
+                }
+                "fn" | "mod" | "impl" | "trait" | "struct" | "enum" | "union" | "type"
+                | "static" | "const" => return true,
+                word if word.trim_end_matches('!') == "macro_rules" => return true,
+                _ => return false,
+            }
+            if rest.is_empty() {
+                return false;
+            }
+        }
+    }
+
+    /// Whether a sanitized line opens a statically-dead branch.
+    fn dead_branch(line: &str) -> bool {
+        ["if false", "while false"].iter().any(|prefix| {
+            line.strip_prefix(prefix).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(|character: char| {
+                        character == '{' || character == '&' || character.is_whitespace()
+                    })
+            })
+        })
+    }
+
+    /// The live subset of a brace-delimited body. Ported from `ual6_pins`:
+    /// a line under a `#[cfg(...)]` attribute is non-live (fail-closed: every
+    /// predicate is treated as false on the target, x86_64-unknown-none), and
+    /// so is the body of an item nested in the block or of an `if false` /
+    /// `while false` branch. Brace depth scopes each dead region to its
+    /// matching close, so live code after it is kept.
+    fn live(body: &str) -> String {
+        let mut output = String::new();
+        let mut depth: i64 = 0;
+        let mut parens: i64 = 0;
+        let mut dead: Option<DeadRegion> = None;
+        let mut cfg_pending = false;
+        for line in body.lines() {
+            let trimmed = line.trim_start();
+            if let Some(mut region) = dead.take() {
+                if consume_dead(&mut region, line, &mut depth, &mut parens) {
+                    dead = Some(region);
+                }
+                continue;
+            }
+            if cfg_pending {
+                if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+                    continue;
+                }
+                cfg_pending = false;
+                let mut region = DeadRegion {
+                    base: depth,
+                    open_seen: false,
+                };
+                if consume_dead(&mut region, line, &mut depth, &mut parens) {
+                    dead = Some(region);
+                }
+                continue;
+            }
+            if trimmed.starts_with("#[cfg") || trimmed.starts_with("#![cfg") {
+                cfg_pending = true;
+                continue;
+            }
+            if dead_branch(trimmed) || item_opener(trimmed) {
+                let mut region = DeadRegion {
+                    base: depth,
+                    open_seen: false,
+                };
+                if consume_dead(&mut region, line, &mut depth, &mut parens) {
+                    dead = Some(region);
+                }
+                continue;
+            }
+            output.push_str(line);
+            output.push('\n');
+            depth += line.matches('{').count() as i64 - line.matches('}').count() as i64;
+            parens += paren_delta(line);
+        }
+        output
+    }
+
+    /// [`block_after`] narrowed to active code: the ported `ual6_pins`
+    /// contract (R1). A needle that only exists inside a cfg'd-out item, an
+    /// item nested in the block, or a dead branch cannot satisfy a pin.
+    pub(crate) fn live_block_after(source: &str, anchor: &str, label: &str) -> String {
+        live(block_after(source, anchor, label))
+    }
+
     // --- projection negative controls (F2) ----------------------------------
 
     /// A needle can never be satisfied by a comment (line or block, nested),
@@ -283,6 +446,35 @@ pub(crate) mod tests {
         );
     }
 
+    /// R1: a needle that only exists in dead code nested inside the pinned
+    /// block must not satisfy a pin. The three spoof classes are the finding's
+    /// (a nested `fn`, an `if false` branch, a `#[cfg(any())]` item); the
+    /// positive control proves the same scan still sees a live yield.
+    #[test]
+    fn nested_dead_code_cannot_satisfy_a_park_pin() {
+        let loop_body = |body: &str| {
+            let source = projection(&format!(
+                "pub fn run(child: u32) -> ! {{\n    loop {{\n{body}\n    }}\n}}"
+            ));
+            let run = live_block_after(&source, "pub fn run(child:", "spoof run");
+            live_block_after(&run, "loop {", "spoof loop")
+        };
+        assert!(
+            loop_body("        let _ = sys::yield_now();").contains("sys::yield_now()"),
+            "the live yield must still satisfy the pin"
+        );
+        for dead in [
+            "        fn parked() {\n            let _ = sys::yield_now();\n        }",
+            "        if false {\n            let _ = sys::yield_now();\n        }",
+            "        #[cfg(any())]\n        let _ = sys::yield_now();",
+        ] {
+            assert!(
+                !loop_body(dead).contains("sys::yield_now()"),
+                "dead code satisfied the park needle: {dead:?}"
+            );
+        }
+    }
+
     // --- increment 1: the park path -----------------------------------------
 
     /// Increment 1: the yield-park policy is pure and host-tested in
@@ -296,13 +488,13 @@ pub(crate) mod tests {
         assert!(policy.contains("pub const fn may_park_yield"));
 
         let syscall = code("kernel/src/userland/syscall.rs");
-        let body = block_after(&syscall, "fn sys_yield(", "syscall.rs");
+        let body = live_block_after(&syscall, "fn sys_yield(", "syscall.rs");
         assert!(body.contains("mmpolicy::yield_should_switch"));
         assert!(body.contains("crate::power::idle_syscall()"));
         // The HLT is never taken inside the scheduler's IrqGuard: the park
         // call site must be in `sys_yield`, not in `schedule`.
         let sched = code("kernel/src/userland/sched.rs");
-        let schedule = block_after(&sched, "pub fn schedule(", "sched.rs");
+        let schedule = live_block_after(&sched, "pub fn schedule(", "sched.rs");
         assert!(
             !schedule.contains("idle_syscall"),
             "the HLT must not move into schedule()'s IrqGuard"
@@ -316,19 +508,19 @@ pub(crate) mod tests {
     #[test]
     fn sys_yield_parks_only_on_an_unswitched_context() {
         let syscall = code("kernel/src/userland/syscall.rs");
-        let body = block_after(&syscall, "fn sys_yield(", "syscall.rs");
+        let body = live_block_after(&syscall, "fn sys_yield(", "syscall.rs");
         assert!(
             body.contains("let switched = next != frame;"),
             "the park decision must be derived from the scheduler's own outcome"
         );
-        let gate = index_of(body, "mmpolicy::yield_should_switch(", "sys_yield");
-        let switch = index_of(body, "yield_current(", "sys_yield");
+        let gate = index_of(&body, "mmpolicy::yield_should_switch(", "sys_yield");
+        let switch = index_of(&body, "yield_current(", "sys_yield");
         assert!(
             gate < switch,
             "the coalescing decision must gate the switch, not follow it"
         );
-        let policy = index_of(body, "mmpolicy::may_park_yield(", "sys_yield");
-        let park = index_of(body, "idle_syscall(", "sys_yield");
+        let policy = index_of(&body, "mmpolicy::may_park_yield(", "sys_yield");
+        let park = index_of(&body, "idle_syscall(", "sys_yield");
         assert!(
             policy < park,
             "the park must be gated by the policy, never taken directly"
@@ -336,7 +528,7 @@ pub(crate) mod tests {
         // The guard must be **exactly** the policy call: `if switched ||
         // may_park_yield(switched)` would re-open the violation while keeping
         // the symbol present.
-        let guard = index_of(body, "if mmpolicy::may_park_yield(", "sys_yield");
+        let guard = index_of(&body, "if mmpolicy::may_park_yield(", "sys_yield");
         let after_guard = &body[guard + "if ".len()..];
         let brace = after_guard
             .find('{')
@@ -358,7 +550,7 @@ pub(crate) mod tests {
     #[test]
     fn usb_stall_bound_is_cadence_independent() {
         let usb = code("kernel/src/usb.rs");
-        let body = block_after(&usb, "fn poll_interrupt_async(", "usb.rs");
+        let body = live_block_after(&usb, "fn poll_interrupt_async(", "usb.rs");
         assert!(
             body.contains("mmpolicy::stalled_frame_step("),
             "the stall bound must be the distinct-frame step"
@@ -379,18 +571,18 @@ pub(crate) mod tests {
         let usb = code("kernel/src/usb.rs");
         // The diagnostic's message is a string literal (blanked by the
         // projection); the refusal branch and the print are code.
-        let refusal = block_after(&usb, "if !accepted {", "usb.rs pointer drop");
+        let refusal = live_block_after(&usb, "if !accepted {", "usb.rs pointer drop");
         assert!(
             refusal.contains("serial_println!"),
             "a refused USB pointer report must print one diagnostic"
         );
         let mouse = code("kernel/src/mouse.rs");
-        let dropped = block_after(&mouse, "pub fn dropped_packets(", "mouse.rs");
+        let dropped = live_block_after(&mouse, "pub fn dropped_packets(", "mouse.rs");
         assert!(
             !dropped.contains("AVAILABLE"),
             "dropped_packets must report the USB source too, not be PS/2-gated"
         );
-        let inject = block_after(&mouse, "pub(crate) fn inject_event(", "mouse.rs");
+        let inject = live_block_after(&mouse, "pub(crate) fn inject_event(", "mouse.rs");
         assert!(
             inject.contains("state.queue.push(event)") && !inject.contains("let _ ="),
             "inject_event must return the push result to its caller"
@@ -421,8 +613,8 @@ pub(crate) mod tests {
     #[test]
     fn ring3_app_loop_parks_each_iteration() {
         let app = code("user/tabshell/src/app.rs");
-        let run = block_after(&app, "pub fn run(child:", "app.rs run");
-        let loop_body = block_after(run, "loop {", "app.rs poll loop");
+        let run = live_block_after(&app, "pub fn run(child:", "app.rs run");
+        let loop_body = live_block_after(&run, "loop {", "app.rs poll loop");
         assert!(
             loop_body.contains("sys::ipc_recv("),
             "the app loop must still drain its inbox"
@@ -440,8 +632,8 @@ pub(crate) mod tests {
     #[test]
     fn shell_waits_on_the_event_service_then_yields() {
         let shell = code("user/tabshell/src/shell.rs");
-        let run = block_after(&shell, "pub fn run() -> !", "shell.rs run");
-        let wait = index_of(run, "sys::gfx_wait_event(", "shell.rs run loop");
+        let run = live_block_after(&shell, "pub fn run() -> !", "shell.rs run");
+        let wait = index_of(&run, "sys::gfx_wait_event(", "shell.rs run loop");
         let after = &run[wait + "sys::gfx_wait_event(".len()..];
         let close = after.find(')').expect("the event wait call must close");
         let arguments = &after[..close];
@@ -472,9 +664,9 @@ pub(crate) mod tests {
         let main = code("kernel/src/main.rs");
         // The mode diagnostic is a string literal (blanked by the
         // projection); the branch itself is code.
-        let branch = block_after(&main, "if tabshell {", "main.rs tab-shell branch");
-        let mouse = index_of(branch, "mouse::init()", "tabshell branch");
-        let boot = index_of(branch, "crate::userland::boot_proof()", "tabshell branch");
+        let branch = live_block_after(&main, "if tabshell {", "main.rs tab-shell branch");
+        let mouse = index_of(&branch, "mouse::init()", "tabshell branch");
+        let boot = index_of(&branch, "crate::userland::boot_proof()", "tabshell branch");
         assert!(mouse < boot, "the pointer must be up before ring 3 starts");
 
         let pump = code("kernel/src/userland/gfx_event.rs");
@@ -496,7 +688,7 @@ pub(crate) mod tests {
     #[test]
     fn the_usb_pointer_degrades_instead_of_halting() {
         let usb = code("kernel/src/usb.rs");
-        let body = block_after(&usb, "pub fn poll_pointer(", "usb.rs");
+        let body = live_block_after(&usb, "pub fn poll_pointer(", "usb.rs");
         assert!(
             !body.contains("halt()") && !body.contains("fatal("),
             "a pointer runtime failure must latch the pipe dead, never halt"
@@ -516,7 +708,7 @@ pub(crate) mod tests {
     #[test]
     fn pointer_move_is_motion_only() {
         let compositor = code("kernel/src/gfx/compositor.rs");
-        let body = block_after(&compositor, "pub fn pointer_move(", "compositor.rs");
+        let body = live_block_after(&compositor, "pub fn pointer_move(", "compositor.rs");
         for forbidden in ["raise_and_focus", "focused", "dragging", "self.order"] {
             assert!(
                 !body.contains(forbidden),
@@ -543,7 +735,7 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod appletouch_pins {
-    use super::tests::{block_after, code, index_of, projection};
+    use super::tests::{code, index_of, live_block_after, projection};
 
     /// §8 F1: the control-WRITE primitive is a complete data-stage transfer —
     /// SETUP, an OUT data stage starting at DATA1 and alternating, a status IN
@@ -552,7 +744,7 @@ mod appletouch_pins {
     #[test]
     fn control_write_is_the_complete_bounded_data_stage_primitive() {
         let usb = code("kernel/src/usb.rs");
-        let body = block_after(&usb, "fn control_write(", "usb.rs");
+        let body = live_block_after(&usb, "fn control_write(", "usb.rs");
         assert!(
             body.contains("PID_OUT"),
             "the data stage must be an OUT chain (control_out alone has no data stage)"
@@ -588,7 +780,7 @@ mod appletouch_pins {
             }
         "#;
         let projected = projection(spoof);
-        let spoofed = block_after(&projected, "fn control_write(", "spoof");
+        let spoofed = live_block_after(&projected, "fn control_write(", "spoof");
         for needle in [
             "PID_OUT",
             "PID_IN",
@@ -612,7 +804,7 @@ mod appletouch_pins {
     #[test]
     fn the_init_is_the_captured_get_set_0x0300_sequence() {
         let usb = code("kernel/src/usb.rs");
-        let body = block_after(&usb, "fn geyser_init(", "usb.rs");
+        let body = live_block_after(&usb, "fn geyser_init(", "usb.rs");
         assert!(
             body.contains("0xA1") && body.contains("0x01"),
             "GET_REPORT bmRequestType 0xa1 / bRequest 0x01"
@@ -633,8 +825,8 @@ mod appletouch_pins {
             body.contains("got != 8"),
             "a short mode read is a failure, not a zero-extended write"
         );
-        let read = index_of(body, "self.control_in(", "geyser_init");
-        let write = index_of(body, "self.control_write(", "geyser_init");
+        let read = index_of(&body, "self.control_in(", "geyser_init");
+        let write = index_of(&body, "self.control_write(", "geyser_init");
         assert!(read < write, "the read must precede the write-back");
     }
 
@@ -645,7 +837,7 @@ mod appletouch_pins {
     #[test]
     fn every_role_validates_its_own_report_length() {
         let usb = code("kernel/src/usb.rs");
-        let body = block_after(&usb, "fn finish_interrupt(", "usb.rs");
+        let body = live_block_after(&usb, "fn finish_interrupt(", "usb.rs");
         assert!(body.contains("Role::Keyboard") && body.contains("usbwire::BOOT_REPORT_LEN"));
         assert!(body.contains("usbwire::BOOT_MOUSE_REPORT_LEN"));
         assert!(
@@ -653,7 +845,7 @@ mod appletouch_pins {
             "the trackpad's expected length is the geyser report, not a boot report"
         );
         let mismatch = index_of(
-            body,
+            &body,
             "if got != usbwire::geyser::DATALEN",
             "finish_interrupt",
         );
@@ -676,9 +868,9 @@ mod appletouch_pins {
     #[test]
     fn the_keyboard_route_is_isolated_from_the_trackpad_decoder() {
         let usb = code("kernel/src/usb.rs");
-        let pump = block_after(&usb, "fn pump(", "usb.rs");
-        let keyboard = index_of(pump, "Report::Keyboard(raw) =>", "pump");
-        let trackpad = index_of(pump, "Report::Trackpad(raw) =>", "pump");
+        let pump = live_block_after(&usb, "fn pump(", "usb.rs");
+        let keyboard = index_of(&pump, "Report::Keyboard(raw) =>", "pump");
+        let trackpad = index_of(&pump, "Report::Trackpad(raw) =>", "pump");
         assert!(
             keyboard < trackpad,
             "the keyboard arm must be the first dispatch arm"
@@ -718,12 +910,12 @@ mod appletouch_pins {
             "the claim must pass the pinned interface number"
         );
 
-        let claim = block_after(&usb, "fn claim_trackpad(", "usb.rs");
+        let claim = live_block_after(&usb, "fn claim_trackpad(", "usb.rs");
         // The init's *result* must decide: a `match pipe.geyser_init()` whose
         // success arm returns the pipe and whose failure arm returns `None`.
         // A present-but-ignored call (`if false { pipe.geyser_init(); }`) must
         // not satisfy the pin, so the shape is asserted, not just the token.
-        let init = index_of(claim, "match pipe.geyser_init() {", "claim_trackpad");
+        let init = index_of(&claim, "match pipe.geyser_init() {", "claim_trackpad");
         assert!(
             !claim.contains("poll_interrupt") && !claim.contains("arm_interrupt"),
             "the init must run before any interrupt TD exists on the trackpad pipe"
@@ -741,7 +933,7 @@ mod appletouch_pins {
         // The marker's name is a string literal, which the projection blanks by
         // design; the success arm must print, and the raw-source check below
         // proves no lane expects it.
-        let failed = index_of(claim, "Err(why) =>", "claim_trackpad");
+        let failed = index_of(&claim, "Err(why) =>", "claim_trackpad");
         assert!(
             claim[init..failed].contains("serial_println!"),
             "a claimed trackpad prints its own additive marker line"
@@ -803,12 +995,12 @@ mod appletouch_pins {
             1,
             "exactly one init call site: the composite claim"
         );
-        let bring_up = block_after(&usb, "fn bring_up(", "usb.rs");
+        let bring_up = live_block_after(&usb, "fn bring_up(", "usb.rs");
         assert!(
             bring_up.contains("claim_trackpad("),
             "the claim (and its init) runs inside bring_up"
         );
-        let pump = block_after(&usb, "fn pump(", "usb.rs");
+        let pump = live_block_after(&usb, "fn pump(", "usb.rs");
         assert!(
             !pump.contains("control_write") && !pump.contains("geyser_init"),
             "the runtime poll must never issue a control write or re-init"
@@ -875,7 +1067,7 @@ mod appletouch_pins {
             !lib.contains("self.protocol == 0 && self.number == number"),
             "a protocol-0 interface is not the trackpad (the D-51 failure mode)"
         );
-        let finish = block_after(&lib, "fn finish_geyser(", "usbwire");
+        let finish = live_block_after(&lib, "fn finish_geyser(", "usbwire");
         assert!(
             finish.contains("crate::geyser::DATALEN as u16"),
             "wMaxPacketSize must equal the geyser report length exactly"
