@@ -26,6 +26,7 @@ pub mod load;
 pub mod log;
 pub mod module;
 pub mod net;
+pub mod pipe;
 pub mod process;
 pub mod sched;
 pub mod socket;

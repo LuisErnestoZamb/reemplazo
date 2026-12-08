@@ -83,6 +83,8 @@ pub const WNOHANG: u64 = 1;
 /// the U1 loader captures — spawning again with the same image is what makes
 /// parent and child share one code base while keeping separate PCBs/CR3s.
 pub const GIT_IMAGE: &[u8] = b"/GIT.ELF";
+/// UAL-9 multi-ELF init: the init ELF module name (captured as `init`).
+pub const INIT_IMAGE: &[u8] = b"/INIT.ELF";
 
 /// Bottom-of-stack address where the child's argv block is written. The
 /// loader maps 16 KiB of zeroed RW pages at `USER_END - USER_STACK_SIZE`, so
@@ -211,6 +213,7 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     // dropping the session ends its exclusive `Stack` borrow before aborts.
     super::net::release_pid(pid);
     super::fs::release_pid(pid);
+    super::pipe::release_pid(pid);
     super::ipc::release_pid(pid);
     super::console::release_pid(pid);
     super::socket::release_pid(pid);
@@ -282,18 +285,23 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
     if let Err(e) = vfs::validate_path(path) {
         return e;
     }
-    // Only the registered executable is spawnable. An unknown path is a
-    // lookup failure, not a silent fallback to whatever module was staged.
-    if path.len() != GIT_IMAGE.len() || !path.iter().zip(GIT_IMAGE.iter()).all(|(a, b)| a == b) {
+    // Only registered executable module names are spawnable (UAL-9
+    // multi-ELF init substrate: hello + init). An unknown path is a lookup
+    // failure, not a silent fallback to whatever module was staged.
+    let raw = if path == GIT_IMAGE {
+        super::module::hello_bytes()
+    } else if path == INIT_IMAGE {
+        super::module::init_bytes()
+    } else {
         return EINVAL;
-    }
+    };
+    let raw = match raw {
+        Some(bytes) => bytes,
+        None => return EINVAL, // this boot carries no such executable module
+    };
     let argv = match userptr::validated_slice(argv_ptr, argv_len as usize) {
         Ok(b) => b,
         Err(e) => return e,
-    };
-    let raw = match super::module::hello_bytes() {
-        Some(bytes) => bytes,
-        None => return EINVAL, // this boot carries no user executable
     };
     // The loaded process lives in `load`'s static scratch, not on this
     // per-PID stack (the pre-scratch `NR_SPAWN` chain was the kernel's
@@ -584,6 +592,11 @@ pub fn dispatch_spawn(nr: u64, args: [u64; 6]) -> Option<i64> {
         NR_KILL => sys_kill(args[0] as u32),
         NR_PROC_ARGS => sys_proc_args(args[0], args[1]),
         NR_WAIT_ANY => sys_wait_any(args[0], args[1], args[2]),
+        // D-15: `pipe_create` (60) belongs to the S3 process/stdio family that
+        // this arm already owns (50/59/61). This is the registration point the
+        // `syscall.rs` chain leaves free while that file is under concurrent
+        // edit; the pipe-fd operations themselves route through `fs`.
+        super::pipe::NR_PIPE_CREATE => super::pipe::sys_pipe_create(args[0], args[1]),
         _ => return super::ipc::dispatch_ipc(nr, args),
     };
     Some(ret)

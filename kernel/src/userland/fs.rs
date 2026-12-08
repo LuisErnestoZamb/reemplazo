@@ -358,6 +358,14 @@ fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
 /// Dispatch one hito-4 syscall number. `None` means "not mine", so the
 /// caller can keep its existing `ENOSYS` fallthrough unchanged.
 pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
+    // Pipe descriptors share `close`/`read`/`write` (11..=13) with volume
+    // descriptors but live in `pipe`'s own table; it claims only its own
+    // tagged fds and leaves every other fd to the loop below. Routing it here
+    // keeps the chain order (`fs` first among the fd owners) without editing
+    // the shared `syscall.rs` chain while that file is under concurrent edit.
+    if let Some(ret) = super::pipe::dispatch_fd(nr, args) {
+        return Some(ret);
+    }
     let ret = match nr {
         NR_OPEN => sys_open(args[0], args[1], args[2]),
         NR_CLOSE => sys_close(args[0]),
