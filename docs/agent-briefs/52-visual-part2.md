@@ -364,6 +364,8 @@ machine-checkable test, lanes once at the boundary (§3).
 
 ## §6 Decisions for the operator (only what blocks)
 
+**RATIFIED: font-source = fontkit → userland (D-56 pattern)** — landed in userland `5947a6c`.
+
 1. **The pointer-record amendment (§2 I2(iii)).** Ratify the absolute-position
    record for gfx events 40/41 (new kind 3 or repurposed bytes — **no new syscall
    number**, mirrored in `docs/syscall-abi.md` + `userlib` + tests in one commit),
