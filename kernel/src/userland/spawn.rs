@@ -504,6 +504,56 @@ fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) ->
         return e;
     }
 
+    // Boot-module names are also accepted so spawn_path is a superset of spawn.
+    let raw_module = if path == GIT_IMAGE {
+        super::module::hello_bytes()
+    } else if path == INIT_IMAGE {
+        super::module::init_bytes()
+    } else {
+        None
+    };
+    if let Some(raw) = raw_module {
+        let argv = match userptr::validated_slice(argv_ptr, argv_len as usize) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        if super::load::load(raw).is_err() {
+            return EINVAL;
+        }
+        let parent = current_pid();
+        let outcome = super::load::with_loaded(|proc| {
+            if write_argv(&proc.space, argv, parent).is_err() {
+                return Spawned::Fault;
+            }
+            let cr3 = proc.space.root.start_phys();
+            let entry = proc.entry;
+            let stack = proc.user_stack_top;
+            match sched::spawn_with_stack(entry, cr3, stack) {
+                Some(pid) => Spawned::Pid(pid),
+                None => Spawned::NoPcb,
+            }
+        });
+        return match outcome {
+            Some(Spawned::Pid(pid)) => {
+                super::load::release_loaded();
+                commit_child(slot, pid, parent);
+                pid as i64
+            }
+            Some(Spawned::Fault) => {
+                super::load::destroy_loaded();
+                EFAULT
+            }
+            Some(Spawned::NoPcb) => {
+                super::load::destroy_loaded();
+                EPERM
+            }
+            None => {
+                super::load::destroy_loaded();
+                EINVAL
+            }
+        };
+    }
+
     // Look up the file in the virtual filesystem
     let file_slot = match super::vfs::lookup(path) {
         Ok(s) => s,

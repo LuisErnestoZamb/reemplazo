@@ -1143,6 +1143,58 @@ fn drive(
             bounded(session, STEP_TIMEOUT),
         )?;
 
+        // Post-crash re-open (issue #12 / lane gap): prove the crashed role's
+        // PCB/surface/IPC slot was reclaimed by reopening it.
+        hmp.key("esc")
+            .map_err(|error| format!("send Esc (post-crash reopen): {error}"))?;
+        observer.wait(model::MARK_FOCUS_HOME, bounded(session, STEP_TIMEOUT))?;
+        hmp.key("down")
+            .map_err(|error| format!("send Down (post-crash reopen): {error}"))?;
+        hmp.key("ret")
+            .map_err(|error| format!("send Enter (post-crash reopen): {error}"))?;
+        observer.wait(
+            &format!("{} crash", model::MARK_OPEN),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            CRASH_SCENE,
+            "crash-reopened-after-crash",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        hmp.key("delete")
+            .map_err(|error| format!("send Delete (post-crash reopen): {error}"))?;
+        observer.wait(model::MARK_CLOSE, bounded(session, STEP_TIMEOUT))?;
+        observer.wait(model::MARK_FOCUS_HOME, bounded(session, STEP_TIMEOUT))?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            HOME_SCENE,
+            "home-after-post-crash-reopen",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        // Restore state: focus the surviving demo tab.
+        hmp.key("right")
+            .map_err(|error| format!("send Right (restore demo): {error}"))?;
+        observer.wait(
+            &format!("{} app", model::MARK_TAB_ACTIVE),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            APP_SCENE,
+            "app-restored-after-reopen",
+            bounded(session, STEP_TIMEOUT),
+        )?;
+
         // F1.5 increment 4: the pointer scene. Capture the cursor at its
         // initial centre, send one HMP relative move, and require the cursor
         // at centre + delta with **every** changed pixel inside the old∪new
@@ -1307,6 +1359,14 @@ fn drive(
             bounded(session, STEP_TIMEOUT),
         )?;
 
+        // Post-marker negative drain (issue #12 lane gap): after the final
+        // marker the guest must not report FATAL/PANIC or reboot.
+        observer.expect_no_reboot(Duration::from_millis(500))?;
+        observer.pump();
+        if observer.fatal {
+            return Err("guest reported FATAL/PANIC after final marker".into());
+        }
+
         // Packet 46 increment 5: the screenshot over the real port. The
         // Home scene is on screen, the authenticated exec arms :2226, and
         // the PPM is asserted from the socket read.
@@ -1465,10 +1525,12 @@ mod tests {
     #[test]
     fn scene_probes_are_the_shared_geometry() {
         assert_eq!(model::PROBE_BAR_BG, (700, 440));
-        assert_eq!(model::PROBE_CONTENT, (512, 600));
+        assert_eq!(model::PROBE_CONTENT, (512, 684));
         assert_eq!(model::BAR_BG, 0x1B_24_30);
         assert_eq!(model::APP_BG, 0x20_40_20);
         assert_eq!(model::CRASH_APP_BG, 0x4A_20_20);
+        assert_eq!(model::EDITOR_BG, 0x20_30_4A);
+        assert_eq!(model::AGENT_BG, 0x3A_2A_10);
         // The row probes and the chip probe used by the scenes are the
         // crate's own arithmetic, pinned here so a geometry edit fails loudly.
         assert_eq!(model::list_row_probe(0), (414, 535));
@@ -1492,6 +1554,12 @@ mod tests {
         assert!(APP_AFTER_CRASH_SCENE.contains(&CLOSED_CRASH_CHIP));
         assert!(HOME_SCENE.contains(&CLOSED_CRASH_CHIP));
         assert_eq!(APP_AFTER_CRASH_SCENE.len(), 5);
+        // Lane gap names (issue #12): host-only marker names exist.
+        assert_eq!(model::MARK_OPEN_FAILED, "TABSHELL_OPEN_FAILED");
+        assert_eq!(model::MARK_TAB_WEDGED, "TABSHELL_TAB_WEDGED");
+        // Manifest (F2): 4 compiled-in roles, singleton, spawn_path-ready.
+        assert_eq!(model::MANIFEST.len(), 4);
+        assert!(model::MANIFEST.iter().all(|s| s.singleton));
         // The singleton line the lane waits for is the crate's own format.
         let mut line = model::role_line(model::MARK_SINGLETON, model::Role::App);
         assert_eq!(line.finish(), "TABSHELL_SINGLETON_OK app\n");
