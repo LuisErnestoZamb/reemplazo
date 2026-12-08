@@ -32,9 +32,21 @@ const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
 /// Pre-existing formatting drift that H2 may not repair because `user/**` is
 /// outside its file scope. This is formatting-only: `user/git` remains in
 /// [`RING3_GATE_CRATES`] and is compiled by every host check.
-const RING3_FMT_EXCLUSIONS: &[(&str, &str)] = &[(
+///
+/// Drift-scoped (H2b): the exclusion holds ONLY while every listed Rust source
+/// file still matches its recorded upstream git blob hash AND no unlisted
+/// `*.rs` source file has appeared in the crate (excluding `target/`). Any
+/// local drift — a changed hash, a missing file, an extra `.rs` file, or a
+/// hash-object failure — re-enables the fmt gate for that crate, so the
+/// exclusion can never silently mask new formatting debt. The baseline is a
+/// `git hash-object` blob hash (content-only, index-independent).
+const RING3_FMT_EXCLUSIONS: &[(&str, &str, &[(&str, &str)])] = &[(
     "git",
     "pre-existing rustfmt drift; user/** is outside H2's editable scope",
+    &[
+        ("build.rs", "4c46db2ab8012b39419e018f9896eea1a652ae5e"),
+        ("src/main.rs", "e36efa5c3b29724b5b6a632651bc3658d8ca0002"),
+    ],
 )];
 
 fn ring3_elf_path(target_dir: &Path, binary: &str) -> PathBuf {
@@ -97,6 +109,9 @@ fn run_ring3_build(root: &Path, crate_dir: &str, target_dir: &Path) -> bool {
 }
 
 /// Build one ring-3 binary and return the artifact that cargo actually produced.
+/// The post-build verification is fail-loud: the ELF must exist, be non-empty,
+/// and start with `\x7fELF` magic. This closes the H2b hole where a clippy-only
+/// gate (or a build that silently produced no usable link artifact) could pass.
 fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) -> Option<PathBuf> {
     if !run_ring3_build(root, crate_dir, target_dir) {
         return None;
@@ -109,9 +124,34 @@ fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) ->
         );
         return None;
     }
+    let bytes = match std::fs::read(&elf) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "xtask ring-3 crate user/{crate_dir}: cannot read produced ELF {}: {e}",
+                elf.display()
+            );
+            return None;
+        }
+    };
+    if bytes.is_empty() {
+        eprintln!(
+            "xtask ring-3 crate user/{crate_dir}: produced ELF {} is empty",
+            elf.display()
+        );
+        return None;
+    }
+    if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
+        eprintln!(
+            "xtask ring-3 crate user/{crate_dir}: produced ELF {} is not an ELF (bad magic)",
+            elf.display()
+        );
+        return None;
+    }
     println!(
-        "xtask ring-3 crate user/{crate_dir}: built {}",
-        elf.display()
+        "xtask ring-3 crate user/{crate_dir}: built {} ({} B, ELF magic ok)",
+        elf.display(),
+        bytes.len()
     );
     Some(elf)
 }
@@ -138,17 +178,135 @@ fn build_ring3_gate_crate(
     }
 }
 
+/// Collect `*.rs` file paths under `dir`, recursively, skipping any directory
+/// named `target` (build artifacts). Returned paths are sorted and relative to
+/// `dir` using `/` separators so they compare stably against the baseline.
+fn collect_rs_sources(dir: &Path) -> Result<Vec<String>, String> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| format!("cannot read dir {}: {e}", dir.display()))?;
+        let mut entries: Vec<_> = entries
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("cannot read dir entry in {}: {e}", dir.display()))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if path.is_dir() {
+                if name == "target" {
+                    continue;
+                }
+                walk(base, &path, out)?;
+            } else if path.is_file() && name.ends_with(".rs") {
+                let rel = path
+                    .strip_prefix(base)
+                    .map_err(|e| format!("cannot strip prefix {}: {e}", path.display()))?;
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+/// Returns `true` only when the crate's Rust sources match the recorded drift
+/// baseline exactly. Any mismatch/extra/missing source or tooling failure
+/// returns `false` so the caller re-enables the fmt gate (fail-closed for the
+/// exclusion, which means the gate runs).
+fn ring3_fmt_exclusion_holds(root: &Path, crate_dir: &str, baseline: &[(&str, &str)]) -> bool {
+    let Some(uroot) = userland_src(root) else {
+        return false;
+    };
+    let crate_root = uroot.join("user").join(crate_dir);
+
+    // 1) Every baselined file must exist and hash to the recorded blob.
+    for &(rel, expected) in baseline {
+        let path = crate_root.join(rel);
+        let out = match Command::new("git")
+            .args(["hash-object", "--"])
+            .arg(&path)
+            .current_dir(root)
+            .output()
+        {
+            Ok(out) if out.status.success() => out,
+            Ok(out) => {
+                eprintln!(
+                    "xtask check: ring-3 crate user/{crate_dir}: fmt exclusion baseline: \
+                     `git hash-object {}` failed with {}: {}",
+                    path.display(),
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                return false;
+            }
+            Err(error) => {
+                eprintln!(
+                    "xtask check: ring-3 crate user/{crate_dir}: fmt exclusion baseline: \
+                     cannot run git hash-object: {error}"
+                );
+                return false;
+            }
+        };
+        let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if actual != expected {
+            eprintln!(
+                "xtask check: ring-3 crate user/{crate_dir}: fmt exclusion baseline drift \
+                 in {rel} (expected {expected}, got {actual}); re-enabling fmt gate"
+            );
+            return false;
+        }
+    }
+
+    // 2) No unlisted *.rs source may exist (a new file is drift).
+    let current = match collect_rs_sources(&crate_root) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "xtask check: ring-3 crate user/{crate_dir}: fmt exclusion baseline: {e}; \
+                 re-enabling fmt gate"
+            );
+            return false;
+        }
+    };
+    let mut expected_files: Vec<&str> = baseline.iter().map(|(rel, _)| *rel).collect();
+    expected_files.sort();
+    if current != expected_files {
+        eprintln!(
+            "xtask check: ring-3 crate user/{crate_dir}: fmt exclusion baseline drift \
+             in source file set (expected {:?}, got {:?}); re-enabling fmt gate",
+            expected_files, current
+        );
+        return false;
+    }
+    true
+}
+
 fn check_ring3_format(root: &Path) -> bool {
     let Some(uroot) = userland_src(root) else {
         return false;
     };
     for &(crate_dir, _) in RING3_GATE_CRATES {
-        if let Some((_, reason)) = RING3_FMT_EXCLUSIONS
+        if let Some((_, reason, baseline)) = RING3_FMT_EXCLUSIONS
             .iter()
-            .find(|(excluded, _)| *excluded == crate_dir)
+            .find(|(excluded, _, _)| *excluded == crate_dir)
         {
-            println!("xtask check: ring-3 crate user/{crate_dir}: fmt excluded: {reason}");
-            continue;
+            if ring3_fmt_exclusion_holds(root, crate_dir, baseline) {
+                println!(
+                    "xtask check: ring-3 crate user/{crate_dir}: fmt excluded \
+                     (baseline matches): {reason}"
+                );
+                continue;
+            }
+            println!(
+                "xtask check: ring-3 crate user/{crate_dir}: fmt exclusion no longer applies \
+                 (local drift vs recorded baseline); running fmt gate"
+            );
+            // fall through to the real fmt check
         }
         let directory = uroot.join("user").join(crate_dir);
         match Command::new("cargo")
@@ -185,6 +343,16 @@ fn check_ring3_builds(root: &Path) -> bool {
             eprintln!("xtask check: ring-3 crate user/{crate_dir}: build failed");
             return false;
         }
+    }
+    // H2b: `user/hello` is clippied in the host gate but clippy emits no ELF,
+    // so a broken link would pass `check`. Build it here (same manifest
+    // resolution as other ring-3 crates) and require a verified ELF. The target
+    // dir matches `build_user()` (root target dir) so the artifact lands at the
+    // expected path the gate asserts on.
+    let hello_target = root.join("target");
+    if build_ring3(root, "hello", "user-hello", &hello_target).is_none() {
+        eprintln!("xtask check: ring-3 crate user/hello: build/link verification failed");
+        return false;
     }
     true
 }
