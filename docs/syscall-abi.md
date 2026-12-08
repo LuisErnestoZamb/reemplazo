@@ -7,8 +7,8 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 53 ratified numbers spanning `0..=72`; the unassigned
-ranges (`46..=60`, reserved by D-15, and `62..=66`) are reserved.
+whole live surface is the 58 ratified numbers spanning `0..=72`; the unassigned
+numbers (`48..=49`, `52..=58`, `60`, reserved by D-15, and `62..=66`) are reserved.
 
 ## 0. ABI version (D-56)
 
@@ -68,16 +68,16 @@ handle, a pid) — it is not normalized to `0`.
 
 ## 3. Dispatch chain
 
-`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles ten numbers inline and
+`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles eleven numbers inline and
 lets everything else fall through a fixed chain of per-subsystem dispatchers:
 
 ```text
 inline:      0 write · 1 exit · 2 yield · 3 time · 31 mmap · 32 munmap
              · 42 clock_monotonic · 43 clock_realtime · 44 clock_sleep
-             · 45 random_bytes
+             · 45 random_bytes · 51 mem_map_aligned
 chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
-          → fs::dispatch_fs            (10 … 15)
-          → spawn::dispatch_spawn      (22, 23, 24, 61 — and 25 … 27 delegated to ipc)
+          → fs::dispatch_fs            (10 … 15, 46, 47)
+          → spawn::dispatch_spawn      (22, 23, 24, 50, 59, 61 — and 25 … 27 delegated to ipc)
           → net::dispatch_net          (16 … 21)
           → log::dispatch_log          (28, 29)
           → gfx_surface::dispatch_gfx_surface (33 … 36)
@@ -93,8 +93,9 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 53 ratified numbers; the unassigned ranges (`46..=60`,
-reserved by D-15, and `62..=66`) are reserved and have no handler. "Failure"
+The table lists the 58 ratified numbers; the unassigned numbers (`48..=49`,
+`52..=58`, `60`, reserved by D-15, and `62..=66`) are reserved and have no
+handler. "Failure"
 lists the errno values the handler can actually return.
 
 | # | Name | Args (SysV order) | Success | Failure |
@@ -145,6 +146,11 @@ lists the errno values the handler can actually return.
 | 43 | `clock_realtime` | — | Unix epoch nanoseconds (whole-second precision) | `-1` `EINVAL` |
 | 44 | `clock_sleep` | `deadline_ns: i64` | `0` | `-1` `EINVAL` |
 | 45 | `random_bytes` | `buf: *mut u8, len: u64` | bytes written (`len`) | `-1` `EINVAL`, `-2` `EFAULT` |
+| 46 | `fs_seek` | `fd: u64, offset: i64, whence: u64` | new offset | `-1` `EINVAL` |
+| 47 | `fs_truncate` | `fd: u64, len: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
+| 50 | `proc_args` | `out: *mut u8, out_len: u64` | serialized record length | `-1` `EINVAL`, `-2` `EFAULT` |
+| 51 | `mem_map_aligned` | `len: u64, align: u64, flags: u64` | aligned mapping address | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
+| 59 | `wait_any` | `out_pid: *mut u8, out_len: u64, opts: u64` | reaped child's exit code, or `0` with `WNOHANG` and no exited child | `-1` `EINVAL`, `-2` `EFAULT`, `-16` `EBUSY` |
 | 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 68 | `sock_listen` | `handle: i64, backlog: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
@@ -311,6 +317,30 @@ the table above records.
   64 KiB request cap. `len == 0` returns `0` without touching the pointer. The
   Merom has no RDRAND/RDSEED, so the jitter pool is best-effort entropy, not a
   quantified hardware-entropy claim (`kernel/src/entropy.rs`).
+- **46 `fs_seek`** accepts `whence` 0/1/2 (`SEEK_SET`/`SEEK_CUR`/`SEEK_END`) and
+  checked signed addition. The resulting offset must be in `0..=4096`; an
+  invalid fd/whence, overflow, negative result, or larger result is `EINVAL`.
+- **47 `fs_truncate`** requires a writable regular-file descriptor and a length
+  at most 4096. Growth is zero-filled and a shrink zeroes the discarded tail;
+  the fd offset is unchanged. A read-only fd or non-file slot is `EPERM`.
+- **50 `proc_args`** emits one bounded (≤256-byte) record: bytes 0–3 `ARGV`,
+  byte 4 version 1, byte 5 `argc`, byte 6 `envc` (currently zero), byte 7
+  reserved zero, then one little-endian `u16` payload offset per argument and
+  the NUL-terminated argv payload. `out_len == 0`, values over 64 KiB, a short
+  output buffer, malformed argv, or more than four arguments are `EINVAL`; no
+  partial record is returned. The whole declared output range is validated.
+- **51 `mem_map_aligned`** accepts a nonzero length, a nonzero power-of-two
+  alignment, and `flags == 0` (the only currently defined value). Alignments up
+  to 4096 use `mmap` directly. Larger alignments use a bounded padded backing
+  mapping and record its exact base/length per pid; `munmap` (32) with the
+  returned aligned address and the original `len` releases that whole backing
+  mapping, never a partial extent. Unknown flags/alignment and arithmetic
+  overflow are `EINVAL`; mapping/table exhaustion is `ENOMEM`.
+- **59 `wait_any`** requires at least four output bytes and validates exactly
+  those four. It reaps the first exited child found in the bounded child table,
+  writes that child's pid as a little-endian `u32`, and returns its exit code.
+  With no reapable child, `WNOHANG` returns `0` without writing the pid;
+  otherwise it returns `EBUSY`. A successful reap consumes the status once.
 
 - **67–72 socket syscalls** (`sock_bind`, `sock_listen`, `sock_accept`,
   `sock_send2`, `sock_recv2`, `sock_close2`) implement the server-mode TCP
@@ -352,7 +382,7 @@ the table above records.
 | `-11` | `EAGAIN` | `kernel/src/userland/net.rs` | no data / no answer yet; poll again |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
-| `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | the named child is still alive (`waitpid`) |
+| `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
 
 `mmpolicy` maps its own three-value error set onto the same numbers
@@ -361,7 +391,7 @@ the table above records.
 second table.
 
 **`-16` is not `EAGAIN`.** `-16` is Linux's `EBUSY`, and this ABI uses it for one
-thing only: "the child you asked about is still running". The unified `EAGAIN` is
+thing only: "the requested child status is not reapable yet". The unified `EAGAIN` is
 `-11`, owned by `kernel/src/userland/net.rs` for "no data ready yet". The two
 markers mean different things, so they carry different numbers. The `-16` value is
 **frozen**: changing it would silently change the meaning of every live `waitpid`
@@ -427,7 +457,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `gfx_window_present`, `gfx_window_destroy`, `gfx_event_read`,
 `gfx_event_read_raw`, `gfx_wait_event`, `gfx_wait_event_raw`,
 `clock_monotonic_ns`, `clock_realtime_ns`, `clock_sleep_until`, `random_bytes`,
-`spawn`, `waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Four decoding helpers sit beside them and
+`fs_seek`, `fs_truncate`, `proc_args`, `mem_map_aligned`, `wait_any`, `spawn`,
+`waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Four decoding helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
 handle for a pid — the kernel encodes only the low PID **slot**, so the
@@ -448,7 +479,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 53 numbers spanning `0..=72` (`46..=60` reserved, `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 58 numbers spanning `0..=72` (`48..=49`, `52..=58`, `60` reserved, `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -11, -12, -13, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
@@ -473,7 +504,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=45`, `61`, `67..=72` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=47`, `50..=51`, `59`, `61`, `67..=72` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

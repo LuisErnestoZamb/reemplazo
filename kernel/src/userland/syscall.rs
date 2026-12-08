@@ -59,6 +59,8 @@ pub const NR_CLOCK_REALTIME: u64 = 43;
 pub const NR_CLOCK_SLEEP: u64 = 44;
 /// `random_bytes(buf: *mut u8, len: u64) -> i64` (seeded kernel CSPRNG)
 pub const NR_RANDOM_BYTES: u64 = 45;
+/// `mem_map_aligned(len: u64, align: u64, flags: u64) -> address`
+pub const NR_MEM_MAP_ALIGNED: u64 = 51;
 
 // --- Socket syscalls (ABI 67–72, renumbered per D-15 + D-40) --------------
 /// `sock_bind(handle, ip_ptr, ip_len, port) -> 0` (67).
@@ -135,11 +137,15 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
         NR_YIELD => (0, sys_yield(ptr)),
         NR_TIME => (sys_time(), ptr),
         NR_MMAP => (mm::sys_mmap(frame.rdi), ptr),
-        NR_MUNMAP => (mm::sys_munmap(frame.rdi, frame.rsi), ptr),
+        NR_MUNMAP => (d5b::sys_munmap(frame.rdi, frame.rsi), ptr),
         NR_CLOCK_MONOTONIC => (crate::clock::now_ns(), ptr),
         NR_CLOCK_REALTIME => (sys_clock_realtime(), ptr),
         NR_CLOCK_SLEEP => (sys_clock_sleep(frame.rdi as i64), ptr),
         NR_RANDOM_BYTES => (d5b::sys_random_bytes(frame.rdi, frame.rsi), ptr),
+        NR_MEM_MAP_ALIGNED => (
+            d5b::sys_mem_map_aligned(frame.rdi, frame.rsi, frame.rdx),
+            ptr,
+        ),
         n => (
             crate::userland::console::dispatch_extra(
                 n,
