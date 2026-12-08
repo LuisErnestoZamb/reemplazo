@@ -69,7 +69,7 @@ pub enum ThreadState {
     Running = 2,
     FutexParked = 3,
     JoinParked = 4,
-    Exited = 5,
+    Terminated = 5,
 }
 
 /// One schedulable ring-3 context. `kernel_stack_base == 0` denotes the
@@ -569,7 +569,7 @@ fn sys_join(tid: u32, code_out: u64, frame: *mut Frame) -> (i64, *mut Frame) {
         let Some(target) = find(table_mut(), process.pid, tid) else {
             return (EINVAL, frame);
         };
-        if table_mut().0[target].state == ThreadState::Exited {
+        if table_mut().0[target].state == ThreadState::Terminated {
             let code = table_mut().0[target].exit_code;
             let result = write_join_result(code_out, code);
             if result == 0 {
@@ -758,7 +758,7 @@ pub(crate) fn exit_current(frame: *mut Frame, code: i64) -> ExitOutcome {
             return ExitOutcome::Process;
         };
         table_mut().0[current].exit_code = code;
-        table_mut().0[current].state = ThreadState::Exited;
+        table_mut().0[current].state = ThreadState::Terminated;
         table_mut().0[current].deadline_ns = -1;
 
         // Complete every join continuation while the shared CR3 is live. The
@@ -817,7 +817,7 @@ pub(crate) fn exit_current(frame: *mut Frame, code: i64) -> ExitOutcome {
                 }
             }
         }
-        match switch_to_ready(process, frame, ThreadState::Exited) {
+        match switch_to_ready(process, frame, ThreadState::Terminated) {
             Some(next) => ExitOutcome::Resume(next),
             None => ExitOutcome::Process,
         }
