@@ -244,7 +244,7 @@ pub fn boot_proof() -> Result<RunStats, WmError> {
     fb::disable_mirror();
     let info = fb::framebuffer().ok_or(WmError::NoFramebuffer)?.info();
     install_compositor()?;
-    with_compositor(|compositor| {
+    let result = with_compositor(|compositor| {
         prove_user_window(compositor)?;
         compositor.seed_proof_windows()?;
         compositor.render();
@@ -267,8 +267,10 @@ pub fn boot_proof() -> Result<RunStats, WmError> {
         serial_println!("wm: full-frame readback matched");
         serial_println!("WM_OK");
         run_event_loop(compositor)
-    })
-    .ok_or(WmError::BackBufferUnavailable)?
+    });
+    // The WM has surrendered the panel: every flushing path reaches here.
+    fb::clear_below_console_band(0x000000);
+    result.ok_or(WmError::BackBufferUnavailable)?
 }
 
 fn run_event_loop(compositor: &mut Compositor) -> Result<RunStats, WmError> {

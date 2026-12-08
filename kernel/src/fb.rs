@@ -381,6 +381,38 @@ pub fn clear_band(rgb: u32) {
     }
 }
 
+/// The WM-exit handoff: clear every row the mirrored console does not own,
+/// leaving the band to the console's next repaint. Band from
+/// `mmpolicy::console_band_rows` + `vga::dims()` — NOT the mirror-gated helper
+/// (mirror off => `None`, whole-panel mode); any unknown band => skip + one
+/// diagnostic; no framebuffer => nothing new.
+pub fn clear_below_console_band(rgb: u32) {
+    let Some(f) = fb() else { return };
+    let Some((_, rows)) = crate::vga::dims() else {
+        skip_handoff_clear();
+        return;
+    };
+    if rows == 0 {
+        // `console_band_rows(w, h, 0)` is `Some(0)`; row 0 = the forbidden clear.
+        skip_handoff_clear();
+        return;
+    }
+    let Some(band) = mmpolicy::console_band_rows(f.width, f.height, rows) else {
+        skip_handoff_clear(); // overflowing console geometry: unproven, refuse
+        return;
+    };
+    // `band <= f.height` is mmpolicy's own clamp, so this cannot underflow.
+    fill_rect(0, band, f.width, f.height - band, rgb);
+}
+
+/// One diagnostic per boot, and never a guess. Independent of the F3-3 latch.
+fn skip_handoff_clear() {
+    static SKIPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !SKIPPED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        serial_println!("fb: handoff clear skipped (no console band)");
+    }
+}
+
 /// Mirror one text cell (glyph + attribute) into the framebuffer.
 /// `col`/`row` are console cells (80x25); out-of-range cells are
 /// ignored, exactly like an off-screen write.
