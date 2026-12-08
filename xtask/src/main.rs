@@ -60,6 +60,7 @@ mod git;
 mod git_real;
 mod gpui_font_guard;
 mod hwauto_pins;
+mod install_pins;
 mod lane_common;
 mod lane_install;
 mod lane_smoke;
