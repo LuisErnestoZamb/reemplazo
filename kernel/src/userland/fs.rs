@@ -1,4 +1,5 @@
-//! User filesystem syscalls (hito 4) — numbers 10..=15.
+//! User filesystem syscalls (hito 4) — numbers 10..=15 plus D-15's `fs_seek`
+//! (**46**) and `fs_truncate` (**47**).
 //!
 //! **Additive by design.** This module never edits `syscall.rs`; it only
 //! exposes [`dispatch_fs`] for the integrator's default match arm:
@@ -41,6 +42,16 @@ pub const NR_WRITE: u64 = 13;
 pub const NR_STAT: u64 = 14;
 /// `readdir(fd: u64, out: *mut u8, len: u64) -> i64`
 pub const NR_READDIR: u64 = 15;
+/// `fs_seek(fd: u64, offset: i64, whence: u64) -> new offset` (D-15: 46).
+pub const NR_SEEK: u64 = 46;
+/// `fs_truncate(fd: u64, len: u64) -> 0` (D-15: 47).
+pub const NR_TRUNCATE: u64 = 47;
+
+/// `whence` values, POSIX numbering: from the start, the current offset, the
+/// current end of file.
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+const SEEK_END: u64 = 2;
 
 // Open flags. Unknown bits are refused (fail closed), not ignored.
 pub const O_RDONLY: u64 = 0;
@@ -267,6 +278,51 @@ fn sys_stat(fd: u64, out: u64, len: u64) -> i64 {
     vfs::STAT_LEN as i64
 }
 
+fn sys_seek(fd: u64, offset: i64, whence: u64) -> i64 {
+    let Some(index) = find_fd(fd, current_pid()) else {
+        return EINVAL;
+    };
+    let entry = &FILES[index];
+    let base = match whence {
+        SEEK_SET => 0,
+        SEEK_CUR => entry.off.load(Ordering::Relaxed) as i64,
+        SEEK_END => {
+            let slot = entry.vslot.load(Ordering::Relaxed) as usize;
+            vfs::size(slot) as i64
+        }
+        _ => return EINVAL,
+    };
+    let Some(next) = base.checked_add(offset) else {
+        return EINVAL;
+    };
+    // Fail-closed window: the volume can neither read nor write beyond
+    // `FILE_CAP`, so an offset outside `0..=FILE_CAP` can never be useful and
+    // would only make later arithmetic able to overflow.
+    if next < 0 || next as usize > vfs::FILE_CAP {
+        return EINVAL;
+    }
+    entry.off.store(next as usize, Ordering::Relaxed);
+    next
+}
+
+fn sys_truncate(fd: u64, len: u64) -> i64 {
+    let Some(index) = find_fd(fd, current_pid()) else {
+        return EINVAL;
+    };
+    let entry = &FILES[index];
+    if !writable(entry.flags.load(Ordering::Relaxed)) {
+        return EPERM;
+    }
+    if len > vfs::FILE_CAP as u64 {
+        return EINVAL;
+    }
+    let slot = entry.vslot.load(Ordering::Relaxed) as usize;
+    match vfs::set_len(slot, len as usize) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
     let Some(index) = find_fd(fd, current_pid()) else {
         return EINVAL;
@@ -309,6 +365,8 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
         NR_WRITE => sys_write(args[0], args[1], args[2]),
         NR_STAT => sys_stat(args[0], args[1], args[2]),
         NR_READDIR => sys_readdir(args[0], args[1], args[2]),
+        NR_SEEK => sys_seek(args[0], args[1] as i64, args[2]),
+        NR_TRUNCATE => sys_truncate(args[0], args[1]),
         _ => return None,
     };
     Some(ret)

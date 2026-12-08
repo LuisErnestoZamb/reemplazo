@@ -137,6 +137,18 @@ impl Slot {
     fn truncate(&self) {
         self.len.store(0, Ordering::Relaxed);
     }
+
+    /// Set the length, zeroing the delta in **both** directions: a grow reads
+    /// as zeros, and a shrink clears the tail so a later grow cannot resurrect
+    /// bytes the file no longer owns.
+    fn set_len(&self, len: usize) {
+        let old = self.len.load(Ordering::Relaxed).min(FILE_CAP);
+        let new = len.min(FILE_CAP);
+        for i in old.min(new)..old.max(new) {
+            self.data[i].store(0, Ordering::Relaxed);
+        }
+        self.len.store(new, Ordering::Relaxed);
+    }
 }
 
 static SLOTS: [Slot; MAX_FILES] = [const { Slot::new() }; MAX_FILES];
@@ -319,6 +331,24 @@ pub fn truncate(slot: usize) {
     if slot < SLOTS.len() {
         SLOTS[slot].truncate();
     }
+}
+
+/// Set a file slot's length (`fs_truncate`). `EINVAL` past [`FILE_CAP`],
+/// `EPERM` for anything that is not a regular file. The delta is zeroed in
+/// both directions (see [`Slot::set_len`]), so growth reads as zeros and a
+/// shrink cannot leave a tail for a later grow to expose.
+pub fn set_len(slot: usize, len: usize) -> Result<(), i64> {
+    if slot >= SLOTS.len() {
+        return Err(EINVAL);
+    }
+    if kind(slot) != Some(Kind::File) {
+        return Err(EPERM);
+    }
+    if len > FILE_CAP {
+        return Err(EINVAL);
+    }
+    SLOTS[slot].set_len(len);
+    Ok(())
 }
 
 pub fn size(slot: usize) -> usize {
