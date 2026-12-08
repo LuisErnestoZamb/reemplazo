@@ -16,15 +16,29 @@
 //!
 //! # The fan
 //!
-//! The tachometer lives behind the Apple SMC's port-based protocol (data
-//! 0x300, command/status 0x304), documented by the Linux `applesmc` driver.
+//! The tachometer (read path) and PWM control (write path) live behind the
+//! Apple SMC's port-based protocol (data 0x300, command/status 0x304),
+//! documented by the Linux `applesmc` driver.
+//!
+//! ## Read path
+//!
 //! Only the minimal read-only path is implemented: `F0Ac` (fan 0 actual
 //! speed), a 16-bit big-endian value in 4-RPM units. Every status wait is
 //! bounded (F1.5's lesson): a stuck SMC becomes "absent", never a hung boot or
 //! a wedged IRQ, and one failure latches the SMC off for the rest of the boot.
 //!
-//! Both sources are optional: a machine without either simply renders `--`
-//! in the bar ([`Sample`]).
+//! ## Write path (Issue #10)
+//!
+//! `F0Tg` (fan 0 target PWM) is a 16-bit key where:
+//! - Bits 15:8 = PWM duty cycle (0x00-0xFF, 0-100%)
+//! - Bits 7:0 = 0 (reserved)
+//! Writing a PWM value of 0 stops the fan (or sets it to minimum), while
+//! 0xFF sets it to full speed. The write is fail-safe: any error reverts to
+//! read-only mode with a loud diagnostic line.
+//!
+//! Since no DTS target exists on this hardware (Merom reports unknown temp),
+//! the v1 policy is manual target RPM via shell command. Documented in
+//! `docs/thermal.md`.
 
 use crate::port::{inb, outb};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -54,6 +68,8 @@ const SMC_DATA: u16 = 0x300;
 const SMC_CMD: u16 = 0x304;
 /// The read-key command (`APPLESMC_READ_CMD`).
 const SMC_READ: u8 = 0x10;
+/// The write-key command (`APPLESMC_WRITE_CMD`).
+const SMC_WRITE: u8 = 0x11;
 /// Status bit 0: the SMC has data waiting to be read.
 const STATUS_AWAITING_DATA: u8 = 0x01;
 /// Status bit 1: the SMC's input buffer is closed.
@@ -162,6 +178,49 @@ fn read_key(key: [u8; 4], out: &mut [u8]) -> bool {
         }
         // SAFETY: as above.
         let _ = unsafe { inb(SMC_DATA) };
+    }
+    wait_status(0, STATUS_BUSY)
+}
+
+/// Write one SMC key/value pair. Returns false on any timeout or protocol error.
+/// The key is 4 bytes, the value is 1..=32 bytes. Fail-safe: errors are reported
+/// but never panic; callers must check the result and revert.
+fn write_key(key: [u8; 4], value: &[u8]) -> bool {
+    if value.is_empty() || value.len() > 32 {
+        return false;
+    }
+    if !sane() {
+        return false;
+    }
+    if !wait_status(0, STATUS_IB_CLOSED) {
+        return false;
+    }
+    // SAFETY: 0x304 is the SMC's command port (applesmc).
+    unsafe { outb(SMC_CMD, SMC_WRITE) };
+    for byte in key {
+        if !send_byte(byte) {
+            return false;
+        }
+    }
+    if !send_byte(value.len() as u8) {
+        return false;
+    }
+    for byte in value {
+        if !send_byte(*byte) {
+            return false;
+        }
+    }
+    // Wait for command completion
+    for _ in 0..FLUSH_LIMIT {
+        delay();
+        if status() & STATUS_AWAITING_DATA != 0 {
+            // Read and discard the length echo byte
+            // SAFETY: as above.
+            let _ = unsafe { inb(SMC_DATA) };
+        }
+        if status() & STATUS_BUSY == 0 {
+            return true;
+        }
     }
     wait_status(0, STATUS_BUSY)
 }
@@ -293,13 +352,73 @@ pub(crate) fn init() {
     let mut raw = [0u8; 2];
     if read_key(*b"F0Ac", &mut raw) {
         SMC_PRESENT.store(true, Ordering::Relaxed);
+        let rpm = mmpolicy::smc_fan_rpm(u16::from_be_bytes(raw));
         serial_println!(
             "thermal: Apple SMC fan {} rpm (ports {:#x}/{:#x})",
-            mmpolicy::smc_fan_rpm(u16::from_be_bytes(raw)),
+            rpm,
             SMC_DATA,
             SMC_CMD
         );
     } else {
         serial_println!("thermal: no Apple SMC fan answer - fan speed not reported");
     }
+}
+
+// --- Fan control (Issue #10) -----------------------------------------------
+
+/// Flag indicating SMC is present and in read-write mode.
+static SMC_WRITABLE: AtomicBool = AtomicBool::new(false);
+
+/// Set the target fan PWM duty cycle (0x00 = minimum, 0xFF = full speed).
+/// Fail-safe: any write error reverts to read-only mode and prints a loud line.
+/// The PWM is written to F0Tg (fan 0 target PWM).
+pub fn set_fan_pwm(pwm: u8) -> bool {
+    if !SMC_PRESENT.load(Ordering::Relaxed) {
+        serial_println!("thermal: fan control refused - SMC not present");
+        return false;
+    }
+
+    // Pack the PWM value: bits 15:8 = PWM duty, bits 7:0 = 0
+    let raw: [u8; 2] = [pwm, 0];
+
+    if !write_key(*b"F0Tg", &raw) {
+        SMC_WRITABLE.store(false, Ordering::Relaxed);
+        serial_println!("thermal: SMC write to F0Tg failed - fan control disabled");
+        return false;
+    }
+
+    SMC_WRITABLE.store(true, Ordering::Relaxed);
+    serial_println!("thermal: fan PWM set to {}%", pwm as u32 * 100 / 255);
+    true
+}
+
+/// Read current fan RPM from SMC (bounded, cached).
+/// Returns None when SMC is absent or timed out.
+pub fn current_fan_rpm() -> Option<u16> {
+    fan_rpm()
+}
+
+/// Set fan to a target RPM. This converts RPM to approximately the right PWM.
+/// For the MacBook2,1's fan: PWM = (target_rpm - min_rpm) / (max_rpm - min_rpm) * 255
+/// where min_rpm ≈ 1000, max_rpm ≈ 6200 (based on operator's 2026-12-08 observation).
+pub fn set_fan_target_rpm(target_rpm: u16) -> bool {
+    // Approximate min/max for the MacBook2,1 fan based on observations
+    const MIN_RPM: u16 = 1000;
+    const MAX_RPM: u16 = 6200;
+
+    if target_rpm < MIN_RPM || target_rpm > MAX_RPM {
+        serial_println!(
+            "thermal: target RPM {} outside valid range {}-{}",
+            target_rpm,
+            MIN_RPM,
+            MAX_RPM
+        );
+        return false;
+    }
+
+    // Convert RPM to PWM
+    let range = MAX_RPM - MIN_RPM;
+    let pwm = (((target_rpm as u32 - MIN_RPM as u32) * 255) / range as u32) as u8;
+
+    set_fan_pwm(pwm)
 }

@@ -553,6 +553,25 @@ pub struct Sky2 {
     st_le: *mut u8,
     /// Next status slot to consume (mod `STATUS_SIZE`).
     st_idx: u16,
+    // --- TX size-class instrumentation (Issue #1) ---
+    /// TX attempts for frames ≤512 bytes.
+    tx_attempts: core::sync::atomic::AtomicU64,
+    /// TX attempts for frames ≤1024 bytes (but >512).
+    tx_medium: core::sync::atomic::AtomicU64,
+    /// TX attempts for frames ≤1460 bytes (but >1024).
+    tx_large: core::sync::atomic::AtomicU64,
+    /// TX attempts for frames >1460 bytes.
+    tx_jumbo: core::sync::atomic::AtomicU64,
+    /// TX successes for frames ≤512 bytes.
+    tx_small_success: core::sync::atomic::AtomicU64,
+    /// TX successes for frames ≤1024 bytes (but >512).
+    tx_medium_success: core::sync::atomic::AtomicU64,
+    /// TX successes for frames ≤1460 bytes (but >1024).
+    tx_large_success: core::sync::atomic::AtomicU64,
+    /// TX successes for frames >1460 bytes.
+    tx_jumbo_success: core::sync::atomic::AtomicU64,
+    /// TX errors (descriptor never reported done).
+    tx_errors: core::sync::atomic::AtomicU64,
 }
 
 /// Link state for observability (`netinfo`): `Unknown` when the
@@ -729,6 +748,16 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
         ram_buffer: ram_blocks != 0,
         st_le,
         st_idx: 0,
+        // TX instrumentation counters start at 0
+        tx_attempts: core::sync::atomic::AtomicU64::new(0),
+        tx_medium: core::sync::atomic::AtomicU64::new(0),
+        tx_large: core::sync::atomic::AtomicU64::new(0),
+        tx_jumbo: core::sync::atomic::AtomicU64::new(0),
+        tx_small_success: core::sync::atomic::AtomicU64::new(0),
+        tx_medium_success: core::sync::atomic::AtomicU64::new(0),
+        tx_large_success: core::sync::atomic::AtomicU64::new(0),
+        tx_jumbo_success: core::sync::atomic::AtomicU64::new(0),
+        tx_errors: core::sync::atomic::AtomicU64::new(0),
     };
 
     // --- MAC/PHY/FIFO bring-up (sky2_hw_up → sky2_mac_init) -------------
@@ -1331,13 +1360,25 @@ impl Sky2 {
     /// Send one Ethernet frame and wait — bounded — for the status
     /// ring to report it done (synchronous TX, module docs).
     pub fn transmit(&mut self, frame: &[u8]) -> Result<(), &'static str> {
-        if frame.len() > BUF_BYTES {
+        let len = frame.len();
+
+        // Track TX attempt by size class (Issue #1)
+        match len {
+            0..=512 => self.tx_attempts.fetch_add(1, Ordering::Relaxed),
+            513..=1024 => self.tx_medium.fetch_add(1, Ordering::Relaxed),
+            1025..=1460 => self.tx_large.fetch_add(1, Ordering::Relaxed),
+            _ => self.tx_jumbo.fetch_add(1, Ordering::Relaxed),
+        };
+
+        if len > BUF_BYTES {
+            // Record error for oversized frame
+            self.tx_errors.fetch_add(1, Ordering::Relaxed);
             return Err("frame larger than the TX buffer");
         }
         // SAFETY: `tx_buf` is our private frame and `frame.len()`
         // was checked above, so the copy cannot leave the 4 KiB frame.
         unsafe {
-            core::ptr::copy_nonoverlapping(frame.as_ptr(), self.tx_buf, frame.len());
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), self.tx_buf, len);
         }
         let addr = self.tx_buf as u64;
         let upper = (addr >> 32) as u32;
@@ -1359,7 +1400,7 @@ impl Sky2 {
         unsafe {
             write_volatile(
                 self.tx_le.add(usize::from(slot)),
-                Le::tx_packet(addr as u32, frame.len() as u16),
+                Le::tx_packet(addr as u32, len as u16),
             );
         }
         slot = next_index(slot, TX_RING);
@@ -1369,10 +1410,18 @@ impl Sky2 {
         for _ in 0..TX_POLLS {
             self.drain_for_tx();
             if self.tx_cons == self.tx_prod {
+                // Record success by size class (Issue #1)
+                match len {
+                    0..=512 => self.tx_small_success.fetch_add(1, Ordering::Relaxed),
+                    513..=1024 => self.tx_medium_success.fetch_add(1, Ordering::Relaxed),
+                    1025..=1460 => self.tx_large_success.fetch_add(1, Ordering::Relaxed),
+                    _ => self.tx_jumbo_success.fetch_add(1, Ordering::Relaxed),
+                };
                 return Ok(()); // chip is done reading our buffer
             }
             core::hint::spin_loop();
         }
+        self.tx_errors.fetch_add(1, Ordering::Relaxed);
         Err("TX descriptor never reported done")
     }
 
@@ -1451,5 +1500,263 @@ impl Sky2 {
     /// during a transmit wait (module docs).
     pub fn rx_dropped(&self) -> u32 {
         self.rx_dropped
+    }
+
+    // --- TX size-class instrumentation (Issue #1) --------------------------
+
+    /// TX attempts for frames ≤512 bytes.
+    pub fn tx_small_attempts(&self) -> u64 {
+        self.tx_attempts.load(Ordering::Relaxed)
+    }
+
+    /// TX attempts for frames ≤1024 bytes (but >512).
+    pub fn tx_medium_attempts(&self) -> u64 {
+        self.tx_medium.load(Ordering::Relaxed)
+    }
+
+    /// TX attempts for frames ≤1460 bytes (but >1024).
+    pub fn tx_large_attempts(&self) -> u64 {
+        self.tx_large.load(Ordering::Relaxed)
+    }
+
+    /// TX attempts for frames >1460 bytes.
+    pub fn tx_jumbo_attempts(&self) -> u64 {
+        self.tx_jumbo.load(Ordering::Relaxed)
+    }
+
+    /// TX successes for frames ≤512 bytes.
+    pub fn tx_small_success(&self) -> u64 {
+        self.tx_small_success.load(Ordering::Relaxed)
+    }
+
+    /// TX successes for frames ≤1024 bytes (but >512).
+    pub fn tx_medium_success(&self) -> u64 {
+        self.tx_medium_success.load(Ordering::Relaxed)
+    }
+
+    /// TX successes for frames ≤1460 bytes (but >1024).
+    pub fn tx_large_success(&self) -> u64 {
+        self.tx_large_success.load(Ordering::Relaxed)
+    }
+
+    /// TX successes for frames >1460 bytes.
+    pub fn tx_jumbo_success(&self) -> u64 {
+        self.tx_jumbo_success.load(Ordering::Relaxed)
+    }
+
+    /// TX errors (descriptor never reported done).
+    pub fn tx_errors(&self) -> u64 {
+        self.tx_errors.load(Ordering::Relaxed)
+    }
+
+    /// Dump TX size-class counters for netlog (Issue #1 instrumentation).
+    /// Writes into the provided buffer, returns the length written.
+    /// Format: "sky2: tx attempts=X <=512=X 1024=X 1460=X >1460=X success<=512=X 1024=X 1460=X >1460=X errors=X"
+    pub fn format_tx_stats(&self, out: &mut [u8]) -> usize {
+        let attempts = self.tx_small_attempts()
+            + self.tx_medium_attempts()
+            + self.tx_large_attempts()
+            + self.tx_jumbo_attempts();
+        let success = self.tx_small_success()
+            + self.tx_medium_success()
+            + self.tx_large_success()
+            + self.tx_jumbo_success();
+
+        let errs = self.tx_errors();
+
+        // Use a simple u64 to decimal helper
+        fn write_u64(buf: &mut [u8], mut n: u64) -> usize {
+            if n == 0 {
+                buf[0] = b'0';
+                return 1;
+            }
+            let mut digits = [0u8; 20];
+            let mut count = 0;
+            while n > 0 {
+                digits[count] = b'0' + (n % 10) as u8;
+                count += 1;
+                n /= 10;
+            }
+            for i in 0..count {
+                buf[i] = digits[count - 1 - i];
+            }
+            count
+        }
+
+        // Build: "sky2: tx attempts=X <=512=X 1024=X 1460=X >1460=X success<=512=X 1024=X 1460=X >1460=X errors=X"
+        let prefix = b"sky2: tx attempts=";
+        let mut pos = 0;
+
+        // Write prefix
+        for &b in prefix {
+            out[pos] = b;
+            pos += 1;
+        }
+        pos += write_u64(&mut out[pos..], attempts);
+
+        // <=512=N
+        out[pos] = b' ';
+        pos += 1;
+        out[pos] = b'<';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        out[pos] = b'5';
+        pos += 1;
+        out[pos] = b'1';
+        pos += 1;
+        out[pos] = b'2';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        pos += write_u64(&mut out[pos..], self.tx_small_attempts());
+
+        // 1024=N
+        out[pos] = b' ';
+        pos += 1;
+        out[pos] = b'1';
+        pos += 1;
+        out[pos] = b'0';
+        pos += 1;
+        out[pos] = b'2';
+        pos += 1;
+        out[pos] = b'4';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        pos += write_u64(&mut out[pos..], self.tx_medium_attempts());
+
+        // 1460=N
+        out[pos] = b' ';
+        pos += 1;
+        out[pos] = b'1';
+        pos += 1;
+        out[pos] = b'4';
+        pos += 1;
+        out[pos] = b'6';
+        pos += 1;
+        out[pos] = b'0';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        pos += write_u64(&mut out[pos..], self.tx_large_attempts());
+
+        // >1460=N
+        out[pos] = b' ';
+        pos += 1;
+        out[pos] = b'>';
+        pos += 1;
+        out[pos] = b'1';
+        pos += 1;
+        out[pos] = b'4';
+        pos += 1;
+        out[pos] = b'6';
+        pos += 1;
+        out[pos] = b'0';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        pos += write_u64(&mut out[pos..], self.tx_jumbo_attempts());
+
+        // success<=512=N
+        out[pos] = b' ';
+        pos += 1;
+        out[pos] = b's';
+        pos += 1;
+        out[pos] = b'u';
+        pos += 1;
+        out[pos] = b'c';
+        pos += 1;
+        out[pos] = b'c';
+        pos += 1;
+        out[pos] = b'e';
+        pos += 1;
+        out[pos] = b's';
+        pos += 1;
+        out[pos] = b's';
+        pos += 1;
+        out[pos] = b' ';
+        pos += 1;
+        out[pos] = b'<';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        out[pos] = b'5';
+        pos += 1;
+        out[pos] = b'1';
+        pos += 1;
+        out[pos] = b'2';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        pos += write_u64(&mut out[pos..], self.tx_small_success());
+
+        // success 1024=N
+        out[pos] = b' ';
+        pos += 1;
+        out[pos] = b'1';
+        pos += 1;
+        out[pos] = b'0';
+        pos += 1;
+        out[pos] = b'2';
+        pos += 1;
+        out[pos] = b'4';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        pos += write_u64(&mut out[pos..], self.tx_medium_success());
+
+        // success 1460=N
+        out[pos] = b' ';
+        pos += 1;
+        out[pos] = b'1';
+        pos += 1;
+        out[pos] = b'4';
+        pos += 1;
+        out[pos] = b'6';
+        pos += 1;
+        out[pos] = b'0';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        pos += write_u64(&mut out[pos..], self.tx_large_success());
+
+        // success >1460=N
+        out[pos] = b' ';
+        pos += 1;
+        out[pos] = b'>';
+        pos += 1;
+        out[pos] = b'1';
+        pos += 1;
+        out[pos] = b'4';
+        pos += 1;
+        out[pos] = b'6';
+        pos += 1;
+        out[pos] = b'0';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        pos += write_u64(&mut out[pos..], self.tx_jumbo_success());
+
+        // errors=N
+        out[pos] = b' ';
+        pos += 1;
+        out[pos] = b'e';
+        pos += 1;
+        out[pos] = b'r';
+        pos += 1;
+        out[pos] = b'r';
+        pos += 1;
+        out[pos] = b'o';
+        pos += 1;
+        out[pos] = b'r';
+        pos += 1;
+        out[pos] = b's';
+        pos += 1;
+        out[pos] = b'=';
+        pos += 1;
+        pos += write_u64(&mut out[pos..], errs);
+
+        pos
     }
 }

@@ -182,8 +182,18 @@ pub(crate) fn on_probe_fault(frame: *mut crate::idt::Frame) -> bool {
 /// needs the fixup), then set the low P-state PERSISTENTLY. Fail-soft: a
 /// missing MSR or firmware-disabled EIST leaves the multiplier untouched.
 pub(crate) fn init() {
-    if !crate::cpu::id().intel {
-        serial_println!("pstate: not an Intel CPU - P-state governor off");
+    let cpu_id = crate::cpu::id();
+    if !cpu_id.intel {
+        // Merom (family 6 model 15) IS Intel, so this message indicates
+        // either: QEMU's emulated CPU (no Intel vendor string), or a CPUID
+        // detection issue on real hardware. The P-state governor is correctly
+        // disabled for non-Intel CPUs. Per Intel SDM Vol.3, Enhanced Intel
+        // SpeedStep Technology is available on all Intel CPUs since Pentium M.
+        serial_println!(
+            "pstate: not an Intel CPU - P-state governor off (family {} model {})",
+            cpu_id.family,
+            cpu_id.model
+        );
         return;
     }
     let Some(perf_ctl) = read_msr(IA32_PERF_CTL) else {
