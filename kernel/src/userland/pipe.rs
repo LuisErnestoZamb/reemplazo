@@ -2,25 +2,18 @@
 //! stdio-piping primitive (`docs/std-port-plan.md` §S3).
 //!
 //! **Additive by design**, exactly like `fs.rs`: the module owns its own
-//! bounded table and exposes two entry points, so the concurrent in-flight
-//! edits to `syscall.rs` are never touched.
-//!
-//! * [`sys_pipe_create`] is called from `spawn::dispatch_spawn`'s match.
-//! * [`dispatch_fd`] is called from the top of `fs::dispatch_fs`, because it
-//!   must see `close`/`read`/`write` (11..=13) **before** the volume table:
-//!   those numbers are shared, and `fs` owns them only for its own fds.
-//!
-//! The split is a concurrency accommodation, not a design preference. Once
-//! `syscall.rs` is free, both calls collapse into one
-//! `pipe::dispatch_pipe(n, args)` arm placed **before** `fs` in the chain.
+//! bounded table and exposes one entry point, [`dispatch_pipe`], chained
+//! **before** `fs` in `syscall.rs`. It claims `pipe_create` (60) plus the
+//! `close`/`read`/`write` numbers (11..=13) **only** when the descriptor
+//! carries [`PIPE_FD_TAG`]; every other descriptor falls through to the volume
+//! table unchanged.
 //!
 //! # Contract
 //!
 //! `pipe_create(out: *mut u8, out_len: u64) -> 0` writes two little-endian
 //! `u64` fds — **read end first, write end second** — into a 16-byte buffer.
 //! The fds carry `PIPE_FD_TAG`, so they can never alias a console fd (`0..=2`)
-//! or a volume fd (`0x4000_0000 | index`). Both ends belong to the creating
-//! process; no child inherits them yet (`spawn_path` carries no fd map).
+//! or a volume fd (`0x4000_0000 | index`).
 //!
 //! | operation | empty/full ring | peer closed |
 //! |---|---|---|
@@ -28,20 +21,47 @@
 //! | `write` | `EAGAIN` when no byte fits; short counts are legal | `EPERM` (the ABI has no `EPIPE`) |
 //! | `close` | — | double close is `EINVAL` |
 //!
+//! # Inheritance (S3) — the settled shape, and the flagged choice
+//!
+//! §S3's acceptance is a ring-3 child *whose output is piped*: parent creates
+//! the pipe, spawns the child, child writes, parent reads. The spawn ABI is
+//! `spawn_path(path, argv)` — **no fd-map argument** — and the plan does not
+//! settle whether fds pass as spawn args or by inheritance. **FLAG: this slice
+//! takes the inheritance-by-ownership shape**, the minimal one that makes the
+//! S3 flow work without touching the spawn ABI:
+//!
+//! * At `spawn`/`spawn_path` commit time the kernel adds the child as a
+//!   **second owner** of every pipe end the caller holds (`inherit`, called
+//!   from `spawn::commit_child`). The caller keeps its own handle.
+//! * Descriptors are **process-independent**: the same `PIPE_FD_TAG | index |
+//!   end` number names the same end in the child, so the parent can pass the
+//!   write end's fd number in the child's `argv` and the child writes to it
+//!   directly. No `dup2`, no stdout remap, no fd table: an end carries at most
+//!   two owners (`fdtable::MAX_END_OWNERS` = creator + one child), so a
+//!   grandchild inherits nothing this slice.
+//! * Ownership rules: `close` clears **only the caller's** slot, so the parent
+//!   closing its copy cannot cut the child off and vice versa. A read sees EOF
+//!   when the write end has **no** owners left; a write is `EPERM` once the
+//!   read end has none. A terminated process's ends are closed by
+//!   [`release_pid`], which the `spawn::terminate` path already calls, so a
+//!   killed child can never leave a reader waiting forever — and a recycled
+//!   PID slot never inherits a stale pipe (the owner set is cleared, and
+//!   `fdtable` refuses to resurrect a closed end).
+//!
 //! # Bounds and fail-closed rules
 //!
 //! * `MAX_PIPES` (8) entries × `PIPE_CAP` (4 KiB) = 32 KiB of static BSS. The
 //!   plan is silent on the size; 4 KiB matches the page size and is the
 //!   smallest bound that keeps a `printf`-sized burst from returning `EAGAIN`
 //!   every other write.
-//! * Every descriptor is owner-checked against the caller's PID slot, like
-//!   `fs.rs`; a foreign or stale fd is `EINVAL`.
-//! * `release_pid` closes a terminated process's ends; without it a recycled
-//!   PID slot could inherit a stale pipe.
+//! * Every descriptor is owner-checked (PID **slot**, like `fs.rs`); a
+//!   foreign, stale or fully-closed fd is `EINVAL`.
 //! * No heap, no `unwrap`, no panicking arithmetic; every loop is bounded by
 //!   `PIPE_CAP` or `MAX_PIPES`.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+use fdtable::OwnerSet;
 
 use super::process::decode_pid;
 use super::sched::current_pid;
@@ -71,11 +91,10 @@ const END_WRITE: u64 = 1;
 
 struct Pipe {
     used: AtomicU8,
-    /// PID *slot* (not the generation-encoded pid), matching `fs.rs`'s
-    /// ownership check.
-    pid_slot: AtomicU32,
-    read_open: AtomicU8,
-    write_open: AtomicU8,
+    /// Who may use each end (PID *slots*, like `fs.rs`, not generation-encoded
+    /// pids). Each end has `fdtable::MAX_END_OWNERS` slots: creator + one child.
+    read_owners: OwnerSet,
+    write_owners: OwnerSet,
     /// Next byte the reader consumes.
     head: AtomicUsize,
     /// Next byte the writer fills.
@@ -87,9 +106,8 @@ impl Pipe {
     const fn new() -> Self {
         Self {
             used: AtomicU8::new(0),
-            pid_slot: AtomicU32::new(u32::MAX),
-            read_open: AtomicU8::new(0),
-            write_open: AtomicU8::new(0),
+            read_owners: OwnerSet::new(),
+            write_owners: OwnerSet::new(),
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
             buf: [const { AtomicU8::new(0) }; PIPE_CAP],
@@ -107,6 +125,14 @@ fn caller_slot() -> u32 {
     decode_pid(current_pid()).0
 }
 
+fn owners(pipe: &'static Pipe, end: u64) -> &'static OwnerSet {
+    if end == END_READ {
+        &pipe.read_owners
+    } else {
+        &pipe.write_owners
+    }
+}
+
 /// Resolve a pipe fd to its entry and end, or `None` if it is not a live
 /// descriptor of the calling process (stale, foreign, closed or not ours).
 fn find(fd: u64) -> Option<(&'static Pipe, u64)> {
@@ -119,15 +145,7 @@ fn find(fd: u64) -> Option<(&'static Pipe, u64)> {
     let end = body & 1;
     let index = usize::try_from(body >> 1).ok()?;
     let pipe = PIPES.get(index)?;
-    let open = if end == END_READ {
-        pipe.read_open.load(Ordering::Relaxed)
-    } else {
-        pipe.write_open.load(Ordering::Relaxed)
-    };
-    if pipe.used.load(Ordering::Relaxed) == 0
-        || open == 0
-        || pipe.pid_slot.load(Ordering::Relaxed) != caller_slot()
-    {
+    if pipe.used.load(Ordering::Relaxed) == 0 || !owners(pipe, end).holds(caller_slot()) {
         return None;
     }
     Some((pipe, end))
@@ -140,6 +158,10 @@ fn ring_used(pipe: &Pipe) -> usize {
     pipe.tail
         .load(Ordering::Relaxed)
         .wrapping_sub(pipe.head.load(Ordering::Relaxed))
+}
+
+fn free_pipe(pipe: &Pipe) {
+    pipe.used.store(0, Ordering::Relaxed);
 }
 
 /// `pipe_create(out: *mut u8, out_len: u64) -> 0`.
@@ -160,9 +182,8 @@ pub fn sys_pipe_create(out: u64, out_len: u64) -> i64 {
     let pipe = &PIPES[index];
     pipe.head.store(0, Ordering::Relaxed);
     pipe.tail.store(0, Ordering::Relaxed);
-    pipe.pid_slot.store(slot, Ordering::Relaxed);
-    pipe.read_open.store(1, Ordering::Relaxed);
-    pipe.write_open.store(1, Ordering::Relaxed);
+    pipe.read_owners.reset(slot);
+    pipe.write_owners.reset(slot);
     pipe.used.store(1, Ordering::Relaxed);
 
     let read_fd = encode_fd(index, END_READ).to_le_bytes();
@@ -177,9 +198,39 @@ pub fn sys_pipe_create(out: u64, out_len: u64) -> i64 {
     0
 }
 
-/// Claim `close`/`read`/`write` when `args[0]` is a pipe fd. `None` means
-/// "not a pipe", so `fs::dispatch_fs` keeps its normal path unchanged.
-pub fn dispatch_fd(nr: u64, args: [u64; 6]) -> Option<i64> {
+/// Hand every pipe end `parent` owns to the freshly spawned `child` (S3
+/// inheritance, see the module docs). Called from `spawn::commit_child` after
+/// the PCB exists and before the child can run (it starts `Ready`).
+///
+/// The parent keeps its own handle; the child gets a second owner slot. An end
+/// whose owner set is already full is skipped, so a grandchild inherits
+/// nothing rather than stealing the slot from a live process.
+pub fn inherit(parent: u32, child: u32) {
+    let parent_slot = decode_pid(parent).0;
+    let child_slot = decode_pid(child).0;
+    if child_slot == parent_slot {
+        return;
+    }
+    for pipe in PIPES.iter() {
+        if pipe.used.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        if pipe.read_owners.contains(parent_slot) {
+            pipe.read_owners.add(child_slot);
+        }
+        if pipe.write_owners.contains(parent_slot) {
+            pipe.write_owners.add(child_slot);
+        }
+    }
+}
+
+/// One chain arm for the S3 process/stdio family: `pipe_create` (60) and the
+/// pipe-fd `close`/`read`/`write` (11..=13). `None` means "not a pipe", so the
+/// next arm in `syscall.rs` (`fs`) sees every other descriptor unchanged.
+pub fn dispatch_pipe(nr: u64, args: [u64; 6]) -> Option<i64> {
+    if nr == NR_PIPE_CREATE {
+        return Some(sys_pipe_create(args[0], args[1]));
+    }
     let fd = args[0];
     if fd < PIPE_FD_TAG {
         return None;
@@ -197,14 +248,9 @@ fn sys_close(fd: u64) -> i64 {
     let Some((pipe, end)) = find(fd) else {
         return EINVAL;
     };
-    let flag = if end == END_READ {
-        &pipe.read_open
-    } else {
-        &pipe.write_open
-    };
-    flag.store(0, Ordering::Relaxed);
-    if pipe.read_open.load(Ordering::Relaxed) == 0 && pipe.write_open.load(Ordering::Relaxed) == 0 {
-        pipe.used.store(0, Ordering::Relaxed);
+    owners(pipe, end).remove(caller_slot());
+    if pipe.read_owners.is_empty() && pipe.write_owners.is_empty() {
+        free_pipe(pipe);
     }
     0
 }
@@ -229,7 +275,7 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     if available == 0 {
         // EOF is legal only once every writer has closed; a live writer means
         // "try again", never a silent zero (that would truncate a pipeline).
-        return if pipe.write_open.load(Ordering::Relaxed) == 0 {
+        return if pipe.write_owners.is_empty() {
             0
         } else {
             EAGAIN
@@ -266,7 +312,7 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
         Ok(src) => src,
         Err(e) => return e,
     };
-    if pipe.read_open.load(Ordering::Relaxed) == 0 {
+    if pipe.read_owners.is_empty() {
         return EPERM; // no reader can ever drain it (no EPIPE in the ABI)
     }
     let used = ring_used(pipe);
@@ -288,15 +334,18 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
 }
 
 /// Close every pipe end a terminated process still owns. Mirrors
-/// `fs::release_pid`; called from `spawn::terminate` beside it.
+/// `fs::release_pid`; called from `spawn::terminate` beside it. Removing a
+/// dead PID's slot is what lets a reader see EOF when its child is killed.
 pub fn release_pid(pid: u32) {
     let slot = decode_pid(pid).0;
     for pipe in PIPES.iter() {
-        if pipe.used.load(Ordering::Relaxed) == 0 || pipe.pid_slot.load(Ordering::Relaxed) != slot {
+        if pipe.used.load(Ordering::Relaxed) == 0 {
             continue;
         }
-        pipe.read_open.store(0, Ordering::Relaxed);
-        pipe.write_open.store(0, Ordering::Relaxed);
-        pipe.used.store(0, Ordering::Relaxed);
+        pipe.read_owners.remove(slot);
+        pipe.write_owners.remove(slot);
+        if pipe.read_owners.is_empty() && pipe.write_owners.is_empty() {
+            free_pipe(pipe);
+        }
     }
 }

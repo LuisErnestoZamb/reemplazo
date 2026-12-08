@@ -685,6 +685,16 @@ Acceptance: a ring-3 test that spawns a second `std` binary with arguments
 and an environment, pipes its output, and observes its exit status — asserted
 by a new marker in `smoke-user`.
 
+The fd-passing shape the plan left open is settled by the kernel slice that
+landed the inheritance: `spawn_path(path, argv)` gains **no** fd-map argument,
+and at spawn commit time the child becomes a second owner of every pipe end the
+caller holds (`kernel/src/userland/pipe.rs`, `pipe::inherit`). Descriptors are
+process-independent (`0x8000_0000 | index << 1 | end`), so the parent passes the
+write end's fd number in `argv` and the child calls `write` (13) on it; the
+parent's own handle stays valid until it closes it, and a read sees EOF once the
+write end has no owners (the child's exit releases its slot). One child per end
+is the cap — a grandchild inherits nothing until a real fd table lands.
+
 ### S4 — Hardening, acceptance breadth, and the surface audit
 
 Run the full `std` surface audit the groundwork asks for ("Audit `std::net`,

@@ -333,11 +333,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
         // currently unowned one.
         Some(Spawned::Pid(pid)) => {
             super::load::release_loaded();
-            let child = &CHILDREN[slot];
-            child.pid.store(pid, Ordering::Relaxed);
-            child.parent.store(parent, Ordering::Relaxed);
-            child.code.store(0, Ordering::Relaxed);
-            child.state.store(CHILD_ALIVE, Ordering::Release);
+            commit_child(slot, pid, parent);
             pid as i64
         }
         Some(Spawned::Fault) => {
@@ -355,6 +351,18 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
             EINVAL
         }
     }
+}
+
+/// Publish the spawned child's record and hand it the caller's pipe ends
+/// (S3 inheritance, `pipe::inherit`). Runs before the parent can yield, so the
+/// child — still `Ready` — always sees the ends it inherited.
+fn commit_child(slot: usize, pid: u32, parent: u32) {
+    super::pipe::inherit(parent, pid);
+    let child = &CHILDREN[slot];
+    child.pid.store(pid, Ordering::Relaxed);
+    child.parent.store(parent, Ordering::Relaxed);
+    child.code.store(0, Ordering::Relaxed);
+    child.state.store(CHILD_ALIVE, Ordering::Release);
 }
 
 fn sys_waitpid(pid: u32, opts: u64) -> i64 {
@@ -542,11 +550,7 @@ fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) ->
     match outcome {
         Some(Spawned::Pid(pid)) => {
             super::load::release_loaded();
-            let child = &CHILDREN[slot];
-            child.pid.store(pid, Ordering::Relaxed);
-            child.parent.store(parent, Ordering::Relaxed);
-            child.code.store(0, Ordering::Relaxed);
-            child.state.store(CHILD_ALIVE, Ordering::Release);
+            commit_child(slot, pid, parent);
             pid as i64
         }
         Some(Spawned::Fault) => {
@@ -662,8 +666,9 @@ fn sys_wait_any(out: u64, out_len: u64, opts: u64) -> i64 {
 
 /// Dispatch the six hito-6 syscall numbers (22..=27). `None` means "not mine",
 /// so the existing `ENOSYS` fallthrough stays byte-identical for every other
-/// number. IPC numbers are delegated to [`super::ipc`] here so the integrator
-/// only needs one `or_else` line in `syscall.rs`.
+/// number. IPC numbers are delegated to [`super::ipc`] here, and `pipe_create`
+/// (60) lives in [`super::pipe::dispatch_pipe`] — its own arm in `syscall.rs`
+/// beside the pipe-fd `close`/`read`/`write` it must claim before `fs`.
 pub fn dispatch_spawn(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_SPAWN => sys_spawn(args[0], args[1], args[2], args[3]),
@@ -672,11 +677,6 @@ pub fn dispatch_spawn(nr: u64, args: [u64; 6]) -> Option<i64> {
         NR_KILL => sys_kill(args[0] as u32),
         NR_PROC_ARGS => sys_proc_args(args[0], args[1]),
         NR_WAIT_ANY => sys_wait_any(args[0], args[1], args[2]),
-        // D-15: `pipe_create` (60) belongs to the S3 process/stdio family that
-        // this arm already owns (50/59/61). This is the registration point the
-        // `syscall.rs` chain leaves free while that file is under concurrent
-        // edit; the pipe-fd operations themselves route through `fs`.
-        super::pipe::NR_PIPE_CREATE => super::pipe::sys_pipe_create(args[0], args[1]),
         _ => return super::ipc::dispatch_ipc(nr, args),
     };
     Some(ret)

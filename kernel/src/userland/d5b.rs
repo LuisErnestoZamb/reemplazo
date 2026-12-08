@@ -35,11 +35,7 @@ pub(super) fn sys_random_bytes(buf: u64, len: u64) -> i64 {
         // four-byte source is valid for reads. Single-core IF=0 dispatch
         // keeps the mapping stable; no reference escapes this syscall.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                (buf as *mut u8).add(offset),
-                count,
-            );
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), (buf as *mut u8).add(offset), count);
         }
         offset += count;
     }
@@ -78,7 +74,9 @@ static ALIGNED: AlignedCell = AlignedCell(UnsafeCell::new(
     [AlignedMapping::EMPTY; MAX_PROCS * MAX_ALIGNED_PER_PROC],
 ));
 
-fn with_aligned<R>(f: impl FnOnce(&mut [AlignedMapping; MAX_PROCS * MAX_ALIGNED_PER_PROC]) -> R) -> R {
+fn with_aligned<R>(
+    f: impl FnOnce(&mut [AlignedMapping; MAX_PROCS * MAX_ALIGNED_PER_PROC]) -> R,
+) -> R {
     let flags = crate::heap::save_and_disable();
     // SAFETY: see AlignedCell. int 0x80 already runs with IF=0; save/restore
     // also preserves callers that entered with IF clear.

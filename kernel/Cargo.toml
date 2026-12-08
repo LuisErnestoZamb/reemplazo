@@ -12,6 +12,13 @@ mbi = { path = "../mbi" }
 # into a host-testable `no_std` crate because the kernel is only ever built
 # for x86_64-unknown-none and can therefore not be unit-tested on the host.
 mmpolicy = { path = "../mmpolicy" }
+# Pipe-end ownership policy (S3 process/stdio family): the per-end owner set
+# that decides who may read/write/close an anonymous pipe, including the
+# spawn-time inheritance of the parent's ends by one child. Pure `no_std`
+# arithmetic, host-tested for the same reason as `mmpolicy`: the kernel crate
+# is only ever built for `x86_64-unknown-none`, so logic left inside it can
+# only be proven by booting QEMU.
+fdtable = { path = "../fdtable" }
 # The scalable text stack (packet 50 §2): a bounded TrueType parser + software
 # antialiased rasterizer + glyph cache. `no_std`, `forbid(unsafe_code)`, zero
 # dependencies, host-tested (golden grids + the D-57 fuzz target) and consumed

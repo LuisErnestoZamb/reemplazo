@@ -154,6 +154,14 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
                 ],
             )
             .or_else(|| {
+                crate::userland::pipe::dispatch_pipe(
+                    n,
+                    [
+                        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+                    ],
+                )
+            })
+            .or_else(|| {
                 crate::userland::fs::dispatch_fs(
                     n,
                     [
