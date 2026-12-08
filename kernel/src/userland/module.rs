@@ -1,72 +1,185 @@
-//! Capture of the `hello` boot module (the first user ELF).
+//! Capture of boot ELF modules (UAL-9 multi-ELF init substrate).
 //!
 //! GRUB's module frames are **not** reserved in the Multiboot2 memory map,
 //! so the bytes must be copied out before `memory::init` hands those frames
 //! to the allocator (same rule as `install::capture_modules` and the
 //! `sshd` config). The neutral `BootInfo` now also reserves every module
-//! range, so the capture is the first of two guarantees. The 4 MiB buffer
-//! is a `.bss` static: no heap exists at capture time, and the consumer's
-//! hard cap is derived from the loader, never from the module tag.
+//! range, so the capture is the first of two guarantees.
+//!
+//! One 4 MiB `.bss` buffer holds every captured ELF module packed
+//! sequentially (total cap = `ELF_MODULE_CAP`, no heap, no per-module
+//! duplication) plus a fixed metadata table. This is the minimal "multi-ELF"
+//! substrate: it captures more than one named ELF module (currently `hello`
+//! and `init`) so the boot path / spawn can select by kind, while keeping
+//! the existing single-`hello` behaviour byte-identical.
 
 use crate::bootinfo::{BootInfo, ModuleKind};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Largest user ELF we will copy out of a boot module.
-pub const HELLO_MODULE_CAP: usize = 4 * 1024 * 1024;
+/// Largest total bytes of ELF modules we will copy out of boot modules.
+pub const ELF_MODULE_CAP: usize = 4 * 1024 * 1024;
+/// Maximum number of distinct ELF modules captured at boot.
+pub const MAX_ELF_MODULES: usize = 4;
+
+/// Backward-compat name (the cap is now the total packed buffer).
+pub const HELLO_MODULE_CAP: usize = ELF_MODULE_CAP;
 
 /// One capture buffer, written once before any reader runs.
-struct ModuleBuffer(UnsafeCell<[u8; HELLO_MODULE_CAP]>);
+struct ModuleBuffer(UnsafeCell<[u8; ELF_MODULE_CAP]>);
 
-// SAFETY: the only writer is `capture_hello`, called once on the single
-// boot core with interrupts still off; readers run after that call and
-// only ever take a shared slice. No concurrent access exists.
+// SAFETY: the only writer is `capture_elf_modules`, called once on the
+// single boot core with interrupts still off; readers run after that call
+// and only ever take a shared slice. No concurrent access exists.
 unsafe impl Sync for ModuleBuffer {}
 
-static HELLO: ModuleBuffer = ModuleBuffer(UnsafeCell::new([0; HELLO_MODULE_CAP]));
-static HELLO_LEN: AtomicUsize = AtomicUsize::new(0);
+static ELF_BUF: ModuleBuffer = ModuleBuffer(UnsafeCell::new([0; ELF_MODULE_CAP]));
+/// Next free byte offset inside `ELF_BUF` (written only during capture).
+static ELF_USED: AtomicUsize = AtomicUsize::new(0);
 
-/// Find the module tagged `hello` on the kernel command line, validate its
-/// byte range with [`mbi::check_module`] and copy it into our own storage.
-/// Silent when the boot carries no such module (the installed-system and
-/// diskless boots keep their marker chains); a malformed *present* module
-/// is fatal — fail closed, like every other parser in this kernel.
-///
-/// Returns the captured length, or `None` when no `hello` module exists.
-pub(crate) fn capture_hello(info: &BootInfo) -> Option<usize> {
-    let module = info.modules.find(ModuleKind::Hello)?;
+#[derive(Clone, Copy)]
+struct Slot {
+    kind: ModuleKind,
+    off: usize,
+    len: usize,
+    used: bool,
+}
+
+impl Slot {
+    const fn empty() -> Self {
+        Self {
+            kind: ModuleKind::Other,
+            off: 0,
+            len: 0,
+            used: false,
+        }
+    }
+}
+
+struct SlotTable(UnsafeCell<[Slot; MAX_ELF_MODULES]>);
+
+// SAFETY: written once during single-core capture, read-only afterwards.
+unsafe impl Sync for SlotTable {}
+
+static SLOTS: SlotTable = SlotTable(UnsafeCell::new([Slot::empty(); MAX_ELF_MODULES]));
+static SLOT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// ELF module kinds the kernel knows how to boot/spawn by name. Order is the
+/// capture order when both are present; lookup is by kind, not by position.
+const ELF_KINDS: [ModuleKind; 2] = [ModuleKind::Init, ModuleKind::Hello];
+
+fn slot_for(kind: ModuleKind) -> Option<Slot> {
+    let count = SLOT_COUNT.load(Ordering::Relaxed);
+    // SAFETY: table populated once during capture before count became > 0;
+    // single-core boot, no concurrent writer.
+    let slots = unsafe { &*SLOTS.0.get() };
+    let mut i = 0;
+    while i < count && i < MAX_ELF_MODULES {
+        let s = slots[i];
+        if s.used && s.kind == kind {
+            return Some(s);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn capture_one(kind: ModuleKind, info: &BootInfo) {
+    let Some(module) = info.modules.find(kind) else {
+        return; // absent module is silent (keeps marker chains)
+    };
     let Some((start, end)) = module.loader_bounds() else {
-        serial_println!("FATAL: mbi: hello module range outside the 32-bit loader ABI");
+        serial_println!("FATAL: mbi: elf module range outside the 32-bit loader ABI");
         crate::halt();
     };
-    let Ok(len) = mbi::check_module(start, end, HELLO_MODULE_CAP) else {
-        serial_println!("FATAL: mbi: hello module range refused");
+    let used = ELF_USED.load(Ordering::Relaxed);
+    let remaining = ELF_MODULE_CAP.saturating_sub(used);
+    let Ok(len) = mbi::check_module(start, end, remaining) else {
+        serial_println!("FATAL: mbi: elf module range refused");
         crate::halt();
     };
-    let dst = HELLO.0.get().cast::<u8>();
-    if let Err(e) = mbi::check_copy(u64::from(start), dst as u64, len as u64) {
-        serial_println!("FATAL: mbi: hello module copy refused: {:?}", e);
+    let count = SLOT_COUNT.load(Ordering::Relaxed);
+    if count >= MAX_ELF_MODULES {
+        serial_println!("FATAL: mbi: too many elf modules");
+        crate::halt();
+    }
+    let dst = (ELF_BUF.0.get().cast::<u8>()).wrapping_add(used);
+    // The destination is inside our single static buffer: [used, used+len).
+    let dst_start = dst as u64;
+    let buf_start = ELF_BUF.0.get() as u64;
+    if let Err(e) = mbi::check_copy(u64::from(start), dst_start, len as u64) {
+        serial_println!("FATAL: mbi: elf module copy refused: {:?}", e);
+        crate::halt();
+    }
+    // Defensive: prove the destination stays inside the buffer.
+    if dst_start < buf_start
+        || dst_start
+            .saturating_sub(buf_start)
+            .saturating_add(len as u64)
+            > ELF_MODULE_CAP as u64
+    {
+        serial_println!("FATAL: mbi: elf module copy out of buffer");
         crate::halt();
     }
     // SAFETY: `check_module` proved start != 0, end > start and
-    // len <= the destination's length; `check_copy` checked both range
-    // ends and proved the ranges disjoint. Both module addresses are
-    // inside the first 4 GiB (identity-mapped by entry.S); the
-    // destination is this module's single-use static, and we are
-    // single-core with interrupts off during capture.
+    // len <= remaining (so it fits in the buffer at `used`); `check_copy`
+    // checked both range ends and proved the ranges disjoint. Both module
+    // addresses are inside the first 4 GiB (identity-mapped by entry.S); the
+    // destination is this module's single-use static, and we are single-core
+    // with interrupts off during capture.
     unsafe { core::ptr::copy_nonoverlapping(start as *const u8, dst, len) };
-    HELLO_LEN.store(len, Ordering::Relaxed);
-    Some(len)
+    // SAFETY: single-core capture, count < MAX_ELF_MODULES.
+    unsafe {
+        let slots = &mut *SLOTS.0.get();
+        slots[count] = Slot {
+            kind,
+            off: used,
+            len,
+            used: true,
+        };
+    }
+    ELF_USED.store(used + len, Ordering::Relaxed);
+    SLOT_COUNT.store(count + 1, Ordering::Relaxed);
 }
 
-/// The captured module bytes, or `None` when this boot has no `hello`.
-pub(crate) fn hello_bytes() -> Option<&'static [u8]> {
-    let len = HELLO_LEN.load(Ordering::Relaxed);
-    if len == 0 {
+/// Capture every known ELF boot module (`init`, `hello`) into the packed
+/// buffer. Silent when none are present; a malformed *present* module is
+/// fatal — fail closed, like every other parser in this kernel.
+///
+/// Returns the number of ELF modules captured.
+pub(crate) fn capture_elf_modules(info: &BootInfo) -> usize {
+    let mut i = 0;
+    while i < ELF_KINDS.len() {
+        capture_one(ELF_KINDS[i], info);
+        i += 1;
+    }
+    SLOT_COUNT.load(Ordering::Relaxed)
+}
+
+/// Backward-compat wrapper: capture the `hello` (and now also `init`) ELF
+/// module(s). Returns the `hello` module length when present, else `None`.
+pub(crate) fn capture_hello(info: &BootInfo) -> Option<usize> {
+    capture_elf_modules(info);
+    hello_bytes().map(|b| b.len())
+}
+
+/// The captured bytes for an ELF module kind, or `None` when absent.
+pub(crate) fn bytes(kind: ModuleKind) -> Option<&'static [u8]> {
+    let s = slot_for(kind)?;
+    if s.len == 0 {
         return None;
     }
-    // SAFETY: the buffer is populated once by `capture_hello` before any
-    // caller can observe a non-zero HELLO_LEN (release ordering is not
-    // needed: single core, and capture happens before the chain starts).
-    Some(unsafe { core::slice::from_raw_parts((*HELLO.0.get()).as_ptr(), len) })
+    // SAFETY: buffer populated once during capture before the slot became
+    // visible (count incremented last); range is within the static buffer.
+    Some(unsafe { core::slice::from_raw_parts((*ELF_BUF.0.get()).as_ptr().add(s.off), s.len) })
+}
+
+/// The captured `hello` module bytes, or `None` when this boot has no `hello`.
+pub(crate) fn hello_bytes() -> Option<&'static [u8]> {
+    bytes(ModuleKind::Hello)
+}
+
+/// The captured `init` module bytes, or `None` when this boot has no `init`.
+pub(crate) fn init_bytes() -> Option<&'static [u8]> {
+    bytes(ModuleKind::Init)
 }

@@ -192,8 +192,11 @@ pub(crate) enum ModuleKind {
     GrubPayload,
     /// The running kernel's own ELF, installed as `/KERNEL.ELF`.
     KernelPayload,
-    /// The user ELF entered by the userland proof.
+    /// The user ELF entered by the userland proof (legacy single-app boot).
     Hello,
+    /// The init ELF (UAL-9 multi-ELF init): when present it is booted first
+    /// and may spawn other captured ELF modules by name.
+    Init,
     /// Hardware bring-up sshd configuration.
     Sshd,
     /// Opt-in boot-mode flags (their bytes are unused).
@@ -218,6 +221,7 @@ impl ModuleKind {
             "grubpayload" => Self::GrubPayload,
             "payload" => Self::KernelPayload,
             "hello" => Self::Hello,
+            "init" => Self::Init,
             "sshd" => Self::Sshd,
             "demo" => Self::Demo,
             "desktop" => Self::Desktop,

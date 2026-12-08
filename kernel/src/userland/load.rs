@@ -448,7 +448,11 @@ pub(crate) fn boot_proof(mirror: bool) {
     if mirror {
         crate::fb::enable_mirror();
     }
-    let Some(raw) = module::hello_bytes() else {
+    // UAL-9 multi-ELF init: boot the `init` module when present, else the
+    // legacy `hello` module. This keeps every existing single-ELF lane
+    // byte-identical (they stage only `hello`) while allowing an init ELF to
+    // own first boot when staged alongside other captured ELF modules.
+    let Some(raw) = module::init_bytes().or(module::hello_bytes()) else {
         crate::logdisk::log(0xE1, b"no user module");
         return;
     };
