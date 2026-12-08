@@ -391,12 +391,12 @@ unsafe fn build_user_frame(frame: *mut c_void, entry: u64, user_stack: u64) {
     unsafe {
         core::ptr::write_unaligned(base.add(rip_off) as *mut u64, entry);
         core::ptr::write_unaligned(base.add(cs_off) as *mut u64, USER_CS | 3);
-        // Enter ring 3 with IF clear: the first user process performs a
-        // single Write syscall and exits; no timer IRQ is needed, and a
-        // pending IRQ delivered on the first iretq with a half-installed
-        // user stack caused #GP on the live QEMU path. The syscall gate
-        // re-enables IF on return via RFLAGS in the saved frame.
-        core::ptr::write_unaligned(base.add(flags_off) as *mut u64, 0x2);
+        // Enter ring 3 preemptible. TSS.RSP0, CR3, the complete user frame,
+        // and both user stacks are installed before this iretq, so an IRQ can
+        // safely save this CPL3 context and return a peer's frame. Leaving IF
+        // clear here would make D-33's CPU-bound thread proof impossible: no
+        // user entry stub executes `sti`, and int 0x80 preserves this RFLAGS.
+        core::ptr::write_unaligned(base.add(flags_off) as *mut u64, RFLAGS_IF | 0x2);
         core::ptr::write_unaligned(base.add(flags_off + 8) as *mut u64, user_stack);
         core::ptr::write_unaligned(base.add(flags_off + 16) as *mut u64, USER_SS | 3);
     }

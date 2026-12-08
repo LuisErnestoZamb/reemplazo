@@ -627,6 +627,10 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         kernel_sched.contains("super::thread::preempt(p, frame)"),
         "the PIT path must offer the current CPL3 frame to thread preemption"
     );
+    assert!(
+        kernel_sched.contains("RFLAGS_IF | 0x2"),
+        "the initial CPL3 frame must be interruptible or PIT preemption is vacuous"
+    );
     let stack_budget = include_str!("../../xtask/src/stack_budget.rs");
     for row in [
         "thread-create",
