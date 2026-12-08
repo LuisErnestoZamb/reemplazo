@@ -32,6 +32,7 @@
 //! `F0Tg` (fan 0 target PWM) is a 16-bit key where:
 //! - Bits 15:8 = PWM duty cycle (0x00-0xFF, 0-100%)
 //! - Bits 7:0 = 0 (reserved)
+//!
 //! Writing a PWM value of 0 stops the fan (or sets it to minimum), while
 //! 0xFF sets it to full speed. The write is fail-safe: any error reverts to
 //! read-only mode with a loud diagnostic line.
@@ -69,6 +70,7 @@ const SMC_CMD: u16 = 0x304;
 /// The read-key command (`APPLESMC_READ_CMD`).
 const SMC_READ: u8 = 0x10;
 /// The write-key command (`APPLESMC_WRITE_CMD`).
+#[allow(dead_code)] // Used in write_key() which is called by set_fan_pwm().
 const SMC_WRITE: u8 = 0x11;
 /// Status bit 0: the SMC has data waiting to be read.
 const STATUS_AWAITING_DATA: u8 = 0x01;
@@ -185,6 +187,7 @@ fn read_key(key: [u8; 4], out: &mut [u8]) -> bool {
 /// Write one SMC key/value pair. Returns false on any timeout or protocol error.
 /// The key is 4 bytes, the value is 1..=32 bytes. Fail-safe: errors are reported
 /// but never panic; callers must check the result and revert.
+#[allow(dead_code)] // Used by set_fan_pwm() for fan control.
 fn write_key(key: [u8; 4], value: &[u8]) -> bool {
     if value.is_empty() || value.len() > 32 {
         return false;
@@ -349,9 +352,11 @@ pub(crate) fn init() {
 
     // The fan: one bounded probe of F0Ac. A timeout latches the SMC off, so
     // a machine without one pays this probe once and never again.
+    // On success, mark SMC as writable (fail-safe starts in read-write mode).
     let mut raw = [0u8; 2];
     if read_key(*b"F0Ac", &mut raw) {
         SMC_PRESENT.store(true, Ordering::Relaxed);
+        SMC_WRITABLE.store(true, Ordering::Relaxed);
         let rpm = mmpolicy::smc_fan_rpm(u16::from_be_bytes(raw));
         serial_println!(
             "thermal: Apple SMC fan {} rpm (ports {:#x}/{:#x})",
@@ -367,14 +372,21 @@ pub(crate) fn init() {
 // --- Fan control (Issue #10) -----------------------------------------------
 
 /// Flag indicating SMC is present and in read-write mode.
+/// Set to false when any write operation fails, latched for the boot.
 static SMC_WRITABLE: AtomicBool = AtomicBool::new(false);
 
 /// Set the target fan PWM duty cycle (0x00 = minimum, 0xFF = full speed).
 /// Fail-safe: any write error reverts to read-only mode and prints a loud line.
 /// The PWM is written to F0Tg (fan 0 target PWM).
+#[allow(dead_code)] // Will be called by shell's fan control commands.
 pub fn set_fan_pwm(pwm: u8) -> bool {
+    // First check: SMC must be present AND in read-write mode
     if !SMC_PRESENT.load(Ordering::Relaxed) {
         serial_println!("thermal: fan control refused - SMC not present");
+        return false;
+    }
+    if !SMC_WRITABLE.load(Ordering::Relaxed) {
+        serial_println!("thermal: fan control refused - SMC write protected");
         return false;
     }
 
@@ -382,18 +394,20 @@ pub fn set_fan_pwm(pwm: u8) -> bool {
     let raw: [u8; 2] = [pwm, 0];
 
     if !write_key(*b"F0Tg", &raw) {
+        // Latch both flags to fail-safe state on any write error
+        SMC_PRESENT.store(false, Ordering::Relaxed);
         SMC_WRITABLE.store(false, Ordering::Relaxed);
         serial_println!("thermal: SMC write to F0Tg failed - fan control disabled");
         return false;
     }
 
-    SMC_WRITABLE.store(true, Ordering::Relaxed);
     serial_println!("thermal: fan PWM set to {}%", pwm as u32 * 100 / 255);
     true
 }
 
 /// Read current fan RPM from SMC (bounded, cached).
 /// Returns None when SMC is absent or timed out.
+#[allow(dead_code)] // Will be called by shell's fan status command.
 pub fn current_fan_rpm() -> Option<u16> {
     fan_rpm()
 }
@@ -401,12 +415,13 @@ pub fn current_fan_rpm() -> Option<u16> {
 /// Set fan to a target RPM. This converts RPM to approximately the right PWM.
 /// For the MacBook2,1's fan: PWM = (target_rpm - min_rpm) / (max_rpm - min_rpm) * 255
 /// where min_rpm ≈ 1000, max_rpm ≈ 6200 (based on operator's 2026-12-08 observation).
+#[allow(dead_code)] // Will be called by shell's fan control commands.
 pub fn set_fan_target_rpm(target_rpm: u16) -> bool {
     // Approximate min/max for the MacBook2,1 fan based on observations
     const MIN_RPM: u16 = 1000;
     const MAX_RPM: u16 = 6200;
 
-    if target_rpm < MIN_RPM || target_rpm > MAX_RPM {
+    if !(MIN_RPM..=MAX_RPM).contains(&target_rpm) {
         serial_println!(
             "thermal: target RPM {} outside valid range {}-{}",
             target_rpm,

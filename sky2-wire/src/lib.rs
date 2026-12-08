@@ -592,6 +592,138 @@ pub const fn tx_mac_ctrl() -> u16 {
     (4 << 10) & (7 << 10)
 }
 
+// ---------------------------------------------------------------------------
+// TX size-class instrumentation (Issue #1)
+// ---------------------------------------------------------------------------
+
+/// Number of TX size classes. Four brackets chosen to separate the frames the
+/// 2026-12-07 hardware run actually distinguished: sshd's small frames (≤850 B
+/// — worked) from netlog's first MTU-sized frame (1514 B — streamed nothing).
+pub const TX_CLASS_COUNT: usize = 4;
+
+/// Upper bounds (inclusive) of the first three classes; the fourth is open:
+///
+/// - `<=512` — ACK-sized / control frames,
+/// - `<=1024` — sshd traffic and the MSS-capped netlog chunks (the 1c6bfa4 cap),
+/// - `<=1460` — near-MSS TCP segments (IPv4 MSS at MTU 1500 is 1460),
+/// - `>1460` — MTU-sized frames, the "large-frame TX" suspect class.
+pub const TX_CLASS_BOUNDS: [usize; TX_CLASS_COUNT - 1] = [512, 1024, 1460];
+
+/// Short class labels used in the stats line (`<=512`, `<=1024`, `<=1460`,
+/// `>1460`) — printable ASCII only, no unicode.
+pub const TX_CLASS_LABELS: [&str; TX_CLASS_COUNT] = ["<=512", "<=1024", "<=1460", ">1460"];
+
+/// The size class of one frame length: 0 for `<=512`, 1 for `<=1024`, 2 for
+/// `<=1460`, 3 for anything larger. Pure and const so the driver's transmit
+/// path and the netlog chunk path share exactly one taxonomy — the whole
+/// point of the instrumentation is that a netlog chunk class and a driver
+/// counter class mean the same thing on the real machine.
+pub const fn tx_class_index(frame_len: usize) -> usize {
+    if frame_len <= TX_CLASS_BOUNDS[0] {
+        0
+    } else if frame_len <= TX_CLASS_BOUNDS[1] {
+        1
+    } else if frame_len <= TX_CLASS_BOUNDS[2] {
+        2
+    } else {
+        3
+    }
+}
+
+/// One snapshot of the driver's TX size-class counters: attempts and
+/// successes per class plus the total TX error count (a frame the driver
+/// refused, or whose descriptor never reported done within [`TX_POLLS`] —
+/// the kernel-side bound).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TxClassStats {
+    /// Frames handed to `transmit`, per class.
+    pub attempts: [u64; TX_CLASS_COUNT],
+    /// Frames the status ring reported done, per class.
+    pub successes: [u64; TX_CLASS_COUNT],
+    /// Frames that failed outright (too large for the buffer, or the
+    /// descriptor never completed).
+    pub errors: u64,
+}
+
+/// Per-class delta — `attempts - successes` for class `i`, saturating. A
+/// persistent positive delta in one class is the hardware-evidence shape
+/// issue #1 asks for: "frames >N bytes fail on real silicon".
+pub const fn class_outstanding(stats: &TxClassStats, class: usize) -> u64 {
+    stats.attempts[class].saturating_sub(stats.successes[class])
+}
+
+/// Format the TX statistics into `out` as one printable ASCII line:
+///
+/// ```text
+/// sky2: tx attempts=42 <=512=40 <=1024=2 <=1460=0 >1460=0 ok<=512=40 ok<=1024=2 ok<=1460=0 ok>1460=0 errors=0
+/// ```
+///
+/// Returns the length written. Bounded and **field-atomic**: a too-small
+/// `out` truncates at the last *complete* `key=value` field — never a partial
+/// number (a truncated value would read as a different count on the
+/// operator's log) and never a key without its value.
+pub fn format_tx_stats(stats: &TxClassStats, out: &mut [u8]) -> usize {
+    // Whole-field writer: `key` plus the decimal `value` land together or
+    // not at all. `value` is at most 20 digits.
+    fn put_field(out: &mut [u8], pos: &mut usize, key: &[u8], value: u64) {
+        let mut digits = [0u8; 20];
+        let mut count = 0;
+        let mut v = value;
+        loop {
+            digits[count] = b'0' + (v % 10) as u8;
+            count += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let total = key.len() + count;
+        if *pos + total <= out.len() {
+            out[*pos..*pos + key.len()].copy_from_slice(key);
+            *pos += key.len();
+            for i in (0..count).rev() {
+                out[*pos] = digits[i];
+                *pos += 1;
+            }
+        }
+    }
+    // Saturating: the sum of four counters cannot be allowed to overflow
+    // panic on a degenerate snapshot.
+    let total_attempts = stats.attempts.iter().fold(0u64, |a, b| a.saturating_add(*b));
+    let mut pos = 0;
+    put_field(out, &mut pos, b"sky2: tx attempts=", total_attempts);
+    for (class, label) in TX_CLASS_LABELS.iter().enumerate() {
+        // " <=512=" — the leading space belongs to the field so truncation
+        // can never leave a dangling separator.
+        let mut key = [0u8; 12];
+        key[0] = b' ';
+        key[1..1 + label.len()].copy_from_slice(label.as_bytes());
+        key[1 + label.len()] = b'=';
+        put_field(
+            out,
+            &mut pos,
+            &key[..2 + label.len()],
+            stats.attempts[class],
+        );
+    }
+    for (class, label) in TX_CLASS_LABELS.iter().enumerate() {
+        let mut key = [0u8; 14];
+        key[0] = b' ';
+        key[1] = b'o';
+        key[2] = b'k';
+        key[3..3 + label.len()].copy_from_slice(label.as_bytes());
+        key[3 + label.len()] = b'=';
+        put_field(
+            out,
+            &mut pos,
+            &key[..4 + label.len()],
+            stats.successes[class],
+        );
+    }
+    put_field(out, &mut pos, b" errors=", stats.errors);
+    pos
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,5 +1220,130 @@ mod tests {
         assert_eq!(ipg_for_speed(1000), 0x1e);
         assert_eq!(ipg_for_speed(100), 0x18);
         assert_eq!(ipg_for_speed(10), 0x18);
+    }
+
+    // --- TX size-class instrumentation (Issue #1) ------------------------
+
+    #[test]
+    fn tx_class_boundaries() {
+        // Every boundary and its neighbours: the classes must bracket the
+        // frames the 2026-12-07 run distinguished (sshd ≤~850 worked, the
+        // 1514-byte netlog frame did not).
+        for (len, class) in [
+            (0usize, 0usize),
+            (1, 0),
+            (512, 0),
+            (513, 1),
+            (850, 1),  // sshd's worked frames
+            (1024, 1), // the MSS cap (1c6bfa4)
+            (1025, 2),
+            (1460, 2), // IPv4 MSS at MTU 1500
+            (1461, 3),
+            (1514, 3), // the suspect MTU-sized frame
+            (4096, 3),
+        ] {
+            assert_eq!(tx_class_index(len), class, "len {len}");
+        }
+    }
+
+    #[test]
+    fn tx_class_labels_are_ascii_and_match_bounds() {
+        for (i, label) in TX_CLASS_LABELS.iter().enumerate() {
+            assert!(label.is_ascii());
+            assert!(!label.is_empty());
+            if i < TX_CLASS_COUNT - 1 {
+                assert_eq!(tx_class_index(TX_CLASS_BOUNDS[i]), i);
+                assert_eq!(tx_class_index(TX_CLASS_BOUNDS[i] + 1), i + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn format_tx_stats_exact_line() {
+        let stats = TxClassStats {
+            attempts: [40, 2, 0, 1],
+            successes: [40, 2, 0, 0],
+            errors: 0,
+        };
+        let mut buf = [0u8; 512];
+        let n = format_tx_stats(&stats, &mut buf);
+        let line = core::str::from_utf8(&buf[..n]).unwrap();
+        assert_eq!(
+            line,
+            "sky2: tx attempts=43 <=512=40 <=1024=2 <=1460=0 >1460=1 \
+             ok<=512=40 ok<=1024=2 ok<=1460=0 ok>1460=0 errors=0"
+        );
+    }
+
+    #[test]
+    fn format_tx_stats_zero_counters() {
+        let mut buf = [0u8; 512];
+        let n = format_tx_stats(&TxClassStats::default(), &mut buf);
+        assert_eq!(
+            core::str::from_utf8(&buf[..n]).unwrap(),
+            "sky2: tx attempts=0 <=512=0 <=1024=0 <=1460=0 >1460=0 \
+             ok<=512=0 ok<=1024=0 ok<=1460=0 ok>1460=0 errors=0"
+        );
+    }
+
+    #[test]
+    fn format_tx_stats_survives_a_tiny_buffer() {
+        let stats = TxClassStats {
+            attempts: [u64::MAX; TX_CLASS_COUNT],
+            successes: [1; TX_CLASS_COUNT],
+            errors: u64::MAX,
+        };
+        for size in [0usize, 8, 30, 64] {
+            let mut buf = [0u8; 512];
+            let n = format_tx_stats(&stats, &mut buf[..size]);
+            assert!(n <= size, "size {size} wrote {n}");
+            // The output is always printable ASCII (a netlog-safe line).
+            assert!(
+                core::str::from_utf8(&buf[..n])
+                    .map(|s| s.is_ascii())
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn format_tx_stats_never_writes_partial_numbers() {
+        // A buffer cut inside the second value must omit the whole field,
+        // not leave a shorter digit string (which would read as another
+        // count on the operator's log) or a key without its value.
+        let stats = TxClassStats {
+            attempts: [12345, 67890, 0, 0],
+            successes: [0; TX_CLASS_COUNT],
+            errors: 0,
+        };
+        let mut full = [0u8; 512];
+        let full_len = format_tx_stats(&stats, &mut full);
+        let full_line = core::str::from_utf8(&full[..full_len]).unwrap();
+        // 35 = "sky2: tx attempts=12345 <=512=12345" — cut lands inside
+        // the second value ("… <=10").
+        let cut = 40;
+        let mut small = [0u8; 512];
+        let small_len = format_tx_stats(&stats, &mut small[..cut]);
+        assert_eq!(small_len, 35, "last complete field");
+        let small_line = core::str::from_utf8(&small[..small_len]).unwrap();
+        // The first field is the saturated total (12345 + 67890).
+        assert_eq!(small_line, "sky2: tx attempts=80235 <=512=12345");
+        // The truncated line is a prefix of the full line, and the next
+        // full-line byte starts a new field (a space), not a digit.
+        assert_eq!(&full_line[..small_len], small_line);
+        assert_eq!(full_line.as_bytes()[small_len], b' ');
+    }
+
+    #[test]
+    fn class_outstanding_is_saturating() {
+        let stats = TxClassStats {
+            attempts: [5, 10, 3, 7],
+            successes: [5, 8, 3, 0],
+            errors: 2,
+        };
+        assert_eq!(class_outstanding(&stats, 0), 0);
+        assert_eq!(class_outstanding(&stats, 1), 2);
+        assert_eq!(class_outstanding(&stats, 2), 0);
+        assert_eq!(class_outstanding(&stats, 3), 7);
     }
 }
