@@ -50,6 +50,18 @@ pub const NR_KILL: u64 = 24;
 /// ELF image path + NUL-separated argv only (no envp, no fd_map in first slice).
 pub const NR_SPAWN_PATH: u64 = 61;
 
+/// `proc_args(out: *mut u8, out_len: u64) -> bytes written` (D-15: 50).
+pub const NR_PROC_ARGS: u64 = 50;
+
+/// `proc_args` record: magic, version, `argc`, `envc`, reserved, then one
+/// little-endian `u16` byte offset per string, then the NUL-terminated
+/// payload (`argv[0..argc]`, then `envp[0..envc]`). `envc` is 0 in this
+/// slice because no spawn path carries an environment yet; the field and its
+/// offset slot are reserved so the contract does not change when one does.
+const ARGS_MAGIC: [u8; 4] = *b"ARGV";
+const ARGS_VERSION: u8 = 1;
+const ARGS_HEADER_LEN: usize = 8;
+
 /// Poll again later: the named child is still alive.
 ///
 /// The **value** predates the unified errno table and is deliberately *not*
@@ -461,6 +473,67 @@ fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) ->
     }
 }
 
+fn sys_proc_args(out: u64, out_len: u64) -> i64 {
+    if out_len == 0 || out_len > userptr::MAX_IO_LEN as u64 {
+        return EINVAL;
+    }
+    if let Err(e) = userptr::validate_write(out, out_len as usize) {
+        return e;
+    }
+    // The block `write_argv` left in this process's own stack page is the
+    // single source of truth, so an argv edit made by the child is what it
+    // reads back here. A process that was never spawned reads the zeroed
+    // block and reports `argc = 0`.
+    let block = match userptr::validated_slice(ARGV_BASE, ARGV_BLOCK_LEN) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&block[..8]);
+    let argc = u64::from_le_bytes(raw);
+    if argc > MAX_ARGC as u64 {
+        return EINVAL;
+    }
+    let strings = &block[ARGV_STRINGS_OFF as usize..ARGV_STRINGS_OFF as usize + ARGV_STRINGS_CAP];
+    let mut record = [0u8; ARGV_BLOCK_LEN];
+    record[..4].copy_from_slice(&ARGS_MAGIC);
+    record[4] = ARGS_VERSION;
+    record[5] = argc as u8;
+    record[6] = 0; // envc: no spawn path carries an environment yet
+    record[7] = 0;
+    let mut payload = ARGS_HEADER_LEN + 2 * argc as usize;
+    let mut read = 0usize;
+    for n in 0..argc as usize {
+        let rest = &strings[read..];
+        let end = match rest.iter().position(|b| *b == 0) {
+            Some(e) => e,
+            None => return EINVAL, // argc promised a string the block lacks
+        };
+        let len = end + 1; // keep the NUL in the payload
+        if payload + len > ARGV_BLOCK_LEN {
+            return EINVAL;
+        }
+        let at = payload;
+        record[at..at + len].copy_from_slice(&rest[..len]);
+        // Every offset is a bounded `u16`: the whole block is 256 bytes.
+        record[ARGS_HEADER_LEN + 2 * n] = at as u8;
+        record[ARGS_HEADER_LEN + 2 * n + 1] = (at >> 8) as u8;
+        payload += len;
+        read += len;
+    }
+    if payload > out_len as usize {
+        return EINVAL; // never a partial record
+    }
+    // SAFETY: `validate_write` proved `out..out+out_len` is a writable user
+    // mapping and `payload <= out_len`; the source is this frame's `record`.
+    // Single-core IF=0 dispatch keeps the mapping stable; no reference
+    // escapes the syscall.
+    unsafe {
+        core::ptr::copy_nonoverlapping(record.as_ptr(), out as *mut u8, payload);
+    }
+    payload as i64
+}
+
 /// Dispatch the six hito-6 syscall numbers (22..=27). `None` means "not mine",
 /// so the existing `ENOSYS` fallthrough stays byte-identical for every other
 /// number. IPC numbers are delegated to [`super::ipc`] here so the integrator
@@ -471,6 +544,7 @@ pub fn dispatch_spawn(nr: u64, args: [u64; 6]) -> Option<i64> {
         NR_SPAWN_PATH => sys_spawn_path(args[0], args[1], args[2], args[3]),
         NR_WAITPID => sys_waitpid(args[0] as u32, args[1]),
         NR_KILL => sys_kill(args[0] as u32),
+        NR_PROC_ARGS => sys_proc_args(args[0], args[1]),
         _ => return super::ipc::dispatch_ipc(nr, args),
     };
     Some(ret)
