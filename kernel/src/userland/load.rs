@@ -331,9 +331,15 @@ pub(crate) fn report_user_compositor(install: UserCompositorInstall) {
 /// every user page/stack mapping was verified. The PCB's static kernel stack
 /// is reserved by the scheduler rather than allocated from physical frames.
 /// `FATAL: elf:` + halt for a present but malformed module.
-pub(crate) fn boot_proof() {
-    // M1: the user process is about to be watched on the panel.
-    crate::fb::enable_mirror();
+pub(crate) fn boot_proof(mirror: bool) {
+    // M1: the user process is about to be watched on the panel. Desktop mode
+    // passes `false` (packet 52 B2): the compositor owns the whole panel from
+    // ring-3 entry — `console_band_rows()` is `None`, no mirrored console band
+    // is painted over its frame, and the cursor clamp is not band-limited.
+    // The RAM text console and every readback of it stay live either way.
+    if mirror {
+        crate::fb::enable_mirror();
+    }
     let Some(raw) = module::hello_bytes() else {
         crate::logdisk::log(0xE1, b"no user module");
         return;

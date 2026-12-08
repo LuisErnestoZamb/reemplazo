@@ -290,7 +290,11 @@ mod tests {
         );
         let branch = block_after(&main, "if tabshell {", "main.rs tabshell branch");
         let arm = index_of(branch, "crate::services::arm(", "tabshell branch");
-        let boot = index_of(branch, "crate::userland::boot_proof()", "tabshell branch");
+        let boot = index_of(
+            branch,
+            "crate::userland::boot_proof(true)",
+            "tabshell branch",
+        );
         assert!(
             arm < boot,
             "the combined mode must be armed before ring 3 starts"

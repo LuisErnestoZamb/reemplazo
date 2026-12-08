@@ -636,9 +636,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             stack.set_static_ipv4_at(hwtest::ADDR, hwtest::PREFIX, hwtest::GW);
         }
         keyboard::init();
-        // `load::boot_proof` enables the framebuffer mirror before entering
-        // ring 3. With the required module present this never returns here.
-        crate::userland::boot_proof();
+        // Packet 52 B2: the desktop owns the whole panel — a mirrored console
+        // band would repaint the top half over the compositor's frame (the
+        // "media pantalla" the operator photographed). `boot_proof(false)`
+        // keeps the mirror off at ring-3 entry, so `console_band_rows()` is
+        // `None` and the compositor paints the full frame; the VGA cell
+        // stream itself stays live in RAM for the lane's text readbacks.
+        fb::disable_mirror();
+        // With the required module present this never returns here.
+        crate::userland::boot_proof(false);
         serial_println!("FATAL: desktop: user-desktop module missing");
         halt();
     }
@@ -685,8 +691,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             }
         }
         // The framebuffer mirror and the compositor are installed here, and
-        // console ownership transfers to the spawned shell (load.rs).
-        crate::userland::boot_proof();
+        // console ownership transfers to the spawned shell (load.rs). The
+        // mirror stays on: the tabshell's scene keeps the console band.
+        crate::userland::boot_proof(true);
         serial_println!("FATAL: tabshell: tab-shell module missing");
         halt();
     }
@@ -716,7 +723,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
                 b"no nic"
             },
         );
-        crate::userland::boot_proof();
+        crate::userland::boot_proof(true);
         crate::rtc::trace(0xA2); // ELF mapped and user process ran
         crate::logdisk::log(0xA2, b"user process ran");
         match stack.as_mut() {

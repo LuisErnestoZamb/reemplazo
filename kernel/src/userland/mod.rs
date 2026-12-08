@@ -41,9 +41,11 @@ pub mod vgaservice;
 /// mmpolicy / docs). Bumped only by a ratified D-15 ledger amendment.
 pub const ABI_VERSION: u32 = mmpolicy::ABI_VERSION;
 
-/// Boot-time proof that the staged user ELF parses and maps (U1).
-pub(crate) fn boot_proof() {
-    load::boot_proof()
+/// Boot-time proof that the staged user ELF parses and maps (U1). `mirror`
+/// enables the console pixel mirror before the handoff; desktop mode passes
+/// `false` (packet 52 B2) so the compositor owns the whole panel.
+pub(crate) fn boot_proof(mirror: bool) {
+    load::boot_proof(mirror)
 }
 
 /// Adapter: the IDT's syscall hook is `fn(*mut Frame) -> *mut Frame`,

@@ -183,7 +183,18 @@ fn sys_create(surface: i64, x: u64, y: u64, title: u64, title_len: u64) -> Resul
         ) {
             return Err(EINVAL);
         }
-        if !client_frame_avoids_console_band(&geometry, crate::fb::console_band_rows()) {
+        // The band gate is two-mode (packet 52 B1: the whole-panel split).
+        // With the text mirror ON the console owns the pixel rows
+        // `0..console_band_rows()`, so every ring-3 frame must sit below it —
+        // and an *unproven* band (`None`: overflowing console geometry, no
+        // bound console) still refuses here, exactly as before. With the
+        // mirror OFF the console owns no rows: the compositor paints the whole
+        // panel (whole-panel mode, the WM's own model), there is no band to
+        // avoid, and the frame may span it — `client_frame_fits` above already
+        // bounds the geometry against the real framebuffer.
+        if crate::fb::mirroring()
+            && !client_frame_avoids_console_band(&geometry, crate::fb::console_band_rows())
+        {
             serial_println!("gfx: window intersects the console band");
             return Err(EINVAL);
         }

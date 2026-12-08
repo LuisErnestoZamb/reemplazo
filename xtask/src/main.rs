@@ -75,6 +75,7 @@ mod stdhello_test;
 mod surface_release_pins;
 mod ual6_pins;
 mod userland_guard;
+mod visual2_pins;
 mod visual_pins;
 mod wmtest;
 

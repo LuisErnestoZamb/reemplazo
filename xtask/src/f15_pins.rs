@@ -666,7 +666,11 @@ pub(crate) mod tests {
         // projection); the branch itself is code.
         let branch = live_block_after(&main, "if tabshell {", "main.rs tab-shell branch");
         let mouse = index_of(&branch, "mouse::init()", "tabshell branch");
-        let boot = index_of(&branch, "crate::userland::boot_proof()", "tabshell branch");
+        let boot = index_of(
+            &branch,
+            "crate::userland::boot_proof(true)",
+            "tabshell branch",
+        );
         assert!(mouse < boot, "the pointer must be up before ring 3 starts");
 
         let pump = code("kernel/src/userland/gfx_event.rs");

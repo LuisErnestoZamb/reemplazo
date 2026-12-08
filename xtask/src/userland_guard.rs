@@ -76,7 +76,19 @@ mod tests {
         let source = std::fs::read_to_string(repo_root().join(LOAD_RS))
             .unwrap_or_else(|error| panic!("failed to read {LOAD_RS}: {error}"));
 
-        let boot = block_after(&source, "fn boot_proof()", "load::boot_proof");
+        let boot = block_after(&source, "fn boot_proof(mirror: bool)", "load::boot_proof");
+        // Packet 52 B2: the mirror enable sits inside the caller's `mirror`
+        // gate, so desktop mode can hand the whole panel to the compositor.
+        let gate = position(boot, "if mirror {", "load::boot_proof mirror gate");
+        let enable = position(
+            boot,
+            "crate::fb::enable_mirror()",
+            "load::boot_proof mirror enable",
+        );
+        assert!(
+            gate < enable,
+            "the mirror enable must sit inside the `if mirror` gate"
+        );
         let hello = position(boot, "module::hello_bytes()", "load::boot_proof");
         let early_return = hello
             + position(

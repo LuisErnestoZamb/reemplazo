@@ -187,7 +187,7 @@ fn run_inner(stack: &mut Stack, payloads: &Payloads, launch_user: bool) -> ! {
         // U1: prove the staged user ELF parses and maps into a user page
         // table. Prints ELF_OK only when the module is present, so the
         // diskless/single-purpose smokes keep their original marker chains.
-        crate::userland::boot_proof();
+        crate::userland::boot_proof(true);
     }
     serial_print!("{PROMPT}");
 

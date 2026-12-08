@@ -344,9 +344,11 @@ fn fill_rect(x: usize, y: usize, w: usize, h: usize, rgb: u32) {
 /// Pixel rows at the top of the panel owned by the mirrored text console.
 ///
 /// `None` means the console owns no pixel rows: there is no graphics
-/// framebuffer, the mirror is disabled (the WM's whole-panel mode), or no text
-/// console with rows is bound. Overflowing geometry also returns `None`; window
-/// creation treats that case as unproven and refuses rather than guessing.
+/// framebuffer, the mirror is disabled (whole-panel mode — the compositor
+/// paints the entire panel and ring-3 window placement is not band-limited,
+/// packet 52 B1), or no text console with rows is bound. Overflowing geometry
+/// also returns `None`; window creation treats *that* case — the mirror on
+/// with an unproven band — as unproven and refuses rather than guessing.
 pub fn console_band_rows() -> Option<usize> {
     if !mirroring() {
         return None;
