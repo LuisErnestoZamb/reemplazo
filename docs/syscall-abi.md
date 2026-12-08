@@ -7,8 +7,8 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 49 ratified numbers spanning `0..=72`; the unassigned
-ranges (`42..=60`, reserved by D-15, and `62..=66`) are reserved.
+whole live surface is the 52 ratified numbers spanning `0..=72`; the unassigned
+ranges (`45..=60`, reserved by D-15, and `62..=66`) are reserved.
 
 ## 0. ABI version (D-56)
 
@@ -68,11 +68,12 @@ handle, a pid) — it is not normalized to `0`.
 
 ## 3. Dispatch chain
 
-`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles six numbers inline and
+`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles nine numbers inline and
 lets everything else fall through a fixed chain of per-subsystem dispatchers:
 
 ```text
 inline:      0 write · 1 exit · 2 yield · 3 time · 31 mmap · 32 munmap
+             · 42 clock_monotonic · 43 clock_realtime · 44 clock_sleep
 chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → fs::dispatch_fs            (10 … 15)
           → spawn::dispatch_spawn      (22, 23, 24, 61 — and 25 … 27 delegated to ipc)
@@ -91,7 +92,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 49 ratified numbers; the unassigned ranges (`42..=60`,
+The table lists the 52 ratified numbers; the unassigned ranges (`45..=60`,
 reserved by D-15, and `62..=66`) are reserved and have no handler. "Failure"
 lists the errno values the handler can actually return.
 
@@ -139,6 +140,9 @@ lists the errno values the handler can actually return.
 | 39 | `gfx_window_destroy` | `window: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM`, `-38` `ENOSYS` |
 | 40 | `gfx_event_read` | `buf: *mut u8, len: u64` | `16` (one record), or `0` when nothing is waiting | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 41 | `gfx_wait_event` | `buf: *mut u8, len: u64, timeout_ms: u64` | `16` (one record), or `0` on timeout | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 42 | `clock_monotonic` | — | nanoseconds since boot (10 ms resolution) | — |
+| 43 | `clock_realtime` | — | Unix epoch nanoseconds (whole-second precision) | `-1` `EINVAL` |
+| 44 | `clock_sleep` | `deadline_ns: i64` | `0` | `-1` `EINVAL` |
 | 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 68 | `sock_listen` | `handle: i64, backlog: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
@@ -287,6 +291,19 @@ the table above records.
   overshoot by one tick. The waiting process stays in ring 0: the PIT counter
   advances, but no other process is scheduled during this bounded kernel-side
   wait. The scheduler's unwired `Blocked` state is deliberately not used.
+- **42–44 `clock_*`** share two explicit time bases. `clock_monotonic` returns
+  `pit::ticks() * 10_000_000`: nanosecond units since boot with the PIT's
+  **10 ms** resolution, saturated at `i64::MAX` rather than wrapping negative.
+  `clock_realtime` independently reads the CMOS RTC and returns checked Unix
+  epoch nanoseconds with a **zero fractional second**; an unavailable RTC or an
+  `i64` overflow is `EINVAL`, never zero or a wrapped date. `clock_sleep` takes
+  an **absolute deadline in the monotonic clock's units and epoch**, not a
+  duration. A past deadline returns `0` immediately, a negative deadline or one
+  more than **60 seconds** beyond the current reading is `EINVAL`, and a live
+  deadline is reached without an early return. The wait is a bounded
+  **kernel-side park** on the incoming frame: `power::idle_syscall()`
+  (`sti; hlt; cli`) halts between PIT ticks, and **no other process runs**
+  during the sleep. It does not use the scheduler's `Blocked` state.
 
 - **67–72 socket syscalls** (`sock_bind`, `sock_listen`, `sock_accept`,
   `sock_send2`, `sock_recv2`, `sock_close2`) implement the server-mode TCP
@@ -401,7 +418,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `sock_close`, `tls_upgrade`, `mmap`, `munmap`, `gfx_surface_create`,
 `gfx_surface_map`, `gfx_surface_read`, `gfx_surface_unmap`, `gfx_window_create`,
 `gfx_window_present`, `gfx_window_destroy`, `gfx_event_read`,
-`gfx_event_read_raw`, `gfx_wait_event`, `gfx_wait_event_raw`, `spawn`, `waitpid`,
+`gfx_event_read_raw`, `gfx_wait_event`, `gfx_wait_event_raw`,
+`clock_monotonic_ns`, `clock_realtime_ns`, `clock_sleep_until`, `spawn`, `waitpid`,
 `kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Four decoding helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
@@ -423,7 +441,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 49 numbers spanning `0..=72` (`42..=60` reserved, `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 52 numbers spanning `0..=72` (`45..=60` reserved, `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -11, -12, -13, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
@@ -448,7 +466,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=41` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=44`, `61`, `67..=72` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

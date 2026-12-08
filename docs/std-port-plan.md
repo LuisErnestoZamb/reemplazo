@@ -212,7 +212,7 @@ and mirrored in `userlib` in the same change" (`docs/syscall-abi.md:319`).
 | --- | --- | --- | --- | --- |
 | 42 | `clock_monotonic` | nanoseconds since boot, monotonic | `Instant::now`, `Instant::elapsed` | S1 |
 | 43 | `clock_realtime` | Unix epoch seconds plus nanoseconds | `SystemTime::now`, `UNIX_EPOCH` | S1 |
-| 44 | `clock_sleep` | sleep until a monotonic deadline | `thread::sleep`, `Instant::sleep` | S1 |
+| 44 | `clock_sleep` | sleep until a monotonic deadline | `thread::sleep` | D5a |
 | 45 | `random_bytes` | kernel entropy | `HashMap` seeds, `RandomState` | S1 |
 | 46 | `fs_seek` | move a file descriptor's offset | `File::seek`, `SeekFrom` | S1 |
 | 47 | `fs_truncate` | set a file's length | `File::set_len` | S1 |
