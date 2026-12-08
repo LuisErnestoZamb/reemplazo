@@ -21,7 +21,7 @@ use crate::{TOOLS_IMAGE, sh};
 /// The `smoke-user` chain, in emission order: the unchanged plain boot chain
 /// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
 /// shell, FS/editor, surface, window, net, one real HMP key, scheduling).
-pub(crate) const SMOKE_USER_MARKERS: [&str; 39] = [
+pub(crate) const SMOKE_USER_MARKERS: [&str; 40] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -63,6 +63,9 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 39] = [
     // UAL-5: a mapped CPL3 surface becomes a compositor window; present is
     // bounded and stale/malformed/unmapped/too-small inputs fail closed.
     "USER_WINDOW_OK",
+    // G2 / UAL-10: the GPUI-shaped API paints the fixed scene, reads the
+    // surface's physical frames back pixel-exactly, presents and destroys.
+    "USER_GPUI_OK",
     // Hito 5: the same CPL3 process resolves the mock's DNS address,
     // posts to the chat mock over syscalls 16-19 and compares the reply
     // before calling exit(0).
@@ -785,7 +788,7 @@ mod tests {
     use crate::lane_smoke::BASE_MARKERS;
 
     /// The ring-3 half of [`SMOKE_USER_MARKERS`], after the boot chain.
-    const RING3_TAIL: [&str; 17] = [
+    const RING3_TAIL: [&str; 18] = [
         "ELF_OK",
         "gfx: ring-3 compositor installed",
         "USER_RUN_OK",
@@ -796,6 +799,7 @@ mod tests {
         "USER_EDITOR_OK",
         "USER_SURFACE_OK",
         "USER_WINDOW_OK",
+        "USER_GPUI_OK",
         "USER_NET_OK",
         "USER_EVENT_WAITING",
         "USER_EVENT_OK",
