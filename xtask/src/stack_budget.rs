@@ -1,0 +1,926 @@
+//! Release-derived stack budget gate (D1b's F2-2).
+//!
+//! `mmpolicy/tests/std_caps.rs` pins the per-PID stack rows with
+//! **hand-transcribed** frame constants. The D1b review's F2-2 proved that
+//! guard fail-open: a live 512 B local in `dispatch_inner` grew its release
+//! frame 440 → 952 B and pushed the mmap row past STOP 6 while the whole
+//! suite stayed green. Constants describe code; they do not follow it.
+//!
+//! This gate derives the numbers from the artifact instead: it disassembles
+//! the **release kernel `build_kernel` just produced**, measures each
+//! function's stack reservation from its prologue, resolves the modeled call
+//! chains in the same disassembly, and re-applies the repository's STOP-6
+//! rule (30 % of the 16 KiB per-PID stack). A frame regression that keeps the
+//! model's constants untouched now turns `cargo xtask check` red.
+//!
+//! # What is derived, and what is declared
+//!
+//! - Derived: every function frame (prologue pushes + every immediate
+//!   `sub …, %rsp` in the function body — a conservative upper bound, since
+//!   transient alignment reservations are summed rather than netted), every
+//!   call edge between modeled functions, and the asm entry term
+//!   (`isr_128`'s vector/error pushes + `isr_common`'s GPR pushes).
+//! - Declared: the CPU's ring-3→ring-0 frame (40 B: SS, RSP, RFLAGS, CS, RIP)
+//!   and the vector→hook hop (`interrupt_dispatch` calls the installed hook
+//!   through the IDT by address, so no `call` edge exists to verify), plus
+//!   the ≤ 15 B `andq $-16` alignment slack.
+//!
+//! The TLS handshake is deliberately *not* summed here: it runs on the 64 KiB
+//! bigstack after the switch, guarded at runtime by its canary and depth
+//! probe (`kernel/src/bigstack.rs`). This gate instead walks the release call
+//! graph from the per-PID entry points and proves `tls_open_soft` is not
+//! reachable without passing through `on_big_stack` (the switch), so no
+//! per-PID chain can enter the handshake unswitched.
+
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The per-PID kernel stack. `mmpolicy` owns the number; the host test below
+/// ties this copy to it (xtask only depends on mmpolicy in tests).
+pub(crate) const KERNEL_STACK_BYTES: usize = 16 * 1024;
+/// STOP 6: a measured worst per-PID chain above 30 % of the stack stops.
+pub(crate) const STOP_PERCENT: usize = 30;
+/// `30 * KERNEL_STACK_BYTES / 100`, the repository's STOP-6 threshold.
+pub(crate) const STOP_THRESHOLD_BYTES: usize = STOP_PERCENT * KERNEL_STACK_BYTES / 100;
+/// The CPU's ring-3 → ring-0 frame: SS, RSP, RFLAGS, CS, RIP.
+const CPU_ENTRY_BYTES: usize = 5 * 8;
+/// One return address per call level.
+const RETURN_ADDRESS_BYTES: usize = 8;
+/// Worst case for `isr_common`'s `andq $-16, %rsp` after its pushes.
+const ENTRY_ALIGN_SLACK: usize = 15;
+
+const ISR_COMMON: &str = "isr_common";
+const ISR_SYSCALL_STUB: &str = "isr_128";
+const INTERRUPT_DISPATCH: &str = "interrupt_dispatch";
+const SYSCALL_HOOK: &str = "kernel::userland::syscall_hook";
+const DISPATCH_INNER: &str = "kernel::userland::syscall::dispatch_inner";
+const ELF_PARSE: &str = "kernel::userland::elf::parse";
+const INITIALIZE: &str = "<kernel::userland::syscall::mm::ProcessMm>::initialize";
+const PUBLISH: &str = "kernel::userland::syscall::mm::publish_process";
+const SYS_MMAP: &str = "kernel::userland::syscall::mm::sys_mmap";
+const SYS_MUNMAP: &str = "kernel::userland::syscall::mm::sys_munmap";
+const TEARDOWN: &str = "kernel::userland::syscall::mm::teardown_pid";
+const SPAWN: &str = "kernel::userland::spawn::dispatch_spawn";
+const TERMINATE: &str = "kernel::userland::spawn::terminate";
+const LOAD: &str = "kernel::userland::load::load";
+const EXIT_CURRENT: &str = "kernel::userland::sched::exit_current";
+const SCHEDULE: &str = "kernel::userland::sched::schedule";
+const RESUME_CONTEXT: &str = "kernel::userland::sched::resume_context";
+const RESET: &str = "kernel::userland::sched::reset";
+const FIRST_FRAME: &str = "kernel::userland::sched::first_frame";
+const FAULT_RESUME: &str = "kernel::userland::sched::fault_proof_resume";
+const FAULT_HOOK: &str = "kernel::userland::fault_hook";
+const GFX_SURFACE: &str = "kernel::userland::gfx_surface::dispatch_gfx_surface";
+const DISPATCH_NET: &str = "kernel::userland::net::dispatch_net";
+const ON_BIG_STACK: &str = "kernel::bigstack::on_big_stack";
+const TLS_OPEN: &str = "kernel::tls::tls_open_soft";
+const TLS_WORKER: &str = "kernel::userland::net::tls_worker";
+
+/// The fixed prefix a chain enters through. The frames are release-measured;
+/// the hop from `interrupt_dispatch` to the hook is the one declared edge.
+#[derive(Clone, Copy)]
+enum Entry {
+    Syscall,
+    Irq,
+    Exit,
+}
+
+impl Entry {
+    fn prefix(self) -> &'static [&'static str] {
+        match self {
+            Entry::Syscall => &[INTERRUPT_DISPATCH, SYSCALL_HOOK, DISPATCH_INNER],
+            Entry::Irq => &[INTERRUPT_DISPATCH],
+            Entry::Exit => &[INTERRUPT_DISPATCH, SYSCALL_HOOK],
+        }
+    }
+}
+
+/// One reachable per-PID chain: the entry prefix plus the tail down to the
+/// leaf. Consecutive names must be a real `call` in the release binary,
+/// except the declared vector→hook hop.
+struct ChainSpec {
+    name: &'static str,
+    entry: Entry,
+    tail: &'static [&'static str],
+}
+
+/// The rows, mirroring `mmpolicy/tests/std_caps.rs` with the call graph the
+/// release binary actually has (`publish_process` is the scheduler's way into
+/// `initialize`; the fault path reaps through `spawn::terminate`).
+const CHAINS: &[ChainSpec] = &[
+    ChainSpec {
+        name: "spawn",
+        entry: Entry::Syscall,
+        tail: &[SPAWN, LOAD, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "mmap",
+        entry: Entry::Syscall,
+        tail: &[SYS_MMAP, INITIALIZE, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "surface",
+        entry: Entry::Syscall,
+        tail: &[GFX_SURFACE, INITIALIZE, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "munmap",
+        entry: Entry::Syscall,
+        tail: &[SYS_MUNMAP],
+    },
+    ChainSpec {
+        name: "teardown-exit",
+        entry: Entry::Exit,
+        tail: &[EXIT_CURRENT, TEARDOWN],
+    },
+    ChainSpec {
+        name: "teardown-fault",
+        entry: Entry::Irq,
+        tail: &[FAULT_HOOK, TERMINATE, TEARDOWN],
+    },
+    ChainSpec {
+        name: "teardown-kill",
+        entry: Entry::Syscall,
+        tail: &[SPAWN, TERMINATE, TEARDOWN],
+    },
+    ChainSpec {
+        name: "schedule",
+        entry: Entry::Syscall,
+        tail: &[SCHEDULE, RESUME_CONTEXT, PUBLISH, INITIALIZE, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "exit-init",
+        entry: Entry::Exit,
+        tail: &[EXIT_CURRENT, PUBLISH, INITIALIZE, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "fault-resume",
+        entry: Entry::Irq,
+        tail: &[FAULT_RESUME, PUBLISH, INITIALIZE, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "first-frame",
+        entry: Entry::Irq,
+        tail: &[FIRST_FRAME, PUBLISH, INITIALIZE, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "reset",
+        entry: Entry::Irq,
+        tail: &[RESET, PUBLISH, INITIALIZE, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "tls-to-switch",
+        entry: Entry::Syscall,
+        tail: &[DISPATCH_NET, ON_BIG_STACK],
+    },
+];
+
+/// One measured function: its stack reservation and the functions it calls
+/// directly (canonical names).
+#[derive(Debug)]
+struct Function {
+    frame: usize,
+    callees: BTreeSet<String>,
+}
+
+/// Every function in the release disassembly, keyed by canonical name.
+#[derive(Debug, Default)]
+struct Tables {
+    functions: BTreeMap<String, Function>,
+    /// Names with more than one codegen instance: refused, never guessed.
+    ambiguous: BTreeSet<String>,
+}
+
+/// One measured row of the report.
+#[derive(Debug)]
+pub(crate) struct Row {
+    pub(crate) name: &'static str,
+    pub(crate) bytes: usize,
+    frames: Vec<(&'static str, usize)>,
+}
+
+impl Row {
+    pub(crate) fn percent(&self) -> f64 {
+        100.0 * self.bytes as f64 / KERNEL_STACK_BYTES as f64
+    }
+
+    fn breakdown(&self) -> String {
+        let frames: Vec<String> = self.frames.iter().map(|(_, b)| b.to_string()).collect();
+        let extra = RETURN_ADDRESS_BYTES * self.frames.len().saturating_sub(1) + ENTRY_ALIGN_SLACK;
+        format!("{} + {extra}", frames.join(" + "))
+    }
+}
+
+/// The whole measurement: the rows, the entry term and the threshold used.
+#[derive(Debug)]
+pub(crate) struct BudgetReport {
+    pub(crate) rows: Vec<Row>,
+    pub(crate) entry: usize,
+    pub(crate) stub: usize,
+    pub(crate) isr: usize,
+    pub(crate) threshold: usize,
+}
+
+impl BudgetReport {
+    pub(crate) fn worst(&self) -> &Row {
+        self.rows
+            .iter()
+            .max_by_key(|row| row.bytes)
+            .expect("the chain table is never empty")
+    }
+
+    pub(crate) fn over_budget(&self) -> bool {
+        self.worst().bytes > self.threshold
+    }
+}
+
+/// Strip the per-link `.llvm.<n>` disambiguator so names are stable across
+/// rebuilds (the suffix changes every link).
+fn canonical_name(raw: &str) -> &str {
+    if let Some(index) = raw.rfind(" (.llvm.") {
+        let suffix = &raw[index + " (.llvm.".len()..];
+        if let Some(digits) = suffix.strip_suffix(')')
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return &raw[..index];
+        }
+    }
+    raw
+}
+
+/// The first immediate in an operand string (AT&T `$0x10` / Intel `0x10`).
+fn immediate(operands: &str) -> Option<usize> {
+    for token in operands.split(|c: char| c == ',' || c.is_whitespace()) {
+        let token = token.strip_prefix('$').unwrap_or(token);
+        if let Some(hex) = token.strip_prefix("0x")
+            && let Ok(value) = usize::from_str_radix(hex, 16)
+        {
+            return Some(value);
+        }
+        if let Ok(value) = token.parse::<usize>() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The absolute target of a direct `call`, or `None` for an indirect one.
+fn call_target(operands: &str) -> Option<u64> {
+    let first = operands.split_whitespace().next()?;
+    if first.starts_with('*') {
+        return None;
+    }
+    let hex = first.strip_prefix("0x").unwrap_or(first);
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// The mnemonic and operand text of one instruction line, in either the
+/// `--no-show-raw-insn` or the raw-bytes layout (the byte-column skip is the
+/// same heuristic as the ISA scanner's `instruction_mnemonic`).
+fn instruction(line: &str) -> Option<(&str, &str)> {
+    let (_, after) = line.split_once(':')?;
+    let mut rest = after.trim_start();
+    loop {
+        let token = rest.split_whitespace().next()?;
+        if token.len() <= 2 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            rest = rest[token.len()..].trim_start();
+            continue;
+        }
+        break;
+    }
+    let mnemonic = rest.split_whitespace().next()?;
+    let operands = rest[mnemonic.len()..].trim();
+    Some((mnemonic, operands))
+}
+
+/// Parse one `objdump -d` disassembly into frame measurements and call edges.
+fn parse_disassembly(text: &str) -> Result<Tables, String> {
+    // First pass: every function header, in address order, so a forward call
+    // target resolves to the function that contains it.
+    let mut headers: Vec<(u64, String)> = Vec::new();
+    for line in text.lines() {
+        let Some((address, rest)) = line.split_once(" <") else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(">:") else {
+            continue;
+        };
+        let Ok(address) = u64::from_str_radix(address.trim(), 16) else {
+            continue;
+        };
+        headers.push((address, canonical_name(name).to_string()));
+    }
+    if headers.is_empty() {
+        return Err("no function headers in the disassembly".into());
+    }
+    headers.sort_by_key(|(address, _)| *address);
+    let starts: Vec<u64> = headers.iter().map(|(address, _)| *address).collect();
+
+    let owner = |address: u64| -> Option<&str> {
+        let index = starts.partition_point(|start| *start <= address);
+        (index != 0).then(|| headers[index - 1].1.as_str())
+    };
+
+    let mut tables = Tables::default();
+    let mut current: Option<String> = None;
+    // Per-function prologue state.
+    let mut prologue_pushes = 0usize;
+    let mut prologue_open = true;
+    let mut subs = 0usize;
+    let mut callees: BTreeSet<String> = BTreeSet::new();
+
+    let flush = |tables: &mut Tables,
+                 current: &Option<String>,
+                 pushes: usize,
+                 subs: usize,
+                 callees: BTreeSet<String>| {
+        if let Some(name) = current {
+            let frame = pushes + subs;
+            match tables.functions.get_mut(name) {
+                None => {
+                    tables
+                        .functions
+                        .insert(name.clone(), Function { frame, callees });
+                }
+                Some(existing) => {
+                    // Several codegen instances of one canonical name: the
+                    // gate refuses the name, but keeps merging the call edges.
+                    tables.ambiguous.insert(name.clone());
+                    existing.frame = existing.frame.max(frame);
+                    existing.callees.extend(callees);
+                }
+            }
+        }
+    };
+
+    for line in text.lines() {
+        if let Some((address, rest)) = line.split_once(" <")
+            && let Some(name) = rest.strip_suffix(">:")
+            && u64::from_str_radix(address.trim(), 16).is_ok()
+        {
+            flush(
+                &mut tables,
+                &current,
+                prologue_pushes,
+                subs,
+                std::mem::take(&mut callees),
+            );
+            current = Some(canonical_name(name).to_string());
+            prologue_pushes = 0;
+            prologue_open = true;
+            subs = 0;
+            continue;
+        }
+        let Some((mnemonic, operands)) = instruction(line) else {
+            continue;
+        };
+        if current.is_none() {
+            continue;
+        }
+        let mnemonic = mnemonic.to_ascii_lowercase();
+        if prologue_open {
+            if mnemonic.starts_with("push") {
+                prologue_pushes += 8;
+            } else if mnemonic != "endbr64" {
+                prologue_open = false;
+            }
+        }
+        if mnemonic.starts_with("sub") {
+            // Every reservation is summed: a second `sub` after a stack probe
+            // (`subq $4096; …; subq $88`) is real sustained frame, and a
+            // transient alignment `sub $8` only over-approximates.
+            let registers = operands.replace([' ', '%'], "");
+            if registers.contains("rsp")
+                && let Some(bytes) = immediate(operands)
+            {
+                subs += bytes;
+            }
+        }
+        if mnemonic.starts_with("call")
+            && let Some(target) = call_target(operands)
+            && let Some(callee) = owner(target)
+        {
+            callees.insert(callee.to_string());
+        }
+    }
+    flush(&mut tables, &current, prologue_pushes, subs, callees);
+    Ok(tables)
+}
+
+/// Resolve one canonical name, refusing a name the release built twice.
+fn resolve<'a>(tables: &'a Tables, name: &str) -> Result<&'a Function, String> {
+    let function = tables
+        .functions
+        .get(name)
+        .ok_or_else(|| format!("the release kernel has no function named `{name}`"))?;
+    if tables.ambiguous.contains(name) {
+        return Err(format!(
+            "`{name}` has several codegen instances in the release kernel; \
+             the model cannot pick one"
+        ));
+    }
+    Ok(function)
+}
+
+/// Callers of a canonical name across the whole disassembly.
+fn callers_of<'a>(tables: &'a Tables, name: &str) -> BTreeSet<&'a str> {
+    tables
+        .functions
+        .iter()
+        .filter(|(_, function)| function.callees.contains(name))
+        .map(|(caller, _)| caller.as_str())
+        .collect()
+}
+
+/// Can `target` be reached from `root` through direct calls **without**
+/// passing through `on_big_stack`? The switch's worker runs on the 64 KiB
+/// stack, so the search never expands `on_big_stack`'s callees.
+fn reachable_without_switch(tables: &Tables, root: &str, target: &str) -> bool {
+    let mut pending = vec![root];
+    let mut visited = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if name == target {
+            return true;
+        }
+        if name == ON_BIG_STACK || !visited.insert(name) {
+            continue;
+        }
+        if let Some(function) = tables.functions.get(name) {
+            pending.extend(function.callees.iter().map(String::as_str));
+        }
+    }
+    false
+}
+
+/// The one hop the disassembly cannot show: `interrupt_dispatch` reaches the
+/// vector hook through the IDT (a stored address, not a `call`).
+fn declared_entry_hop(from: &str, to: &str) -> bool {
+    from == INTERRUPT_DISPATCH
+        && matches!(
+            to,
+            SYSCALL_HOOK | FAULT_HOOK | FAULT_RESUME | FIRST_FRAME | RESET
+        )
+}
+
+/// Measure every row against a threshold. `cargo xtask check` passes the
+/// STOP-6 threshold; the host tests pass their own to prove a mutation flips
+/// the verdict.
+fn evaluate_with_threshold(text: &str, threshold: usize) -> Result<BudgetReport, String> {
+    let tables = parse_disassembly(text)?;
+    let isr = resolve(&tables, ISR_COMMON)?.frame;
+    let stub = resolve(&tables, ISR_SYSCALL_STUB)?.frame;
+    // CPU frame + the stub's vector/error pushes + the saved GPRs + the ISR's
+    // return address into `interrupt_dispatch`.
+    let entry = CPU_ENTRY_BYTES + stub + isr + RETURN_ADDRESS_BYTES;
+
+    let mut rows = Vec::new();
+    for spec in CHAINS {
+        let mut path: Vec<&'static str> = spec.entry.prefix().to_vec();
+        path.extend_from_slice(spec.tail);
+        let mut frames = Vec::new();
+        let mut bytes = entry + ENTRY_ALIGN_SLACK;
+        for (index, name) in path.iter().enumerate() {
+            frames.push((*name, resolve(&tables, name)?.frame));
+            if index + 1 < path.len()
+                && !declared_entry_hop(name, path[index + 1])
+                && !resolve(&tables, name)?.callees.contains(path[index + 1])
+            {
+                return Err(format!(
+                    "chain `{}`: `{name}` does not call `{}` in the release kernel",
+                    spec.name,
+                    path[index + 1]
+                ));
+            }
+        }
+        bytes += frames.iter().map(|(_, frame)| *frame).sum::<usize>();
+        // One return address per edge beyond the ISR's own call.
+        bytes += RETURN_ADDRESS_BYTES * (path.len() - 1);
+        rows.push(Row {
+            name: spec.name,
+            bytes,
+            frames,
+        });
+    }
+
+    // The TLS handshake must be unreachable from every per-PID entry without
+    // the bigstack switch: the rows above stop at `on_big_stack`, so a direct
+    // call path into `tls_open_soft` would leave a whole chain unaccounted.
+    for root in [DISPATCH_INNER, SYSCALL_HOOK, INTERRUPT_DISPATCH] {
+        if reachable_without_switch(&tables, root, TLS_OPEN) {
+            return Err(format!(
+                "`{TLS_OPEN}` is reachable from `{root}` without passing through `{ON_BIG_STACK}`"
+            ));
+        }
+    }
+    // The switch row models the worker handoff: `tls_worker` is the function
+    // on_big_stack invokes through its pointer, and nothing calls it directly.
+    let tls_callers = callers_of(&tables, TLS_OPEN);
+    if !tls_callers.contains(TLS_WORKER) {
+        return Err(format!(
+            "the model expects `{TLS_WORKER}` to call `{TLS_OPEN}`, found {tls_callers:?}"
+        ));
+    }
+    let worker_callers = callers_of(&tables, TLS_WORKER);
+    if !worker_callers.is_empty() {
+        return Err(format!(
+            "`{TLS_WORKER}` must run only through the worker pointer, \
+             but it is called directly by {worker_callers:?}"
+        ));
+    }
+
+    Ok(BudgetReport {
+        rows,
+        entry,
+        stub,
+        isr,
+        threshold,
+    })
+}
+
+/// Production evaluation: the repository's STOP-6 threshold.
+fn evaluate(text: &str) -> Result<BudgetReport, String> {
+    evaluate_with_threshold(text, STOP_THRESHOLD_BYTES)
+}
+
+/// Run `objdump -d` over the ELF (the same host tool the ISA scanner uses).
+fn disassemble(elf: &Path) -> Result<String, String> {
+    let path = elf.display().to_string();
+    for extra in [
+        &["--no-show-raw-insn", "--demangle"][..],
+        &["--demangle"][..],
+    ] {
+        let output = Command::new("objdump")
+            .arg("-d")
+            .args(extra)
+            .arg(&path)
+            .output()
+            .map_err(|e| format!("cannot run objdump: {e}"))?;
+        if output.status.success() {
+            return String::from_utf8(output.stdout)
+                .map_err(|e| format!("objdump produced non-UTF-8 output: {e}"));
+        }
+        if extra.len() == 1 {
+            return Err(format!(
+                "objdump failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+    Err("objdump produced no output".into())
+}
+
+/// The `check` gate: measure the release kernel just built and enforce
+/// STOP 6. Wired right after the kernel ISA scan, so it always reads the
+/// artifact `build_kernel` produced.
+pub(crate) fn release_stack_budget(root: &Path) -> bool {
+    let elf = root.join("target/x86_64-unknown-none/release/kernel");
+    if !elf.is_file() {
+        eprintln!(
+            "xtask check: stack budget gate FAILED — no kernel ELF at {} \
+             (build_kernel must run first)",
+            elf.display()
+        );
+        return false;
+    }
+    let text = match disassemble(&elf) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!(
+                "xtask check: stack budget gate FAILED for {}: {e}",
+                elf.display()
+            );
+            return false;
+        }
+    };
+    let report = match evaluate(&text) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("xtask check: stack budget gate FAILED: {e}");
+            return false;
+        }
+    };
+    println!(
+        "xtask check: stack budget (release-derived) — entry term {} B \
+         (CPU {} + isr_128 {} + isr_common {} + RA {}), STOP 6 = {} B",
+        report.entry,
+        CPU_ENTRY_BYTES,
+        report.stub,
+        report.isr,
+        RETURN_ADDRESS_BYTES,
+        report.threshold
+    );
+    for row in &report.rows {
+        println!(
+            "  {:<14} {:>6} B {:>6.2}%  [{}]",
+            row.name,
+            row.bytes,
+            row.percent(),
+            row.breakdown()
+        );
+    }
+    let worst = report.worst();
+    if report.over_budget() {
+        eprintln!(
+            "xtask check: stack budget gate FAILED — worst chain `{}` is {} B = {:.2}% \
+             of the {} B per-PID stack, above STOP 6 ({}% = {} B)",
+            worst.name,
+            worst.bytes,
+            worst.percent(),
+            KERNEL_STACK_BYTES,
+            STOP_PERCENT,
+            report.threshold
+        );
+        false
+    } else {
+        println!(
+            "xtask check: stack budget gate PASSED — worst chain `{}` is {} B = {:.2}% \
+             (STOP 6 = {} B)",
+            worst.name,
+            worst.bytes,
+            worst.percent(),
+            report.threshold
+        );
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One synthetic function for the host fixtures.
+    struct Fake<'a> {
+        name: &'a str,
+        pushes: usize,
+        sub: usize,
+        calls: &'a [&'a str],
+    }
+
+    /// Emit an objdump-shaped disassembly: one header per function, then its
+    /// prologue and its direct calls at sequential fake addresses.
+    fn synthetic(functions: &[Fake<'_>]) -> String {
+        let base = 0x1000u64;
+        let stride = 0x100u64;
+        let address = |index: usize| base + stride * index as u64;
+        let mut out = String::new();
+        for (index, function) in functions.iter().enumerate() {
+            let start = address(index);
+            out.push_str(&format!("{start:016x} <{}>:\n", function.name));
+            let mut offset = 0u64;
+            for _ in 0..function.pushes {
+                out.push_str(&format!("  {:x}:\tpushq\t%rbp\n", start + offset));
+                offset += 1;
+            }
+            if function.sub != 0 {
+                out.push_str(&format!(
+                    "  {:x}:\tsubq\t${}, %rsp\n",
+                    start + offset,
+                    function.sub
+                ));
+                offset += 4;
+            }
+            for callee in function.calls {
+                let target = functions
+                    .iter()
+                    .position(|candidate| candidate.name == *callee)
+                    .unwrap_or_else(|| panic!("fixture call to unknown `{callee}`"));
+                out.push_str(&format!(
+                    "  {:x}:\tcallq\t0x{:x} <{callee}>\n",
+                    start + offset,
+                    address(target)
+                ));
+                offset += 5;
+            }
+            out.push_str(&format!("  {:x}:\tretq\n", start + offset));
+        }
+        out
+    }
+
+    /// A complete, internally consistent model fixture: every chain name and
+    /// edge from [`CHAINS`] plus the TLS caller pair, `frame` bytes each.
+    /// `dropped` removes one edge, `extra` adds edges/functions on top.
+    struct Fixture<'a> {
+        dispatch_inner_frame: usize,
+        dropped: Option<(&'a str, &'a str)>,
+        extra_edges: &'a [(&'a str, &'a str)],
+        extra_functions: &'a [&'a str],
+    }
+
+    impl<'a> Fixture<'a> {
+        fn baseline() -> Fixture<'static> {
+            Fixture {
+                dispatch_inner_frame: 440,
+                dropped: None,
+                extra_edges: &[],
+                extra_functions: &[],
+            }
+        }
+
+        fn text(&self) -> String {
+            let mut functions: Vec<Fake<'_>> = vec![
+                Fake {
+                    name: ISR_COMMON,
+                    pushes: 15,
+                    sub: 0,
+                    calls: &[],
+                },
+                Fake {
+                    name: ISR_SYSCALL_STUB,
+                    pushes: 2,
+                    sub: 0,
+                    calls: &[],
+                },
+                Fake {
+                    name: TLS_WORKER,
+                    pushes: 0,
+                    sub: 80,
+                    calls: &[TLS_OPEN],
+                },
+                Fake {
+                    name: TLS_OPEN,
+                    pushes: 0,
+                    sub: 80,
+                    calls: &[],
+                },
+            ];
+            let mut edges: Vec<(&str, &str)> = vec![(TLS_WORKER, TLS_OPEN)];
+            for spec in CHAINS {
+                let mut path = spec.entry.prefix().to_vec();
+                path.extend_from_slice(spec.tail);
+                for pair in path.windows(2) {
+                    edges.push((pair[0], pair[1]));
+                }
+            }
+            edges.extend_from_slice(self.extra_edges);
+            let names = CHAINS.iter().flat_map(|spec| {
+                let mut path = spec.entry.prefix().to_vec();
+                path.extend_from_slice(spec.tail);
+                path
+            });
+            let mut seen: BTreeSet<&str> = [ISR_COMMON, ISR_SYSCALL_STUB, TLS_WORKER, TLS_OPEN]
+                .into_iter()
+                .collect();
+            for name in names.chain(self.extra_functions.iter().copied()) {
+                if !seen.insert(name) {
+                    continue;
+                }
+                let calls: Vec<&str> = edges
+                    .iter()
+                    .filter(|(from, to)| *from == name && Some((*from, *to)) != self.dropped)
+                    .map(|(_, to)| *to)
+                    .collect();
+                let sub = if name == DISPATCH_INNER {
+                    self.dispatch_inner_frame
+                } else {
+                    100
+                };
+                functions.push(Fake {
+                    name,
+                    pushes: 0,
+                    sub,
+                    calls: Box::leak(calls.into_boxed_slice()),
+                });
+            }
+            synthetic(&functions)
+        }
+    }
+
+    #[test]
+    fn the_stack_size_and_threshold_are_mmpolicy_s() {
+        assert_eq!(KERNEL_STACK_BYTES, mmpolicy::KERNEL_STACK_BYTES);
+        assert_eq!(STOP_THRESHOLD_BYTES, 4_915);
+    }
+
+    #[test]
+    fn a_prologue_is_pushes_plus_every_sub() {
+        let text = synthetic(&[
+            Fake {
+                name: "demo::f",
+                pushes: 2,
+                sub: 16,
+                calls: &["demo::g"],
+            },
+            Fake {
+                name: "demo::g",
+                pushes: 1,
+                sub: 0,
+                calls: &[],
+            },
+        ]);
+        let tables = parse_disassembly(&text).expect("parses");
+        assert_eq!(tables.functions["demo::f"].frame, 32);
+        assert_eq!(tables.functions["demo::g"].frame, 8);
+        assert!(tables.functions["demo::f"].callees.contains("demo::g"));
+    }
+
+    #[test]
+    fn a_second_reservation_after_a_stack_probe_is_counted() {
+        let text = "\
+0000000000001000 <demo::f>:
+  1000:\tpushq\t%rbp
+  1001:\tsubq\t$4096, %rsp
+  1009:\tmovq\t$0, (%rsp)
+  100e:\tsubq\t$88, %rsp
+  1012:\tretq
+";
+        let tables = parse_disassembly(text).expect("parses");
+        assert_eq!(tables.functions["demo::f"].frame, 8 + 4096 + 88);
+    }
+
+    #[test]
+    fn intel_syntax_reservations_parse_too() {
+        let text = "\
+0000000000001000 <demo::f>:
+  1000:\tpush\trbp
+  1001:\tsub\trsp,0x18
+  1005:\tcall\t2000 <demo::g>
+0000000000002000 <demo::g>:
+  2000:\tret
+";
+        let tables = parse_disassembly(text).expect("parses");
+        assert_eq!(tables.functions["demo::f"].frame, 8 + 24);
+        assert!(tables.functions["demo::f"].callees.contains("demo::g"));
+    }
+
+    #[test]
+    fn llvm_disambiguators_are_stripped() {
+        assert_eq!(canonical_name("a::b (.llvm.123)"), "a::b");
+        assert_eq!(canonical_name("a::b"), "a::b");
+        assert_eq!(canonical_name("a::b (.llvm.x)"), "a::b (.llvm.x)");
+    }
+
+    #[test]
+    fn a_missing_symbol_is_an_error() {
+        let text = synthetic(&[Fake {
+            name: ISR_COMMON,
+            pushes: 15,
+            sub: 0,
+            calls: &[],
+        }]);
+        let error = evaluate(&text).expect_err("the stub is missing");
+        assert!(error.contains(ISR_SYSCALL_STUB), "{error}");
+    }
+
+    #[test]
+    fn an_ambiguous_symbol_is_an_error() {
+        let text = "\
+0000000000001000 <demo::f (.llvm.1)>:
+  1000:\tretq
+0000000000002000 <demo::f (.llvm.2)>:
+  2000:\tretq
+";
+        let tables = parse_disassembly(text).expect("parses");
+        let error = resolve(&tables, "demo::f").expect_err("two instances");
+        assert!(error.contains("several codegen instances"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_call_edge_is_an_error() {
+        let fixture = Fixture {
+            dropped: Some((SYS_MMAP, INITIALIZE)),
+            ..Fixture::baseline()
+        };
+        let error = evaluate(&fixture.text()).expect_err("the mmap edge is gone");
+        assert!(error.contains("chain `mmap`"), "{error}");
+        assert!(
+            error.contains(SYS_MMAP) && error.contains(INITIALIZE),
+            "{error}"
+        );
+    }
+
+    /// F2-2's own mutation: a real 512 B growth in `dispatch_inner` must flip
+    /// the verdict, exactly as it crossed STOP 6 in the review while the
+    /// hand-constant suite stayed green.
+    #[test]
+    fn a_real_dispatch_inner_growth_flips_the_verdict() {
+        let baseline = evaluate(&Fixture::baseline().text()).expect("baseline model");
+        assert!(!baseline.over_budget(), "the fixture baseline fits");
+        let threshold = baseline.worst().bytes;
+        let grown_fixture = Fixture {
+            dispatch_inner_frame: 952,
+            ..Fixture::baseline()
+        };
+        let grown = evaluate_with_threshold(&grown_fixture.text(), threshold).expect("grown");
+        assert_eq!(
+            grown.worst().bytes,
+            baseline.worst().bytes + 512,
+            "the 512 B frame growth lands in the worst row"
+        );
+        assert!(grown.over_budget(), "and crosses the threshold");
+    }
+
+    /// A call path from a per-PID entry into the handshake that does not pass
+    /// through the switch leaves the rows blind: refused, not summed.
+    #[test]
+    fn a_direct_caller_of_the_tls_handshake_is_refused() {
+        let fixture = Fixture {
+            extra_edges: &[(DISPATCH_NET, "demo::sneaky"), ("demo::sneaky", TLS_OPEN)],
+            extra_functions: &["demo::sneaky"],
+            ..Fixture::baseline()
+        };
+        let error = evaluate(&fixture.text()).expect_err("an unswitched TLS path");
+        assert!(error.contains(TLS_OPEN), "{error}");
+        assert!(error.contains("without passing through"), "{error}");
+    }
+}

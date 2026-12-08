@@ -72,6 +72,7 @@ mod mocks;
 mod power_pins;
 mod production;
 mod qemu;
+mod stack_budget;
 mod stdhello_test;
 mod surface_release_pins;
 mod ual6_pins;

@@ -500,11 +500,15 @@ pub(crate) fn check(root: &Path) -> bool {
         && check_ring3_builds(root)
         && build_kernel(root)
         && stdhello_test::kernel_isa_scan(root)
+        && stack_budget::release_stack_budget(root)
     // The kernel ISA scan runs on the **cross-built** artifact only,
     // right after `build_kernel` produced it (never on a host build:
     // the kernel is no_std and only valid for x86_64-unknown-none).
     // The scanner itself is the single ISA implementation in
     // stdhello_test.rs; the wiring is pinned by its host test.
+    // The stack budget gate reads the same release artifact: its frames
+    // and call edges are measured from the binary, never transcribed
+    // (D1b's F2-2), so a real codegen regression cannot pass it.
 }
 
 pub(crate) fn build_kernel(root: &Path) -> bool {
