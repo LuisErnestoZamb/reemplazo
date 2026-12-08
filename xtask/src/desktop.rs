@@ -719,10 +719,18 @@ fn assert_editor_pixels(frame: &wmtest::Ppm, expect_dash: Option<bool>) -> Resul
     // G4: editor renders through GPUI API in the client area. Prove the
     // editor scene is live (header band) and the document content is the
     // expected text ("reemplazo user editor" prefix, optional "-desktop42").
+    // On initial entry the cursor sits on the first `r`, so paint_gpui draws
+    // that complete glyph cell in reverse video. End/typing then moves the
+    // cursor to the document tail and the same pixels return to normal ink.
+    let (cell_bg, glyph_fg) = if expect_dash.is_none() {
+        (EDITOR_FG, EDITOR_BG)
+    } else {
+        (EDITOR_BG, EDITOR_FG)
+    };
     let mut probes: Vec<(i32, i32, u32)> = vec![
-        (client_x, client_y, EDITOR_HDR), // header band (editor scene)
-        (client_x + 2, client_y + 12, EDITOR_BG), // 'r' row 0 col 0 = bg
-        (client_x + 2, client_y + 14, EDITOR_FG), // 'r' row 2 col 0 = fg
+        (client_x, client_y, EDITOR_HDR),       // header band (editor scene)
+        (client_x + 2, client_y + 12, cell_bg), // 'r' row 0 col 0
+        (client_x + 2, client_y + 14, glyph_fg), // 'r' row 2 col 0
     ];
     match expect_dash {
         Some(true) => probes.push((client_x + 170, client_y + 15, EDITOR_FG)), // '-' present
@@ -874,6 +882,12 @@ fn interactions(
         KEY_STEP_TIMEOUT,
     )?;
     serial_key(serial, b'\t').map_err(|e| format!("send Tab/reopen truncated: {e}"))?;
+    // Backspace leaves the inverse cursor exactly where the deleted `-` was.
+    // Move it onto the preceding real glyph so the probe measures document
+    // pixels, not the cursor's blank reverse-video cell. A surviving `-`
+    // would still fail this assertion as foreground ink.
+    hmp.key("left")
+        .map_err(|e| format!("send Left/off truncate probe: {e}"))?;
     wait_editor_pixels(
         hmp,
         observer,
