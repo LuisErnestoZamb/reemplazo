@@ -770,34 +770,35 @@ fn sibling_userland_dir(root: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// Resolve the userland source root (the directory that contains `user/` and
-/// `userlib/`). Prefers the in-repo vendored copy, then the sibling checkout.
-/// If the vendor copy is missing but the sibling exists, syncs the vendor copy
-/// so builds are reproducible within this checkout.
+/// `userlib/`).
+///
+/// **The sibling checkout is the source of truth (D-56) and wins when it is
+/// present.** The in-repo `vendor/userland/` copy is a fallback for a
+/// kernel-only checkout: preferring the snapshot after the sibling exists
+/// silently builds stale sources, and its shared-crate symlinks
+/// (`fontkit`/`mmpolicy -> ../reemplazo/...`) resolve outside the vendored
+/// tree. The userland manifests reference those shared crates by the
+/// canonical sibling path, which is also the only layout where Cargo sees one
+/// `fontkit` package identity across both workspaces.
 pub(crate) fn userland_root(root: &Path) -> Result<std::path::PathBuf, String> {
+    if let Some(sibling) = sibling_userland_dir(root) {
+        return Ok(sibling);
+    }
     let vendor = vendor_userland_dir(root);
     if vendor.join("user/hello/Cargo.toml").is_file() {
         return Ok(vendor);
     }
-    let Some(sibling) = sibling_userland_dir(root) else {
-        return Err(format!(
-            "userland source not found: neither {} nor ../userland exist; \
-             clone the userland repo next to this checkout or run `cargo xtask vendor-sync`",
-            vendor.display()
-        ));
-    };
-    sync_vendor_userland(root, &sibling)?;
-    if vendor.join("user/hello/Cargo.toml").is_file() {
-        Ok(vendor)
-    } else {
-        Err(format!(
-            "vendor sync from {} did not produce {}",
-            sibling.display(),
-            vendor.display()
-        ))
-    }
+    Err(format!(
+        "userland source not found: neither ../userland nor {} exist; \
+         clone the userland repo next to this checkout",
+        vendor.display()
+    ))
 }
 
 /// Copy the sibling userland checkout into `vendor/userland/` (gitignored).
+/// Kept for an explicit refresh; the sibling-first resolver above no longer
+/// calls it implicitly.
+#[allow(dead_code)]
 pub(crate) fn sync_vendor_userland(root: &Path, sibling: &Path) -> Result<(), String> {
     let vendor = vendor_userland_dir(root);
     if vendor.exists() {
