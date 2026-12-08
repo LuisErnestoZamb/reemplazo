@@ -88,7 +88,6 @@ const SMC_CMD: u16 = 0x304;
 /// The read-key command (`APPLESMC_READ_CMD`).
 const SMC_READ: u8 = 0x10;
 /// The write-key command (`APPLESMC_WRITE_CMD`).
-#[allow(dead_code)] // Used in write_key() which is called by set_fan_pwm().
 const SMC_WRITE: u8 = 0x11;
 /// Status bit 0: the SMC has data waiting to be read.
 const STATUS_AWAITING_DATA: u8 = 0x01;
@@ -205,7 +204,6 @@ fn read_key(key: [u8; 4], out: &mut [u8]) -> bool {
 /// Write one SMC key/value pair. Returns false on any timeout or protocol error.
 /// The key is 4 bytes, the value is 1..=32 bytes. Fail-safe: errors are reported
 /// but never panic; callers must check the result and revert.
-#[allow(dead_code)] // Used by set_fan_pwm() for fan control.
 fn write_key(key: [u8; 4], value: &[u8]) -> bool {
     if value.is_empty() || value.len() > 32 {
         return false;
