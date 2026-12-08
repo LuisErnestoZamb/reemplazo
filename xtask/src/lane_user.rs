@@ -21,7 +21,7 @@ use crate::{TOOLS_IMAGE, sh};
 /// The `smoke-user` chain, in emission order: the unchanged plain boot chain
 /// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
 /// shell, FS/editor, surface, window, net, one real HMP key, scheduling).
-pub(crate) const SMOKE_USER_MARKERS: [&str; 41] = [
+pub(crate) const SMOKE_USER_MARKERS: [&str; 43] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -75,6 +75,9 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 41] = [
     // byte-exactly, observes the child's exit status and refuses the wrong
     // end / a foreign fd / a closed fd.
     "USER_PIPE_OK",
+    // D6 + UAL-8: PIT-preempted threads, per-thread FS bases, join and futex.
+    "USER_THREAD_OK",
+    "USER_FUTEX_OK",
     // UAL-6: an empty-queue bounded wait, then a real HMP `a` key.
     "USER_EVENT_WAITING",
     "USER_EVENT_OK",
@@ -793,7 +796,7 @@ mod tests {
     use crate::lane_smoke::BASE_MARKERS;
 
     /// The ring-3 half of [`SMOKE_USER_MARKERS`], after the boot chain.
-    const RING3_TAIL: [&str; 19] = [
+    const RING3_TAIL: [&str; 21] = [
         "ELF_OK",
         "gfx: ring-3 compositor installed",
         "USER_RUN_OK",
@@ -807,6 +810,8 @@ mod tests {
         "USER_GPUI_OK",
         "USER_NET_OK",
         "USER_PIPE_OK",
+        "USER_THREAD_OK",
+        "USER_FUTEX_OK",
         "USER_EVENT_WAITING",
         "USER_EVENT_OK",
         "USER_RETURN_OK",
