@@ -787,6 +787,16 @@ pub fn yield_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
 /// no extra module or loader change is needed. The final fault proof uses a
 /// real CPL3 `iretq` into an unmapped user RIP, so the #PF travels through
 /// the real IDT path, and [`fault_proof_resume`] is the kernel resume point.
+///
+/// `#[inline(never)]`: the release-derived stack gate (`xtask/src/stack_budget.rs`)
+/// models the `teardown-exit` chain *through* this function
+/// (`syscall_hook → exit_current → teardown_pid`) and measures each frame from
+/// the disassembly. A release build that inlines this one-call-site body into
+/// `syscall_hook` erases the call edge and the symbol (observed when the spawn
+/// scratch moved off the stack), which makes the gate red rather than wrong:
+/// a call target it cannot see cannot be measured. This is the pin that keeps
+/// the modeled edge real — the path is cold, so the extra call is free.
+#[inline(never)]
 pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     let (pid, user_cr3, user_entry, user_stack, idle) = {
         let _guard = IrqGuard::lock();

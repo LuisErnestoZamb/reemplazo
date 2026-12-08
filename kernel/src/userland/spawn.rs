@@ -29,7 +29,8 @@
 //! through the volume's validator, handles are opaque and all counters are
 //! compile-time bounded. No heap, no `unwrap`, no panicking arithmetic.
 
-use core::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, Ordering};
 
 use super::process::MAX_PROCS;
 use super::sched::{self, current_pid};
@@ -402,6 +403,82 @@ fn sys_kill(pid: u32) -> i64 {
     }
 }
 
+/// Read scratch for the one `SpawnPath` ELF (`vfs::FILE_CAP`), one per boot.
+///
+/// The release-derived stack gate measured `dispatch_spawn` at 4,232 B — a
+/// `subq $4096` for this read plus the argv record — which put the `spawn`
+/// (7,407 B) and `teardown-kill` (8,415 B) chains over STOP 6. `vfs` keeps a
+/// slot's bytes as `AtomicU8`s, so it exposes no contiguous view, and
+/// [`super::load::load`] parses one whole image, so the copy cannot be
+/// chunked: the buffer just must not live on the per-PID stack.
+///
+/// Discipline mirrors `load::LOADED`: RFLAGS.IF is saved and masked for the
+/// whole borrow (the boot path arms interrupts, so this is *established* by
+/// the guard, not assumed), the closure cannot carry the borrow out, and the
+/// `BUSY` latch turns a re-entrant use into a refusal instead of an alias.
+/// A panic leaves `BUSY` set, which is benign: the kernel is dead.
+struct ElfBufCell(UnsafeCell<[u8; vfs::FILE_CAP]>);
+
+// SAFETY: the cell is reachable only through `with_elf_buf`, whose `&mut`
+// borrow is tied to a live `IrqGuard` (IF masked, single boot core) and to
+// the `BUSY` latch, so no two mutable borrows can overlap.
+unsafe impl Sync for ElfBufCell {}
+
+static ELF_BUF: ElfBufCell = ElfBufCell(UnsafeCell::new([0u8; vfs::FILE_CAP]));
+static ELF_BUF_BUSY: AtomicBool = AtomicBool::new(false);
+
+const RFLAGS_IF: u64 = 1 << 9;
+
+/// Save IF and mask interrupts, restoring the caller's IF on drop. A guard
+/// entered with IF already clear restores IF=0, so nesting (this closure calls
+/// `load::load`, which takes its own guard) can never re-enable them early.
+struct IrqGuard {
+    flags: u64,
+}
+
+impl IrqGuard {
+    fn lock() -> Self {
+        let flags: u64;
+        // SAFETY: `pushfq` reads RFLAGS without changing it and `cli` masks
+        // maskable interrupts on this single core. No `nostack` — `pushfq`
+        // touches the stack. No `preserves_flags`: `cli` changes IF.
+        unsafe {
+            core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags);
+        }
+        Self { flags }
+    }
+}
+
+impl Drop for IrqGuard {
+    fn drop(&mut self) {
+        if self.flags & RFLAGS_IF != 0 {
+            // SAFETY: IF was set when the guard was created, so re-enabling
+            // restores exactly the caller's interrupt state.
+            unsafe { core::arch::asm!("sti", options(nostack)) };
+        }
+    }
+}
+
+/// Run `f` with the shared ELF read buffer. `None` when the buffer is already
+/// borrowed: unreachable on this single core (every syscall frame runs IF=0
+/// and no interrupt handler spawns), so the refusal is the fail-closed
+/// answer rather than an aliased `&mut`.
+fn with_elf_buf<R>(f: impl FnOnce(&mut [u8; vfs::FILE_CAP]) -> R) -> Option<R> {
+    let guard = IrqGuard::lock();
+    if ELF_BUF_BUSY.swap(true, Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: the latch proved no other borrow of `ELF_BUF` exists, IF is
+    // masked for this window, and `f` returns `R` — never a borrow of the
+    // buffer — so the reference cannot escape this scope.
+    let out = f(unsafe { &mut *ELF_BUF.0.get() });
+    ELF_BUF_BUSY.store(false, Ordering::Release);
+    // The guard drops here, after the borrow ended: IF is never restored
+    // while the buffer is reachable.
+    drop(guard);
+    Some(out)
+}
+
 /// `spawn_path(path, argv) -> pid` — ELF from FS path + argv only (no envp).
 fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
     if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
@@ -430,21 +507,24 @@ fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) ->
         return EINVAL; // empty file
     }
 
-    // Read the ELF from the VFS
-    let mut raw = [0u8; 4096]; // FILE_CAP
-    let bytes_read = super::vfs::read(file_slot, 0, &mut raw);
-    if bytes_read == 0 || bytes_read > raw.len() {
-        return EINVAL;
-    }
-
-    let argv = match userptr::validated_slice(argv_ptr, argv_len as usize) {
-        Ok(b) => b,
-        Err(e) => return e,
+    // Read the ELF out of the static scratch, not off this per-PID stack;
+    // the closure validates the read, then argv, then loads, keeping the
+    // original error precedence. The returned `&'static [u8]` names the
+    // caller's validated user mapping (never the scratch).
+    let argv = match with_elf_buf(|raw| -> Result<&'static [u8], i64> {
+        let bytes_read = super::vfs::read(file_slot, 0, raw);
+        if bytes_read == 0 || bytes_read > raw.len() {
+            return Err(EINVAL);
+        }
+        let argv = userptr::validated_slice(argv_ptr, argv_len as usize)?;
+        super::load::load(&raw[..bytes_read]).map_err(|_| EINVAL)?;
+        Ok(argv)
+    }) {
+        Some(Ok(argv)) => argv,
+        // The scratch was already borrowed: fail closed instead of aliasing.
+        None => return EPERM,
+        Some(Err(e)) => return e,
     };
-
-    if super::load::load(&raw[..bytes_read]).is_err() {
-        return EINVAL;
-    }
 
     let parent = current_pid();
     let outcome = super::load::with_loaded(|proc| {
