@@ -319,11 +319,13 @@ const WINDOW_FRAMEBUFFER_WIDTH: usize =
 /// it states is a lie by one row.
 const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 
-// G3 §10 fixed-scene pixels (packet 31): client (0,0)=BG, (8,8)=PANEL,
-// (12,56)=G background, (12,58)=G foreground.
-const GPUI_BG: u32 = 0x1E2430;
-const GPUI_PANEL: u32 = 0x40C0FF;
-const GPUI_FG: u32 = 0xF4F7FA;
+// Live chat scene painted through GPUI (G5): the window hosts the active tab,
+// so the final capture shows chat, not the original fixed G3 scene.
+const CHAT_HDR: u32 = 0x2E6DA4;
+const CHAT_BG: u32 = 0x1E2430;
+const CHAT_FG: u32 = 0xF4F7FA;
+const CHAT_INPUT: u32 = 0x40C0FF;
+const CHAT_INPUT_FG: u32 = 0x1E2430;
 // G4 editor scene pixels: header band and 'r' glyph at (2,12) / '-' at (170,12).
 const EDITOR_HDR: u32 = 0x2E6DA4;
 const EDITOR_FG: u32 = 0xF4F7FA;
@@ -656,14 +658,18 @@ fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     require_window_framebuffer(frame)?;
     let client_x = WINDOW_X + WINDOW_BORDER;
     let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
-    // G3 §10 (packet 31): four exact screen pixels from the fixed GPUI scene.
+    // The window repaints with the active tab, so this final proof asserts the
+    // live chat scene (G5 `chat::paint_gpui` on a 200x150 client): the header
+    // band and its first glyph 'c', the body just above the input band, and the
+    // input band with its '>' prompt. Exact pixels, both fills and text ink.
     wmtest::assert_pixels(
         frame,
         &[
-            (client_x, client_y, GPUI_BG),            // (0,0) client bg
-            (client_x + 8, client_y + 8, GPUI_PANEL), // (8,8) panel
-            (client_x + 12, client_y + 56, GPUI_BG),  // (12,56) 'G' bg
-            (client_x + 12, client_y + 58, GPUI_FG),  // (12,58) 'G' fg
+            (client_x, client_y, CHAT_HDR),                // (0,0) header band
+            (client_x + 6, client_y + 3, CHAT_FG),         // 'c' row 2 ink
+            (client_x, client_y + 139, CHAT_BG),           // body above input
+            (client_x, client_y + 140, CHAT_INPUT),        // input band fill
+            (client_x + 4, client_y + 142, CHAT_INPUT_FG), // '>' row 1 ink
         ],
     )
 }
@@ -683,7 +689,7 @@ fn wait_window_pixels(
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "ring-3 window: timed out waiting for the four G3 pixel assertions; last result: {last}"
+                "ring-3 window: timed out waiting for the live-scene pixel assertions; last result: {last}"
             ));
         }
         match capture_window(hmp, dump_host, dump_monitor) {
@@ -696,7 +702,7 @@ fn wait_window_pixels(
                 match assert_window_pixels(&frame) {
                     Ok(()) => {
                         println!(
-                            "desktoptest: ring-3 window: four G3 pixel assertions passed at {}x{}",
+                            "desktoptest: ring-3 window: live-scene pixel assertions passed at {}x{}",
                             frame.width, frame.height
                         );
                         return Ok(());
@@ -925,8 +931,9 @@ fn interactions(
         KEY_STEP_TIMEOUT,
     )?;
 
-    // G3 fixed-scene pixel proof is last: chat/terminal VGA cell checks above
-    // are unchanged; editor moved to GPUI pixel assertions (G4). The serial
+    // The window-level pixel proof is last: chat/terminal VGA cell checks above
+    // are unchanged; editor moved to GPUI pixel assertions (G4). The window
+    // hosts the active tab, so this asserts the final chat scene. The serial
     // marker is required only after the real framebuffer proves the pixels.
     wait_window_pixels(
         hmp,
@@ -1112,16 +1119,17 @@ mod tests {
         wmtest::Ppm::parse(&bytes).expect("valid window fixture")
     }
 
-    /// The four G3 §10 fixed-scene probes that `assert_window_pixels` checks.
+    /// The five live-chat probes that `assert_window_pixels` checks.
     /// Coordinates are client-origin (WINDOW_X+WINDOW_BORDER, WINDOW_Y+WINDOW_CLIENT_TOP).
-    fn exact_window_probes() -> [(i32, i32, u32); 4] {
+    fn exact_window_probes() -> [(i32, i32, u32); 5] {
         let client_x = WINDOW_X + WINDOW_BORDER;
         let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
         [
-            (client_x, client_y, GPUI_BG),            // (0,0) client bg
-            (client_x + 8, client_y + 8, GPUI_PANEL), // (8,8) panel
-            (client_x + 12, client_y + 56, GPUI_BG),  // (12,56) 'G' bg
-            (client_x + 12, client_y + 58, GPUI_FG),  // (12,58) 'G' fg
+            (client_x, client_y, CHAT_HDR),                // (0,0) header band
+            (client_x + 6, client_y + 3, CHAT_FG),         // 'c' row 2 ink
+            (client_x, client_y + 139, CHAT_BG),           // body above input
+            (client_x, client_y + 140, CHAT_INPUT),        // input band fill
+            (client_x + 4, client_y + 142, CHAT_INPUT_FG), // '>' row 1 ink
         ]
     }
 
