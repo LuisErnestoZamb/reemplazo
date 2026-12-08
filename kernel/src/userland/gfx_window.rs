@@ -195,7 +195,14 @@ fn sys_create(surface: i64, x: u64, y: u64, title: u64, title_len: u64) -> Resul
         if crate::fb::mirroring()
             && !client_frame_avoids_console_band(&geometry, crate::fb::console_band_rows())
         {
-            serial_println!("gfx: window intersects the console band");
+            // One diagnostic per boot: a CPL3 loop must not flood the serial line. The
+            // latch is an atomic RMW — one caller wins, the losers see `true`; Relaxed
+            // suffices (one-way, only caller runs with IF=0 inside `int 0x80`).
+            static BAND_REFUSAL_PRINTED: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            if !BAND_REFUSAL_PRINTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                serial_println!("gfx: window intersects the console band");
+            }
             return Err(EINVAL);
         }
 
