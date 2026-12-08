@@ -53,6 +53,7 @@ pub(crate) fn boot_proof(mirror: bool) {
 /// Shared NR_EXIT / last-thread termination path. Keeping one adapter means
 /// a process that ends through `thread_exit` has exactly the historical
 /// waitpid, marker, and boot-proof behavior of one that ends through `exit`.
+#[inline(never)]
 pub(crate) fn process_exit(frame: *mut crate::idt::Frame, code: i64) -> *mut crate::idt::Frame {
     let pid = sched::current_pid();
     if spawn::has_parent(pid) {

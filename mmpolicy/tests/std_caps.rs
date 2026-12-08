@@ -307,6 +307,9 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     const SCHED_RESET_BYTES: usize = 744;
     const SPAWN_TERMINATE_BYTES: usize = 40;
     const FAULT_HOOK_BYTES: usize = 88;
+    const DISPATCH_THREAD_BYTES: usize = 136;
+    const PROCESS_EXIT_BYTES: usize = 56;
+    const SCHED_EXIT_BYTES: usize = 56;
 
     // --- entry terms ---------------------------------------------------------
     // Syscall: isr_common + interrupt_dispatch + syscall_hook + dispatch_inner.
@@ -361,13 +364,20 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // 5. teardown_pid's three real entries (the old single row charged
     //    dispatch_inner's 440 B for every entry — a +256 B over-count).
     const TEARDOWN_EXIT_FRAMES: usize =
-        EXIT_ENTRY_BYTES + SCHED_EXIT_CURRENT_BYTES + TEARDOWN_PID_BYTES;
-    const TEARDOWN_EXIT_CHAIN_BYTES: usize = row(TEARDOWN_EXIT_FRAMES, EXIT_ENTRY_EXTRA_RAS + 2);
-    const TEARDOWN_FAULT_FRAMES: usize = IRQ_ENTRY_BYTES + FAULT_HOOK_BYTES + TEARDOWN_PID_BYTES;
-    const TEARDOWN_FAULT_CHAIN_BYTES: usize = row(TEARDOWN_FAULT_FRAMES, IRQ_ENTRY_EXTRA_RAS + 1);
-    const TEARDOWN_KILL_FRAMES: usize =
-        SYSCALL_ENTRY_BYTES + DISPATCH_SPAWN_BYTES + SPAWN_TERMINATE_BYTES + TEARDOWN_PID_BYTES;
-    const TEARDOWN_KILL_CHAIN_BYTES: usize = row(TEARDOWN_KILL_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
+        EXIT_ENTRY_BYTES + PROCESS_EXIT_BYTES + SCHED_EXIT_CURRENT_BYTES + TEARDOWN_PID_BYTES;
+    const TEARDOWN_EXIT_CHAIN_BYTES: usize = row(TEARDOWN_EXIT_FRAMES, EXIT_ENTRY_EXTRA_RAS + 3);
+    const TEARDOWN_FAULT_FRAMES: usize = IRQ_ENTRY_BYTES
+        + FAULT_HOOK_BYTES
+        + SPAWN_TERMINATE_BYTES
+        + SCHED_EXIT_BYTES
+        + TEARDOWN_PID_BYTES;
+    const TEARDOWN_FAULT_CHAIN_BYTES: usize = row(TEARDOWN_FAULT_FRAMES, IRQ_ENTRY_EXTRA_RAS + 3);
+    const TEARDOWN_KILL_FRAMES: usize = SYSCALL_ENTRY_BYTES
+        + DISPATCH_SPAWN_BYTES
+        + SPAWN_TERMINATE_BYTES
+        + SCHED_EXIT_BYTES
+        + TEARDOWN_PID_BYTES;
+    const TEARDOWN_KILL_CHAIN_BYTES: usize = row(TEARDOWN_KILL_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 4);
     const TEARDOWN_CHAIN_BYTES: usize = if TEARDOWN_EXIT_CHAIN_BYTES > TEARDOWN_FAULT_CHAIN_BYTES {
         TEARDOWN_EXIT_CHAIN_BYTES
     } else {
@@ -383,9 +393,12 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     const SCHEDULE_CHAIN_FRAMES: usize =
         SYSCALL_ENTRY_BYTES + SCHED_SCHEDULE_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
     const SCHEDULE_CHAIN_BYTES: usize = row(SCHEDULE_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
-    const EXIT_INIT_FRAMES: usize =
-        EXIT_ENTRY_BYTES + SCHED_EXIT_CURRENT_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
-    const EXIT_INIT_CHAIN_BYTES: usize = row(EXIT_INIT_FRAMES, EXIT_ENTRY_EXTRA_RAS + 2);
+    const EXIT_INIT_FRAMES: usize = EXIT_ENTRY_BYTES
+        + PROCESS_EXIT_BYTES
+        + SCHED_EXIT_CURRENT_BYTES
+        + INITIALIZE_BYTES
+        + ELF_PARSE_BYTES;
+    const EXIT_INIT_CHAIN_BYTES: usize = row(EXIT_INIT_FRAMES, EXIT_ENTRY_EXTRA_RAS + 3);
     const FAULT_RESUME_CHAIN_FRAMES: usize =
         IRQ_ENTRY_BYTES + SCHED_FAULT_PROOF_RESUME_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
     const FAULT_RESUME_CHAIN_BYTES: usize = row(FAULT_RESUME_CHAIN_FRAMES, IRQ_ENTRY_EXTRA_RAS + 2);
@@ -398,6 +411,15 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     const RESET_CHAIN_FRAMES: usize =
         IRQ_ENTRY_BYTES + SCHED_RESET_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
     const RESET_CHAIN_BYTES: usize = row(RESET_CHAIN_FRAMES, IRQ_ENTRY_EXTRA_RAS + 2);
+    // 7. D6's deepest new chain: the last thread takes the shared process-exit
+    // path through dispatch_thread + process_exit before the ordinary drain.
+    const THREAD_LAST_EXIT_FRAMES: usize = SYSCALL_ENTRY_BYTES
+        + DISPATCH_THREAD_BYTES
+        + PROCESS_EXIT_BYTES
+        + SCHED_EXIT_CURRENT_BYTES
+        + TEARDOWN_PID_BYTES;
+    const THREAD_LAST_EXIT_CHAIN_BYTES: usize =
+        row(THREAD_LAST_EXIT_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 4);
 
     const WORST_PATH_BYTES: usize = {
         let mut worst = MMAP_CHAIN_BYTES;
@@ -427,6 +449,9 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         }
         if RESET_CHAIN_BYTES > worst {
             worst = RESET_CHAIN_BYTES;
+        }
+        if THREAD_LAST_EXIT_CHAIN_BYTES > worst {
+            worst = THREAD_LAST_EXIT_CHAIN_BYTES;
         }
         worst
     };
@@ -571,6 +596,54 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         1,
         "a new dispatch_net call site is an unenumerated per-PID chain"
     );
+    assert_eq!(
+        count(kernel_syscall, "dispatch_thread("),
+        1,
+        "the six frame-switching thread calls share exactly one inline dispatch site"
+    );
+    let kernel_thread = include_str!("../../kernel/src/userland/thread.rs");
+    for forbidden in ["load::load(", "elf::parse(", "publish_process("] {
+        assert_eq!(
+            count(kernel_thread, forbidden),
+            0,
+            "thread paths must not initialize an ELF/per-PID address space: {forbidden}"
+        );
+    }
+    for required in [
+        "pub const NR_THREAD_CREATE: u64 = 52;",
+        "pub const NR_THREAD_JOIN: u64 = 53;",
+        "pub const NR_THREAD_EXIT: u64 = 54;",
+        "pub const NR_TLS_SET: u64 = 55;",
+        "pub const NR_FUTEX_WAIT: u64 = 56;",
+        "pub const NR_FUTEX_WAKE: u64 = 57;",
+        "crate::idt::set_fs_base(next_fs);",
+    ] {
+        assert!(
+            kernel_thread.contains(required),
+            "D6 thread/TLS contract is missing: {required}"
+        );
+    }
+    assert!(
+        kernel_sched.contains("super::thread::preempt(p, frame)"),
+        "the PIT path must offer the current CPL3 frame to thread preemption"
+    );
+    let stack_budget = include_str!("../../xtask/src/stack_budget.rs");
+    for row in [
+        "thread-create",
+        "thread-alloc",
+        "thread-join",
+        "thread-wait",
+        "thread-exit",
+        "thread-last-exit",
+        "thread-tls",
+        "thread-teardown",
+    ] {
+        assert!(
+            stack_budget.contains(&format!("name: \"{row}\"")),
+            "the release-derived stack gate lost its D6 row: {row}"
+        );
+    }
+
     let kernel_gfx_surface = include_str!("../../kernel/src/userland/gfx_surface.rs");
     assert_eq!(
         count(kernel_gfx_surface, "mm::map_surface("),
@@ -632,13 +705,15 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     assert_eq!(RESET_CHAIN_BYTES, 4_671);
     assert_eq!(SURFACE_CHAIN_BYTES, 4_591);
     assert_eq!(MUNMAP_CHAIN_BYTES, 4_111);
-    assert_eq!(TEARDOWN_EXIT_CHAIN_BYTES, 3_791);
-    assert_eq!(TEARDOWN_KILL_CHAIN_BYTES, 4_175);
-    assert_eq!(TEARDOWN_FAULT_CHAIN_BYTES, 3_647);
+    assert_eq!(TEARDOWN_EXIT_CHAIN_BYTES, 3_855);
+    assert_eq!(TEARDOWN_KILL_CHAIN_BYTES, 4_239);
+    assert_eq!(TEARDOWN_FAULT_CHAIN_BYTES, 3_759);
     assert_eq!(SCHEDULE_CHAIN_BYTES, 4_511);
-    assert_eq!(EXIT_INIT_CHAIN_BYTES, 4_151);
+    assert_eq!(EXIT_INIT_CHAIN_BYTES, 4_215);
     assert_eq!(FAULT_RESUME_CHAIN_BYTES, 3_999);
     assert_eq!(FIRST_FRAME_CHAIN_BYTES, 4_015);
+    assert_eq!(THREAD_LAST_EXIT_CHAIN_BYTES, 4_447);
+    const { assert!(THREAD_LAST_EXIT_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
 
     assert_eq!(WORST_PATH_BYTES, MMAP_CHAIN_BYTES);
     assert_eq!(WORST_PATH_BYTES, 4_687);
@@ -665,4 +740,27 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // `on_big_stack`, so the handshake uses the dedicated 64 KiB stack rather
     // than the per-PID 16 KiB stack. These per-PID rows deliberately stop at
     // the switch; the bigstack canary/depth probe is the separate depth gate.
+}
+
+#[test]
+fn d6_four_thread_std_demand_stays_inside_the_ratified_page_cap() {
+    // Upstream's 64 KiB minimum stack is sixteen pages. Main + three spawned
+    // contexts therefore charge 12 loader/main-stack pages + 4*16 thread
+    // stacks + the measured eight-page runtime peak = 84, below the 96 cap.
+    const THREADS_PER_PROCESS: usize = 4;
+    const PAGES_PER_STD_THREAD: usize = 64 * 1024 / PAGE_SIZE as usize;
+    assert_eq!(PAGES_PER_STD_THREAD, 16);
+    assert_eq!(
+        STD_LOADER_PAGES + THREADS_PER_PROCESS * PAGES_PER_STD_THREAD + STD_PEAK_ANONYMOUS,
+        84
+    );
+    const { assert!(STD_LOADER_PAGES + 4 * 16 + STD_PEAK_ANONYMOUS <= MAX_LIVE_PAGES) };
+
+    // The kernel-side bound is equally explicit: 32 total TCBs, at most three
+    // heap stacks per process, and 16 KiB per stack = at most 384 KiB live.
+    const MAX_PROCS: usize = 8;
+    const MAX_DYNAMIC_THREAD_STACKS: usize = MAX_PROCS * 3;
+    const KERNEL_STACK_BYTES: usize = 16 * 1024;
+    const HEAP_BYTES: usize = 16 * 1024 * 1024;
+    const { assert!(MAX_DYNAMIC_THREAD_STACKS * KERNEL_STACK_BYTES <= HEAP_BYTES / 4) };
 }

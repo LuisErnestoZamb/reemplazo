@@ -64,6 +64,7 @@ const SPAWN: &str = "kernel::userland::spawn::dispatch_spawn";
 const TERMINATE: &str = "kernel::userland::spawn::terminate";
 const LOAD: &str = "kernel::userland::load::load";
 const EXIT_CURRENT: &str = "kernel::userland::sched::exit_current";
+const SCHED_EXIT: &str = "kernel::userland::sched::exit";
 const SCHEDULE: &str = "kernel::userland::sched::schedule";
 const RESUME_CONTEXT: &str = "kernel::userland::sched::resume_context";
 const RESET: &str = "kernel::userland::sched::reset";
@@ -75,6 +76,20 @@ const DISPATCH_NET: &str = "kernel::userland::net::dispatch_net";
 const ON_BIG_STACK: &str = "kernel::bigstack::on_big_stack";
 const TLS_OPEN: &str = "kernel::tls::tls_open_soft";
 const TLS_WORKER: &str = "kernel::userland::net::tls_worker";
+const THREAD_DISPATCH: &str = "kernel::userland::thread::dispatch_thread";
+const THREAD_CREATE: &str = "kernel::userland::sched::with_current_process::<i64, kernel::userland::thread::sys_create::{closure#0}>";
+const THREAD_JOIN: &str = "kernel::userland::sched::with_current_process::<(i64, *mut kernel::idt::Frame), kernel::userland::thread::sys_join::{closure#0}>";
+const THREAD_WAIT: &str = "kernel::userland::sched::with_current_process::<kernel::userland::thread::WaitStep, kernel::userland::thread::sys_futex_wait::{closure#0}>";
+const THREAD_EXIT: &str = "kernel::userland::sched::with_current_process::<kernel::userland::thread::ExitOutcome, kernel::userland::thread::exit_current::{closure#0}>";
+const THREAD_TLS: &str = "kernel::userland::sched::with_current_process::<i64, kernel::userland::thread::sys_tls_set::{closure#0}>";
+const THREAD_SWITCH: &str = "kernel::userland::thread::switch_to_ready";
+const THREAD_ENSURE: &str = "kernel::userland::thread::ensure_main";
+const THREAD_FREE: &str = "kernel::userland::thread::free_index";
+const THREAD_RELEASE: &str = "kernel::userland::thread::release_pid";
+const THREAD_RETIRE: &str = "kernel::userland::thread::retire_stack";
+const PROCESS_EXIT: &str = "kernel::userland::process_exit";
+const HEAP_ALLOCATE: &str = "<linked_list_allocator::Heap>::allocate_first_fit";
+const HOLE_ALLOCATE: &str = "<linked_list_allocator::hole::HoleList>::allocate_first_fit";
 
 /// The fixed prefix a chain enters through. The frames are release-measured;
 /// the hop from `interrupt_dispatch` to the hook is the one declared edge.
@@ -131,17 +146,17 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "teardown-exit",
         entry: Entry::Exit,
-        tail: &[EXIT_CURRENT, TEARDOWN],
+        tail: &[PROCESS_EXIT, EXIT_CURRENT, TEARDOWN],
     },
     ChainSpec {
         name: "teardown-fault",
         entry: Entry::Irq,
-        tail: &[FAULT_HOOK, TERMINATE, TEARDOWN],
+        tail: &[FAULT_HOOK, TERMINATE, SCHED_EXIT, TEARDOWN],
     },
     ChainSpec {
         name: "teardown-kill",
         entry: Entry::Syscall,
-        tail: &[SPAWN, TERMINATE, TEARDOWN],
+        tail: &[SPAWN, TERMINATE, SCHED_EXIT, TEARDOWN],
     },
     ChainSpec {
         name: "schedule",
@@ -151,7 +166,7 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "exit-init",
         entry: Entry::Exit,
-        tail: &[EXIT_CURRENT, PUBLISH, INITIALIZE, ELF_PARSE],
+        tail: &[PROCESS_EXIT, EXIT_CURRENT, PUBLISH, INITIALIZE, ELF_PARSE],
     },
     ChainSpec {
         name: "fault-resume",
@@ -167,6 +182,52 @@ const CHAINS: &[ChainSpec] = &[
         name: "reset",
         entry: Entry::Irq,
         tail: &[RESET, PUBLISH, INITIALIZE, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "thread-create",
+        entry: Entry::Syscall,
+        tail: &[THREAD_DISPATCH, THREAD_CREATE, THREAD_ENSURE, THREAD_FREE],
+    },
+    ChainSpec {
+        name: "thread-alloc",
+        entry: Entry::Syscall,
+        tail: &[THREAD_DISPATCH, THREAD_CREATE, HEAP_ALLOCATE, HOLE_ALLOCATE],
+    },
+    ChainSpec {
+        name: "thread-join",
+        entry: Entry::Syscall,
+        tail: &[THREAD_DISPATCH, THREAD_JOIN, THREAD_SWITCH],
+    },
+    ChainSpec {
+        name: "thread-wait",
+        entry: Entry::Syscall,
+        tail: &[THREAD_DISPATCH, THREAD_WAIT, THREAD_SWITCH],
+    },
+    ChainSpec {
+        name: "thread-exit",
+        entry: Entry::Syscall,
+        tail: &[THREAD_DISPATCH, THREAD_EXIT, THREAD_SWITCH],
+    },
+    ChainSpec {
+        name: "thread-last-exit",
+        entry: Entry::Syscall,
+        tail: &[THREAD_DISPATCH, PROCESS_EXIT, EXIT_CURRENT, TEARDOWN],
+    },
+    ChainSpec {
+        name: "thread-tls",
+        entry: Entry::Syscall,
+        tail: &[THREAD_DISPATCH, THREAD_TLS, THREAD_ENSURE, THREAD_FREE],
+    },
+    ChainSpec {
+        name: "thread-teardown",
+        entry: Entry::Syscall,
+        tail: &[
+            THREAD_DISPATCH,
+            PROCESS_EXIT,
+            EXIT_CURRENT,
+            THREAD_RELEASE,
+            THREAD_RETIRE,
+        ],
     },
     ChainSpec {
         name: "tls-to-switch",
@@ -456,11 +517,16 @@ fn reachable_without_switch(tables: &Tables, root: &str, target: &str) -> bool {
 /// The one hop the disassembly cannot show: `interrupt_dispatch` reaches the
 /// vector hook through the IDT (a stored address, not a `call`).
 fn declared_entry_hop(from: &str, to: &str) -> bool {
-    from == INTERRUPT_DISPATCH
+    (from == INTERRUPT_DISPATCH
         && matches!(
             to,
             SYSCALL_HOOK | FAULT_HOOK | FAULT_RESUME | FIRST_FRAME | RESET
-        )
+        ))
+        // LLVM emits the ordinary NR_EXIT arm as a tail `jmp` to the shared
+        // adapter. Keeping the hook's terms is conservative; refusing to see
+        // the edge would make the teardown measurement fail closed for the
+        // wrong reason. Last-thread dispatch uses an ordinary call instead.
+        || (from == SYSCALL_HOOK && to == PROCESS_EXIT)
 }
 
 /// Measure every row against a threshold. `cargo xtask check` passes the
@@ -922,5 +988,12 @@ mod tests {
         let error = evaluate(&fixture.text()).expect_err("an unswitched TLS path");
         assert!(error.contains(TLS_OPEN), "{error}");
         assert!(error.contains("without passing through"), "{error}");
+    }
+
+    #[test]
+    fn the_shared_process_exit_tail_jump_is_a_declared_edge() {
+        assert!(declared_entry_hop(SYSCALL_HOOK, PROCESS_EXIT));
+        assert!(!declared_entry_hop(PROCESS_EXIT, SYSCALL_HOOK));
+        assert!(!declared_entry_hop(THREAD_DISPATCH, PROCESS_EXIT));
     }
 }
