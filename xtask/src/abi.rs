@@ -1211,12 +1211,12 @@ mod tests {
 
     /// The IPC handle is part of the ABI's cross-representation contract:
     /// `userlib::ipc_handle` must encode exactly what kernel `ipc::handle`
-    /// encodes (`IPC_TAG | slot`, slot only). A full PID leaked its
-    /// generation bits into the handle, the kernel read them as a huge slot
-    /// index and refused every send with EPERM — the tab shell's
-    /// shell→recycled-child key forward (the `tabshell` lane's F1).
+    /// encodes: slot + generation. Dropping the generation let a stale handle
+    /// alias a recycled slot's inbox (same class as the PID/surface/window
+    /// generation bugs). The kernel refuses a handle whose generation does not
+    /// match the live inbox owner / live PID.
     #[test]
-    fn userlib_ipc_handle_encodes_the_slot_only() {
+    fn userlib_ipc_handle_encodes_slot_and_generation() {
         // Kernel `src/userland/process.rs`: MAX_PROCS = 8, PID_SLOT_BITS = 8.
         const MAX_PROCS: u64 = 8;
         const SLOT_BITS: u32 = 8;
@@ -1225,20 +1225,25 @@ mod tests {
             for slot in 1..MAX_PROCS as u32 {
                 let pid = (generation << SLOT_BITS) | slot;
                 let handle = userlib::ipc_handle(pid);
-                assert_eq!(handle, userlib::IPC_TAG | u64::from(slot));
-                // The kernel decodes `handle - IPC_TAG` as the slot and
-                // refuses anything outside `1..MAX_PROCS`; every generation
-                // must decode to the same valid slot.
-                let decoded = handle - userlib::IPC_TAG;
-                assert!(
-                    (1..MAX_PROCS).contains(&decoded),
-                    "generation {generation} slot {slot} decoded to {decoded}"
-                );
+                // Layout: bits [63:32] = generation, bits [31:0] = IPC_TAG | slot.
+                assert_eq!(handle & 0xFFFF_FF00, userlib::IPC_TAG);
+                assert_eq!(handle & 0xFF, u64::from(slot));
+                assert_eq!(handle >> 32, u64::from(generation));
+                // Generation 0 preserves the old low-32 shape (no aliasing).
+                if generation == 0 {
+                    assert_eq!(handle, userlib::IPC_TAG | u64::from(slot));
+                }
             }
         }
-        // The exact regression: slot 2 with generation 1 (a recycled slot)
-        // must still address slot 2, never (1 << 8) | 2.
-        assert_eq!(userlib::ipc_handle(0x0102) - userlib::IPC_TAG, 2);
+        // The aliasing regression: same slot, different generation => different
+        // handle, so a stale handle from generation 1 cannot name generation 2.
+        let stale = userlib::ipc_handle((1 << SLOT_BITS) | 2);
+        let fresh = userlib::ipc_handle((2 << SLOT_BITS) | 2);
+        assert_ne!(stale, fresh);
+        assert_eq!(stale & 0xFF, 2);
+        assert_eq!(fresh & 0xFF, 2);
+        assert_eq!(stale >> 32, 1);
+        assert_eq!(fresh >> 32, 2);
     }
 
     /// The prose summary is a second, human-facing statement of the table's

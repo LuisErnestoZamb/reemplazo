@@ -22,9 +22,10 @@
 // every other line in this file is unsafe-free.
 #![deny(unsafe_code)]
 
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use super::process::{MAX_PROCS, decode_pid};
+use super::process::{MAX_PROCS, decode_pid, encode_pid};
+use super::sched;
 use super::sched::current_pid;
 use super::syscall::{EINVAL, EPERM};
 use super::userptr;
@@ -48,8 +49,13 @@ const IPC_TAG: u64 = 0x5000_0000;
 /// One inbox. `open == 0` means "no such channel": every operation on it
 /// fails, and a closed inbox can never be reopened by user code (the only
 /// writer of `open` on the close path is this module).
+///
+/// `owner_generation` records which PID generation owns the open inbox. It
+/// prevents a stale handle (same slot, older generation) from aliasing a
+/// recycled slot's inbox after the original process exited.
 struct Inbox {
     open: AtomicU8,
+    owner_generation: AtomicU32,
     len: AtomicUsize,
     data: [AtomicU8; IPC_CAP],
 }
@@ -58,6 +64,7 @@ impl Inbox {
     const fn new() -> Self {
         Self {
             open: AtomicU8::new(0),
+            owner_generation: AtomicU32::new(0),
             len: AtomicUsize::new(0),
             data: [const { AtomicU8::new(0) }; IPC_CAP],
         }
@@ -66,38 +73,60 @@ impl Inbox {
 
 static INBOXES: [Inbox; MAX_PROCS] = [const { Inbox::new() }; MAX_PROCS];
 
-/// Opaque handle for `pid`. Extracts the slot from the PID and encodes it.
-/// The user only ever passes this value back; it is not a raw slot index
-/// and no user code can construct an inbox address.
+/// Opaque handle for `pid`. Encodes the slot *and* the PID generation so a
+/// stale handle cannot alias a recycled slot (same class of bug fixed by the
+/// generation-checked PID/surface/window tables).
+///
+/// Layout (u64): bits [63:32] = generation, bits [31:8] = IPC_TAG,
+/// bits [7:0] = slot. The tag in the low 32 bits keeps the handle
+/// unmistakably IPC-owned; the generation in the high 32 bits makes the
+/// handle specific to one PID lifetime.
 #[inline]
 pub fn handle(pid: u32) -> u64 {
-    let (slot_decoded, _generation) = decode_pid(pid);
-    IPC_TAG | u64::from(slot_decoded)
+    let (slot_decoded, generation) = decode_pid(pid);
+    IPC_TAG | (u64::from(generation) << 32) | u64::from(slot_decoded)
 }
 
-fn decode(handle: u64) -> Option<usize> {
-    if handle < IPC_TAG {
+/// Decode an opaque IPC handle into `(slot, generation)`.
+///
+/// Rejects: missing tag, slot 0 (PID0 never owns an inbox), out-of-range
+/// slot. Generation is returned unchecked here; callers verify it against the
+/// live inbox owner / live PID.
+fn decode(handle: u64) -> Option<(usize, u32)> {
+    if handle & 0xFFFF_FF00 != IPC_TAG {
         return None;
     }
-    let pid = (handle - IPC_TAG) as usize;
-    if pid == 0 || pid >= MAX_PROCS {
+    let slot = (handle & 0xFF) as usize;
+    let generation = (handle >> 32) as u32;
+    if slot == 0 || slot >= MAX_PROCS {
         return None;
     }
-    Some(pid)
+    Some((slot, generation))
 }
 
 /// Open the current process's inbox the first time it needs one. PID0 (the
 /// ring-0 idle context) never owns an inbox.
+///
+/// Records the current PID generation so a stale handle from a previous
+/// lifetime of this slot cannot observe or mutate the new inbox.
 fn open_current() -> Option<&'static Inbox> {
-    let (slot_decoded, _generation) = decode_pid(current_pid());
-    let pid = usize::try_from(slot_decoded).ok()?;
-    let box_ = INBOXES.get(pid)?;
-    box_.open.store(1, Ordering::Relaxed);
+    let (slot_decoded, generation) = decode_pid(current_pid());
+    let slot = usize::try_from(slot_decoded).ok()?;
+    let box_ = INBOXES.get(slot)?;
+    // A recycled slot may carry a closed inbox from a previous generation.
+    // Reset ownership/length when opening for a (possibly new) generation.
+    if box_.open.load(Ordering::Relaxed) == 0
+        || box_.owner_generation.load(Ordering::Relaxed) != generation
+    {
+        box_.len.store(0, Ordering::Relaxed);
+        box_.owner_generation.store(generation, Ordering::Relaxed);
+        box_.open.store(1, Ordering::Release);
+    }
     Some(box_)
 }
 
 fn sys_send(target: u64, buf: u64, len: u64) -> i64 {
-    let Some(slot) = decode(target) else {
+    let Some((slot, generation)) = decode(target) else {
         return EPERM;
     };
     if len > IPC_CAP as u64 {
@@ -110,12 +139,28 @@ fn sys_send(target: u64, buf: u64, len: u64) -> i64 {
     // The first message opens the target's inbox: a child normally sends
     // before its parent has had a chance to call IpcRecv. Only a close (or a
     // forged/invalid handle) ever makes a channel unusable.
+    //
+    // Generation check: a stale handle (same slot, old generation) must not
+    // open or write a recycled slot's inbox. When opening a closed inbox we
+    // require the target PID to be live *with this generation*; when the inbox
+    // is already open we require the recorded owner generation to match.
     let box_ = match INBOXES.get(slot) {
         Some(b) if b.open.load(Ordering::Relaxed) == 0 => {
+            let pid = encode_pid(slot as u32, generation);
+            if !sched::process_is_live(pid) {
+                return EPERM;
+            }
+            b.len.store(0, Ordering::Relaxed);
+            b.owner_generation.store(generation, Ordering::Relaxed);
             b.open.store(1, Ordering::Release);
             b
         }
-        Some(b) => b,
+        Some(b) => {
+            if b.owner_generation.load(Ordering::Relaxed) != generation {
+                return EPERM;
+            }
+            b
+        }
         None => return EPERM,
     };
     let used = box_.len.load(Ordering::Relaxed).min(IPC_CAP);
@@ -202,7 +247,7 @@ pub fn dispatch_ipc(nr: u64, args: [u64; 6]) -> Option<i64> {
 /// Uses slot-based indexing (decoded from PID) to match entries created
 /// during handle() and open_current().
 pub fn release_pid(pid: u32) {
-    let (slot_decoded, _generation) = decode_pid(pid);
+    let (slot_decoded, generation) = decode_pid(pid);
     if slot_decoded == 0 {
         return;
     }
@@ -211,8 +256,15 @@ pub fn release_pid(pid: u32) {
         Err(_) => return,
     };
     if let Some(box_) = INBOXES.get(slot) {
-        box_.len.store(0, Ordering::Release);
-        box_.open.store(0, Ordering::Release);
+        // Only clear if this inbox belongs to the terminating generation.
+        // A stale release must not clobber a recycled slot's live inbox.
+        let open = box_.open.load(Ordering::Acquire);
+        let owner = box_.owner_generation.load(Ordering::Relaxed);
+        if open == 0 || owner == generation {
+            box_.len.store(0, Ordering::Release);
+            box_.owner_generation.store(0, Ordering::Relaxed);
+            box_.open.store(0, Ordering::Release);
+        }
     }
 }
 
