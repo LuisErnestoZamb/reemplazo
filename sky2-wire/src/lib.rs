@@ -604,7 +604,8 @@ pub const TX_CLASS_COUNT: usize = 4;
 /// Upper bounds (inclusive) of the first three classes; the fourth is open:
 ///
 /// - `<=512` — ACK-sized / control frames,
-/// - `<=1024` — sshd traffic and the MSS-capped netlog chunks (the 1c6bfa4 cap),
+/// - `<=1024` — sshd traffic and mid-sized netlog chunks (the 1c6bfa4 cap
+///   was removed 2026-12-08; netlog now transmits unbounded chunks),
 /// - `<=1460` — near-MSS TCP segments (IPv4 MSS at MTU 1500 is 1460),
 /// - `>1460` — MTU-sized frames, the "large-frame TX" suspect class.
 pub const TX_CLASS_BOUNDS: [usize; TX_CLASS_COUNT - 1] = [512, 1024, 1460];

@@ -343,43 +343,34 @@ pub fn pump(stack: &mut Stack) {
     if copied == 0 {
         return; // nothing new since the last poll
     }
-    // Workaround-probe for the 2026-12-07 MacBook run: netlog's first
-    // MTU-sized tx frame streamed zero bytes on the real sky2 while sshd's
-    // smaller frames worked. Keep every enqueue below the MSS and let later
-    // polls drain the rest; remove this cap once the large-frame root cause
-    // is fixed. One bounded send per pump preserves the existing poll budget.
-    const MAX_TX_CHUNK: usize = 1024;
-    let free = {
-        let sock = stack.sockets.get::<tcp::Socket>(handle);
-        sock.send_capacity().saturating_sub(sock.send_queue())
-    };
-    let len = copied.min(MAX_TX_CHUNK).min(free);
-    if len == 0 {
-        return; // tx full: the cursor commits only accepted bytes
-    }
+    // Issue #1 (2026-12-08): the 1c6bfa4 MSS cap is REMOVED; this is the
+    // original unbounded enqueue the cap was installed over. The hardware
+    // cycles showed the >1460-byte class completing with errors=0, and the
+    // original "streamed zero bytes" symptom was the client's fast-FIN
+    // pattern, not a sky2 TX fault. The instrumentation stays below: the
+    // stats line still reports, now without any cap engaging.
     let sent = stack
         .sockets
         .get_mut::<tcp::Socket>(handle)
-        .send_slice(&chunk[..len])
+        .send_slice(&chunk[..copied])
         .unwrap_or(0); // state changed under us → try again next poll
     stack.netlog_cursor = stack.netlog_cursor.wrapping_add(sent as u64);
-    // Issue-#1 instrumentation: when the cap engaged, classify the chunk
-    // with the same taxonomy the sky2 driver counters use (sky2-wire), and
-    // surface the driver's TX counters through this ring — the diagnosis
-    // channel the next hardware cycle reads. Bounded, no spam: the counters
-    // tick on every capped chunk, but the line prints at most once per
-    // second (a full backlog drains at ≤1024 B per poll, so an unbounded
-    // per-pump line would flood the very ring it diagnoses).
-    if copied > MAX_TX_CHUNK {
+    // Issue-#1 instrumentation: classify every transmitted chunk with the
+    // same taxonomy the sky2 driver counters use (sky2-wire), and surface
+    // the driver's TX counters through this ring — the diagnosis channel
+    // the next hardware cycle reads. Bounded, no spam: the counters tick
+    // on every chunk, but the line prints at most once per second (an
+    // unbounded per-pump line would flood the very ring it diagnoses).
+    {
         // SAFETY: pump-only writers, single core, and `pump` runs from
         // `Stack::poll` on the mainline — never re-entered, never from an
         // interrupt handler (those only `push` into the ring).
-        let (caps, line_due) = unsafe {
-            let c = &mut *addr_of_mut!(TX_CAPS);
-            let due = &mut *addr_of_mut!(TX_CAP_LINE_MS);
+        let (chunks, line_due) = unsafe {
+            let c = &mut *addr_of_mut!(TX_CHUNKS);
+            let due = &mut *addr_of_mut!(TX_CHUNK_LINE_MS);
             *c = c.wrapping_add(1);
             let now = crate::clock::now_ms();
-            let printable = now.saturating_sub(*due) >= TX_CAP_LINE_PERIOD_MS;
+            let printable = now.saturating_sub(*due) >= TX_CHUNK_LINE_PERIOD_MS;
             if printable {
                 *due = now;
             }
@@ -388,7 +379,7 @@ pub fn pump(stack: &mut Stack) {
         if line_due {
             let class = wire::tx_class_index(copied);
             serial_println!(
-                "netlog: tx chunk capped {copied}->{len} B (class {} of {:?}, caps total {caps})",
+                "netlog: tx chunk {copied} B (class {} of {:?}, chunks total {chunks})",
                 class,
                 wire::TX_CLASS_LABELS
             );
@@ -408,15 +399,15 @@ pub fn pump(stack: &mut Stack) {
     }
 }
 
-/// Total capped-chunk count since boot (the pump-only instrumentation
+/// Total transmitted-chunk count since boot (the pump-only instrumentation
 /// counter above).
-static mut TX_CAPS: u64 = 0;
-/// Last millisecond timestamp a cap-probe line was printed (rate limit).
-static mut TX_CAP_LINE_MS: u64 = 0;
-/// Minimum spacing between cap-probe lines: one second. Bounded output —
-/// a backlog that caps on every poll for a minute produces 60 lines, not
-/// thousands of ring-consuming prints.
-const TX_CAP_LINE_PERIOD_MS: u64 = 1_000;
+static mut TX_CHUNKS: u64 = 0;
+/// Last millisecond timestamp a chunk-probe line was printed (rate limit).
+static mut TX_CHUNK_LINE_MS: u64 = 0;
+/// Minimum spacing between chunk-probe lines: one second. Bounded output —
+/// a backlog that transmits on every poll for a minute produces 60 lines,
+/// not thousands of ring-consuming prints.
+const TX_CHUNK_LINE_PERIOD_MS: u64 = 1_000;
 /// Stack buffer for the sky2 stats line; sky2-wire's tests pin the
 /// worst-case (all-u64::MAX) line under 320 bytes, so 320 never truncates.
 const TX_STATS_LINE_BUF: usize = 320;
