@@ -59,6 +59,9 @@ const INITIALIZE: &str = "<kernel::userland::syscall::mm::ProcessMm>::initialize
 const PUBLISH: &str = "kernel::userland::syscall::mm::publish_process";
 const SYS_MMAP: &str = "kernel::userland::syscall::mm::sys_mmap";
 const SYS_MUNMAP: &str = "kernel::userland::syscall::mm::sys_munmap";
+/// The `munmap` syscall arm: `dispatch_inner` calls this wrapper, which
+/// resolves the mapping record and then calls [`SYS_MUNMAP`].
+const D5B_MUNMAP: &str = "kernel::userland::syscall::d5b::sys_munmap";
 const TEARDOWN: &str = "kernel::userland::syscall::mm::teardown_pid";
 const SPAWN: &str = "kernel::userland::spawn::dispatch_spawn";
 const TERMINATE: &str = "kernel::userland::spawn::terminate";
@@ -141,7 +144,7 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "munmap",
         entry: Entry::Syscall,
-        tail: &[SYS_MUNMAP],
+        tail: &[D5B_MUNMAP, SYS_MUNMAP],
     },
     ChainSpec {
         name: "teardown-exit",
@@ -953,6 +956,39 @@ mod tests {
             error.contains(SYS_MMAP) && error.contains(INITIALIZE),
             "{error}"
         );
+    }
+
+    /// The accumulation adds the entry term and every frame. Assigning the
+    /// frame sum to `bytes` instead of adding it (`bytes = frames…sum()`)
+    /// leaves the growth test green because that test only compares a delta;
+    /// this one pins the absolute totals.
+    #[test]
+    fn a_chain_total_keeps_the_entry_term_and_every_frame() {
+        let report = evaluate(&Fixture::baseline().text()).expect("baseline model");
+        assert_eq!(
+            report.entry,
+            40 + 2 * 8 + 15 * 8 + 8,
+            "CPU + stub + GPRs + RA"
+        );
+        for row in &report.rows {
+            let frames: usize = row.frames.iter().map(|(_, frame)| *frame).sum();
+            assert_eq!(
+                row.bytes,
+                report.entry
+                    + ENTRY_ALIGN_SLACK
+                    + frames
+                    + RETURN_ADDRESS_BYTES * (row.frames.len() - 1),
+                "row `{}` must include the entry term and every frame",
+                row.name
+            );
+        }
+        let spawn = report
+            .rows
+            .iter()
+            .find(|row| row.name == "spawn")
+            .expect("spawn row");
+        // 6 names: five 100 B frames around dispatch_inner's 440 B + 5 returns.
+        assert_eq!(spawn.bytes, 184 + 15 + 940 + 5 * 8);
     }
 
     /// F2-2's own mutation: a real 512 B growth in `dispatch_inner` must flip

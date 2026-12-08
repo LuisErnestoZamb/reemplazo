@@ -275,6 +275,11 @@ fn sys_destroy(id: u64) -> Result<(), i64> {
 
 /// Dispatch one window syscall. `None` means "not mine", preserving the final
 /// ENOSYS fallthrough for every unknown number.
+/// Dispatch boundary: `#[inline(never)]` keeps this frame out of
+/// `dispatch_inner`'s prologue, so the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) measures one dispatcher per frame
+/// instead of summing every inlined arm into one bloated function.
+#[inline(never)]
 pub fn dispatch_gfx_window(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_GFX_WINDOW_CREATE => {

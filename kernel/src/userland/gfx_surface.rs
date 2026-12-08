@@ -571,6 +571,11 @@ fn sys_unmap(handle: i64) -> i64 {
 
 /// Dispatch one shared-surface syscall. `None` means "not mine", preserving
 /// the chain's final ENOSYS fallthrough for every unknown number.
+/// Dispatch boundary: `#[inline(never)]` keeps this frame out of
+/// `dispatch_inner`'s prologue, so the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) measures one dispatcher per frame
+/// instead of summing every inlined arm into one bloated function.
+#[inline(never)]
 pub fn dispatch_gfx_surface(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_GFX_SURFACE_CREATE => sys_create(args[0], args[1]),

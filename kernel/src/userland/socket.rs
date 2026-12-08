@@ -513,6 +513,11 @@ pub fn sys_close(fd: i64) -> i64 {
 }
 
 /// Dispatch one socket syscall. `None` means "not mine".
+/// Dispatch boundary: `#[inline(never)]` keeps this frame out of
+/// `dispatch_inner`'s prologue, so the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) measures one dispatcher per frame
+/// instead of summing every inlined arm into one bloated function.
+#[inline(never)]
 pub fn dispatch_socket(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         67 => sys_bind(args[0] as i64, args[1], args[2], args[3]),

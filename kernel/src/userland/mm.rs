@@ -700,6 +700,15 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
 }
 
 /// `munmap(address, len) -> 0`: release exactly one mapping from `sys_mmap`.
+///
+/// `#[inline(never)]`: the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) models the `munmap` chain
+/// (`dispatch_inner → sys_munmap`) and measures its frame from the
+/// disassembly. A release build that inlines this body into `dispatch_inner`
+/// erases the call edge and the symbol, which makes the gate red rather than
+/// wrong: a call target it cannot see cannot be measured. This is the pin that
+/// keeps the modeled edge real; `munmap` is not hot.
+#[inline(never)]
 pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
     let irq = IrqGuard::new();
     let pid = sched::current_pid();

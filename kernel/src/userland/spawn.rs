@@ -669,6 +669,16 @@ fn sys_wait_any(out: u64, out_len: u64, opts: u64) -> i64 {
 /// number. IPC numbers are delegated to [`super::ipc`] here, and `pipe_create`
 /// (60) lives in [`super::pipe::dispatch_pipe`] — its own arm in `syscall.rs`
 /// beside the pipe-fd `close`/`read`/`write` it must claim before `fs`.
+///
+/// `#[inline(never)]`: the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) models the `spawn` and `teardown-kill` chains
+/// *through* this function (`dispatch_inner → dispatch_spawn → load`) and
+/// measures each frame from the disassembly. A release build that inlines this
+/// body into `dispatch_inner` erases the call edge and the symbol (observed
+/// after the pipe dispatch collapse), which makes the gate red rather than
+/// wrong: a call target it cannot see cannot be measured. This is the pin that
+/// keeps the modeled edge real; the spawn path is not hot.
+#[inline(never)]
 pub fn dispatch_spawn(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_SPAWN => sys_spawn(args[0], args[1], args[2], args[3]),

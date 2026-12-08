@@ -407,6 +407,11 @@ fn sys_vga_peek(x: u64, y: u64) -> i64 {
 ///
 /// Returns `None` for an unknown number so the caller can fall through to
 /// its own `ENOSYS` arm; `Some(result)` for every number owned here.
+/// Dispatch boundary: `#[inline(never)]` keeps this frame out of
+/// `dispatch_inner`'s prologue, so the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) measures one dispatcher per frame
+/// instead of summing every inlined arm into one bloated function.
+#[inline(never)]
 pub fn dispatch_extra(nr: u64, args: [u64; 6]) -> Option<i64> {
     // The scheduler already publishes the process's real VMA list on every
     // context switch, and `mmap`/`munmap` republish it after each commit, so

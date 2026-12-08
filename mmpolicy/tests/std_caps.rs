@@ -623,6 +623,27 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
             "D6 thread/TLS contract is missing: {required}"
         );
     }
+    // D6 F2: a finite futex wait with no sibling must hand the CPU to another
+    // ready process before it idles in-syscall (a caller-supplied seconds-long
+    // timeout used to stall every other process).
+    let futex_idle_arm = kernel_thread
+        .split("Some(WaitStep::Idle) | None =>")
+        .nth(1)
+        .expect("the futex idle arm");
+    let futex_yield = futex_idle_arm
+        .find("sched::yield_current(frame)")
+        .expect("a finite futex wait with no sibling must yield to another process");
+    let futex_idle = futex_idle_arm
+        .find("idle_syscall()")
+        .expect("the bounded idle fallback");
+    assert!(
+        futex_yield < futex_idle,
+        "yield before idling ({futex_yield} < {futex_idle}): a ready process must run"
+    );
+    assert!(
+        futex_idle_arm[futex_yield..].contains("return (0, next);"),
+        "the yielded wait returns 0 (spurious wake) and the next frame"
+    );
     assert!(
         kernel_sched.contains("super::thread::preempt(p, frame)"),
         "the PIT path must offer the current CPL3 frame to thread preemption"
@@ -630,6 +651,28 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     assert!(
         kernel_sched.contains("RFLAGS_IF | 0x2"),
         "the initial CPL3 frame must be interruptible or PIT preemption is vacuous"
+    );
+    // D6 F1: the ring-3 gate in the PIT path. Deleting it (preempting a ring-0
+    // syscall frame) survives every host gate, so pin its presence, its order
+    // and its early return here.
+    let kernel_pit = include_str!("../../kernel/src/pit.rs");
+    assert!(
+        kernel_pit.contains("(*frame).cs & 3"),
+        "the PIT tick must classify the interrupted frame's CPL"
+    );
+    let pit_gate = kernel_pit
+        .find("if !from_user {")
+        .expect("the ring-3 gate: a ring-0 tick must not reschedule");
+    let pit_switch = kernel_pit
+        .find("crate::userland::sched::on_tick(frame)")
+        .expect("the PIT path must offer a CPL3 frame to the scheduler");
+    assert!(
+        pit_gate < pit_switch,
+        "the CPL gate must precede the preemption call ({pit_gate} < {pit_switch})"
+    );
+    assert!(
+        kernel_pit[pit_gate..pit_switch].contains("return frame;"),
+        "a ring-0 frame must return unchanged, never be rescheduled"
     );
     let stack_budget = include_str!("../../xtask/src/stack_budget.rs");
     for row in [

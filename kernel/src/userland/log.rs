@@ -53,6 +53,11 @@ fn sys_log_read(seq: u64, buf: u64, len: u64) -> i64 {
 }
 
 /// Additive dispatch hook, chained from `syscall::dispatch_inner`.
+/// Dispatch boundary: `#[inline(never)]` keeps this frame out of
+/// `dispatch_inner`'s prologue, so the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) measures one dispatcher per frame
+/// instead of summing every inlined arm into one bloated function.
+#[inline(never)]
 pub fn dispatch_log(nr: u64, args: [u64; 6]) -> Option<i64> {
     match nr {
         NR_LOG_WRITE => Some(sys_log_write(args[0], args[1])),

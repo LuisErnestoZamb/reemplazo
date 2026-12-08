@@ -227,6 +227,11 @@ pub fn inherit(parent: u32, child: u32) {
 /// One chain arm for the S3 process/stdio family: `pipe_create` (60) and the
 /// pipe-fd `close`/`read`/`write` (11..=13). `None` means "not a pipe", so the
 /// next arm in `syscall.rs` (`fs`) sees every other descriptor unchanged.
+/// Dispatch boundary: `#[inline(never)]` keeps this frame out of
+/// `dispatch_inner`'s prologue, so the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) measures one dispatcher per frame
+/// instead of summing every inlined arm into one bloated function.
+#[inline(never)]
 pub fn dispatch_pipe(nr: u64, args: [u64; 6]) -> Option<i64> {
     if nr == NR_PIPE_CREATE {
         return Some(sys_pipe_create(args[0], args[1]));

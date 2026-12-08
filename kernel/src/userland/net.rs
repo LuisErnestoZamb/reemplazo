@@ -840,6 +840,11 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
 
 /// Dispatch one hito-5 syscall. `None` means "not mine", so the caller's
 /// `ENOSYS` fallthrough stays unchanged.
+/// Dispatch boundary: `#[inline(never)]` keeps this frame out of
+/// `dispatch_inner`'s prologue, so the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) measures one dispatcher per frame
+/// instead of summing every inlined arm into one bloated function.
+#[inline(never)]
 pub fn dispatch_net(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_DNS_RESOLVE => sys_dns(args[0], args[1], args[2], args[3]),

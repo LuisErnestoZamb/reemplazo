@@ -316,6 +316,11 @@ fn sys_wait_event(buf: u64, len: u64, timeout_ms: u64) -> i64 {
 
 /// Dispatch one ring-3 event syscall. `None` preserves the final ENOSYS
 /// fallthrough for every number this service does not own.
+/// Dispatch boundary: `#[inline(never)]` keeps this frame out of
+/// `dispatch_inner`'s prologue, so the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) measures one dispatcher per frame
+/// instead of summing every inlined arm into one bloated function.
+#[inline(never)]
 pub fn dispatch_gfx_event(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_GFX_EVENT_READ => sys_event_read(args[0], args[1]),

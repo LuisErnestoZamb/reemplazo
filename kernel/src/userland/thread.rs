@@ -681,8 +681,18 @@ fn sys_futex_wait(
         match step {
             Some(WaitStep::Return(result, next)) => return (result, next),
             Some(WaitStep::Idle) | None => {
+                // No sibling in this process can run, but another process may
+                // be ready: hand the CPU over at the syscall boundary instead
+                // of holding the machine in this wait until the deadline. The
+                // wait returns 0 (a spurious wake, which futex waiters must
+                // tolerate because they re-check the word) and resumes at its
+                // saved frame when the scheduler picks it again.
+                let next = sched::yield_current(frame);
+                if !core::ptr::eq(next, frame) {
+                    return (0, next);
+                }
                 // SAFETY: no scheduler or TCB borrow is live here. This is the
-                // bounded, finite-deadline fallback when no sibling can run;
+                // bounded, finite-deadline fallback when nothing else can run;
                 // IRQ0 advances the same monotonic clock and restores IF=0.
                 unsafe { crate::power::idle_syscall() };
             }

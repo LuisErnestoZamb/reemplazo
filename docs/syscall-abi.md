@@ -396,9 +396,11 @@ the table above records.
   `EAGAIN`. Deadlines use the saturating `clock::now_ns()` epoch. The PIT scans
   bounded waiter state even on ring-0 ticks. An indefinite wait with no
   runnable sibling is `EINVAL` (the no-progress rule), never a permanent park.
-  A finite wait with no runnable sibling sleeps on its own ring-0 syscall
-  context until a sibling becomes ready or the deadline expires; other
-  processes do not run during that fallback.
+  A finite wait with no runnable sibling first yields the CPU to any other
+  ready process at the syscall boundary, returning `0` (a spurious wake the
+  caller must re-check against the word); only when no process is ready does
+  it sleep on its own ring-0 syscall context until a sibling becomes ready or
+  the deadline expires.
 - **57 `futex_wake`** validates the four-byte address, then wakes at most
   `count` same-process waiters by virtual-address identity and returns the
   actual number. `count == 0` is `EINVAL`; `u32::MAX` wakes all. It never reads

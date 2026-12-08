@@ -444,6 +444,11 @@ fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
 /// but live in `pipe`'s own table, which claims only its own tagged fds; it
 /// has its own arm **before** this one in `syscall.rs` (`pipe::dispatch_pipe`),
 /// so every fd reaching the loop below is a volume fd or foreign.
+/// Dispatch boundary: `#[inline(never)]` keeps this frame out of
+/// `dispatch_inner`'s prologue, so the release-derived stack gate
+/// (`xtask/src/stack_budget.rs`) measures one dispatcher per frame
+/// instead of summing every inlined arm into one bloated function.
+#[inline(never)]
 pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_OPEN => sys_open(args[0], args[1], args[2]),
