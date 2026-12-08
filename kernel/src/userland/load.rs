@@ -89,6 +89,15 @@ enum LoadState {
 /// `NR_SPAWN` path is not the deepest per-PID kernel-stack user (measured
 /// 9,096 B of the 16 KiB stack before this scratch existed).
 ///
+/// What is **not** here (F3-2): the parsed `ElfImage` (672 B) is a local in
+/// [`parse_and_map`], so the image still sits on the per-PID stack through
+/// that frame — the 1,480 B loader frame measured when this scratch landed is
+/// consistent with that, and this scratch never held the image. Only the page
+/// table and the process handle are static. `mmpolicy/tests/std_caps.rs`
+/// records the same correction (`50f26cb`), including that its transcribed
+/// frame constants are a historical record and **not** a release-codegen
+/// regression detector: only a release-derived gate detects frame drift.
+///
 /// Mutual exclusion is established by this code, not assumed: every access
 /// goes through [`IrqGuard`] (RFLAGS.IF saved and masked for the access
 /// window) and through the latches below. The boot path runs with interrupts
