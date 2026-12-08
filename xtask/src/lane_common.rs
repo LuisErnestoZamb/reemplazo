@@ -1384,6 +1384,11 @@ mod tests {
     /// back to 30 s must turn this red.
     #[test]
     fn smoke_user_budget_exceeds_smoke_budget() {
+        // Pin the exact value, not just the ordering: the operator's RED run
+        // timed out at `USER_RUN_OK` under 30 s, so silently dropping back to
+        // 30 s (or below) must be a test failure, not a quiet regression.
+        assert_eq!(SMOKE_USER_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(SMOKE_TIMEOUT, Duration::from_secs(30));
         assert!(
             SMOKE_USER_TIMEOUT > SMOKE_TIMEOUT,
             "SMOKE_USER_TIMEOUT ({SMOKE_USER_TIMEOUT:?}) must exceed SMOKE_TIMEOUT \
