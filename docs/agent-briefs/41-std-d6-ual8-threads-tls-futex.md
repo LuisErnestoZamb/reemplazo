@@ -1632,6 +1632,22 @@ implementer must not start until it is taken.
   slice is required before the slice is trusted or described as verified
   (D-13).
 
+## 19. Amendment — the operator settled the model (D-33) and confirmed the numbers (D-15)
+
+**Added 2026-12-08 (docs-only; no gates run).** Two facts this packet's §3 and §2 must be read
+against after this section's date:
+
+- **D-33 — the threading model is PREEMPTIVE (Option B, §3.2), the operator's choice.** §3's heading
+  ("**PROPOSED, not decided**"), its §3.1 "Option A — cooperative (recommended)" and the §14.2 note
+  *"Do not 'improve' the park into a preemptive switch"* are **superseded**. Implement §3.2 plus §3.3:
+  the timer tick drives thread switches; `pit.rs`'s ring-0 gate becomes conditional; every thread
+  chain gains its IRQ-entry term (§6); §12.4's starvation-guard mutation applies; the review surface
+  widens to the interrupt path. Where §3.1 and §5/§6 describe cooperative-only state (a park that
+  never preempts), read them through §3.2's preemptive model.
+- **D-15 — the syscall numbers are settled and this packet already matches them exactly** (verified
+  against `91-decisions-ledger.md`): **52** `thread_create`, **53** `thread_join`, **54**
+  `thread_exit`, **55** `tls_set`, **56** `futex_wait`, **57** `futex_wake`. No change to §2.
+
 
 
 
