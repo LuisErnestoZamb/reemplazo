@@ -32,6 +32,7 @@ pub mod sched;
 pub mod socket;
 pub mod spawn;
 pub mod syscall;
+pub mod thread;
 pub mod userptr;
 pub mod vfs;
 pub mod vgaservice;
