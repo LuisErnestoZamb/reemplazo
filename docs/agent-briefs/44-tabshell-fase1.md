@@ -123,7 +123,7 @@ Ready — never `schedule(dead_frame)` (which would `iretq` back into the fault)
 1. **Two ring-3 processes presenting windows at once.** Every existing proof
    (`USER_WINDOW_OK`, `desktoptest`) has exactly one user window.
 2. **A ring-3 crate linked against `user-gpui` executing in the guest.** G1 is
-   host-tested only (`31-ual10-gpui-shaped-api.md:161` — "G1 stays
+   host-tested only (GPUI packet 31 — deleted, landed, see git log; "G1 stays
    host-only"); G2's `USER_GPUI_OK` was superseded by D-40 (`README.md:45` —
    "G2–G5 superseded by the tab-shell gates").
 3. **Three or more live user processes** (shell + two tabs). The scheduler's

@@ -260,7 +260,7 @@ falls back to delta integration with the clamp drift **reported, not hidden**.
 
 **I3 — the chrome (consumer of packet 50's Increment 4, no duplicated scope).**
 Packet 50 Increment 4 owns the bar/dialog/palette code
-(`docs/agent-briefs/50-visual-wm-parity.md:168-175`: launcher, open-tabs list,
+(packet 50 — deleted, landed, see git log: launcher, open-tabs list,
 clock, per-chip close, one modal dialog, gpui primitives). 52 adds only the
 **pointer-driven interaction states** on that chrome (hover/press/focus from I2's
 records) and **uses** the dialog primitive for I4's Open/Save. Sequencing (D-28):
