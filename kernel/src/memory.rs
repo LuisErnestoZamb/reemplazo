@@ -420,8 +420,10 @@ mod user_space {
     pub enum UserMapError {
         /// Address outside `[USER_BASE, USER_END)`.
         NotUserAddress,
-        /// No table frames left (table inventory full or allocator exhausted).
+        /// No table-frame slots left in this page-table inventory.
         TableLimit,
+        /// The frame allocator could not provide a fresh 4 KiB frame.
+        NoFrames,
         /// Data-page inventory full.
         PageLimit,
         /// A page-table entry already pointed somewhere: refuse to leak the
@@ -572,7 +574,7 @@ mod user_space {
         if entry & PT_PRESENT != 0 {
             return Frame::from_phys(entry & PHYS_MASK).ok_or(UserMapError::UntrackedFrame);
         }
-        let frame = alloc_zeroed().ok_or(UserMapError::TableLimit)?;
+        let frame = alloc_zeroed().ok_or(UserMapError::NoFrames)?;
         if let Err(error) = space.push_table(frame) {
             // `push_table` refused the slot, so this fresh table is in no
             // inventory and `parent`'s entry is still absent (that write is
