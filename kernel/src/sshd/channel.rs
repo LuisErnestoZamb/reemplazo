@@ -223,6 +223,13 @@ pub(super) fn channel_phase(stack: &mut Stack, wire: &mut Conn<'_, '_>) -> Wire 
     }
 }
 
+/// The self-terminating shell builtins the remote console may run. Must
+/// stay in sync with the arms of `shell::execute` (a name here that the
+/// shell does not know only prints its own hint).
+const SSH_EXECUTABLE: [&str; 10] = [
+    "help", "echo", "about", "uptime", "meminfo", "netinfo", "ping", "resolve", "disks", "fan",
+];
+
 /// The S5b internal command handler: `echo <args>` only. A real shell
 /// (pipes, builtins, git-upload-pack) is the later shell/session
 /// milestone; this exists so bytes demonstrably cross the channel.
@@ -317,17 +324,23 @@ pub(super) fn run_command(
         out[..len].copy_from_slice(&msg[..len]);
         return (out, len, 2);
     }
-    if let Some(line_bytes) = rest.strip_prefix(b"sh ") {
-        // The remote console: run one *self-terminating* shell builtin
-        // and return exactly what the VGA would have shown (console.rs
-        // captures every mirrored print). Interactive apps (apps, tui,
-        // edit, ai) read the physical keyboard and would wedge the
-        // single exec channel — refused, not attempted.
-        const SSH_EXECUTABLE: [&str; 10] = [
-            "help", "echo", "about", "uptime", "meminfo", "netinfo", "ping", "resolve", "disks",
-            "fan",
-        ];
-        let line = core::str::from_utf8(line_bytes.trim_ascii()).unwrap_or("");
+    // The remote console: run one *self-terminating* shell builtin and
+    // return exactly what the VGA would have shown (console.rs captures
+    // every mirrored print). Interactive apps (apps, tui, edit, ai) read
+    // the physical keyboard and would wedge the single exec channel —
+    // refused, not attempted. Besides `sh <builtin>`, a bare builtin name
+    // reaches the same path (Issue #16): the hardware cycle's `fan`
+    // commands were unreachable in bring-up mode because this dispatcher
+    // only accepted them one level down under `sh `.
+    let sh_line = rest.strip_prefix(b"sh ");
+    let bare_line = core::str::from_utf8(rest).unwrap_or("");
+    let bare_cmd = bare_line.split_whitespace().next().unwrap_or("");
+    let line = match sh_line {
+        Some(inner) => Some(core::str::from_utf8(inner.trim_ascii()).unwrap_or("")),
+        None if SSH_EXECUTABLE.contains(&bare_cmd) => Some(bare_line),
+        None => None,
+    };
+    if let Some(line) = line {
         let cmd = line.split_whitespace().next().unwrap_or("");
         if !SSH_EXECUTABLE.contains(&cmd) {
             let msg = alloc::format!(
