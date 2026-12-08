@@ -636,6 +636,14 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             stack.set_static_ipv4_at(hwtest::ADDR, hwtest::PREFIX, hwtest::GW);
         }
         keyboard::init();
+        // Packet 52 I2: the desktop uses the same pointer bring-up as the tab
+        // shell. USB HID boot-pointer reports cover the MacBook trackpad; the
+        // i8042 AUX path covers an external PS/2 mouse. Both are soft failures:
+        // a pointer-less machine still reaches the keyboard-only desktop.
+        mouse::init();
+        if !mouse::available() && !usb::pointer_available() {
+            serial_println!("DESKTOP_MOUSE_UNAVAILABLE");
+        }
         // Packet 52 B2: the desktop owns the whole panel — a mirrored console
         // band would repaint the top half over the compositor's frame (the
         // "media pantalla" the operator photographed). `boot_proof(false)`
