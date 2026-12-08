@@ -827,45 +827,27 @@ pub(crate) fn iso(root: &Path) -> bool {
 }
 
 /// Dedicated ISO for the F0 flag-boot netinstall proof (packet 51, shape A).
-/// Builds the normal ISO, then makes the netinstall menuentry the default
-/// (default=1, timeout=0) as a post-step so the normal ISO build and its
-/// default entry remain untouched. The netinstall entry is the same second
-/// menuentry carried by the template; no iso_inner_ex parameter is added.
+/// Builds through `iso_inner_ex` with the `netinstall` flag, which makes the
+/// netinstall menuentry the default (`set default=1`) **before** grub-mkrescue
+/// assembles the image, so the normal ISO's own default entry stays untouched.
+/// The netinstall entry is the same second menuentry carried by the template.
+///
+/// Until 2026-12-08 this rewrote the staged `target/iso-root/boot/grub/grub.cfg`
+/// *after* `iso()` returned — i.e. after grub-mkrescue had already copied the
+/// tree into `os.iso`. The booted image kept `set default=0`, ran the ordinary
+/// entry's full proof chain and printed `NETINST_OK`, so the `install.flag`
+/// branch (whose `NETINSTALL_MODE_OK` the lane asserts) never ran.
 pub(crate) fn iso_netinstall(root: &Path) -> bool {
-    if !iso(root) {
-        return false;
-    }
-    let cfg_path = root.join("target/iso-root/boot/grub/grub.cfg");
-    let cfg = match std::fs::read_to_string(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!(
-                "xtask netinstall-iso: cannot read {}: {e}",
-                cfg_path.display()
-            );
-            return false;
-        }
-    };
-    let cfg = cfg.replacen("set default=0", "set default=1", 1);
-    if !cfg.contains("set default=1") || !cfg.contains("menuentry \"reemplazo (netinstall)\"") {
-        eprintln!("xtask netinstall-iso: could not make netinstall entry the default");
-        return false;
-    }
-    if let Err(e) = std::fs::write(&cfg_path, cfg) {
-        eprintln!(
-            "xtask netinstall-iso: cannot write {}: {e}",
-            cfg_path.display()
-        );
-        return false;
-    }
-    true
+    iso_inner_ex(
+        root, false, false, false, false, false, false, false, false, false, true,
+    )
 }
 
 /// Dedicated ISO whose one GRUB entry is `reemplazo-desktop` and whose
 /// `hello` module is the actual standalone `user-desktop` ELF.
 pub(crate) fn iso_desktop(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, false, false, true, false, false, false, false,
+        root, false, false, false, false, true, false, false, false, false, false,
     )
 }
 
@@ -873,7 +855,7 @@ pub(crate) fn iso_desktop(root: &Path) -> bool {
 /// into the WM boot path; the ordinary ISO and all of its assertions stay put.
 pub(crate) fn iso_wm(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, false, false, false, false, true, false, false,
+        root, false, false, false, false, false, false, true, false, false, false,
     )
 }
 
@@ -911,7 +893,7 @@ pub(crate) fn iso_tabshell(root: &Path) -> bool {
         return false;
     }
     if !iso_inner_ex(
-        root, false, false, false, false, false, false, false, false, true,
+        root, false, false, false, false, false, false, false, false, true, false,
     ) {
         return false;
     }
@@ -1000,7 +982,7 @@ fn stage_tabshell_sshd_module(root: &Path) -> bool {
 /// exclusively user-git, not user-desktop.
 pub(crate) fn iso_git(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, false, false, false, true, false, false, false,
+        root, false, false, false, false, false, true, false, false, false, false,
     )
 }
 
@@ -1015,7 +997,7 @@ pub(crate) fn iso_git(root: &Path) -> bool {
 /// image and the desktop's `user-desktop` image.
 pub(crate) fn iso_stdhello(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, true, false, false, false, false, true, false,
+        root, false, false, true, false, false, false, false, true, false, false,
     )
 }
 
@@ -1105,7 +1087,7 @@ pub(crate) fn iso_inner(
     shell: bool,
 ) -> bool {
     iso_inner_ex(
-        root, hwtest, user_mode, demo, shell, false, false, false, false, false,
+        root, hwtest, user_mode, demo, shell, false, false, false, false, false, false,
     )
 }
 
@@ -1121,6 +1103,7 @@ fn iso_inner_ex(
     wm: bool,
     stdhello: bool,
     tabshell: bool,
+    netinstall: bool,
 ) -> bool {
     if !build_kernel(root) {
         return false;
@@ -1493,6 +1476,37 @@ fn iso_inner_ex(
         eprintln!("xtask: cannot write install.flag: {e}");
         return false;
     }
+    // F0 flag-boot ISO: make the netinstall menuentry the default *inside* the
+    // image, before grub-mkrescue copies the tree into `os.iso`. Rewriting the
+    // staged config after the build (the pre-2026-12-08 `iso_netinstall`) left
+    // the booted ISO at `set default=0`, so the ordinary entry ran and the
+    // `install.flag` branch — the one that prints NETINSTALL_MODE_OK — never
+    // did.
+    if netinstall {
+        let cfg_path = boot_dir.join("grub.cfg");
+        let cfg = match std::fs::read_to_string(&cfg_path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!(
+                    "xtask netinstall-iso: cannot read {}: {e}",
+                    cfg_path.display()
+                );
+                return false;
+            }
+        };
+        let cfg = cfg.replacen("set default=0", "set default=1", 1);
+        if !cfg.contains("set default=1") || !cfg.contains("menuentry \"reemplazo (netinstall)\"") {
+            eprintln!("xtask netinstall-iso: could not make the netinstall entry the default");
+            return false;
+        }
+        if let Err(e) = std::fs::write(&cfg_path, cfg) {
+            eprintln!(
+                "xtask netinstall-iso: cannot write {}: {e}",
+                cfg_path.display()
+            );
+            return false;
+        }
+    }
     // I1b: the config embedded in the installed disk's core.img.
     if let Err(e) = std::fs::write(iso_root.join("boot/early.cfg"), GRUB_EARLY_CFG) {
         eprintln!("xtask: cannot write early.cfg: {e}");
@@ -1618,6 +1632,59 @@ mod tests {
         assert!(
             !stage_body.contains("iso_root.join(INTEROP_KEY_FILE)"),
             "the host private key must never be read from the ISO root"
+        );
+    }
+
+    /// Packet 51 F0 / the 2026-12-08 `smoke-install` lane failure: the
+    /// netinstall default must be written into the staged config **before**
+    /// grub-mkrescue builds the image. The old post-step edited a file the
+    /// booted ISO no longer reads, so the image kept `set default=0`, booted
+    /// the ordinary entry, printed `NETINST_OK` from the normal chain, and the
+    /// `install.flag` branch's `NETINSTALL_MODE_OK` never ran.
+    #[test]
+    fn the_netinstall_default_is_written_before_the_iso_is_built() {
+        let source = include_str!("build.rs");
+
+        // `iso_netinstall` no longer patches the config after the build.
+        let at = source
+            .find("pub(crate) fn iso_netinstall(")
+            .expect("iso_netinstall");
+        let body = &source[at..];
+        let body = &body[..body.find("\n}\n").expect("iso_netinstall body")];
+        let build = body.find("iso_inner_ex(").expect("the build call");
+        assert!(
+            !body[build..].contains("grub.cfg"),
+            "the config must be rewritten inside the build, not after it"
+        );
+        let args = &body[build..];
+        let args = &args[..args.find(')').expect("the call's argument list")];
+        let args: Vec<&str> = args
+            .split_once('(')
+            .expect("the call's opening parenthesis")
+            .1
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .collect();
+        assert_eq!(args.len(), 11, "root + ten mode flags");
+        assert_eq!(args[10], "true", "the netinstall flag must be set");
+
+        // `iso_inner_ex`: the default rewrite precedes grub-mkrescue.
+        let build_fn = source.find("fn iso_inner_ex(").expect("iso_inner_ex");
+        let signature = &source[build_fn..];
+        let signature = &signature[..signature.find("-> bool {").expect("signature")];
+        assert!(
+            signature.contains("netinstall: bool"),
+            "iso_inner_ex must take the netinstall flag"
+        );
+        let rest = &source[build_fn..];
+        let rewrite = rest
+            .find("\"set default=1\"")
+            .expect("the netinstall default rewrite");
+        let mkrescue = rest.find("\"grub-mkrescue\"").expect("grub-mkrescue");
+        assert!(
+            rewrite < mkrescue,
+            "a config rewritten after grub-mkrescue is not in the ISO"
         );
     }
 
@@ -2062,7 +2129,7 @@ mod tests {
     /// F0 shape A (critic #3): the netinstall ISO post-step makes the
     /// netinstall menuentry the default without touching the default entry.
     #[test]
-    fn netinstall_iso_poststep_makes_second_entry_default() {
+    fn netinstall_iso_default_makes_second_entry_default() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let cfg = std::fs::read_to_string(root.join("iso/boot/grub/grub.cfg"))
             .expect("grub.cfg readable");
