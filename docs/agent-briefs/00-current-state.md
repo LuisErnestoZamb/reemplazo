@@ -40,7 +40,7 @@ than its author has reviewed it.
 4. **D5b** (45–51), **D7 / UAL-9** (58–60).
 5. **B2d** — after packet `34`'s correction re-review.
 6. **H2/H2b review fixes** — after packet `42` is committed + reviewed. **G1 landed, so `xtask/src/build.rs` is free**, but D-28 sequencing still applies.
-7. **D4's 8-F3 backlog** (none blocking).
+7. **D4's 8-F3 backlog** (none blocking). Triaged at `57e2a45`: **F3-N1 fixed** (`mmpolicy`'s `stdpal-caps` bin now requires the `host-caps` feature, so `cargo build -p mmpolicy --target x86_64-unknown-none` passes); **F3-N6/N7 obsolete** (D-56 trimmed `STD-BUILD-LOG.md` to 32 lines and rewrote `README.md`; the stale table and the hard-coded triple are gone). **F3-N2/N3/N4/N8 blocked on MiMo's `userland/user/stdpal/**`.** N2 is worse than the review knew: `-p mmpolicy` no longer resolves through the userland workspace (members are only `user/hello` + `userlib`), so the caps step fails outright and must be repointed (root manifest + `--features host-caps`, or the review's separate package); N4 still lacks the `mapping_len` mutant; N8 still lacks the window-precondition assert. **F3-N5 corrected**: `b30ae5b`'s `cargo test -p xtask` count is **72 bin + 8 `elf_hostile`** (the message's 73 was taken from a later tree; amend is forbidden).
 8. **`smoke_user` budget raise** (30 s → 60 s, keeping `smoke` at 30 s) — a `xtask/src/main.rs` change, sequenced after the D1b slice frees it.
 
 ## Operator evidence (compressed — the full logs are in the git history and the scratch dir)
