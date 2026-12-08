@@ -53,6 +53,9 @@ pub const NR_SPAWN_PATH: u64 = 61;
 /// `proc_args(out: *mut u8, out_len: u64) -> bytes written` (D-15: 50).
 pub const NR_PROC_ARGS: u64 = 50;
 
+/// `wait_any(out_pid: *mut u8, out_len: u64, opts: u64) -> exit code` (D-15: 59).
+pub const NR_WAIT_ANY: u64 = 59;
+
 /// `proc_args` record: magic, version, `argc`, `envc`, reserved, then one
 /// little-endian `u16` byte offset per string, then the NUL-terminated
 /// payload (`argv[0..argc]`, then `envp[0..envc]`). `envc` is 0 in this
@@ -534,6 +537,41 @@ fn sys_proc_args(out: u64, out_len: u64) -> i64 {
     payload as i64
 }
 
+/// `wait_any`: reap the lowest-pid exited child of the caller and publish the
+/// pid it belongs to. `Child::wait`'s `waitpid(-1)` needs that pid, which
+/// `waitpid(0)` cannot report, so the two coexist rather than replacing each
+/// other. Nothing is reaped when no child is ready: `0` under `WNOHANG`,
+/// `EBUSY` otherwise.
+fn sys_wait_any(out: u64, out_len: u64, opts: u64) -> i64 {
+    if out_len < 4 {
+        return EINVAL;
+    }
+    if let Err(e) = userptr::validate_write(out, 4) {
+        return e;
+    }
+    let parent = current_pid();
+    for child in CHILDREN.iter() {
+        if child.parent.load(Ordering::Relaxed) != parent {
+            continue;
+        }
+        let pid = child.pid.load(Ordering::Relaxed);
+        if pid == 0 {
+            continue;
+        }
+        if let Some(code) = reap(child) {
+            // SAFETY: `validate_write` proved `out..out+4` is a writable user
+            // mapping; the store is unaligned by construction and single-core
+            // IF=0 dispatch keeps the mapping stable. No reference escapes.
+            unsafe { core::ptr::write_unaligned(out as *mut u32, pid) };
+            return code;
+        }
+    }
+    if opts & WNOHANG != 0 {
+        return 0;
+    }
+    EBUSY
+}
+
 /// Dispatch the six hito-6 syscall numbers (22..=27). `None` means "not mine",
 /// so the existing `ENOSYS` fallthrough stays byte-identical for every other
 /// number. IPC numbers are delegated to [`super::ipc`] here so the integrator
@@ -545,6 +583,7 @@ pub fn dispatch_spawn(nr: u64, args: [u64; 6]) -> Option<i64> {
         NR_WAITPID => sys_waitpid(args[0] as u32, args[1]),
         NR_KILL => sys_kill(args[0] as u32),
         NR_PROC_ARGS => sys_proc_args(args[0], args[1]),
+        NR_WAIT_ANY => sys_wait_any(args[0], args[1], args[2]),
         _ => return super::ipc::dispatch_ipc(nr, args),
     };
     Some(ret)
