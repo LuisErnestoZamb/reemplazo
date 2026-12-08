@@ -761,12 +761,28 @@ pub(crate) fn vendor_userland_dir(root: &Path) -> std::path::PathBuf {
     root.join("vendor/userland")
 }
 
+/// The file whose presence means a userland tree is complete: both the
+/// sibling source check and the vendor copy's "already synced" check use it.
+const USERLAND_MARKER: &str = "user/hello/Cargo.toml";
+
+/// How long a vendor sync waits for another sync's lock before failing
+/// loudly. A full source-tree copy takes well under a minute; the bound only
+/// exists so a wedged/crashed holder cannot hang a test run forever.
+const VENDOR_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A lock file older than this is treated as abandoned (its holder died
+/// without unwinding) and broken. The sync itself is a seconds-scale copy,
+/// so a ten-minute-old lock has no live holder doing useful work.
+const VENDOR_LOCK_STALE: Duration = Duration::from_secs(600);
+
+/// Poll interval while waiting for the vendor sync lock.
+const VENDOR_LOCK_POLL: Duration = Duration::from_millis(25);
+
 /// The sibling userland repository checkout (the source of truth after D-56).
 fn sibling_userland_dir(root: &Path) -> Option<std::path::PathBuf> {
     let p = root.join("../userland");
     let p = std::fs::canonicalize(&p).unwrap_or(p);
-    (p.join("user/hello/Cargo.toml").is_file() && p.join("userlib/src/lib.rs").is_file())
-        .then_some(p)
+    (p.join(USERLAND_MARKER).is_file() && p.join("userlib/src/lib.rs").is_file()).then_some(p)
 }
 
 /// Resolve the userland source root (the directory that contains `user/` and
@@ -785,7 +801,7 @@ pub(crate) fn userland_root(root: &Path) -> Result<std::path::PathBuf, String> {
         return Ok(sibling);
     }
     let vendor = vendor_userland_dir(root);
-    if vendor.join("user/hello/Cargo.toml").is_file() {
+    if vendor.join(USERLAND_MARKER).is_file() {
         return Ok(vendor);
     }
     Err(format!(
@@ -795,17 +811,131 @@ pub(crate) fn userland_root(root: &Path) -> Result<std::path::PathBuf, String> {
     ))
 }
 
+/// The lock file guarding the vendor sync. It sits beside the vendor
+/// directory (not inside it): the sync replaces that directory wholesale.
+fn vendor_lock_path(root: &Path) -> std::path::PathBuf {
+    root.join("vendor/userland.lock")
+}
+
+/// An exclusive lock over one checkout's vendor sync. Holding it is the
+/// right to replace `vendor/userland`; dropping it removes the lock file.
+struct VendorLock {
+    path: std::path::PathBuf,
+}
+
+impl Drop for VendorLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Is the lock file old enough to be abandoned? A lock whose metadata cannot
+/// be read has just vanished — the waiter retries and races for `create_new`.
+fn vendor_lock_is_stale(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > VENDOR_LOCK_STALE)
+}
+
+/// Take the vendor sync lock, waiting (bounded) for a concurrent syncer.
+/// `create_new` is atomic across threads and processes, which is exactly the
+/// race issue #3 recorded: two `cargo test -p xtask` test threads syncing the
+/// same vendor tree used to interleave `remove_dir_all` with the copy.
+fn acquire_vendor_lock(root: &Path) -> Result<VendorLock, String> {
+    let path = vendor_lock_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let deadline = Instant::now() + VENDOR_LOCK_TIMEOUT;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "pid {}", std::process::id());
+                return Ok(VendorLock { path });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if vendor_lock_is_stale(&path) {
+                    // Best effort: another waiter may win the remove, and
+                    // then `create_new` above decides who holds the lock.
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "vendor sync lock {} still held after {VENDOR_LOCK_TIMEOUT:?}; \
+                         remove it if no sync is running",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(VENDOR_LOCK_POLL);
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot create vendor sync lock {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+/// A unique staging directory beside the vendor tree: the copy lands here
+/// first, so a failed or concurrent sync never leaves a half-written vendor.
+fn vendor_staging_dir(root: &Path) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or(0);
+    root.join(format!(
+        "vendor/.userland-staging-{}-{nanos}",
+        std::process::id()
+    ))
+}
+
 /// Copy the sibling userland checkout into `vendor/userland/` (gitignored).
 /// Kept for an explicit refresh; the sibling-first resolver above no longer
 /// calls it implicitly.
+///
+/// Issue #3: the sync is serialized by [`acquire_vendor_lock`] and the copy is
+/// staged beside the vendor tree, then renamed into place. Concurrent callers
+/// therefore either see the previous complete tree or the new complete tree,
+/// never a half-copied one. A caller that finds the tree already complete
+/// (another syncer finished while it waited) does nothing: re-copying under a
+/// live reader would reintroduce the race this exists to close. To force a
+/// refresh, remove `vendor/userland` first.
 #[allow(dead_code)]
 pub(crate) fn sync_vendor_userland(root: &Path, sibling: &Path) -> Result<(), String> {
     let vendor = vendor_userland_dir(root);
-    if vendor.exists() {
-        std::fs::remove_dir_all(&vendor)
-            .map_err(|e| format!("cannot clear {}: {e}", vendor.display()))?;
+    let _lock = acquire_vendor_lock(root)?;
+    if vendor.join(USERLAND_MARKER).is_file() {
+        return Ok(());
     }
-    copy_dir_recursive(sibling, &vendor)
+    let staging = vendor_staging_dir(root);
+    let _ = std::fs::remove_dir_all(&staging);
+    let staged = copy_dir_recursive(sibling, &staging).and_then(|()| {
+        if vendor.exists() {
+            std::fs::remove_dir_all(&vendor)
+                .map_err(|e| format!("cannot clear {}: {e}", vendor.display()))?;
+        }
+        std::fs::rename(&staging, &vendor).map_err(|e| {
+            format!(
+                "cannot move {} -> {}: {e}",
+                staging.display(),
+                vendor.display()
+            )
+        })
+    });
+    if staged.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    staged
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1396,5 +1526,110 @@ mod tests {
              ({SMOKE_TIMEOUT:?}) — the user lane carries the full boot chain plus the \
              userland proofs and was measurably starved at the base budget"
         );
+    }
+
+    /// Issue #3: the vendor sync used to `remove_dir_all` the live tree and
+    /// then copy into it, so concurrent syncs (test threads inside one
+    /// `cargo test -p xtask` run) interleaved removal with copying and
+    /// produced half-populated vendor trees. Eight threads run eight forced
+    /// rounds against a private temp root; every call must be green and each
+    /// round must leave the complete path set (the bytes are compared once at
+    /// the end). The completeness marker is removed between rounds because it
+    /// is exactly what lets a waiter skip a tree another syncer just finished.
+    #[test]
+    fn concurrent_vendor_syncs_serialize_and_complete() {
+        fn paths(root: &Path) -> Vec<std::path::PathBuf> {
+            fn walk(base: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        walk(base, &path, out);
+                    } else {
+                        out.push(path.strip_prefix(base).unwrap().to_path_buf());
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(root, root, &mut out);
+            out.sort();
+            out
+        }
+
+        fn bytes(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+            paths(root)
+                .into_iter()
+                .map(|relative| {
+                    let content = std::fs::read(root.join(&relative)).unwrap();
+                    (relative, content)
+                })
+                .collect()
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "reemplazo-vendor-sync-{}-{nanos}",
+            std::process::id()
+        ));
+        let sibling = base.join("sibling/userland");
+        let root = base.join("checkout");
+        for dir in ["user/hello/src", "userlib/src", "user/stdpal/patches"] {
+            std::fs::create_dir_all(sibling.join(dir)).unwrap();
+        }
+        std::fs::write(
+            sibling.join(USERLAND_MARKER),
+            "[package]\nname = \"hello\"\n",
+        )
+        .unwrap();
+        std::fs::write(sibling.join("userlib/src/lib.rs"), "// lib\n").unwrap();
+        // Large enough that a copy takes long enough to interleave with a
+        // concurrent remove: the real userland checkout is thousands of files.
+        for index in 0..200 {
+            let dir = format!("user/hello/src/dir{}", index % 20);
+            std::fs::create_dir_all(sibling.join(&dir)).unwrap();
+            std::fs::write(
+                sibling.join(format!("{dir}/file{index}.rs")),
+                vec![b'x'; 16 * 1024],
+            )
+            .unwrap();
+            std::fs::write(
+                sibling.join(format!("userlib/src/chunk{index}.rs")),
+                format!("// chunk {index}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+
+        let vendor = vendor_userland_dir(&root);
+        let expected = paths(&sibling);
+        for round in 0..8 {
+            let _ = std::fs::remove_file(vendor.join(USERLAND_MARKER));
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        sync_vendor_userland(&root, &sibling).unwrap_or_else(|error| {
+                            panic!("round {round}: a concurrent vendor sync failed: {error}")
+                        });
+                    });
+                }
+            });
+            assert_eq!(
+                paths(&vendor),
+                expected,
+                "round {round}: the vendor tree is not a complete copy"
+            );
+        }
+        assert_eq!(
+            bytes(&vendor),
+            bytes(&sibling),
+            "the final vendor tree is not byte-exact"
+        );
+        assert!(
+            !vendor_lock_path(&root).exists(),
+            "the vendor sync lock must not outlive the syncs"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

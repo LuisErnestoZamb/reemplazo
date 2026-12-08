@@ -2,9 +2,11 @@
 
 ## 1. Status
 
-Status: **plan; nothing implemented.** This document is the research and plan
-artifact for the next `std` milestone. It adds no code, changes no other file,
-and asserts nothing that has not been executed.
+Status: **plan; partially implemented.** The document adds no code of its own,
+but the patch substrate it planned now exists (`user/stdpal/patches/`, eight
+patches) and the syscall block it asked for is live (`docs/syscall-abi.md`).
+The stages not yet demonstrated remain planned. The document asserts nothing
+that has not been executed.
 
 Subject: make the **official upstream** Rust `std` compile, link, and run for
 `target_os = "reemplazo"` by adding `std::sys::pal::reemplazo` (and the
@@ -22,14 +24,17 @@ command output. Every statement about upstream `std` cites a path and line
 inside the pinned nightly's `rust-src`; the sysroot location and the
 abbreviation used below are given in §7.
 
-Live ABI boundary: the whole live userland syscall surface is the 40 numbers
-`0..=41` (`docs/syscall-abi.md:10`). Numbers 33–36 are the UAL-4b shared
-surface calls (`gfx_surface_create`/`map`/`read`/`unmap`), landed in commit
-`bf6e7a3`; numbers 37–39 are UAL-5's window calls
-(`gfx_window_create`/`present`/`destroy`). They are graphics ABIs with no `std`
-surface. The next free number is **40**. Every syscall number above 39 in this
-document is **proposed, not live** — it is a reservation for future work, not
-an ABI that exists in the kernel today.
+Live ABI boundary: the whole live userland syscall surface is the 67 ratified
+numbers spanning `0..=72` (`docs/syscall-abi.md:10`); number 58 and the range
+`62..=66` remain reserved there. Numbers 33–36 are the UAL-4b shared surface
+calls (`gfx_surface_create`/`map`/`read`/`unmap`), landed in commit
+`bf6e7a3`; 37–39 are UAL-5's window calls (`gfx_window_create`/`present`/
+`destroy`), and 40–41 are UAL-6's event calls (`gfx_event_read`/
+`gfx_wait_event`) — graphics ABIs with no `std` surface. The `std` port's
+numbers are live as well: 42–57 are the clocks, entropy, filesystem gaps,
+argv, aligned mapping, thread/TLS and futex calls of §4.2, and 59–61 are
+`wait_any`, `pipe_create` and `spawn_path` (D-47 moved `spawn_path` from 58 to
+61). A number absent from the live table is a reservation, not an ABI.
 
 ---
 
@@ -157,22 +162,22 @@ nightly" (`user/stdpal/README.md:305`).
 
 | PAL item | Model | Reemplazo obligation |
 | --- | --- | --- |
-| `time` | `sys/pal/hermit/mod.rs:24-25` re-exports `../unix/time.rs` | a Reemplazo time module over the proposed monotonic and wall-clock calls (§4.2) |
+| `time` | `sys/pal/hermit/mod.rs:24-25` re-exports `../unix/time.rs` | a Reemplazo time module over the monotonic and wall-clock calls of §4.2 |
 | `cvt` / `cvt_r` | `sys/pal/hermit/mod.rs:106-120` | convert the ABI's **negative** errno returns into `io::Error`; `is_interrupted` must map `-11` (`EAGAIN`) to `Interrupted` (`docs/syscall-abi.md:175`) |
-| `init(argc, argv, sigpipe)` | `sys/pal/hermit/mod.rs:41-45` | seed `sys::args` from the proposed `proc_args` call (§4.2) |
+| `init(argc, argv, sigpipe)` | `sys/pal/hermit/mod.rs:41-45` | seed `sys::args` from the `proc_args` call (§4.2) |
 | `cleanup()` | `sys/pal/hermit/mod.rs:49` | release ring-3 resources at exit |
 | `runtime_entry(argc, argv, env)` | `sys/pal/hermit/mod.rs:51-75` | call `main`, run TLS destructors, `rt::thread_cleanup`, then exit — the current `_start` in `user/stdpal/start.S:5-8` only calls `main` and has no argc/argv contract |
 | `abort_internal()` | `sys/pal/hermit/mod.rs:35-37` | trap to the kernel's `exit` path with an abort status distinct from a normal exit |
 
 ---
 
-## 4. Kernel syscall support: live surface and proposed additions
+## 4. Kernel syscall support: live surface and the D-15 block
 
 ### 4.1 What the live surface can serve today
 
-The live ABI is `0..=41` (`docs/syscall-abi.md:10`). The rows below are the
-subset that a `std` PAL could actually use without a new number, with the gap
-that remains.
+The live ABI is `0..=72` (`docs/syscall-abi.md:10`). The rows below are the
+original pre-`std` subset (`0..=39`) that a `std` PAL could use, with the gap
+that remained; the calls added for `std` are §4.2.
 
 | # | Live call | `std` surface it can serve | Gap that remains for a real `std` |
 | --- | --- | --- | --- |
@@ -191,13 +196,15 @@ that remains.
 Everything else in `0..=41` is console, VGA, log, IPC, key-event, or
 graphics traffic with no `std` surface.
 
-### 4.2 Proposed numbers (40 and above) — proposed, not live
+### 4.2 The D-15 block (42 and above) — settled, and live for `std`
 
-These are reservations. **None of them exists in the kernel today**; the live
-surface ends at 39 (`docs/syscall-abi.md:10`). Each would need a kernel
-handler, a `userlib` mirror, and a row in `docs/syscall-abi.md` in the same
-change, per the rule already recorded there: "a new number must be added here
-and mirrored in `userlib` in the same change" (`docs/syscall-abi.md:319`).
+The numbers are settled by decision D-15 and most are now live: `42–57` and
+`59–60` have kernel handlers, `userlib` mirrors and rows in
+`docs/syscall-abi.md` §4 today; `58` is reserved and `spawn_path` lives at
+`61` (D-47). A number absent from that table is still a reservation, and
+adding one takes a kernel handler, a `userlib` mirror and a row in
+`docs/syscall-abi.md` in the same change: "a new number must be added here and
+mirrored in `userlib` in the same change" (`docs/syscall-abi.md` §10).
 
 > **The numbers below are settled by decision D-15**
 > (`docs/agent-briefs/91-decisions-ledger.md`), which publishes **one**
@@ -205,17 +212,18 @@ and mirrored in `userlib` in the same change" (`docs/syscall-abi.md:319`).
 > event service) takes **40** and **41** (`gfx_event_read` / `gfx_wait_event`),
 > so the `std` plan's block shifted **+2** (40–58 → 42–60). This plan's
 > **internal order is unchanged**. A future slice takes its number from the D-15
-> table rather than inventing a block. **The live numbers `0..=41` do not
-> move.**
+> table rather than inventing a block. Existing numbers never move; later
+> decisions amend the table in place (D-47 moved `spawn_path` from 58 to 61
+> beside the socket calls 67–72).
 
-| # (proposed) | Name | Purpose | `std` surface unlocked | Stage |
+| # | Name | Purpose | `std` surface unlocked | Stage |
 | --- | --- | --- | --- | --- |
 | 42 | `clock_monotonic` | nanoseconds since boot, monotonic | `Instant::now`, `Instant::elapsed` | S1 |
 | 43 | `clock_realtime` | Unix epoch seconds plus nanoseconds | `SystemTime::now`, `UNIX_EPOCH` | S1 |
 | 44 | `clock_sleep` | sleep until a monotonic deadline | `thread::sleep` | D5a |
 | 45 | `random_bytes` | kernel entropy | `HashMap` seeds, `RandomState` | S1 |
-| 46 | `fs_seek` | move a file descriptor's offset | `File::seek`, `SeekFrom` | S1 |
-| 47 | `fs_truncate` | set a file's length | `File::set_len` | S1 |
+| 46 | `seek` | move a file descriptor's offset | `File::seek`, `SeekFrom` | S1 |
+| 47 | `truncate` | set a file's length | `File::set_len` | S1 |
 | 48 | `fs_unlink` | remove a file | `fs::remove_file` | S1 |
 | 49 | `fs_rename` | rename a file | `fs::rename` | S1 |
 | 50 | `proc_args` | fetch argc/argv/envp for the calling process | `env::args`, `env::args_os` | S1 |
@@ -224,9 +232,9 @@ and mirrored in `userlib` in the same change" (`docs/syscall-abi.md:319`).
 | 53 | `thread_join` | join and reap a thread | `JoinHandle::join` | S2 |
 | 54 | `thread_exit` | terminate the calling thread | thread teardown | S2 |
 | 55 | `tls_set` | publish the calling thread's FS base | `thread_local!` | S2 |
-| 56 | `futex_wait` | atomic wait on a user word, with an optional timeout | `Mutex`, `Condvar`, `Parker` | S2 |
+| 56 | `futex_wait` | atomic wait on a user word until an absolute deadline | `Mutex`, `Condvar`, `Parker` | S2 |
 | 57 | `futex_wake` | wake N waiters on a user word | `Mutex`, `Condvar`, `Parker` | S2 |
-| 58 | `spawn_path` | spawn an arbitrary ELF path | `Command::spawn` | S3 |
+| 58 | *(reserved)* | `spawn_path` is 61 (D-47) | — | — |
 | 59 | `wait_any` | wait for any child | `Child::wait` | S3 |
 | 60 | `pipe_create` | create an anonymous pipe | `Command` stdio piping | S3 |
 
@@ -303,7 +311,7 @@ consequences follow, and both are cheap to state and expensive to get wrong:
 
 | Upstream requirement | Site | Reemplazo obligation |
 | --- | --- | --- |
-| `Thread::new(stack, init)` | `sys/thread/unsupported.rs:19-21` returns `UNSUPPORTED_PLATFORM` today | a real thread spawn over the proposed `thread_create` (52) |
+| `Thread::new(stack, init)` | `sys/thread/unsupported.rs:19-21` returns `UNSUPPORTED_PLATFORM` today | a real thread spawn over `thread_create` (52) |
 | `Thread::join` | `sys/thread/unsupported.rs:23-26` is a no-op | `thread_join` (53) |
 | `sleep` | `sys/thread/unsupported.rs:44-46` **panics** with `"can't sleep"` | `clock_sleep` (44) |
 | `yield_now` | `sys/thread/unsupported.rs:36-38` is a no-op | the live `yield` (2) already suffices |
@@ -490,7 +498,7 @@ live cap, monotone leak)" (the **UAL-2 row** of `docs/roadmap.md`).
    not fragmentation — is what runs out. A program that allocates and frees
    in a loop survives roughly `MAX_WINDOW_SPAN / page` cycles and then gets
    `ENOMEM` → PAL null → `AllocError` → abort.
-3. **Do the alignment work in the PAL or via proposed call 51.** `mmap` is
+3. **Do the alignment work in the PAL or via call 51.** `mmap` is
    4 KiB-aligned; `GlobalAlloc` must honour arbitrary alignments. (`51` is
    `mem_map_aligned` under decision **D-15**; it was `49` before the block
    shifted +2.)
@@ -649,7 +657,7 @@ Land the `std::sys` modules that do not need threads: `sys/alloc/reemplazo`
 9), `sys/stdio/reemplazo`, `sys/time/reemplazo`, `sys/args/reemplazo`,
 `sys/env/reemplazo`, `sys/random/reemplazo`, `sys/fs/reemplazo`,
 `sys/paths/reemplazo`, and `sys/pal/reemplazo` itself. This requires the
-kernel-side calls proposed as 40-49 and the `mmpolicy`/kernel page-cap raise
+kernel-side calls 42-51 and the `mmpolicy`/kernel page-cap raise
 from §6.3.
 
 Acceptance: a ring-3 binary linked against the patched `std` runs
@@ -664,7 +672,7 @@ Land `sys/thread/reemplazo`, `sys/thread_local/key/reemplazo`,
 `sys/sync/{mutex,condvar,rwlock,once}/reemplazo`, `sys/sync/futex/reemplazo`,
 and a `target_os = "reemplazo"` arm in `sys/sync/thread_parking/mod.rs` that
 reuses the existing futex `Parker` unchanged (clearing errors 3-6 and 10). This
-requires the kernel-side calls proposed as 50-55 and the FS-base change
+requires the kernel-side calls 52-57 and the FS-base change
 described in §5.2: the scheduler must publish each thread's FS base instead of
 zeroing it (`kernel/src/userland/sched.rs:552`).
 
@@ -679,7 +687,7 @@ Land `sys/process/reemplazo` and `sys/pipe/reemplazo`, generalise the spawn
 path beyond the single registered `/GIT.ELF` image
 (`kernel/src/userland/spawn.rs:66`), and settle the argc/argv/envp startup
 contract that `runtime_entry` needs (§3.3). This requires the kernel-side
-calls proposed as 56-58.
+calls 59-61.
 
 Acceptance: a ring-3 test that spawns a second `std` binary with arguments
 and an environment, pipes its output, and observes its exit status — asserted
@@ -711,12 +719,12 @@ either closed or explicitly deferred.
 
 ### Stage-to-syscall mapping
 
-| Stage | Kernel work | Proposed syscall numbers | `std::sys` modules |
+| Stage | Kernel work | Syscall numbers | `std::sys` modules |
 | --- | --- | --- | --- |
 | S0 | none | none | the patch substrate only |
-| S1 | clocks, entropy, fs seek/truncate/unlink/rename, argv/envp, aligned mapping; raise the user page caps | 40-49 | `alloc`, `io/error`, `stdio`, `time`, `args`, `env`, `random`, `fs`, `paths`, `pal` |
-| S2 | thread create/join/exit, TLS base publication, futex wait/wake | 50-55 | `thread`, `thread_local`, `sync/*` |
-| S3 | generalized spawn, wait-any, pipes, startup contract | 56-58 | `process`, `pipe` |
+| S1 | clocks, entropy, fs seek/truncate/unlink/rename, argv/envp, aligned mapping; raise the user page caps | 42-51 | `alloc`, `io/error`, `stdio`, `time`, `args`, `env`, `random`, `fs`, `paths`, `pal` |
+| S2 | thread create/join/exit, TLS base publication, futex wait/wake | 52-57 | `thread`, `thread_local`, `sync/*` |
+| S3 | generalized spawn, wait-any, pipes, startup contract | 59-61 (`58` reserved) | `process`, `pipe` |
 | S4 | audit-driven | none planned | `net`, `paths`, `os_str`, remainder |
 
 ---
@@ -797,7 +805,7 @@ the live bounds, and assert that the total live pages never exceed the cap and
 that every over-allocation is eventually trimmed. If the accounting closes,
 the risk is bounded.
 
-**Mitigation if confirmed.** Land the proposed `mem_map_aligned` (51) before
+**Mitigation if confirmed.** Land `mem_map_aligned` (51) before
 the allocator, and make the kernel-side page accounting exact rather than
 approximate.
 

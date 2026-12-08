@@ -1606,4 +1606,84 @@ mod mm_source {
             "docs/syscall-abi.md: missing §0 ABI version section"
         );
     }
+
+    /// Issue #9 (M9): the stdpal patch series is a build contract, not an
+    /// incidental list. `user/stdpal/prepare-sysroot.sh` applies
+    /// `patches/*.patch` in lexical order, so the numbers must stay
+    /// contiguous and zero-padded; and patch 0007 is the S2 thread/futex/
+    /// sync slice whose reviewed shape is exactly the files pinned below
+    /// (renaming, reordering, or splitting it must update this list
+    /// deliberately). The series lives in the sibling userland repo (D-56),
+    /// read through the shared userland root like the other pins.
+    #[test]
+    fn stdpal_patch_series_shape_is_pinned() {
+        let root = repo_root();
+        let uroot = crate::lane_common::userland_root(&root)
+            .expect("the userland source root (vendor copy or sibling checkout)");
+        let patches = uroot.join("user/stdpal/patches");
+        let mut names: Vec<String> = std::fs::read_dir(&patches)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", patches.display()))
+            .map(|entry| {
+                entry
+                    .expect("a patch directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.ends_with(".patch"))
+            .collect();
+        names.sort();
+        assert!(
+            !names.is_empty(),
+            "{}: no patch series found",
+            patches.display()
+        );
+        // prepare-sysroot.sh applies the glob in lexical order: one
+        // contiguous 0001.. run with four-digit prefixes.
+        for (index, name) in names.iter().enumerate() {
+            let expected = format!("{:04}-", index + 1);
+            assert!(
+                name.starts_with(&expected),
+                "{}: patch {} is {name}, expected the {expected} prefix of a contiguous series",
+                patches.display(),
+                index + 1
+            );
+        }
+
+        let threads = patches.join("0007-std-threads-reemplazo-s2.patch");
+        let source = std::fs::read_to_string(&threads)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", threads.display()));
+        let touched: Vec<&str> = source
+            .lines()
+            .filter_map(|line| line.strip_prefix("diff --git a/"))
+            .map(|rest| {
+                rest.split(" b/")
+                    .next()
+                    .expect("`a/` and `b/` paths in a diff header")
+            })
+            .collect();
+        const S2_FILES: [&str; 10] = [
+            "library/std/src/sys/reemplazo.rs",
+            "library/std/src/sys/sync/condvar/mod.rs",
+            "library/std/src/sys/sync/futex/mod.rs",
+            "library/std/src/sys/sync/futex/reemplazo.rs",
+            "library/std/src/sys/sync/mutex/mod.rs",
+            "library/std/src/sys/sync/once/mod.rs",
+            "library/std/src/sys/sync/rwlock/mod.rs",
+            "library/std/src/sys/sync/thread_parking/mod.rs",
+            "library/std/src/sys/thread/mod.rs",
+            "library/std/src/sys/thread/reemplazo.rs",
+        ];
+        assert_eq!(
+            touched,
+            S2_FILES,
+            "{}: patch 0007 must touch exactly the S2 thread/futex/sync files",
+            threads.display()
+        );
+        assert!(
+            source.contains("--- /dev/null\n+++ b/library/std/src/sys/sync/futex/reemplazo.rs"),
+            "{}: patch 0007 must add the futex backend as a new file",
+            threads.display()
+        );
+    }
 }
