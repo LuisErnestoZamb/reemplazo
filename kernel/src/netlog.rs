@@ -342,10 +342,24 @@ pub fn pump(stack: &mut Stack) {
     if copied == 0 {
         return; // nothing new since the last poll
     }
+    // Workaround-probe for the 2026-12-07 MacBook run: netlog's first
+    // MTU-sized tx frame streamed zero bytes on the real sky2 while sshd's
+    // smaller frames worked. Keep every enqueue below the MSS and let later
+    // polls drain the rest; remove this cap once the large-frame root cause
+    // is fixed. One bounded send per pump preserves the existing poll budget.
+    const MAX_TX_CHUNK: usize = 1024;
+    let free = {
+        let sock = stack.sockets.get::<tcp::Socket>(handle);
+        sock.send_capacity().saturating_sub(sock.send_queue())
+    };
+    let len = copied.min(MAX_TX_CHUNK).min(free);
+    if len == 0 {
+        return; // tx full: the cursor commits only accepted bytes
+    }
     let sent = stack
         .sockets
         .get_mut::<tcp::Socket>(handle)
-        .send_slice(&chunk[..copied])
+        .send_slice(&chunk[..len])
         .unwrap_or(0); // state changed under us → try again next poll
     stack.netlog_cursor = stack.netlog_cursor.wrapping_add(sent as u64);
 }
