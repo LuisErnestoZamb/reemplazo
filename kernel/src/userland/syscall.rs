@@ -33,6 +33,11 @@ use super::userptr;
 #[path = "mm.rs"]
 pub(in crate::userland) mod mm;
 
+// D5b's std-only capabilities stay in one feature module; the shared
+// userland/mod.rs registration surface remains untouched.
+#[path = "d5b.rs"]
+mod d5b;
+
 // --- Stable syscall numbers (mirrored in `userlib`) ----------------------
 /// `write(fd: u64, buf: *const u8, len: u64) -> i64`
 pub const NR_WRITE: u64 = 0;
@@ -52,6 +57,8 @@ pub const NR_CLOCK_MONOTONIC: u64 = 42;
 pub const NR_CLOCK_REALTIME: u64 = 43;
 /// `clock_sleep(deadline_ns: i64) -> i64` (absolute monotonic deadline)
 pub const NR_CLOCK_SLEEP: u64 = 44;
+/// `random_bytes(buf: *mut u8, len: u64) -> i64` (seeded kernel CSPRNG)
+pub const NR_RANDOM_BYTES: u64 = 45;
 
 // --- Socket syscalls (ABI 67–72, renumbered per D-15 + D-40) --------------
 /// `sock_bind(handle, ip_ptr, ip_len, port) -> 0` (67).
@@ -132,6 +139,7 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
         NR_CLOCK_MONOTONIC => (crate::clock::now_ns(), ptr),
         NR_CLOCK_REALTIME => (sys_clock_realtime(), ptr),
         NR_CLOCK_SLEEP => (sys_clock_sleep(frame.rdi as i64), ptr),
+        NR_RANDOM_BYTES => (d5b::sys_random_bytes(frame.rdi, frame.rsi), ptr),
         n => (
             crate::userland::console::dispatch_extra(
                 n,
