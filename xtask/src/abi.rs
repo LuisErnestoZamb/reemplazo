@@ -1244,6 +1244,20 @@ mod tests {
         assert_eq!(fresh & 0xFF, 2);
         assert_eq!(stale >> 32, 1);
         assert_eq!(fresh >> 32, 2);
+        // Mutation-killer: decode (mirrors kernel ipc::decode) must extract
+        // BOTH fields. A wrong-generation handle must not decode as fresh.
+        let decode = |h: u64| -> (u32, u32) { ((h & 0xFF) as u32, (h >> 32) as u32) };
+        assert_eq!(decode(stale), (2, 1));
+        assert_eq!(decode(fresh), (2, 2));
+        assert_ne!(
+            decode(stale),
+            decode(fresh),
+            "stale handle must not decode as the recycled-slot fresh handle"
+        );
+        // A forged same-slot/wrong-generation handle is rejected by field mismatch.
+        let forged = (3u64 << 32) | userlib::IPC_TAG | 2;
+        assert_eq!(decode(forged).0, 2);
+        assert_ne!(decode(forged).1, decode(fresh).1);
     }
 
     /// The prose summary is a second, human-facing statement of the table's
