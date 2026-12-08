@@ -40,7 +40,13 @@ const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
 /// hash-object failure — re-enables the fmt gate for that crate, so the
 /// exclusion can never silently mask new formatting debt. The baseline is a
 /// `git hash-object` blob hash (content-only, index-independent).
-const RING3_FMT_EXCLUSIONS: &[(&str, &str, &[(&str, &str)])] = &[(
+type Ring3FmtExclusion = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+const RING3_FMT_EXCLUSIONS: &[Ring3FmtExclusion] = &[(
     "git",
     "pre-existing rustfmt drift; user/** is outside H2's editable scope",
     &[
@@ -108,15 +114,11 @@ fn run_ring3_build(root: &Path, crate_dir: &str, target_dir: &Path) -> bool {
     }
 }
 
-/// Build one ring-3 binary and return the artifact that cargo actually produced.
-/// The post-build verification is fail-loud: the ELF must exist, be non-empty,
-/// and start with `\x7fELF` magic. This closes the H2b hole where a clippy-only
-/// gate (or a build that silently produced no usable link artifact) could pass.
-fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) -> Option<PathBuf> {
-    if !run_ring3_build(root, crate_dir, target_dir) {
-        return None;
-    }
-    let elf = ring3_elf_path(target_dir, binary);
+/// Fail-loud artifact contract for one built ring-3 binary: the ELF must
+/// exist, be non-empty, and start with `\x7fELF` magic. Returns its size in
+/// bytes. This closes the H2b hole where a clippy-only gate (or a build that
+/// silently produced no usable link artifact) could pass.
+fn verify_ring3_elf(crate_dir: &str, elf: &Path) -> Option<u64> {
     if !elf.is_file() {
         eprintln!(
             "xtask ring-3 crate user/{crate_dir}: cargo succeeded but no ELF exists at {}",
@@ -124,7 +126,7 @@ fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) ->
         );
         return None;
     }
-    let bytes = match std::fs::read(&elf) {
+    let bytes = match std::fs::read(elf) {
         Ok(b) => b,
         Err(e) => {
             eprintln!(
@@ -148,10 +150,20 @@ fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) ->
         );
         return None;
     }
+    Some(bytes.len() as u64)
+}
+
+/// Build one ring-3 binary and return the artifact that cargo actually
+/// produced, after [`verify_ring3_elf`] accepted it.
+fn build_ring3(root: &Path, crate_dir: &str, binary: &str, target_dir: &Path) -> Option<PathBuf> {
+    if !run_ring3_build(root, crate_dir, target_dir) {
+        return None;
+    }
+    let elf = ring3_elf_path(target_dir, binary);
+    let size = verify_ring3_elf(crate_dir, &elf)?;
     println!(
-        "xtask ring-3 crate user/{crate_dir}: built {} ({} B, ELF magic ok)",
-        elf.display(),
-        bytes.len()
+        "xtask ring-3 crate user/{crate_dir}: built {} ({size} B, ELF magic ok)",
+        elf.display()
     );
     Some(elf)
 }
@@ -1679,8 +1691,12 @@ mod tests {
 
         let fmt_excluded: BTreeSet<&str> = RING3_FMT_EXCLUSIONS
             .iter()
-            .map(|(name, reason)| {
+            .map(|(name, reason, baseline)| {
                 assert!(!reason.is_empty(), "{name} needs a fmt exclusion reason");
+                assert!(
+                    !baseline.is_empty(),
+                    "{name} needs a non-empty drift baseline"
+                );
                 *name
             })
             .collect();
@@ -1693,6 +1709,16 @@ mod tests {
             fmt_excluded.is_subset(&covered),
             "a formatting exclusion must not exclude the crate from compilation"
         );
+        // H2b: the baseline is the whole justification for the exclusion. It
+        // must match the tree right now, or the exclusion is stale and the
+        // fmt gate has to run.
+        for &(name, _, baseline) in RING3_FMT_EXCLUSIONS {
+            assert!(
+                ring3_fmt_exclusion_holds(&root, name, baseline),
+                "user/{name}: fmt exclusion baseline no longer matches the tree; \
+                 update the baseline or drop the exclusion"
+            );
+        }
     }
 
     #[test]
@@ -1753,6 +1779,132 @@ mod tests {
 
         assert!(!built, "a binary entry must fail when its ELF is absent");
         assert!(no_elf, "the missing-ELF fixture must not create an ELF");
+    }
+
+    /// H2b: a cargo "success" whose artifact is missing, empty, or not an ELF
+    /// must fail the gate; only a non-empty artifact with ELF magic passes.
+    #[test]
+    fn ring3_elf_verification_is_fail_loud() {
+        let dir =
+            std::env::temp_dir().join(format!("reemplazo-h2b-elfcheck-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("stale H2b ELF scratch dir must be removable");
+        }
+        std::fs::create_dir_all(&dir).expect("H2b ELF scratch dir must be creatable");
+        let elf = dir.join("user-elfcheck");
+
+        assert_eq!(
+            verify_ring3_elf("scratch", &elf),
+            None,
+            "a missing artifact must fail"
+        );
+
+        std::fs::write(&elf, b"").expect("empty artifact must be writable");
+        assert_eq!(
+            verify_ring3_elf("scratch", &elf),
+            None,
+            "an empty artifact must fail"
+        );
+
+        std::fs::write(&elf, b"MZ\x90\x00not-an-elf").expect("non-ELF artifact must be writable");
+        assert_eq!(
+            verify_ring3_elf("scratch", &elf),
+            None,
+            "a non-ELF artifact must fail"
+        );
+
+        std::fs::write(&elf, b"\x7fELFpayload").expect("ELF artifact must be writable");
+        assert_eq!(
+            verify_ring3_elf("scratch", &elf),
+            Some(11),
+            "a non-empty ELF must pass with its size"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("H2b ELF scratch dir must be removable");
+    }
+
+    /// H2b: the drift-scoped fmt exclusion holds only on an exact baseline
+    /// match. Exercised against a scratch userland root (never the real one):
+    /// a changed, missing or extra `.rs` source is drift, while files under
+    /// `target/` are build artifacts and never count.
+    #[test]
+    fn ring3_fmt_exclusion_holds_only_on_an_exact_baseline() {
+        let root =
+            std::env::temp_dir().join(format!("reemplazo-h2b-fmtscope-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).expect("stale H2b fmt scratch root must be removable");
+        }
+        let uroot = root.join("vendor/userland");
+        let crate_root = uroot.join("user/git");
+        std::fs::create_dir_all(crate_root.join("src")).expect("scratch crate dirs");
+        std::fs::create_dir_all(uroot.join("user/hello")).expect("scratch hello dir");
+        std::fs::write(
+            uroot.join("user/hello/Cargo.toml"),
+            "[package]\nname = \"hello\"\n",
+        )
+        .expect("scratch hello manifest");
+        let build_content = "fn main() {}\n";
+        std::fs::write(crate_root.join("build.rs"), build_content).expect("scratch build.rs");
+        std::fs::write(crate_root.join("src/main.rs"), "mod empty;\n").expect("scratch main.rs");
+        std::fs::write(crate_root.join("src/empty.rs"), "").expect("scratch empty.rs");
+
+        let hash = |path: &Path| -> String {
+            let out = std::process::Command::new("git")
+                .args(["hash-object", "--"])
+                .arg(path)
+                .output()
+                .expect("git hash-object must run");
+            assert!(out.status.success(), "git hash-object failed: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let build_hash = hash(&crate_root.join("build.rs"));
+        let main_hash = hash(&crate_root.join("src/main.rs"));
+        let empty_hash = hash(&crate_root.join("src/empty.rs"));
+        let baseline = [
+            ("build.rs", build_hash.as_str()),
+            ("src/main.rs", main_hash.as_str()),
+            ("src/empty.rs", empty_hash.as_str()),
+        ];
+        assert!(
+            ring3_fmt_exclusion_holds(&root, "git", &baseline),
+            "an exact baseline must hold"
+        );
+
+        // A new unlisted source file is drift.
+        std::fs::write(crate_root.join("src/extra.rs"), "").expect("scratch extra.rs");
+        assert!(
+            !ring3_fmt_exclusion_holds(&root, "git", &baseline),
+            "an extra .rs source must re-enable the fmt gate"
+        );
+        std::fs::remove_file(crate_root.join("src/extra.rs")).expect("scratch extra.rs");
+
+        // Build artifacts under target/ are not sources and never count.
+        std::fs::create_dir_all(crate_root.join("target/debug")).expect("scratch target dir");
+        std::fs::write(crate_root.join("target/debug/generated.rs"), "")
+            .expect("scratch generated.rs");
+        assert!(
+            ring3_fmt_exclusion_holds(&root, "git", &baseline),
+            "target/ contents must not count as sources"
+        );
+
+        // A changed baselined file is drift.
+        std::fs::write(crate_root.join("build.rs"), "fn main() { let _ = 1; }\n")
+            .expect("scratch build.rs drift");
+        assert!(
+            !ring3_fmt_exclusion_holds(&root, "git", &baseline),
+            "a changed baseline hash must re-enable the fmt gate"
+        );
+
+        // A missing baselined file is drift.
+        std::fs::write(crate_root.join("build.rs"), build_content)
+            .expect("scratch build.rs restore");
+        std::fs::remove_file(crate_root.join("src/empty.rs")).expect("scratch empty.rs removal");
+        assert!(
+            !ring3_fmt_exclusion_holds(&root, "git", &baseline),
+            "a missing baseline source must re-enable the fmt gate"
+        );
+
+        std::fs::remove_dir_all(&root).expect("H2b fmt scratch root must be removable");
     }
 
     /// Extract ordinary and literal TOML strings while ignoring comments. This
