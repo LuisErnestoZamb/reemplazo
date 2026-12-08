@@ -46,6 +46,12 @@ pub const NR_TIME: u64 = 3;
 pub const NR_MMAP: u64 = 31;
 /// `munmap(address: u64, len: u64) -> 0` (one whole ALLOC_P0 mapping)
 pub const NR_MUNMAP: u64 = 32;
+/// `clock_monotonic() -> i64` (nanoseconds since boot, monotonic)
+pub const NR_CLOCK_MONOTONIC: u64 = 42;
+/// `clock_realtime() -> i64` (Unix epoch nanoseconds)
+pub const NR_CLOCK_REALTIME: u64 = 43;
+/// `clock_sleep(deadline_ns: i64) -> i64` (absolute monotonic deadline)
+pub const NR_CLOCK_SLEEP: u64 = 44;
 
 // --- Socket syscalls (ABI 67–72, renumbered per D-15 + D-40) --------------
 /// `sock_bind(handle, ip_ptr, ip_len, port) -> 0` (67).
@@ -70,6 +76,10 @@ pub const ENOSYS: i64 = -38;
 
 /// Hard cap per `write` call; matches `userptr::MAX_IO_LEN`.
 const MAX_WRITE: u64 = userptr::MAX_IO_LEN as u64;
+
+/// Longest kernel-side park accepted by `clock_sleep`. The wait does not
+/// schedule another process, so an unbounded deadline would park the machine.
+pub const MAX_SLEEP_NS: i64 = 60_000_000_000;
 
 /// Optional termination hook installed by the scheduler. `0` = no process
 /// subsystem yet, in which case `exit` prints and parks the CPU.
@@ -119,6 +129,9 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
         NR_TIME => (sys_time(), ptr),
         NR_MMAP => (mm::sys_mmap(frame.rdi), ptr),
         NR_MUNMAP => (mm::sys_munmap(frame.rdi, frame.rsi), ptr),
+        NR_CLOCK_MONOTONIC => (crate::clock::now_ns(), ptr),
+        NR_CLOCK_REALTIME => (sys_clock_realtime(), ptr),
+        NR_CLOCK_SLEEP => (sys_clock_sleep(frame.rdi as i64), ptr),
         n => (
             crate::userland::console::dispatch_extra(
                 n,
@@ -341,6 +354,40 @@ fn sys_yield(frame: *mut Frame) -> *mut Frame {
 /// clock (same source smoltcp uses, `crate::clock::now_ms`).
 fn sys_time() -> i64 {
     crate::clock::now_ms() as i64
+}
+
+/// `clock_realtime`: whole-second CMOS RTC reading expressed as Unix epoch
+/// nanoseconds. An unavailable clock or an out-of-range epoch is `EINVAL`;
+/// neither may masquerade as the valid 1970-01-01 value zero.
+fn sys_clock_realtime() -> i64 {
+    let Some(seconds) = crate::rtc::now_epoch() else {
+        return EINVAL;
+    };
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|nanos| i64::try_from(nanos).ok())
+        .unwrap_or(EINVAL)
+}
+
+/// `clock_sleep`: park this syscall until an absolute `clock::now_ns()`
+/// deadline. This deliberately returns the incoming frame: no scheduler state
+/// changes and no other process runs during the bounded kernel-side wait.
+fn sys_clock_sleep(deadline_ns: i64) -> i64 {
+    if deadline_ns < 0 {
+        return EINVAL;
+    }
+    let now = crate::clock::now_ns();
+    if deadline_ns > now.saturating_add(MAX_SLEEP_NS) {
+        return EINVAL;
+    }
+    while crate::clock::now_ns() < deadline_ns {
+        // SAFETY: this is the int 0x80 path with IF=0 after the IDT/PIC/PIT
+        // were armed. There is no scheduler or IRQ-shared borrow live, IRQ0
+        // advances the same PIT counter read above without rescheduling this
+        // ring-0 frame, and idle_syscall restores IF=0 before each iteration.
+        unsafe { crate::power::idle_syscall() };
+    }
+    0
 }
 
 // --- Internal proof / SYSCALL_OK marker ----------------------------------

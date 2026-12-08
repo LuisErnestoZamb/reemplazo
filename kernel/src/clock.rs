@@ -23,3 +23,13 @@ pub fn now() -> Instant {
 pub fn now_ms() -> u64 {
     pit::ticks() * 1000 / pit::HZ
 }
+
+/// Nanoseconds since boot in nanosecond units, with the PIT's 10 ms
+/// resolution. `clock_monotonic` (42) and `clock_sleep` (44) share this base,
+/// so a sleep deadline and a monotonic reading use the same units and epoch.
+///
+/// Saturating conversion keeps the signed ABI value non-negative and prevents
+/// it from wrapping into the past at either integer boundary.
+pub fn now_ns() -> i64 {
+    (pit::ticks().saturating_mul(10_000_000)).min(i64::MAX as u64) as i64
+}
