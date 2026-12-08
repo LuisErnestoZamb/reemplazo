@@ -267,19 +267,21 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // NR_SPAWN loader chain (`dispatch_spawn → load::load → elf::parse`) had
     // never been counted and measured 8,760 B = 53.47 % of the 16 KiB stack
     // (9,096 B = 55.52 % once the entry term regrew at 8d9ba23). Design A
-    // moved the loader's heavy state into `load`'s static scratch
-    // (`LOADED`), so the chain now measures 3,176 B and the true worst
-    // enumerated chain is the mmap/reset one at 4,632 B measured.
+    // moved the `UserPageTable` and `LoadedProcess` into `load`'s static
+    // scratch (`LOADED`); the parsed `ElfImage` remains a local in `load`.
+    // The chain now measures 3,176 B and the worst enumerated chain is the
+    // mmap/reset one at 4,632 B measured.
     //
     // Method: the release binary's disassembly, frame = prologue pushes +
     // `subq $N, %rsp`. Reproduce with:
     //   cargo build -p kernel --release --target x86_64-unknown-none
     //   objdump -d --demangle target/x86_64-unknown-none/release/kernel
     // and read each function's prologue. These are static release-frame
-    // bounds, not runtime watermarks; the constants are transcribed from that
-    // listing (a change to any of them fails the asserts below and forces the
-    // re-derivation), and the structural pins further down make the scratch
-    // moves themselves mutation-detectable without objdump.
+    // bounds, not runtime watermarks; the constants are historical transcriptions
+    // from that listing. Editing a constant fails the asserts below, but changing
+    // the code does **not** update or validate the constant: only a release-derived
+    // disassembly gate detects real frame/call-chain drift. The structural pins
+    // further down cover only their named source shapes, not unrelated codegen.
     const VMA_BYTES: usize = size_of::<VmaSet>();
     const FRAMES_BYTES: usize = size_of::<Option<u64>>() * MAX_PAGES_PER_MAPPING;
     const PTES_BYTES: usize = size_of::<u64>() * MAX_PAGES_PER_MAPPING;
@@ -439,7 +441,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     assert_eq!(PTES_BYTES, 768);
     assert_eq!(RELEASES_BYTES, 3072);
 
-    // --- structural pins: the heavy load state stays in static scratch ------
+    // --- structural pins: the page table/process stay in static scratch ------
     let kernel_load = include_str!("../../kernel/src/userland/load.rs");
     for required in [
         "struct LoadedScratch",
@@ -650,8 +652,8 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // below the mmap row (console ≈ 3.5 KiB, gfx_window ≈ 3.2 KiB, fs ≈
     // 3.2 KiB, gfx_event ≈ 2.7 KiB, ipc ≈ 1.4 KiB) but that method
     // over-approximates multi-block functions, so they are not rows here.
-    // The TLS/net depth is the one flagged unknown: its only runtime path
-    // today is the 128 KiB boot stack (the smoke's TLS_OK/GIT_* markers), and
-    // a ring-3 TLS dispatch would need its own measurement before it can be
-    // called bounded.
+    // Ring-3 `sys_tls_upgrade` reaches `tls_open_soft` through its worker and
+    // `on_big_stack`, so the handshake uses the dedicated 64 KiB stack rather
+    // than the per-PID 16 KiB stack. These per-PID rows deliberately stop at
+    // the switch; the bigstack canary/depth probe is the separate depth gate.
 }
