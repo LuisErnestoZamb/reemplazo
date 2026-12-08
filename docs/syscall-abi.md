@@ -7,9 +7,8 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 67 ratified numbers spanning `0..=72`: 61 with handlers plus
-D6's six TCB-skeleton constants (52–57). Number 58 and range `62..=66` remain
-reserved.
+whole live surface is the 67 ratified numbers spanning `0..=72`, all with handlers.
+Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
 
@@ -69,13 +68,15 @@ handle, a pid) — it is not normalized to `0`.
 
 ## 3. Dispatch chain
 
-`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles eleven numbers inline and
+`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles seventeen numbers inline and
 lets everything else fall through a fixed chain of per-subsystem dispatchers:
 
 ```text
 inline:      0 write · 1 exit · 2 yield · 3 time · 31 mmap · 32 munmap
              · 42 clock_monotonic · 43 clock_realtime · 44 clock_sleep
              · 45 random_bytes · 51 mem_map_aligned
+             · 52 thread_create · 53 thread_join · 54 thread_exit · 55 tls_set
+             · 56 futex_wait · 57 futex_wake (inline because they can return a peer frame)
 chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → pipe::dispatch_pipe       (60, and pipe-tagged 11 … 13 only)
            → fs::dispatch_fs            (10 … 15, 46 … 49)
@@ -96,9 +97,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 ## 4. The live syscall table
 
 The table lists the 67 ratified numbers. Number 58 and range `62..=66` remain
-reserved; 52–57 currently have only the committed TCB skeleton and therefore
-return `ENOSYS` until their dispatcher lands.
-"Failure"
+reserved. "Failure"
 lists the errno values the handler can actually return.
 
 | # | Name | Args (SysV order) | Success | Failure |
@@ -155,12 +154,12 @@ lists the errno values the handler can actually return.
 | 49 | `fs_rename` | `old: *const u8, old_len: u64, new: *const u8, new_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 50 | `proc_args` | `out: *mut u8, out_len: u64` | serialized record length | `-1` `EINVAL`, `-2` `EFAULT` |
 | 51 | `mem_map_aligned` | `len: u64, align: u64, flags: u64` | aligned mapping address | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
-| 52 | `thread_create` | `entry: u64, arg: u64, stack_top: u64, tls: u64` | no handler yet | `-38` `ENOSYS` |
-| 53 | `thread_join` | `tid: u32, code_out: *mut u8` | no handler yet | `-38` `ENOSYS` |
-| 54 | `thread_exit` | `code: i64` | no handler yet | `-38` `ENOSYS` |
-| 55 | `tls_set` | `base: u64` | no handler yet | `-38` `ENOSYS` |
-| 56 | `futex_wait` | `uaddr: *const u32, expected: u32, timeout_ns: i64` | no handler yet | `-38` `ENOSYS` |
-| 57 | `futex_wake` | `uaddr: *const u32, count: u64` | no handler yet | `-38` `ENOSYS` |
+| 52 | `thread_create` | `entry: u64, arg: u64, stack_top: u64, tls: u64` | positive process-local tid | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
+| 53 | `thread_join` | `tid: u32, code_out: *mut i64` | `0`; writes the exit code | `-1` `EINVAL`, `-2` `EFAULT` |
+| 54 | `thread_exit` | `code: i64` | never returns to the calling thread | — |
+| 55 | `tls_set` | `base: u64` | `0` | `-1` `EINVAL` |
+| 56 | `futex_wait` | `uaddr: *mut u32, expected: u32, timeout_ns: u64` | `0` on wake/value change | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
+| 57 | `futex_wake` | `uaddr: *const u32, count: u32` | number of threads woken | `-1` `EINVAL`, `-2` `EFAULT` |
 | 59 | `wait_any` | `out_pid: *mut u8, out_len: u64, opts: u64` | reaped child's exit code, or `0` with `WNOHANG` and no exited child | `-1` `EINVAL`, `-2` `EFAULT`, `-16` `EBUSY` |
 | 60 | `pipe_create` | `out: *mut u8, out_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
@@ -357,12 +356,53 @@ the table above records.
   returned aligned address and the original `len` releases that whole backing
   mapping, never a partial extent. Unknown flags/alignment and arithmetic
   overflow are `EINVAL`; mapping/table exhaustion is `ENOMEM`.
-- **52–57 D6 skeleton** currently consist of the number declarations and the
-  bounded TCB type/table in `kernel/src/userland/thread.rs`; there is no
-  `dispatch_thread` arm yet. The argument shapes above are the declarations'
-  intended shapes, but every call currently falls through to `ENOSYS`. They
-  are not presented as working thread/TLS/futex support and have no userlib
-  wrappers until the handlers land.
+- **52 `thread_create`** creates one context in the calling process: the same
+  CR3/VMAs and descriptor tables, but an independent 16 KiB kernel stack,
+  caller-supplied user stack, FPU image, saved frame, FS base, and positive
+  process-local monotonically increasing tid. Main is tid 0 and is never
+  returned as a new tid. A process has at most four live or exited-unreaped
+  contexts (main plus three); table/allocation exhaustion is `EAGAIN`. `entry`
+  and one byte in the page below the 16-aligned `stack_top` must pass user-read
+  validation. `tls` must be nonzero, 16-byte aligned, and in the user range.
+  The new context becomes `Ready`; creation itself does not switch to it.
+- **53 `thread_join`** accepts only a tid in the calling process, refuses self
+  and already-reaped/unknown tids, and validates all **eight** bytes of the
+  `i64` output before consuming any status. An exited target is reaped once.
+  A live target parks the caller without a timeout when a runnable sibling
+  exists; target exit writes the code, wakes the waiter, and completes the
+  reap. A failed output write leaves an exited target joinable. Reaping
+  detaches the target kernel stack; its actual heap free occurs at a later
+  non-IRQ thread syscall, never on the still-running outgoing stack.
+- **54 `thread_exit`** marks only the calling context exited and wakes its join
+  waiters. If other contexts remain, a ready sibling is resumed; if this was
+  the last live context, the exact `NR_EXIT` parent/waitpid/marker path runs.
+  Process death detaches every remaining TCB stack before the mapping drain.
+- **55 `tls_set`** validates then immediately writes `IA32_FS_BASE` and records
+  the base in the selected TCB (or the PCB's main context). Rejection changes
+  neither the MSR nor the TCB. Every thread/process resume restores the
+  selected context's base with `wrmsr`; every kernel/PID0 resume writes zero.
+  GS is cleared independently and remains unused by the kernel.
+- **52–57 scheduling model** is preemptive for ring-3 threads (D-33): each TCB
+  has a 100 ms quantum and the PIT can return a ready sibling's saved CPL3
+  frame through the existing interrupt-epilogue handshake. The ring-0 gate is
+  deliberate — a tick never abandons a syscall while kernel borrows are live.
+  Yield, join, futex park, and exit also switch at syscall boundaries. Process
+  CR3/RR remains in the PCB scheduler; thread switches never mix another
+  thread's frame, RSP0, FPU image, or FS base.
+- **56 `futex_wait`** validates and reads the four-byte user word. A value
+  different from `expected` returns `0` immediately. Otherwise the calling TCB
+  parks by user virtual address in this process. `futex_wake` and a value
+  mismatch return `0`; `timeout_ns == 0` means no deadline, and expiry returns
+  `EAGAIN`. Deadlines use the saturating `clock::now_ns()` epoch. The PIT scans
+  bounded waiter state even on ring-0 ticks. An indefinite wait with no
+  runnable sibling is `EINVAL` (the no-progress rule), never a permanent park.
+  A finite wait with no runnable sibling sleeps on its own ring-0 syscall
+  context until a sibling becomes ready or the deadline expires; other
+  processes do not run during that fallback.
+- **57 `futex_wake`** validates the four-byte address, then wakes at most
+  `count` same-process waiters by virtual-address identity and returns the
+  actual number. `count == 0` is `EINVAL`; `u32::MAX` wakes all. It never reads
+  or writes the futex value itself.
 - **59 `wait_any`** requires at least four output bytes and validates exactly
   those four. It reaps the first exited child found in the bounded child table,
   writes that child's pid as a little-endian `u32`, and returns its exit code.
@@ -414,7 +454,7 @@ the table above records.
 | --- | --- | --- | --- |
 | `-1` | `EINVAL` | `kernel/src/userland/syscall.rs` | the request itself is malformed |
 | `-2` | `EFAULT` | `kernel/src/userland/syscall.rs` | the request names something that cannot exist in this address space |
-| `-11` | `EAGAIN` | `kernel/src/userland/net.rs` | no data / no answer yet; poll again |
+| `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
 | `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`) |
@@ -427,8 +467,8 @@ second table.
 
 **`-16` is not `EAGAIN`.** `-16` is Linux's `EBUSY`, and this ABI uses it for one
 thing only: "the requested child status is not reapable yet". The unified `EAGAIN` is
-`-11`, owned by `kernel/src/userland/net.rs` for "no data ready yet". The two
-markers mean different things, so they carry different numbers. The `-16` value is
+`-11`, shared by retryable I/O, bounded-resource refusal, and futex timeout; each
+row states its exact meaning. The two markers mean different things, so they carry different numbers. The `-16` value is
 **frozen**: changing it would silently change the meaning of every live `waitpid`
 caller, so it stays `-16` until a migration can update the producers and the
 consumers in one change (`kernel/src/userland/spawn.rs::EBUSY` documents this).
@@ -493,7 +533,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `gfx_event_read_raw`, `gfx_wait_event`, `gfx_wait_event_raw`,
 `clock_monotonic_ns`, `clock_realtime_ns`, `clock_sleep_until`, `random_bytes`,
 `fs_seek`, `fs_truncate`, `fs_unlink`, `fs_rename`, `proc_args`,
-`mem_map_aligned`, `wait_any`, `pipe_create`, `spawn`,
+`mem_map_aligned`, `thread_create`, `thread_join`, `thread_exit`, `tls_set`,
+`futex_wait`, `futex_wake`, `wait_any`, `pipe_create`, `spawn`,
 `waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Four decoding helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
@@ -515,7 +556,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 67 numbers spanning `0..=72` (52–57 skeleton-only, 58 and `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 67 handled numbers spanning `0..=72` (58 and `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -11, -12, -13, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
@@ -540,7 +581,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=51`, `59..=61`, `67..=72`; skeleton constants `52..=57` | handlers live and documented here; D6 skeleton identified explicitly | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=72` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |
