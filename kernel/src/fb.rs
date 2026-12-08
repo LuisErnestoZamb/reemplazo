@@ -267,7 +267,9 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
         serial_println!("fb: range overlaps boot RAM/metadata — text path kept");
         return;
     }
-    let scale = (width / 640).min(height / 400).clamp(1, 2);
+    // The glyph-scale rule lives in `mmpolicy` (host-testable, D-12). The
+    // kernel calls it; it does not keep a second copy that could drift.
+    let scale = mmpolicy::text_scale(width, height);
     // SAFETY: the bootloader reports this MMIO window and `entry.S`
     // identity-maps the first 4 GiB, which covers it; single core.
     let base = base_addr as usize as *mut u8;
