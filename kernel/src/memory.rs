@@ -573,7 +573,15 @@ mod user_space {
             return Frame::from_phys(entry & PHYS_MASK).ok_or(UserMapError::UntrackedFrame);
         }
         let frame = alloc_zeroed().ok_or(UserMapError::TableLimit)?;
-        space.push_table(frame)?;
+        if let Err(error) = space.push_table(frame) {
+            // `push_table` refused the slot, so this fresh table is in no
+            // inventory and `parent`'s entry is still absent (that write is
+            // below): free it here or the frame leaks. It is freed exactly
+            // once — on success it lives only in `tables` and the caller's
+            // teardown returns it.
+            free(frame);
+            return Err(error);
+        }
         write_entry(
             parent,
             index,
