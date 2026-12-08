@@ -689,7 +689,10 @@ pub fn format_tx_stats(stats: &TxClassStats, out: &mut [u8]) -> usize {
     }
     // Saturating: the sum of four counters cannot be allowed to overflow
     // panic on a degenerate snapshot.
-    let total_attempts = stats.attempts.iter().fold(0u64, |a, b| a.saturating_add(*b));
+    let total_attempts = stats
+        .attempts
+        .iter()
+        .fold(0u64, |a, b| a.saturating_add(*b));
     let mut pos = 0;
     put_field(out, &mut pos, b"sky2: tx attempts=", total_attempts);
     for (class, label) in TX_CLASS_LABELS.iter().enumerate() {
