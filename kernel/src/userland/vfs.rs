@@ -149,6 +149,21 @@ impl Slot {
         }
         self.len.store(new, Ordering::Relaxed);
     }
+
+    /// Remove one unopened regular-file slot. Clearing bytes before `used`
+    /// keeps a later create from exposing the old contents or path.
+    fn clear_file(&self) {
+        for byte in &self.data {
+            byte.store(0, Ordering::Relaxed);
+        }
+        for byte in &self.path {
+            byte.store(0, Ordering::Relaxed);
+        }
+        self.len.store(0, Ordering::Relaxed);
+        self.path_len.store(0, Ordering::Relaxed);
+        self.kind.store(Kind::File as u8, Ordering::Relaxed);
+        self.used.store(0, Ordering::Relaxed);
+    }
 }
 
 static SLOTS: [Slot; MAX_FILES] = [const { Slot::new() }; MAX_FILES];
@@ -348,6 +363,51 @@ pub fn set_len(slot: usize, len: usize) -> Result<(), i64> {
         return Err(EINVAL);
     }
     SLOTS[slot].set_len(len);
+    Ok(())
+}
+
+/// Remove one regular file by path. The syscall layer proves no open fd names
+/// the slot first, so clearing it cannot make a later create alias a live fd.
+pub fn unlink(path: &[u8]) -> Result<(), i64> {
+    init();
+    validate_path(path)?;
+    let slot = find(path).ok_or(EINVAL)?;
+    if kind(slot) != Some(Kind::File) {
+        return Err(EPERM);
+    }
+    SLOTS[slot].clear_file();
+    Ok(())
+}
+
+/// Rename a regular file while preserving its slot (and therefore any open
+/// source fds). Replacing an existing destination is handled in the same
+/// preflighted operation; the syscall layer refuses an open destination.
+pub fn rename(old: &[u8], new: &[u8]) -> Result<(), i64> {
+    init();
+    validate_path(old)?;
+    validate_path(new)?;
+    let source = find(old).ok_or(EINVAL)?;
+    if kind(source) != Some(Kind::File) {
+        return Err(EPERM);
+    }
+    if old == new {
+        return Ok(());
+    }
+    if let Some(slash) = new.iter().rposition(|byte| *byte == b'/')
+        && slash > 0
+    {
+        let parent = find(&new[..slash]).ok_or(EINVAL)?;
+        if kind(parent) != Some(Kind::Dir) {
+            return Err(EPERM);
+        }
+    }
+    if let Some(target) = find(new) {
+        if kind(target) != Some(Kind::File) {
+            return Err(EPERM);
+        }
+        SLOTS[target].clear_file();
+    }
+    SLOTS[source].store_path(new);
     Ok(())
 }
 

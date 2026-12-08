@@ -7,8 +7,9 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 58 ratified numbers spanning `0..=72`; the unassigned
-numbers (`48..=49`, `52..=58`, `60`, reserved by D-15, and `62..=66`) are reserved.
+whole live surface is the 67 ratified numbers spanning `0..=72`: 61 with handlers plus
+D6's six TCB-skeleton constants (52–57). Number 58 and range `62..=66` remain
+reserved.
 
 ## 0. ABI version (D-56)
 
@@ -76,7 +77,8 @@ inline:      0 write · 1 exit · 2 yield · 3 time · 31 mmap · 32 munmap
              · 42 clock_monotonic · 43 clock_realtime · 44 clock_sleep
              · 45 random_bytes · 51 mem_map_aligned
 chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
-          → fs::dispatch_fs            (10 … 15, 46, 47)
+          → pipe::dispatch_pipe       (60, and pipe-tagged 11 … 13 only)
+           → fs::dispatch_fs            (10 … 15, 46 … 49)
           → spawn::dispatch_spawn      (22, 23, 24, 50, 59, 61 — and 25 … 27 delegated to ipc)
           → net::dispatch_net          (16 … 21)
           → log::dispatch_log          (28, 29)
@@ -93,9 +95,10 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 58 ratified numbers; the unassigned numbers (`48..=49`,
-`52..=58`, `60`, reserved by D-15, and `62..=66`) are reserved and have no
-handler. "Failure"
+The table lists the 67 ratified numbers. Number 58 and range `62..=66` remain
+reserved; 52–57 currently have only the committed TCB skeleton and therefore
+return `ENOSYS` until their dispatcher lands.
+"Failure"
 lists the errno values the handler can actually return.
 
 | # | Name | Args (SysV order) | Success | Failure |
@@ -146,11 +149,20 @@ lists the errno values the handler can actually return.
 | 43 | `clock_realtime` | — | Unix epoch nanoseconds (whole-second precision) | `-1` `EINVAL` |
 | 44 | `clock_sleep` | `deadline_ns: i64` | `0` | `-1` `EINVAL` |
 | 45 | `random_bytes` | `buf: *mut u8, len: u64` | bytes written (`len`) | `-1` `EINVAL`, `-2` `EFAULT` |
-| 46 | `fs_seek` | `fd: u64, offset: i64, whence: u64` | new offset | `-1` `EINVAL` |
-| 47 | `fs_truncate` | `fd: u64, len: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
+| 46 | `seek` | `fd: u64, offset: i64, whence: u64` | new offset | `-1` `EINVAL` |
+| 47 | `truncate` | `fd: u64, len: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
+| 48 | `fs_unlink` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 49 | `fs_rename` | `old: *const u8, old_len: u64, new: *const u8, new_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 50 | `proc_args` | `out: *mut u8, out_len: u64` | serialized record length | `-1` `EINVAL`, `-2` `EFAULT` |
 | 51 | `mem_map_aligned` | `len: u64, align: u64, flags: u64` | aligned mapping address | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
+| 52 | `thread_create` | `entry: u64, arg: u64, stack_top: u64, tls: u64` | no handler yet | `-38` `ENOSYS` |
+| 53 | `thread_join` | `tid: u32, code_out: *mut u8` | no handler yet | `-38` `ENOSYS` |
+| 54 | `thread_exit` | `code: i64` | no handler yet | `-38` `ENOSYS` |
+| 55 | `tls_set` | `base: u64` | no handler yet | `-38` `ENOSYS` |
+| 56 | `futex_wait` | `uaddr: *const u32, expected: u32, timeout_ns: i64` | no handler yet | `-38` `ENOSYS` |
+| 57 | `futex_wake` | `uaddr: *const u32, count: u64` | no handler yet | `-38` `ENOSYS` |
 | 59 | `wait_any` | `out_pid: *mut u8, out_len: u64, opts: u64` | reaped child's exit code, or `0` with `WNOHANG` and no exited child | `-1` `EINVAL`, `-2` `EFAULT`, `-16` `EBUSY` |
+| 60 | `pipe_create` | `out: *mut u8, out_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 68 | `sock_listen` | `handle: i64, backlog: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
@@ -323,6 +335,15 @@ the table above records.
 - **47 `fs_truncate`** requires a writable regular-file descriptor and a length
   at most 4096. Growth is zero-filled and a shrink zeroes the discarded tail;
   the fd offset is unchanged. A read-only fd or non-file slot is `EPERM`.
+- **48 `fs_unlink`** removes regular files only. A directory or a file with
+  any open descriptor is `EPERM`: the bounded volume cannot defer slot reuse
+  until close, so it refuses rather than letting a later create alias the fd.
+  Removal clears the slot's data and path before marking it free.
+- **49 `fs_rename`** renames regular files while preserving the source slot,
+  so source fds stay valid. An existing unopened regular-file destination is
+  cleared and replaced; a directory or open destination is `EPERM`. The new
+  parent must exist and be a directory. Identical old/new paths return `0`
+  when they name an existing regular file, including when that file is open.
 - **50 `proc_args`** emits one bounded (≤256-byte) record: bytes 0–3 `ARGV`,
   byte 4 version 1, byte 5 `argc`, byte 6 `envc` (currently zero), byte 7
   reserved zero, then one little-endian `u16` payload offset per argument and
@@ -336,11 +357,25 @@ the table above records.
   returned aligned address and the original `len` releases that whole backing
   mapping, never a partial extent. Unknown flags/alignment and arithmetic
   overflow are `EINVAL`; mapping/table exhaustion is `ENOMEM`.
+- **52–57 D6 skeleton** currently consist of the number declarations and the
+  bounded TCB type/table in `kernel/src/userland/thread.rs`; there is no
+  `dispatch_thread` arm yet. The argument shapes above are the declarations'
+  intended shapes, but every call currently falls through to `ENOSYS`. They
+  are not presented as working thread/TLS/futex support and have no userlib
+  wrappers until the handlers land.
 - **59 `wait_any`** requires at least four output bytes and validates exactly
   those four. It reaps the first exited child found in the bounded child table,
   writes that child's pid as a little-endian `u32`, and returns its exit code.
   With no reapable child, `WNOHANG` returns `0` without writing the pid;
   otherwise it returns `EBUSY`. A successful reap consumes the status once.
+- **60 `pipe_create`** requires `out_len == 16` and writes two little-endian
+  `u64` descriptors, read end first and write end second. Each fd is tagged
+  `0x8000_0000 | (index << 1) | end` (`end` 0 read / 1 write), disjoint from
+  volume descriptors. The bounded table holds eight 4096-byte rings; exhaustion
+  is `EPERM`. Spawn inheritance gives each end at most one creator plus one
+  child owner. Pipe reads use `EAGAIN` while empty with a live writer and `0`
+  at EOF; writes may be short, return `EAGAIN` when full, and return `EPERM`
+  after every reader closes.
 
 - **67–72 socket syscalls** (`sock_bind`, `sock_listen`, `sock_accept`,
   `sock_send2`, `sock_recv2`, `sock_close2`) implement the server-mode TCP
@@ -457,7 +492,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `gfx_window_present`, `gfx_window_destroy`, `gfx_event_read`,
 `gfx_event_read_raw`, `gfx_wait_event`, `gfx_wait_event_raw`,
 `clock_monotonic_ns`, `clock_realtime_ns`, `clock_sleep_until`, `random_bytes`,
-`fs_seek`, `fs_truncate`, `proc_args`, `mem_map_aligned`, `wait_any`, `spawn`,
+`fs_seek`, `fs_truncate`, `fs_unlink`, `fs_rename`, `proc_args`,
+`mem_map_aligned`, `wait_any`, `pipe_create`, `spawn`,
 `waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Four decoding helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
@@ -479,7 +515,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 58 numbers spanning `0..=72` (`48..=49`, `52..=58`, `60` reserved, `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 67 numbers spanning `0..=72` (52–57 skeleton-only, 58 and `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -11, -12, -13, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
@@ -504,7 +540,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=47`, `50..=51`, `59`, `61`, `67..=72` | live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=51`, `59..=61`, `67..=72`; skeleton constants `52..=57` | handlers live and documented here; D6 skeleton identified explicitly | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

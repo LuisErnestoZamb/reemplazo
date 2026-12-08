@@ -46,6 +46,10 @@ pub const NR_READDIR: u64 = 15;
 pub const NR_SEEK: u64 = 46;
 /// `fs_truncate(fd: u64, len: u64) -> 0` (D-15: 47).
 pub const NR_TRUNCATE: u64 = 47;
+/// `fs_unlink(path: *const u8, path_len: u64) -> 0` (D-15: 48).
+pub const NR_FS_UNLINK: u64 = 48;
+/// `fs_rename(old: *const u8, old_len: u64, new: *const u8, new_len: u64) -> 0`.
+pub const NR_FS_RENAME: u64 = 49;
 
 /// `whence` values, POSIX numbering: from the start, the current offset, the
 /// current end of file.
@@ -108,6 +112,15 @@ fn find_fd(fd: u64, pid: u32) -> Option<usize> {
         return None;
     }
     Some(index)
+}
+
+/// Unlink/replace must not recycle storage underneath any live descriptor.
+/// Source rename is different: its slot survives, so source fds stay valid.
+fn slot_is_open(slot: usize) -> bool {
+    FILES.iter().any(|entry| {
+        entry.used.load(Ordering::Relaxed) != 0
+            && entry.vslot.load(Ordering::Relaxed) as usize == slot
+    })
 }
 
 fn readable(flags: u8) -> bool {
@@ -323,6 +336,76 @@ fn sys_truncate(fd: u64, len: u64) -> i64 {
     }
 }
 
+fn sys_unlink(path_ptr: u64, path_len: u64) -> i64 {
+    if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
+        return EINVAL;
+    }
+    let path = match userptr::validated_slice(path_ptr, path_len as usize) {
+        Ok(bytes) => bytes,
+        Err(errno) => return errno,
+    };
+    if let Err(errno) = vfs::check_parent(path) {
+        return errno;
+    }
+    let slot = match vfs::lookup(path) {
+        Ok(slot) => slot,
+        Err(errno) => return errno,
+    };
+    if vfs::kind(slot) != Some(vfs::Kind::File) || slot_is_open(slot) {
+        return EPERM;
+    }
+    match vfs::unlink(path) {
+        Ok(()) => 0,
+        Err(errno) => errno,
+    }
+}
+
+fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> i64 {
+    if old_len == 0
+        || old_len > vfs::MAX_PATH as u64
+        || new_len == 0
+        || new_len > vfs::MAX_PATH as u64
+    {
+        return EINVAL;
+    }
+    let old = match userptr::validated_slice(old_ptr, old_len as usize) {
+        Ok(bytes) => bytes,
+        Err(errno) => return errno,
+    };
+    let new = match userptr::validated_slice(new_ptr, new_len as usize) {
+        Ok(bytes) => bytes,
+        Err(errno) => return errno,
+    };
+    if let Err(errno) = vfs::check_parent(old) {
+        return errno;
+    }
+    if let Err(errno) = vfs::check_parent(new) {
+        return errno;
+    }
+    let source = match vfs::lookup(old) {
+        Ok(slot) => slot,
+        Err(errno) => return errno,
+    };
+    if vfs::kind(source) != Some(vfs::Kind::File) {
+        return EPERM;
+    }
+    if old == new {
+        return 0;
+    }
+    // The source slot survives rename, so an open source is valid. An open
+    // destination would retain the cleared target slot and could alias a
+    // later create; refuse that replacement instead of silently relinking it.
+    if let Ok(target) = vfs::lookup(new)
+        && slot_is_open(target)
+    {
+        return EPERM;
+    }
+    match vfs::rename(old, new) {
+        Ok(()) => 0,
+        Err(errno) => errno,
+    }
+}
+
 fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
     let Some(index) = find_fd(fd, current_pid()) else {
         return EINVAL;
@@ -371,6 +454,8 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
         NR_READDIR => sys_readdir(args[0], args[1], args[2]),
         NR_SEEK => sys_seek(args[0], args[1] as i64, args[2]),
         NR_TRUNCATE => sys_truncate(args[0], args[1]),
+        NR_FS_UNLINK => sys_unlink(args[0], args[1]),
+        NR_FS_RENAME => sys_rename(args[0], args[1], args[2], args[3]),
         _ => return None,
     };
     Some(ret)
