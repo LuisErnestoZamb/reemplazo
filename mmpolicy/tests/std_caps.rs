@@ -446,7 +446,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     for required in [
         "struct LoadedScratch",
         "process: LoadedProcess",
-        "occupied: bool",
+        "state: LoadState,",
         "static LOADED: LoadedScratchCell",
         "memory::init_user_page_table(space)",
         "LoadError::ScratchBusy",
@@ -454,6 +454,15 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         assert!(
             kernel_load.contains(required),
             "kernel load scratch declaration is missing: {required}"
+        );
+    }
+    // The lifecycle is one `LoadState` field (Free/Loading/Loaded). Two loose
+    // bools could encode the illegal "loading AND loaded" pair; the enum
+    // cannot, so a revert to either latch must die here.
+    for loose in ["loading: bool", "occupied: bool"] {
+        assert!(
+            !kernel_load.contains(loose),
+            "the load scratch lifecycle regressed to a loose bool latch: {loose}"
         );
     }
     for forbidden in [
