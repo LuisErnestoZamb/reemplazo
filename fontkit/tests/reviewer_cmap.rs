@@ -131,7 +131,11 @@ fn the_id_range_offset_path_resolves() {
     //                       = 28 + 4 = 32 = glyphIdArray[0] = 1.
     let bytes = build(4, 1);
     let font = Font::parse(&bytes).expect("valid");
-    assert_eq!(font.glyph_index('A'), Some(1), "the glyphIdArray path maps A -> 1");
+    assert_eq!(
+        font.glyph_index('A'),
+        Some(1),
+        "the glyphIdArray path maps A -> 1"
+    );
 }
 
 #[test]
@@ -147,5 +151,9 @@ fn a_range_word_past_the_subtable_is_refused() {
 fn a_zero_array_word_means_notdef() {
     let bytes = build(4, 0);
     let font = Font::parse(&bytes).expect("valid");
-    assert_eq!(font.glyph_index('A'), None, "raw 0 is the .notdef convention");
+    assert_eq!(
+        font.glyph_index('A'),
+        None,
+        "raw 0 is the .notdef convention"
+    );
 }

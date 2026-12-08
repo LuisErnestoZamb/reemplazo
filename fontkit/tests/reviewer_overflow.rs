@@ -144,7 +144,10 @@ fn hostile_point_outside_a_tiny_bbox() {
     // The point lies far outside the declared 16-unit box: the rasterizer must
     // refuse (a point outside the box is documented as a refusal), never panic
     // and never wrap into a plausible-looking segment.
-    assert!(result.is_err(), "a hostile point must be refused, got {result:?}");
+    assert!(
+        result.is_err(),
+        "a hostile point must be refused, got {result:?}"
+    );
 }
 
 #[test]
