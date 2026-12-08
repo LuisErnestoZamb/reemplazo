@@ -1098,12 +1098,16 @@ mod tests {
         wmtest::Ppm::parse(&bytes).expect("valid window fixture")
     }
 
+    /// The four G3 §10 fixed-scene probes that `assert_window_pixels` checks.
+    /// Coordinates are client-origin (WINDOW_X+WINDOW_BORDER, WINDOW_Y+WINDOW_CLIENT_TOP).
     fn exact_window_probes() -> [(i32, i32, u32); 4] {
+        let client_x = WINDOW_X + WINDOW_BORDER;
+        let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
         [
-            (662, 444, WINDOW_MAGENTA),
-            (861, 593, WINDOW_GREEN),
-            (700, 500, WINDOW_YELLOW),
-            (862, 444, WINDOW_BORDER_COLOR),
+            (client_x, client_y, GPUI_BG),            // (0,0) client bg
+            (client_x + 8, client_y + 8, GPUI_PANEL), // (8,8) panel
+            (client_x + 12, client_y + 56, GPUI_BG),  // (12,56) 'G' bg
+            (client_x + 12, client_y + 58, GPUI_FG),  // (12,58) 'G' fg
         ]
     }
 
@@ -1120,13 +1124,6 @@ mod tests {
             let error = assert_window_pixels(&frame).expect_err("wrong pixel must fail");
             assert!(error.contains(&format!("({x},{y})")), "{error}");
         }
-
-        let mut title_is_client_yellow = exact.to_vec();
-        title_is_client_yellow.push((662, 443, WINDOW_YELLOW));
-        let frame = window_fixture(864, 600, &title_is_client_yellow);
-        let error = assert_window_pixels(&frame).expect_err("negative title probe must fail");
-        assert!(error.contains("negative assertion"), "{error}");
-        assert!(error.contains("(662,443)"), "{error}");
     }
 
     #[test]
