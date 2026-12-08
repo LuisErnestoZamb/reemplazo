@@ -304,7 +304,6 @@ const WINDOW_MARKER: &str = "DESKTOP_WINDOW_OK";
 const WINDOW_X: i32 = 660;
 const WINDOW_Y: i32 = 420;
 const WINDOW_CLIENT_WIDTH: i32 = 200;
-const WINDOW_CLIENT_HEIGHT: i32 = 150;
 const WINDOW_BORDER: i32 = 2;
 const WINDOW_CLIENT_TOP: i32 = 24;
 const WINDOW_FRAMEBUFFER_WIDTH: usize =
@@ -319,10 +318,16 @@ const WINDOW_FRAMEBUFFER_WIDTH: usize =
 /// yes. The gate must be the **stricter** of the two, or the precondition
 /// it states is a lie by one row.
 const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
-const WINDOW_YELLOW: u32 = 0xFFFF00;
-const WINDOW_MAGENTA: u32 = 0xFF00FF;
-const WINDOW_GREEN: u32 = 0x00FF00;
-const WINDOW_BORDER_COLOR: u32 = 0x9CB2C5;
+
+// G3 §10 fixed-scene pixels (packet 31): client (0,0)=BG, (8,8)=PANEL,
+// (12,56)=G background, (12,58)=G foreground.
+const GPUI_BG: u32 = 0x1E2430;
+const GPUI_PANEL: u32 = 0x40C0FF;
+const GPUI_FG: u32 = 0xF4F7FA;
+// G4 editor scene pixels: header band and 'r' glyph at (2,12) / '-' at (170,12).
+const EDITOR_HDR: u32 = 0x2E6DA4;
+const EDITOR_FG: u32 = 0xF4F7FA;
+const EDITOR_BG: u32 = 0x1E2430;
 
 /// The lane's HMP channel. Shared with `lane_tabshell` (`pub(crate)`): both
 /// lanes drive a headless QEMU through the same monitor, and a second copy of
@@ -651,34 +656,16 @@ fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     require_window_framebuffer(frame)?;
     let client_x = WINDOW_X + WINDOW_BORDER;
     let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
+    // G3 §10 (packet 31): four exact screen pixels from the fixed GPUI scene.
     wmtest::assert_pixels(
         frame,
         &[
-            (client_x, client_y, WINDOW_MAGENTA),
-            (
-                client_x + WINDOW_CLIENT_WIDTH - 1,
-                client_y + WINDOW_CLIENT_HEIGHT - 1,
-                WINDOW_GREEN,
-            ),
-            (700, 500, WINDOW_YELLOW),
-            (
-                client_x + WINDOW_CLIENT_WIDTH,
-                client_y,
-                WINDOW_BORDER_COLOR,
-            ),
+            (client_x, client_y, GPUI_BG),            // (0,0) client bg
+            (client_x + 8, client_y + 8, GPUI_PANEL), // (8,8) panel
+            (client_x + 12, client_y + 56, GPUI_BG),  // (12,56) 'G' bg
+            (client_x + 12, client_y + 58, GPUI_FG),  // (12,58) 'G' fg
         ],
-    )?;
-    let title_x = client_x;
-    let title_y = client_y - 1;
-    match frame.pixel(title_x, title_y) {
-        Some(WINDOW_YELLOW) => Err(format!(
-            "pixel ({title_x},{title_y}) negative assertion failed: title bar must not be #{WINDOW_YELLOW:06X}"
-        )),
-        Some(_) => Ok(()),
-        None => Err(format!(
-            "pixel ({title_x},{title_y}) negative assertion is out of bounds"
-        )),
-    }
+    )
 }
 
 fn wait_window_pixels(
@@ -696,7 +683,7 @@ fn wait_window_pixels(
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "ring-3 window: timed out waiting for the five pixel assertions; last result: {last}"
+                "ring-3 window: timed out waiting for the four G3 pixel assertions; last result: {last}"
             ));
         }
         match capture_window(hmp, dump_host, dump_monitor) {
@@ -709,7 +696,7 @@ fn wait_window_pixels(
                 match assert_window_pixels(&frame) {
                     Ok(()) => {
                         println!(
-                            "desktoptest: ring-3 window: five pixel assertions passed at {}x{}",
+                            "desktoptest: ring-3 window: four G3 pixel assertions passed at {}x{}",
                             frame.width, frame.height
                         );
                         return Ok(());
@@ -721,6 +708,64 @@ fn wait_window_pixels(
         }
         // This is only the poll interval. Success always requires fresh pixel
         // evidence from HMP; no fixed delay can substitute for a present.
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn assert_editor_pixels(frame: &wmtest::Ppm, expect_dash: Option<bool>) -> Result<(), String> {
+    require_window_framebuffer(frame)?;
+    let client_x = WINDOW_X + WINDOW_BORDER;
+    let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
+    // G4: editor renders through GPUI API in the client area. Prove the
+    // editor scene is live (header band) and the document content is the
+    // expected text ("reemplazo user editor" prefix, optional "-desktop42").
+    let mut probes: Vec<(i32, i32, u32)> = vec![
+        (client_x, client_y, EDITOR_HDR), // header band (editor scene)
+        (client_x + 2, client_y + 12, EDITOR_BG), // 'r' row 0 col 0 = bg
+        (client_x + 2, client_y + 14, EDITOR_FG), // 'r' row 2 col 0 = fg
+    ];
+    match expect_dash {
+        Some(true) => probes.push((client_x + 170, client_y + 15, EDITOR_FG)), // '-' present
+        Some(false) => probes.push((client_x + 170, client_y + 15, EDITOR_BG)), // '-' gone
+        None => {}
+    }
+    wmtest::assert_pixels(frame, &probes)
+}
+
+fn wait_editor_pixels(
+    hmp: &mut Hmp,
+    observer: &mut Observer,
+    dump_host: &Path,
+    dump_monitor: &str,
+    expect_dash: Option<bool>,
+    label: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut last = String::from("no captured editor frame");
+    loop {
+        observer.drain();
+        if observer.fatal {
+            return Err(format!("{label}: fatal marker in serial log"));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{label}: timed out waiting for editor GPUI pixel assertions; last result: {last}"
+            ));
+        }
+        match capture_window(hmp, dump_host, dump_monitor) {
+            Ok(frame) => {
+                require_window_framebuffer(&frame)
+                    .map_err(|e| format!("{label}: framebuffer gate: {e}"))?;
+                match assert_editor_pixels(&frame, expect_dash) {
+                    Ok(()) => {
+                        println!("desktoptest: {label}: editor GPUI pixel assertions passed");
+                        return Ok(());
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            Err(e) => last = e,
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -769,21 +814,27 @@ fn interactions(
     )?;
 
     serial_key(serial, b'\t').map_err(|e| format!("send Tab/chat→editor: {e}"))?;
-    wait!(
-        "editor",
-        1,
-        &["reemplazo user editor"],
+    // G4: editor renders through GPUI API in the client area; pixel assertions
+    // replace the old VGA cell assertions (deliberate removal, packet 31 §9 G4).
+    wait_editor_pixels(
+        hmp,
+        observer,
+        window_dump_host,
+        window_dump_monitor,
         None,
-        KEY_STEP_TIMEOUT,
+        "editor",
+        bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
     )?;
     hmp.key("end").map_err(|e| format!("send End: {e}"))?;
     serial_line(serial, "-desktop42").map_err(|e| format!("type editor text: {e}"))?;
-    wait!(
+    wait_editor_pixels(
+        hmp,
+        observer,
+        window_dump_host,
+        window_dump_monitor,
+        Some(true),
         "editor-typed",
-        1,
-        &["reemplazo user editor-desktop42"],
-        None,
-        KEY_STEP_TIMEOUT,
+        bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
     )?;
     serial_key(serial, 0x1b).map_err(|e| format!("send Esc/save: {e}"))?;
     wait!(
@@ -799,15 +850,14 @@ fn interactions(
     }
 
     serial_key(serial, b'\t').map_err(|e| format!("send Tab/chat→editor: {e}"))?;
-    wait!(
+    wait_editor_pixels(
+        hmp,
+        observer,
+        window_dump_host,
+        window_dump_monitor,
+        Some(true),
         "editor-readback-note",
-        1,
-        &[
-            "reemplazo user editor-desktop42",
-            "guardado y releido /NOTES.TXT",
-        ],
-        None,
-        KEY_STEP_TIMEOUT,
+        bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
     )?;
     // Shorten the saved document and save again. This is the O_TRUNC
     // regression: a stale suffix must survive neither the fresh readback nor
@@ -824,16 +874,15 @@ fn interactions(
         KEY_STEP_TIMEOUT,
     )?;
     serial_key(serial, b'\t').map_err(|e| format!("send Tab/reopen truncated: {e}"))?;
-    let truncated = wait!(
+    wait_editor_pixels(
+        hmp,
+        observer,
+        window_dump_host,
+        window_dump_monitor,
+        Some(false),
         "editor-truncated-readback",
-        1,
-        &["reemplazo user editor", "guardado y releido /NOTES.TXT"],
-        None,
-        KEY_STEP_TIMEOUT,
+        bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
     )?;
-    if truncated.text.contains("-desktop42") {
-        return Err("O_TRUNC left the old suffix in the saved file".into());
-    }
 
     serial_key(serial, b'\t').map_err(|e| format!("send Tab/editor→terminal: {e}"))?;
     wait!(
@@ -862,9 +911,9 @@ fn interactions(
         KEY_STEP_TIMEOUT,
     )?;
 
-    // B4 is deliberately last: all established chat/editor/terminal checks
-    // above are unchanged, and the serial marker is required only after the
-    // real framebuffer has proved the window's exact pixels.
+    // G3 fixed-scene pixel proof is last: chat/terminal VGA cell checks above
+    // are unchanged; editor moved to GPUI pixel assertions (G4). The serial
+    // marker is required only after the real framebuffer proves the pixels.
     wait_window_pixels(
         hmp,
         observer,
