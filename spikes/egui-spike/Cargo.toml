@@ -1,0 +1,28 @@
+[package]
+name = "user-egui-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone crate - excluded from parent workspace
+# This is a feasibility spike for egui integration
+[workspace]
+
+[dependencies]
+epaint = { version = "0.28.0" }
+
+# Note: epaint 0.28.0 requires ab_glyph_rasterizer which needs std.
+# For ring-3, we'd need to implement our own font system or use fontkit.
+# This spike demonstrates what would be needed.
+
+[features]
+default = []
+
+# For host tests (not ring-3 target)
+host = []
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
