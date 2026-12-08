@@ -79,6 +79,7 @@ pub const NR_SOCK_CLOSE2: u64 = 72;
 // --- Errno values (negative returns, mirrored in `userlib`) --------------
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
+pub const EAGAIN: i64 = -11;
 pub const ENOMEM: i64 = -12;
 pub const EPERM: i64 = -13;
 pub const ENOSYS: i64 = -38;
@@ -144,6 +145,18 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
         NR_RANDOM_BYTES => (d5b::sys_random_bytes(frame.rdi, frame.rsi), ptr),
         NR_MEM_MAP_ALIGNED => (
             d5b::sys_mem_map_aligned(frame.rdi, frame.rsi, frame.rdx),
+            ptr,
+        ),
+        n @ (super::thread::NR_THREAD_CREATE
+        | super::thread::NR_THREAD_JOIN
+        | super::thread::NR_THREAD_EXIT
+        | super::thread::NR_TLS_SET
+        | super::thread::NR_FUTEX_WAIT
+        | super::thread::NR_FUTEX_WAKE) => super::thread::dispatch_thread(
+            n,
+            [
+                frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+            ],
             ptr,
         ),
         n => (

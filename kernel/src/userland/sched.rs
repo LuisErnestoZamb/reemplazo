@@ -202,6 +202,7 @@ impl Scheduler {
             let pid = self.queue[idx];
             if let Some(p) = self.proc(pid)
                 && p.state == State::Ready
+                && super::thread::has_ready(p)
             {
                 return Some(idx);
             }
@@ -363,7 +364,7 @@ fn install_context(s: &Scheduler, pid: u32) {
     // Use the TSS owner's direct writer on every switch. Skipping this update
     // based on a second, independently parsed GDT description left `RSP0`
     // pointing at another PID's stack and required the old parking workaround.
-    crate::idt::set_tss_rsp0(p.kernel_stack_top);
+    crate::idt::set_tss_rsp0(super::thread::incoming_stack(p));
     // SAFETY: loading CR3 in ring 0 is always legal. The value comes from
     // a PCB captured from our own page table (or the ELF loader).
     unsafe { core::arch::asm!("mov cr3, {}", in(reg) p.cr3_phys, options(nostack)) };
@@ -406,6 +407,7 @@ unsafe fn build_user_frame(frame: *mut c_void, entry: u64, user_stack: u64) {
 /// PID0 uses encoded PID 0 (slot 0, generation 0).
 fn reset() {
     let _guard = IrqGuard::lock();
+    super::thread::reset();
     let cr3 = read_cr3();
     let s = sched_mut();
     // Initialize all processes to empty (Unused state)
@@ -433,6 +435,7 @@ fn reset() {
     // Restore hardware state to PID0 as well (the proof may have written
     // RSP0/CR3 of a test process).
     install_context(s, 0);
+    crate::idt::clear_fs_gs();
 }
 
 /// Initialize the scheduler and run the milestone-1 self-proof, which emits
@@ -551,10 +554,17 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
 /// dense: only an allocated slot may be tombstoned, while an unused slot stays
 /// free even when its index names a valid pid.
 fn publish_exited(s: &mut Scheduler, pid: u32) {
+    // Thread stacks detach before the process mapping drain. Their actual
+    // heap frees are deferred to syscall context (never this possible IRQ path).
+    super::thread::release_pid(pid);
     mm::teardown_pid(pid);
     if let Some(p) = s.proc_mut(pid)
         && p.is_allocated()
     {
+        p.threaded = false;
+        p.active_tid = 0;
+        p.next_tid = 1;
+        p.fs_base = 0;
         p.state = State::Exited;
     }
 }
@@ -600,6 +610,10 @@ pub fn reap_pcb(pid: u32) {
         p.brk_end = 0;
         p.owns_console = false;
         p.quantum_left = 0;
+        p.fs_base = 0;
+        p.threaded = false;
+        p.active_tid = 0;
+        p.next_tid = 1;
         // Increment generation for next allocation from this slot
         let new_generation = p.generation.wrapping_add(1);
         p.generation = new_generation;
@@ -662,29 +676,35 @@ pub fn install_frame(pid: u32, frame: *mut c_void) -> bool {
 /// a `Ready` process); the caller decides its own fallback.
 fn resume_context(s: &mut Scheduler, next_idx: usize) -> Option<*mut InterruptFrame> {
     let next_pid = *s.queue.get(next_idx)?;
+    {
+        let process = s.proc_mut(next_pid)?;
+        if !super::thread::activate(process) {
+            return None;
+        }
+        process.state = State::Running;
+    }
     s.head = if s.len == 0 {
         0
     } else {
         (next_idx + 1) % s.len
     };
     s.current_pid = next_pid;
-    if let Some(p) = s.proc_mut(next_pid) {
-        p.state = State::Running;
-    }
     install_context(s, next_pid);
-    // Restore the incoming task's x87/XMM/MXCSR image.
-    // SAFETY: `fpu.0` is a 16-byte-aligned 512-byte image produced by a
-    // matching `fxsave` (spawn/reset seed it from live state); single core,
-    // IF=0, ring 0.
+    // Restore the selected thread's x87/XMM/MXCSR image.
+    // SAFETY: activate synchronized this aligned image from a TCB seeded by a
+    // matching fxsave; single core, IF=0, ring 0.
     if let Some(p) = s.proc(next_pid) {
         unsafe { crate::idt::fxrstor(p.fpu.0.as_ptr()) };
     }
-    // `iretq` does not restore FS/GS. Clear any kernel TLS bases before
-    // resuming a user context (CPL3 is identified by a non-zero entry;
-    // reading the frame here would be unsafe for synthetic hito-1 frames).
-    if s.proc(next_pid).is_some_and(|p| p.user_entry != 0) {
-        crate::idt::clear_fs_gs();
-    }
+    // iretq does not restore FS/GS. The selected TCB is the TLS source of
+    // truth; a kernel/PID0 resume always writes zero instead.
+    let fs_base = s
+        .proc(next_pid)
+        .filter(|p| p.user_entry != 0)
+        .map(super::thread::incoming_fs)
+        .unwrap_or(0);
+    crate::idt::set_fs_base(fs_base);
+    crate::idt::clear_gs();
 
     SWITCHES.fetch_add(1, Ordering::Relaxed);
     NEED_RESCHED.store(false, Ordering::Release);
@@ -713,14 +733,17 @@ pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     match s.proc_mut(old_pid) {
         Some(p) => {
             p.saved_context = frame.cast::<c_void>();
+            super::thread::save_active_frame(p, frame);
             if p.state == State::Running {
                 p.state = State::Ready;
             }
-            // Save x87/XMM/MXCSR into the outgoing PCB.
+            // Save x87/XMM/MXCSR into the outgoing PCB and selected TCB.
             // SAFETY: `fpu.0` is a 16-byte-aligned 512-byte buffer in the
             // static PCB array; single core, IF=0, ring 0 (fxsave writes
             // only that buffer and reads live FPU state).
             unsafe { crate::idt::fxsave(p.fpu.0.as_mut_ptr()) };
+            super::thread::save_active_fpu(p);
+            super::thread::deactivate(p);
         }
         None => return frame,
     }
@@ -776,7 +799,16 @@ pub fn first_frame(pid: u32) -> Option<*mut InterruptFrame> {
 
 /// Syscall entry for `Yield`: same switch, current stays runnable.
 pub fn yield_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    schedule(frame)
+    let next = {
+        let _guard = IrqGuard::lock();
+        let s = sched_mut();
+        let pid = s.current_pid;
+        match s.proc_mut(pid) {
+            Some(process) => super::thread::yield_thread(process, frame),
+            None => frame,
+        }
+    };
+    schedule(next)
 }
 
 /// Syscall entry for `Exit`: mark the current process dead, prove hito 2
@@ -973,6 +1005,7 @@ fn finish_proofs() {
     }
     NEED_RESCHED.store(false, Ordering::Release);
     install_context(s, 0);
+    crate::idt::clear_fs_gs();
 }
 
 /// Kernel resume point after the proof process takes its CPL3 #PF.
@@ -987,7 +1020,8 @@ extern "C" fn fault_proof_resume() -> ! {
             p.state = State::Running;
         }
         NEED_RESCHED.store(false, Ordering::Release);
-        install_context(s, 0); // kernel CR3 + RSP0 back
+        install_context(s, 0);
+        crate::idt::clear_fs_gs(); // kernel CR3 + RSP0 back
         s.procs[0].saved_context
     };
     if frame.is_null() {
@@ -1041,7 +1075,7 @@ unsafe fn resume_frame(frame: *mut InterruptFrame) -> ! {
 /// recursion, no `sti` from the guard, PID0 exempt when
 /// [`PREEMPT_USER_ONLY`] is set.
 pub fn on_tick(frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    {
+    let next = {
         let _guard = IrqGuard::lock();
         let s = sched_mut();
         let pid = s.current_pid;
@@ -1056,6 +1090,7 @@ pub fn on_tick(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         // without touching this function.
         let _ = PREEMPT_USER_ONLY.load(Ordering::Acquire);
         p.saved_context = frame.cast::<c_void>();
+        super::thread::save_active_frame(p, frame);
         if p.quantum_left > 0 {
             p.quantum_left -= 1;
         }
@@ -1063,11 +1098,14 @@ pub fn on_tick(frame: *mut InterruptFrame) -> *mut InterruptFrame {
             p.quantum_left = QUANTUM_TICKS;
             NEED_RESCHED.store(true, Ordering::Release);
         }
-    }
-    // Safe point: `take_resched_frame` runs the real switch once the
+        // D-33: a ring-3 thread quantum expires at the same safe returned-frame
+        // point as process preemption. A ring-0 syscall is never abandoned.
+        super::thread::preempt(p, frame)
+    };
+    // Safe point: `take_resched_frame` runs the real process switch once the
     // scheduler borrow and the IF=0 guard are gone. The returned frame is
     // installed by the asm epilogue, not by this IRQ handler.
-    take_resched_frame(frame).unwrap_or(frame)
+    take_resched_frame(next).unwrap_or(next)
 }
 
 /// Milestone-2 safe point: when the tick latched a reschedule, perform the
@@ -1093,6 +1131,17 @@ pub fn set_preempt_user_only(only: bool) {
 
 pub fn need_resched() -> bool {
     NEED_RESCHED.load(Ordering::Acquire)
+}
+
+/// Run one bounded thread operation against the current PCB with IF=0.
+/// No reference escapes the closure; the int 0x80 gate prevents a process
+/// switch until the operation has selected its explicit replacement frame.
+pub(crate) fn with_current_process<R>(f: impl FnOnce(&mut Process) -> R) -> Option<R> {
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    let pid = s.current_pid;
+    let process = s.proc_mut(pid)?;
+    Some(f(process))
 }
 
 pub fn current_pid() -> u32 {
@@ -1296,6 +1345,7 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
         p.state = State::Running;
     }
     NEED_RESCHED.store(false, Ordering::Release);
+    crate::idt::clear_fs_gs();
     let idle = s.procs[0].saved_context;
     if idle.is_null() {
         fatal("user fault: no idle frame saved");
@@ -1353,7 +1403,9 @@ pub unsafe fn enter_user(
     // this pinned toolchain, so the caller passes it explicitly.
     save_idle_frame(resume_rip);
     crate::idt::set_tss_rsp0(rsp0);
-    crate::idt::clear_fs_gs();
+    let fs_base = with_current_process(|process| super::thread::incoming_fs(process)).unwrap_or(0);
+    crate::idt::set_fs_base(fs_base);
+    crate::idt::clear_gs();
     // SAFETY: single-core boot, IF masked by the caller; the frame and
     // the identity map are owned by this process and stay valid across
     // the switch. `iretq` consumes the frame exactly once.

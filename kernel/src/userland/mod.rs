@@ -50,6 +50,23 @@ pub(crate) fn boot_proof(mirror: bool) {
     load::boot_proof(mirror)
 }
 
+/// Shared NR_EXIT / last-thread termination path. Keeping one adapter means
+/// a process that ends through `thread_exit` has exactly the historical
+/// waitpid, marker, and boot-proof behavior of one that ends through `exit`.
+pub(crate) fn process_exit(frame: *mut crate::idt::Frame, code: i64) -> *mut crate::idt::Frame {
+    let pid = sched::current_pid();
+    if spawn::has_parent(pid) {
+        let _ = spawn::terminate(pid, code);
+        return sched::schedule(frame);
+    }
+
+    // This line and the chain back to PID0 are load-bearing for the smoke.
+    serial_println!("syscall: exit({code}) -> back to idle");
+    serial_println!("USER_RETURN_OK");
+    let _ = spawn::terminate(pid, code);
+    sched::exit_current(frame)
+}
+
 /// Adapter: the IDT's syscall hook is `fn(*mut Frame) -> *mut Frame`,
 /// while `syscall::dispatch` returns an `i64` result it also writes into
 /// `frame.rax`. The same frame resumes in place (hito 1, cooperative).
@@ -59,33 +76,9 @@ fn syscall_hook(frame: *mut crate::idt::Frame) -> *mut crate::idt::Frame {
     unsafe {
         let f = &mut *frame;
         if f.rax == syscall::NR_EXIT {
-            let code = f.rdi as i64;
-            let pid = sched::current_pid();
-
-            // Check if this process has a parent (is a spawned child).
-            // If so, terminate cleanly and let Waitpid collect the exit code.
-            // If not (boot-proof/no-parent), take the hito-1 proof path back to PID0.
-            if spawn::has_parent(pid) {
-                // Spawned child with a parent: real Exit syscall path.
-                // Terminate cleanly, release resources, Waitpid returns the code.
-                let _ = spawn::terminate(pid, code);
-                // Return to scheduler to continue with next ready process.
-                return sched::schedule(frame);
-            }
-
-            // Boot-proof/no-parent path: for the smoke tests, Exit -> idle.
-            // This line and the chain back to PID0 are load-bearing for the
-            // 27-marker smoke; do not touch.
-            serial_println!("syscall: exit({code}) -> back to idle");
-            serial_println!("USER_RETURN_OK"); // `smoke-user` marker: the
-            // user process reached Exit through int 0x80 and the dispatch
-            // handed control to the scheduler (hito 1, cooperative).
-            let _ = spawn::terminate(pid, code);
-            return sched::exit_current(frame);
+            return process_exit(frame, f.rdi as i64);
         }
-        // Hito 2: Yield/Exit may switch tasks inside the dispatch;
-        // resume with the frame the scheduler chose (rax handshake in
-        // interrupts.S isr_common).
+        // Yield/thread syscalls may switch tasks inside the dispatch.
         syscall::dispatch_resume(f)
     }
 }

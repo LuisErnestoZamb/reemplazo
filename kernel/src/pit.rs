@@ -43,6 +43,9 @@ pub fn tick() {
     // in the tick itself — a park site cannot know later whether its wakeup
     // tick was shared.
     crate::idle::on_pit_tick();
+    // D6: wake timed-out futex contexts even when this tick interrupted ring
+    // 0. This scans bounded TCB state only; CPL3 switching stays gated below.
+    crate::userland::thread::on_timer_tick();
 }
 
 /// Current tick count (monotonic since [`init`]).

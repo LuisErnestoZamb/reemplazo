@@ -180,6 +180,15 @@ pub struct Process {
     /// Initialized from a live `fxsave` at spawn/reset so `fxrstor` never
     /// sees an all-zero (unmasked-exception) image.
     pub fpu: FpuState,
+
+    /// Main context's user TLS base. Spawned threads keep theirs in the TCB.
+    pub fs_base: u64,
+    /// Whether the bounded TCB table represents this process's contexts.
+    pub threaded: bool,
+    /// Currently selected process-local tid (main is tid 0).
+    pub active_tid: u32,
+    /// Next monotonically increasing process-local tid; never reused.
+    pub next_tid: u32,
 }
 
 impl Process {
@@ -206,6 +215,10 @@ impl Process {
             exit_code: 0,
             quantum_left: 0,
             fpu: FpuState([0; crate::idt::FXSAVE_SIZE]),
+            fs_base: 0,
+            threaded: false,
+            active_tid: 0,
+            next_tid: 1,
         }
     }
 
@@ -241,6 +254,10 @@ impl Process {
             exit_code: 0,
             quantum_left: 0,
             fpu: FpuState([0; crate::idt::FXSAVE_SIZE]),
+            fs_base: 0,
+            threaded: false,
+            active_tid: 0,
+            next_tid: 1,
         }
     }
 

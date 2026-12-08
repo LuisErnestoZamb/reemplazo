@@ -291,26 +291,29 @@ pub unsafe fn fxrstor(src: *const u8) {
     }
 }
 
-/// Zero the FS/GS linear bases before entering CPL3.
-///
-/// `iretq` does not restore FS/GS, so a kernel TLS value would otherwise
-/// leak into user code. In long mode the base lives in MSRs, not in the
-/// descriptor cache, hence `wrmsr`. The selector values stay at 0x10,
-/// which is inert for addressing in long mode; the scheduler may zero
-/// them too if a future milestone uses FS for user TLS.
-#[allow(dead_code)] // called by the scheduler milestone before user entry.
-pub fn clear_fs_gs() {
-    // SAFETY: `wrmsr` is ring-0 only; the kernel is the sole caller and it
-    // runs on one CPU with interrupts masked by the gate. ECX/EAX/EDX are
-    // explicitly listed as inputs so the compiler cannot reuse stale values.
+/// Publish one user context's FS base. Merom has no FSGSBASE instructions,
+/// so ring 0 must write IA32_FS_BASE on every context transition that can
+/// change the selected thread. A zero value means "no user TLS".
+pub fn set_fs_base(value: u64) {
+    // SAFETY: `wrmsr` is ring-0 only; callers hold IF=0 on the single CPU.
+    // The architectural MSR write cannot fault silently: a #GP takes the
+    // kernel's ordinary FATAL+halt path instead of resuming with stale TLS.
     unsafe {
         core::arch::asm!(
             "wrmsr",
             in("ecx") 0xC000_0100u32, // FS.base
-            in("eax") 0u32,
-            in("edx") 0u32,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
             options(nostack, preserves_flags)
         );
+    }
+}
+
+/// Clear GS, which the kernel does not use for per-CPU state. FS is handled
+/// separately because each ring-3 thread owns an independent base.
+pub fn clear_gs() {
+    // SAFETY: `wrmsr` is ring-0 only; callers hold IF=0 on the single CPU.
+    unsafe {
         core::arch::asm!(
             "wrmsr",
             in("ecx") 0xC000_0101u32, // GS.base
@@ -319,6 +322,12 @@ pub fn clear_fs_gs() {
             options(nostack, preserves_flags)
         );
     }
+}
+
+/// Clear both bases for a kernel/PID0 resume or a TLS-less user context.
+pub fn clear_fs_gs() {
+    set_fs_base(0);
+    clear_gs();
 }
 
 /// Read CR2 (faulting linear address for #PF).
