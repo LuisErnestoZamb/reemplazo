@@ -1349,4 +1349,26 @@ mod tests {
         assert_eq!(class_outstanding(&stats, 2), 0);
         assert_eq!(class_outstanding(&stats, 3), 7);
     }
+
+    #[test]
+    fn format_tx_stats_fits_the_netlog_line_budget() {
+        // The consumers (netlog cap probe, hwtest periodic probe) format into
+        // a fixed stack buffer. Worst case: every counter is u64::MAX (20
+        // digits each) — the line must still fit a 320-byte buffer so no
+        // consumer ever needs dynamic sizing.
+        const LINE_BUDGET: usize = 320;
+        let stats = TxClassStats {
+            attempts: [u64::MAX; TX_CLASS_COUNT],
+            successes: [u64::MAX; TX_CLASS_COUNT],
+            errors: u64::MAX,
+        };
+        let mut buf = [0u8; LINE_BUDGET];
+        let n = format_tx_stats(&stats, &mut buf);
+        assert!(n < LINE_BUDGET, "worst-case line is {n} bytes");
+        let line = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(line.starts_with("sky2: tx attempts=18446744073709551615 "));
+        assert!(line.ends_with(" errors=18446744073709551615"));
+        // The saturated total (u64::MAX × 4) must not overflow into garbage.
+        assert!(line.contains("attempts=18446744073709551615"));
+    }
 }

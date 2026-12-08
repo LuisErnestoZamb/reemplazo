@@ -1501,4 +1501,31 @@ impl Sky2 {
     pub fn rx_dropped(&self) -> u32 {
         self.rx_dropped
     }
+
+    /// Snapshot the TX size-class counters (Issue #1) and format them with
+    /// the host-tested `sky2-wire` formatter into `out`; returns the length
+    /// written. The line (`sky2: tx attempts=N <=512=… ok<=512=… errors=N`)
+    /// is pinned byte-exact by sky2-wire's tests; the counter *semantics*
+    /// live at the [`Self::transmit`] increment sites (attempts at entry,
+    /// successes on the status-ring completion, errors on any refusal or
+    /// poll timeout).
+    pub fn format_tx_stats(&self, out: &mut [u8]) -> usize {
+        let load = |counter: &core::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
+        let stats = wire::TxClassStats {
+            attempts: [
+                load(&self.tx_attempts),
+                load(&self.tx_medium),
+                load(&self.tx_large),
+                load(&self.tx_jumbo),
+            ],
+            successes: [
+                load(&self.tx_small_success),
+                load(&self.tx_medium_success),
+                load(&self.tx_large_success),
+                load(&self.tx_jumbo_success),
+            ],
+            errors: load(&self.tx_errors),
+        };
+        wire::format_tx_stats(&stats, out)
+    }
 }

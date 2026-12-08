@@ -43,6 +43,13 @@ const NO_NIC_GRACE_MS: u64 = 90_000;
 /// where the server replays the previous failure as a banner, the
 /// only remote-readable diagnosis channel this machine has.
 const SERVE_BUDGET_MS: u64 = 600_000; // 10 minutes
+/// Minimum spacing between probe lines (one bounded line per window, no
+/// spam): 30 s. `serve_once` blocks up to its accept window, so the probe
+/// effectively fires once per idle round.
+const PROBE_PERIOD_MS: u64 = 30_000;
+/// Stack buffer for the sky2 stats line; sky2-wire's tests pin the
+/// worst-case line under 320 bytes, so 320 never truncates.
+const PROBE_STATS_BUF: usize = 320;
 
 /// Run the bring-up service loop. Never returns: it either keeps
 /// serving connections or reboots the machine.
@@ -79,11 +86,36 @@ pub fn run(stack: &mut Stack, cfg: &ServerConfig) -> ! {
         crate::sshd::LISTEN_PORT
     );
     let started = crate::clock::now_ms();
+    let mut last_probe = started;
     loop {
         if crate::sshd::serve_once(stack, cfg) {
             // A session ran: the machine is useful — restart the
             // clock. The next round re-listens (see serve_once).
             continue;
+        }
+        // Issue-#1/#10 probe line, at most one per PROBE_PERIOD_MS: the
+        // bring-up mode's heartbeat carrying the D-53 frame counters, the
+        // sky2 TX size-class counters (the large-frame evidence — a class
+        // whose `attempts` grow while its `ok` does not is the root-cause
+        // shape), and the SMC fan tachometer. All three flow into the
+        // netlog ring (`SerialPort::write_str` → `netlog::push`), so an
+        // operator watching :2224 sees them without serial.
+        let now = crate::clock::now_ms();
+        if now.saturating_sub(last_probe) >= PROBE_PERIOD_MS {
+            last_probe = now;
+            let (tx, rx, errs) = crate::netstack::frame_counters();
+            serial_println!("hw: probe: tx={tx} rx={rx} tx_err={errs}");
+            let mut line = [0u8; PROBE_STATS_BUF];
+            if let Some(n) = stack.dev.tx_stats_line(&mut line) {
+                match core::str::from_utf8(&line[..n]) {
+                    Ok(text) => serial_println!("{text}"),
+                    Err(_) => serial_println!("sky2: tx stats not printable (bug)"),
+                }
+            }
+            match crate::thermal::current_fan_rpm() {
+                Some(rpm) => serial_println!("thermal: fan {rpm} rpm"),
+                None => serial_println!("thermal: fan -- (SMC silent or latched off)"),
+            }
         }
         let elapsed = crate::clock::now_ms().saturating_sub(started);
         serial_println!("hw: serve round ended ({elapsed} ms of {SERVE_BUDGET_MS} budget)");

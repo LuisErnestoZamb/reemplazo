@@ -21,6 +21,7 @@
 
 use crate::netstack::Stack;
 use core::ptr::addr_of_mut;
+use sky2_wire as wire;
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 
@@ -362,4 +363,60 @@ pub fn pump(stack: &mut Stack) {
         .send_slice(&chunk[..len])
         .unwrap_or(0); // state changed under us → try again next poll
     stack.netlog_cursor = stack.netlog_cursor.wrapping_add(sent as u64);
+    // Issue-#1 instrumentation: when the cap engaged, classify the chunk
+    // with the same taxonomy the sky2 driver counters use (sky2-wire), and
+    // surface the driver's TX counters through this ring — the diagnosis
+    // channel the next hardware cycle reads. Bounded, no spam: the counters
+    // tick on every capped chunk, but the line prints at most once per
+    // second (a full backlog drains at ≤1024 B per poll, so an unbounded
+    // per-pump line would flood the very ring it diagnoses).
+    if copied > MAX_TX_CHUNK {
+        // SAFETY: pump-only writers, single core, and `pump` runs from
+        // `Stack::poll` on the mainline — never re-entered, never from an
+        // interrupt handler (those only `push` into the ring).
+        let (caps, line_due) = unsafe {
+            let c = &mut *addr_of_mut!(TX_CAPS);
+            let due = &mut *addr_of_mut!(TX_CAP_LINE_MS);
+            *c = c.wrapping_add(1);
+            let now = crate::clock::now_ms();
+            let printable = now.saturating_sub(*due) >= TX_CAP_LINE_PERIOD_MS;
+            if printable {
+                *due = now;
+            }
+            (*c, printable)
+        };
+        if line_due {
+            let class = wire::tx_class_index(copied);
+            serial_println!(
+                "netlog: tx chunk capped {copied}->{len} B (class {} of {:?}, caps total {caps})",
+                class,
+                wire::TX_CLASS_LABELS
+            );
+            // The driver's counters: the line format is pinned byte-exact by
+            // sky2-wire's tests (`sky2: tx attempts=…`), printed standalone
+            // so it stays greppable. On the real machine a class whose
+            // `attempts` grow while its `ok` does not is the root-cause
+            // evidence issue #1 asks for.
+            let mut line = [0u8; TX_STATS_LINE_BUF];
+            if let Some(n) = stack.dev.tx_stats_line(&mut line) {
+                match core::str::from_utf8(&line[..n]) {
+                    Ok(text) => serial_println!("{text}"),
+                    Err(_) => serial_println!("sky2: tx stats not printable (bug)"),
+                }
+            }
+        }
+    }
 }
+
+/// Total capped-chunk count since boot (the pump-only instrumentation
+/// counter above).
+static mut TX_CAPS: u64 = 0;
+/// Last millisecond timestamp a cap-probe line was printed (rate limit).
+static mut TX_CAP_LINE_MS: u64 = 0;
+/// Minimum spacing between cap-probe lines: one second. Bounded output —
+/// a backlog that caps on every poll for a minute produces 60 lines, not
+/// thousands of ring-consuming prints.
+const TX_CAP_LINE_PERIOD_MS: u64 = 1_000;
+/// Stack buffer for the sky2 stats line; sky2-wire's tests pin the
+/// worst-case (all-u64::MAX) line under 320 bytes, so 320 never truncates.
+const TX_STATS_LINE_BUF: usize = 320;

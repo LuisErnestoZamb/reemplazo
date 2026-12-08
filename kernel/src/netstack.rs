@@ -194,6 +194,16 @@ impl Nic {
             Nic::Sky2 { dev, .. } => Some(dev.rx_dropped()),
         }
     }
+
+    /// The driver's TX size-class statistics line (`sky2: tx …`, the
+    /// issue-#1 instrumentation), formatted into `out` — `None` when the
+    /// active driver does not track size classes (the e1000).
+    pub fn tx_stats_line(&self, out: &mut [u8]) -> Option<usize> {
+        match self {
+            Nic::E1000 { .. } => None,
+            Nic::Sky2 { dev, .. } => Some(dev.format_tx_stats(out)),
+        }
+    }
 }
 
 /// Historical name of the stack's device type, kept as an alias of
