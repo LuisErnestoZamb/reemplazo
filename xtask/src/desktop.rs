@@ -321,15 +321,28 @@ const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 
 // Live chat scene painted through GPUI (G5): the window hosts the active tab,
 // so the final capture shows chat, not the original fixed G3 scene.
-const CHAT_HDR: u32 = 0x2E6DA4;
-const CHAT_BG: u32 = 0x1E2430;
-const CHAT_FG: u32 = 0xF4F7FA;
-const CHAT_INPUT: u32 = 0x40C0FF;
-const CHAT_INPUT_FG: u32 = 0x1E2430;
-// G4 editor scene pixels: header band and 'r' glyph at (2,12) / '-' at (170,12).
-const EDITOR_HDR: u32 = 0x2E6DA4;
-const EDITOR_FG: u32 = 0xF4F7FA;
-const EDITOR_BG: u32 = 0x1E2430;
+//
+// Visualization contract (packet: VISUAL MODERNIZATION, AA text + theme pass):
+// the client is no longer an 8×8 bitmap scene. Text is `fontkit`-antialiased
+// at UI_TEXT_SIZE (13 px), the header is theme::CHIP_ACTIVE with a solid icon
+// and a title glyph, the body is theme::PANEL (chat) / SURFACE_SUNKEN (editor),
+// the input is a sunken field with an ACCENT prompt marker and an ACCENT send
+// button, and separators are theme::BORDER. Every probe below is a **solid**
+// surface or a fully covered glyph pixel, so it proves the render without
+// pinning a font's antialiasing curve.
+const CHAT_HDR: u32 = 0x2E6DA4; // theme::CHIP_ACTIVE
+const CHAT_BG: u32 = 0x1B2430; // theme::PANEL
+const CHAT_FG: u32 = 0xF4F7FA; // theme::TEXT
+const CHAT_FIELD: u32 = 0x080D12; // theme::SURFACE_SUNKEN
+const CHAT_ACCENT: u32 = 0x2266AA; // theme::ACCENT
+const SEPARATOR: u32 = 0x9CB2C5; // theme::BORDER
+// G4 editor scene pixels: header band, a title glyph, the selection band on
+// the cursor row, status bar and the typed/absent `-` ink.
+const EDITOR_HDR: u32 = CHAT_HDR;
+const EDITOR_FG: u32 = CHAT_FG;
+const EDITOR_BG: u32 = 0x080D12; // theme::SURFACE_SUNKEN
+const EDITOR_ROW: u32 = 0x212C3A; // theme::blend(PANEL, PANEL_RAISED, 70)
+const EDITOR_STATUS: u32 = 0x24303E; // theme::PANEL_RAISED
 
 /// The lane's HMP channel. Shared with `lane_tabshell` (`pub(crate)`): both
 /// lanes drive a headless QEMU through the same monitor, and a second copy of
@@ -659,17 +672,20 @@ fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     let client_x = WINDOW_X + WINDOW_BORDER;
     let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
     // The window repaints with the active tab, so this final proof asserts the
-    // live chat scene (G5 `chat::paint_gpui` on a 200x150 client): the header
-    // band and its first glyph 'c', the body just above the input band, and the
-    // input band with its '>' prompt. Exact pixels, both fills and text ink.
+    // live chat scene (G5 `chat::paint_gpui` on a 200x150 client) after the
+    // visual modernization: header band and its title glyph 'C', the BORDER
+    // separator under the toolbar, the PANEL body, the sunken input field with
+    // its ACCENT prompt marker, and the ACCENT send button away from its label.
     wmtest::assert_pixels(
         frame,
         &[
             (client_x, client_y, CHAT_HDR),                // (0,0) header band
-            (client_x + 6, client_y + 3, CHAT_FG),         // 'c' row 2 ink
-            (client_x, client_y + 139, CHAT_BG),           // body above input
-            (client_x, client_y + 140, CHAT_INPUT),        // input band fill
-            (client_x + 4, client_y + 142, CHAT_INPUT_FG), // '>' row 1 ink
+            (client_x + 23, client_y + 5, CHAT_FG),        // 'C' row 1 ink
+            (client_x + 100, client_y + 21, SEPARATOR),    // toolbar separator
+            (client_x + 190, client_y + 117, CHAT_BG),     // empty PANEL body below the scrollback
+            (client_x + 10, client_y + 138, CHAT_FIELD),   // sunken input field
+            (client_x + 12, client_y + 138, CHAT_ACCENT),  // accent prompt marker
+            (client_x + 155, client_y + 134, CHAT_ACCENT), // send button fill
         ],
     )
 }
@@ -722,25 +738,33 @@ fn assert_editor_pixels(frame: &wmtest::Ppm, expect_dash: Option<bool>) -> Resul
     require_window_framebuffer(frame)?;
     let client_x = WINDOW_X + WINDOW_BORDER;
     let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
-    // G4: editor renders through GPUI API in the client area. Prove the
-    // editor scene is live (header band) and the document content is the
-    // expected text ("reemplazo user editor" prefix, optional "-desktop42").
-    // On initial entry the cursor sits on the first `r`, so paint_gpui draws
-    // that complete glyph cell in reverse video. End/typing then moves the
-    // cursor to the document tail and the same pixels return to normal ink.
-    let (cell_bg, glyph_fg) = if expect_dash.is_none() {
-        (EDITOR_FG, EDITOR_BG)
-    } else {
-        (EDITOR_BG, EDITOR_FG)
+    // G4: the editor renders through the GPUI API in the client area. Prove the
+    // toolbar, its title glyph 'E', the BORDER separator, the empty body, the
+    // status bar, and the cursor line's selection band. On initial entry the
+    // cursor sits on the first `r`, drawn as a reverse-video block whose fill is
+    // theme::TEXT; after End/typing the cursor leaves that cell and the band's
+    // row fill shows. A surviving `-` is fully covered ink at its own advance.
+    let cursor_probe = match expect_dash {
+        // Initial entry: the cursor block sits on line 0 and is TEXT-filled.
+        None => EDITOR_FG,
+        // After End + typing the trailing Enter, the cursor is on the new,
+        // empty line 1: line 0 is unselected, so the band is the body fill.
+        Some(true) => EDITOR_BG,
+        // After truncation + Left the cursor returns to line 0: the cursor
+        // line's selection band is the one paint.
+        Some(false) => EDITOR_ROW,
     };
     let mut probes: Vec<(i32, i32, u32)> = vec![
-        (client_x, client_y, EDITOR_HDR),       // header band (editor scene)
-        (client_x + 2, client_y + 12, cell_bg), // 'r' row 0 col 0
-        (client_x + 2, client_y + 14, glyph_fg), // 'r' row 2 col 0
+        (client_x, client_y, EDITOR_HDR),                // header band
+        (client_x + 22, client_y + 13, EDITOR_FG),       // 'E' title ink
+        (client_x + 100, client_y + 21, SEPARATOR),      // toolbar separator
+        (client_x + 190, client_y + 100, EDITOR_BG),     // empty body
+        (client_x + 190, client_y + 125, EDITOR_STATUS), // status bar above its label
+        (client_x + 9, client_y + 31, cursor_probe),     // cursor/selection band
     ];
     match expect_dash {
-        Some(true) => probes.push((client_x + 170, client_y + 15, EDITOR_FG)), // '-' present
-        Some(false) => probes.push((client_x + 170, client_y + 15, EDITOR_BG)), // '-' gone
+        Some(true) => probes.push((client_x + 140, client_y + 38, EDITOR_FG)), // '-' ink
+        Some(false) => probes.push((client_x + 140, client_y + 38, EDITOR_ROW)), // '-' gone
         None => {}
     }
     wmtest::assert_pixels(frame, &probes)
@@ -875,8 +899,10 @@ fn interactions(
     )?;
     // Shorten the saved document and save again. This is the O_TRUNC
     // regression: a stale suffix must survive neither the fresh readback nor
-    // the next editor render.
-    for _ in 0.."-desktop42".len() {
+    // the next editor render. `serial_line` ends the typed run with Enter,
+    // which the editor inserts as a newline, so the first backspace removes
+    // that newline and the remaining ten remove "-desktop42".
+    for _ in 0.."-desktop42".len() + 1 {
         serial_key(serial, 0x08).map_err(|e| format!("send Backspace/truncate: {e}"))?;
     }
     serial_key(serial, 0x1b).map_err(|e| format!("send Esc/truncate save: {e}"))?;
@@ -1119,18 +1145,44 @@ mod tests {
         wmtest::Ppm::parse(&bytes).expect("valid window fixture")
     }
 
-    /// The five live-chat probes that `assert_window_pixels` checks.
+    /// The seven live-chat probes that `assert_window_pixels` checks.
     /// Coordinates are client-origin (WINDOW_X+WINDOW_BORDER, WINDOW_Y+WINDOW_CLIENT_TOP).
-    fn exact_window_probes() -> [(i32, i32, u32); 5] {
+    fn exact_window_probes() -> [(i32, i32, u32); 7] {
         let client_x = WINDOW_X + WINDOW_BORDER;
         let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
         [
             (client_x, client_y, CHAT_HDR),                // (0,0) header band
-            (client_x + 6, client_y + 3, CHAT_FG),         // 'c' row 2 ink
-            (client_x, client_y + 139, CHAT_BG),           // body above input
-            (client_x, client_y + 140, CHAT_INPUT),        // input band fill
-            (client_x + 4, client_y + 142, CHAT_INPUT_FG), // '>' row 1 ink
+            (client_x + 23, client_y + 5, CHAT_FG),        // 'C' row 1 ink
+            (client_x + 100, client_y + 21, SEPARATOR),    // toolbar separator
+            (client_x + 190, client_y + 117, CHAT_BG),     // empty PANEL body below the scrollback
+            (client_x + 10, client_y + 138, CHAT_FIELD),   // sunken input field
+            (client_x + 12, client_y + 138, CHAT_ACCENT),  // accent prompt marker
+            (client_x + 155, client_y + 134, CHAT_ACCENT), // send button fill
         ]
+    }
+
+    /// Every probe word is the theme's own role, so a palette edit cannot
+    /// silently drift the lane away from `mmpolicy::theme`.
+    #[test]
+    fn window_probe_palette_matches_the_theme() {
+        use mmpolicy::theme;
+        assert_eq!(CHAT_HDR, theme::CHIP_ACTIVE);
+        assert_eq!(CHAT_BG, theme::PANEL);
+        assert_eq!(CHAT_FG, theme::TEXT);
+        assert_eq!(CHAT_FIELD, theme::SURFACE_SUNKEN);
+        assert_eq!(CHAT_ACCENT, theme::ACCENT);
+        assert_eq!(SEPARATOR, theme::BORDER);
+        assert_eq!(EDITOR_BG, theme::SURFACE_SUNKEN);
+        assert_eq!(EDITOR_STATUS, theme::PANEL_RAISED);
+        assert_eq!(
+            EDITOR_ROW,
+            theme::blend(theme::PANEL, theme::PANEL_RAISED, 70)
+        );
+        // The content roles still clear the theme's 4.5:1 floor on the
+        // surfaces this lane pins.
+        for surface in [theme::PANEL, theme::SURFACE_SUNKEN, theme::CHIP_ACTIVE] {
+            assert!(theme::contrast_ratio_x100(theme::TEXT, surface) >= theme::CONTRAST_FLOOR_X100);
+        }
     }
 
     #[test]

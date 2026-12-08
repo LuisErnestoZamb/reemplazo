@@ -1552,6 +1552,10 @@ mod tests {
             "stdpal",
             "separate pinned-nightly and patched-sysroot toolchain contract",
         ),
+        (
+            "egui-spike",
+            "another agent's visual experiment, explicitly off-limits to the desktop lane",
+        ),
     ];
 
     /// Packet 46 / the 2026-12-06 tabshell lane failure: the `sshd` module
@@ -1684,7 +1688,7 @@ mod tests {
             .collect();
         assert_eq!(
             excluded,
-            BTreeSet::from(["hello", "stdpal"]),
+            BTreeSet::from(["egui-spike", "hello", "stdpal"]),
             "the deliberate ring-3 build exclusions changed"
         );
         let covered: BTreeSet<&str> = RING3_GATE_CRATES.iter().map(|(name, _)| *name).collect();
@@ -1734,7 +1738,7 @@ mod tests {
         let excluded: BTreeSet<&str> = BUILD_EXCLUSIONS.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             excluded,
-            BTreeSet::from(["hello", "stdpal"]),
+            BTreeSet::from(["egui-spike", "hello", "stdpal"]),
             "the deliberate ring-3 build exclusions changed"
         );
         let covered: BTreeSet<&str> = RING3_GATE_CRATES.iter().map(|(name, _)| *name).collect();

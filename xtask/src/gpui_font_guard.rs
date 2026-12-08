@@ -1,37 +1,51 @@
-//! Direct host-side proof that the ring-3 font is the kernel's font.
+//! Host-side proof that ring-3 text is the shared antialiased font.
 //!
-//! No source parsing is involved: rustfmt cannot change the result. The array
-//! type enforces 128 × 8 bytes and equality checks every byte.
+//! The old guard compared the 8×8 `font8x8` table byte-for-byte — it pinned
+//! the **DOS look** the operator rejected. Ring-3 now rasterizes through the
+//! kernel-repo `fontkit` crate (D-56 shared-crate pattern), so the proof reads
+//! the shipped userland sources and refuses a regression to the bitmap path.
+//! The executable proof (parse + AA ink) is `cargo test --manifest-path
+//! user/gpui/Cargo.toml`, which owns a host `Canvas` (userland is a sibling
+//! checkout; xtask does not link a second copy of its dependency graph).
 
 #[cfg(test)]
 mod tests {
-    // `BASIC_FONTS.get(char)` comes from the `UnicodeFonts` trait; the legacy
-    // table is a plain array and needs no trait.
-    use font8x8::UnicodeFonts;
-
-    #[test]
-    fn gpui_ascii_matches_font8x8_legacy_byte_for_byte() {
-        assert_eq!(user_gpui::font::ASCII_8X8, font8x8::legacy::BASIC_LEGACY);
+    fn userland_file(root: &std::path::Path, relative: &str) -> String {
+        let uroot = crate::lane_common::userland_root(root)
+            .unwrap_or_else(|_| root.join("vendor/userland"));
+        let path = uroot.join(relative);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
     }
 
     #[test]
-    fn gpui_legacy_and_kernel_ascii_tables_agree_for_all_128_codepoints() {
-        for (index, codepoint) in (0u32..=0x7F).enumerate() {
-            let character = char::from_u32(codepoint)
-                .unwrap_or_else(|| panic!("invalid ASCII scalar U+{codepoint:04X}"));
-            let kernel = font8x8::BASIC_FONTS
-                .get(character)
-                .unwrap_or_else(|| panic!("font8x8 lacks U+{codepoint:04X}"));
-            assert_eq!(
-                user_gpui::font::ASCII_8X8[index],
-                kernel,
-                "ring-3/kernel glyph mismatch at U+{codepoint:04X}"
-            );
-            assert_eq!(
-                font8x8::legacy::BASIC_LEGACY[index],
-                kernel,
-                "font8x8 legacy/unicode glyph mismatch at U+{codepoint:04X}"
-            );
-        }
+    fn ring3_text_rasterizes_through_the_shared_fontkit() {
+        let root = crate::repo_root();
+        let font = userland_file(&root, "user/gpui/src/font.rs");
+        assert!(
+            font.contains("pub struct AaFont"),
+            "the ring-3 text path must own the AA rasterizer"
+        );
+        assert!(font.contains("fontkit::embedded_font()"));
+        assert!(font.contains("GlyphBitmap"));
+        assert!(
+            !font.contains("ASCII_8X8"),
+            "the DOS 8x8 bitmap table must be gone, not merely unused"
+        );
+
+        let canvas = userland_file(&root, "user/gpui/src/canvas.rs");
+        assert!(
+            canvas.contains("fontkit::blend_over("),
+            "coverage must be blended source-over, never thresholded"
+        );
+        assert!(canvas.contains("draw_text_sized("));
+        assert!(
+            !canvas.contains("glyph_row("),
+            "no bitmap-row raster path may remain"
+        );
+
+        let cargo = userland_file(&root, "user/gpui/Cargo.toml");
+        assert!(cargo.contains("fontkit = { path = \"../../../reemplazo/fontkit\" }"));
+        assert!(cargo.contains("mmpolicy = { path = \"../../../reemplazo/mmpolicy\" }"));
     }
 }

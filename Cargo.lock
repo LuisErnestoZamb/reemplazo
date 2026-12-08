@@ -1555,6 +1555,8 @@ version = "0.1.0"
 name = "user-gpui"
 version = "0.1.0"
 dependencies = [
+ "fontkit",
+ "mmpolicy",
  "userlib",
 ]
 
@@ -1619,7 +1621,6 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "fat",
- "font8x8",
  "fontkit",
  "git-pack",
  "git-pktline",
@@ -1627,7 +1628,6 @@ dependencies = [
  "gptwire",
  "mmpolicy",
  "ssh-wire",
- "user-gpui",
  "user-tabshell",
  "userlib",
 ]

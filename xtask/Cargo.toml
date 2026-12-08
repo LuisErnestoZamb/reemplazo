@@ -46,11 +46,6 @@ git-store = { path = "../git-store" }
 user-tabshell = { path = "../../userland/user/tabshell" }
 
 [dev-dependencies]
-# G1's font guard compares the embedded 1024 bytes directly against both
-# font8x8 tables. font8x8 is already locked through the kernel; user-gpui is a
-# path-only ring-3 library whose sole dependency is userlib.
-font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
-user-gpui = { path = "../../userland/user/gpui" }
 # The ABI guard calls the pure user-side helpers directly. `ipc_handle`'s
 # encoding is a fourth representation the D-4 check must pin: a full PID
 # leaking its generation bits into the handle made every send to a recycled
