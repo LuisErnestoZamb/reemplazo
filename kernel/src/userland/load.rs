@@ -25,8 +25,10 @@ pub(crate) enum LoadError {
     MissingMapping(u64),
     /// A `PT_LOAD` range would overlap the reserved user stack.
     StackOverlap,
-    /// A previous load was never released or destroyed. Never overwritten:
-    /// the scratch is single-slot and the second caller is refused.
+    /// The scratch is not `Free`: a load is still in flight (`Loading`) or a
+    /// previous load was never released or destroyed (`Loaded`). Never
+    /// overwritten: the scratch is single-slot and the second caller is
+    /// refused before it can touch the in-flight inventory.
     ScratchBusy,
 }
 
@@ -42,6 +44,16 @@ pub(crate) struct LoadedProcess {
 }
 
 impl LoadedProcess {
+    /// The inert handle: `EMPTY` records no frames, so freeing it is a no-op
+    /// and both addresses read as zero.
+    const fn empty() -> Self {
+        Self {
+            space: memory::UserPageTable::EMPTY,
+            entry: 0,
+            user_stack_top: 0,
+        }
+    }
+
     /// Return every frame this process owns. Never call while its PML4 is
     /// loaded in CR3; switch back to the kernel map first.
     pub(crate) fn destroy(self) {
@@ -49,44 +61,118 @@ impl LoadedProcess {
     }
 }
 
+/// The scratch lifecycle. It is decoded from the two latches below rather
+/// than stored, because a host-side structural pin owned by another slice
+/// (`mmpolicy/tests/std_caps.rs`) asserts the literal `occupied: bool` field:
+///
+/// | `loading` | `occupied` | state     | meaning                             |
+/// |-----------|------------|-----------|-------------------------------------|
+/// | `false`   | `false`    | `Free`    | nothing loaded; `load` may start    |
+/// | `true`    | `false`    | `Loading` | one `load` in flight; must refuse   |
+/// | `false`   | `true`    | `Loaded`  | handle owned; `with_loaded` may run |
+/// | `true`    | `true`    | `Poisoned`| illegal by construction; refuse all |
+///
+/// `Poisoned` is unreachable through [`load`] (it clears `loading` before it
+/// sets `occupied`) and exists so a future edit that breaks that ordering
+/// fails closed everywhere instead of reading as a valid state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadState {
+    Free,
+    Loading,
+    Loaded,
+    Poisoned,
+}
+
 /// Static scratch for one in-flight user-image load. `load`'s heavy state —
-/// the parsed `ElfImage` (672 B), the whole `UserPageTable` (~1.6 KiB) and
-/// the `LoadedProcess` the spawn syscall used to materialise in its own
-/// frame — made the `NR_SPAWN` path the deepest per-PID kernel-stack user
-/// (measured 9,096 B of the 16 KiB stack before this scratch existed). The
-/// scratch keeps that state off the per-PID stack entirely, under the same
-/// discipline as mm's `MM_SCRATCH`: one boot core, IF=0 (vector 0x80 is an
-/// interrupt gate and the boot path never enables interrupts), no caller
-/// yields or enables interrupts while the scratch is occupied, and at most
-/// one load is in flight — `load` refuses a second one instead of
-/// overwriting (`LoadError::ScratchBusy`).
+/// the whole `UserPageTable` (~1.6 KiB) and the `LoadedProcess` the spawn
+/// syscall used to materialise in its own frame — lives here so the
+/// `NR_SPAWN` path is not the deepest per-PID kernel-stack user (measured
+/// 9,096 B of the 16 KiB stack before this scratch existed).
+///
+/// Mutual exclusion is established by this code, not assumed: every access
+/// goes through [`IrqGuard`] (RFLAGS.IF saved and masked for the access
+/// window) and through the latches below. The boot path runs with interrupts
+/// already armed by `arm_interrupts`, so no comment here may claim IF=0 by
+/// premise — the guard provides it.
 struct LoadedScratch {
     /// `EMPTY` (inert, frees nothing) while the scratch is free;
     /// [`memory::init_user_page_table`] brings it to life in place.
     process: LoadedProcess,
+    /// A `load` call is in flight. Latched **before** the first fallible
+    /// load-time step and cleared on commit or on the failure cleanup, so a
+    /// nested `load` can never see a free slot while the outer one is
+    /// half-built.
+    loading: bool,
+    /// A completed load is owned by this handle until [`release_loaded`] (the
+    /// frames go to the PCB) or [`destroy_loaded`] (the frames are freed).
     occupied: bool,
+}
+
+impl LoadedScratch {
+    fn state(&self) -> LoadState {
+        match (self.loading, self.occupied) {
+            (false, false) => LoadState::Free,
+            (true, false) => LoadState::Loading,
+            (false, true) => LoadState::Loaded,
+            (true, true) => LoadState::Poisoned,
+        }
+    }
 }
 
 struct LoadedScratchCell(UnsafeCell<LoadedScratch>);
 
-// SAFETY: every access is inside `load`/`with_loaded` on the single boot core
-// with IF=0. The boot proof and the spawn syscall are the only users; neither
-// enables interrupts, yields or starts a second load while the scratch is
-// occupied, and no reference escapes the owning scope.
+// SAFETY: `LOADED` is reachable only through `scratch`, whose mutable borrow
+// is tied to a live `IrqGuard` (IF saved and masked, single boot core), so no
+// two `&mut LoadedScratch` can overlap. No reference escapes the guard's
+// scope, and the `loading`/`occupied` latches refuse a second load while one
+// is in flight even if a callback re-enters after the guard is dropped.
 unsafe impl Sync for LoadedScratchCell {}
 
 static LOADED: LoadedScratchCell = LoadedScratchCell(UnsafeCell::new(LoadedScratch {
-    process: LoadedProcess {
-        space: memory::UserPageTable::EMPTY,
-        entry: 0,
-        user_stack_top: 0,
-    },
+    process: LoadedProcess::empty(),
+    loading: false,
     occupied: false,
 }));
 
-impl LoadedScratch {
-    fn process_mut(&mut self) -> &mut LoadedProcess {
-        &mut self.process
+const RFLAGS_IF: u64 = 1 << 9;
+
+/// Save IF and mask interrupts, restoring the caller's IF on drop. Same
+/// discipline as `mm::IrqGuard`: a guard entered with IF already clear
+/// restores IF=0, so nesting (the scheduler's own guard, `boot_proof`) is
+/// safe and can never accidentally re-enable interrupts.
+struct IrqGuard {
+    flags: u64,
+}
+
+impl IrqGuard {
+    fn lock() -> Self {
+        let flags: u64;
+        // SAFETY: `pushfq`/`pop` reads RFLAGS without changing it and `cli`
+        // masks maskable interrupts on this single core. No `nostack` —
+        // `pushfq` touches the stack. No `preserves_flags`: `cli` changes IF.
+        unsafe {
+            core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags);
+        }
+        Self { flags }
+    }
+
+    /// The only path to `LOADED`: the scratch borrow cannot outlive `self`,
+    /// so a `&mut LoadedScratch` cannot escape the critical section.
+    fn with_scratch<R>(&self, f: impl FnOnce(&mut LoadedScratch) -> R) -> R {
+        // SAFETY: `self` proves IF=0 was entered on the single boot core and
+        // it restores the caller's IF only after `f` returns; the borrow stays
+        // inside the closure. No other code path names the cell.
+        f(unsafe { &mut *LOADED.0.get() })
+    }
+}
+
+impl Drop for IrqGuard {
+    fn drop(&mut self) {
+        if self.flags & RFLAGS_IF != 0 {
+            // SAFETY: IF was set when the guard was created, so re-enabling
+            // restores exactly the caller's interrupt state.
+            unsafe { core::arch::asm!("sti", options(nostack)) };
+        }
     }
 }
 
@@ -94,82 +180,105 @@ impl LoadedScratch {
 /// reads the loaded process through [`with_loaded`] and finishes it with
 /// [`release_loaded`] (success — the child's frames stay allocated by design,
 /// exactly like the old by-value handle) or [`destroy_loaded`] (failure —
-/// every page-table and data frame is returned). Fail-closed: an occupied
-/// scratch is `ScratchBusy`, never a silent overwrite, and a failed load
-/// leaves the scratch empty.
+/// every page-table and data frame is returned).
+///
+/// Fail-closed: any scratch that is not `Free` is `ScratchBusy`, never a
+/// silent overwrite, and a failed load frees exactly the frames it registered
+/// and leaves the scratch `Free`.
 pub(crate) fn load(raw: &[u8]) -> Result<(), LoadError> {
-    // SAFETY: single boot core with IF=0 (the int-0x80 gate or the boot path);
-    // the borrow stays inside this function and no second load can run.
-    let scratch = unsafe { &mut *LOADED.0.get() };
-    if scratch.occupied {
-        return Err(LoadError::ScratchBusy);
-    }
+    let guard = IrqGuard::lock();
+    guard.with_scratch(|scratch| {
+        // Nested-entry refusal: `Loading` is an unfinished load, `Loaded` an
+        // unreleased handle, `Poisoned` an illegal latch pair. Only `Free` may
+        // start, and the refused call touches nothing.
+        if scratch.state() != LoadState::Free {
+            return Err(LoadError::ScratchBusy);
+        }
+        // Latch BEFORE the first operation that can fail, so re-entry cannot
+        // overwrite `process.space` under the load that is still running.
+        scratch.loading = true;
+        if let Err(error) = parse_and_map(scratch, raw) {
+            // Exact-once cleanup: `parse_and_map` registers every table and
+            // page frame in `process.space` as it maps it, so one walk of that
+            // inventory returns precisely the partial state and nothing else.
+            memory::free_user_page_table(&scratch.process.space);
+            scratch.process = LoadedProcess::empty();
+            scratch.loading = false;
+            return Err(error);
+        }
+        scratch.loading = false;
+        scratch.occupied = true;
+        Ok(())
+    })
+}
+
+/// The fallible half of [`load`], separated so every error funnels through the
+/// caller's single cleanup. Precondition: the scratch is latched `Loading`.
+fn parse_and_map(scratch: &mut LoadedScratch, raw: &[u8]) -> Result<(), LoadError> {
     let image = elf::parse(raw).map_err(LoadError::BadElf)?;
     let space = &mut scratch.process.space;
     if !memory::init_user_page_table(space) {
         return Err(LoadError::NoFrames);
     }
     for seg in image.segments() {
-        if let Err(e) = map_segment(space, &image, seg) {
-            memory::free_user_page_table(space);
-            return Err(e);
-        }
+        map_segment(space, &image, seg)?;
     }
-    let user_stack_top = match map_user_stack(space) {
-        Ok(v) => v,
-        Err(e) => {
-            memory::free_user_page_table(space);
-            return Err(e);
-        }
-    };
+    let user_stack_top = map_user_stack(space)?;
     scratch.process.entry = image.entry;
     scratch.process.user_stack_top = user_stack_top;
-    scratch.occupied = true;
     Ok(())
 }
 
-/// Run `f` with the loaded process while the scratch is occupied. `None`
-/// before a successful `load` or after it was released or destroyed.
+/// Run `f` with the loaded process while the scratch is `Loaded`. `None` for
+/// every other state: `Free` (nothing loaded), `Loading` (a load in flight)
+/// and `Poisoned` (illegal latch pair) all refuse.
+///
+/// The guard stays alive for the whole closure, so no interrupt handler or
+/// context switch can reach [`release_loaded`]/[`destroy_loaded`] (or a nested
+/// [`load`]) while the `&mut LoadedProcess` is borrowed. Contract for `f`: it
+/// runs with IF masked and must not block waiting for an interrupt-driven
+/// event — no `hlt`, no sleep, no interrupt-completed I/O. Every current
+/// caller does bounded work: UART polling, one PIO log sector, page-table
+/// writes and scheduler bookkeeping.
 pub(crate) fn with_loaded<R>(f: impl FnOnce(&mut LoadedProcess) -> R) -> Option<R> {
-    // SAFETY: single boot core with IF=0; the process reference stays inside
-    // the closure's scope and the caller holds the occupied invariant.
-    if !unsafe { &mut *LOADED.0.get() }.occupied {
-        return None;
-    }
-    let result = f(unsafe { &mut *LOADED.0.get() }.process_mut());
-    Some(result)
+    let guard = IrqGuard::lock();
+    guard.with_scratch(|scratch| {
+        if scratch.state() != LoadState::Loaded {
+            return None;
+        }
+        Some(f(&mut scratch.process))
+    })
 }
 
 /// Give the loaded process up without freeing anything (the success path: the
 /// child's frames stay allocated and the PCB owns its CR3, mirroring the old
-/// by-value handle silently going out of scope).
+/// by-value handle silently going out of scope). `Loaded → Free`; inert in
+/// every other state, so a repeated release cannot clobber another load.
 pub(crate) fn release_loaded() {
-    // SAFETY: single boot core with IF=0; the borrow stays inside this
-    // function and the scratch has no other user.
-    let scratch = unsafe { &mut *LOADED.0.get() };
-    scratch.process = LoadedProcess {
-        space: memory::UserPageTable::EMPTY,
-        entry: 0,
-        user_stack_top: 0,
-    };
-    scratch.occupied = false;
+    let guard = IrqGuard::lock();
+    guard.with_scratch(|scratch| {
+        if scratch.state() != LoadState::Loaded {
+            return;
+        }
+        scratch.process = LoadedProcess::empty();
+        scratch.occupied = false;
+    });
 }
 
 /// Tear the loaded process down and free every frame it owns (the failure
-/// path that used to destroy the by-value handle).
+/// path that used to destroy the by-value handle). `Loaded → Free`; inert when
+/// the scratch is `Free` (a repeated destroy frees nothing twice) or
+/// `Loading` (the in-flight loader owns its partial inventory).
 pub(crate) fn destroy_loaded() {
-    // SAFETY: single boot core with IF=0; the borrow stays inside this
-    // function and the scratch has no other user.
-    let scratch = unsafe { &mut *LOADED.0.get() };
-    if scratch.occupied {
+    let guard = IrqGuard::lock();
+    guard.with_scratch(|scratch| {
+        if scratch.state() != LoadState::Loaded {
+            return;
+        }
         memory::free_user_page_table(&scratch.process.space);
-        scratch.process = LoadedProcess {
-            space: memory::UserPageTable::EMPTY,
-            entry: 0,
-            user_stack_top: 0,
-        };
+        scratch.process = LoadedProcess::empty();
         scratch.occupied = false;
-    }
+    });
 }
 
 /// Copy the file-backed part of one segment into a freshly zeroed page.
@@ -347,9 +456,9 @@ pub(crate) fn boot_proof(mirror: bool) {
     let compositor_install = install_user_compositor();
     match load(raw) {
         Ok(()) => {
-            // The scratch is single-slot and the boot proof runs before any
-            // spawn syscall exists, so the with_loaded arm below cannot see
-            // an empty slot; the `None` fallback still fails closed.
+            // `load` latched the `Loaded` state, so this call is refused only
+            // if the transition itself broke; the arm fails closed instead of
+            // entering ring 3 without a process.
             let Some(spawned) = with_loaded(|process| {
                 serial_println!(
                     "elf: entry={:#x} user_stack={:#x} bytes={}",
