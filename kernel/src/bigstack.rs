@@ -12,8 +12,9 @@
 //! - **Overflow guard**: the base of the stack carries a canary, written on
 //!   entry and checked after the switch back; a smash is a loud `FATAL` +
 //!   halt (the same fail-closed idea as the boot stack's guard gap).
-//! - Interrupt safety: syscall path runs with IF=0 (vector 0x80 is an
-//!   interrupt gate), so the switch is not preemptible.
+//! - Interrupt safety: the syscall caller enters with IF=0. The boot-side SSH
+//!   caller may have IF=1; only IRQ0 is unmasked there, it does not reschedule
+//!   a ring-0 frame, and BUSY still excludes every other bigstack consumer.
 //! - **Panic path**: a panic in the worker reaches `main.rs:997–1003` (print
 //!   + `halt()`); `BUSY` is never released, but this is benign as the
 //!   kernel is dead. The latch remains set until the next boot.
@@ -146,9 +147,9 @@ fn stack_base() -> *mut u8 {
 /// Arm the guard and the depth paint: canary at the base, paint above it.
 /// Runs on the small stack, under the BUSY latch, before the switch.
 fn arm() {
-    // SAFETY: the BUSY latch is held (one user at a time), the machine is
-    // single-core and the syscall path runs with IF=0. Every write stays
-    // inside BIG_STACK.
+    // SAFETY: the BUSY latch is held (one bigstack user at a time) and the
+    // machine is single-core. IRQ0 never calls this module and cannot reschedule
+    // a ring-0 frame. Every write stays inside BIG_STACK.
     unsafe {
         let base = stack_base();
         for (offset, byte) in CANARY.iter().enumerate() {
@@ -218,11 +219,10 @@ fn check() {
 ///
 /// # Interrupt safety
 ///
-/// The `int 0x80` syscall interface is installed as a DPL3 interrupt gate
-/// (see `idt.rs`: `USER_INTERRUPT_GATE = 0xEE`). An interrupt gate automatically
-/// clears IF (interrupt flag) on entry, so all syscall handlers run with
-/// IF=0. The `dispatch_inner` function (called from the syscall hook) does
-/// not enable interrupts, so the stack switch is not preemptible.
+/// A syscall caller enters through the DPL3 interrupt gate with IF=0. A boot
+/// caller may instead have IF=1: IRQ0 can then nest on the big stack, but only
+/// IRQ0 is unmasked and `pit::on_tick` refuses to reschedule a ring-0 frame.
+/// No interrupt handler calls `on_big_stack`, and BUSY refuses nested consumers.
 ///
 /// # Safety
 ///
@@ -244,13 +244,14 @@ pub(crate) fn on_big_stack() -> Option<u8> {
     let worker_ptr = WORKER_PTR.load(Ordering::Relaxed);
     if worker_ptr == 0 {
         // No worker set - this is an error. Release the latch.
-        BUSY.store(false, Ordering::Relaxed);
+        BUSY.store(false, Ordering::Release);
         return None;
     }
     let worker: fn() = unsafe { core::mem::transmute::<u64, fn()>(worker_ptr) };
 
     // SAFETY:
-    // - Caller holds IF=0 (syscall from interrupt gate).
+    // - Caller is non-preemptible in ring 0: syscall IF=0, or boot IF=1 with
+    //   only IRQ0 unmasked and its ring-0 rescheduling gate refusing a switch.
     // - Caller has taken BUSY latch, preventing concurrent use.
     // - BIG_STACK is 64 KiB, properly aligned via `and rax, -16`.
     // - The inline asm saves RSP, switches to BIG_STACK's top, calls worker,
@@ -291,7 +292,7 @@ pub(crate) fn on_big_stack() -> Option<u8> {
     // held, then release it.
     let status = RESULT_STATUS.load(Ordering::Relaxed);
     check();
-    BUSY.store(false, Ordering::Relaxed);
+    BUSY.store(false, Ordering::Release);
     Some(status)
 }
 
@@ -299,8 +300,8 @@ pub(crate) fn on_big_stack() -> Option<u8> {
 /// that should be called early in any worker function.
 #[inline]
 pub(crate) fn verify_bigstack_sp() {
-    // SAFETY: BIG_STACK is accessed only under the BUSY latch, which is held
-    // by the caller (on_big_stack takes the latch before calling the worker).
+    // SAFETY: BIG_STACK is accessed only under the BUSY latch, which the
+    // caller acquired before on_big_stack invoked this worker.
     // Use &raw const to create a raw pointer to the mutable static.
     // &raw const is safe (doesn't require unsafe due to Rust 2024 edition rules).
     let stack_base = &raw const BIG_STACK as *const u8 as u64; // Bottom of stack
@@ -347,10 +348,11 @@ pub(crate) fn set_failure() {
 }
 
 /// Try to acquire the BUSY latch early (before setting worker/parameters).
-/// Returns true if acquired, false if already busy. Must be paired with
-/// `BUSY.store(false, Ordering::Relaxed)` on the release path.
+/// Returns true if acquired, false if already busy. Successful acquisition
+/// pairs with the previous owner's Release store and publishes subsequent arg
+/// writes to the next owner through our own Release store on the release path.
 /// This allows taking the latch BEFORE writing args and worker pointer.
 #[inline]
 pub(crate) fn try_acquire_busy() -> bool {
-    !BUSY.swap(true, Ordering::Relaxed)
+    !BUSY.swap(true, Ordering::Acquire)
 }

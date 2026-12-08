@@ -81,6 +81,8 @@ static TLS_PORT_SLOT: U16Slot2 = U16Slot2(UnsafeCell::new(0));
 struct HostBufSlot(UnsafeCell<[u8; NAME_CAP + 1]>);
 unsafe impl Sync for HostBufSlot {}
 static TLS_HOST_BUF: HostBufSlot = HostBufSlot(UnsafeCell::new([0u8; NAME_CAP + 1]));
+/// Exact validated hostname length; the buffer's NUL padding is not wire data.
+static TLS_HOST_LEN_SLOT: U16Slot = U16Slot(UnsafeCell::new(0));
 
 /// Worker function for the bigstack TLS handshake.
 /// Reads parameters from the static slots, calls tls_open_soft, and stores result.
@@ -88,15 +90,33 @@ fn tls_worker() {
     // Verify we're actually on the big stack (runtime safety check)
     bigstack::verify_bigstack_sp();
 
-    // Read parameters from static slots
-    let pool_index = unsafe { *TLS_POOL_INDEX_SLOT.0.get() };
-    let ip_raw = unsafe { *TLS_IP_SLOT.0.get() };
-    let port = unsafe { *TLS_PORT_SLOT.0.get() };
+    // SAFETY: sys_tls_upgrade acquired BUSY before publishing these slots and
+    // keeps it held until after this worker returns, so no writer can race the
+    // four plain-value reads.
+    let (pool_index, ip_raw, port, host_len) = unsafe {
+        (
+            *TLS_POOL_INDEX_SLOT.0.get(),
+            *TLS_IP_SLOT.0.get(),
+            *TLS_PORT_SLOT.0.get(),
+            *TLS_HOST_LEN_SLOT.0.get() as usize,
+        )
+    };
 
-    // SAFETY: We wrote the hostname to TLS_HOST_BUF in sys_tls_upgrade and
-    // ensured it's null-terminated. It's now a valid CStr for the TLS library.
+    // SAFETY: BUSY excludes every other writer while this worker reads the
+    // slot. sys_tls_upgrade validated exactly host_len UTF-8 bytes before
+    // publishing them; re-check both rather than trusting the static's state.
     let host_buf = unsafe { &*TLS_HOST_BUF.0.get() };
-    let host = core::str::from_utf8(host_buf).unwrap_or("");
+    let Some(host_bytes) = host_buf.get(..host_len) else {
+        bigstack::set_failure();
+        return;
+    };
+    let host = match core::str::from_utf8(host_bytes) {
+        Ok(host) if !host.is_empty() => host,
+        _ => {
+            bigstack::set_failure();
+            return;
+        }
+    };
 
     // Get the socket handle and construct IP address
     let Some(handle) = pool_handle(pool_index as usize) else {
@@ -114,7 +134,13 @@ fn tls_worker() {
     // STACK_PTR is set by register() which runs on the single boot core.
     // Use the same pattern as with_stack(): ptr.load() returns u64, cast to *mut Stack
     let stack_ptr = STACK_PTR.load(Ordering::Relaxed) as *mut Stack;
-    // SAFETY: stack_ptr is a valid pointer set by register(), IF=0 prevents preemption.
+    if stack_ptr.is_null() {
+        bigstack::set_failure();
+        return;
+    }
+    // SAFETY: register() published a live Stack before any socket handle could
+    // exist. BUSY excludes other bigstack users and tls_busy excludes a second
+    // network-session borrow; the pointer was checked for null immediately above.
     let stack = unsafe { &mut *stack_ptr };
 
     // SAFETY: The stack is the dedicated 64 KiB stack, no borrow held across.
@@ -778,6 +804,7 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
         *TLS_POOL_INDEX_SLOT.0.get() = POOL_PLAIN as u16;
         *TLS_IP_SLOT.0.get() = ip_packed;
         *TLS_PORT_SLOT.0.get() = local_port;
+        *TLS_HOST_LEN_SLOT.0.get() = copy_len as u16;
     };
 
     // SAFETY: The int 0x80 syscall uses a DPL3 interrupt gate (idt.rs line 24-27),
@@ -799,9 +826,14 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
             entry.tls.store(1, Ordering::Relaxed);
             encode(index, entry.generation.load(Ordering::Relaxed))
         }
-        Some(_) => {
-            // Worker reported failure - handshake failed.
+        Some(2) => {
+            // The worker ran and the ordinary bounded handshake was refused.
             EAGAIN
+        }
+        Some(_) => {
+            // Status zero means the worker never published a verdict; any
+            // other value is invalid. Neither may borrow success's handle path.
+            EPERM
         }
     }
 }
