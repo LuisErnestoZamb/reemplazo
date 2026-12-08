@@ -18,14 +18,29 @@ While epaint's mesh API can theoretically be bridged to our GPUI Canvas, egui's 
 
 **Answer: NO** ❌
 
-The `ab_glyph_rasterizer` crate (a transitive dependency of epaint) is NOT `no_std` compatible:
+**The REAL blocker: `epaint` itself has no`#![no_std]` attribute and uses std types directly.**
 
-- Uses `std::vec::Vec` for glyph bitmaps
-- Uses `std::sync::Once` for global state
-- Uses `is_x86_feature_detected!` intrinsic (requires `core::arch::is_x86_feature_detected`)
-- Has `#[derive(Clone, Copy, Default, PartialEq, PartialOrd)]` on non-core types
+Verified from epaint-0.28.1 source:
+```rust
+// src/lib.rs - NO no_std attribute
+// src/textures.rs:280 use std::fmt::Write as _;
+// src/text/font.rs:7 use std::collections::BTreeSet;
+// src/text/font.rs:8 use std::sync::Arc;
+// src/text/fonts.rs:1 use std::{collections::BTreeMap, sync::Arc};
+// src/text/text_layout.rs:2 use std::sync::Arc;
+// src/text/text_layout_types.rs:4 use std::sync::Arc;
+// src/mutex.rs:160 use std::sync::Arc;
+// src/shape.rs:3 use std::{any::Any, sync::Arc};
+```
 
-Additionally, epaint's default features include `default_fonts` which brings in epaint's own font loading system that also requires `std`.
+The error occurs immediately in epaint's own code - no compilation attempt needed.
+
+**Correction: `ab_glyph_rasterizer` IS `no_std` capable** (this was false evidence):
+- Source shows: `#![cfg_attr(not(feature = "std"), no_std)]` at line 21
+- Default feature is `std`, but `libm` feature enables `no_std` mode
+- The `std::sync::Once` usage in `raster.rs:331` is `#[cfg(feature = "std")]` only
+
+The `ab_glyph_rasterizer` crate provides `no_std` support via `libm` feature. The actual blocker is epaint's own std dependencies.
 
 ### 2. Can we bridge epaint meshes to our Canvas?
 
@@ -55,7 +70,7 @@ However, font rendering is a blocker (see below).
 
 Text rendering requires:
 1. **Font loading** - epaint's bundled fonts need `std`
-2. **Glyph rasterization** - `ab_glyph_rasterizer` needs `std`
+2. **Glyph rasterization** - `ab_glyph_rasterizer` works with `libm` feature (no std needed)
 3. **Texture upload** - Requires `std` heap for glyph atlases
 
 Our existing `fontkit` crate is `no_std` compatible and could be used as a workaround, but this would require:
@@ -89,9 +104,9 @@ This matches our rasterization pipeline expectations.
 
 | Blocker | Impact | Workaround Complexity |
 |---------|--------|----------------------|
-| `ab_glyph_rasterizer` needs `std` | Font rendering impossible | High - need custom rasterizer |
-| Epaint default fonts need `std` | No text without fonts | Medium - use fontkit |
-| Texture management | Requires heap | Medium - static allocation |
+| `epaint` lacks `#![no_std]` + uses `std::sync::Arc`, `std::collections::BTreeMap` | Canvas/mesh API unavailable | High - epaint core cannot work without std |
+| `ab_glyph_rasterizer` (via epaint) - `no_std` capable with `libm` | NOT a blocker | None - use `ab_glyph_rasterizer` with `libm` |
+| Epaint default fonts need `std` (but not a core issue) | No bundled fonts | Low - use custom fonts with fontkit |
 
 ---
 
