@@ -62,7 +62,7 @@ pub const NR_RANDOM_BYTES: u64 = 45;
 /// `mem_map_aligned(len: u64, align: u64, flags: u64) -> address`
 pub const NR_MEM_MAP_ALIGNED: u64 = 51;
 
-// --- Socket syscalls (ABI 67–72, renumbered per D-15 + D-40) --------------
+// --- Socket syscalls (ABI 67–73, renumbered per D-15 + D-40) --------------
 /// `sock_bind(handle, ip_ptr, ip_len, port) -> 0` (67).
 pub const NR_SOCK_BIND: u64 = 67;
 /// `sock_listen(handle, backlog) -> 0` (68).
@@ -75,6 +75,8 @@ pub const NR_SOCK_SEND2: u64 = 70;
 pub const NR_SOCK_RECV2: u64 = 71;
 /// `sock_close2(fd) -> 0` (72).
 pub const NR_SOCK_CLOSE2: u64 = 72;
+/// `sock_open() -> fd` (73): allocate the process's server-mode listener.
+pub const NR_SOCK_OPEN: u64 = 73;
 
 // --- Errno values (negative returns, mirrored in `userlib`) --------------
 pub const EINVAL: i64 = -1;

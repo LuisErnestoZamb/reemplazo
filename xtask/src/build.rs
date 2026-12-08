@@ -26,6 +26,7 @@ const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
     ("desktop", Some("user-desktop")),
     ("tabshell", Some("user-tabshell")),
     ("stdhello", Some("user-stdhello")),
+    ("sshd", Some("user-sshd")),
     ("gpui", None),
 ];
 

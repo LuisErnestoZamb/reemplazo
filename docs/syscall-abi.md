@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–72)
+# Userland syscall ABI (live, numbers 0–73)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 67 ratified numbers spanning `0..=72`, all with handlers.
+whole live surface is the 68 ratified numbers spanning `0..=73`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -22,7 +22,7 @@ Number 58 and range `62..=66` remain reserved.
   the version in a manifest line (`name abi-version len`). The kernel refuses the
   whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
   loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
-  `0..=72`.
+  `0..=73`.
 
 ## 1. Mechanism
 
@@ -86,7 +86,7 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → gfx_surface::dispatch_gfx_surface (33 … 36)
           → gfx_window::dispatch_gfx_window   (37 … 39)
           → gfx_event::dispatch_gfx_event     (40, 41)
-          → socket::dispatch_socket             (67…72)
+          → socket::dispatch_socket             (67…73)
           → ENOSYS (-38)
 ```
 
@@ -96,7 +96,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 67 ratified numbers. Number 58 and range `62..=66` remain
+The table lists the 68 ratified numbers. Number 58 and range `62..=66` remain
 reserved. "Failure"
 lists the errno values the handler can actually return.
 
@@ -169,6 +169,7 @@ lists the errno values the handler can actually return.
 | 70 | `sock_send2` | `fd: i64, buf: *const u8, len: u64` | bytes sent | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 71 | `sock_recv2` | `fd: i64, buf: *mut u8, len: u64` | bytes copied, `0` on close | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 72 | `sock_close2` | `fd: i64` | `0` | `-1` `EINVAL` |
+| 73 | `sock_open` | `()` | fd (this process's one server-mode listener handle) | `-1` `EINVAL`, `-13` `EPERM` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -419,17 +420,31 @@ the table above records.
   at EOF; writes may be short, return `EAGAIN` when full, and return `EPERM`
   after every reader closes.
 
-- **67–72 socket syscalls** (`sock_bind`, `sock_listen`, `sock_accept`,
-  `sock_send2`, `sock_recv2`, `sock_close2`) implement the server-mode TCP
-  interface. They are dispatched when `socket::register(stack)` is called, which
-  occurs in desktop mode (ring-3 desktop app) and in tabshell+sshd combined mode.
-  **In the normal boot path, socket syscalls are NOT registered** — the sshd in
+- **67–73 socket syscalls** (`sock_bind`, `sock_listen`, `sock_accept`,
+  `sock_send2`, `sock_recv2`, `sock_close2`, `sock_open`) implement the
+  server-mode TCP interface. They are dispatched when `socket::register(stack)`
+  is called, which
+  occurs in desktop mode (ring-3 desktop app), in tabshell+sshd combined mode,
+  and — for D-57's ring-3 sshd — in the boot path once the sshd service is
+  spawned. Until `sock_open` (73) landed, a ring-3 service had no way to name a
+  server socket: the per-PID slot was empty and only `bind` could fill it, so
+  `bind` could never validate its own handle. `sock_open` allocates the
+  process's one listener (the stack's server socket) and returns the opaque
+  handle; `bind` then installs the port. **In the normal boot path, socket
+  syscalls are NOT registered** — today the sshd in
   combined mode owns the `listen_handle` and the netstack socket is bound to port
   2222 (ssh) by the kernel's `sshd::listen`. Ring-3 processes **can** call `sock_bind`,
   but the shared `listen_handle` is already bound by sshd; the bind call will
   succeed in registering the handle in the process's table, but attempting to
   `listen()` on an already-bound port fails silently (bind returns 0, but the
   socket state is not usable for accepting new connections).
+
+  **`sock_open`** (73) allocates the process's single server-mode slot and
+  returns its handle; it refuses (`EPERM`) when the netstack was not registered
+  or the slot is already live. The shared `listen_handle` is reused as that
+  socket in the first slice, so a ring-3 listener and the ring-0 sshd cannot
+  both own the port — the migration removes the kernel listener when the
+  service is spawned (the order is D-57 increment 2).
 
   Handles are tagged `0x8002_0000 | (generation << 32) | index`, with the index
   matching the process's PID slot (0–7 for `MAX_PROCS = 8`). Each process gets
@@ -558,7 +573,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 67 handled numbers spanning `0..=72` (58 and `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 68 handled numbers spanning `0..=73` (58 and `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -11, -12, -13, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
@@ -583,7 +598,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=72` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=73` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

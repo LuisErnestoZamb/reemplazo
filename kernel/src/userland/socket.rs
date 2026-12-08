@@ -1,4 +1,7 @@
-//! Socket syscalls (ABI 67–72) — bind, listen, accept, send2, recv2, close2.
+//! Socket syscalls (ABI 67–73) — bind, listen, accept, send2, recv2, close2,
+//! plus `sock_open` (73), which allocates the process's one server-mode
+//! listening socket so a ring-3 service (D-57's sshd) can name it before
+//! `bind`.
 //!
 //! **Scope for first slice:** ONE accepted connection per listen handle.
 //! Free-pool/accept-handoff is a LATER increment.
@@ -179,6 +182,47 @@ fn release_socket(index: usize) {
 }
 
 // --- Socket syscalls --------------------------------------------------------
+
+/// `sock_open()` (73).
+///
+/// Allocate **this process's** one server-mode listening socket and return
+/// its opaque handle, *without* binding. Before this call the per-PID slot
+/// is empty by construction (the `SOCK_TABLE` entry is only filled by this
+/// syscall or by a stale `bind`), so a ring-3 service had no way to name a
+/// socket to `bind`: D-57/§2.3's ring-3 sshd is the first consumer.
+///
+/// The slot is keyed by PID (index == PID slot, as every server-mode handle
+/// is), so a process can hold exactly one listener. The handle must then be
+/// bound (`sock_bind`, 67) and listened (`sock_listen`, 68) before
+/// `sock_accept` (69) can name it. The netstack must be registered
+/// (`socket::register`), otherwise the call reports `EPERM` — the neutral
+/// boot never reaches this path.
+///
+/// Returns the opaque handle on success, or a negative errno:
+///
+/// - `-1` EINVAL: the PID slot is out of range
+/// - `-13` EPERM: the netstack is not registered, or the process already
+///   owns a live listener
+pub fn sys_open() -> i64 {
+    let pid = current_pid();
+    let slot = (pid & 0xFF) as usize;
+    if slot >= SOCK_HANDLES {
+        return EINVAL;
+    }
+    // One listener per process: a second open while the first is live is a
+    // caller bug, refused before it can overwrite the first handle.
+    if SOCK_TABLE[slot].used.load(Ordering::Relaxed) == 1 {
+        return EPERM;
+    }
+    // The first slice reuses the stack's one server socket. A missing stack
+    // (the neutral boot path) is a refusal, never a nil handle.
+    let Some(listen_handle) = with_stack(|stack| stack.listen_handle) else {
+        return EPERM;
+    };
+    store_handle(slot, listen_handle);
+    mark_used(slot);
+    encode_socket(slot, SOCK_TABLE[slot].generation.load(Ordering::Relaxed))
+}
 
 /// `sock_bind(handle, ip_ptr, ip_len, port)` (67).
 ///
@@ -520,6 +564,7 @@ pub fn sys_close(fd: i64) -> i64 {
 #[inline(never)]
 pub fn dispatch_socket(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
+        73 => sys_open(),
         67 => sys_bind(args[0] as i64, args[1], args[2], args[3]),
         68 => sys_listen(args[0] as i64, args[1]),
         69 => sys_accept(args[0] as i64),
@@ -596,5 +641,12 @@ mod tests {
         assert_eq!(decode_socket(fd, 5), Some(5));
         release_pid(5);
         assert_eq!(decode_socket(fd, 5), None);
+    }
+
+    /// `sock_open` without a registered netstack is a refusal, never a nil
+    /// handle: the neutral boot path can call 73 but must not get a usable fd.
+    #[test]
+    fn open_without_a_stack_is_refused() {
+        assert_eq!(sys_open(), EPERM);
     }
 }
