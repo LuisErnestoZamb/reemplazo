@@ -154,6 +154,13 @@ pub(super) fn sys_mem_map_aligned(len: u64, align: u64, flags: u64) -> i64 {
 
 /// Release an aligned mapping through its recorded whole backing extent, or
 /// fall through to the ordinary exact-base/exact-length anonymous unmap.
+///
+/// `#[inline(never)]`: the stack-budget gate (`xtask/src/stack_budget.rs`)
+/// pins `dispatch_inner → d5b::sys_munmap` as a real `call` edge in the
+/// release binary — the wrapper's frame is part of the modeled munmap chain.
+/// LLVM inlined it away when the module's codegen shifted (the issue-#1/#10
+/// instrumentation), which failed the gate; the pin and the code must agree.
+#[inline(never)]
 pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
     let pid = super::super::sched::current_pid();
     let (slot, _generation) = decode_pid(pid);

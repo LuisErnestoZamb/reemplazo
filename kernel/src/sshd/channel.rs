@@ -323,8 +323,9 @@ pub(super) fn run_command(
         // captures every mirrored print). Interactive apps (apps, tui,
         // edit, ai) read the physical keyboard and would wedge the
         // single exec channel — refused, not attempted.
-        const SSH_EXECUTABLE: [&str; 9] = [
+        const SSH_EXECUTABLE: [&str; 10] = [
             "help", "echo", "about", "uptime", "meminfo", "netinfo", "ping", "resolve", "disks",
+            "fan",
         ];
         let line = core::str::from_utf8(line_bytes.trim_ascii()).unwrap_or("");
         let cmd = line.split_whitespace().next().unwrap_or("");

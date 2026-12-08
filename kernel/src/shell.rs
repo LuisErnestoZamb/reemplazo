@@ -269,6 +269,43 @@ fn idle() {
 /// Split one input line into a command and its argument text and run
 /// the builtin. Never panics: unknown commands and bad arguments only
 /// print a hint.
+/// The `fan` builtin (Issue #10), out of line from [`execute`]'s big match:
+/// it is a cold, operator-driven command and the SMC paths must never
+/// inflate the shell's inlining footprint.
+#[inline(never)]
+fn fan_command(rest: &str) {
+    if rest.is_empty() {
+        let st = crate::thermal::fan_status();
+        let rpm = match st.rpm {
+            Some(r) => alloc::format!("{r} rpm"),
+            None => String::from("--"),
+        };
+        let target = match st.target_rpm {
+            Some(t) => alloc::format!("{t} rpm"),
+            None => String::from("--"),
+        };
+        let mode = match st.manual {
+            Some(true) => "MANUAL",
+            Some(false) => "auto",
+            None => "unknown",
+        };
+        let range = match st.range {
+            Some((min, max)) => alloc::format!(", range {min}-{max}"),
+            None => alloc::string::String::new(),
+        };
+        serial_println!("fan: {rpm}, target {target}, {mode}{range}");
+    } else if rest == "auto" {
+        crate::thermal::fan_set_auto();
+    } else {
+        match rest.parse::<u16>() {
+            Ok(rpm) => {
+                crate::thermal::set_fan_target_rpm(rpm);
+            }
+            Err(_) => serial_println!("usage: fan | fan <rpm> | fan auto"),
+        }
+    }
+}
+
 pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
     let line = line.trim();
     if line.is_empty() {
@@ -288,6 +325,7 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
              \x20 uptime            time since boot\n\
              \x20 meminfo           free physical memory\n\
              \x20 netinfo           DHCP lease + NIC/link state\n\
+             \x20 fan               SMC fan status (fan <rpm> sets a manual target, fan auto restores SMC control)\n\
              \x20 ping <a.b.c.d>    ICMP echo roundtrip\n\
              \x20 resolve <host>    DNS A lookup\n\
              \x20 disks             list disks: id, model, size, wipe-marker state\n\
@@ -378,6 +416,12 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
                 serial_println!("          nic {kind}: {dropped} rx frames dropped");
             }
         }
+        // Fan probe/control (Issue #10, the v1 manual policy): `fan` reads
+        // the SMC state, `fan <rpm>` sets a manual target, `fan auto`
+        // returns the fan to the SMC's own controller. Loud and fail-closed:
+        // a refused target prints why, a failed control write latches the
+        // SMC off for the boot (thermal.rs latch semantics).
+        "fan" => fan_command(rest),
         "ping" => match net::parse_ipv4(rest) {
             Some(octets) => {
                 let ip = Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);

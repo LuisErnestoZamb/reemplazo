@@ -2819,6 +2819,93 @@ pub const fn smc_fan_rpm(raw: u16) -> u16 {
     raw >> 2
 }
 
+// --- Apple SMC fan control (Issue #10) --------------------------------------
+//
+// Sources — no key here is remembered: Linux v6.6
+// `drivers/hwmon/applesmc.c` (pinned raw URL
+// https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/hwmon/applesmc.c,
+// SHA-256 `2fc482268abf122cceb7762663b4994d416c873c41ceeb98e1381936dbb1963c`;
+// line numbers below refer to that exact file).
+
+/// Fan-0 keys of the `fan_speed_fmt[]` table (applesmc.c:76-82): `F%dTg` is
+/// annotated "target speed (manual: rw)" — an **RPM** value, not a PWM duty.
+pub const FAN0_TARGET_KEY: [u8; 4] = *b"F0Tg";
+/// `F%dMn` — minimum speed (rw).
+pub const FAN0_MIN_KEY: [u8; 4] = *b"F0Mn";
+/// `F%dMx` — maximum speed.
+pub const FAN0_MAX_KEY: [u8; 4] = *b"F0Mx";
+/// `FANS_MANUAL` (applesmc.c:74): a ui16 bitmask — bit *n* set means fan *n*
+/// is in manual mode. Without this bit the SMC's own control loop overrides
+/// any `F0Tg` target, which is why setting the target alone does nothing.
+pub const FANS_MANUAL_KEY: [u8; 4] = *b"FS! ";
+
+/// The fan speed field is 14 bits of RPM in 4-RPM units; the Linux store
+/// path rejects `speed >= 0x4000` before encoding (applesmc.c,
+/// `applesmc_store_fan_speed`: `if (… || speed >= 0x4000) return -EINVAL;`).
+pub const SMC_FAN_MAX_RPM: u16 = 0x3FFF;
+
+/// RPM → the 2-byte big-endian SMC fan-register value (4-RPM units),
+/// exactly the Linux store encoding `buffer[0] = (speed >> 6) & 0xff;
+/// buffer[1] = (speed << 2) & 0xff;`. `None` above the 14-bit bound (the
+/// applesmc `-EINVAL` case) — a caller must never write a truncated value.
+pub const fn smc_fan_raw_bytes(rpm: u16) -> Option<[u8; 2]> {
+    if rpm > SMC_FAN_MAX_RPM {
+        None
+    } else {
+        // rpm <= 0x3FFF ⇒ rpm << 2 <= 0xFFFC: no overflow.
+        let raw = rpm << 2;
+        Some([(raw >> 8) as u8, (raw & 0xFF) as u8])
+    }
+}
+
+/// Clamp a target RPM into the SMC's own `[F0Mn, F0Mx]` range read from the
+/// chip. A zero or degenerate range means "unknown": fall back to the 14-bit
+/// bound alone, like Linux (it writes any ≤0x3FFF value and lets the SMC
+/// enforce its own range) — never an invented clamp.
+pub const fn fan_clamp(rpm: u16, min: u16, max: u16) -> u16 {
+    if min == 0 || max <= min {
+        if rpm > SMC_FAN_MAX_RPM {
+            return SMC_FAN_MAX_RPM;
+        }
+        return rpm;
+    }
+    if rpm < min {
+        min
+    } else if rpm > max {
+        max
+    } else {
+        rpm
+    }
+}
+
+/// Set bit `fan` of the `FS! ` manual-mode bitmask — the read-modify-write
+/// of `applesmc_store_fan_manual` (read ui16, `val | (0x01 << fan)`, write
+/// back). `fan` must be < 16 (one bit per fan; the MacBook2,1 has one).
+pub const fn fan_manual_bit_set(current: u16, fan: u16) -> u16 {
+    current | (1 << fan)
+}
+
+/// Clear bit `fan`, returning the SMC's fans to its automatic controller —
+/// the documented way out of manual mode (the fail-safe path also runs this
+/// on any control-write error).
+pub const fn fan_manual_bit_clear(current: u16, fan: u16) -> u16 {
+    current & !(1 << fan)
+}
+
+/// True when bit `fan` of the `FS! ` bitmask is set (fan *n* is manual).
+pub const fn fan_manual_enabled(current: u16, fan: u16) -> bool {
+    (current >> fan) & 1 == 1
+}
+
+// --- CPU identity (the P-state detection verdict, Issue #10) ----------------
+
+/// CPUID leaf-0 vendor decode: "GenuineIntel" = EBX "Genu", EDX "ineI",
+/// ECX "ntel" (SDM Vol.2A, CPUID leaf 0). Pure so the constants are
+/// host-pinned; the kernel's inline asm only feeds these three registers.
+pub const fn cpu_vendor_is_intel(ebx: u32, edx: u32, ecx: u32) -> bool {
+    ebx == 0x756E_6547 && edx == 0x4965_6E69 && ecx == 0x6C65_746E
+}
+
 /// The pointer's rectangle clipped to the framebuffer, or `None` when it lies
 /// entirely outside.
 ///
@@ -3384,6 +3471,112 @@ mod netinstall_target_tests {
         assert_eq!(
             pick_netinstall_target(&[true, true, true]),
             NetinstallTargetPick::Ambiguous(3)
+        );
+    }
+}
+
+#[cfg(test)]
+mod fan_policy_tests {
+    use super::*;
+
+    /// `F0Tg`/`F0Ac` encoding: RPM in 4-RPM units, big-endian, 14-bit bound —
+    /// the exact inverse of [`smc_fan_rpm`] and the Linux store encoding.
+    #[test]
+    fn smc_fan_encoding_round_trips_and_respects_the_14_bit_bound() {
+        // 1 RPM is not representable (4-RPM units): raw 4 = 1 RPM.
+        assert_eq!(smc_fan_raw_bytes(0), Some([0x00, 0x00]));
+        assert_eq!(smc_fan_raw_bytes(1), Some([0x00, 0x04]));
+        assert_eq!(smc_fan_raw_bytes(1793), Some([0x1C, 0x04])); // Debian idle
+        assert_eq!(smc_fan_raw_bytes(6200), Some([0x60, 0xE0])); // 6200*4 = 0x60E0
+        assert_eq!(smc_fan_raw_bytes(SMC_FAN_MAX_RPM), Some([0xFF, 0xFC]));
+        // 0x4000 is the Linux -EINVAL case: refuse, never truncate.
+        assert_eq!(smc_fan_raw_bytes(0x4000), None);
+        assert_eq!(smc_fan_raw_bytes(u16::MAX), None);
+        // Round-trip: decode(encode(rpm)) == rpm for every valid value.
+        for rpm in [0u16, 4, 1000, 3139, 6200, 1000 * 4 + 3, SMC_FAN_MAX_RPM] {
+            let raw = smc_fan_raw_bytes(rpm).unwrap();
+            let be = u16::from_be_bytes(raw);
+            assert_eq!(smc_fan_rpm(be), rpm, "rpm {rpm}");
+        }
+    }
+
+    /// The clamp falls back to the 14-bit bound when the SMC range is
+    /// unknown/degenerate, and clamps inside it when known.
+    #[test]
+    fn fan_clamp_uses_the_smc_range_or_the_bound() {
+        // Unknown range (F0Mn/F0Mx not read): 14-bit bound only.
+        assert_eq!(fan_clamp(6200, 0, 0), 6200);
+        assert_eq!(fan_clamp(u16::MAX, 0, 0), SMC_FAN_MAX_RPM);
+        // Degenerate range: never invent a clamp.
+        assert_eq!(fan_clamp(5000, 3000, 2000), 5000);
+        assert_eq!(fan_clamp(u16::MAX, 3000, 2000), SMC_FAN_MAX_RPM);
+        // Known range: clamped in, values inside untouched.
+        assert_eq!(fan_clamp(500, 1000, 6200), 1000);
+        assert_eq!(fan_clamp(9000, 1000, 6200), 6200);
+        assert_eq!(fan_clamp(3139, 1000, 6200), 3139);
+    }
+
+    /// The `FS! ` manual-mode bitmask: set/clear/query one fan's bit while
+    /// preserving the others (the applesmc_store_fan_manual RMW contract).
+    #[test]
+    fn fan_manual_bitmask_is_a_preserving_rmw() {
+        // A typical `FS! ` value with unrelated bits set (other fans/modes).
+        let current: u16 = 0b1010_0000_0000_0010;
+        let manual = fan_manual_bit_set(current, 0);
+        assert_eq!(manual, current | 1);
+        assert!(fan_manual_enabled(manual, 0));
+        // Clearing restores the exact prior value — the fail-safe path's
+        // "restore automatic control" must not disturb other bits.
+        assert_eq!(fan_manual_bit_clear(manual, 0), current);
+        assert!(!fan_manual_enabled(fan_manual_bit_clear(manual, 0), 0));
+        // Bit 1 (a hypothetical second fan) is untouched by fan-0 writes.
+        assert!(fan_manual_enabled(fan_manual_bit_set(current, 0), 1));
+    }
+
+    /// The SMC fan keys are exactly the applesmc.c bytes.
+    #[test]
+    fn fan_keys_match_the_linux_driver() {
+        assert_eq!(FAN0_TARGET_KEY, *b"F0Tg");
+        assert_eq!(FAN0_MIN_KEY, *b"F0Mn");
+        assert_eq!(FAN0_MAX_KEY, *b"F0Mx");
+        assert_eq!(FANS_MANUAL_KEY, *b"FS! "); // trailing space is part of the key
+    }
+
+    /// The CPUID vendor constants: GenuineIntel accepted, AuthenticAMD
+    /// (QEMU's default CPU family) rejected — the decode the P-state
+    /// governor's gate leans on.
+    #[test]
+    fn cpu_vendor_decode_pins_genuineintel() {
+        assert!(cpu_vendor_is_intel(0x756E_6547, 0x4965_6E69, 0x6C65_746E));
+        // "AuthenticAMD": EBX "Auth", EDX "ntic", ECX "AMD ".
+        assert!(!cpu_vendor_is_intel(0x6874_7541, 0x6369_746E, 0x204D_4441));
+        // Any single-byte corruption is rejected.
+        assert!(!cpu_vendor_is_intel(0x756E_6548, 0x4965_6E69, 0x6C65_746E));
+    }
+
+    /// The exact bytes the kernel writes to `F0Tg` for the documented
+    /// operator targets: clamp-then-encode, with the SMC range known and
+    /// unknown, and the decode of the writeback echo the kernel verifies.
+    #[test]
+    fn fan_target_sequence_produces_the_written_bytes() {
+        // The 2026-12-08 observation (3139 rpm at idle) as a target, with
+        // the SMC range unreadable (the 14-bit bound applies).
+        let clamped = fan_clamp(3139, 0, 0);
+        assert_eq!(smc_fan_raw_bytes(clamped), Some([0x31, 0x0C])); // 3139*4 = 0x310C
+        // A below-minimum target is clamped into the SMC's own range.
+        let clamped = fan_clamp(500, 1000, 6200);
+        assert_eq!(smc_fan_raw_bytes(clamped), Some([0x0F, 0xA0])); // 1000*4
+        // The echo comparison: decode(F0Tg echo) == the requested RPM.
+        let echo = u16::from_be_bytes(smc_fan_raw_bytes(clamped).unwrap());
+        assert_eq!(smc_fan_rpm(echo), 1000);
+        // An over-bound target never reaches the encoder unclamped: the
+        // clamp absorbs it to the 14-bit bound, which encodes exactly.
+        let clamped = fan_clamp(u16::MAX, 0, 0);
+        assert_eq!(clamped, SMC_FAN_MAX_RPM);
+        assert_eq!(
+            smc_fan_raw_bytes(clamped),
+            Some([0xFF, 0xFC]),
+            "the encoder's None branch is unreachable through the clamp"
         );
     }
 }

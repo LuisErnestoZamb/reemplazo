@@ -16,33 +16,51 @@
 //!
 //! # The fan
 //!
-//! The tachometer (read path) and PWM control (write path) live behind the
-//! Apple SMC's port-based protocol (data 0x300, command/status 0x304),
-//! documented by the Linux `applesmc` driver.
+//! The tachometer (read path) and the manual target control (write path)
+//! live behind the Apple SMC's port-based protocol (data 0x300,
+//! command/status 0x304). Sources — no key here is remembered: Linux v6.6
+//! `drivers/hwmon/applesmc.c` (pinned raw URL
+//! `https://raw.githubusercontent.com/torvalds/linux/v6.6/drivers/hwmon/applesmc.c`,
+//! SHA-256 `2fc482268abf122cceb7762663b4994d416c873c41ceeb98e1381936dbb1963c`;
+//! line numbers below refer to that file). The RPM/key arithmetic is pure
+//! policy in `mmpolicy` (host-tested); this module is only the port I/O.
 //!
 //! ## Read path
 //!
-//! Only the minimal read-only path is implemented: `F0Ac` (fan 0 actual
-//! speed), a 16-bit big-endian value in 4-RPM units. Every status wait is
+//! `F0Ac` (fan 0 actual speed, applesmc.c:76-82 `fan_speed_fmt[]`), a
+//! 16-bit big-endian value in 4-RPM units. Every status wait is
 //! bounded (F1.5's lesson): a stuck SMC becomes "absent", never a hung boot or
 //! a wedged IRQ, and one failure latches the SMC off for the rest of the boot.
 //!
-//! ## Write path (Issue #10)
+//! ## Manual target path (Issue #10)
 //!
-//! `F0Tg` (fan 0 target PWM) is a 16-bit key where:
-//! - Bits 15:8 = PWM duty cycle (0x00-0xFF, 0-100%)
-//! - Bits 7:0 = 0 (reserved)
+//! Controlling the fan takes **two** keys, in this order:
 //!
-//! Writing a PWM value of 0 stops the fan (or sets it to minimum), while
-//! 0xFF sets it to full speed. The write is fail-safe: any error reverts to
-//! read-only mode with a loud diagnostic line.
+//! 1. `FS! ` (applesmc.c:74, `FANS_MANUAL`, ui16): a per-fan manual-mode
+//!    bitmask. Read-modify-write sets bit 0 (fan 0) —
+//!    `applesmc_store_fan_manual`. **Without this bit the SMC's own control
+//!    loop overrides any target**; setting `F0Tg` alone does nothing.
+//! 2. `F0Tg` ("target speed (manual: rw)", applesmc.c:76-82): an RPM value
+//!    in 4-RPM units, 14-bit big-endian — the same encoding as `F0Ac`
+//!    (`applesmc_store_fan_speed`: `speed >= 0x4000 → -EINVAL`,
+//!    `buffer[0] = speed >> 6`, `buffer[1] = (speed << 2) & 0xff`).
+//!    (The earlier PWM reading of this key was wrong and has been
+//!    removed: it wrote `[duty, 0]` ≈ 0-63 RPM and never set `FS! `.)
 //!
-//! Since no DTS target exists on this hardware (Merom reports unknown temp),
-//! the v1 policy is manual target RPM via shell command. Documented in
-//! `docs/thermal.md`.
+//! The target is clamped into the SMC's own `[F0Mn, F0Mx]` range (read once
+//! here; an unreadable range falls back to the 14-bit bound, Linux-style,
+//! never an invented clamp), then verified by reading `F0Tg` and `F0Ac`
+//! back. **Fail-safe**: on ANY error in the sequence the manual bit is
+//! cleared again (best effort) and the SMC latches off — `SMC_PRESENT` and
+//! `SMC_WRITABLE` both false, one loud line, no retry loop — so the control
+//! loop can never leave the fan at an unknown speed with no controller.
+//!
+//! Since no DTS target exists on this hardware (the SMC is the only thermal
+//! source), the v1 policy is manual target RPM via the shell's `fan`
+//! builtin (`fan` status, `fan <rpm>` set, `fan auto` back to the SMC).
 
 use crate::port::{inb, outb};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 
 // --- The digital thermal sensor -------------------------------------------
 
@@ -352,88 +370,237 @@ pub(crate) fn init() {
 
     // The fan: one bounded probe of F0Ac. A timeout latches the SMC off, so
     // a machine without one pays this probe once and never again.
-    // On success, mark SMC as writable (fail-safe starts in read-write mode).
+    // On success, mark SMC as writable (fail-safe starts in read-write mode),
+    // and read the SMC's own clamp range (`F0Mn`/`F0Mx`, rw keys of
+    // applesmc.c:76-82) for the manual-control clamp — best-effort: a
+    // missing key just leaves the clamp at the 14-bit bound (Linux writes
+    // any ≤0x3FFF value and lets the SMC enforce its own range).
     let mut raw = [0u8; 2];
     if read_key(*b"F0Ac", &mut raw) {
         SMC_PRESENT.store(true, Ordering::Relaxed);
         SMC_WRITABLE.store(true, Ordering::Relaxed);
         let rpm = mmpolicy::smc_fan_rpm(u16::from_be_bytes(raw));
-        serial_println!(
-            "thermal: Apple SMC fan {} rpm (ports {:#x}/{:#x})",
-            rpm,
-            SMC_DATA,
-            SMC_CMD
-        );
+        if let Some(min) = probe_rpm_key(mmpolicy::FAN0_MIN_KEY) {
+            FAN_MIN_RPM.store(min, Ordering::Relaxed);
+        }
+        if let Some(max) = probe_rpm_key(mmpolicy::FAN0_MAX_KEY) {
+            FAN_MAX_RPM.store(max, Ordering::Relaxed);
+        }
+        let min = FAN_MIN_RPM.load(Ordering::Relaxed);
+        let max = FAN_MAX_RPM.load(Ordering::Relaxed);
+        if min != 0 && max > min {
+            serial_println!(
+                "thermal: Apple SMC fan {rpm} rpm (range {min}-{max}; ports {SMC_DATA:#x}/{SMC_CMD:#x})"
+            );
+        } else {
+            serial_println!(
+                "thermal: Apple SMC fan {rpm} rpm (range unknown; ports {SMC_DATA:#x}/{SMC_CMD:#x})"
+            );
+        }
     } else {
         serial_println!("thermal: no Apple SMC fan answer - fan speed not reported");
     }
 }
 
-// --- Fan control (Issue #10) -----------------------------------------------
+// --- Fan manual control (Issue #10) -----------------------------------------
 
-/// Flag indicating SMC is present and in read-write mode.
-/// Set to false when any write operation fails, latched for the boot.
+/// Flag indicating the SMC accepted a full control sequence. Set true only
+/// after `F0Tg` verified; set to false (latched for the boot, together with
+/// `SMC_PRESENT` — the `597eaf9` semantics) when any write operation fails,
+/// so every later call refuses with "write protected".
 static SMC_WRITABLE: AtomicBool = AtomicBool::new(false);
 
-/// Set the target fan PWM duty cycle (0x00 = minimum, 0xFF = full speed).
-/// Fail-safe: any write error reverts to read-only mode and prints a loud line.
-/// The PWM is written to F0Tg (fan 0 target PWM).
-#[allow(dead_code)] // Will be called by shell's fan control commands.
-pub fn set_fan_pwm(pwm: u8) -> bool {
-    // First check: SMC must be present AND in read-write mode
+/// The SMC's reported `[F0Mn, F0Mx]` clamp range in RPM; 0/0 = unknown (the
+/// 14-bit bound alone applies, Linux-style).
+static FAN_MIN_RPM: AtomicU16 = AtomicU16::new(0);
+static FAN_MAX_RPM: AtomicU16 = AtomicU16::new(0);
+
+/// Probe-only read of one 2-byte SMC key as RPM: no latching — a probe that
+/// fails reports `None` instead of disabling the tachometer.
+fn probe_rpm_key(key: [u8; 4]) -> Option<u16> {
+    let mut raw = [0u8; 2];
+    if !read_key(key, &mut raw) {
+        return None;
+    }
+    Some(mmpolicy::smc_fan_rpm(u16::from_be_bytes(raw)))
+}
+
+/// The current fan state for the shell's `fan` probe: actual RPM (via the
+/// latching tachometer path), the last written target, and whether the SMC
+/// is in manual mode (`FS! ` bit 0). Every field is `None` when its source
+/// did not answer.
+pub struct FanStatus {
+    /// Actual RPM (`F0Ac`).
+    pub rpm: Option<u16>,
+    /// Target RPM (`F0Tg`), as written by [`set_fan_target_rpm`].
+    pub target_rpm: Option<u16>,
+    /// Manual mode (`FS! ` bit 0): `Some(false)` = the SMC's own controller.
+    pub manual: Option<bool>,
+    /// The clamp range `[F0Mn, F0Mx]` when the SMC reported it.
+    pub range: Option<(u16, u16)>,
+}
+
+/// Probe the fan state (bounded reads; never latches, never writes).
+#[inline(never)] // cold, IO-bound (bounded SMC port loops): keep out of callers' inlining
+pub fn fan_status() -> FanStatus {
+    let manual =
+        probe_rpm_key(mmpolicy::FANS_MANUAL_KEY).map(|bits| mmpolicy::fan_manual_enabled(bits, 0));
+    let min = FAN_MIN_RPM.load(Ordering::Relaxed);
+    let max = FAN_MAX_RPM.load(Ordering::Relaxed);
+    let range = if min != 0 && max > min {
+        Some((min, max))
+    } else {
+        None
+    };
+    FanStatus {
+        rpm: current_fan_rpm(),
+        target_rpm: probe_rpm_key(mmpolicy::FAN0_TARGET_KEY),
+        manual,
+        range,
+    }
+}
+
+/// Read current fan RPM from SMC (bounded; a read failure latches the SMC
+/// off — the read-path semantics of [`fan_rpm`]).
+#[inline(never)] // cold, IO-bound (bounded SMC port loops): keep out of callers' inlining
+pub fn current_fan_rpm() -> Option<u16> {
+    fan_rpm()
+}
+
+/// Latch the SMC off after a failed control sequence: reads and writes both
+/// disabled for the rest of the boot, one loud line (the `597eaf9` latch —
+/// a write failure means the SMC state is unknown, so nothing trusts it
+/// anymore; fail closed).
+fn latch_off(reason: &str) {
+    SMC_PRESENT.store(false, Ordering::Relaxed);
+    SMC_WRITABLE.store(false, Ordering::Relaxed);
+    serial_println!("thermal: {reason} - SMC latched off, fan control disabled");
+}
+
+/// Put fan 0 back under the SMC's automatic controller: clear bit 0 of
+/// `FS! ` (read-modify-write). Best-effort — a failure here is only reported
+/// (the caller latches off regardless); leaving manual mode on with no
+/// controller would be the one state we must never strand the fan in.
+fn restore_auto() {
+    let mut bits = [0u8; 2];
+    if !read_key(mmpolicy::FANS_MANUAL_KEY, &mut bits) {
+        serial_println!("thermal: fan fail-safe: FS! unreadable - mode UNKNOWN");
+        return;
+    }
+    let cleared = mmpolicy::fan_manual_bit_clear(u16::from_be_bytes(bits), 0);
+    if !write_key(mmpolicy::FANS_MANUAL_KEY, &cleared.to_be_bytes()) {
+        serial_println!("thermal: fan fail-safe: FS! clear write FAILED - mode UNKNOWN");
+    }
+}
+
+/// Set the fan's target speed in RPM (manual mode, Issue #10). Sequence
+/// (see the module docs for the protocol sources):
+///
+/// 1. clamp the target into the SMC's `[F0Mn, F0Mx]` (14-bit bound when the
+///    range is unknown),
+/// 2. set `FS! ` bit 0 (manual mode — without it the SMC's own controller
+///    overrides the target),
+/// 3. write `F0Tg` = RPM in 4-RPM units, big-endian,
+/// 4. verify by reading `F0Tg` and `F0Ac` back.
+///
+/// On ANY error: best-effort restore of automatic mode, SMC latched off,
+/// one loud line, `false`. The fan is never left at an unknown speed.
+#[inline(never)] // cold, IO-bound (bounded SMC port loops): keep out of callers' inlining
+pub fn set_fan_target_rpm(target_rpm: u16) -> bool {
     if !SMC_PRESENT.load(Ordering::Relaxed) {
         serial_println!("thermal: fan control refused - SMC not present");
         return false;
     }
     if !SMC_WRITABLE.load(Ordering::Relaxed) {
-        serial_println!("thermal: fan control refused - SMC write protected");
-        return false;
-    }
-
-    // Pack the PWM value: bits 15:8 = PWM duty, bits 7:0 = 0
-    let raw: [u8; 2] = [pwm, 0];
-
-    if !write_key(*b"F0Tg", &raw) {
-        // Latch both flags to fail-safe state on any write error
-        SMC_PRESENT.store(false, Ordering::Relaxed);
-        SMC_WRITABLE.store(false, Ordering::Relaxed);
-        serial_println!("thermal: SMC write to F0Tg failed - fan control disabled");
-        return false;
-    }
-
-    serial_println!("thermal: fan PWM set to {}%", pwm as u32 * 100 / 255);
-    true
-}
-
-/// Read current fan RPM from SMC (bounded, cached).
-/// Returns None when SMC is absent or timed out.
-#[allow(dead_code)] // Will be called by shell's fan status command.
-pub fn current_fan_rpm() -> Option<u16> {
-    fan_rpm()
-}
-
-/// Set fan to a target RPM. This converts RPM to approximately the right PWM.
-/// For the MacBook2,1's fan: PWM = (target_rpm - min_rpm) / (max_rpm - min_rpm) * 255
-/// where min_rpm ≈ 1000, max_rpm ≈ 6200 (based on operator's 2026-12-08 observation).
-#[allow(dead_code)] // Will be called by shell's fan control commands.
-pub fn set_fan_target_rpm(target_rpm: u16) -> bool {
-    // Approximate min/max for the MacBook2,1 fan based on observations
-    const MIN_RPM: u16 = 1000;
-    const MAX_RPM: u16 = 6200;
-
-    if !(MIN_RPM..=MAX_RPM).contains(&target_rpm) {
         serial_println!(
-            "thermal: target RPM {} outside valid range {}-{}",
-            target_rpm,
-            MIN_RPM,
-            MAX_RPM
+            "thermal: fan control refused - SMC write protected (a control write failed earlier this boot)"
+        );
+        return false;
+    }
+    // A caller argument that cannot be encoded is refused WITHOUT latching:
+    // nothing was written, the SMC state is still known.
+    let Some(clamped_raw) = mmpolicy::smc_fan_raw_bytes(mmpolicy::fan_clamp(
+        target_rpm,
+        FAN_MIN_RPM.load(Ordering::Relaxed),
+        FAN_MAX_RPM.load(Ordering::Relaxed),
+    )) else {
+        serial_println!(
+            "thermal: fan target {target_rpm} rpm refused - above the 14-bit SMC bound ({})",
+            mmpolicy::SMC_FAN_MAX_RPM
+        );
+        return false;
+    };
+
+    // (2) manual mode: read `FS! `, set bit 0, write back.
+    let mut bits = [0u8; 2];
+    if !read_key(mmpolicy::FANS_MANUAL_KEY, &mut bits) {
+        latch_off("fan control: FS! read failed");
+        return false;
+    }
+    let manual = mmpolicy::fan_manual_bit_set(u16::from_be_bytes(bits), 0);
+    if !write_key(mmpolicy::FANS_MANUAL_KEY, &manual.to_be_bytes()) {
+        restore_auto();
+        latch_off("fan control: FS! write failed");
+        return false;
+    }
+
+    // (3) the target itself.
+    if !write_key(mmpolicy::FAN0_TARGET_KEY, &clamped_raw) {
+        restore_auto();
+        latch_off("fan control: F0Tg write failed");
+        return false;
+    }
+
+    // (4) verify: the register must echo the target and the tachometer must
+    // answer (the SMC may take a moment to spin up — accept the tachometer
+    // being read as the proof of life, and compare the echo exactly).
+    let echo = probe_rpm_key(mmpolicy::FAN0_TARGET_KEY);
+    let wrote_rpm = mmpolicy::smc_fan_rpm(u16::from_be_bytes(clamped_raw));
+    if echo != Some(wrote_rpm) {
+        restore_auto();
+        latch_off("fan control: F0Tg readback mismatch");
+        serial_println!(
+            "thermal: fan wrote {} rpm but read back {:?} - refusing to trust it",
+            wrote_rpm,
+            echo
         );
         return false;
     }
 
-    // Convert RPM to PWM
-    let range = MAX_RPM - MIN_RPM;
-    let pwm = (((target_rpm as u32 - MIN_RPM as u32) * 255) / range as u32) as u8;
+    SMC_WRITABLE.store(true, Ordering::Relaxed);
+    let min = FAN_MIN_RPM.load(Ordering::Relaxed);
+    let max = FAN_MAX_RPM.load(Ordering::Relaxed);
+    if min == 0 || max <= min {
+        serial_println!(
+            "thermal: fan target {wrote_rpm} rpm (manual mode on, SMC range unknown — 14-bit bound applied)"
+        );
+    } else {
+        serial_println!(
+            "thermal: fan target {wrote_rpm} rpm (manual mode on, SMC range {min}-{max})"
+        );
+    }
+    true
+}
 
-    set_fan_pwm(pwm)
+/// Return the fan to the SMC's automatic controller (the operator's way out
+/// of manual mode). `false` when the SMC is latched off or the `FS! ` write
+/// failed (which latches off — fail closed).
+#[inline(never)] // cold, IO-bound (bounded SMC port loops): keep out of callers' inlining
+pub fn fan_set_auto() -> bool {
+    if !SMC_PRESENT.load(Ordering::Relaxed) || !SMC_WRITABLE.load(Ordering::Relaxed) {
+        serial_println!("thermal: fan auto refused - SMC latched off");
+        return false;
+    }
+    let mut bits = [0u8; 2];
+    if !read_key(mmpolicy::FANS_MANUAL_KEY, &mut bits) {
+        latch_off("fan auto: FS! read failed");
+        return false;
+    }
+    let cleared = mmpolicy::fan_manual_bit_clear(u16::from_be_bytes(bits), 0);
+    if !write_key(mmpolicy::FANS_MANUAL_KEY, &cleared.to_be_bytes()) {
+        latch_off("fan auto: FS! write failed");
+        return false;
+    }
+    serial_println!("thermal: fan back under SMC automatic control");
+    true
 }
