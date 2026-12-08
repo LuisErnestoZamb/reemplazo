@@ -9,3 +9,17 @@ publish.workspace = true
 # (`no_std`, `forbid(unsafe_code)`, zero dependencies), so every allocation
 # rule is host-testable with `cargo test -p mmpolicy` without building the
 # kernel (which is only ever built for x86_64-unknown-none).
+
+[features]
+# The `stdpal-caps` printer is a host-only seam for the standalone stdpal
+# allocator harness (`user/stdpal/alloc-harness/run.py`); the kernel never
+# links it. It needs `std`, so it stays off by default and the library still
+# cross-builds for `x86_64-unknown-none`. D4 F3-N1: without this gate,
+# `cargo build -p mmpolicy --target x86_64-unknown-none` tries the bin and
+# fails with E0463 (`can't find crate for std`).
+host-caps = []
+
+[[bin]]
+name = "stdpal-caps"
+path = "src/bin/stdpal-caps.rs"
+required-features = ["host-caps"]

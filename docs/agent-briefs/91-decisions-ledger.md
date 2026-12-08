@@ -18,7 +18,7 @@ truth for the rest.
 | **D-9** | Debian stays the default boot on the real MacBook; no install over it without explicit confirmation. | operator |
 | **D-10** | ISA ceiling **SSSE3**, baseline **x86-64-v1**; never `-C target-cpu=native`. | AGENTS.md |
 | **D-11** | The kernel never builds/tests for the host; `x86_64-unknown-none` only. | AGENTS.md |
-| **D-12** | Kernel-side policy that must be host-testable lives in `mmpolicy` (`#![forbid(unsafe_code)]`). | kernel |
+| **D-12** | Kernel-side policy that must be host-testable lives in `mmpolicy` (`#![forbid(unsafe_code)]`, `no_std`, dependency-free **library**; the package's one `std` binary, `stdpal-caps`, is host-only and gated behind the `host-caps` feature — D4 F3-N1). | kernel |
 | **D-13** | Cross-model review is required; the reviewer is recorded; a slice is **not verified** without it. | process |
 | **D-14** | The routing chain: code GLM → Laguna → (D-32) OpenRouter → (D-34) OpenCode Go → (D-36) deepseek-free; reviews per D-31. | process |
 | **D-15** | One reserved syscall block **40–60**, one canonical table: 40 `gfx_event_read`, 41 `gfx_wait_event`, 42 `clock_monotonic`, 43 `clock_realtime`, 44 `clock_sleep`, 45 `random_bytes`, 46 `fs_seek`, 47 `fs_truncate`, 48 `fs_unlink`, 49 `fs_rename`, 50 `proc_args`, 51 `mem_map_aligned`, 52 `thread_create`, 53 `thread_join`, 54 `thread_exit`, 55 `tls_set`, 56 `futex_wait`, 57 `futex_wake`, 58 `spawn_path`, 59 `wait_any`, 60 `pipe_create`. | `docs/syscall-abi.md` |
