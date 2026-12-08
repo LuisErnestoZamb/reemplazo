@@ -38,7 +38,7 @@ are deleted. Only open work is listed:
 
 | Stage | Brief | Goal | Gate | State |
 |---|---|---|---|---|
-| **TABSHELL (D-40)** | (the D-40 plan; briefs per-slice) | F1-0: ring-3 supervisor + real `Exit` + PCB slot recycling + keyboard focus; then F1: the tab shell (launcher tab, open/close = spawn/kill, crash closes only the tab) on `user-gpui` + windows 37–39 + events 40/41; F2: manifest + `spawn_path` **61** (`docs/syscall-abi.md` live truth; 58 reserved) + per-app quotas; F3: browser → editor → agent. | New lane `cargo xtask tabshell` (cell-asserts); smoke lanes stay green or are rewritten with the operator's approval; **G1's 2 F2 + suite hang close first**. | **ratified, not started** |
+| **TABSHELL (D-40)** | (brief 44 deleted — its open work is **issue #12**) | F1-0: ring-3 supervisor + real `Exit` + PCB slot recycling + keyboard focus; then F1: the tab shell (launcher tab, open/close = spawn/kill, crash closes only the tab) on `user-gpui` + windows 37–39 + events 40/41; F2: manifest + `spawn_path` **61** (`docs/syscall-abi.md` live truth; 58 reserved) + per-app quotas; F3: editor → agent (browser removed by operator). | Lane `cargo xtask tabshell` green; smoke lanes stay green or are rewritten with the operator's approval. | **F1 landed; F2/F3 = issue #12** |
 | **E** — PORT-1 boundary | (in git history: `40-port1-architecture-boundary.md`, deleted while deferred) | The x86-64 entry/paging/exception/context/syscall layer as a neutral boundary. | The smoke lanes unchanged; the boundary testable in isolation. | not started (deferred; audit §4.3). **D-40: q35 (PORT-5) is the only ratified additional target**; UEFI/AArch64 listed but unratified — no port before per-target ratification. |
 | **F** — verification | `90-verification-matrix.md` | The operator-owned lane matrix and the real-hardware list. | Every lane green, no leftover container. | available now |
 
@@ -61,6 +61,7 @@ are deleted. Only open work is listed:
 | **B2d** | Packet 34 rewritten (D-29) + implemented (`caedaa4`/`7688b7e`/`f1f0844`) | issue #8 |
 | **H2/H2b fixes** | Drift-scoped fmt + ELF gate (`b2890e7`/`157f9d9`) | — |
 | **ISA-gate** | Landed as `cd0e4d3` (earlier milestone) | — |
+| **Briefs 44/45/52 (tabshell F1, fan/mouse findings, visual p2)** | Tabshell F1 + lane green; fan/mouse hardware findings (mouse confirmed on silicon) + visual part 2 (I1-I4 + AA/widgets) all landed and cross-reviewed. | issues #10 (fan write path), #12 (tabshell F2/F3), #15 (pointer routing) |
 | **Hardware automation / appletouch / userland split / ssh-sockets / visual p1 / F0 packets** | Landed across 2026-11-21…12-08 | issues #1 (netlog sky2), #7 (worktrees), #10 (fan/P-states) |
 
 
