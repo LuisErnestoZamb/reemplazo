@@ -16,13 +16,13 @@
 //!
 //! # Ownership / concurrency discipline
 //!
-//! The buffer is a single kernel-owned selection slot (one logical owner: the
-//! kernel GUI/desktop session). Access is serialized by a spinlock
-//! (`AtomicBool`) so a future kernel-side consumer cannot observe a torn
-//! copy; the kernel currently runs single-core with interrupts masked on the
-//! syscall path, but the lock keeps the invariant explicit rather than
-//! incidental. Like the pipe substrate, the rules are bounded and
-//! fail-closed.
+//! The buffer is a single kernel-owned selection slot shared **system-wide**:
+//! syscalls 74–76 expose it to every ring-3 program (operator decision, issue
+//! #14) and nothing enforces a per-process owner. Access is serialized by a
+//! spinlock (`AtomicBool`) so no consumer can observe a torn copy; the kernel
+//! currently runs single-core with interrupts masked on the syscall path, but
+//! the lock keeps the invariant explicit rather than incidental. Like the pipe
+//! substrate, the rules are bounded and fail-closed.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
