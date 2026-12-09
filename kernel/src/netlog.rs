@@ -355,6 +355,12 @@ pub fn pump(stack: &mut Stack) {
         .send_slice(&chunk[..copied])
         .unwrap_or(0); // state changed under us → try again next poll
     stack.netlog_cursor = stack.netlog_cursor.wrapping_add(sent as u64);
+    if sent == 0 {
+        // Nothing entered the tx buffer (full socket, or a state change mid-
+        // call): no chunk went out, so there is no class to report. Counting
+        // or printing here would claim bytes the wire never saw.
+        return;
+    }
     // Issue-#1 instrumentation: classify every transmitted chunk with the
     // same taxonomy the sky2 driver counters use (sky2-wire), and surface
     // the driver's TX counters through this ring — the diagnosis channel
@@ -377,9 +383,9 @@ pub fn pump(stack: &mut Stack) {
             (*c, printable)
         };
         if line_due {
-            let class = wire::tx_class_index(copied);
+            let class = wire::tx_class_index(sent);
             serial_println!(
-                "netlog: tx chunk {copied} B (class {} of {:?}, chunks total {chunks})",
+                "netlog: tx chunk {sent} B (class {} of {:?}, chunks total {chunks})",
                 class,
                 wire::TX_CLASS_LABELS
             );

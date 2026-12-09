@@ -490,6 +490,40 @@ pub(crate) mod tests {
         );
     }
 
+    /// Issue #1 (141bbe2): the netlog pump must enqueue the **whole** read
+    /// chunk — `send_slice(&chunk[..copied])` — never a capped slice. The
+    /// 1c6bfa4 MSS cap (`copied.min(MAX_TX_CHUNK)`) survived the suite because
+    /// the pump pin above only greps `send_slice(`; a re-introduced cap would
+    /// silently truncate every chunk again. The class line must also classify
+    /// what the socket **accepted** (`sent`), never the read size: a partial
+    /// or zero enqueue would otherwise print a class for bytes the wire never
+    /// saw, so a zero enqueue skips the line entirely.
+    #[test]
+    fn the_netlog_pump_sends_the_whole_chunk() {
+        let log = code("kernel/src/netlog.rs");
+        assert!(
+            !log.contains("MAX_TX_CHUNK"),
+            "the removed MAX_TX_CHUNK cap must not come back"
+        );
+        let pump = block_after(&log, "pub fn pump(", "netlog.rs");
+        assert!(
+            pump.contains("send_slice(&chunk[..copied])"),
+            "the data send must take the full read chunk"
+        );
+        assert!(
+            !pump.contains(".min("),
+            "no MSS/chunk cap may shorten the netlog send (issue #1)"
+        );
+        assert!(
+            pump.contains("tx_class_index(sent)") && !pump.contains("tx_class_index(copied)"),
+            "the tx class must classify the enqueued bytes (`sent`)"
+        );
+        assert!(
+            pump.contains("if sent == 0"),
+            "a zero enqueue must skip the chunk line (nothing went out)"
+        );
+    }
+
     /// D-58: a listener with **no** socket timeout (the netlog: a quiet
     /// established client must live) loses smoltcp's only timer-driven abort,
     /// so an abandoned handshake would pin its 4-tuple for the rest of the
