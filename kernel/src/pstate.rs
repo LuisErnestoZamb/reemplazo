@@ -33,6 +33,26 @@
 //! is read FIRST and restored verbatim on a forced raise/panic
 //! ([`mmpolicy::perf_ctl_low`] is the host-tested bit policy).
 //!
+//! # Detection (issue #26)
+//!
+//! The governor is admitted for a **GenuineIntel** CPU whose family/model the
+//! ratio math is documented for: Merom (family 6 model 15). Anything else is
+//! refused with an honest line -- `pstate: EIST off (unsupported CPU family X
+//! model Y)` -- instead of the old "not an Intel CPU" claim, which was a lie
+//! on this very machine: the vendor triple was compared with EDX and ECX
+//! swapped. The vendor comparison now lives in the host-tested
+//! [`mmpolicy::genuine_intel`].
+//!
+//! # Status and the maximum ratio
+//!
+//! The boot line and the shell's `pstate` builtin report the live ratio from
+//! `IA32_PERF_STATUS` (0x198) and the maximum from `IA32_PLATFORM_INFO`
+//! (0xCE, bits 15:8), e.g. `pstate: EIST on, cur=1000MHz max=2166MHz (family
+//! 6 model 15)`. A `0xCE` read that is missing, zeroed or disagrees with the
+//! firmware's boot ratio does not become a fabricated maximum: the boot ratio
+//! stands in and the line says which source it used
+//! ([`mmpolicy::PstateMaxSource`]).
+//!
 //! # Fail-soft MSR access
 //!
 //! `rdmsr`/`wrmsr` raise #GP for a register the CPU does not implement.
@@ -41,11 +61,24 @@
 //! fault disables the feature with one log line -- never a halt, never a
 //! retry loop. A boot-time probe of `IA32_PERF_CTL` decides whether the
 //! governor ever touches the MSR.
+//!
+//! # Fail-safe transitions (the fan protocol)
+//!
+//! Every transition follows `thermal::set_fan_target_rpm`'s ratified shape:
+//! clamp to a known range, write, **read the state back** (bounded, because a
+//! P-state change is not instantaneous), and on a fault, a timeout or a
+//! different ratio, latch the governor off after restoring the firmware's
+//! boot value ([`fail_safe`]). The CPU is never left in a state we did not
+//! verify.
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 
 /// `IA32_PERF_CTL`: the target performance state (FID:VID), SDM Vol.4.
 const IA32_PERF_CTL: u32 = 0x199;
+/// `IA32_PERF_STATUS`: the current performance state (FID:VID), SDM Vol.4.
+const IA32_PERF_STATUS: u32 = 0x198;
+/// `IA32_PLATFORM_INFO`: bits 15:8 = maximum non-turbo ratio, SDM Vol.4.
+const IA32_PLATFORM_INFO: u32 = 0xCE;
 /// `IA32_MISC_ENABLE`: bit 16 gates SpeedStep (writes are ignored when clear).
 const IA32_MISC_ENABLE: u32 = 0x1A0;
 /// Enhanced Intel SpeedStep Technology enable (SDM Vol.4, IA32_MISC_ENABLE).
@@ -55,7 +88,14 @@ const EIST_ENABLE: u64 = 1 << 16;
 /// multiplier is a CPU-model property (SDM Vol.3B, 14.1), not a platform one.
 const LOW_FID: u8 = 6;
 
-/// The probe succeeded and the governor may write the MSR.
+/// Bounded readback window for one transition (the fan protocol's bounded
+/// wait): the CPU applies a P-state request in microseconds, so a bounded
+/// spin of a few thousand relax instructions is generous without being a hang.
+const READBACK_SPINS: u32 = 2_000;
+
+/// EIST is on for this CPU and its MSRs answered the boot probe.
+static EIST_ON: AtomicBool = AtomicBool::new(false);
+/// The governor drives `IA32_PERF_CTL` (EIST on and a usable ratio range).
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// The governor currently holds the firmware's max P-state (else low).
 static HIGH: AtomicBool = AtomicBool::new(false);
@@ -71,8 +111,11 @@ static LOW_PERF_CTL: AtomicU64 = AtomicU64::new(0);
 static PROBING: AtomicBool = AtomicBool::new(false);
 /// The in-flight guarded access faulted.
 static FAULTED: AtomicBool = AtomicBool::new(false);
-/// The one-time "faulted -> disabled" line has been printed.
+/// The one-time "faulted/refused -> disabled" line has been printed.
 static FAULT_LOGGED: AtomicBool = AtomicBool::new(false);
+/// The maximum ratio reported by `IA32_PLATFORM_INFO` (or the boot ratio when
+/// that read was unusable); 0 means "not yet known".
+static MAX_FID: AtomicU8 = AtomicU8::new(0);
 
 /// Read one MSR, or `None` when the CPU faults on it (#GP).
 ///
@@ -120,12 +163,69 @@ fn wrmsr(msr: u32, value: u64) {
     }
 }
 
-/// Disable the feature after a fault: one log line, no retry.
+/// Disable the feature after a fault: one log line, no retry. Used by the
+/// cases where nothing was written, so there is no state to restore.
 fn disable(reason: &str) {
     ENABLED.store(false, Ordering::Relaxed);
     if !FAULT_LOGGED.swap(true, Ordering::Relaxed) {
         serial_println!("pstate: {reason} - P-state governor disabled");
     }
+}
+
+/// Fail-safe latch (the fan protocol's `latch_off`): a transition the CPU did
+/// not honour is undone by writing the firmware's boot value back, then the
+/// governor is latched off for the rest of the boot. Never leaves a
+/// half-applied or unknown P-state.
+///
+/// The restore write itself is best-effort and deliberately not re-verified:
+/// verifying the value we are retreating to would be circular, and the boot
+/// value is the firmware's own state.
+fn fail_safe(reason: &str) {
+    ENABLED.store(false, Ordering::Relaxed);
+    let boot = BOOT_PERF_CTL.load(Ordering::Relaxed);
+    let restorable = mmpolicy::fid_is_sane(mmpolicy::perf_ctl_fid(boot));
+    let restored = restorable && write_msr(IA32_PERF_CTL, boot);
+    if !FAULT_LOGGED.swap(true, Ordering::Relaxed) {
+        if restored {
+            serial_println!(
+                "pstate: {reason} - boot P-state restored (IA32_PERF_CTL={boot:#x}), governor off"
+            );
+        } else {
+            serial_println!(
+                "pstate: {reason} - boot P-state restore FAILED, governor off (P-state unknown)"
+            );
+        }
+    }
+}
+
+/// Write a target `IA32_PERF_CTL` and require `IA32_PERF_STATUS` to report the
+/// same ratio back, polling a bounded number of times. A fault, a timeout or
+/// a different ratio is the fail-safe latch. This is the fan protocol's
+/// clamp -> write -> readback -> latch sequence applied to the MSR.
+fn transition(target: u64, reason: &str) -> bool {
+    let requested = mmpolicy::perf_ctl_fid(target);
+    if !write_msr(IA32_PERF_CTL, target) {
+        fail_safe(reason);
+        return false;
+    }
+    let mut spins = 0u32;
+    while spins < READBACK_SPINS {
+        match read_msr(IA32_PERF_STATUS) {
+            Some(status) if mmpolicy::perf_status_fid(status) == requested => return true,
+            Some(_) => {}
+            None => {
+                fail_safe("IA32_PERF_STATUS unavailable for the readback (#GP)");
+                return false;
+            }
+        }
+        spins += 1;
+        core::hint::spin_loop();
+    }
+    serial_println!(
+        "pstate: wrote ratio {requested} but the CPU never reported it back ({READBACK_SPINS} bounded reads)"
+    );
+    fail_safe(reason);
+    false
 }
 
 /// Read an MSR inside the guarded window (shared with the thermal slice).
@@ -182,17 +282,26 @@ pub(crate) fn on_probe_fault(frame: *mut crate::idt::Frame) -> bool {
 /// needs the fixup), then set the low P-state PERSISTENTLY. Fail-soft: a
 /// missing MSR or firmware-disabled EIST leaves the multiplier untouched.
 pub(crate) fn init() {
-    let cpu_id = crate::cpu::id();
-    if !cpu_id.intel {
-        // Merom (family 6 model 15) IS Intel, so this message indicates
-        // either: QEMU's emulated CPU (no Intel vendor string), or a CPUID
-        // detection issue on real hardware. The P-state governor is correctly
-        // disabled for non-Intel CPUs. Per Intel SDM Vol.3, Enhanced Intel
-        // SpeedStep Technology is available on all Intel CPUs since Pentium M.
+    let cpu = crate::cpu::id();
+    if !cpu.intel {
+        // Not a GenuineIntel vendor: EIST's MSRs are not ours to assume. Say
+        // exactly that -- the old "not an Intel CPU" claim on a Merom came
+        // from a swapped EDX/ECX comparison, not from the hardware.
         serial_println!(
-            "pstate: not an Intel CPU - P-state governor off (family {} model {})",
-            cpu_id.family,
-            cpu_id.model
+            "pstate: EIST off (not a GenuineIntel CPU, family {} model {})",
+            cpu.family,
+            cpu.model
+        );
+        return;
+    }
+    if !mmpolicy::eist_supported(cpu.family, cpu.model) {
+        // Deliberately conservative: the ratio math and the documented MSR
+        // semantics are Merom's, so another Intel model keeps EIST off until
+        // its table is verified. An honest message, not a fake refusal.
+        serial_println!(
+            "pstate: EIST off (unsupported CPU family {} model {})",
+            cpu.family,
+            cpu.model
         );
         return;
     }
@@ -216,35 +325,126 @@ pub(crate) fn init() {
         }
     }
     let fid = mmpolicy::perf_ctl_fid(perf_ctl);
+    if !mmpolicy::fid_is_sane(fid) {
+        // A zeroed/emulated register (QEMU) reads as ratio 0. Requesting that
+        // would be a fabricated P-state, so EIST stays off and the line says
+        // what the register actually held.
+        serial_println!(
+            "pstate: EIST off (IA32_PERF_CTL={perf_ctl:#x} reads ratio {fid}, not a Merom ratio)"
+        );
+        return;
+    }
+
+    // The maximum ratio: `IA32_PLATFORM_INFO` bits 15:8, corroborated by the
+    // firmware's boot ratio. A missing, zeroed or disagreeing read does not
+    // become a fabricated maximum -- the boot ratio stands in and the line
+    // says so (fail-closed, attributed).
+    let platform_info = read_msr(IA32_PLATFORM_INFO);
+    let (max_fid, max_source) = mmpolicy::pstate_max_fid(platform_info, fid);
+    match max_source {
+        mmpolicy::PstateMaxSource::PlatformInfo => {}
+        mmpolicy::PstateMaxSource::BootRatio => match platform_info {
+            Some(info) => serial_println!(
+                "pstate: IA32_PLATFORM_INFO={info:#x} has no usable max ratio - using the boot ratio {fid}"
+            ),
+            None => serial_println!(
+                "pstate: IA32_PLATFORM_INFO unavailable (#GP) - using the boot ratio {fid}"
+            ),
+        },
+        mmpolicy::PstateMaxSource::BootRatioMismatch => serial_println!(
+            "pstate: IA32_PLATFORM_INFO max ratio {} != boot ratio {fid} - using the boot ratio",
+            mmpolicy::platform_info_max_fid(platform_info.unwrap_or(0))
+        ),
+    }
+    MAX_FID.store(max_fid, Ordering::Relaxed);
+    let max_mhz = mmpolicy::eist_mhz(max_fid);
+    EIST_ON.store(true, Ordering::Relaxed);
+    BOOT_PERF_CTL.store(perf_ctl, Ordering::Relaxed);
     if fid <= LOW_FID {
-        serial_println!("pstate: already at FID {fid} - P-state governor not needed");
+        serial_println!(
+            "pstate: EIST on, cur={}MHz max={max_mhz}MHz (family {} model {}), already at the low ratio",
+            mmpolicy::eist_mhz(fid),
+            cpu.family,
+            cpu.model
+        );
         return;
     }
     let low = mmpolicy::perf_ctl_low(perf_ctl, LOW_FID);
-    BOOT_PERF_CTL.store(perf_ctl, Ordering::Relaxed);
     LOW_PERF_CTL.store(low, Ordering::Relaxed);
-    ENABLED.store(true, Ordering::Relaxed);
     // Set the low P-state persistently: the park path no longer touches the
     // MSR on every wake (the old pair restored to max on every PIT/USB wake,
-    // so the effective frequency was ~max always). The governor raises it
-    // only when real work demands it.
-    if write_msr(IA32_PERF_CTL, low) {
-        HIGH.store(false, Ordering::Relaxed);
-        DECAY.store(0, Ordering::Relaxed);
+    // so the effective frequency was ~max always). The transition is written
+    // and read back before the governor is trusted with it.
+    if !transition(low, "the initial low write") {
+        return;
+    }
+    ENABLED.store(true, Ordering::Relaxed);
+    HIGH.store(false, Ordering::Relaxed);
+    DECAY.store(0, Ordering::Relaxed);
+    serial_println!(
+        "pstate: EIST on, cur={}MHz max={max_mhz}MHz (family {} model {}), governor decay={} ticks",
+        mmpolicy::eist_mhz(LOW_FID),
+        cpu.family,
+        cpu.model,
+        mmpolicy::GOVERNOR_DECAY_TICKS
+    );
+    // One-shot engagement evidence: the governor actually engaged (the low
+    // P-state is now persistent). Printed here — not in lower() — because
+    // the decay guard makes the first transition unreachable at boot
+    // (init sets HIGH=false, so lower()'s idempotency guard returns early).
+    // The operator reads this from the boot-ring photo on the real MacBook2,1.
+    if !ACTIVE_LOGGED.swap(true, Ordering::Relaxed) {
         serial_println!(
-            "pstate: governor enabled (IA32_PERF_CTL={perf_ctl:#x} FID={fid} -> low FID={LOW_FID}, persistent; decay={} ticks)",
-            mmpolicy::GOVERNOR_DECAY_TICKS
+            "pstate: governor active - FID={LOW_FID} ({} MHz)",
+            mmpolicy::eist_mhz(LOW_FID)
         );
-        // One-shot engagement evidence: the governor actually engaged (the low
-        // P-state is now persistent). Printed here — not in lower() — because
-        // the decay guard makes the first transition unreachable at boot
-        // (init sets HIGH=false, so lower()'s idempotency guard returns early).
-        // The operator reads this from the boot-ring photo on the real MacBook2,1.
-        if !ACTIVE_LOGGED.swap(true, Ordering::Relaxed) {
-            serial_println!("pstate: governor active - FID={LOW_FID} (997 MHz)");
-        }
+    }
+}
+
+/// The live P-state status the shell's `pstate` builtin reports.
+pub(crate) struct Status {
+    /// Display family/model from CPUID (for the honest "why off" line).
+    pub(crate) family: u8,
+    pub(crate) model: u8,
+    /// EIST is on and its MSRs answered the boot probe.
+    pub(crate) eist: bool,
+    /// The governor drives the MSR (can be false while EIST is on, e.g. when
+    /// the firmware already sat at the low ratio).
+    pub(crate) governed: bool,
+    /// The governor currently holds the firmware's max ratio.
+    pub(crate) high: bool,
+    /// Ratio the CPU reports right now (when EIST is on).
+    pub(crate) cur_mhz: Option<u32>,
+    /// The maximum ratio reported at boot (0xCE or the boot fallback).
+    pub(crate) max_mhz: Option<u32>,
+}
+
+/// Read the live P-state status: the governor's state plus the ratio the CPU
+/// reports now (guarded read, no writes, no state change).
+pub(crate) fn status() -> Status {
+    let cpu = crate::cpu::id();
+    let eist = EIST_ON.load(Ordering::Relaxed);
+    let cur_mhz = if eist {
+        read_msr(IA32_PERF_STATUS)
+            .map(mmpolicy::perf_status_fid)
+            .filter(|fid| mmpolicy::fid_is_sane(*fid))
+            .map(mmpolicy::eist_mhz)
     } else {
-        disable("the initial low write faulted (#GP)");
+        None
+    };
+    let max_fid = MAX_FID.load(Ordering::Relaxed);
+    Status {
+        family: cpu.family,
+        model: cpu.model,
+        eist,
+        governed: ENABLED.load(Ordering::Relaxed),
+        high: HIGH.load(Ordering::Relaxed),
+        cur_mhz,
+        max_mhz: if mmpolicy::fid_is_sane(max_fid) {
+            Some(mmpolicy::eist_mhz(max_fid))
+        } else {
+            None
+        },
     }
 }
 
@@ -258,9 +458,8 @@ fn raise() {
         return;
     }
     let boot = BOOT_PERF_CTL.load(Ordering::Relaxed);
-    if !write_msr(IA32_PERF_CTL, boot) {
+    if !transition(boot, "the raise write") {
         HIGH.store(false, Ordering::Relaxed);
-        disable("the raise write faulted (#GP)");
     }
 }
 
@@ -273,9 +472,8 @@ fn lower() {
         return;
     }
     let low = LOW_PERF_CTL.load(Ordering::Relaxed);
-    if !write_msr(IA32_PERF_CTL, low) {
+    if !transition(low, "the lower write") {
         HIGH.store(true, Ordering::Relaxed);
-        disable("the lower write faulted (#GP)");
     }
 }
 

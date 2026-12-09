@@ -51,9 +51,12 @@ fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 
 /// Read the CPU's vendor, family and model.
 pub(crate) fn id() -> Cpu {
-    let (_max_leaf, vendor_b, vendor_d, vendor_c) = cpuid(0, 0);
-    // "GenuineIntel" is EBX="Genu", EDX="ineI", ECX="ntel" (SDM Vol.2A).
-    let intel = (vendor_b, vendor_d, vendor_c) == (0x756E_6547, 0x4965_6E69, 0x6C65_746E);
+    // `cpuid` returns (eax, ebx, ecx, edx); the vendor halves are EBX, EDX,
+    // ECX in that architectural order. Getting this wrong declared every real
+    // Intel CPU "not Intel" (issue #26), so the comparison itself lives in
+    // the host-tested `mmpolicy::genuine_intel`, not inline here.
+    let (_max_leaf, vendor_ebx, vendor_ecx, vendor_edx) = cpuid(0, 0);
+    let intel = mmpolicy::genuine_intel(vendor_ebx, vendor_edx, vendor_ecx);
     let (leaf1, _, _, _) = cpuid(1, 0);
     let base_family = ((leaf1 >> 8) & 0xF) as u8;
     let base_model = ((leaf1 >> 4) & 0xF) as u8;

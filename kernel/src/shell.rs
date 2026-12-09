@@ -306,6 +306,44 @@ fn fan_command(rest: &str) {
     }
 }
 
+/// The `pstate` builtin (Issue #26): status-only v1 — the governor is
+/// automatic (a busy tick raises, idle ticks decay), so there is no manual
+/// target to set yet. It reports the live ratio the CPU acknowledges and the
+/// maximum the platform declares, which is exactly what the real-hardware
+/// cycle needs to read.
+#[inline(never)]
+fn pstate_command(rest: &str) {
+    if !rest.is_empty() {
+        serial_println!("usage: pstate   (status only; the governor is automatic)");
+        return;
+    }
+    let st = crate::pstate::status();
+    let mhz = |value: Option<u32>| match value {
+        Some(mhz) => alloc::format!("{mhz}MHz"),
+        None => String::from("--"),
+    };
+    if st.eist {
+        let governor = if st.governed {
+            if st.high { "max" } else { "low" }
+        } else {
+            "not needed"
+        };
+        serial_println!(
+            "pstate: EIST on, cur={} max={} (family {} model {}), governor={governor}",
+            mhz(st.cur_mhz),
+            mhz(st.max_mhz),
+            st.family,
+            st.model
+        );
+    } else {
+        serial_println!(
+            "pstate: EIST off (family {} model {}) - the boot line carries the reason",
+            st.family,
+            st.model
+        );
+    }
+}
+
 pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
     let line = line.trim();
     if line.is_empty() {
@@ -348,6 +386,7 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
              \x20 ai config                   show the chat config (key never shown)\n\
              thermal:\n\
              \x20 fan                         SMC fan status (fan <rpm> | fan auto)\n\
+             \x20 pstate                      EIST P-state status (cur/max MHz)\n\
              power:\n\
              \x20 reboot                      restart (back to the loader's next entry)\n\
              \x20 halt                        park the CPU\n\
@@ -430,6 +469,10 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
         // a refused target prints why, a failed control write latches the
         // SMC off for the boot (thermal.rs latch semantics).
         "fan" => fan_command(rest),
+        // P-state status (Issue #26): status-only v1 — the governor is
+        // automatic (busy ticks raise, idle ticks decay), so there is no
+        // manual target to set yet.
+        "pstate" => pstate_command(rest),
         "ping" => match net::parse_ipv4(rest) {
             Some(octets) => {
                 let ip = Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);
