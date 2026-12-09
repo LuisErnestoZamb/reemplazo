@@ -2812,10 +2812,7 @@ pub enum PstateMaxSource {
 /// turned into a fabricated maximum (QEMU and a faulty read both land there),
 /// and a disagreement with the boot ratio is resolved toward the ratio the
 /// firmware programmed.
-pub const fn pstate_max_fid(
-    platform_info: Option<u64>,
-    boot_fid: u8,
-) -> (u8, PstateMaxSource) {
+pub const fn pstate_max_fid(platform_info: Option<u64>, boot_fid: u8) -> (u8, PstateMaxSource) {
     let Some(info) = platform_info else {
         return (boot_fid, PstateMaxSource::BootRatio);
     };
@@ -3274,7 +3271,10 @@ mod power_thermal_tests {
     /// must say "unsupported", never "not an Intel CPU".
     #[test]
     fn eist_is_admitted_for_merom_only() {
-        assert!(eist_supported(6, 15), "family 6 model 15 is the T7400 Merom");
+        assert!(
+            eist_supported(6, 15),
+            "family 6 model 15 is the T7400 Merom"
+        );
         assert!(!eist_supported(6, 14), "family 6 model 14 is not Merom");
         assert!(!eist_supported(15, 15), "the display family is 6, not 0xF");
         assert!(!eist_supported(6, 0));
@@ -3319,10 +3319,7 @@ mod power_thermal_tests {
             (13, PstateMaxSource::PlatformInfo)
         );
         // Unreadable (#GP) -> the boot ratio, flagged.
-        assert_eq!(
-            pstate_max_fid(None, 13),
-            (13, PstateMaxSource::BootRatio)
-        );
+        assert_eq!(pstate_max_fid(None, 13), (13, PstateMaxSource::BootRatio));
         // A zeroed/garbage register is not a maximum.
         assert_eq!(
             pstate_max_fid(Some(0), 13),
