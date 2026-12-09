@@ -70,8 +70,8 @@ pub(crate) mod tests {
             "init computes the low P-state from the boot value (conservative clamp)"
         );
         assert!(
-            init.contains("write_msr(IA32_PERF_CTL, low)"),
-            "init sets the low P-state persistently (once at boot)"
+            init.contains("transition(low"),
+            "init sets the low P-state persistently (once at boot), readback-verified"
         );
         let probe = index_of(init, "read_msr(IA32_PERF_CTL)", "init");
         let enable = index_of(init, "ENABLED.store(true", "init");
@@ -224,6 +224,137 @@ pub(crate) mod tests {
             assert!(
                 text.contains(literal),
                 "the bar is missing the thermal field {literal}"
+            );
+        }
+    }
+
+    /// Issue #26: the detection must recognize Merom by the host-tested
+    /// vendor triple (EDX/ECX in their architectural order) and refuse any
+    /// other CPU with an *honest* line — the old "not an Intel CPU" text is
+    /// gone, and it is gone as an emitted literal, not just from a comment.
+    #[test]
+    fn the_detection_recognizes_merom_and_stops_lying() {
+        let cpu = code("kernel/src/cpu.rs");
+        assert!(
+            cpu.contains("mmpolicy::genuine_intel(vendor_ebx, vendor_edx, vendor_ecx)"),
+            "the vendor triple comes from the host-tested policy in EBX/EDX/ECX order"
+        );
+
+        let pstate = code("kernel/src/pstate.rs");
+        let init = block_after(&pstate, "pub(crate) fn init(", "pstate.rs");
+        // The refusal branch checks support, not "is it Intel" alone.
+        let intel = index_of(init, "cpu.intel", "init");
+        let supported = index_of(init, "mmpolicy::eist_supported", "init");
+        assert!(
+            intel < supported,
+            "the vendor check precedes the family/model admission"
+        );
+        assert!(
+            init.contains("mmpolicy::fid_is_sane"),
+            "a zeroed IA32_PERF_CTL read disables EIST instead of requesting ratio 0"
+        );
+
+        let text = raw("kernel/src/pstate.rs");
+        assert!(
+            !text.contains("pstate: not an Intel CPU"),
+            "the false 'not an Intel CPU' line must never be emitted again"
+        );
+        assert!(
+            text.contains("\"pstate: EIST off (unsupported CPU family {} model {})\""),
+            "an unsupported CPU gets the honest unsupported message"
+        );
+    }
+
+    /// Issue #26: the status line reports the live ratio from IA32_PERF_STATUS
+    /// and the maximum from IA32_PLATFORM_INFO (or an attributed fallback), and
+    /// the shell builtin reaches it.
+    #[test]
+    fn the_status_reports_cur_and_max_from_the_pstate_msrs() {
+        let pstate = code("kernel/src/pstate.rs");
+        assert!(
+            pstate.contains("IA32_PERF_STATUS") && pstate.contains("IA32_PLATFORM_INFO"),
+            "the status reads the current (0x198) and maximum (0xCE) ratios"
+        );
+        let text = raw("kernel/src/pstate.rs");
+        assert!(
+            text.contains("pstate: EIST on, cur={}MHz max={max_mhz}MHz (family {} model {})"),
+            "the boot line names the live and maximum clocks with the family/model"
+        );
+        assert!(
+            text.contains("has no usable max ratio - using the boot ratio"),
+            "a garbage 0xCE read says which fallback it used"
+        );
+        let status = block_after(&pstate, "pub(crate) fn status(", "pstate.rs");
+        assert!(
+            status.contains("perf_status_fid") && status.contains("mmpolicy::fid_is_sane"),
+            "the live ratio is validated before it is reported"
+        );
+
+        let shell = code("kernel/src/shell.rs");
+        assert!(
+            shell.contains("pstate_command(rest)"),
+            "the shell exposes the pstate builtin"
+        );
+        let text = raw("kernel/src/shell.rs");
+        assert!(
+            text.contains("pstate                      EIST P-state status"),
+            "help lists the pstate builtin"
+        );
+    }
+
+    /// Issue #26, the fan protocol applied to the MSR: clamp -> write ->
+    /// bounded readback -> on any disagreement restore the boot value and
+    /// latch the governor off. A transition the CPU does not acknowledge is
+    /// never trusted.
+    #[test]
+    fn the_pstate_transitions_are_readback_verified_and_fail_safe() {
+        let pstate = code("kernel/src/pstate.rs");
+        let transition = block_after(&pstate, "fn transition(", "pstate.rs");
+        assert!(
+            transition.contains("write_msr(IA32_PERF_CTL, target)"),
+            "the transition writes the target ratio"
+        );
+        let write = index_of(transition, "write_msr(IA32_PERF_CTL, target)", "transition");
+        let verify = index_of(transition, "read_msr(IA32_PERF_STATUS)", "transition");
+        assert!(write < verify, "the readback follows the write");
+        assert!(
+            transition.contains("READBACK_SPINS") && transition.contains("spin_loop"),
+            "the readback is bounded (a P-state change is not instantaneous)"
+        );
+        // The timeout path (after the bounded loop) must latch off: there is
+        // no "wrote it, probably fine" exit.
+        let latch = transition
+            .rfind("fail_safe(")
+            .expect("transition has a fail-safe latch");
+        assert!(
+            verify < latch,
+            "the last latch follows the bounded readback (no unverified success path)"
+        );
+        let text = raw("kernel/src/pstate.rs");
+        assert!(
+            text.contains("the CPU never reported it back"),
+            "the timeout is reported by name"
+        );
+
+        let latch = block_after(&pstate, "fn fail_safe(", "pstate.rs");
+        assert!(
+            latch.contains("write_msr(IA32_PERF_CTL, boot)"),
+            "the latch restores the firmware's boot P-state"
+        );
+        assert!(
+            latch.contains("ENABLED.store(false"),
+            "the latch disables the governor for the rest of the boot"
+        );
+        assert!(
+            raw("kernel/src/pstate.rs").contains("boot P-state restore FAILED"),
+            "a failed restore is reported, never hidden"
+        );
+
+        for owner in ["fn raise(", "fn lower("] {
+            let block = block_after(&pstate, owner, "pstate.rs");
+            assert!(
+                block.contains("transition("),
+                "{owner} goes through the verified transition, not a bare write"
             );
         }
     }
