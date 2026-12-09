@@ -144,16 +144,247 @@ fn pat_name(t: u8) -> &'static str {
     }
 }
 
+/// Intel GMA950 PCI IDs (945GM/945GME display function).
+const GMA950_IDS: [(u16, u16, &str); 2] = [
+    (0x8086, 0x27A2, "GMA950"),
+    (0x8086, 0x27A6, "GMA950-mobile"),
+];
+
+// Pipe B / plane B register offsets within BAR0 MMIO (Gen3/945, Intel PRM /
+// Linux i915_reg.h v2.6.39). These are READ-ONLY here (M0 probe, no writes).
+const REG_DSPBCNTR: u32 = 0x71180;
+const REG_DSPBADDR: u32 = 0x71184;
+const REG_DSPBSTRIDE: u32 = 0x71188;
+const REG_DSPBSIZE: u32 = 0x71190;
+const REG_PIPEBCONF: u32 = 0x71008;
+const REG_PIPEBSRC: u32 = 0x7101C;
+const REG_HTOTAL_B: u32 = 0x61000;
+const REG_HBLANK_B: u32 = 0x61004;
+const REG_HSYNC_B: u32 = 0x61008;
+const REG_VTOTAL_B: u32 = 0x6100C;
+const REG_VBLANK_B: u32 = 0x61010;
+const REG_VSYNC_B: u32 = 0x61014;
+
+/// Read a 32-bit MMIO register from a BAR0 base (identity-mapped).
+///
+/// # Safety contract (caller)
+/// `mmio + reg` must be a valid, mapped, 4-byte-aligned MMIO address for the
+/// device's BAR0 window (identity-mapped first 4 GiB, as installed by entry.S).
+unsafe fn mmio_read32(mmio: u64, reg: u32) -> u32 {
+    // SAFETY: caller guarantees `mmio + reg` is inside the device's mapped
+    // BAR0 MMIO window; volatile read, no Rust reference to device memory.
+    unsafe { core::ptr::read_volatile((mmio + u64::from(reg)) as *const u32) }
+}
+
+fn decode_timing(regval: u32) -> (u32, u32) {
+    // HTOTAL/VTOTAL/HBLANK/HSYNC/VSYNC: (end-1)<<16 | (start-1) (Gen3).
+    let end = ((regval >> 16) & 0x1FFF) + 1;
+    let start = (regval & 0x1FFF) + 1;
+    (start, end)
+}
+
+fn decode_pipesrc(regval: u32) -> (u32, u32) {
+    // PIPESRC: (hdisplay-1)<<16 | (vdisplay-1).
+    let h = ((regval >> 16) & 0x0FFF) + 1;
+    let v = (regval & 0x0FFF) + 1;
+    (h, v)
+}
+
+/// M0 (issue #28): read-only GMA950 probe. NO GPU register writes.
+///
+/// Finds 8086:27a2(/27a6), reads BAR0 MMIO plane/pipe registers, and
+/// self-checks them against the Multiboot2 framebuffer tag. Prints
+/// `GMA_PROBE_OK` ONLY when the read-back is self-consistent (plane base/
+/// stride == boot framebuffer base/pitch, decoded active size == boot
+/// geometry). On any mismatch prints a diagnostic and returns without the
+/// marker (fail closed). Prints NOTHING when no GMA950 is present (QEMU /
+/// no-device neutrality, like `ata::probe`).
+pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
+    let Some((dev, name)) = GMA950_IDS
+        .iter()
+        .find_map(|(vendor, device, name)| scan.find(*vendor, *device).map(|d| (d, *name)))
+    else {
+        // No GMA950 (QEMU stdvga / no controller): neutrality rule — no line.
+        return;
+    };
+
+    let loc = dev.location;
+    let bar0_raw = crate::pci::read32(loc, 0x10);
+    let bar1_raw = crate::pci::read32(loc, 0x14);
+    let cmd = crate::pci::read32(loc, 0x04);
+    serial_println!(
+        "gma: {} at {:02x}:{:02x}.{} cmd={:#06x} BAR0={:#010x} BAR1={:#010x}",
+        name,
+        loc.bus,
+        loc.device,
+        loc.function,
+        cmd & 0xFFFF,
+        bar0_raw,
+        bar1_raw
+    );
+
+    let Some(mmio) = pci::mem_bar_address(bar0_raw, bar1_raw) else {
+        serial_println!(
+            "FATAL: gma: BAR0 is not a usable memory BAR (raw={:#010x})",
+            bar0_raw
+        );
+        return;
+    };
+    if mmio == 0 || mmio >= (1u64 << 32) {
+        serial_println!("FATAL: gma: BAR0 MMIO {:#x} outside identity map", mmio);
+        return;
+    }
+    // BAR0 is the 1 MiB register MMIO window (issue #28). We only READ it;
+    // no remap and NO GPU register writes (M0 contract).
+    serial_println!("gma: BAR0 MMIO base={:#010x} (read-only probe)", mmio);
+
+    // SAFETY: `mmio` is the GMA950 BAR0 MMIO base read from PCI config; it is
+    // inside the first 4 GiB identity map (checked above). The register offsets
+    // are fixed Gen3 display-register locations within that 1 MiB window. This
+    // is a read-only probe (no writes) on the single boot core.
+    let (
+        dspbcntr,
+        dspbaddr,
+        dspbstride,
+        dspbsize,
+        pipebconf,
+        pipebsrc,
+        htotal,
+        hblank,
+        hsync,
+        vtotal,
+        vblank,
+        vsync,
+    ) = unsafe {
+        (
+            mmio_read32(mmio, REG_DSPBCNTR),
+            mmio_read32(mmio, REG_DSPBADDR),
+            mmio_read32(mmio, REG_DSPBSTRIDE),
+            mmio_read32(mmio, REG_DSPBSIZE),
+            mmio_read32(mmio, REG_PIPEBCONF),
+            mmio_read32(mmio, REG_PIPEBSRC),
+            mmio_read32(mmio, REG_HTOTAL_B),
+            mmio_read32(mmio, REG_HBLANK_B),
+            mmio_read32(mmio, REG_HSYNC_B),
+            mmio_read32(mmio, REG_VTOTAL_B),
+            mmio_read32(mmio, REG_VBLANK_B),
+            mmio_read32(mmio, REG_VSYNC_B),
+        )
+    };
+
+    let (hactive, vactive) = decode_pipesrc(pipebsrc);
+    // HTOTAL/VTOTAL: (total-1)<<16 | (active-1) (Gen3) => (active, total).
+    let (ht_active, ht_total) = decode_timing(htotal);
+    let (vt_active, vt_total) = decode_timing(vtotal);
+    let (hb_start, hb_end) = decode_timing(hblank);
+    let (hs_start, hs_end) = decode_timing(hsync);
+    let (vb_start, vb_end) = decode_timing(vblank);
+    let (vs_start, vs_end) = decode_timing(vsync);
+
+    serial_println!(
+        "gma: DSPBCNTR={:#010x} DSPBADDR={:#010x} DSPBSTRIDE={:#010x} DSPBSIZE={:#010x}",
+        dspbcntr,
+        dspbaddr,
+        dspbstride,
+        dspbsize
+    );
+    serial_println!(
+        "gma: PIPEBCONF={:#010x} PIPEBSRC={:#010x} (active {}x{})",
+        pipebconf,
+        pipebsrc,
+        hactive,
+        vactive
+    );
+    serial_println!(
+        "gma: HTOTAL={:#010x} (active {} total {}) HBLANK={:#010x} ({}..{}) HSYNC={:#010x} ({}..{})",
+        htotal,
+        ht_active,
+        ht_total,
+        hblank,
+        hb_start,
+        hb_end,
+        hsync,
+        hs_start,
+        hs_end
+    );
+    serial_println!(
+        "gma: VTOTAL={:#010x} (active {} total {}) VBLANK={:#010x} ({}..{}) VSYNC={:#010x} ({}..{})",
+        vtotal,
+        vt_active,
+        vt_total,
+        vblank,
+        vb_start,
+        vb_end,
+        vsync,
+        vs_start,
+        vs_end
+    );
+
+    let Some(fb) = info.framebuffer else {
+        serial_println!("FATAL: gma: no Multiboot2 framebuffer tag to self-check against");
+        return;
+    };
+    let fb_base = fb.base.get() as u32;
+    let fb_pitch = fb.pitch;
+    let fb_w = fb.width;
+    let fb_h = fb.height;
+    serial_println!(
+        "gma: boot fb tag: base={:#010x} pitch={} {}x{}x{}",
+        fb_base,
+        fb_pitch,
+        fb_w,
+        fb_h,
+        fb.bpp
+    );
+
+    // Self-consistency gate (issue #28 M0): plane base/stride must equal the
+    // boot framebuffer aperture, and decoded active/totals must equal the FB
+    // geometry. Any disagreement => no GMA_PROBE_OK (fail closed).
+    let base_ok = dspbaddr == fb_base;
+    let stride_ok = dspbstride == fb_pitch;
+    let size_ok = hactive == fb_w && vactive == fb_h;
+    // HTOTAL/VTOTAL encode (total-1); compare to the active geometry the boot
+    // tag reports (the mode the firmware actually programmed).
+    let htotal_ok = ht_active == fb_w;
+    let vtotal_ok = vt_active == fb_h;
+
+    if !(base_ok && stride_ok && size_ok && htotal_ok && vtotal_ok) {
+        serial_println!(
+            "FATAL: gma: self-check failed (base_ok={} stride_ok={} size_ok={} htotal_ok={} vtotal_ok={})",
+            base_ok,
+            stride_ok,
+            size_ok,
+            htotal_ok,
+            vtotal_ok
+        );
+        serial_println!(
+            "FATAL: gma: plane {:#010x}/{} {}x{} total {}x{} != fb {:#010x}/{} {}x{}",
+            dspbaddr,
+            dspbstride,
+            hactive,
+            vactive,
+            ht_active,
+            vt_active,
+            fb_base,
+            fb_pitch,
+            fb_w,
+            fb_h
+        );
+        return;
+    }
+
+    // Consistent: the plane scans the same aperture/stride/geometry the
+    // bootloader reported. Marker is minted only on this path.
+    serial_println!("GMA_PROBE_OK");
+}
+
 /// Log the GMA950 (8086:27a2) PCI BARs and the framebuffer's PCI location.
 /// Read-only config-space reads.
 pub fn log_gma_bars(scan: &crate::pci::Scan) {
     // GMA 950 / 945GM integrated graphics: 8086:27a2 (MacBook2,1).
     // Also check 27a6 (mobile) just in case.
     let mut found = false;
-    for (vendor, device, name) in [
-        (0x8086u16, 0x27A2u16, "GMA950"),
-        (0x8086u16, 0x27A6u16, "GMA950-mobile"),
-    ] {
+    for (vendor, device, name) in GMA950_IDS {
         if let Some(dev) = scan.find(vendor, device) {
             found = true;
             let loc = dev.location;

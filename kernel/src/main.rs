@@ -265,6 +265,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     report_rtc(); // pure port I/O: no PCI needed, and RTC_OK precedes PCI_OK
     let scan = crate::pci::scan();
     crate::pci::selftest(&scan);
+    // M0 (issue #28): read-only GMA950 probe. NO GPU register writes.
+    // Prints GMA_PROBE_OK only when plane base/stride/geometry match the
+    // boot framebuffer tag; prints nothing when no GMA950 is present (QEMU),
+    // so existing smoke chains stay byte-identical.
+    crate::display::probe_gma950(&scan, &boot);
     // USB HID keyboard milestone (USB_KBD_OK, between PCI_OK and
     // E1000_OK): probe the UHCI companion(s), enumerate and configure
     // the boot keyboard, prove one live interrupt-IN poll. Prints
@@ -740,6 +745,25 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         match stack.as_mut() {
             Some(stack) => shell::run(stack, &payloads),
             None => halt(),
+        }
+    }
+
+    // D-57 increment 2: a boot carrying the `sshd3` ELF hands the whole
+    // network stack to the ring-3 sshd and never resumes this chain. The
+    // ring-0 sshd is deliberately not armed on such a boot (the stack has one
+    // server socket), so the two services cannot race, and a broken ring-3
+    // path cannot pass by silently falling back to the ring-0 one. Bounded to
+    // this module's presence: every other lane is byte-identical.
+    if crate::userland::module::sshd3_bytes().is_some() {
+        match stack.as_mut() {
+            Some(stack) => {
+                serial_println!("sshd3: ring-3 sshd mode — handing the stack to CPL3");
+                crate::sshd::ring3_boot(stack, sshd_config.as_ref())
+            }
+            None => {
+                serial_println!("FATAL: sshd3: the ring-3 sshd needs a NIC for its stack");
+                halt();
+            }
         }
     }
 
