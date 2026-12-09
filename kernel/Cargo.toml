@@ -85,8 +85,10 @@ sky2-wire = { path = "../sky2-wire" }
 # Atheros AR5418 Wi-Fi chip (168c:0024) — the MacBook2,1's WiFi: register
 # layouts, EEPROM parsing, descriptor/status decode, PHY initvals. From-scratch
 # under dependency-policy exception (a): zero deps, forbid(unsafe_code),
-# adversarially host-tested; the MMIO/PCI/DMA glue lives in kernel/src/ath.rs.
-ath-wire = { git = "https://github.com/LuisErnestoZamb/ar5418-wire.git", rev = "68e07457003013edc5b1e93d1498471ef2d0479b" }
+# Adversarially host-tested; the MMIO/PCI/DMA glue lives in kernel/src/ath.rs.
+# `539cc1b` is the staged F1 identity-only entry point (probe_identity_only):
+# the boot probe no longer enters the reset/EEPROM path (issue #27).
+ath-wire = { git = "https://github.com/LuisErnestoZamb/ar5418-wire.git", rev = "539cc1b2cd650dc107b4d3830f3cb70cd8e2b128" }
 # SSH key exchange (S2, docs/git-ssh-deps.md §B.1): audited dalek
 # crates for X25519/Ed25519, `default-features = false` (no getrandom,
 # no serde, no alloc — `static_secrets` only). Review recorded in the

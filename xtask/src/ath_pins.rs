@@ -1,22 +1,34 @@
-//! F1 ath glue's source projections (issue #30 item 5).
+//! F1 ath glue's source projections (issue #30 item 5, issue #27 staging).
 //!
 //! QEMU has no AR5418 (`168c:0024`), so every lane returns from `ath::init`
 //! before the first BAR read: the host can never execute the decode, the
 //! config-space RMW or the MMIO window guard. These pins are the only
 //! machine-checkable statement of that wiring, and they exist because the
 //! real MacBook is the sole place the code runs — a wrong BAR half or a
-//! wrong-half RMW is a wrong *physical address* on silicon.
+//! wrong-half RMW is a wrong *physical address* on silicon, and re-entering
+//! the crate's reset/EEPROM path is a hung boot on silicon.
 //!
 //! They project the shipped source (comment- and literal-aware, so a comment
-//! can never satisfy a needle) and pin the two mutations the round-3 review
-//! re-derived:
+//! can never satisfy a needle) and pin the mutations the reviews re-derived:
 //!
 //! - `mem_bar_address(bar0_low, bar0_high)` swapped at the call → pin fails;
-//! - `write_u16`'s low-half-only RMW restored → pin fails.
+//! - `write_u16`'s low-half-only RMW restored → pin fails;
+//! - the full `wire::probe::probe` call (reset + bit-banged EEPROM) put back
+//!   in `ath::init`, or any delay/loop/spin facility reintroduced there →
+//!   the staging pins fail (issue #27: the probe hung real silicon *after*
+//!   the decode fix, so the boot path must stay out of that code).
 
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::f15_pins::tests::{block_after, code, index_of};
+    use crate::repo_root;
+
+    /// The unsanitized file text — needed only for needles that *are* string
+    /// literals (the `ATH_ID_OK` marker), which `code()` blanks on purpose.
+    fn raw_source(relative: &str) -> String {
+        std::fs::read_to_string(repo_root().join(relative))
+            .unwrap_or_else(|error| panic!("cannot read {relative}: {error}"))
+    }
 
     /// BAR0 is a 64-bit memory BAR: the low dword (`0x10`) carries the address
     /// bits 31:4 **and** the type/flags in bits 3:0, the high dword (`0x14`)
@@ -72,7 +84,7 @@ pub(crate) mod tests {
         let init = block_after(&ath, "pub fn init(scan: &Scan) -> bool {", "ath");
 
         let decode = index_of(init, "mem_bar_address(bar0_low, bar0_high)", "init");
-        let probe = index_of(init, "wire::probe::probe(", "init");
+        let probe = index_of(init, "wire::probe::probe_identity_only(", "init");
         assert!(
             decode < probe,
             "the BAR is decoded and bounded before the probe enables anything"
@@ -103,6 +115,83 @@ pub(crate) mod tests {
         assert!(
             reads_guard < reads,
             "the window guard precedes the volatile read"
+        );
+    }
+
+    /// Stage A only (issue #27). The boot probe must call the crate's
+    /// identity-only entry point and nothing else: no full `probe` (reset +
+    /// bit-banged EEPROM — the sequence that still hung the MacBook after the
+    /// decode fix), no delay object, no loop, no direct register access.
+    ///
+    /// Mutation that matters: re-adding `wire::probe::probe(&mut pci, &mut
+    /// mmio, &mut delay, &config)` to `init` fails the call-shape assertions
+    /// here, so the hang cannot come back without this pin being rewritten.
+    #[test]
+    fn the_boot_probe_calls_only_the_identity_stage() {
+        let ath = code("kernel/src/ath.rs");
+        let init = block_after(&ath, "pub fn init(scan: &Scan) -> bool {", "ath");
+
+        assert_eq!(
+            init.matches("wire::probe::probe_identity_only(").count(),
+            1,
+            "exactly one identity-stage call in the boot probe"
+        );
+        for forbidden in [
+            "wire::probe::probe(",
+            "ProbeConfig",
+            "enable_memory_and_bus_master",
+            "read_def_eeprom",
+            "power_on_reset",
+            "AR_RTC",
+            "AR_EEPROM",
+        ] {
+            assert!(
+                !init.contains(forbidden),
+                "the boot probe must not enter the reset/EEPROM stage (`{forbidden}`)"
+            );
+        }
+
+        // Stage A performs no I/O of its own: the single `AR_SREV` read lives
+        // in the crate behind `probe_identity_only`.
+        assert!(
+            !init.contains("mmio.read32(") && !init.contains("mmio.write32("),
+            "the kernel probe itself reads and writes no register"
+        );
+
+        // No wait facility anywhere on this path. The former uncalibrated
+        // spin loop (µs × 100 iterations, ~seconds on a wrong basis) was the
+        // "bounded but slow" hazard; the stage needs no delay at all.
+        assert!(
+            !ath.contains("impl wire::platform::Delay"),
+            "Stage A implements no Delay: a boot-time wait is impossible, not merely bounded"
+        );
+        assert!(
+            !init.contains("delay_us") && !init.contains("spin_loop"),
+            "no delay or spin call in the boot probe"
+        );
+        assert!(
+            !init.contains("loop {") && !init.contains("while "),
+            "the boot probe contains no loop at all"
+        );
+
+        // The marker is minted inside the identity arm, after the guard and
+        // the logdisk record (marker text is a literal, so read it raw).
+        let raw = raw_source("kernel/src/ath.rs");
+        let guard = index_of(&raw, "Ok(id) if id.is_target() =>", "ath");
+        let logdisk = index_of(&raw, "crate::logdisk::log(0xED,", "ath");
+        let marker = index_of(&raw, "serial_println!(\"ATH_ID_OK\");", "ath");
+        assert!(
+            guard < logdisk && logdisk < marker,
+            "identity guard → logdisk record → ATH_ID_OK ({guard} < {logdisk} < {marker})"
+        );
+        let arm = block_after(init, "Ok(id) if id.is_target() =>", "init");
+        assert!(
+            arm.contains("crate::logdisk::log(0xED,") && arm.contains("true"),
+            "the identity arm records the line and returns true"
+        );
+        assert!(
+            !arm.contains("wire::probe::probe("),
+            "the identity arm must not run the full probe"
         );
     }
 

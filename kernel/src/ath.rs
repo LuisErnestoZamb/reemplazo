@@ -1,18 +1,35 @@
-//! Atheros AR5418 Wi-Fi driver — F1 probe (PCI identity → EEPROM/MAC).
+//! Atheros AR5418 Wi-Fi driver — **staged** F1 probe (Stage A: identity only).
 //!
 //! The MacBook2,1's Wi-Fi is an Atheros AR5418 a/bgn, PCI `168c:0024`
 //! (class `0280`, system ID `106b:0087`). QEMU does not emulate this chip,
 //! so this driver silently does nothing on CI — the 27-marker smoke chain
 //! stays untouched.
 //!
+//! ## Why the probe is deliberately small (issue #27)
+//!
+//! Hardware A/B on the real MacBook2,1: the boot chain is clean with the ath
+//! probe absent and **hangs** with it present — and it still hung after
+//! `7d2e356` fixed the BAR decode order, which rules out the address
+//! arithmetic and points at the reset/EEPROM sequence inside
+//! `ath_wire::probe::probe`. So the boot probe is **Stage A**:
+//! `wire::probe::probe_identity_only` — PCI identity from config space, the
+//! BAR0 decode and window bounds below, and exactly **one** MMIO read of the
+//! read-only `AR_SREV` register. It takes no delay object and writes no device
+//! register, and this file has no `Delay` implementation left to misuse, so
+//! nothing on this path can wait on the hardware.
+//!
+//! The reset → EEPROM → MAC → bands steps stay in the crate (`probe`) for the
+//! F1-completion milestone (ar5418-wire #27), each behind its own bring-up
+//! step so a hang is bisectable in one boot. They are *not* called from boot.
+//!
 //! ## Integration pattern
 //!
 //! - **Silent on absent**: `init(scan)` returns `false` when no AR5418 is
 //!   present (QEMU), matching the `ata::probe` pattern.
-//! - **F1 marker**: success prints a full `DeviceInfo` line via `serial_println!`
-//!   and records it to the logdisk (`logdisk::log` with code `0xED`).
-//! - **Fail-closed**: probe failures print `ath: probe failed: {err}` but do not
-//!   halt the boot — a wedged controller becomes one log line, never a hung boot.
+//! - **Stage A marker**: `ATH_ID_OK` is printed (and recorded to the logdisk
+//!   with code `0xED`) only when the PCI identity matches `168c:0024`.
+//! - **Fail-closed**: probe failures print `ath: …` but do not halt the boot —
+//!   a misidentified card becomes one log line, never a hung boot.
 //!
 //! ## Platform traits implementation
 //!
@@ -22,8 +39,9 @@
 //!   read-modify-writes only that half (mechanism #1 has no byte enables).
 //! - **Mmio**: `read32`/`write32` over `read_volatile`/`write_volatile` on the
 //!   BAR0-mapped physical address. The 4 GiB identity map (`entry.S`) covers it.
-//! - **Delay**: uses a simple spin loop calibrated against the PIT's 100 Hz tick.
-//!   The probe's bounded loops use timeouts, so imprecise delays are acceptable.
+//! - **No Delay.** Stage A performs no timed wait, so the kernel implements no
+//!   `ath_wire::platform::Delay`. The former uncalibrated spin loop is gone;
+//!   the EEPROM/reset stage gets a real calibrated delay when it is gated in.
 
 use crate::pci::{Scan, read32, write32};
 use ath_wire as wire;
@@ -128,36 +146,21 @@ impl wire::platform::Mmio for Mmio {
     }
 }
 
-/// Kernel delay implementation.
-///
-/// The ath-wire probe expects microsecond-resolution delays for the RTC reset
-/// settle time and EEPROM access polling. This is a plain `spin_loop` busy
-/// wait — deliberately *uncalibrated*: the probe's waits are all bounded by
-/// their own microsecond budgets (iterations per delay are capped), so a
-/// slower or faster host only changes how conservative each budget is.
-struct Delay;
-
-impl wire::platform::Delay for Delay {
-    fn delay_us(&mut self, micros: u32) {
-        // Simple spin loop: for 10 us delays, we spin approximately
-        // micros * 100 iterations. This is imprecise but bounded by
-        // the timeout checks in the probe implementation.
-        for _ in 0..micros.saturating_mul(100) {
-            core::hint::spin_loop();
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Glue driver
 // ---------------------------------------------------------------------------
 
-/// Probe and initialize the AR5418 Wi-Fi device.
+/// Probe the AR5418 and prove its PCI identity (Stage A of F1).
 ///
-/// This implements the F1 milestone: PCI identity → SREV → power-on reset →
-/// EEPROM read → MAC address validation → bands/channels. Prints a `DeviceInfo`
-/// line on success and records it to logdisk; silent on missing device (QEMU).
-/// Returns `true` on successful probe, `false` otherwise.
+/// PCI identity → BAR0 decode → window bounds → **one** read-only `AR_SREV`
+/// read. Prints `ath: identified …` and mints `ATH_ID_OK` (plus the `0xED`
+/// logdisk record) only when the PCI identity matches `168c:0024`; silent on
+/// missing device (QEMU).
+///
+/// Deliberately does **not** call `wire::probe::probe`: its reset and
+/// bit-banged EEPROM steps are what hang real silicon (issue #27) and belong
+/// to the separately gated F1-completion step. Returns `true` when the
+/// identity was proven.
 pub fn init(scan: &Scan) -> bool {
     let dev = match scan.find(ATHEROS_VENDOR, AR5418_DEVICE) {
         Some(d) => d,
@@ -167,9 +170,9 @@ pub fn init(scan: &Scan) -> bool {
     serial_println!("ath: found at {}", dev.location);
 
     // --- Decode BAR0 *before* enabling anything ----------------------------
-    // Memory decoding is only switched on by `wire::probe::probe` (through
-    // `enable_memory_and_bus_master`), i.e. after this window is proven
-    // usable. Enabling it first would leave a firmware-unassigned BAR (base 0)
+    // Memory decoding is only switched on by `probe_identity_only` (through
+    // `enable_memory_space`), i.e. after this window is proven usable.
+    // Enabling it first would leave a firmware-unassigned BAR (base 0)
     // decoding address 0 on a device we never validated — the real-hardware
     // failure this order rules out.
     //
@@ -199,27 +202,41 @@ pub fn init(scan: &Scan) -> bool {
     // firmware assigned, and it lands in the persistent log.
     serial_println!("ath: BAR0 low={bar0_low:#010x} high={bar0_high:#010x} base={mmio_base:#010x}");
 
-    // --- Run the F1 probe --------------------------------------------------
+    // --- Stage A: identity only --------------------------------------------
+    // No delay object exists on this path: `probe_identity_only` takes
+    // (pci, mmio) and performs the single `AR_SREV` read, so nothing below
+    // this line can wait on — or write to — the hardware.
     let mut pci = PciConfig { loc: dev.location };
     let mut mmio = Mmio { base: mmio_base };
-    let mut delay = Delay;
 
-    let config = wire::probe::ProbeConfig::default();
-
-    match wire::probe::probe(&mut pci, &mut mmio, &mut delay, &config) {
-        Ok(info) => {
-            // Success! Print full info and log it.
-            serial_println!("ath: {}", info);
-            let line = alloc::format!("{}", info);
+    match wire::probe::probe_identity_only(&mut pci, &mut mmio) {
+        Ok(id) if id.is_target() => {
+            serial_println!(
+                "ath: identified {} rev={} BAR0={mmio_base:#010x} srev={:#010x}",
+                id.pci,
+                id.pci.revision,
+                id.raw_srev
+            );
+            // Stage A stops here: EEPROM/reset/MAC/bands are a later,
+            // separately gated step (ar5418-wire #27 F1-completion).
+            serial_println!("ath: Stage A only; EEPROM/reset/MAC not run (gated)");
+            let line = alloc::format!("{id} bar0={mmio_base:#x}");
             let mut tag = [0u8; 112];
             let n = line.len().min(112);
             tag[..n].copy_from_slice(line.as_bytes());
             crate::logdisk::log(0xED, &tag[..n]);
+            serial_println!("ATH_ID_OK");
             true
         }
+        Ok(id) => {
+            // `scan.find` already matched; a differing identity here means the
+            // config space moved under us. No marker.
+            serial_println!("ath: identity mismatch after scan match ({})", id.pci);
+            false
+        }
         Err(e) => {
-            // Fail-closed: print error but don't halt.
-            serial_println!("ath: probe failed: {e}");
+            // Fail-closed: print the error but don't halt.
+            serial_println!("ath: identity probe failed: {e}");
             false
         }
     }

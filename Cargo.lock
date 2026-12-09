@@ -73,7 +73,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 [[package]]
 name = "ath-wire"
 version = "0.1.0"
-source = "git+https://github.com/LuisErnestoZamb/ar5418-wire.git?rev=68e07457003013edc5b1e93d1498471ef2d0479b#68e07457003013edc5b1e93d1498471ef2d0479b"
+source = "git+https://github.com/LuisErnestoZamb/ar5418-wire.git?rev=539cc1b2cd650dc107b4d3830f3cb70cd8e2b128#539cc1b2cd650dc107b4d3830f3cb70cd8e2b128"
 
 [[package]]
 name = "autocfg"
