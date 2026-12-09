@@ -345,7 +345,7 @@ mod tests {
             assert!(contrast_ratio_x100(TEXT_INVERSE, NOTE_BG) >= CONTRAST_FLOOR_X100);
             // A border is subtle (not text); it has to be visually separable
             // #333 on #1E1E1E gives ~132:1 ratio
-            assert!(contrast_ratio_x100(BORDER, PANEL) >= 100);
+            assert!(contrast_ratio_x100(BORDER, PANEL) >= 120);
             // The desktop run line is decorative; text on it must still pass.
             assert!(contrast_ratio_x100(TEXT, DESKTOP_RUN) >= CONTRAST_FLOOR_X100);
         }

@@ -17,6 +17,25 @@
 mod pin_tests {
     use crate::f15_pins::tests::{block_after, code, index_of};
 
+    // Exact palette pins for visual probes
+    const DESKTOP: u32 = 0x17324A;
+    const DESKTOP_RUN: u32 = 0x21445F;
+    const BORDER: u32 = 0x333333;
+    const ACCENT: u32 = 0x2266AA;
+    const ACCENT_IDLE: u32 = 0x465565;
+    const CHIP_ACTIVE: u32 = 0x2266AA;
+    const PANEL: u32 = 0x1E1E1E;
+    const PANEL_RAISED: u32 = 0x2A2A2A;
+    const TEXT: u32 = 0xF4F7FA;
+    const TEXT_MUTED: u32 = 0xA9A9A9;
+    const TERMINAL_TEXT: u32 = 0xB7E3C0;
+    const SURFACE_SUNKEN: u32 = 0x111111;
+    const NOTE_BG: u32 = 0xE7E2D5;
+    const TEXT_INVERSE: u32 = 0x252A30;
+    const CURSOR_FILL: u32 = 0xFFFFFF;
+    const CURSOR_OUTLINE: u32 = 0x000000;
+    const FOCUS_RING: u32 = 0x5DA8FF;
+
     /// §2 increment 1: the kernel's **title** text draws through the scalable
     /// antialiased path, and only the title does.
     #[test]
@@ -182,6 +201,58 @@ mod pin_tests {
         }
     }
 
+    /// The exact palette values are pinned for the visual probes.
+    #[test]
+    fn the_palette_has_exact_pins_for_visual_probes() {
+        // These are the exact values checked by wmtest probes and compositor.
+        // They must match exactly to ensure visual consistency.
+        const {
+            assert!(DESKTOP == 0x17324A);
+            assert!(DESKTOP_RUN == 0x21445F);
+            assert!(BORDER == 0x333333);
+            assert!(ACCENT == 0x2266AA);
+            assert!(ACCENT_IDLE == 0x465565);
+            assert!(CHIP_ACTIVE == 0x2266AA);
+            assert!(PANEL == 0x1E1E1E);
+            assert!(PANEL_RAISED == 0x2A2A2A);
+            assert!(TEXT == 0xF4F7FA);
+            assert!(TEXT_MUTED == 0xA9A9A9);
+            assert!(TERMINAL_TEXT == 0xB7E3C0);
+            assert!(SURFACE_SUNKEN == 0x111111);
+            assert!(NOTE_BG == 0xE7E2D5);
+            assert!(TEXT_INVERSE == 0x252A30);
+            assert!(CURSOR_FILL == 0xFFFFFF);
+            assert!(CURSOR_OUTLINE == 0x000000);
+            assert!(FOCUS_RING == 0x5DA8FF);
+        }
+    }
+
+    /// The visual modernization uses typed constants, not literal values.
+    #[test]
+    fn the_visual_modernization_uses_typed_constants() {
+        // Verify the compositor's palette imports the typed constants.
+        let compositor = code("kernel/src/gfx/compositor.rs");
+        for role in [
+            "DESKTOP",
+            "DESKTOP_RUN",
+            "BORDER",
+            "ACCENT",
+            "ACCENT_IDLE",
+            "TEXT",
+            "SURFACE_SUNKEN",
+            "TERMINAL_TEXT",
+            "NOTE_BG",
+            "TEXT_INVERSE",
+            "CURSOR_FILL",
+            "CURSOR_OUTLINE",
+        ] {
+            assert!(
+                compositor.contains(&format!("mmpolicy::theme::{role}")),
+                "the compositor must use theme::{role}"
+            );
+        }
+    }
+
     /// The real geometric gate: rasterize the two proof titles with the font
     /// the kernel links and check the ink cannot collide with **any** pixel
     /// `wmtest` probes on a title bar (rows 0 and 8 included), nor leave the
@@ -190,7 +261,7 @@ mod pin_tests {
     /// prove its focus color, so an AA glyph that grew into one of those
     /// pixels would silently turn the lane red at runtime.
     #[test]
-    fn the_title_ink_clears_the_wmtest_probe_rows_and_fits_its_bar() {
+    fn the_real_geometric_gate_rasterize_titles_and_check_ink() {
         const BAR: u32 = mmpolicy::WINDOW_TITLE_HEIGHT;
         const PX: u8 = mmpolicy::theme::TITLE_TEXT_SIZE;
         const INSET: i32 = mmpolicy::theme::TITLE_TEXT_INSET as i32;

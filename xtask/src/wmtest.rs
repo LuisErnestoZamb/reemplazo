@@ -5,6 +5,8 @@
 
 use super::*;
 
+use mmpolicy::theme;
+
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -28,10 +30,10 @@ const BOOT_MARKERS: [&str; 12] = [
 
 const DESKTOP: u32 = 0x17324A;
 const DESKTOP_RUN: u32 = 0x21445F;
-const BORDER_COLOR: u32 = 0x9CB2C5;
+const BORDER_COLOR: u32 = theme::BORDER; // 0x333333
 const TITLE_ACTIVE: u32 = 0x2266AA;
 const TITLE_INACTIVE: u32 = 0x465565;
-const TERMINAL_BG: u32 = 0x080D12;
+const TERMINAL_BG: u32 = theme::SURFACE_SUNKEN; // 0x111111
 const TERMINAL_FG: u32 = 0xB7E3C0;
 const CURSOR_BLACK: u32 = 0x000000;
 const CURSOR_WHITE: u32 = 0xFFFFFF;

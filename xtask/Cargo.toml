@@ -44,6 +44,8 @@ git-store = { path = "../git-store" }
 # D-56: source moved to the sibling userland repo; vendor/userland is the
 # gitignored in-repo sync but cargo manifest deps need a stable path.
 user-tabshell = { path = "../../userland/user/tabshell" }
+# mmpolicy is used by wmtest for theme palette values during runtime tests.
+mmpolicy = { path = "../mmpolicy" }
 
 [dev-dependencies]
 # The ABI guard calls the pure user-side helpers directly. `ipc_handle`'s
@@ -54,7 +56,5 @@ userlib = { path = "../../userland/userlib" }
 # The visual pins execute the shared font crate on the host: the proof titles
 # are rasterized with the exact `fontkit` the kernel links and checked against
 # the theme's geometry, so a size/inset/font change that would cover a
-# `wmtest` probe pixel fails before any VM boots. `mmpolicy` supplies the real
-# title-bar height, inset and baseline function — not copies of them.
+# `wmtest` probe pixel fails before any VM boots.
 fontkit = { path = "../fontkit" }
-mmpolicy = { path = "../mmpolicy" }
