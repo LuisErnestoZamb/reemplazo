@@ -72,6 +72,8 @@ mod mocks;
 mod power_pins;
 mod production;
 mod qemu;
+#[cfg(test)]
+mod socket_pins;
 mod stack_budget;
 mod stdhello_test;
 mod surface_release_pins;
