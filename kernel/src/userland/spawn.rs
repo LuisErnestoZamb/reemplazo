@@ -271,39 +271,10 @@ enum Spawned {
     NoPcb,
 }
 
-fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
-    if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
-        return EINVAL;
-    }
-    let slot = match free_slot() {
-        Some(i) => i,
-        None => return EPERM, // child table full — never overwrite a live child
-    };
-    let path = match userptr::validated_slice(path_ptr, path_len as usize) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    if let Err(e) = vfs::validate_path(path) {
-        return e;
-    }
-    // Only registered executable module names are spawnable (UAL-9
-    // multi-ELF init substrate: hello + init). An unknown path is a lookup
-    // failure, not a silent fallback to whatever module was staged.
-    let raw = if path == GIT_IMAGE {
-        super::module::hello_bytes()
-    } else if path == INIT_IMAGE {
-        super::module::init_bytes()
-    } else {
-        return EINVAL;
-    };
-    let raw = match raw {
-        Some(bytes) => bytes,
-        None => return EINVAL, // this boot carries no such executable module
-    };
-    let argv = match userptr::validated_slice(argv_ptr, argv_len as usize) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
+/// Load a boot-module ELF image into the shared scratch and spawn it.
+/// Single loader call site for raw-module spawns (spawn + spawn_path boot
+/// branch) so the per-PID chain remains enumerated by the mmpolicy pin.
+fn spawn_from_raw(raw: &'static [u8], argv: &[u8], slot: usize, parent: u32) -> i64 {
     // The loaded process lives in `load`'s static scratch, not on this
     // per-PID stack (the pre-scratch `NR_SPAWN` chain was the kernel's
     // deepest stack user). Fail-closed: a refused load leaves the scratch
@@ -311,7 +282,6 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
     if super::load::load(raw).is_err() {
         return EINVAL; // malformed ELF or scratch invariant violation
     }
-    let parent = current_pid();
     let outcome = super::load::with_loaded(|proc| {
         if write_argv(&proc.space, argv, parent).is_err() {
             return Spawned::Fault;
@@ -351,6 +321,42 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
             EINVAL
         }
     }
+}
+
+fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
+    if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
+        return EINVAL;
+    }
+    let slot = match free_slot() {
+        Some(i) => i,
+        None => return EPERM, // child table full — never overwrite a live child
+    };
+    let path = match userptr::validated_slice(path_ptr, path_len as usize) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    if let Err(e) = vfs::validate_path(path) {
+        return e;
+    }
+    // Only registered executable module names are spawnable (UAL-9
+    // multi-ELF init substrate: hello + init). An unknown path is a lookup
+    // failure, not a silent fallback to whatever module was staged.
+    let raw = if path == GIT_IMAGE {
+        super::module::hello_bytes()
+    } else if path == INIT_IMAGE {
+        super::module::init_bytes()
+    } else {
+        return EINVAL;
+    };
+    let raw = match raw {
+        Some(bytes) => bytes,
+        None => return EINVAL, // this boot carries no such executable module
+    };
+    let argv = match userptr::validated_slice(argv_ptr, argv_len as usize) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    spawn_from_raw(raw, argv, slot, current_pid())
 }
 
 /// Publish the spawned child's record and hand it the caller's pipe ends
@@ -517,41 +523,7 @@ fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) ->
             Ok(b) => b,
             Err(e) => return e,
         };
-        if super::load::load(raw).is_err() {
-            return EINVAL;
-        }
-        let parent = current_pid();
-        let outcome = super::load::with_loaded(|proc| {
-            if write_argv(&proc.space, argv, parent).is_err() {
-                return Spawned::Fault;
-            }
-            let cr3 = proc.space.root.start_phys();
-            let entry = proc.entry;
-            let stack = proc.user_stack_top;
-            match sched::spawn_with_stack(entry, cr3, stack) {
-                Some(pid) => Spawned::Pid(pid),
-                None => Spawned::NoPcb,
-            }
-        });
-        return match outcome {
-            Some(Spawned::Pid(pid)) => {
-                super::load::release_loaded();
-                commit_child(slot, pid, parent);
-                pid as i64
-            }
-            Some(Spawned::Fault) => {
-                super::load::destroy_loaded();
-                EFAULT
-            }
-            Some(Spawned::NoPcb) => {
-                super::load::destroy_loaded();
-                EPERM
-            }
-            None => {
-                super::load::destroy_loaded();
-                EINVAL
-            }
-        };
+        return spawn_from_raw(raw, argv, slot, current_pid());
     }
 
     // Look up the file in the virtual filesystem
