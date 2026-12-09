@@ -323,7 +323,7 @@ const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 // so the final capture shows chat, not the original fixed G3 scene.
 //
 // Visualization contract (packet: UI REDESIGN 2026, dark-gray browser-style):
-// - Header band: theme::CHIP_ACTIVE (0x2266AA blue accent for active tab)
+// - Header band: theme::PANEL (#1e1e1e chrome)
 // - Content body: theme::SURFACE_SUNKEN (#111 near-black)
 // - Input field: sunken with ACCENT prompt marker
 // - Submit button: ACCENT blue
@@ -332,7 +332,8 @@ const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 //
 // Every probe below is a **solid** surface or a fully covered glyph pixel,
 // so it proves the render without pinning a font's antialiasing curve.
-const CHAT_HDR: u32 = 0x2266AA; // theme::CHIP_ACTIVE (blue accent)
+/// CHAT scene pixels: header band, toolbar, status, prompt, send.
+const CHAT_HDR: u32 = 0x1E1E1E; // theme::PANEL (near-black #1e1e1e)
 const CHAT_BG: u32 = 0x1E1E1E; // theme::PANEL (near-black #1e1e1e)
 const CHAT_FG: u32 = 0xF4F7FA; // theme::TEXT (light gray)
 const CHAT_FIELD: u32 = 0x111111; // theme::SURFACE_SUNKEN (#111)
@@ -346,7 +347,7 @@ pub const FOCUS_RING: u32 = 0x5DA8FF;
 
 /// G4 editor scene pixels: header band, a title glyph, the selection band on
 /// the cursor row, status bar and the typed/absent `-` ink.
-const EDITOR_HDR: u32 = CHAT_HDR; // blue accent for header
+const EDITOR_HDR: u32 = 0x1E1E1E; // theme::PANEL (near-black #1e1e1e)
 const EDITOR_FG: u32 = CHAT_FG; // light gray for text
 const EDITOR_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN (#111)
 const EDITOR_ROW: u32 = 0x262626; // theme::blend(PANEL, PANEL_RAISED, 70)
@@ -1221,7 +1222,7 @@ mod tests {
     #[test]
     fn window_probe_palette_matches_the_theme() {
         use mmpolicy::theme;
-        assert_eq!(CHAT_HDR, theme::CHIP_ACTIVE);
+        assert_eq!(CHAT_HDR, theme::PANEL);
         assert_eq!(CHAT_BG, theme::PANEL);
         assert_eq!(CHAT_FG, theme::TEXT);
         assert_eq!(CHAT_FIELD, theme::SURFACE_SUNKEN);
