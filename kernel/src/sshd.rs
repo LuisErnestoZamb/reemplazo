@@ -80,12 +80,15 @@ use x25519_dalek::{PublicKey, StaticSecret};
 mod accept;
 mod auth;
 mod channel;
+mod ring3;
 
 pub(crate) use accept::serve_once;
 pub(crate) use accept::serve_ready;
 use accept::{banner_reason, take_fail};
 use auth::{AuthOutcome, auth_request};
 use channel::channel_phase;
+pub(crate) use ring3::boot as ring3_boot;
+pub(crate) use ring3::dispatch_sshd3 as dispatch_ring3;
 
 /// Guest-side listener port (the two-VM harness forwards the
 /// container's loopback :2222 to it — see `cargo xtask smoke-ssh`).

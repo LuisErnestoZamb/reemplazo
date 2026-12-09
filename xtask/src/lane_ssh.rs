@@ -65,6 +65,7 @@ pub(crate) fn smoke_ssh(root: &Path) -> bool {
     let iso_dir = root.join("target/iso-root");
     let server_disk = iso_dir.join("sshd-server.img");
     let client_disk = iso_dir.join("sshd-client.img");
+    let sshd3_disk = iso_dir.join("sshd3.img");
 
     let mut client_seed = [0u8; 32];
     let mut server_seed = [0u8; 32];
@@ -82,11 +83,12 @@ pub(crate) fn smoke_ssh(root: &Path) -> bool {
     let written = write_ssh_smoke_volumes(
         &server_disk,
         &client_disk,
+        &sshd3_disk,
         &server_seed,
         &client_seed,
         &authorized,
     );
-    // The seeds only ever needed to exist in those two images.
+    // The seeds only ever needed to exist in those three images.
     client_seed.fill(0);
     server_seed.fill(0);
     if let Err(e) = written {
@@ -94,7 +96,15 @@ pub(crate) fn smoke_ssh(root: &Path) -> bool {
         return false;
     }
 
-    run_two_vm_ssh(root, &iso_dir, &server_disk, &client_disk)
+    // D-57 increment 2: the ring-3 service's own ISO (base tree + the `sshd3`
+    // module + the service ELF). Built before any VM starts, so a staging
+    // failure is a loud harness error rather than a missing marker.
+    if build_sshd3_iso(root).is_none() {
+        eprintln!("xtask: smoke-ssh: cannot build the ring-3 sshd ISO");
+        return false;
+    }
+
+    run_two_vm_ssh(root, &iso_dir, &server_disk, &client_disk, &sshd3_disk)
 }
 
 /// Build the SSH lane's two ordinary FAT16 key volumes. Keeping both actual
@@ -104,6 +114,7 @@ pub(crate) fn smoke_ssh(root: &Path) -> bool {
 pub(crate) fn write_ssh_smoke_volumes(
     server_disk: &Path,
     client_disk: &Path,
+    sshd3_disk: &Path,
     server_seed: &[u8; 32],
     client_seed: &[u8; 32],
     authorized: &[u8],
@@ -127,6 +138,173 @@ pub(crate) fn write_ssh_smoke_volumes(
             false,
         )
     })
+    // D-57 increment 2: the ring-3 VM's own copy of the same key set. Its own
+    // image (not the server's) keeps the two VMs from sharing a mutable
+    // volume; the same host key and authorized key mean the same OpenSSH
+    // client can talk to either service.
+    .and_then(|()| {
+        write_fat16_image(
+            sshd3_disk,
+            &[
+                ("README.TXT", README_CONTENT),
+                ("HOST.BIN", &server_seed[..]),
+                ("AUTH.KEY", authorized),
+            ],
+            false,
+        )
+    })
+}
+
+/// D-57 increment 2: the dedicated ring-3 `sshd3` ISO. The base lane image is
+/// the ordinary `iso()` build (same kernel, same grubpayload), so this only
+/// copies that tree, adds the service ELF as the multiboot2 module `sshd3`,
+/// patches the **default** menuentry, and re-runs `grub-mkrescue`.
+///
+/// The patch is a pure string transform so the host suite can prove it targets
+/// the first `boot` line (the default entry) and never the netinstall one.
+pub(crate) fn sshd3_grub_config(base: &str) -> Option<String> {
+    let patched = base.replacen(
+        "    boot\n",
+        "    module2 /boot/sshd3.elf sshd3\n    boot\n",
+        1,
+    );
+    let default_entry = patched.split("menuentry").nth(1)?;
+    // The module must land in the default entry, before that entry's `boot`.
+    let module_at = default_entry.find("module2 /boot/sshd3.elf sshd3")?;
+    let boot_at = default_entry.find("    boot\n")?;
+    if module_at > boot_at {
+        return None;
+    }
+    Some(patched)
+}
+
+/// Recursive tree copy for the second ISO root (std only; the staged tree is
+/// a few MB of kernel/GRUB artifacts).
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Build the ring-3 service ISO beside the lane's ordinary one. Returns the ISO
+/// **inside** `target/iso-root` (the container's `/iso` bind mount).
+pub(crate) fn build_sshd3_iso(root: &Path) -> Option<PathBuf> {
+    let elf = crate::build::build_user_sshd(root)?;
+    let base = root.join("target/iso-root");
+    let tree = root.join("target/iso-root-sshd3");
+    let _ = std::fs::remove_dir_all(&tree);
+    copy_tree(&base, &tree)
+        .map_err(|e| eprintln!("xtask sshd3: cannot copy the ISO tree: {e}"))
+        .ok()?;
+    // The copied tree carries the lane's own image; it must not be packed into
+    // the service image (it is tens of MB and would mask a missing config).
+    let _ = std::fs::remove_file(tree.join("os.iso"));
+    let dest_elf = tree.join("boot/sshd3.elf");
+    std::fs::copy(&elf, &dest_elf)
+        .map_err(|e| eprintln!("xtask sshd3: cannot stage {}: {e}", elf.display()))
+        .ok()?;
+    let cfg_path = tree.join("boot/grub/grub.cfg");
+    let cfg = std::fs::read_to_string(&cfg_path)
+        .map_err(|e| eprintln!("xtask sshd3: cannot read {}: {e}", cfg_path.display()))
+        .ok()?;
+    let Some(patched) = sshd3_grub_config(&cfg) else {
+        eprintln!("xtask sshd3: the base grub.cfg has no default boot insertion point");
+        return None;
+    };
+    std::fs::write(&cfg_path, patched)
+        .map_err(|e| eprintln!("xtask sshd3: cannot write {}: {e}", cfg_path.display()))
+        .ok()?;
+    if !crate::sh(
+        root,
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "-v",
+            &format!("{}:/work", tree.display()),
+            TOOLS_IMAGE,
+            "grub-mkrescue",
+            "-o",
+            "/work/os3.iso",
+            "/work",
+        ],
+    ) {
+        return None;
+    }
+    let built = tree.join("os3.iso");
+    let dest = base.join("sshd3.iso");
+    std::fs::copy(&built, &dest)
+        .map_err(|e| eprintln!("xtask sshd3: cannot publish {}: {e}", dest.display()))
+        .ok()?;
+    println!(
+        "xtask sshd3: {} → {} ({} B)",
+        elf.display(),
+        dest.display(),
+        dest.metadata().map(|m| m.len()).unwrap_or(0)
+    );
+    Some(dest)
+}
+
+/// Connect to the ring-3 service through the container loopback, read its
+/// banner and require [`SSHD3_BANNER`]. The connect is what mints
+/// `SSHD_RING3_ACCEPT_OK`; the banner proves the accepted socket reached the
+/// CPL3 SSH engine rather than a bare listener. Retries until the VM's serial
+/// shows `SSHD_RING3_LISTEN_OK` (bounded by [`SSHD3_TIMEOUT`]).
+pub(crate) fn run_ring3_probe(container: &str, serial: &Path) -> bool {
+    if !wait_for_file_markers(
+        serial,
+        &["SSHD_RING3_LISTEN_OK"],
+        Instant::now() + SSHD3_TIMEOUT,
+    ) {
+        eprintln!(
+            "smoke-ssh: FAIL — the ring-3 service never printed SSHD_RING3_LISTEN_OK \
+             within {SSHD3_TIMEOUT:?}"
+        );
+        return false;
+    }
+    // 23 bytes = the whole banner; `dd` returns as soon as it has them.
+    let script = format!(
+        "timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{SSHD3_HOST_PORT}; \
+         dd bs={} count=1 <&3 2>/dev/null'",
+        SSHD3_BANNER.len()
+    );
+    let out = Command::new("docker")
+        .args(["exec", container, "sh", "-c", &script])
+        .output();
+    match out {
+        Ok(output) => {
+            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                eprintln!("smoke-ssh|ring3| {line}");
+            }
+            if output.stdout.as_slice() == SSHD3_BANNER {
+                println!(
+                    "smoke-ssh: ring-3 PASS — CPL3 listener on :{SSHD3_HOST_PORT} answered \
+                     with its SSH banner"
+                );
+                true
+            } else {
+                eprintln!(
+                    "smoke-ssh: FAIL — the ring-3 listener's banner was {:?}, expected {:?}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(SSHD3_BANNER)
+                );
+                false
+            }
+        }
+        Err(e) => {
+            eprintln!("smoke-ssh: FAIL — cannot run the ring-3 probe: {e}");
+            false
+        }
+    }
 }
 
 /// The client VM's chain: its normal boot still resolves/fetches GitHub
@@ -145,6 +323,23 @@ pub(crate) const SSH_SERVER_MARKERS: [&str; 4] = [
     "SSHD_SESSION_OK",
     "SSHD_INTEROP_OK",
 ];
+
+/// D-57 increment 2 — the **ring-3** service's markers, asserted from the
+/// third VM's serial file. `SSHD_RING3_LISTEN_OK` is printed by `user/sshd`
+/// itself after `sock_open`+`sock_bind`+`sock_listen` returned 0 at CPL3;
+/// `SSHD_RING3_ACCEPT_OK` after `sock_accept` completed a TCP handshake. Both
+/// come from the spawned process, never from ring 0.
+pub(crate) const SSHD3_SERIAL_MARKERS: [&str; 2] = ["SSHD_RING3_LISTEN_OK", "SSHD_RING3_ACCEPT_OK"];
+
+/// The ring-3 service's guest port (its `LISTEN_PORT`) published on a
+/// **different** container port than the ring-0 sshd's `:2222` — the two
+/// proofs run in separate VMs and can never be confused.
+pub(crate) const SSHD3_HOST_PORT: u16 = 2223;
+
+/// The ring-3 sshd's banner, sent before its KEXINIT. The probe reads exactly
+/// these bytes back from the CPL3 service, so a bare TCP accept cannot pass as
+/// an SSH listener.
+pub(crate) const SSHD3_BANNER: &[u8] = b"SSH-2.0-reemplazo_0.1\r\n";
 
 /// Output that proves an SSH-lane VM ran installer or push work. The lane's
 /// volumes are ordinary key volumes, so none of these strings is legitimate in
@@ -184,6 +379,10 @@ pub(crate) const SSH_SMOKE_TIMEOUT: Duration = Duration::from_secs(90);
 /// chain finished, and retries `ssh` while the server is still closing
 /// session 1 / opening its second accept window.
 pub(crate) const SSH_INTEROP_TIMEOUT: Duration = Duration::from_secs(60);
+/// D-57 increment 2: budget for the ring-3 VM to boot, spawn the service and
+/// print `SSHD_RING3_LISTEN_OK` (its boot branch precedes the internet chain,
+/// so this is seconds; the budget covers a cold tools image).
+pub(crate) const SSHD3_TIMEOUT: Duration = Duration::from_secs(60);
 /// The per-run interop key file: host path `<iso>/interop_key`,
 /// container path [`INTEROP_KEY_CONTAINER`] — one `ssh-keygen` keypair
 /// shared by `/CLIENT.BIN`, `/AUTH.KEY` and this file.
@@ -604,14 +803,16 @@ pub(crate) fn run_reboot_probe(container: &str, server_log: &Path) -> bool {
     }
 }
 
-/// Build and run the two QEMUs in one container; assert the client's
-/// markers on stdout and the server's on its serial file. Every exit
-/// path kills the container (the orphan discipline).
+/// Build and run the QEMUs in one container; assert the client's markers on
+/// stdout, the ring-0 server's on its serial file, and — D-57 increment 2 —
+/// the **ring-3** service's on the third VM's serial file. Every exit path
+/// kills the container (the orphan discipline).
 pub(crate) fn run_two_vm_ssh(
     root: &Path,
     iso_dir: &Path,
     server_disk: &Path,
     client_disk: &Path,
+    sshd3_disk: &Path,
 ) -> bool {
     if host_qemu() {
         // Two VMs need a shared `hostfwd` on :2222; the documented
@@ -637,12 +838,18 @@ pub(crate) fn run_two_vm_ssh(
 
     let server_log = iso_dir.join("sshd-server-serial.log");
     let _ = std::fs::remove_file(&server_log);
+    let sshd3_log = iso_dir.join("sshd3-serial.log");
+    let _ = std::fs::remove_file(&sshd3_log);
 
     let server_name = match server_disk.file_name().and_then(|n| n.to_str()) {
         Some(name) => name,
         None => return false,
     };
     let client_name = match client_disk.file_name().and_then(|n| n.to_str()) {
+        Some(name) => name,
+        None => return false,
+    };
+    let sshd3_name = match sshd3_disk.file_name().and_then(|n| n.to_str()) {
         Some(name) => name,
         None => return false,
     };
@@ -669,11 +876,26 @@ pub(crate) fn run_two_vm_ssh(
     client_args.push("-drive".into());
     client_args.push(format!("file=/iso/{client_name},if=ide,format=raw"));
 
+    // VM3 (D-57 increment 2): the **ring-3** sshd boot — the `sshd3` ISO with
+    // the service ELF and the same key volume. Its guest :2222 is published on
+    // container :2223, so the ring-0 proof on :2222 is never touched and the
+    // two listeners can never be mistaken for each other.
+    let mut sshd3_args = qemu_std_args_fw(
+        "/iso/sshd3.iso",
+        &format!("tcp:0.0.0.0:{},server,nowait", monitor_port_n(root, 2)),
+        "file:/iso/sshd3-serial.log",
+        &[("0.0.0.0", SSHD3_HOST_PORT, 2222)],
+    );
+    sshd3_args.push("-drive".into());
+    sshd3_args.push(format!("file=/iso/{sshd3_name},if=ide,format=raw"));
+
     let server_cmd = format!("qemu-system-x86_64 {}", join_shell_args(&server_args));
+    let sshd3_cmd = format!("qemu-system-x86_64 {}", join_shell_args(&sshd3_args));
     let script = format!(
-        "{} {} >/dev/null 2>&1 & exec qemu-system-x86_64 \"$@\"",
+        "{} {} >/dev/null 2>&1 & {} >/dev/null 2>&1 & exec qemu-system-x86_64 \"$@\"",
         mock_loop_prefix(),
-        server_cmd
+        server_cmd,
+        sshd3_cmd
     );
 
     let mut docker_args: Vec<String> = vec![
@@ -723,6 +945,12 @@ pub(crate) fn run_two_vm_ssh(
         Ok(ok) => (ok, None),
         Err(line) => (false, Some(line)),
     };
+
+    // D-57 increment 2: the ring-3 service. Its boot precedes the internet
+    // chain, so by the time VM2's chain is done it has long been listening.
+    // The probe connects through the container loopback (:2223 → guest :2222),
+    // which mints `SSHD_RING3_ACCEPT_OK`, and reads the banner back.
+    let ring3_ok = run_ring3_probe(&container, &sshd3_log);
 
     // OpenSSH interop phase — while the container (and VM1's sshd,
     // now opening its second accept window) is still alive. The real
@@ -788,13 +1016,30 @@ pub(crate) fn run_two_vm_ssh(
         &SSH_SERVER_MARKERS,
         Instant::now() + Duration::from_secs(5),
     );
+    // D-57 increment 2: the ring-3 VM's serial, asserted on its own file. The
+    // probe already waited for LISTEN_OK; ACCEPT_OK is printed by the service
+    // right after the handshake, so give it the same brief tail window.
+    let sshd3_ok = wait_for_file_markers(
+        &sshd3_log,
+        &SSHD3_SERIAL_MARKERS,
+        Instant::now() + Duration::from_secs(5),
+    );
     let client_serial = collected.join("\n");
     let server_serial = std::fs::read_to_string(&server_log).unwrap_or_default();
+    let sshd3_serial = std::fs::read_to_string(&sshd3_log).unwrap_or_default();
     let client_forbidden = forbidden_ssh_serial_marker(&client_serial);
     let server_forbidden = forbidden_ssh_serial_marker(&server_serial);
-    let serials_ok = client_forbidden.is_none() && server_forbidden.is_none();
-    let positive_ok =
-        client_ok && interop_ok && screenshot_ok && reboot_ok && server_ok && serials_ok;
+    let sshd3_forbidden = forbidden_ssh_serial_marker(&sshd3_serial);
+    let serials_ok =
+        client_forbidden.is_none() && server_forbidden.is_none() && sshd3_forbidden.is_none();
+    let positive_ok = client_ok
+        && interop_ok
+        && screenshot_ok
+        && reboot_ok
+        && server_ok
+        && ring3_ok
+        && sshd3_ok
+        && serials_ok;
 
     // A successful run must leave its server stream available for independent
     // review. Do not call the lane green if that evidence cannot be retained.
@@ -812,9 +1057,11 @@ pub(crate) fn run_two_vm_ssh(
     if let Some(retained) = retained_server_log {
         println!(
             "smoke-ssh: PASS — client {}; server {}; interop OpenSSH echoed {INTEROP_TOKEN}; \
-             screenshot PPM over :{SHOT_PORT}; remote reboot reset the VM",
+             screenshot PPM over :{SHOT_PORT}; remote reboot reset the VM; ring-3 service {} \
+             on :{SSHD3_HOST_PORT}",
             SSH_CLIENT_MARKERS.join(" + "),
-            SSH_SERVER_MARKERS.join(" + ")
+            SSH_SERVER_MARKERS.join(" + "),
+            SSHD3_SERIAL_MARKERS.join(" + ")
         );
         println!(
             "smoke-ssh: server serial retained at {}",
@@ -850,6 +1097,12 @@ pub(crate) fn run_two_vm_ssh(
             SSH_SERVER_MARKERS.join(" + ")
         );
     }
+    if !ring3_ok || !sshd3_ok {
+        eprintln!(
+            "smoke-ssh: FAIL — the ring-3 sshd did not print {} (serial dump below)",
+            SSHD3_SERIAL_MARKERS.join(" + ")
+        );
+    }
     if let Some(marker) = client_forbidden {
         eprintln!(
             "smoke-ssh: FAIL — client serial contains forbidden installer/push output {marker:?}"
@@ -860,11 +1113,19 @@ pub(crate) fn run_two_vm_ssh(
             "smoke-ssh: FAIL — server serial contains forbidden installer/push output {marker:?}"
         );
     }
+    if let Some(marker) = sshd3_forbidden {
+        eprintln!(
+            "smoke-ssh: FAIL — ring-3 serial contains forbidden installer/push output {marker:?}"
+        );
+    }
     for line in &collected {
         eprintln!("smoke-ssh| {line}");
     }
     for line in server_serial.lines() {
         eprintln!("smoke-ssh|srv| {line}");
+    }
+    for line in sshd3_serial.lines() {
+        eprintln!("smoke-ssh|ring3| {line}");
     }
     false
 }
@@ -1138,16 +1399,18 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temporary SSH volume directory");
         let server = dir.join("server.img");
         let client = dir.join("client.img");
+        let sshd3 = dir.join("sshd3.img");
         write_ssh_smoke_volumes(
             &server,
             &client,
+            &sshd3,
             &[0x11; 32],
             &[0x22; 32],
             b"ssh-ed25519 AAAA reemplazo-test\n",
         )
         .expect("the SSH lane's actual volume builder succeeds");
 
-        for (label, path) in [("server", &server), ("client", &client)] {
+        for (label, path) in [("server", &server), ("client", &client), ("ring3", &sshd3)] {
             let mut boot = [0u8; 512];
             std::fs::File::open(path)
                 .and_then(|mut file| file.read_exact(&mut boot))
@@ -1231,6 +1494,8 @@ mod tests {
             "SSHD_KEXINIT_OK",
             "SSHD_SESSION_OK",
             "SSHD_INTEROP_OK",
+            "SSHD_RING3_LISTEN_OK",
+            "SSHD_RING3_ACCEPT_OK",
             "SSHD_OK",
             "SSHD_EXEC_OK",
             "INTEROP_OK",
@@ -1280,5 +1545,47 @@ mod tests {
             ]
         );
         assert_eq!(SHOT_PORT, 2226);
+    }
+
+    /// D-57 increment 2: the ring-3 module must be injected into the
+    /// **default** GRUB entry, before its `boot`, and never into the
+    /// netinstall entry. A module appended after `boot` is silently ignored by
+    /// GRUB (the packet-46 tabshell lesson), and one landing in the second
+    /// entry would only be loaded by a menu choice the lane never makes.
+    #[test]
+    fn sshd3_module_lands_in_the_default_menuentry_only() {
+        const BASE: &str = "menuentry \"reemplazo\" {\n    multiboot2 /boot/kernel.elf\n    module2 /boot/kernel.elf payload\n    boot\n}\n\nmenuentry \"reemplazo (netinstall)\" {\n    multiboot2 /boot/kernel.elf\n    module2 /boot/install.flag install\n    boot\n}\n";
+        let patched = sshd3_grub_config(BASE).expect("the default entry has an insertion point");
+        let entries: Vec<&str> = patched.split("menuentry").collect();
+        assert!(
+            entries[1].contains("module2 /boot/sshd3.elf sshd3"),
+            "the module must land in the default entry: {patched}"
+        );
+        assert!(
+            !entries[2].contains("sshd3"),
+            "the netinstall entry must stay unchanged: {patched}"
+        );
+        assert_eq!(
+            patched.matches("module2 /boot/sshd3.elf sshd3").count(),
+            1,
+            "exactly one module line, never duplicated"
+        );
+        assert!(
+            sshd3_grub_config("menuentry \"x\" {\n    multiboot2 /boot/kernel.elf\n}\n").is_none(),
+            "a config with no boot line must be refused, not patched blindly"
+        );
+    }
+
+    /// The ring-3 marker list is exactly the two lines the CPL3 service mints;
+    /// a ring-0 marker sneaking in would let the lane pass without a spawn.
+    #[test]
+    fn ring3_markers_are_the_service_own_lines() {
+        assert_eq!(
+            SSHD3_SERIAL_MARKERS,
+            ["SSHD_RING3_LISTEN_OK", "SSHD_RING3_ACCEPT_OK"]
+        );
+        assert_eq!(SSHD3_BANNER, b"SSH-2.0-reemplazo_0.1\r\n");
+        assert_eq!(SSHD3_BANNER.len(), 23);
+        assert_eq!(SSHD3_HOST_PORT, 2223);
     }
 }

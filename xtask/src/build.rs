@@ -573,6 +573,30 @@ fn build_user_net(root: &Path) -> Option<PathBuf> {
     build_ring3(root, "net", "user-net", &uroot.join("user/net/target"))
 }
 
+/// D-57 increment 2: cross-compile the **ring-3 sshd** in its own workspace.
+/// The dedicated `sshd3` lane boots this ELF as the multiboot2 module `sshd3`
+/// (the kernel matches the module command line, not the file name) and never
+/// resumes the ring-0 chain, so this is the only caller of the helper.
+///
+/// The loader (`kernel/src/userland/elf.rs`) is the fail-closed validator:
+/// multi-`PT_LOAD`, `.bss`-carrying images are accepted, `W|X` is refused.
+/// This helper only bounds the size against the module cap so a runaway link
+/// fails in `xtask` instead of inside the boot.
+pub(crate) fn build_user_sshd(root: &Path) -> Option<PathBuf> {
+    let uroot = userland_src(root)?;
+    let elf = build_ring3(root, "sshd", "user-sshd", &uroot.join("user/sshd/target"))?;
+    let len = std::fs::metadata(&elf).ok()?.len();
+    if len > HELLO_MODULE_CAP as u64 {
+        eprintln!(
+            "xtask sshd3: {} is {len} B, above the {HELLO_MODULE_CAP} B module cap",
+            elf.display()
+        );
+        return None;
+    }
+    println!("xtask sshd3: built {} ({len} B)", elf.display());
+    Some(elf)
+}
+
 /// Build the committed four-tab desktop in its own workspace. Its target dir
 /// is deliberately crate-local (the demo staging rule), and its ELF is
 /// validated before it can become a boot module.

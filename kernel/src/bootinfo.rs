@@ -197,6 +197,9 @@ pub(crate) enum ModuleKind {
     /// The init ELF (UAL-9 multi-ELF init): when present it is booted first
     /// and may spawn other captured ELF modules by name.
     Init,
+    /// The ring-3 sshd ELF (D-57 increment 2): when present the kernel hands
+    /// the network stack to it and never returns to the boot chain.
+    SshdRing3,
     /// Hardware bring-up sshd configuration.
     Sshd,
     /// Opt-in boot-mode flags (their bytes are unused).
@@ -222,6 +225,7 @@ impl ModuleKind {
             "payload" => Self::KernelPayload,
             "hello" => Self::Hello,
             "init" => Self::Init,
+            "sshd3" => Self::SshdRing3,
             "sshd" => Self::Sshd,
             "demo" => Self::Demo,
             "desktop" => Self::Desktop,

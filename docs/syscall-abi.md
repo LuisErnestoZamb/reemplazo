@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–76)
+# Userland syscall ABI (live, numbers 0–77)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 71 ratified numbers spanning `0..=76`, all with handlers.
+whole live surface is the 72 ratified numbers spanning `0..=77`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -175,6 +175,7 @@ lists the errno values the handler can actually return.
 | 74 | `clip_set` | `buf: *const u8, len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT` |
 | 75 | `clip_get` | `buf: *mut u8, len: u64` | bytes copied (`0` when the selection is empty) | `-1` `EINVAL`, `-2` `EFAULT` |
 | 76 | `clip_clear` | `()` | `0` | — |
+| 77 | `sshd_keys` | `out: *mut u8, len: u64` | `64` (the whole `host_seed ‖ authorized key` block) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -446,21 +447,18 @@ the table above records.
 - **67–73 socket syscalls** (`sock_bind`, `sock_listen`, `sock_accept`,
   `sock_send2`, `sock_recv2`, `sock_close2`, `sock_open`) implement the
   server-mode TCP interface. They are dispatched when `socket::register(stack)`
-  is called, which
-  occurs in desktop mode (ring-3 desktop app), in tabshell+sshd combined mode,
-  and — for D-57's ring-3 sshd — in the boot path once the sshd service is
-  spawned. Until `sock_open` (73) landed, a ring-3 service had no way to name a
-  server socket: the per-PID slot was empty and only `bind` could fill it, so
-  `bind` could never validate its own handle. `sock_open` allocates the
-  process's one listener (the stack's server socket) and returns the opaque
-  handle; `bind` then installs the port. **In the normal boot path, socket
-  syscalls are NOT registered** — today the sshd in
-  combined mode owns the `listen_handle` and the netstack socket is bound to port
-  2222 (ssh) by the kernel's `sshd::listen`. Ring-3 processes **can** call `sock_bind`,
-  but the shared `listen_handle` is already bound by sshd; the bind call will
-  succeed in registering the handle in the process's table, but attempting to
-  `listen()` on an already-bound port fails silently (bind returns 0, but the
-  socket state is not usable for accepting new connections).
+  is called, which occurs in desktop mode (ring-3 desktop app), in the tabshell
+  combined mode, and — for D-57's ring-3 sshd — in the dedicated `sshd3` boot
+  that hands the stack to the service and never resumes the ring-0 chain. Until
+  `sock_open` (73) landed, a ring-3 service had no way to name a server socket:
+  the per-PID slot was empty and only `bind` could fill it, so `bind` could
+  never validate its own handle. `sock_open` allocates the process's one
+  listener (the stack's server socket) and returns the opaque handle; `bind`
+  then installs the port. **On the ordinary boot path socket syscalls are NOT
+  registered**, and the ring-0 sshd's `sshd::listen` owns `listen_handle` on
+  port 2222; a ring-3 listener and the ring-0 sshd therefore never coexist on
+  one boot — that is why the migration runs as a separate boot (`sshd3`)
+  instead of side-by-side inside the same stack.
 
   **`sock_open`** (73) allocates the process's single server-mode slot and
   returns its handle; it refuses (`EPERM`) when the netstack was not registered
@@ -478,15 +476,28 @@ the table above records.
   `listen_handle` to the specified port. Per ABI, `port` is passed as a **value**
   (`u64`), not a pointer. The handle must be valid for the current PID with
   matching generation. The IP pointer validates to exactly 4 bytes for IPv4
-  (currently **ignored** — the local IP is always used). The call always
-  returns 0 on successful validation; the actual bind may fail silently if the
-  port is already in use (e.g., by sshd's early listener).
+  (currently **ignored** — the local IP is always used). A refused
+  `sock.listen` is reported as `EINVAL`; a missing netstack is `EPERM`. The
+  earlier revision returned 0 regardless and left a half-armed listener that
+  looked healthy, which the ring-3 sshd cannot tolerate.
 
   **`sock_accept`** (69) uses the smoltcp 0.14 semantics where the listening socket
   transitions to `Established` state when a connection is fully accepted. There
   is no separate accept handle — the same handle is used for both listening and
   data transfer. The syscall polls once and returns EAGAIN if state is not
   `Established`. On success, the handle now works for `sock_send2`/`sock_recv2`.
+
+- **77 `sshd_keys`** (`kernel/src/sshd/ring3.rs`) is the key-material primitive
+  the ring-3 sshd needs and no earlier syscall provided. The FAT16 key volume is
+  a ring-0 service, so a CPL3 process could never read `/HOST.BIN` itself. The
+  boot's staged `ServerConfig` — `host_seed ‖ authorized ed25519 public key`,
+  64 bytes — is copied into the caller's buffer **once**, and only for the PID
+  the `sshd3` boot spawned (`SERVICE_PID`); the kernel copy is zeroed by the
+  transfer. Every other caller, every boot that staged no keys, and every
+  second call get `EPERM`; a `len` other than exactly 64 is `EINVAL`. The
+  buffer must be user-writable (`validate_write`), else `EFAULT`. A service that
+  cannot stage keys listens but refuses every session — it never serves with a
+  predictable zero host key.
 
 ## 5. Errno values
 

@@ -9,9 +9,9 @@
 //! One 4 MiB `.bss` buffer holds every captured ELF module packed
 //! sequentially (total cap = `ELF_MODULE_CAP`, no heap, no per-module
 //! duplication) plus a fixed metadata table. This is the minimal "multi-ELF"
-//! substrate: it captures more than one named ELF module (currently `hello`
-//! and `init`) so the boot path / spawn can select by kind, while keeping
-//! the existing single-`hello` behaviour byte-identical.
+//! substrate: it captures more than one named ELF module (currently `init`,
+//! `hello` and the D-57 ring-3 `sshd3`) so the boot path / spawn can select by
+//! kind, while keeping the existing single-`hello` behaviour byte-identical.
 
 use crate::bootinfo::{BootInfo, ModuleKind};
 use core::cell::UnsafeCell;
@@ -66,7 +66,11 @@ static SLOT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// ELF module kinds the kernel knows how to boot/spawn by name. Order is the
 /// capture order when both are present; lookup is by kind, not by position.
-const ELF_KINDS: [ModuleKind; 2] = [ModuleKind::Init, ModuleKind::Hello];
+///
+/// `SshdRing3` is the D-57 increment-2 ring-3 sshd: a dedicated boot hands it
+/// the network stack and never returns to the boot chain, so a lane can prove
+/// the CPL3 service without touching the ring-0 sshd's `:2222` proof.
+const ELF_KINDS: [ModuleKind; 3] = [ModuleKind::Init, ModuleKind::Hello, ModuleKind::SshdRing3];
 
 fn slot_for(kind: ModuleKind) -> Option<Slot> {
     let count = SLOT_COUNT.load(Ordering::Relaxed);
@@ -182,4 +186,11 @@ pub(crate) fn hello_bytes() -> Option<&'static [u8]> {
 /// The captured `init` module bytes, or `None` when this boot has no `init`.
 pub(crate) fn init_bytes() -> Option<&'static [u8]> {
     bytes(ModuleKind::Init)
+}
+
+/// The captured ring-3 sshd ELF (`sshd3`), or `None` when absent. Its
+/// presence IS the boot opt-in: `main.rs` hands the network stack to this
+/// service and never resumes the ring-0 chain.
+pub(crate) fn sshd3_bytes() -> Option<&'static [u8]> {
+    bytes(ModuleKind::SshdRing3)
 }

@@ -86,6 +86,14 @@ pub const NR_CLIP_GET: u64 = 75;
 /// `clip_clear() -> 0`: scrub and empty the system-wide selection.
 pub const NR_CLIP_CLEAR: u64 = 76;
 
+// --- Ring-3 sshd key staging (ABI 77, D-57 increment 2) -------------------
+/// `sshd_keys(out, len) -> 64`: one-shot copy of the boot's staged
+/// `host_seed ‖ authorized key` block into the spawned ring-3 service. The
+/// handler and its PID/one-shot policy live in `kernel/src/sshd/ring3.rs`;
+/// the number is declared here with the rest of the ABI so the
+/// kernel/userlib/docs agreement gate sees it.
+pub const NR_SSHD_KEYS: u64 = 77;
+
 // --- Errno values (negative returns, mirrored in `userlib`) --------------
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
@@ -251,6 +259,14 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
             })
             .or_else(|| {
                 crate::userland::socket::dispatch_socket(
+                    n,
+                    [
+                        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+                    ],
+                )
+            })
+            .or_else(|| {
+                crate::sshd::dispatch_ring3(
                     n,
                     [
                         frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,

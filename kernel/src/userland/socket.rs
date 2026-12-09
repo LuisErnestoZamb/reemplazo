@@ -234,9 +234,10 @@ pub fn sys_open() -> i64 {
 ///
 /// Returns 0 on success, or a negative errno:
 ///
-/// - `-1` EINVAL: bad handle, bad pointer, or invalid IP/port length
+/// - `-1` EINVAL: bad handle, bad pointer, invalid IP/port length, or the
+///   netstack refused the bind
 /// - `-2` EFAULT: user pointer not in valid VMA
-/// - `-13` EPERM: handle not owned by this PID
+/// - `-13` EPERM: handle not owned by this PID, or no netstack registered
 pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     // Validate handle - must be a valid socket handle for this PID
     let index = match decode_socket(handle, current_pid()) {
@@ -260,23 +261,29 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     }
     let port = port as u16;
 
-    // Get the socket handle and bind to the netstack
-    with_stack(|stack| {
+    // Get the socket handle and bind to the netstack. A refused `listen` is
+    // reported, not swallowed: the ring-3 sshd (D-57) treats a zero return as
+    // "the listener is up", so a half-armed listener must never look healthy.
+    let bound = with_stack(|stack| {
         let listen_handle: SocketHandle = stack.listen_handle;
         let sock = stack.sockets.get_mut::<tcp::Socket>(listen_handle);
         if sock.is_open() {
             sock.abort();
         }
         if sock.listen(port).is_err() {
-            // Bind failed (address in use, etc.)
-            return;
+            // Bind failed (address in use, no address assigned, …).
+            return false;
         }
         // Store the handle in the table entry and mark as used
         store_handle(index, listen_handle);
         mark_used(index);
+        true
     });
-
-    0
+    match bound {
+        Some(true) => 0,
+        Some(false) => EINVAL,
+        None => EPERM, // no registered netstack (the neutral boot)
+    }
 }
 
 /// `sock_listen(handle, backlog)` (68).
