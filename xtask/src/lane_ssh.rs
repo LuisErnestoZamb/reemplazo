@@ -947,11 +947,12 @@ pub(crate) fn run_two_vm_ssh(
         Err(line) => (false, Some(line)),
     };
 
-    // D-57 increment 2: the ring-3 service. Its boot precedes the internet
-    // chain, so by the time VM2's chain is done it has long been listening.
-    // The probe connects through the container loopback (:2223 → guest :2222),
-    // which mints `SSHD_RING3_ACCEPT_OK`, and reads the banner back.
-    let ring3_ok = run_ring3_probe(&container, &sshd3_log);
+    // D-57 increment 2: the ring-3 service. Deliberately judged **last** (see
+    // the call below): its VM boots a branch that precedes the internet chain,
+    // but a slow or broken ring-3 boot must never spend the ring-0 sshd's
+    // bounded accept windows, so the proven :2222 phases keep their exact
+    // timing and this probe runs after them. The connect mints
+    // `SSHD_RING3_ACCEPT_OK`; the banner is read back.
 
     // OpenSSH interop phase — while the container (and VM1's sshd,
     // now opening its second accept window) is still alive. The real
@@ -990,6 +991,13 @@ pub(crate) fn run_two_vm_ssh(
             Instant::now() + Duration::from_secs(5),
         );
     }
+
+    // D-57 increment 2: the ring-3 service is probed **last**, after every
+    // ring-0 :2222 phase. A slow or broken ring-3 boot therefore cannot spend
+    // the ring-0 sshd's bounded accept windows, so the proven chain keeps its
+    // exact timing. The connect through the container loopback (:2223 → guest
+    // :2222) mints `SSHD_RING3_ACCEPT_OK`; the banner is read back from CPL3.
+    let ring3_ok = run_ring3_probe(&container, &sshd3_log);
 
     let mut no_mock = None;
     stop_vm(&mut child, Some(&container), &mut no_mock);

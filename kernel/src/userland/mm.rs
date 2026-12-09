@@ -187,7 +187,12 @@ impl ProcessMm {
         // already validated program headers to recover every real PT_LOAD page
         // extent, then prove each named page exists in this process's own root.
         // A mismatch or malformed image creates no partial ProcessMm state.
-        let raw = crate::userland::module::hello_bytes().ok_or(EFAULT)?;
+        //
+        // The image is resolved by `boot_image_bytes()` — the same rule the
+        // boot path used to pick what it entered (`init` → `hello` → the D-57
+        // ring-3 `sshd3`). Hardcoding `hello` here silently left every other
+        // image without VMAs, so its first user-pointer syscall was `EFAULT`.
+        let raw = crate::userland::module::boot_image_bytes().ok_or(EFAULT)?;
         let image = crate::userland::elf::parse(raw).map_err(|_| EFAULT)?;
         let mut lowest = u64::MAX;
         let mut highest = 0u64;

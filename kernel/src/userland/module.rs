@@ -194,3 +194,16 @@ pub(crate) fn init_bytes() -> Option<&'static [u8]> {
 pub(crate) fn sshd3_bytes() -> Option<&'static [u8]> {
     bytes(ModuleKind::SshdRing3)
 }
+
+/// The ELF this boot enters as its user process, in the loader's own
+/// preference order: `init`, else `hello`, else the D-57 ring-3 `sshd3`.
+///
+/// The MM layer (`userland/mm.rs`) rebuilds a process's VMA list by
+/// re-parsing **this** image and cross-checking it against the PCB's loader
+/// bounds, so it must resolve the image exactly as the boot path does. It used
+/// to hardcode `hello_bytes()`, which made every boot that enters a different
+/// image fail pointer validation with `EFAULT` — the ring-3 sshd (this
+/// increment) and, latently, an `init` boot.
+pub(crate) fn boot_image_bytes() -> Option<&'static [u8]> {
+    init_bytes().or(hello_bytes()).or(sshd3_bytes())
+}
