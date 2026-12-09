@@ -893,10 +893,7 @@ fn anonymous_cap_still_applies_after_a_large_surface_is_inserted() {
     vmas.insert_surface(vmas.limit(), MAX_SURFACE_MAPPING_BYTES)
         .expect("large surface inserted");
     reserve(&mut vmas, MAX_PAGES_PER_MAPPING as u64);
-    reserve(
-        &mut vmas,
-        (MAX_LIVE_PAGES - MAX_PAGES_PER_MAPPING) as u64,
-    );
+    reserve(&mut vmas, (MAX_LIVE_PAGES - MAX_PAGES_PER_MAPPING) as u64);
     assert_eq!(vmas.live_pages(), MAX_LIVE_PAGES);
     assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_MAPPING);
     let before = vmas;
