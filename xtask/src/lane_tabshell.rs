@@ -1168,19 +1168,9 @@ fn drive(
         hmp.key("delete")
             .map_err(|error| format!("send Delete (post-crash reopen): {error}"))?;
         observer.wait(model::MARK_CLOSE, bounded(session, STEP_TIMEOUT))?;
-        observer.wait(model::MARK_FOCUS_HOME, bounded(session, STEP_TIMEOUT))?;
-        expect_scene(
-            &mut hmp,
-            &mut observer,
-            dump_host,
-            dump_monitor,
-            HOME_SCENE,
-            "home-after-post-crash-reopen",
-            bounded(session, STEP_TIMEOUT),
-        )?;
-        // Restore state: focus the surviving demo tab.
-        hmp.key("right")
-            .map_err(|error| format!("send Right (restore demo): {error}"))?;
+        // `Tabs::close` hands focus to the closed slot's neighbour, so the
+        // surviving demo tab becomes the focused content — not Home. (Home is
+        // the empty-list case; the final close below proves that one.)
         observer.wait(
             &format!("{} app", model::MARK_TAB_ACTIVE),
             bounded(session, STEP_TIMEOUT),
