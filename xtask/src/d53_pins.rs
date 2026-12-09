@@ -676,4 +676,54 @@ pub(crate) mod tests {
             "the no-NIC path must also paint (its reboot countdown goes to the panel)"
         );
     }
+    /// D-30 / db30b27 delta-review pin: the kernel IPC handle must encode the
+    /// PID generation (not slot-only) and both decode and owner checks must use
+    /// it. This covers the kernel side (encode in handle(), extract in decode(),
+    /// owner-generation comparisons in send/open_current/release_pid). The
+    /// userlib encode mirror is pinned separately by befb990 (xtask/src/abi.rs).
+    ///
+    /// Kills the mutation: revert kernel/src/userland/ipc.rs handle() to
+    /// `IPC_TAG | u64::from(slot_decoded)` (drop the generation shift) — the
+    /// host suite otherwise stays green because kernel cfg(test) never runs and
+    /// the abi pin covers only the userlib mirror.
+    #[test]
+    fn the_kernel_ipc_handle_carries_generation() {
+        let ipc = code("kernel/src/userland/ipc.rs");
+        let handle = block_after(&ipc, "pub fn handle(pid: u32) -> u64 {", "ipc.rs");
+        assert!(
+            handle.contains("u64::from(generation) << 32"),
+            "handle() must encode the generation in the high 32 bits (slot-only mutation survivor)"
+        );
+
+        let decode = block_after(
+            &ipc,
+            "fn decode(handle: u64) -> Option<(usize, u32)> {",
+            "ipc.rs",
+        );
+        assert!(
+            decode.contains("let generation = (handle >> 32) as u32;"),
+            "decode() must extract the generation from the high 32 bits"
+        );
+
+        let send = block_after(
+            &ipc,
+            "fn sys_send(target: u64, buf: u64, len: u64) -> i64 {",
+            "ipc.rs",
+        );
+        assert!(
+            send.contains("owner_generation.load(Ordering::Relaxed) != generation"),
+            "sys_send must reject a stale handle whose generation does not own the open inbox"
+        );
+        assert!(
+            send.contains("encode_pid(slot as u32, generation)")
+                && send.contains("process_is_live(pid)"),
+            "sys_send must only open a closed inbox for a live PID with this generation"
+        );
+
+        let release = block_after(&ipc, "pub fn release_pid(pid: u32) {", "ipc.rs");
+        assert!(
+            release.contains("owner == generation"),
+            "release_pid must only clear an inbox owned by the terminating generation"
+        );
+    }
 }
