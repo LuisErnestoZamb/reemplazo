@@ -1447,7 +1447,7 @@ mod tests {
         let get = block_after(&kernel, "fn sys_clip_get(", "clip.rs");
         let validate = index_of(get, "userptr::validate_write(buf, cap)", "sys_clip_get");
         let stage = index_of(get, "clipboard::get(stage())", "sys_clip_get");
-        let size_check = index_of(get, "if staged > cap", "sys_clip_get");
+        let size_check = index_of(get, "if copy_len != staged {", "sys_clip_get");
         let store = index_of(get, ".write(*byte)", "sys_clip_get");
         assert!(
             validate < stage && stage < size_check && size_check < store,
@@ -1460,6 +1460,70 @@ mod tests {
         assert!(
             !get.contains("copy_from_slice"),
             "sys_clip_get must not copy into user memory before the size check"
+        );
+    }
+
+    /// The cap boundary is the review's surviving mutation: `staged > cap`
+    /// replaced by `staged > cap + 1` passes the ordering pin above and writes
+    /// one byte past the validated window at `cap == staged - 1`.
+    ///
+    /// Pin the **exact-boundary** form instead: the copy length is the
+    /// `min` of the selection and the validated destination (so it can never
+    /// exceed `cap`), and every selection that does not fit is refused. The
+    /// loose comparison and any `cap + 1` widening are banned outright.
+    #[test]
+    fn clip_get_copy_bound_is_the_exact_minimum_of_selection_and_cap() {
+        use crate::f15_pins::tests::{block_after, code, index_of};
+
+        let kernel = code("kernel/src/userland/clip.rs");
+        let get = block_after(&kernel, "fn sys_clip_get(", "clip.rs");
+        // Checked first: a `cap + 1` widening must fail with *this* reason,
+        // not with a later "missing needle" from the exact-form assertions.
+        assert!(
+            !get.contains("cap + 1") && !get.contains("cap+1"),
+            "the cap may never be widened by one: that is the reviewed overflow"
+        );
+        assert!(
+            !get.contains("staged > cap"),
+            "the loose `staged > cap` comparison must stay replaced by the exact-minimum form"
+        );
+        let bound = index_of(get, "let copy_len = staged.min(cap);", "sys_clip_get");
+        let refuse = index_of(get, "if copy_len != staged {", "sys_clip_get");
+        let slice = index_of(get, "&stage()[..copy_len]", "sys_clip_get");
+        let store = index_of(get, ".write(*byte)", "sys_clip_get");
+        assert!(
+            bound < refuse && refuse < slice && slice < store,
+            "sys_clip_get must bound, refuse, then copy — in that order"
+        );
+        assert!(
+            get[refuse..slice].contains("return EINVAL"),
+            "a selection that does not fit must be refused before the copy"
+        );
+    }
+
+    /// The MM layer rebuilds a process's VMA list by re-parsing the image the
+    /// boot path entered. It hardcoded `hello_bytes()`, so the D-57 ring-3
+    /// sshd boot published **no** VMAs: every user-pointer syscall answered
+    /// `EFAULT`, and the service exited 5 without printing a byte. The image
+    /// must be resolved by the loader's own rule (`init` → `hello` → `sshd3`).
+    #[test]
+    fn mm_resolves_the_entered_image_not_a_hardcoded_module() {
+        use crate::f15_pins::tests::{block_after, code};
+
+        let module = code("kernel/src/userland/module.rs");
+        let boot = block_after(&module, "pub(crate) fn boot_image_bytes(", "module.rs");
+        assert!(
+            boot.contains("init_bytes().or(hello_bytes()).or(sshd3_bytes())"),
+            "boot_image_bytes must mirror the boot path's init → hello → sshd3 order"
+        );
+        let mm = code("kernel/src/userland/mm.rs");
+        assert!(
+            mm.contains("module::boot_image_bytes().ok_or(EFAULT)"),
+            "mm::initialize must re-parse the entered image"
+        );
+        assert!(
+            !mm.contains("module::hello_bytes()"),
+            "mm::initialize must not hardcode the hello module: every other image fails EFAULT"
         );
     }
 
@@ -1514,6 +1578,21 @@ mod tests {
             proof.contains("clip_get(&mut small) == sys::EINVAL")
                 && proof.contains("clip_set(&oversize) == sys::EINVAL"),
             "the ring-3 proof must exercise both fail-closed paths"
+        );
+        // The cap boundary: the exact-size destination must be accepted and
+        // the one-byte-short destination refused with the buffer untouched.
+        // Without these two cases the reviewed `cap + 1` mutation is invisible
+        // to the ring-3 proof (it only used 8 and 0 against a 26-byte payload).
+        assert!(
+            proof.contains("let mut exact = [SENTINEL; PAYLOAD.len()];")
+                && proof.contains("sys::clip_get(&mut exact)"),
+            "the ring-3 proof must accept a destination of exactly the selection length"
+        );
+        assert!(
+            proof.contains("let mut one_short = [SENTINEL; PAYLOAD.len() - 1];")
+                && proof.contains("sys::clip_get(&mut one_short) == sys::EINVAL")
+                && proof.contains("one_short == [SENTINEL; PAYLOAD.len() - 1]"),
+            "the ring-3 proof must refuse a one-byte-short destination untouched"
         );
         let uroot = crate::lane_common::userland_root(&repo_root())
             .expect("the sibling userland checkout must be present");

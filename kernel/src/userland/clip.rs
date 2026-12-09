@@ -17,7 +17,9 @@
 //!   so a refused call never truncates the selection and never partially
 //!   fills the caller's buffer.
 //! * `-2` EFAULT — the `(ptr, len)` pair is not a writable/readable user VMA
-//!   (`userptr`), or the length exceeds the 64 KiB per-call cap.
+//!   (`userptr`). The length cap is `EINVAL` ([`userptr::MAX_IO_LEN`] is the
+//!   64 KiB per-call limit, and exceeding it is a malformed request, not a
+//!   faulting address); the pointer itself is the only `EFAULT` source here.
 //!
 //! The `ClipError` set maps one-to-one onto `EINVAL`: the substrate's two
 //! failures are both "the request cannot be satisfied as stated", never a
@@ -93,18 +95,25 @@ pub fn sys_clip_get(buf: u64, len: u64) -> i64 {
         Ok(n) => n,
         Err(e) => return errno(e),
     };
-    if staged > cap {
+    // The copy bound is the **exact** intersection of the selection and the
+    // validated destination: `min` cannot exceed `cap` by construction, and a
+    // selection that does not fit is refused rather than truncated. Writing
+    // `copy_len != staged` as the size gate is what makes `cap == staged - 1`
+    // a refusal (review finding: a loose `staged > cap` comparison is one edit
+    // away from writing a byte past the validated window).
+    let copy_len = staged.min(cap);
+    if copy_len != staged {
         // The caller's buffer cannot hold the selection. Refuse now: every
         // user byte is still the caller's own, and the selection is intact.
         return EINVAL;
     }
-    let bytes = &stage()[..staged];
+    let bytes = &stage()[..copy_len];
     // SAFETY: `userptr::validate_write` proved `buf..buf+cap` lies inside one
     // registered user VMA, inside the user window, with every covered page
-    // PRESENT+USER+R/W in the current CR3. `staged <= cap`, so every store
-    // below stays inside that proven window. Single-core IF=0 dispatch means
-    // neither the mapping nor the staging buffer can change mid-copy, and no
-    // reference to user memory is ever formed.
+    // PRESENT+USER+R/W in the current CR3. `copy_len` is `staged.min(cap)`, so
+    // every store below stays inside that proven window. Single-core IF=0
+    // dispatch means neither the mapping nor the staging buffer can change
+    // mid-copy, and no reference to user memory is ever formed.
     unsafe {
         for (index, byte) in bytes.iter().enumerate() {
             (buf as *mut u8).add(index).write(*byte);
