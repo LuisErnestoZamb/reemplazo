@@ -99,6 +99,163 @@ impl Outline {
     }
 }
 
+/// Feeds [`ttf_parser::OutlineBuilder`] into a bounded [`Outline`].
+///
+/// `ttf-parser` streams a glyph as path commands (`move_to`/`line_to`/
+/// `quad_to`/`close`); the adapter reassembles them into the fixed-capacity
+/// point/flag/ends representation the scanline rasterizer consumes, applying
+/// this crate's budgets on the way:
+///
+/// * at most [`MAX_CONTOURS`] contours and [`MAX_CONTOUR_POINTS`] points in
+///   one contour (each violation is a `TooManyContours`/`TooManyPoints`
+///   refusal, never a truncated outline),
+/// * at most [`MAX_POINTS`] points overall,
+/// * every coordinate must stay inside the `i16` range the `glyf` deltas use
+///   (`BadOutline` — a composite offset that overflows is refused, not
+///   saturated).
+///
+/// The first refusal sticks: later commands are dropped, and [`Self::finish`]
+/// surfaces it so a caller can never rasterize a half-recorded outline.
+pub(crate) struct OutlineAdapter<'a> {
+    outline: &'a mut Outline,
+    points: [Pt; MAX_CONTOUR_POINTS],
+    on_curve: [bool; MAX_CONTOUR_POINTS],
+    len: usize,
+    open: bool,
+    contours: usize,
+    total: usize,
+    error: Option<FontError>,
+}
+
+impl<'a> OutlineAdapter<'a> {
+    pub(crate) const fn new(outline: &'a mut Outline) -> Self {
+        Self {
+            outline,
+            points: [Pt { x: 0, y: 0 }; MAX_CONTOUR_POINTS],
+            on_curve: [false; MAX_CONTOUR_POINTS],
+            len: 0,
+            open: false,
+            contours: 0,
+            total: 0,
+            error: None,
+        }
+    }
+
+    /// Flush the pending contour and surface the first refusal, if any.
+    pub(crate) fn finish(&mut self) -> Result<(), FontError> {
+        if self.error.is_none()
+            && self.open
+            && let Err(error) = self.flush()
+        {
+            self.error = Some(error);
+        }
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), FontError> {
+        if self.len > 0 {
+            self.outline
+                .push_contour(&self.points[..self.len], &self.on_curve[..self.len])?;
+        }
+        self.len = 0;
+        self.open = false;
+        Ok(())
+    }
+
+    fn push(&mut self, x: f32, y: f32, on_curve: bool) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Err(error) = self.push_point(x, y, on_curve) {
+            self.error = Some(error);
+        }
+    }
+
+    fn push_point(&mut self, x: f32, y: f32, on_curve: bool) -> Result<(), FontError> {
+        // A coordinate outside the `i16` range the `glyf` deltas use — or NaN,
+        // which every range test rejects — is refused, never rounded into
+        // range. Fractional values (implied on-curve midpoints) truncate
+        // toward zero, exactly like the integer `midpoint` this replaced.
+        if !(-32768.0f32..=32767.0).contains(&x) || !(-32768.0f32..=32767.0).contains(&y) {
+            return Err(FontError::BadOutline);
+        }
+        if self.len == MAX_CONTOUR_POINTS {
+            return Err(FontError::TooManyPoints);
+        }
+        self.total = self.total.saturating_add(1);
+        if self.total > MAX_POINTS {
+            return Err(FontError::TooManyPoints);
+        }
+        self.points[self.len] = Pt {
+            x: x as i16,
+            y: y as i16,
+        };
+        self.on_curve[self.len] = on_curve;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn require_open(&mut self) -> bool {
+        if self.error.is_none() && !self.open {
+            self.error = Some(FontError::BadGlyph);
+        }
+        self.error.is_none() && self.open
+    }
+}
+
+impl ttf_parser::OutlineBuilder for OutlineAdapter<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Err(error) = self.flush() {
+            self.error = Some(error);
+            return;
+        }
+        self.contours += 1;
+        if self.contours > MAX_CONTOURS {
+            self.error = Some(FontError::TooManyContours);
+            return;
+        }
+        self.open = true;
+        self.push(x, y, true);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        if self.require_open() {
+            self.push(x, y, true);
+        }
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        if self.require_open() {
+            self.push(cx, cy, false);
+            self.push(x, y, true);
+        }
+    }
+
+    fn curve_to(&mut self, _x1: f32, _y1: f32, _x2: f32, _y2: f32, _x: f32, _y: f32) {
+        // Cubic segments only exist in CFF outlines, which the `sfnt` version
+        // gate refuses (`UnsupportedVersion`); reaching here means the subset
+        // boundary was crossed somewhere else, so the glyph is refused.
+        if self.error.is_none() {
+            self.error = Some(FontError::BadGlyph);
+        }
+    }
+
+    fn close(&mut self) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Err(error) = self.flush() {
+            self.error = Some(error);
+        }
+    }
+}
+
 /// The unit-space to device-space transform of one rasterization.
 ///
 /// Coordinates are kept in 8.8 fixed point pixels: `Q8.8 = units * px / upem`,

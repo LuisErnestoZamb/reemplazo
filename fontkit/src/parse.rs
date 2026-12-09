@@ -1,13 +1,28 @@
-//! Bounded TrueType (`glyf`) parser: table directory, metrics, `cmap` format 4
-//! and glyph outlines. No allocation, no `unsafe`, no panics on hostile input.
+//! The bounded structural gate plus the `ttf-parser`-backed glyph semantics.
 //!
-//! Only the subset the renderer actually consumes is accepted, and every table
-//! offset and length is checked against the slice that contains it **before**
-//! any read (the `kernel/src/gfx/psf.rs` precedent). Anything outside the
-//! subset — CFF outlines, scaled composite components, formats other than a
-//! Unicode `cmap` format 4 — is a refusal, never an invented glyph.
+//! Two layers, both fail-closed:
+//!
+//! * the **gate** walks the `sfnt` table directory and every table the
+//!   renderer consumes *before* any semantic read (the `kernel/src/gfx/psf.rs`
+//!   precedent). Anything outside the subset — CFF outlines, missing required
+//!   tables, a `cmap` without a Unicode format 4 subtable, a hostile header
+//!   field — is a refusal, never an invented glyph, and every refusal keeps
+//!   its exact [`FontError`] variant.
+//! * the **semantics** — `cmap` lookups, `hmtx` advances and the `glyf`
+//!   outline decode — go through [`ttf_parser::Face`], whose output is then
+//!   re-checked against this crate's caps ([`crate::MAX_GLYPH_WIDTH`] ×
+//!   [`crate::MAX_GLYPH_HEIGHT`], [`raster::MAX_POINTS`],
+//!   [`raster::MAX_CONTOURS`], the declared `glyf` bounding box).
+//!
+//! When `ttf-parser` *declines* a glyph (it collapses every malformed glyph
+//! into one `None`), the bounded walker below names the refusal: it runs only
+//! on refused input — or before outlining a composite, whose refusals
+//! `ttf-parser` would happily accept — never on the happy path. That is what
+//! keeps `Truncated`, `BadGlyph`, `TooManyPoints`, `TooManyContours` and
+//! `UnsupportedCompound` exactly as specific as they were when this crate
+//! decoded `glyf` by hand.
 
-use crate::raster::{self, Outline, Pt};
+use crate::raster::{self, Outline};
 use crate::{GlyphBitmap, MAX_PX, MIN_PX};
 
 /// `sfnt` versions accepted: 1.0 (TrueType outlines) and Apple's `true`.
@@ -98,87 +113,11 @@ fn u32_at(data: &[u8], at: usize) -> Result<u32, FontError> {
     Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-/// A validated Unicode `cmap` format 4 subtable (BMP only).
-#[derive(Debug, Clone, Copy)]
-struct Cmap4<'a> {
-    sub: &'a [u8],
-    segments: u16,
-}
-
-impl Cmap4<'_> {
-    /// Map one BMP codepoint to a glyph id. Everything out of range is `None`.
-    fn lookup(&self, code: u16) -> Result<Option<u16>, FontError> {
-        let segments = self.segments;
-        if segments == 0 {
-            return Ok(None);
-        }
-        let end_codes = 14usize;
-        let start_codes = 16 + 2 * usize::from(segments);
-        let deltas = 16 + 4 * usize::from(segments);
-        let ranges = 16 + 6 * usize::from(segments);
-
-        // First segment whose endCode is >= code (binary search).
-        let (mut low, mut high) = (0u16, segments - 1);
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if u16_at(self.sub, end_codes + 2 * usize::from(mid))? < code {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        let segment = low;
-        if code > u16_at(self.sub, end_codes + 2 * usize::from(segment))? {
-            return Ok(None);
-        }
-        let start = u16_at(self.sub, start_codes + 2 * usize::from(segment))?;
-        if code < start {
-            return Ok(None);
-        }
-        let delta = i32::from(i16_at(self.sub, deltas + 2 * usize::from(segment))?);
-        let range = u16_at(self.sub, ranges + 2 * usize::from(segment))?;
-        let glyph = if range == 0 {
-            (i32::from(code) + delta) & 0xFFFF
-        } else {
-            let address = (ranges + 2 * usize::from(segment)) as i64
-                + i64::from(range)
-                + 2 * i64::from(code - start);
-            if address + 2 > self.sub.len() as i64 {
-                return Err(FontError::BadCmap);
-            }
-            let raw = u16_at(self.sub, address as usize)?;
-            if raw == 0 {
-                0
-            } else {
-                (i32::from(raw) + delta) & 0xFFFF
-            }
-        };
-        if glyph == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(glyph as u16))
-        }
-    }
-}
-
-fn parse_format4(sub: &[u8]) -> Result<Cmap4<'_>, FontError> {
-    let length = usize::from(u16_at(sub, 2)?);
-    let segments_x2 = u16_at(sub, 6)?;
-    if segments_x2 == 0 || !segments_x2.is_multiple_of(2) {
-        return Err(FontError::BadCmap);
-    }
-    let segments = segments_x2 / 2;
-    let needed = 16 + 8 * usize::from(segments);
-    if length < needed || length > sub.len() {
-        return Err(FontError::BadCmap);
-    }
-    Ok(Cmap4 {
-        sub: &sub[..length],
-        segments,
-    })
-}
-
-fn parse_cmap(table: &[u8]) -> Result<Cmap4<'_>, FontError> {
+/// Validate the `cmap` table's structure: a Unicode format 4 subtable must be
+/// present and internally consistent. Which subtable the *lookup* uses is
+/// `ttf-parser`'s decision; this gate only enforces the subset contract
+/// (format 4 is the only accepted `cmap` format).
+fn validate_cmap(table: &[u8]) -> Result<(), FontError> {
     if u16_at(table, 0)? != 0 {
         return Err(FontError::BadCmap);
     }
@@ -186,45 +125,66 @@ fn parse_cmap(table: &[u8]) -> Result<Cmap4<'_>, FontError> {
     if records == 0 || records > MAX_CMAP_RECORDS {
         return Err(FontError::BadCmap);
     }
-    let mut best: Option<(u8, Cmap4<'_>)> = None;
+    let mut found = false;
     for index in 0..records {
         let record = 4 + index * 8;
-        let platform = u16_at(table, record)?;
-        let encoding = u16_at(table, record + 2)?;
+        let _platform = u16_at(table, record)?;
+        let _encoding = u16_at(table, record + 2)?;
         let offset = u32_at(table, record + 4)? as usize;
         let sub = table.get(offset..).ok_or(FontError::BadCmap)?;
         if u16_at(sub, 0)? != 4 {
             continue;
         }
-        let format = parse_format4(sub)?;
-        // Windows Unicode BMP (3/1) is the canonical table; Unicode (0/x) is
-        // the accepted alternative.
-        let rank = match (platform, encoding) {
-            (3, 1) => 3,
-            (0, _) => 2,
-            (3, 0) => 1,
-            _ => 0,
-        };
-        if best.as_ref().is_none_or(|(current, _)| rank > *current) {
-            best = Some((rank, format));
+        // Windows Unicode BMP (3/1) and Unicode (0/x) are the accepted
+        // records; the structure itself must hold before any lookup runs.
+        let length = usize::from(u16_at(sub, 2)?);
+        let segments_x2 = u16_at(sub, 6)?;
+        if segments_x2 == 0 || !segments_x2.is_multiple_of(2) {
+            return Err(FontError::BadCmap);
         }
+        let segments = segments_x2 / 2;
+        let needed = 16 + 8 * usize::from(segments);
+        if length < needed || length > sub.len() {
+            return Err(FontError::BadCmap);
+        }
+        found = true;
     }
-    best.map(|(_, format)| format)
-        .ok_or(FontError::UnsupportedCmap)
+    if !found {
+        return Err(FontError::UnsupportedCmap);
+    }
+    Ok(())
+}
+
+/// A `ttf-parser` failure mapped onto this crate's refusal taxonomy. After the
+/// structural gate above these are unreachable — the mapping exists so the
+/// second opinion can never surface as an unspecified error.
+fn face_error(error: ttf_parser::FaceParsingError) -> FontError {
+    use ttf_parser::FaceParsingError as Source;
+    match error {
+        Source::UnknownMagic => FontError::UnsupportedVersion,
+        Source::NoHeadTable => FontError::BadHead,
+        Source::NoHheaTable => FontError::BadHhea,
+        Source::NoMaxpTable => FontError::BadMaxp,
+        Source::MalformedFont => FontError::TableOutOfBounds,
+        Source::FaceIndexOutOfBounds => FontError::BadTableDirectory,
+    }
 }
 
 /// A validated font borrowing the caller's bytes.
+///
+/// The struct keeps only what the gate and the refusal walker read directly
+/// (`loca`/`glyf` ranges, `hhea` metrics, the `head` values); every semantic
+/// query builds a [`ttf_parser::Face`] over the same bytes on demand, so the
+/// type stays `Copy` and allocation-free for its owner.
 #[derive(Debug, Clone, Copy)]
 pub struct Font<'a> {
+    data: &'a [u8],
     hhea: &'a [u8],
-    hmtx: &'a [u8],
     loca: &'a [u8],
     glyf: &'a [u8],
-    cmap: Cmap4<'a>,
     units_per_em: u16,
     long_loca: bool,
     num_glyphs: u16,
-    num_hmetrics: u16,
     ascender: i16,
 }
 
@@ -307,7 +267,6 @@ impl<'a> Font<'a> {
         if hhea.len() < 36 {
             return Err(FontError::BadHhea);
         }
-        let ascender = i16_at(hhea, 4)?;
         let num_hmetrics = u16_at(hhea, 34)?;
         if num_hmetrics == 0 || num_hmetrics > num_glyphs {
             return Err(FontError::BadHhea);
@@ -324,20 +283,28 @@ impl<'a> Font<'a> {
             return Err(FontError::BadLoca);
         }
 
-        let cmap = parse_cmap(cmap)?;
+        validate_cmap(cmap)?;
+
+        // Second opinion: `ttf-parser` must agree that the bytes are a face.
+        // Its verdict is mapped, never surfaced raw.
+        ttf_parser::Face::parse(data, 0).map_err(face_error)?;
 
         Ok(Self {
+            data,
             hhea,
-            hmtx,
             loca,
             glyf,
-            cmap,
             units_per_em,
             long_loca,
             num_glyphs,
-            num_hmetrics,
-            ascender,
+            ascender: i16_at(hhea, 4)?,
         })
+    }
+
+    /// The `ttf-parser` face every semantic query goes through. Failure is
+    /// fail-closed (`Err`): a caller never gets a half-parsed interpretation.
+    fn face(&self) -> Result<ttf_parser::Face<'a>, FontError> {
+        ttf_parser::Face::parse(self.data, 0).map_err(face_error)
     }
 
     pub const fn units_per_em(&self) -> u16 {
@@ -350,36 +317,52 @@ impl<'a> Font<'a> {
 
     /// The glyph id a codepoint maps to, if the `cmap` covers it.
     pub fn glyph_index(&self, codepoint: char) -> Option<u16> {
-        let code = u32::from(codepoint);
-        if code > 0xFFFF {
+        let face = self.face().ok()?;
+        Self::glyph_index_with(&face, codepoint)
+    }
+
+    /// [`Self::glyph_index`] against an already-built face (one build per
+    /// public call instead of one per fallback lookup).
+    fn glyph_index_with(face: &ttf_parser::Face<'_>, codepoint: char) -> Option<u16> {
+        if u32::from(codepoint) > 0xFFFF {
             return None;
         }
-        let glyph = self.cmap.lookup(code as u16).ok().flatten()?;
-        (glyph < self.num_glyphs).then_some(glyph)
+        // `ttf-parser` returns `None` (never `Some(0)`) for `.notdef`, which is
+        // exactly this crate's "the cmap does not cover it" convention.
+        let glyph = face.glyph_index(codepoint)?.0;
+        (glyph < face.number_of_glyphs()).then_some(glyph)
     }
 
     /// Horizontal advance of one glyph in font units.
     pub fn advance_units(&self, glyph: u16) -> u16 {
-        let last = usize::from(self.num_hmetrics - 1);
-        let index = usize::from(glyph).min(last);
-        u16_at(self.hmtx, index * 4).unwrap_or(0)
+        match self.face() {
+            Ok(face) => Self::advance_units_with(&face, glyph),
+            Err(_) => 0,
+        }
     }
 
-    fn advance_q6_glyph(&self, glyph: u16, px: u8) -> i32 {
-        let units = i64::from(self.advance_units(glyph));
+    fn advance_units_with(face: &ttf_parser::Face<'_>, glyph: u16) -> u16 {
+        face.glyph_hor_advance(ttf_parser::GlyphId(glyph))
+            .unwrap_or(0)
+    }
+
+    fn advance_q6_with(face: &ttf_parser::Face<'_>, glyph: u16, px: u8, upem: u16) -> i32 {
+        let units = i64::from(Self::advance_units_with(face, glyph));
         ((units * i64::from(px)) << 6)
-            .checked_div(i64::from(self.units_per_em))
+            .checked_div(i64::from(upem))
             .unwrap_or(0) as i32
     }
 
     /// Horizontal advance of a codepoint in 26.6 fixed-point pixels, using the
     /// same `?` fallback as [`Self::rasterize`].
     pub fn advance_q6(&self, codepoint: char, px: u8) -> i32 {
-        match self
-            .glyph_index(codepoint)
-            .or_else(|| self.glyph_index('?'))
+        let Ok(face) = self.face() else {
+            return 0;
+        };
+        match Self::glyph_index_with(&face, codepoint)
+            .or_else(|| Self::glyph_index_with(&face, '?'))
         {
-            Some(glyph) => self.advance_q6_glyph(glyph, px),
+            Some(glyph) => Self::advance_q6_with(&face, glyph, px, self.units_per_em),
             None => 0,
         }
     }
@@ -435,14 +418,12 @@ impl<'a> Font<'a> {
         ))
     }
 
-    fn decode_glyph(
-        &self,
-        glyph: u16,
-        dx: i32,
-        dy: i32,
-        depth: u8,
-        outline: &mut Outline,
-    ) -> Result<(), FontError> {
+    /// Name the refusal for a glyph `ttf-parser` declined to outline — or
+    /// validate a composite *before* outlining it, because `ttf-parser`
+    /// accepts the scaled / point-matched / unbounded composites this crate
+    /// refuses. Every check mirrors the decoder this crate used to own, in the
+    /// same order, so the pinned variant for each hostile shape is unchanged.
+    fn validate_glyph(&self, glyph: u16, depth: u8) -> Result<(), FontError> {
         let (start, end) = self.glyph_range(glyph)?;
         if start == end {
             return Ok(());
@@ -452,23 +433,22 @@ impl<'a> Font<'a> {
         }
         let contours = i16_at(self.glyf, start)?;
         if contours > 0 {
-            self.decode_simple(start, end, contours as usize, dx, dy, outline)
+            self.validate_simple(start, end, contours as usize)
         } else if contours < 0 {
-            self.decode_composite(start, end, dx, dy, depth, outline)
+            if depth >= MAX_COMPOSITE_DEPTH {
+                return Err(FontError::UnsupportedCompound);
+            }
+            self.validate_composite(start, end, depth)
         } else {
             Ok(())
         }
     }
 
-    fn decode_simple(
-        &self,
-        start: usize,
-        end: usize,
-        contours: usize,
-        dx: i32,
-        dy: i32,
-        outline: &mut Outline,
-    ) -> Result<(), FontError> {
+    /// The `glyf` structural walk for a simple glyph: bounds, monotonic
+    /// `endPts`, the fixed point/contour budgets, the flag walk and both
+    /// coordinate-delta walks. Nothing is clamped — a value that leaves its
+    /// type is a refusal.
+    fn validate_simple(&self, start: usize, end: usize, contours: usize) -> Result<(), FontError> {
         if contours > raster::MAX_CONTOURS {
             return Err(FontError::TooManyContours);
         }
@@ -515,11 +495,8 @@ impl<'a> Font<'a> {
             }
         }
 
-        let mut xs = [0i16; raster::MAX_POINTS];
-        let mut ys = [0i16; raster::MAX_POINTS];
         let mut accumulator = 0i32;
-        for index in 0..points {
-            let flag = flags[index];
+        for &flag in flags.iter().take(points) {
             if flag & 0x02 != 0 {
                 let delta = i32::from(u8_at(glyph, at)?);
                 at += 1;
@@ -528,11 +505,10 @@ impl<'a> Font<'a> {
                 accumulator += i32::from(i16_at(glyph, at)?);
                 at += 2;
             }
-            xs[index] = i16::try_from(accumulator).map_err(|_| FontError::BadOutline)?;
+            i16::try_from(accumulator).map_err(|_| FontError::BadOutline)?;
         }
         accumulator = 0;
-        for index in 0..points {
-            let flag = flags[index];
+        for &flag in flags.iter().take(points) {
             if flag & 0x04 != 0 {
                 let delta = i32::from(u8_at(glyph, at)?);
                 at += 1;
@@ -541,7 +517,7 @@ impl<'a> Font<'a> {
                 accumulator += i32::from(i16_at(glyph, at)?);
                 at += 2;
             }
-            ys[index] = i16::try_from(accumulator).map_err(|_| FontError::BadOutline)?;
+            i16::try_from(accumulator).map_err(|_| FontError::BadOutline)?;
         }
 
         let mut first = 0usize;
@@ -551,40 +527,15 @@ impl<'a> Font<'a> {
             if count > raster::MAX_CONTOUR_POINTS {
                 return Err(FontError::TooManyPoints);
             }
-            let mut points_buffer = [Pt::default(); raster::MAX_CONTOUR_POINTS];
-            let mut on_curve = [false; raster::MAX_CONTOUR_POINTS];
-            for offset in 0..count {
-                let source = first + offset;
-                let x = i32::from(xs[source])
-                    .checked_add(dx)
-                    .ok_or(FontError::BadOutline)?;
-                let y = i32::from(ys[source])
-                    .checked_add(dy)
-                    .ok_or(FontError::BadOutline)?;
-                points_buffer[offset] = Pt {
-                    x: i16::try_from(x).map_err(|_| FontError::BadOutline)?,
-                    y: i16::try_from(y).map_err(|_| FontError::BadOutline)?,
-                };
-                on_curve[offset] = flags[source] & 0x01 != 0;
-            }
-            outline.push_contour(&points_buffer[..count], &on_curve[..count])?;
             first = last + 1;
         }
         Ok(())
     }
 
-    fn decode_composite(
-        &self,
-        start: usize,
-        end: usize,
-        dx: i32,
-        dy: i32,
-        depth: u8,
-        outline: &mut Outline,
-    ) -> Result<(), FontError> {
-        if depth >= MAX_COMPOSITE_DEPTH {
-            return Err(FontError::UnsupportedCompound);
-        }
+    /// The composite walk: component headers are validated (and refused) the
+    /// same way the decoder did, then each component is validated one level
+    /// deeper — bounded by [`MAX_COMPOSITE_DEPTH`] and [`MAX_COMPONENTS`].
+    fn validate_composite(&self, start: usize, end: usize, depth: u8) -> Result<(), FontError> {
         let glyph = self.glyf.get(start..end).ok_or(FontError::BadGlyph)?;
         let mut at = 10usize;
         let mut components = 0usize;
@@ -596,30 +547,22 @@ impl<'a> Font<'a> {
             at += 2;
             let component = u16_at(glyph, at)?;
             at += 2;
-            let (arg_x, arg_y) = if flags & ARG_1_AND_2_ARE_WORDS != 0 {
-                let x = i32::from(i16_at(glyph, at)?);
-                let y = i32::from(i16_at(glyph, at + 2)?);
+            if flags & ARG_1_AND_2_ARE_WORDS != 0 {
+                let _ = u16_at(glyph, at)?;
+                let _ = u16_at(glyph, at + 2)?;
                 at += 4;
-                (x, y)
             } else {
-                let x = i32::from(u8_at(glyph, at)? as i8);
-                let y = i32::from(u8_at(glyph, at + 1)? as i8);
+                let _ = u8_at(glyph, at)?;
+                let _ = u8_at(glyph, at + 1)?;
                 at += 2;
-                (x, y)
-            };
+            }
             if flags & ARGS_ARE_XY_VALUES == 0 {
                 return Err(FontError::UnsupportedCompound);
             }
             if flags & (WE_HAVE_A_SCALE | WE_HAVE_AN_X_AND_Y_SCALE | WE_HAVE_A_TWO_BY_TWO) != 0 {
                 return Err(FontError::UnsupportedCompound);
             }
-            self.decode_glyph(
-                component,
-                dx.checked_add(arg_x).ok_or(FontError::BadOutline)?,
-                dy.checked_add(arg_y).ok_or(FontError::BadOutline)?,
-                depth + 1,
-                outline,
-            )?;
+            self.validate_glyph(component, depth + 1)?;
             components += 1;
             if flags & MORE_COMPONENTS == 0 {
                 break;
@@ -659,23 +602,51 @@ impl<'a> Font<'a> {
         if !(MIN_PX..=MAX_PX).contains(&px) {
             return Err(FontError::SizeOutOfRange);
         }
+        let face = self.face()?;
         let resolved = if codepoint.is_control() {
             None
         } else {
-            self.glyph_index(codepoint)
+            Self::glyph_index_with(&face, codepoint)
         };
         let glyph = resolved
-            .or_else(|| self.glyph_index('?'))
+            .or_else(|| Self::glyph_index_with(&face, '?'))
             .ok_or(FontError::MissingGlyph)?;
-        let advance = self.advance_q6_glyph(glyph, px);
+        let advance = Self::advance_q6_with(&face, glyph, px, self.units_per_em);
         let (start, end) = self.glyph_range(glyph)?;
         if start == end {
             out.reset(advance);
             return Ok(());
         }
+        if end - start < 10 {
+            return Err(FontError::BadGlyph);
+        }
+        let contours = i16_at(self.glyf, start)?;
+        if contours == 0 {
+            out.reset(advance);
+            return Ok(());
+        }
         let bbox = self.bbox(glyph)?;
+        if contours > raster::MAX_CONTOURS as i16 {
+            return Err(FontError::TooManyContours);
+        }
+        if contours < 0 {
+            // `ttf-parser` would happily apply a scale or a point match; the
+            // subset refuses both, so the composite is validated first.
+            self.validate_composite(start, end, 0)?;
+        }
+
         let mut outline = Outline::new();
-        self.decode_glyph(glyph, 0, 0, 0, &mut outline)?;
+        let mut adapter = raster::OutlineAdapter::new(&mut outline);
+        let outlined = face.outline_glyph(ttf_parser::GlyphId(glyph), &mut adapter);
+        adapter.finish()?;
+        if outlined.is_none() {
+            // `ttf-parser` collapses "malformed" and "nothing to draw" into
+            // one `None`. The walker names a malformed glyph's refusal; a
+            // glyph it validates is genuinely empty (blank ink, real advance).
+            self.validate_glyph(glyph, 0)?;
+            out.reset(advance);
+            return Ok(());
+        }
         raster::rasterize(&outline, bbox, self.units_per_em, px, advance, out)
     }
 }

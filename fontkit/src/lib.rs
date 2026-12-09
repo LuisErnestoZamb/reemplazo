@@ -1,5 +1,7 @@
 //! `fontkit` — a bounded TrueType parser, a software antialiased rasterizer and
-//! a fixed-capacity glyph cache. Zero dependencies, `no_std`, `forbid(unsafe)`.
+//! a fixed-capacity glyph cache. `no_std`, `forbid(unsafe)`, with the `sfnt`
+//! table walk and the `glyf` outline decode delegated to `ttf-parser` and
+//! re-checked against this crate's caps (see `parse` for the two layers).
 //!
 //! # Why this crate exists
 //!
