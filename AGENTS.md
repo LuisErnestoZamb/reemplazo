@@ -147,6 +147,12 @@ Report a **table** of role → model → what it did → verdict; then the **ope
 - `kernel` never builds with bare `cargo build` (excluded via `default-members`); it is built via `cargo xtask build` with `--target x86_64-unknown-none`.
 - Verify against QEMU first; validate on real hardware via Option/C DVD or USB boot.
 
+## Driver code location (operator, 2026-12-08)
+
+- **New driver code goes in `git@github.com:LuisErnestoZamb/drivers.git`** (sibling clone at `../drivers`; the GMA950 display driver is the first consumer — its research/plan lives in the tracking issue). The kernel-side consumption pattern (git dep / path / vendoring) is being decided in that same issue — follow it, do not invent a second mechanism.
+- **WiFi is the exception: `git@github.com:LuisErnestoZamb/ar5418-wire.git`** (existing repo, needs more work — tracked in its own issue).
+- Existing in-repo drivers (`sky2-wire`, `ahci-wire`, `usbwire`, the e1000/ata glue): migration policy is an open question in the same issue — until decided, they stay put.
+
 ## Documentation policy (operator, 2026-12-04)
 
 The docs tree was measured at 51 files / 1.7 MB / 24k lines with **106 of 364
