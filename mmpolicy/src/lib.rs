@@ -2743,6 +2743,105 @@ pub const fn perf_ctl_low(perf_ctl: u64, fid: u8) -> u64 {
     (perf_ctl & !0xFF00) | ((fid as u64) << 8)
 }
 
+/// `GenuineIntel`, exactly as CPUID.0 leaf 0 returns it (SDM Vol.2A): the
+/// register triple is EBX="Genu" `0x756E6547`, **EDX**="ineI" `0x49656E69`,
+/// **ECX**="ntel" `0x6C65746E`. The order matters: the kernel used to compare
+/// the ECX/EDX halves swapped and declared every real Intel CPU "not Intel"
+/// (issue #26 — the `pstate: not an Intel CPU` line on a Merom).
+pub const fn genuine_intel(ebx: u32, edx: u32, ecx: u32) -> bool {
+    ebx == 0x756E_6547 && edx == 0x4965_6E69 && ecx == 0x6C65_746E
+}
+
+/// CPUs whose EIST the governor may drive. At v1 this is exactly the
+/// MacBook2,1's Merom (family 6 model 15): `IA32_PERF_CTL`/`IA32_PERF_STATUS`
+/// semantics are documented for it, and the ratio->MHz math below is the
+/// T7400's. Any other family/model keeps the governor off with an honest
+/// message instead of assuming another SKU's ratios.
+pub const fn eist_supported(family: u8, model: u8) -> bool {
+    family == 6 && model == 15
+}
+
+/// Merom's lowest bus ratio: FID 6 = 1.0 GHz at the 166 MHz FSB (Debian's
+/// measured idle state on this machine, issue #10 evidence).
+pub const PSTATE_FID_MIN: u8 = 6;
+/// Upper bound for an *observed* ratio: no Merom SKU exceeds 14 (T7600), so
+/// anything above this is a garbage MSR read (a zeroed/emulated register),
+/// never a real multiplier. Treated as "EIST cannot be trusted", not clamped.
+pub const PSTATE_FID_SANE_MAX: u8 = 20;
+
+/// Whether a ratio read from an MSR is a plausible Merom multiplier.
+pub const fn fid_is_sane(fid: u8) -> bool {
+    fid >= PSTATE_FID_MIN && fid <= PSTATE_FID_SANE_MAX
+}
+
+/// Merom bus-clock base: 166 2/3 MHz (FSB 667 MT/s), as MHz from a bus ratio,
+/// in exact integer form `fid * 500 / 3` — 6 -> 1000 MHz, 13 -> 2166 MHz
+/// (the T7400's max). Truncating, never rounding up: the bar must not claim a
+/// clock the part cannot reach.
+pub const fn eist_mhz(fid: u8) -> u32 {
+    (fid as u32) * 500 / 3
+}
+
+/// `IA32_PERF_STATUS`'s current ratio, bits 15:8 (SDM Vol.4).
+pub const fn perf_status_fid(status: u64) -> u8 {
+    ((status >> 8) & 0xFF) as u8
+}
+
+/// `IA32_PLATFORM_INFO`'s maximum non-turbo ratio, bits 15:8 (SDM Vol.4).
+pub const fn platform_info_max_fid(platform_info: u64) -> u8 {
+    ((platform_info >> 8) & 0xFF) as u8
+}
+
+/// Where the reported maximum ratio came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PstateMaxSource {
+    /// `IA32_PLATFORM_INFO` bits 15:8, and it agrees with the boot ratio.
+    PlatformInfo,
+    /// `IA32_PLATFORM_INFO` was unreadable or read 0/garbage; the firmware's
+    /// boot ratio (what `IA32_PERF_CTL` held at boot) is the conservative
+    /// stand-in — the caller says so out loud.
+    BootRatio,
+    /// `IA32_PLATFORM_INFO` disagrees with the boot ratio; the boot ratio wins
+    /// because it is the state the firmware actually programmed.
+    BootRatioMismatch,
+}
+
+/// The maximum ratio to report, with its provenance.
+///
+/// Fail-closed: a `0xCE` read that is zeroed or outside [`fid_is_sane`] is not
+/// turned into a fabricated maximum (QEMU and a faulty read both land there),
+/// and a disagreement with the boot ratio is resolved toward the ratio the
+/// firmware programmed.
+pub const fn pstate_max_fid(
+    platform_info: Option<u64>,
+    boot_fid: u8,
+) -> (u8, PstateMaxSource) {
+    let Some(info) = platform_info else {
+        return (boot_fid, PstateMaxSource::BootRatio);
+    };
+    let ce = platform_info_max_fid(info);
+    if !fid_is_sane(ce) {
+        return (boot_fid, PstateMaxSource::BootRatio);
+    }
+    if ce == boot_fid {
+        (ce, PstateMaxSource::PlatformInfo)
+    } else {
+        (boot_fid, PstateMaxSource::BootRatioMismatch)
+    }
+}
+
+/// Clamp a requested ratio into `[lo, hi]`, in that order-tolerant form: the
+/// governor never asks for a ratio outside the platform's known window.
+pub const fn clamp_fid(fid: u8, lo: u8, hi: u8) -> u8 {
+    if fid < lo {
+        lo
+    } else if fid > hi {
+        hi
+    } else {
+        fid
+    }
+}
+
 /// Idle-tick decay budget: how many consecutive parked (idle) PIT ticks the
 /// mini-governor waits before dropping from the firmware's max P-state back to
 /// the low P-state. 100 ticks = 1 s at 100 Hz — long enough to cover a user
@@ -3157,6 +3256,97 @@ mod power_thermal_tests {
         );
         // The clamp never raises the multiplier of a lower value.
         assert_eq!(perf_ctl_fid(perf_ctl_low(0x0505, 6)), 6);
+    }
+
+    /// Issue #26: the vendor triple is `EBX="Genu", EDX="ineI", ECX="ntel"`.
+    /// The swapped halves must NOT pass — that swap is exactly the bug that
+    /// printed `not an Intel CPU` on a Merom.
+    #[test]
+    fn genuine_intel_needs_the_architectural_register_order() {
+        assert!(genuine_intel(0x756E_6547, 0x4965_6E69, 0x6C65_746E));
+        // The old, wrong comparison (EDX/ECX swapped) is rejected.
+        assert!(!genuine_intel(0x756E_6547, 0x6C65_746E, 0x4965_6E69));
+        // Any non-Intel vendor ("AuthenticAMD") is rejected.
+        assert!(!genuine_intel(0x6874_7541, 0x444D_4163, 0x6974_6E65));
+    }
+
+    /// The governor is admitted for Merom only; the message for any other CPU
+    /// must say "unsupported", never "not an Intel CPU".
+    #[test]
+    fn eist_is_admitted_for_merom_only() {
+        assert!(eist_supported(6, 15), "family 6 model 15 is the T7400 Merom");
+        assert!(!eist_supported(6, 14), "family 6 model 14 is not Merom");
+        assert!(!eist_supported(15, 15), "the display family is 6, not 0xF");
+        assert!(!eist_supported(6, 0));
+    }
+
+    /// Ratio -> MHz is the T7400's bus clock: 6 -> 1000, 13 -> 2166. Never a
+    /// rounded-up clock the part cannot reach.
+    #[test]
+    fn eist_ratio_maps_to_the_t7400_bus_clock() {
+        assert_eq!(eist_mhz(6), 1000);
+        assert_eq!(eist_mhz(7), 1166);
+        assert_eq!(eist_mhz(12), 2000);
+        assert_eq!(eist_mhz(13), 2166);
+        assert_eq!(eist_mhz(0), 0);
+    }
+
+    /// A ratio outside the Merom window is garbage, not a multiplier to clamp
+    /// (a zeroed MSR must disable EIST, not request FID 0).
+    #[test]
+    fn fid_sanity_rejects_zeroed_and_out_of_model_ratios() {
+        assert!(!fid_is_sane(0));
+        assert!(!fid_is_sane(5));
+        assert!(fid_is_sane(6));
+        assert!(fid_is_sane(13));
+        assert!(fid_is_sane(PSTATE_FID_SANE_MAX));
+        assert!(!fid_is_sane(PSTATE_FID_SANE_MAX + 1));
+        // Bits 15:8 of both status registers are the ratio field.
+        assert_eq!(perf_status_fid(0x0D00), 13);
+        assert_eq!(perf_status_fid(0x0600), 6);
+        assert_eq!(platform_info_max_fid(0x0D00), 13);
+        assert_eq!(platform_info_max_fid(0), 0);
+    }
+
+    /// The maximum ratio is reported from 0xCE only when it is sane and agrees
+    /// with the boot ratio; otherwise the firmware's boot ratio stands in and
+    /// the caller says where it came from (fail-closed, no invented max).
+    #[test]
+    fn pstate_max_ratio_is_fail_closed_and_attributed() {
+        // The T7400: 0xCE bits 15:8 = 13, boot ratio 13.
+        assert_eq!(
+            pstate_max_fid(Some(0x0D00), 13),
+            (13, PstateMaxSource::PlatformInfo)
+        );
+        // Unreadable (#GP) -> the boot ratio, flagged.
+        assert_eq!(
+            pstate_max_fid(None, 13),
+            (13, PstateMaxSource::BootRatio)
+        );
+        // A zeroed/garbage register is not a maximum.
+        assert_eq!(
+            pstate_max_fid(Some(0), 13),
+            (13, PstateMaxSource::BootRatio)
+        );
+        assert_eq!(
+            pstate_max_fid(Some(0xFF00), 13),
+            (13, PstateMaxSource::BootRatio)
+        );
+        // A disagreement resolves to what the firmware programmed.
+        assert_eq!(
+            pstate_max_fid(Some(0x0B00), 13),
+            (13, PstateMaxSource::BootRatioMismatch)
+        );
+    }
+
+    /// The clamp holds a request inside `[lo, hi]` in both directions.
+    #[test]
+    fn the_ratio_clamp_is_bounded_both_ways() {
+        assert_eq!(clamp_fid(13, 6, 13), 13);
+        assert_eq!(clamp_fid(6, 6, 13), 6);
+        assert_eq!(clamp_fid(3, 6, 13), 6);
+        assert_eq!(clamp_fid(30, 6, 13), 13);
+        assert_eq!(clamp_fid(9, 6, 13), 9);
     }
 
     /// The DTS readout is relative to TCC activation: without a target there
