@@ -17,8 +17,9 @@
 //! ## Platform traits implementation
 //!
 //! - **PciConfig**: `read_u16`/`read_u32`/`write_u16` over the PCI config mechanism.
-//!   `read_u16(loc, off)` = `read32(loc, off) as u16`; `write_u16` uses RMW on the
-//!   dword (the PCI mechanism #1 has no byte enables).
+//!   Config space is dword-granular, so both 16-bit helpers work on the dword
+//!   **containing** `offset`: the read shifts the requested half down, the write
+//!   read-modify-writes only that half (mechanism #1 has no byte enables).
 //! - **Mmio**: `read32`/`write32` over `read_volatile`/`write_volatile` on the
 //!   BAR0-mapped physical address. The 4 GiB identity map (`entry.S`) covers it.
 //! - **Delay**: uses a simple spin loop calibrated against the PIT's 100 Hz tick.
@@ -37,16 +38,23 @@ const ATHEROS_VENDOR: u16 = 0x168C;
 const AR5418_DEVICE: u16 = 0x0024;
 
 /// PCI command register bits (PCI Local Bus Spec).
-const CMD_MEMORY_SPACE: u16 = 1 << 1;
 const CMD_BUS_MASTER: u16 = 1 << 2;
 
-/// PCI config space offsets.
+/// PCI config space offsets: BAR0 is a **64-bit memory BAR**, so `0x10` holds
+/// address bits 31:4 *and* the type/flags in bits 3:0, while `0x14` holds bits
+/// 63:32. `pci::mem_bar_address` takes them in exactly this order — `(low,
+/// high)` — the same decode `display.rs` performs for the GMA950's BAR0.
 const PCI_COMMAND: u8 = 0x04;
-const PCI_BAR0_LO: u8 = 0x10;
-const PCI_BAR0_HI: u8 = 0x14;
+const PCI_BAR0_LOW: u8 = 0x10;
+const PCI_BAR0_HIGH: u8 = 0x14;
 
 /// 4 GiB identity map boundary (entry.S maps first 4 GiB).
 const IDENTITY_MAP_BOUND: u64 = 1u64 << 32;
+
+/// Every register the F1 probe touches lies below 0x10000 (`AR_PHY_CHIP_ID`,
+/// 0x9818, is the highest), so the *whole* window — not just the base — has to
+/// sit inside the identity map.
+const REGISTER_WINDOW: u64 = 0x1_0000;
 
 // ---------------------------------------------------------------------------
 // Trait implementations for ath-wire
@@ -59,10 +67,12 @@ struct PciConfig {
 
 impl wire::platform::PciConfig for PciConfig {
     fn read_u16(&mut self, offset: u8) -> u16 {
-        // PCI config access is dword-granular; read the dword and extract the 16-bit chunk.
-        // offset must be 0 or 2 within the dword for u16 access.
-        let dword = read32(self.loc, offset);
-        dword as u16
+        // Config access is dword-granular: read the dword *containing* the
+        // offset and shift the requested half down (offset 0x06 is the high
+        // half of the register at 0x04).
+        let aligned = offset & !3;
+        let shift = u32::from(offset & 2) * 8;
+        (read32(self.loc, aligned) >> shift) as u16
     }
 
     fn read_u32(&mut self, offset: u8) -> u32 {
@@ -70,11 +80,23 @@ impl wire::platform::PciConfig for PciConfig {
     }
 
     fn write_u16(&mut self, offset: u8, value: u16) {
-        // PCI mechanism #1 has no byte enables: RMW the dword.
-        // Preserve bits 0-15 from original, write the u16 value to bits 0-15.
-        let dword = read32(self.loc, offset);
-        let new = (dword & 0xFFFF_0000) | (value as u32);
-        write32(self.loc, offset, new);
+        // PCI mechanism #1 has no byte enables: read-modify-write the dword
+        // that *contains* `offset`, replacing only its 16 bits. Writing the low
+        // half unconditionally would make `write_u16(0x06, ..)` clobber 0x04.
+        let aligned = offset & !3;
+        let shift = u32::from(offset & 2) * 8;
+        let mask = 0x0000_FFFFu32 << shift;
+        // F1 performs no DMA: the command register's bus-master bit stays clear
+        // until F2 allocates the RX rings, so an unquiesced device can never
+        // master the bus on our behalf.
+        let value = if aligned == PCI_COMMAND {
+            value & !CMD_BUS_MASTER
+        } else {
+            value
+        };
+        let old = read32(self.loc, aligned);
+        let new = (old & !mask) | (u32::from(value) << shift);
+        write32(self.loc, aligned, new);
     }
 }
 
@@ -85,13 +107,22 @@ struct Mmio {
 
 impl wire::platform::Mmio for Mmio {
     fn read32(&mut self, offset: u32) -> u32 {
-        // SAFETY: base is validated during probe, offset is in BAR0 window (< 4 KiB),
-        // and entry.S identity-maps the first 4 GiB. Volatile access required for
-        // device registers.
+        // Refuse anything outside the validated 64 KiB register window: the
+        // base was proven to end below the 4 GiB identity-map boundary, so an
+        // in-window offset can never dereference unmapped memory.
+        if u64::from(offset) >= REGISTER_WINDOW {
+            return u32::MAX; // outside the window → an unusable register value
+        }
+        // SAFETY: `base` was decoded from BAR0 and bounded by `init` (whole
+        // window below 4 GiB), `offset < REGISTER_WINDOW`, and entry.S
+        // identity-maps the first 4 GiB. Volatile: device registers.
         unsafe { read_volatile((self.base + u64::from(offset)) as *const u32) }
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
+        if u64::from(offset) >= REGISTER_WINDOW {
+            return; // never write outside the validated window
+        }
         // SAFETY: as read32.
         unsafe { write_volatile((self.base + u64::from(offset)) as *mut u32, value) }
     }
@@ -100,9 +131,10 @@ impl wire::platform::Mmio for Mmio {
 /// Kernel delay implementation.
 ///
 /// The ath-wire probe expects microsecond-resolution delays for the RTC reset
-/// settle time and EEPROM access polling. Since we're in boot context with
-/// interrupts disabled, we use PIT ticks (100 Hz = 10 ms resolution) for the
-/// timeout budget, and spin for sub-ms delays.
+/// settle time and EEPROM access polling. This is a plain `spin_loop` busy
+/// wait — deliberately *uncalibrated*: the probe's waits are all bounded by
+/// their own microsecond budgets (iterations per delay are capped), so a
+/// slower or faster host only changes how conservative each budget is.
 struct Delay;
 
 impl wire::platform::Delay for Delay {
@@ -134,24 +166,38 @@ pub fn init(scan: &Scan) -> bool {
 
     serial_println!("ath: found at {}", dev.location);
 
-    // --- Enable memory space and bus master --------------------------------
-    let cmd = read32(dev.location, PCI_COMMAND);
-    let want = (CMD_MEMORY_SPACE | CMD_BUS_MASTER) as u32;
-    write32(dev.location, PCI_COMMAND, (cmd & 0xFFFF_0000) | want);
-
-    // --- Get BAR0 address --------------------------------------------------
-    let bar0_hi = read32(dev.location, PCI_BAR0_LO);
-    let bar0_lo = read32(dev.location, PCI_BAR0_HI);
-    let Some(mmio_base) = mem_bar_address(bar0_hi, bar0_lo) else {
-        serial_println!("ath: BAR0 not a valid memory address");
+    // --- Decode BAR0 *before* enabling anything ----------------------------
+    // Memory decoding is only switched on by `wire::probe::probe` (through
+    // `enable_memory_and_bus_master`), i.e. after this window is proven
+    // usable. Enabling it first would leave a firmware-unassigned BAR (base 0)
+    // decoding address 0 on a device we never validated — the real-hardware
+    // failure this order rules out.
+    //
+    // BAR0 is 64-bit: `0x10` is the low dword (address 31:4, type/flags in
+    // 3:0), `0x14` the high dword (address 63:32). `mem_bar_address` takes
+    // them as (low, high) — display.rs decodes the GMA950's BAR0 the same way.
+    let bar0_low = read32(dev.location, PCI_BAR0_LOW);
+    let bar0_high = read32(dev.location, PCI_BAR0_HIGH);
+    let Some(mmio_base) = mem_bar_address(bar0_low, bar0_high) else {
+        serial_println!(
+            "ath: BAR0 is not a usable memory BAR (raw low={bar0_low:#010x} high={bar0_high:#010x})"
+        );
         return false;
     };
 
-    // Check 4 GiB limit (identity map boundary in entry.S)
-    if mmio_base >= IDENTITY_MAP_BOUND {
-        serial_println!("ath: BAR0 at {mmio_base:#x} exceeds 4 GiB identity map");
+    // The whole register window — not just the base — must be inside the 4 GiB
+    // identity map; a base near the boundary would fault on the first MMIO
+    // read past it.
+    if mmio_base >= IDENTITY_MAP_BOUND
+        || mmio_base.saturating_add(REGISTER_WINDOW) > IDENTITY_MAP_BOUND
+    {
+        serial_println!("ath: BAR0 at {mmio_base:#x} (+64 KiB) exceeds the 4 GiB identity map");
         return false;
     }
+
+    // The MacBook has no serial port: this line is the only record of what the
+    // firmware assigned, and it lands in the persistent log.
+    serial_println!("ath: BAR0 low={bar0_low:#010x} high={bar0_high:#010x} base={mmio_base:#010x}");
 
     // --- Run the F1 probe --------------------------------------------------
     let mut pci = PciConfig { loc: dev.location };
