@@ -149,7 +149,7 @@ Report a **table** of role → model → what it did → verdict; then the **ope
 
 ## Driver code location (operator, 2026-12-08)
 
-- **New driver code goes in `git@github.com:LuisErnestoZamb/drivers.git`** (sibling clone at `../drivers`; the GMA950 display driver is the first consumer — its research/plan lives in the tracking issue). The kernel-side consumption pattern (git dep / path / vendoring) is being decided in that same issue — follow it, do not invent a second mechanism.
+- **New driver code goes in `git@github.com:LuisErnestoZamb/drivers.git`** (sibling clone at `../drivers`; the GMA950 display driver is the first consumer — its research/plan lives in the tracking issue). The kernel-side consumption pattern was decided there: a **git dependency pinned by full `rev`** (landed in `9186786`, precedent in `kernel/Cargo.toml`'s `drivers` entry) — follow it, do not invent a second mechanism.
 - **WiFi is the exception: `git@github.com:LuisErnestoZamb/ar5418-wire.git`** (existing repo, needs more work — tracked in its own issue).
 - Existing in-repo drivers (`sky2-wire`, `ahci-wire`, `usbwire`, the e1000/ata glue): migration policy is an open question in the same issue — until decided, they stay put.
 
