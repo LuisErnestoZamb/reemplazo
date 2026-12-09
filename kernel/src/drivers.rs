@@ -13,6 +13,7 @@ use crate::pci::Scan;
 static mut SMBUS_OK: bool = false;
 static mut EHCI_OK: bool = false;
 static mut SD_OK: bool = false;
+static mut ATH_OK: bool = false;
 
 /// True when a driver in this kernel successfully brought the device
 /// up. Used by the inventory to stop advertising it as undriven.
@@ -27,6 +28,10 @@ pub(crate) fn covers(dev: &pci::Device) -> bool {
         }
         if dev.class == 0x11 && dev.subclass == 0x01 {
             return SD_OK;
+        }
+        // AR5418 Wi-Fi (168c:0024)
+        if (dev.vendor_id, dev.device_id) == (0x168C, 0x0024) {
+            return ATH_OK;
         }
     }
     false
@@ -44,17 +49,20 @@ pub(crate) fn init(scan: &Scan) {
     let smbus = crate::smbus::probe(scan);
     let ehci = crate::ehci::probe(scan);
     let sd = crate::sdhost::probe(scan);
+    let ath = crate::ath::init(scan);
     // SAFETY: see `covers`.
     unsafe {
         SMBUS_OK = smbus;
         EHCI_OK = ehci;
         SD_OK = sd;
+        ATH_OK = ath;
     }
     let line = format!(
-        "drivers: smbus={} ehci={} sd={}",
+        "drivers: smbus={} ehci={} sd={} ath={}",
         u8::from(smbus),
         u8::from(ehci),
-        u8::from(sd)
+        u8::from(sd),
+        u8::from(ath)
     );
     serial_println!("{}", line);
     report(&line, 0xED);

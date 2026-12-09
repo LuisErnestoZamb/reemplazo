@@ -25,6 +25,7 @@ mod ahci;
 mod apps;
 mod ata;
 mod ata_pci;
+mod ath;
 mod bigstack;
 mod blockcache;
 mod bootinfo;

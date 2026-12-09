@@ -82,6 +82,11 @@ ahci-wire = { path = "../ahci-wire" }
 # forbid(unsafe_code), adversarially host-tested (the MMIO `unsafe`
 # glue stays in kernel/src/sky2.rs).
 sky2-wire = { path = "../sky2-wire" }
+# Atheros AR5418 Wi-Fi chip (168c:0024) — the MacBook2,1's WiFi: register
+# layouts, EEPROM parsing, descriptor/status decode, PHY initvals. From-scratch
+# under dependency-policy exception (a): zero deps, forbid(unsafe_code),
+# adversarially host-tested; the MMIO/PCI/DMA glue lives in kernel/src/ath.rs.
+ath-wire = { git = "https://github.com/LuisErnestoZamb/ar5418-wire.git", rev = "68e07457003013edc5b1e93d1498471ef2d0479b" }
 # SSH key exchange (S2, docs/git-ssh-deps.md §B.1): audited dalek
 # crates for X25519/Ed25519, `default-features = false` (no getrandom,
 # no serde, no alloc — `static_secrets` only). Review recorded in the
