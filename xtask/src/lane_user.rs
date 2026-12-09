@@ -223,6 +223,17 @@ fn smoke_user_std(root: &Path) -> bool {
     }
     // Reassemble the image from the restaged tree (grub-mkrescue always
     // runs in the tools container — the build.rs backend contract).
+    //
+    // The previous `os.iso` must go first: mkrescue writes its output
+    // *inside* the tree it packs (`-o /work/os.iso /work`), so a
+    // pre-existing image is enumerated mid-write — libisofs's "Size of
+    // file /work/os.iso has changed" MISHAP, xorriso SORRY 32. The
+    // original build never hits this because `iso_inner_ex` starts from
+    // a removed `target/iso-root`.
+    if let Err(e) = std::fs::remove_file(iso_root.join("os.iso")) {
+        eprintln!("smoke-user-std: cannot remove the previous os.iso: {e}");
+        return false;
+    }
     if !sh(root, "docker", &["build", "-t", TOOLS_IMAGE, "tools"]) {
         return false;
     }
