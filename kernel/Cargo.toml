@@ -121,6 +121,17 @@ gptwire = { path = "../gptwire" }
 net = { path = "../net" }
 pci = { path = "../pci" }
 rtc = { path = "../rtc" }
+# GMA950 display driver (issue #24, operator 2026-12-08): consumed from the
+# sibling `drivers` repository as a **git dependency pinned by `rev`** — the
+# exact mechanism this file already uses for `embedded-tls` and
+# `embassy-crypto`/`embassy-crypto-rustcrypto`, so the resolution rules
+# (Cargo.lock pin, warm-cache `--offline`, cold-cache needs one fetch) are
+# the ones this build has today: no `vendor/` source replacement, no
+# submodule, no sibling-path checkout. Declared here as the consumption
+# proof; `cargo xtask check` compiles it for `x86_64-unknown-none`. The
+# register-level implementation lands with the GMA950 milestone (research
+# issue in flight) — the MMIO `unsafe` glue stays in `kernel/src/`.
+gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "c5870faddb73323261305b9dcfab07a867f396a2" }
 # COM1 register I/O (polled TX/RX): default features are empty — no
 # nightly, no alloc; only `bitflags` beyond it.
 uart_16550 = "0.9"

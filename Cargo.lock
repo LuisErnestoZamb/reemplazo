@@ -531,6 +531,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "gma950"
+version = "0.1.0"
+source = "git+https://github.com/LuisErnestoZamb/drivers.git?rev=c5870faddb73323261305b9dcfab07a867f396a2#c5870faddb73323261305b9dcfab07a867f396a2"
+
+[[package]]
 name = "gptwire"
 version = "0.1.0"
 
@@ -803,6 +808,7 @@ dependencies = [
  "git-pack",
  "git-pktline",
  "git-store",
+ "gma950",
  "gptwire",
  "hmac",
  "linked_list_allocator",
