@@ -322,27 +322,35 @@ const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 // Live chat scene painted through GPUI (G5): the window hosts the active tab,
 // so the final capture shows chat, not the original fixed G3 scene.
 //
-// Visualization contract (packet: VISUAL MODERNIZATION, AA text + theme pass):
-// the client is no longer an 8×8 bitmap scene. Text is `fontkit`-antialiased
-// at UI_TEXT_SIZE (13 px), the header is theme::CHIP_ACTIVE with a solid icon
-// and a title glyph, the body is theme::PANEL (chat) / SURFACE_SUNKEN (editor),
-// the input is a sunken field with an ACCENT prompt marker and an ACCENT send
-// button, and separators are theme::BORDER. Every probe below is a **solid**
-// surface or a fully covered glyph pixel, so it proves the render without
-// pinning a font's antialiasing curve.
-const CHAT_HDR: u32 = 0x2E6DA4; // theme::CHIP_ACTIVE
-const CHAT_BG: u32 = 0x1B2430; // theme::PANEL
-const CHAT_FG: u32 = 0xF4F7FA; // theme::TEXT
-const CHAT_FIELD: u32 = 0x080D12; // theme::SURFACE_SUNKEN
-const CHAT_ACCENT: u32 = 0x2266AA; // theme::ACCENT
-const SEPARATOR: u32 = 0x9CB2C5; // theme::BORDER
-// G4 editor scene pixels: header band, a title glyph, the selection band on
-// the cursor row, status bar and the typed/absent `-` ink.
-const EDITOR_HDR: u32 = CHAT_HDR;
-const EDITOR_FG: u32 = CHAT_FG;
-const EDITOR_BG: u32 = 0x080D12; // theme::SURFACE_SUNKEN
-const EDITOR_ROW: u32 = 0x212C3A; // theme::blend(PANEL, PANEL_RAISED, 70)
-const EDITOR_STATUS: u32 = 0x24303E; // theme::PANEL_RAISED
+// Visualization contract (packet: UI REDESIGN 2026, dark-gray browser-style):
+// - Header band: theme::CHIP_ACTIVE (0x2266AA blue accent for active tab)
+// - Content body: theme::SURFACE_SUNKEN (#111 near-black)
+// - Input field: sunken with ACCENT prompt marker
+// - Submit button: ACCENT blue
+// - Borders: theme::BORDER (#333 subtle gray)
+// - Text: theme::TEXT (light gray near-white)
+//
+// Every probe below is a **solid** surface or a fully covered glyph pixel,
+// so it proves the render without pinning a font's antialiasing curve.
+const CHAT_HDR: u32 = 0x2266AA; // theme::CHIP_ACTIVE (blue accent)
+const CHAT_BG: u32 = 0x1E1E1E; // theme::PANEL (near-black #1e1e1e)
+const CHAT_FG: u32 = 0xF4F7FA; // theme::TEXT (light gray)
+const CHAT_FIELD: u32 = 0x111111; // theme::SURFACE_SUNKEN (#111)
+const CHAT_ACCENT: u32 = 0x2266AA; // theme::ACCENT (blue)
+const SEPARATOR: u32 = 0x333333; // theme::BORDER (#333 subtle)
+
+/// G4 editor scene pixels: header band, a title glyph, the selection band on
+/// the cursor row, status bar and the typed/absent `-` ink.
+#[allow(dead_code)] // FOCUS_RING is a probe value for future focus ring tests
+pub const FOCUS_RING: u32 = 0x5DA8FF;
+
+/// G4 editor scene pixels: header band, a title glyph, the selection band on
+/// the cursor row, status bar and the typed/absent `-` ink.
+const EDITOR_HDR: u32 = CHAT_HDR; // blue accent for header
+const EDITOR_FG: u32 = CHAT_FG; // light gray for text
+const EDITOR_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN (#111)
+const EDITOR_ROW: u32 = 0x262626; // theme::blend(PANEL, PANEL_RAISED, 70)
+const EDITOR_STATUS: u32 = 0x2A2A2A; // theme::PANEL_RAISED (#2A2A2A)
 
 /// The lane's HMP channel. Shared with `lane_tabshell` (`pub(crate)`): both
 /// lanes drive a headless QEMU through the same monitor, and a second copy of

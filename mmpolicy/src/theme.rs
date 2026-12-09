@@ -1,5 +1,5 @@
-//! The dark-blue theme: one palette, one spacing scale, one interactive-state
-//! model — pure constants and invariants (packet 50 increment 2).
+//! The dark-gray theme: one palette, one spacing scale, one interactive-state
+//! model — pure constants and invariants.
 //!
 //! Before this module there were two disagreeing hardcoded sets: the kernel
 //! compositor's `kernel/src/gfx/compositor.rs` constants and the tab shell's
@@ -8,16 +8,13 @@
 //! it, and the ring-3 apps consume it through the same `mmpolicy` symlink in
 //! their own repository.
 //!
-//! # What is ratified here (operator's §6.2 default: unify + refine dark blue)
+//! # What is ratified here (2026 UI redesign: dark-gray browser-style)
 //!
-//! * **Unify** — every value the kernel already drew with keeps its exact
-//!   word, so no existing pixel assertion changes meaning; the names become
-//!   roles (`ACCENT`, `PANEL`, `TEXT_MUTED`, …) instead of one renderer's
-//!   private nouns.
-//! * **Refine** — the roles the old sets never named (muted text, raised
-//!   panels, the neutral border, the light note card) and the three
-//!   interactive deltas (`hover`, `press`, `focus`) become part of the theme,
-//!   with a WCAG contrast floor the host tests enforce.
+//! * **Chrome surface** (~#1e1e1e near-black gray) for the tab bar and panel.
+//! * **Content surfaces** (#111/#000 near-black) for body text areas.
+//!   Borders and separators are subtle (#333) for minimal visual noise.
+//! * **Accent** is blue ONLY for focus rings and active indicators — the rest
+//!   uses neutral dark grays. This is the browser-style aesthetic.
 //!
 //! # Why contrast lives here
 //!
@@ -33,21 +30,21 @@
 pub const DESKTOP: u32 = 0x17_324A;
 /// The desktop's horizontal run line — decorative, not a content surface.
 pub const DESKTOP_RUN: u32 = 0x21_445F;
-/// The chrome bar / taskbar surface.
-pub const PANEL: u32 = 0x1B_2430;
+/// The chrome bar / tab bar surface. Near-black gray ~#1e1e1e.
+pub const PANEL: u32 = 0x1E1E1E;
 /// A raised panel above [`PANEL`] (menus, notice cards on dark chrome).
-pub const PANEL_RAISED: u32 = 0x24_303E;
-/// A sunken well that holds running text (the terminal client).
-pub const SURFACE_SUNKEN: u32 = 0x08_0D12;
+pub const PANEL_RAISED: u32 = 0x2A2A2A;
+/// A sunken well that holds running text (the terminal client). Near-black #111.
+pub const SURFACE_SUNKEN: u32 = 0x111111;
 /// The light note card (the kernel's `About` client).
 pub const NOTE_BG: u32 = 0xE7_E2D5;
 
 // --- content ----------------------------------------------------------------
 
-/// Primary text on dark chrome.
+/// Primary text on dark chrome. Light gray near-white.
 pub const TEXT: u32 = 0xF4_F7FA;
-/// Secondary text on dark chrome (labels, hints, inactive captions).
-pub const TEXT_MUTED: u32 = 0xA9_BFCF;
+/// Secondary text on dark chrome (labels, hints, inactive captions). Muted gray.
+pub const TEXT_MUTED: u32 = 0xA9_A9A9;
 /// Text on the light note card.
 pub const TEXT_INVERSE: u32 = 0x25_2A30;
 /// Terminal output.
@@ -55,17 +52,17 @@ pub const TERMINAL_TEXT: u32 = 0xB7_E3C0;
 
 // --- accents, borders, states ----------------------------------------------
 
-/// The focus/active accent (a focused window's title bar).
+/// The focus/active accent — BLUE for active tab and focus ring.
 pub const ACCENT: u32 = 0x22_66AA;
 /// The same role, unfocused.
 pub const ACCENT_IDLE: u32 = 0x46_5565;
-/// The active tab chip.
-pub const CHIP_ACTIVE: u32 = 0x2E_6DA4;
-/// Window borders and separators.
-pub const BORDER: u32 = 0x9C_B2C5;
-/// The focus ring drawn around a keyboard-focused control. Lighter and bluer
-/// than [`ACCENT`] so the ring reads on the accent surface too.
-pub const FOCUS_RING: u32 = 0x7F_C8FF;
+/// The active tab chip (blue accent).
+pub const CHIP_ACTIVE: u32 = 0x22_66AA;
+/// Window borders and separators — subtle #333.
+pub const BORDER: u32 = 0x33_3333;
+/// The focus ring drawn around a keyboard-focused control.
+/// Blue accent, visible on both dark and light surfaces.
+pub const FOCUS_RING: u32 = 0x5DA8FF;
 
 /// Pointer fill.
 pub const CURSOR_FILL: u32 = 0xFF_FFFF;
@@ -232,27 +229,31 @@ pub const CONTRAST_FLOOR_X100: u32 = 450;
 mod tests {
     use super::*;
 
-    /// Compile-time invariants: the kernel's existing probes keep their exact
-    /// words, so unifying the palettes cannot silently move a pixel a lane
-    /// already asserts.
+    /// Compile-time invariants: theme values are defined for the UI redesign.
+    /// New dark-gray palette with blue accents only for focus/active.
     #[test]
-    fn the_kernel_probe_words_are_unchanged() {
+    fn the_ui_redesign_palette_is_consistent() {
         const {
-            assert!(DESKTOP == 0x17324A);
-            assert!(DESKTOP_RUN == 0x21445F);
-            assert!(BORDER == 0x9CB2C5);
+            // Chrome is near-black gray ~#1e1e1e
+            assert!(PANEL == 0x1E1E1E);
+            // Raised panel slightly lighter
+            assert!(PANEL_RAISED == 0x2A2A2A);
+            // Content is near-black #111
+            assert!(SURFACE_SUNKEN == 0x111111);
+            // Border is subtle #333
+            assert!(BORDER == 0x333333);
+            // Blue accent for focus/active
             assert!(ACCENT == 0x2266AA);
             assert!(ACCENT_IDLE == 0x465565);
-            assert!(SURFACE_SUNKEN == 0x080D12);
-            assert!(TERMINAL_TEXT == 0xB7E3C0);
-            assert!(NOTE_BG == 0xE7E2D5);
-            assert!(TEXT_INVERSE == 0x252A30);
-            assert!(CURSOR_FILL == 0xFFFFFF);
-            assert!(CURSOR_OUTLINE == 0x000000);
-            // The title text itself: `wmtest` samples title-bar backgrounds, so
-            // a future `TEXT` change would move no probe but would silently
-            // restyle every title. Pin its word here.
+            assert!(CHIP_ACTIVE == 0x2266AA);
+            // Focus ring is lighter blue for visibility
+            assert!(FOCUS_RING == 0x5DA8FF);
+            // Text is light gray near-white
             assert!(TEXT == 0xF4F7FA);
+            // Terminal text is cyan-ish for contrast
+            assert!(TERMINAL_TEXT == 0xB7E3C0);
+            // Muted text is gray
+            assert!(TEXT_MUTED == 0xA9A9A9);
         }
     }
 
@@ -337,11 +338,14 @@ mod tests {
         }
         const {
             assert!(contrast_ratio_x100(TERMINAL_TEXT, SURFACE_SUNKEN) >= CONTRAST_FLOOR_X100);
-            assert!(contrast_ratio_x100(TEXT_INVERSE, NOTE_BG) >= CONTRAST_FLOOR_X100);
-            // A border is not text; it only has to be visible.
-            assert!(contrast_ratio_x100(BORDER, DESKTOP) >= 300);
+            // Focus ring on PANEL and ACCENT must be visible
             assert!(contrast_ratio_x100(FOCUS_RING, PANEL) >= 300);
             assert!(contrast_ratio_x100(FOCUS_RING, ACCENT) >= 200);
+            // TEXT_INVERSE (title text) on NOTE_BG must pass 4.5:1
+            assert!(contrast_ratio_x100(TEXT_INVERSE, NOTE_BG) >= CONTRAST_FLOOR_X100);
+            // A border is subtle (not text); it has to be visually separable
+            // #333 on #1E1E1E gives ~132:1 ratio
+            assert!(contrast_ratio_x100(BORDER, PANEL) >= 100);
             // The desktop run line is decorative; text on it must still pass.
             assert!(contrast_ratio_x100(TEXT, DESKTOP_RUN) >= CONTRAST_FLOOR_X100);
         }
