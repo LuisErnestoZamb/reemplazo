@@ -1,6 +1,7 @@
 # Agent briefs — the working set
 
-**Read this file first.** An agent loads `00-current-state.md` (open work) plus
+**Read this file first.** An agent loads the **open GitHub issues** (open work —
+the `00-current-state.md` ledger was retired on 2026-12-09, issue #18) plus
 **one** brief for its stage. Finished work lives in the git history, not here.
 
 The authoritative living roadmap is `docs/roadmap.md`; the briefs are the
@@ -15,13 +16,12 @@ execution packets derived from it. When the two disagree, the roadmap wins.
   their conclusions go into the ledger decision or the commit message, the
   report stays in the scratch dir.
 - Docs-only commits are limited to the durable records
-  (`00-current-state.md`, `91-decisions-ledger.md`, the roadmap) and are
+  (`91-decisions-ledger.md`, the roadmap) and are
   **batched** — ideally riding along with the code commit they describe.
   Target: **≤ 1 docs commit per milestone**.
 - A new brief file is created only for a **multi-session slice**. Single-PR
   work carries its acceptance gate in the commit message.
-- Budgets: a brief ≤ 400 lines; the
-  ledger grows only by decisions; `00-current-state.md` ≤ 120 lines.
+- Budgets: a brief ≤ 400 lines; the ledger grows only by decisions.
 
 ## Operating rules
 

@@ -7,8 +7,9 @@ is cut into stages, and each stage has a self-contained brief that names its
 files, its acceptance gate, its verification commands and its risks — so you
 can pick up one slice without carrying the whole conversation.
 
-- `docs/agent-briefs/00-current-state.md` — the ledger: what landed, what is in
-  flight, the live ABI, the budgets, the marker chains, what is blocked.
+- **Open work = the open GitHub issues** (`gh issue list`) — the
+  `00-current-state.md` ledger was retired on 2026-12-09 (issue #18): every
+  open item lives in an issue; landed work lives in `git log`.
 - `docs/agent-briefs/README.md` — the stage map and the operating rules.
 - `docs/agent-briefs/91-decisions-ledger.md` — decisions that are already
   settled; do not relitigate them.
@@ -169,11 +170,10 @@ directory's durable records. **Keep it trimmed:**
    report lives in the scratch dir.
 3. **Docs-only commits are batched** — ideally ride along with the code commit
    they describe. Hard target: **≤ 1 docs commit per milestone**, and only for
-   the durable records (`00-current-state.md`, `91-decisions-ledger.md`,
-   `docs/roadmap.md`).
+   the durable records (`91-decisions-ledger.md`, `docs/roadmap.md`).
 4. **New brief files only for multi-session slices.** Single-PR work carries
    its acceptance gate in the commit message.
 5. **Budgets:** a brief ≤ 400 lines (exception: the open GPUI packet `31`);
-   `00-current-state.md` ≤ 120 lines; the ledger grows only by decisions.
+   the ledger grows only by decisions.
    Exceeding a budget is a finding to fix in the same slice, not a new docs
    commit.

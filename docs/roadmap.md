@@ -8,8 +8,7 @@ subsystem documents; this file owns sequencing, portability debt, and acceptance
 
 **Execution packets:** the work is also cut into stages with self-contained briefs in
 `docs/agent-briefs/` — see `docs/agent-briefs/README.md` for the stage map,
-`docs/agent-briefs/00-current-state.md` for the ledger of what landed and what is in
-flight, and `docs/agent-briefs/91-decisions-ledger.md` for the decisions that are already
+`docs/agent-briefs/91-decisions-ledger.md` for the decisions that are already
 settled. This file remains the authority on sequencing and acceptance gates; a brief that
 disagrees with it is stale.
 

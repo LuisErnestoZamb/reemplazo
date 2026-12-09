@@ -304,7 +304,8 @@ secret scan, the Kimi cap, the doc budgets, the git prohibitions all hold):**
    `reset`/`stash`/`checkout --`/`--amend`/`add -A` blocked on the shared
    checkout.
 6. **M6 — a worktree by default for every coder** + the
-   `00-current-state.md` in-flight table becomes the visible queue
+   `00-current-state.md` in-flight table (retired 2026-12-09, issue #18 —
+   open work now lives in the GitHub issues) becomes the visible queue
    (reviewer / lane / disputed-file columns).
 7. **M7 — the process debts are cleared**: the stale `model-fleet` skill is
    synced to D-31/D-34/D-39/D-41 (it still described Kimi as *the* first
