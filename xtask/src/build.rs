@@ -586,7 +586,7 @@ pub(crate) fn build_user_sshd(root: &Path) -> Option<PathBuf> {
     let uroot = userland_src(root)?;
     let elf = build_ring3(root, "sshd", "user-sshd", &uroot.join("user/sshd/target"))?;
     let len = std::fs::metadata(&elf).ok()?.len();
-    if len > HELLO_MODULE_CAP as u64 {
+    if len > HELLO_MODULE_CAP {
         eprintln!(
             "xtask sshd3: {} is {len} B, above the {HELLO_MODULE_CAP} B module cap",
             elf.display()

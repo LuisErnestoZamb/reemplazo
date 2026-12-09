@@ -271,10 +271,11 @@ pub(crate) fn run_ring3_probe(container: &str, serial: &Path) -> bool {
         );
         return false;
     }
-    // 23 bytes = the whole banner; `dd` returns as soon as it has them.
+    // 23 bytes = the whole banner; `head -c` loops until it has them, so a
+    // banner split across TCP segments still yields the full line.
     let script = format!(
         "timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{SSHD3_HOST_PORT}; \
-         dd bs={} count=1 <&3 2>/dev/null'",
+         head -c {} <&3'",
         SSHD3_BANNER.len()
     );
     let out = Command::new("docker")
