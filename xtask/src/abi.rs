@@ -1396,6 +1396,134 @@ mod tests {
             "kernel NR_* cross-module name collisions changed. Left is detected, right is KNOWN_KERNEL_NAME_COLLISIONS. Fix a new collision or record it deliberately; do not import an NR_* name without checking its module and number."
         );
     }
+
+    /// ABI 74–76 must be wired end to end: the kernel declares the three
+    /// numbers in `userland/syscall.rs`, `dispatch_inner` routes them to the
+    /// `userland/clip.rs` dispatcher, and that module is registered on the
+    /// userland surface. A number declared but never dispatched would answer
+    /// `ENOSYS` forever while the docs and `userlib` claimed the call existed.
+    #[test]
+    fn clipboard_syscalls_are_dispatched_from_the_chain() {
+        use crate::f15_pins::tests::{block_after, code};
+
+        let kernel = code("kernel/src/userland/clip.rs");
+        let dispatch = block_after(&kernel, "pub fn dispatch_clip(", "clip.rs");
+        for arm in [
+            "NR_CLIP_SET => sys_clip_set(args[0], args[1]),",
+            "NR_CLIP_GET => sys_clip_get(args[0], args[1]),",
+            "NR_CLIP_CLEAR => sys_clip_clear(),",
+        ] {
+            assert!(
+                dispatch.contains(arm),
+                "clip.rs: dispatch_clip is missing the arm `{arm}`"
+            );
+        }
+        let chain = code("kernel/src/userland/syscall.rs");
+        let arm = block_after(
+            &chain,
+            "n @ (NR_CLIP_SET | NR_CLIP_GET | NR_CLIP_CLEAR) =>",
+            "dispatch_inner",
+        );
+        assert!(
+            arm.contains("super::clip::dispatch_clip(n, args)"),
+            "syscall.rs: the clipboard arm must dispatch through clip::dispatch_clip"
+        );
+        let modules = code("kernel/src/userland/mod.rs");
+        assert!(
+            modules.contains("pub mod clip;"),
+            "userland/mod.rs: the clip module is not registered"
+        );
+    }
+
+    /// `clip_get` is fail-closed in a specific order: validate the destination,
+    /// stage the selection, refuse a too-small destination, and only then copy.
+    /// A reorder that copies first would partially fill a caller buffer on
+    /// `EINVAL`, which the ring-3 proof explicitly forbids.
+    #[test]
+    fn clip_get_refuses_a_small_buffer_before_any_user_store() {
+        use crate::f15_pins::tests::{block_after, code, index_of};
+
+        let kernel = code("kernel/src/userland/clip.rs");
+        let get = block_after(&kernel, "fn sys_clip_get(", "clip.rs");
+        let validate = index_of(get, "userptr::validate_write(buf, cap)", "sys_clip_get");
+        let stage = index_of(get, "clipboard::get(stage())", "sys_clip_get");
+        let size_check = index_of(get, "if staged > cap", "sys_clip_get");
+        let store = index_of(get, ".write(*byte)", "sys_clip_get");
+        assert!(
+            validate < stage && stage < size_check && size_check < store,
+            "sys_clip_get must validate, stage, size-check and only then store"
+        );
+        assert!(
+            get[size_check..store].contains("return EINVAL"),
+            "a destination smaller than the selection must return EINVAL before any store"
+        );
+        assert!(
+            !get.contains("copy_from_slice"),
+            "sys_clip_get must not copy into user memory before the size check"
+        );
+    }
+
+    /// `clip_set` rejects an oversized payload **before** reading the user
+    /// buffer, and the substrate's two errors both map to `EINVAL` — the table
+    /// in §4 promises exactly that pair and no other errno.
+    #[test]
+    fn clip_set_refuses_oversize_before_reading_and_mirrors_clip_error() {
+        use crate::f15_pins::tests::{block_after, code, index_of};
+
+        let kernel = code("kernel/src/userland/clip.rs");
+        let set = block_after(&kernel, "fn sys_clip_set(", "clip.rs");
+        let cap = index_of(set, "<= CLIPBOARD_CAP", "sys_clip_set");
+        let read = index_of(set, "userptr::validated_slice(buf, len)", "sys_clip_set");
+        let call = index_of(set, "clipboard::set(bytes)", "sys_clip_set");
+        assert!(
+            cap < read && read < call,
+            "sys_clip_set must bound the length, validate, then replace"
+        );
+        let errno = block_after(&kernel, "fn errno(error: ClipError)", "clip.rs");
+        assert!(
+            errno.contains("ClipError::TooLarge | ClipError::BufferTooSmall => EINVAL"),
+            "both ClipError variants must map to EINVAL (docs §4)"
+        );
+    }
+
+    /// `userlib` must expose the three wrappers with the right syscall number
+    /// and argument shape, and the ring-3 `hello` module must actually call the
+    /// proof — a wrapper nobody uses proves nothing at runtime.
+    #[test]
+    fn userlib_and_the_ring3_proof_mirror_the_clipboard_abi() {
+        use crate::f15_pins::tests::code;
+
+        let lib = code("userlib/src/lib.rs");
+        for needle in [
+            "pub fn clip_set(bytes: &[u8]) -> i64",
+            "arch::syscall2(NR_CLIP_SET, bytes.as_ptr() as u64, bytes.len() as u64)",
+            "pub fn clip_get(buf: &mut [u8]) -> i64",
+            "arch::syscall2(NR_CLIP_GET, buf.as_mut_ptr() as u64, buf.len() as u64)",
+            "pub fn clip_clear() -> i64",
+            "arch::syscall0(NR_CLIP_CLEAR)",
+        ] {
+            assert!(lib.contains(needle), "userlib is missing `{needle}`");
+        }
+        let main = code("user/net/src/main.rs");
+        assert!(
+            main.contains("mod clipboard;") && main.contains("clipboard::prove();"),
+            "user/net/src/main.rs must own and call the clipboard proof"
+        );
+        let proof = code("user/net/src/clipboard.rs");
+        assert!(
+            proof.contains("clip_get(&mut small) == sys::EINVAL")
+                && proof.contains("clip_set(&oversize) == sys::EINVAL"),
+            "the ring-3 proof must exercise both fail-closed paths"
+        );
+        let uroot = crate::lane_common::userland_root(&repo_root())
+            .expect("the sibling userland checkout must be present");
+        let raw = std::fs::read_to_string(uroot.join("user/net/src/clipboard.rs"))
+            .expect("cannot read the ring-3 clipboard proof");
+        assert!(
+            raw.contains("CLIPBOARD_OK"),
+            "the proof must emit the CLIPBOARD_OK marker the smoke-user chain asserts"
+        );
+    }
 }
 
 /// D1b F3-4: host-side pins for the kernel half of the policy contract. Keep

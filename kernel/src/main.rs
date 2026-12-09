@@ -73,7 +73,8 @@ mod vga;
 
 // The network chain runs on smoltcp (docs/smoltcp-eval.md — M2):
 // e1000 is the phy::Device, the old per-protocol drivers are gone.
-#[allow(dead_code)] // UAL-9 substrate: no settled ABI/GUI consumer wired yet (see roadmap UAL-9).
+#[allow(dead_code)]
+// ABI 74–76 (`userland/clip.rs`) wraps set/get/clear; `len`/`is_empty` still have no consumer.
 mod clipboard;
 mod clock;
 mod console;

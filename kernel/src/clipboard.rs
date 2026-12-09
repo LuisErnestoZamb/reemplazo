@@ -1,9 +1,8 @@
 //! Kernel-side clipboard/selection substrate (UAL-9).
 //!
-//! This is **not** a syscall ABI and exposes no ring-3 interface. It is a
-//! minimal in-tree buffer that a later settled ABI (see `docs/roadmap.md`
-//! UAL-9) can wrap. No design for that ABI exists today; this module
-//! intentionally invents none.
+//! The global ring-3 ABI lives in `userland/clip.rs` (syscalls 74–76).
+//! This module owns only the bounded selection bytes and their serialization;
+//! the syscall layer owns user-pointer validation and errno mapping.
 //!
 //! # Contract
 //!
@@ -86,8 +85,8 @@ pub(crate) fn set(src: &[u8]) -> Result<(), ClipError> {
     }
     guarded(|buf, len| {
         buf[..src.len()].copy_from_slice(src);
-        // Clear the tail so stale bytes never leak through a future API that
-        // might expose the backing storage (none exists today).
+        // Clear the tail so stale bytes never leak through any future API
+        // that might expose the backing storage.
         let mut i = src.len();
         while i < *len {
             buf[i] = 0;

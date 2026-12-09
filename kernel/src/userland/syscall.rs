@@ -78,6 +78,14 @@ pub const NR_SOCK_CLOSE2: u64 = 72;
 /// `sock_open() -> fd` (73): allocate the process's server-mode listener.
 pub const NR_SOCK_OPEN: u64 = 73;
 
+// --- Clipboard syscalls (ABI 74–76, issue #14) ----------------------------
+/// `clip_set(buf, len) -> 0`: replace the system-wide selection.
+pub const NR_CLIP_SET: u64 = 74;
+/// `clip_get(buf, len) -> bytes`: copy the whole selection, never a prefix.
+pub const NR_CLIP_GET: u64 = 75;
+/// `clip_clear() -> 0`: scrub and empty the system-wide selection.
+pub const NR_CLIP_CLEAR: u64 = 76;
+
 // --- Errno values (negative returns, mirrored in `userlib`) --------------
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
@@ -149,6 +157,15 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
             d5b::sys_mem_map_aligned(frame.rdi, frame.rsi, frame.rdx),
             ptr,
         ),
+        n @ (NR_CLIP_SET | NR_CLIP_GET | NR_CLIP_CLEAR) => {
+            let args = [
+                frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+            ];
+            match super::clip::dispatch_clip(n, args) {
+                Some(ret) => (ret, ptr),
+                None => (ENOSYS, ptr),
+            }
+        }
         n @ (super::thread::NR_THREAD_CREATE
         | super::thread::NR_THREAD_JOIN
         | super::thread::NR_THREAD_EXIT

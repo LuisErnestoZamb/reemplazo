@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–73)
+# Userland syscall ABI (live, numbers 0–76)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 68 ratified numbers spanning `0..=73`, all with handlers.
+whole live surface is the 71 ratified numbers spanning `0..=76`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -22,7 +22,7 @@ Number 58 and range `62..=66` remain reserved.
   the version in a manifest line (`name abi-version len`). The kernel refuses the
   whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
   loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
-  `0..=73`.
+  `0..=76`.
 
 ## 1. Mechanism
 
@@ -68,7 +68,7 @@ handle, a pid) — it is not normalized to `0`.
 
 ## 3. Dispatch chain
 
-`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles seventeen numbers inline and
+`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles twenty numbers inline and
 lets everything else fall through a fixed chain of per-subsystem dispatchers:
 
 ```text
@@ -77,6 +77,8 @@ inline:      0 write · 1 exit · 2 yield · 3 time · 31 mmap · 32 munmap
              · 45 random_bytes · 51 mem_map_aligned
              · 52 thread_create · 53 thread_join · 54 thread_exit · 55 tls_set
              · 56 futex_wait · 57 futex_wake (inline because they can return a peer frame)
+             · 74 clip_set · 75 clip_get · 76 clip_clear
+               (inline arm → `userland::clip::dispatch_clip`)
 chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → pipe::dispatch_pipe       (60, and pipe-tagged 11 … 13 only)
            → fs::dispatch_fs            (10 … 15, 46 … 49)
@@ -96,7 +98,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 68 ratified numbers. Number 58 and range `62..=66` remain
+The table lists the 71 ratified numbers. Number 58 and range `62..=66` remain
 reserved. "Failure"
 lists the errno values the handler can actually return.
 
@@ -170,6 +172,9 @@ lists the errno values the handler can actually return.
 | 71 | `sock_recv2` | `fd: i64, buf: *mut u8, len: u64` | bytes copied, `0` on close | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 72 | `sock_close2` | `fd: i64` | `0` | `-1` `EINVAL` |
 | 73 | `sock_open` | `()` | fd (this process's one server-mode listener handle) | `-1` `EINVAL`, `-13` `EPERM` |
+| 74 | `clip_set` | `buf: *const u8, len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT` |
+| 75 | `clip_get` | `buf: *mut u8, len: u64` | bytes copied (`0` when the selection is empty) | `-1` `EINVAL`, `-2` `EFAULT` |
+| 76 | `clip_clear` | `()` | `0` | — |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -420,6 +425,24 @@ the table above records.
   at EOF; writes may be short, return `EAGAIN` when full, and return `EPERM`
   after every reader closes.
 
+- **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the
+  ring-3 face of the kernel-owned 4 KiB selection buffer
+  (`kernel/src/clipboard.rs`, wrapped by `kernel/src/userland/clip.rs`). Access
+  is **global by operator decision (issue #14)**: any ring-3 program may
+  replace, read or clear the selection, so there is no owner table and no
+  `EPERM` path. `clip_set` replaces the whole selection; a payload over 4096
+  bytes is `EINVAL` **before** the user buffer is read, and the previous
+  selection is unchanged on every refusal. `clip_get` copies the selection out
+  and returns its byte count; a destination smaller than the selection is
+  `EINVAL` and is left **byte-for-byte untouched** (the selection is staged in
+  kernel memory first, so no partial copy is possible), and an empty selection
+  returns `0`. `clip_clear` empties and scrubs the buffer and cannot fail.
+  Both buffer calls go through `userptr` (read for `set`, `PRESENT+USER+R/W`
+  write for `get`), so an unregistered range is `EFAULT` and an over-64 KiB
+  length is `EINVAL`. The substrate's `ClipError` set maps one-to-one onto
+  `EINVAL`: its two failures are malformed requests, never permission or
+  memory-exhaustion refusals.
+
 - **67–73 socket syscalls** (`sock_bind`, `sock_listen`, `sock_accept`,
   `sock_send2`, `sock_recv2`, `sock_close2`, `sock_open`) implement the
   server-mode TCP interface. They are dispatched when `socket::register(stack)`
@@ -552,7 +575,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `fs_seek`, `fs_truncate`, `fs_unlink`, `fs_rename`, `proc_args`,
 `mem_map_aligned`, `thread_create`, `thread_join`, `thread_exit`, `tls_set`,
 `futex_wait`, `futex_wake`, `wait_any`, `pipe_create`, `spawn`,
-`waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`. Four decoding helpers sit beside them and
+`waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`,
+`clip_set`, `clip_get`, `clip_clear`. Four decoding helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
 handle for a pid — the kernel encodes only the low PID **slot**, so the
@@ -573,7 +597,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 68 handled numbers spanning `0..=73` (58 and `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 71 handled numbers spanning `0..=76` (58 and `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -11, -12, -13, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
@@ -598,7 +622,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=73` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=76` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |
