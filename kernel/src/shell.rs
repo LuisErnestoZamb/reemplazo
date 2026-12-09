@@ -318,33 +318,41 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
     match cmd {
         "help" => serial_println!(
             "commands:\n\
-             \x20 help              this list\n\
-             \x20 echo <text>       print text\n\
-             \x20 clear             clear the screen\n\
-             \x20 about             what this system is\n\
-             \x20 uptime            time since boot\n\
-             \x20 meminfo           free physical memory\n\
-             \x20 netinfo           DHCP lease + NIC/link state\n\
-             \x20 fan               SMC fan status (fan <rpm> sets a manual target, fan auto restores SMC control)\n\
-             \x20 ping <a.b.c.d>    ICMP echo roundtrip\n\
-             \x20 resolve <host>    DNS A lookup\n\
-             \x20 disks             list disks: id, model, size, wipe-marker state\n\
-             \x20 install <dev> yes guided install onto a wipe-marked disk\n\
-             \x20 netinstall <dev> yes  same, payload fetched over the network\n\
-             \x20 netinstall-real <dev> yes  same, payload from api.github.com (HTTPS)\n\
-             \x20 apps              application launcher (top bar)\n\
-             \x20 tui               full-screen TUI demo (Esc quits)\n\
-             \x20 edit              in-memory text editor (Esc quits)\n\
-             \x20 ai <message>      chat: mock, or the configured endpoint over TLS\n\
-             \x20 ai stream <msg>   streaming SSE demo against the in-container mock\n\
-             \x20 ai apply          insert a chat completion into the editor\n\
-             \x20 ai endpoint <url> https endpoint (RAM only)\n\
-             \x20 ai model <name>   model name (RAM only)\n\
-             \x20 ai key <token>    API key (RAM only, never printed)\n\
-             \x20 ai config         show the chat config (key never shown)\n\
-             \x20 ssh-auth <hex|path>  ssh publickey auth to github.com (S3)\n\
-             \x20 reboot            restart (back to the loader's next entry)\n\
-             \x20 halt              park the CPU"
+             system:\n\
+             \x20 help                        this list\n\
+             \x20 about                       what this system is\n\
+             \x20 uptime                      time since boot\n\
+             \x20 meminfo                     free physical memory\n\
+             \x20 clear                       clear the screen\n\
+             \x20 echo <text>                 print text\n\
+             network:\n\
+             \x20 netinfo                     DHCP lease + NIC/link state\n\
+             \x20 ping <a.b.c.d>              ICMP echo roundtrip\n\
+             \x20 resolve <host>              DNS A lookup\n\
+             \x20 ssh-auth <hex|path>         ssh publickey auth to github.com\n\
+             disk & install:\n\
+             \x20 disks                       list disks: id, model, size, wipe-marker state\n\
+             \x20 install <dev> yes           guided install onto a wipe-marked disk\n\
+             \x20 netinstall <dev> yes        same, payload fetched over the network\n\
+             \x20 netinstall-real <dev> yes   same, payload from api.github.com (HTTPS)\n\
+             apps & demos:\n\
+             \x20 apps                        application launcher (top bar)\n\
+             \x20 tui                         full-screen TUI demo (Esc quits)\n\
+             \x20 edit                        in-memory text editor (Esc quits)\n\
+             \x20 ai <message>                chat: mock, or the configured endpoint over TLS\n\
+             \x20 ai stream <msg>             streaming SSE demo against the in-container mock\n\
+             \x20 ai apply                    insert a chat completion into the editor\n\
+             \x20 ai endpoint <url>           https endpoint (RAM only)\n\
+             \x20 ai model <name>             model name (RAM only)\n\
+             \x20 ai key <token>              API key (RAM only, never printed)\n\
+             \x20 ai config                   show the chat config (key never shown)\n\
+             thermal:\n\
+             \x20 fan                         SMC fan status (fan <rpm> | fan auto)\n\
+             power:\n\
+             \x20 reboot                      restart (back to the loader's next entry)\n\
+             \x20 halt                        park the CPU\n\
+             remote (ssh):\n\
+             \x20 sh <builtin>                run a builtin over ssh (help, meminfo, disks...)"
         ),
         "echo" => serial_println!("{rest}"),
         // Remote-free recovery: at an unattended prompt the operator can
