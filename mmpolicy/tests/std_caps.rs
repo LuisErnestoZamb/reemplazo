@@ -21,6 +21,8 @@ const STD_STACK_BASE: u64 = USER_END - 4 * PAGE_SIZE;
 const STD_LOADER_PAGES: usize = 12;
 const STD_LOADER_VMAS: usize = 4;
 const STD_PEAK_ANONYMOUS: usize = 8;
+/// `PT_LOAD` pages of the measured ring-3 desktop boot image (430,792 B).
+const DESKTOP_LOADER_PAGES: usize = 98;
 const WORKLOAD_CYCLES: u64 = 96;
 
 fn std_vm_set() -> VmaSet {
@@ -100,18 +102,18 @@ fn std_elf_extents_and_runtime_demand_pin_the_page_and_vma_caps() {
     assert_eq!(pt_load_charge(&[(0x1000, 100), (0x1080, 100)]), (2, 1, 1));
 
     // Target measurement: 8 PT_LOAD pages + 4 stack pages = 12. The measured
-    // D4-shaped runtime peak is another 8 pages. For the future libc-backed
-    // shape, reserve the measured host/target PT_LOAD difference (76 - 8).
-    // Finally admit two eight-page workload working sets: retained chat/editor
-    // data plus the active format/rewrite peak. Thus 12 + (76 - 8) + 2*8 = 96.
+    // D4-shaped runtime peak is another 8 pages.
     assert_eq!(STD_LOADER_PAGES, 8 + 4);
     assert_eq!(STD_LOADER_PAGES + STD_PEAK_ANONYMOUS, 20);
-    assert_eq!(MAX_LIVE_PAGES, 12 + (76 - 8) + 2 * STD_PEAK_ANONYMOUS);
-    assert_eq!(MAX_LIVE_PAGES, 96);
+    // The real boot image is bigger than that probe. The ring-3 desktop's
+    // 430,792 B ELF has 40 + 11 + 47 = 98 PT_LOAD pages; with its four-page
+    // stack and two eight-page workload working sets that is 118, so the cap
+    // is the smallest 128-page bound that admits it with headroom.
+    assert_eq!(DESKTOP_LOADER_PAGES, 98);
+    const { assert!(MAX_LIVE_PAGES >= DESKTOP_LOADER_PAGES + 4 + 2 * STD_PEAK_ANONYMOUS) };
+    assert_eq!(MAX_LIVE_PAGES, 128);
     assert_eq!(MAX_PAGES_PER_MAPPING, 96);
     assert_eq!(MAX_MAPPING_BYTES, 96 * PAGE_SIZE);
-    const { assert!(MAX_LIVE_PAGES >= STD_LOADER_PAGES + STD_PEAK_ANONYMOUS) };
-    const { assert!(MAX_LIVE_PAGES >= 76 + 4) };
 
     // Four loader/stack VMAs and two surface VMAs share the array with four
     // times the measured eight-mapping anonymous peak (Vec/String growth,
@@ -136,9 +138,15 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
     );
     assert_eq!(Errno::Invalid.code(), -1);
 
-    // Loader + stack (12) plus an 84-page anonymous mapping reaches exactly 96.
+    // Loader + stack (12) plus anonymous mappings totalling 116 reach the
+    // 128-page budget exactly. A single mapping cannot do it: the per-mapping
+    // cap is 96 pages (munmap's on-stack releases array bounds it).
     let mut pages = std_vm_set();
-    reserve(&mut pages, 84);
+    reserve(&mut pages, MAX_PAGES_PER_MAPPING as u64);
+    reserve(
+        &mut pages,
+        MAX_LIVE_PAGES as u64 - STD_LOADER_PAGES as u64 - MAX_PAGES_PER_MAPPING as u64,
+    );
     assert_eq!(pages.live_pages(), MAX_LIVE_PAGES);
     let before = pages;
     assert_eq!(

@@ -83,16 +83,24 @@ pub const MAX_LIVE_VMAS: usize = 38;
 
 /// Maximum number of pages in one mapping.
 ///
-/// This matches [`MAX_LIVE_PAGES`] so one mapping can use the whole bounded
-/// live-page budget. `MAX_MAPPING_BYTES` is derived from this value.
+/// This is deliberately smaller than [`MAX_LIVE_PAGES`]: `munmap` holds one
+/// `releases` entry per page of the mapping on the 16 KiB kernel stack, so
+/// the cap is bounded by that measured frame (96 entries = 3,072 B stays
+/// under the 30 % stack gate; 128 would not). The process's total live-page
+/// budget is larger because the loader charges many small extents, not one
+/// mapping. `MAX_MAPPING_BYTES` is derived from this value.
 pub const MAX_PAGES_PER_MAPPING: usize = 96;
 
 /// Maximum number of live pages across all of a process's non-surface mappings.
 ///
-/// D1's arithmetic is 12 target loader/stack pages + the 76 - 8 host/target
-/// `PT_LOAD` difference + two eight-page chat/editor workload working sets.
-/// Surface frames use the independent budget below and never change this count.
-pub const MAX_LIVE_PAGES: usize = 96;
+/// D1's original arithmetic assumed a 12-page loader for the whole boot image.
+/// The measured ring-3 desktop ELF (430,792 B) disproves that: its three
+/// `PT_LOAD` extents are 40 + 11 + 47 = 98 pages, plus the four-page user
+/// stack, plus two eight-page chat/editor workload working sets = 118. The
+/// budget is therefore 128 pages, the smallest that admits the measured image
+/// with headroom. Surface frames use the independent budget below and never
+/// change this count.
+pub const MAX_LIVE_PAGES: usize = 128;
 
 /// Maximum number of *requested* bytes in one anonymous mapping.
 pub const MAX_MAPPING_BYTES: u64 = MAX_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
