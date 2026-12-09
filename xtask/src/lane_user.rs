@@ -87,6 +87,33 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 43] = [
     "USER_FAULT_OK",
 ];
 
+/// The `smoke-user` **std step**'s marker chain (issue #17), in emission
+/// order: the network-free `demo` boot prefix (the same nine boot markers
+/// `stdhello-test` asserts), the ELF/entry proof, then the five markers
+/// the patched-`std` consumer prints itself, then the kernel's exit
+/// marker. The consumer is `user/stdpal/examples/std-smoke.rs`, staged
+/// through `user/stdpal/link-harness/run.py --emit` — the ONE link gate
+/// (issue #11) — so a `e_entry=0` husk can never reach this chain.
+pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 17] = [
+    "BOOT_OK",
+    "VGA_OK",
+    "FB_OK",
+    "MEM_OK",
+    "ALLOC_OK",
+    "RTC_OK",
+    "PCI_OK",
+    "USB_KBD_OK",
+    "E1000_OK",
+    "ELF_OK",
+    "USER_RUN_OK",
+    "STD_LINKED_FORMAT_OK",
+    "STD_LINKED_ALLOC_OK",
+    "STD_LINKED_FS_OK",
+    "STD_LINKED_THREAD_OK",
+    "STD_LINKED_EXIT_OK",
+    "USER_RETURN_OK",
+];
+
 pub(crate) fn smoke_user(root: &Path) -> bool {
     let markers: Vec<&str> = SMOKE_USER_MARKERS.to_vec();
     let Some(waiting_index) = markers
@@ -100,6 +127,10 @@ pub(crate) fn smoke_user(root: &Path) -> bool {
     if !iso_inner(root, false, true, false, false) {
         return false;
     }
+    // Issue #17: after the ordinary ring-3 chain passes, the same lane
+    // boots a patched-`std` consumer end to end (`smoke_user_std` below);
+    // the two boots are one `smoke-user` run, so the gate hole cannot
+    // stay open behind a green first boot.
     boot_assert(
         root,
         "smoke-user",
@@ -110,6 +141,120 @@ pub(crate) fn smoke_user(root: &Path) -> bool {
         &[],
         &[],
         true,
+    ) && smoke_user_std(root)
+}
+
+/// Issue #17's step: boot a **patched-`std` ring-3 binary** end to end
+/// and observe `format!`, allocation, an FS write/read round-trip,
+/// `std::thread::spawn`/`join` with issue #2's per-thread key values and
+/// the exit path — the proof `smoke-user`'s own `hello` module (no `std`)
+/// can never give.
+///
+/// The consumer (`user/stdpal/examples/std-smoke.rs`) is built by
+/// `user/stdpal/link-harness/run.py --emit`, which runs the ONE link
+/// gate (non-zero `e_entry`, 64 KiB floor, the `std-linked.ld` overlay is
+/// the only accepted script) and the ISA scan before the ELF is written
+/// into the staged `hello` module slot. The ISO is then restaged with the
+/// network-free `demo` flag — the same flag `iso_stdhello` uses — and
+/// reassembled by `grub-mkrescue` in the tools container, because a
+/// module added after `grub-mkrescue` is not in the image (the build.rs
+/// contract, restated here for the post-boot restage).
+///
+/// `STD_SMOKE_FAIL` is a forbidden line: the consumer's own fail-closed
+/// report turns the boot red instead of letting `USER_RETURN_OK` (which
+/// the kernel prints for *every* exit code) mask it.
+fn smoke_user_std(root: &Path) -> bool {
+    let uroot = match crate::lane_common::userland_root(root) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("smoke-user-std: {e}");
+            return false;
+        }
+    };
+    let stdpal = uroot.join("user/stdpal");
+    let iso_root = root.join("target/iso-root");
+    let emit = iso_root.join("boot/hello.elf");
+    let run_py = stdpal.join("link-harness/run.py");
+    let emit_str = emit.display().to_string();
+    let run_str = run_py.display().to_string();
+    if !sh(
+        root,
+        "python3",
+        &[&run_str, "--emit", &emit_str, "--example", "std-smoke"],
+    ) {
+        eprintln!("smoke-user-std: the link gate did not accept the consumer");
+        return false;
+    }
+    // Network-free `demo` flag: the consumer proves `std`, not the net
+    // stack (the same staging `iso_inner`'s demo branch performs, done
+    // here because the lane may only restage after the first boot).
+    if let Err(e) = std::fs::write(iso_root.join("boot/demo.flag"), b"demo") {
+        eprintln!("smoke-user-std: cannot write demo.flag: {e}");
+        return false;
+    }
+    let cfg_path = iso_root.join("boot/grub/grub.cfg");
+    let cfg = match std::fs::read_to_string(&cfg_path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("smoke-user-std: cannot read {}: {e}", cfg_path.display());
+            return false;
+        }
+    };
+    if !cfg.contains("module2 /boot/hello.elf hello") {
+        eprintln!("smoke-user-std: the staged grub.cfg carries no hello module");
+        return false;
+    }
+    let cfg = if cfg.contains("module2 /boot/demo.flag demo") {
+        cfg
+    } else {
+        cfg.replacen(
+            "    boot\n",
+            "    module2 /boot/demo.flag demo\n    boot\n",
+            1,
+        )
+    };
+    if !cfg.contains("module2 /boot/demo.flag demo") {
+        eprintln!("smoke-user-std: base grub.cfg has no boot insertion point");
+        return false;
+    }
+    if let Err(e) = std::fs::write(&cfg_path, cfg) {
+        eprintln!("smoke-user-std: cannot write {}: {e}", cfg_path.display());
+        return false;
+    }
+    // Reassemble the image from the restaged tree (grub-mkrescue always
+    // runs in the tools container — the build.rs backend contract).
+    if !sh(root, "docker", &["build", "-t", TOOLS_IMAGE, "tools"]) {
+        return false;
+    }
+    let work = format!("{}:/work", iso_root.display());
+    if !sh(
+        root,
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "-v",
+            &work,
+            TOOLS_IMAGE,
+            "grub-mkrescue",
+            "-o",
+            "/work/os.iso",
+            "/work",
+        ],
+    ) {
+        eprintln!("smoke-user-std: grub-mkrescue failed");
+        return false;
+    }
+    boot_assert(
+        root,
+        "smoke-user-std",
+        &SMOKE_USER_STD_MARKERS,
+        &["STD_SMOKE_FAIL"],
+        &[],
+        SMOKE_USER_TIMEOUT,
+        &[],
+        &[],
+        false,
     )
 }
 
@@ -845,5 +990,91 @@ mod tests {
             .expect("USER_EVENT_WAITING is part of the chain");
         assert!(index + 1 < SMOKE_USER_MARKERS.len());
         assert_eq!(SMOKE_USER_MARKERS[index + 1], "USER_EVENT_OK");
+    }
+
+    /// Issue #17's std-step chain, pinned entry by entry: the
+    /// network-free `demo` boot prefix (the `stdhello-test` markers), the
+    /// ELF/entry proof, the patched-`std` consumer's five markers **in
+    /// emission order** (`std-smoke.rs` prints exactly these), and the
+    /// kernel's exit marker. A silent edit to either side — the chain
+    /// here or the consumer's `println!`s — turns this red.
+    #[test]
+    fn smoke_user_std_chain_is_pinned_in_emission_order() {
+        let expected: [&str; 17] = [
+            "BOOT_OK",
+            "VGA_OK",
+            "FB_OK",
+            "MEM_OK",
+            "ALLOC_OK",
+            "RTC_OK",
+            "PCI_OK",
+            "USB_KBD_OK",
+            "E1000_OK",
+            "ELF_OK",
+            "USER_RUN_OK",
+            "STD_LINKED_FORMAT_OK",
+            "STD_LINKED_ALLOC_OK",
+            "STD_LINKED_FS_OK",
+            "STD_LINKED_THREAD_OK",
+            "STD_LINKED_EXIT_OK",
+            "USER_RETURN_OK",
+        ];
+        assert_eq!(SMOKE_USER_STD_MARKERS, expected);
+        // The consumer markers must sit strictly between the ring-3 entry
+        // proof and the exit marker, or the chain could pass without the
+        // consumer ever running.
+        let run = SMOKE_USER_STD_MARKERS
+            .iter()
+            .position(|marker| *marker == "USER_RUN_OK")
+            .expect("USER_RUN_OK");
+        let exit = SMOKE_USER_STD_MARKERS
+            .iter()
+            .position(|marker| *marker == "USER_RETURN_OK")
+            .expect("USER_RETURN_OK");
+        assert!(run < exit);
+        assert!(
+            SMOKE_USER_STD_MARKERS[run + 1..exit]
+                .iter()
+                .all(|marker| marker.starts_with("STD_LINKED_"))
+        );
+        assert_eq!(exit - run, 6);
+    }
+
+    /// The step must be **wired**, not merely implemented: `smoke_user`
+    /// has to call `smoke_user_std(root)` after its own `boot_assert`, or
+    /// issue #17's hole reopens behind a green first boot. Structural
+    /// (comment-stripped) so a doc-comment mention cannot satisfy it.
+    #[test]
+    fn smoke_user_runs_the_std_step_after_its_own_chain() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = std::fs::read_to_string(manifest.join("src/lane_user.rs"))
+            .expect("cannot read xtask/src/lane_user.rs");
+        let anchor = "pub(crate) fn smoke_user(root: &Path) -> bool {";
+        let start = source
+            .find(anchor)
+            .expect("smoke_user must exist with this exact signature");
+        let step = source[start..]
+            .find("fn smoke_user_std")
+            .map(|offset| start + offset)
+            .expect("smoke_user_std must follow smoke_user in the file");
+        let body: String = source[start..step]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let assert_at = body
+            .find("boot_assert(")
+            .expect("smoke_user must run its own boot_assert");
+        let step_at = body
+            .find("smoke_user_std(root)")
+            .expect("smoke_user must call smoke_user_std(root)");
+        assert!(
+            step_at > assert_at,
+            "smoke_user_std(root) must run after smoke_user's boot_assert"
+        );
+        assert!(
+            body.contains("&& smoke_user_std(root)"),
+            "the std step must be gated on the ordinary chain passing"
+        );
     }
 }
