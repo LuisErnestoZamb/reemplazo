@@ -338,6 +338,10 @@ mod tests {
         }
         const {
             assert!(contrast_ratio_x100(TERMINAL_TEXT, SURFACE_SUNKEN) >= CONTRAST_FLOOR_X100);
+            // The ring-3 desktop presenter's body mapping: its default cell
+            // surface is `SURFACE_SUNKEN` and its text is `TEXT` — the same
+            // 4.5:1 floor as every other content role.
+            assert!(contrast_ratio_x100(TEXT, SURFACE_SUNKEN) >= CONTRAST_FLOOR_X100);
             // Focus ring on PANEL and ACCENT must be visible
             assert!(contrast_ratio_x100(FOCUS_RING, PANEL) >= 300);
             assert!(contrast_ratio_x100(FOCUS_RING, ACCENT) >= 200);
