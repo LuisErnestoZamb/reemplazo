@@ -301,25 +301,33 @@ const TAB_ATTR: u8 = 0x70;
 const INACTIVE_TAB_ATTR: u8 = 0x1f;
 const TAB_STARTS: [usize; 3] = [0, 9, 20];
 const WINDOW_MARKER: &str = "DESKTOP_WINDOW_OK";
-const WINDOW_X: i32 = 660;
-const WINDOW_Y: i32 = 420;
-const WINDOW_CLIENT_WIDTH: i32 = 200;
-const WINDOW_BORDER: i32 = 2;
-const WINDOW_CLIENT_TOP: i32 = 24;
-const WINDOW_FRAMEBUFFER_WIDTH: usize =
-    (WINDOW_X + WINDOW_CLIENT_WIDTH + 2 * WINDOW_BORDER) as usize;
-/// The **kernel's** compositor floor, not the window's own height.
-///
-/// The window's outer frame ends at row 596 (`WINDOW_Y + 176`), but the
-/// kernel refuses to install the ring-3 compositor on a framebuffer with
-/// fewer than **600** rows (`kernel/src/gfx/mod.rs:60` →
-/// `UnsupportedGeometry`). A harness floor of 596 would therefore admit a
-/// screen the kernel then rejects — loudly, but **after** the gate said
-/// yes. The gate must be the **stricter** of the two, or the precondition
-/// it states is a lie by one row.
+
+/// Framebuffer geometry (from kernel's compositor requirements).
+const WINDOW_FRAMEBUFFER_WIDTH: usize = 864;
 const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 
-// Live chat scene painted through GPUI (G5): the window hosts the active tab,
+/// Presenter surface geometry (framebuffer minus frame extras).
+/// FRAME_EXTRA_WIDTH = 4, FRAME_EXTRA_HEIGHT = 26 (from presenter.rs).
+#[allow(dead_code)]
+const PRESENTER_WIDTH: usize = WINDOW_FRAMEBUFFER_WIDTH - 4;
+#[allow(dead_code)]
+const PRESENTER_HEIGHT: usize = WINDOW_FRAMEBUFFER_HEIGHT - 26;
+const TAB_STRIP_HEIGHT: usize = 36;
+#[allow(dead_code)]
+const CONTENT_TOP: usize = TAB_STRIP_HEIGHT;
+
+/// GPUI content area = presenter content area (full width, below tab strip).
+const CONTENT_X: i32 = 2; // FRAME_CLIENT_LEFT
+const CONTENT_Y: i32 = 24; // FRAME_CLIENT_TOP (but content starts at tab strip bottom in presenter coords)
+/// In presenter coordinates, content starts at y=TAB_STRIP_HEIGHT (36).
+/// In framebuffer coordinates: CONTENT_Y + TAB_STRIP_HEIGHT = 24 + 36 = 60.
+const CONTENT_FRAMEBUFFER_Y: i32 = CONTENT_Y + TAB_STRIP_HEIGHT as i32;
+#[allow(dead_code)]
+const CONTENT_WIDTH: i32 = PRESENTER_WIDTH as i32;
+#[allow(dead_code)]
+const CONTENT_HEIGHT: i32 = (PRESENTER_HEIGHT - TAB_STRIP_HEIGHT) as i32;
+
+// Live chat scene painted through GPUI (G5): the content area hosts the active tab,
 // so the final capture shows chat, not the original fixed G3 scene.
 //
 // Visualization contract (packet: UI REDESIGN 2026, dark-gray browser-style):
@@ -333,6 +341,7 @@ const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 // Every probe below is a **solid** surface or a fully covered glyph pixel,
 // so it proves the render without pinning a font's antialiasing curve.
 /// CHAT scene pixels: header band, toolbar, status, prompt, send.
+// Content area origin in framebuffer: (CONTENT_X, CONTENT_FRAMEBUFFER_Y) = (2, 60).
 const CHAT_HDR: u32 = 0x1E1E1E; // theme::PANEL (near-black #1e1e1e)
 const CHAT_BG: u32 = 0x1E1E1E; // theme::PANEL (near-black #1e1e1e)
 const CHAT_FG: u32 = 0xF4F7FA; // theme::TEXT (light gray)
@@ -341,10 +350,10 @@ const CHAT_ACCENT: u32 = 0x2266AA; // theme::ACCENT (blue)
 const SEPARATOR: u32 = 0x333333; // theme::BORDER (#333 subtle)
 
 /// Presenter chrome (shell tab bar) pixels: active tab chip + body cell.
-/// The presenter paints the shell's row 0 (44px tall) across the window width.
-/// Origin in full framebuffer: (WINDOW_X + WINDOW_BORDER, WINDOW_Y + WINDOW_BORDER) = (662, 422).
+/// The presenter paints the tab strip at framebuffer y=CONTENT_Y..CONTENT_Y+TAB_STRIP_HEIGHT-1 = 24..59.
 /// Active tab chip: presenter y=0..7 (solid CHIP_ACTIVE), y=8..15 (text on chip).
-/// Body starts at presenter y=44, first cell at column 0.
+/// In framebuffer: y=24..31 (chip), y=32..39 (text).
+/// Body starts at presenter y=TAB_STRIP_HEIGHT (36), framebuffer y=CONTENT_Y+36=60.
 const PRESENTER_CHIP: u32 = 0x2266AA; // theme::CHIP_ACTIVE (blue)
 const PRESENTER_CHIP_TEXT: u32 = 0xF4F7FA; // theme::TEXT on chip
 const PRESENTER_BODY_BG: u32 = 0x1E1E1E; // theme::PANEL (actual rendered body background)
@@ -712,10 +721,11 @@ fn require_window_framebuffer(frame: &wmtest::Ppm) -> Result<(), String> {
 
 fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     require_window_framebuffer(frame)?;
-    let client_x = WINDOW_X + WINDOW_BORDER;
-    let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
-    // The window repaints with the active tab, so this final proof asserts the
-    // live chat scene (G5 `chat::paint_gpui` on a 200x150 client) after the
+    // Content area origin in framebuffer: (CONTENT_X, CONTENT_FRAMEBUFFER_Y) = (2, 60).
+    let client_x = CONTENT_X;
+    let client_y = CONTENT_FRAMEBUFFER_Y;
+    // The content area repaints with the active tab, so this final proof asserts the
+    // live chat scene (G5 `chat::paint_gpui` on full-width content area) after the
     // visual modernization: header band and its title glyph 'C', the BORDER
     // separator under the toolbar, the PANEL body, the sunken input field with
     // its ACCENT prompt marker, and the ACCENT send button away from its label.
@@ -735,22 +745,27 @@ fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
 
 /// Assert presenter chrome (shell tab bar) pixels: active tab chip + one body cell.
 /// Probes the full-framebuffer screendump at the presenter's fixed geometry.
-/// Presenter origin in framebuffer: (WINDOW_X + WINDOW_BORDER, WINDOW_Y + WINDOW_BORDER) = (662, 422).
+/// Presenter tab strip in framebuffer: y=CONTENT_Y..CONTENT_Y+TAB_STRIP_HEIGHT-1 = 24..59.
 /// - Active tab chip: presenter y=0..7 (solid CHIP_ACTIVE), y=8..15 (text on chip).
-/// - Body starts at presenter y=44; first cell at presenter x=0..11, y=44..
+///   In framebuffer: y=24..31 (chip), y=32..39 (text).
+/// - Body starts at presenter y=TAB_STRIP_HEIGHT (36), framebuffer y=CONTENT_Y+36=60.
 fn assert_presenter_chrome_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     require_window_framebuffer(frame)?;
-    // Presenter origin in full framebuffer coordinates.
-    let px0 = WINDOW_X + WINDOW_BORDER; // 662
-    let py0 = WINDOW_Y + WINDOW_BORDER; // 422
+    // Presenter tab strip origin in framebuffer coordinates.
+    let px0 = CONTENT_X; // 2
+    let py0 = CONTENT_Y; // 24 (top of tab strip in framebuffer)
     // Active tab chip background (solid CHIP_ACTIVE at presenter y=5, x=10)
+    // Framebuffer: px0+10=12, py0+5=29
     wmtest::assert_pixels(frame, &[(px0 + 10, py0 + 5, PRESENTER_CHIP)])?;
     // Active tab chip text (solid TEXT at presenter y=12, x=15)
+    // Framebuffer: px0+15=17, py0+12=36
     wmtest::assert_pixels(frame, &[(px0 + 15, py0 + 12, PRESENTER_CHIP_TEXT)])?;
-    // Body cell background (solid PANEL at presenter y=46, x=5)
-    wmtest::assert_pixels(frame, &[(px0 + 5, py0 + 46, PRESENTER_BODY_BG)])?;
-    // Body cell text (glyph pixel at presenter y=52, x=9 — measured #A8A8A8)
-    wmtest::assert_pixels(frame, &[(px0 + 9, py0 + 52, PRESENTER_BODY_TEXT)])?;
+    // Body cell background (solid PANEL at presenter y=36 (content top), x=5)
+    // Framebuffer: px0+5=7, py0+36=60
+    wmtest::assert_pixels(frame, &[(px0 + 5, py0 + 36, PRESENTER_BODY_BG)])?;
+    // Body cell text (glyph pixel at presenter y=42, x=9 — measured #A8A8A8)
+    // Framebuffer: px0+9=11, py0+42=66
+    wmtest::assert_pixels(frame, &[(px0 + 9, py0 + 42, PRESENTER_BODY_TEXT)])?;
     Ok(())
 }
 
@@ -800,8 +815,9 @@ fn wait_window_pixels(
 
 fn assert_editor_pixels(frame: &wmtest::Ppm, expect_dash: Option<bool>) -> Result<(), String> {
     require_window_framebuffer(frame)?;
-    let client_x = WINDOW_X + WINDOW_BORDER;
-    let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
+    // Content area origin in framebuffer: (CONTENT_X, CONTENT_FRAMEBUFFER_Y) = (2, 60).
+    let client_x = CONTENT_X;
+    let client_y = CONTENT_FRAMEBUFFER_Y;
     // G4: the editor renders through the GPUI API in the client area. Prove the
     // toolbar, its title glyph 'E', the BORDER separator, the empty body, the
     // status bar, and the cursor line's selection band. On initial entry the
@@ -918,20 +934,20 @@ fn interactions(
         KEY_STEP_TIMEOUT,
     )?;
 
-    // G5: GPUI pointer routing probe — move mouse into client rect (662,450)..(862,600)
+    // G5: GPUI pointer routing probe — move mouse into content area (2,60)..(862,574)
     // and verify hover state tracking via serial marker.
     // Framebuffer is 864x600; cursor starts at center (432, 300).
-    // Target point: client rect center (662 + 100, 450 + 75) = (762, 525).
-    // Relative moves from center: dx = 762-432=330, dy = 525-300=225.
-    let target_dx: i32 = 330;
-    let target_dy: i32 = 225;
+    // Target point: content area center (2 + 430, 60 + 257) = (432, 317).
+    // Relative moves from center: dx = 432-432=0, dy = 317-300=17.
+    let target_dx: i32 = 0;
+    let target_dy: i32 = 17;
     let mut step_dx: i32 = target_dx;
     let mut step_dy: i32 = target_dy;
     while step_dx != 0 || step_dy != 0 {
         let step_x = step_dx.clamp(-80, 80);
         let step_y = step_dy.clamp(-80, 80);
         hmp.command(&format!("mouse_move {step_x} {step_y}"))
-            .map_err(|e| format!("mouse_move to GPUI client center: {e}"))?;
+            .map_err(|e| format!("mouse_move to GPUI content center: {e}"))?;
         step_dx -= step_x;
         step_dy -= step_y;
         std::thread::sleep(Duration::from_millis(60));
@@ -1272,10 +1288,10 @@ mod tests {
     }
 
     /// The seven live-chat probes that `assert_window_pixels` checks.
-    /// Coordinates are client-origin (WINDOW_X+WINDOW_BORDER, WINDOW_Y+WINDOW_CLIENT_TOP).
+    /// Coordinates are content-area-origin (CONTENT_X, CONTENT_FRAMEBUFFER_Y) = (2, 60).
     fn exact_window_probes() -> [(i32, i32, u32); 7] {
-        let client_x = WINDOW_X + WINDOW_BORDER;
-        let client_y = WINDOW_Y + WINDOW_CLIENT_TOP;
+        let client_x = CONTENT_X;
+        let client_y = CONTENT_FRAMEBUFFER_Y;
         [
             (client_x, client_y, CHAT_HDR),                // (0,0) header band
             (client_x + 23, client_y + 5, CHAT_FG),        // 'C' row 1 ink
