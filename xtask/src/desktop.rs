@@ -907,9 +907,12 @@ fn interactions(
         };
     }
 
+    // Switch from Drivers (tab 0) to Chat (tab 1) for the initial chat test
+    serial_key(serial, b'\t').map_err(|e| format!("send Tab/drivers→chat: {e}"))?;
+
     wait!(
         "initial-chat",
-        0,
+        1,
         &["opencode-like ring-3 chat", "sin endpoint - crea /AI.CFG"],
         None,
         KEY_STEP_TIMEOUT,
@@ -965,7 +968,7 @@ fn interactions(
     serial_key(serial, 0x1b).map_err(|e| format!("send Esc/save: {e}"))?;
     wait!(
         "chat-after-save",
-        0,
+        1,
         &["opencode-like ring-3 chat"],
         None,
         KEY_STEP_TIMEOUT,
@@ -996,7 +999,7 @@ fn interactions(
     serial_key(serial, 0x1b).map_err(|e| format!("send Esc/truncate save: {e}"))?;
     wait!(
         "chat-after-truncate-save",
-        0,
+        1,
         &["opencode-like ring-3 chat"],
         None,
         KEY_STEP_TIMEOUT,
@@ -1021,7 +1024,7 @@ fn interactions(
     serial_key(serial, b'\t').map_err(|e| format!("send Tab/editor→terminal: {e}"))?;
     wait!(
         "terminal",
-        2,
+        3,
         &["reemplazo terminal - type help"],
         None,
         KEY_STEP_TIMEOUT,
@@ -1030,7 +1033,7 @@ fn interactions(
         .map_err(|e| format!("type terminal echo: {e}"))?;
     wait!(
         "terminal-echo",
-        2,
+        3,
         &[],
         Some(("TERMINAL_ROUNDTRIP_42", 2)),
         KEY_STEP_TIMEOUT,
@@ -1039,7 +1042,7 @@ fn interactions(
     serial_key(serial, 0x1b).map_err(|e| format!("send Esc/terminal→chat: {e}"))?;
     wait!(
         "final-chat",
-        0,
+        1,
         &["opencode-like ring-3 chat"],
         None,
         KEY_STEP_TIMEOUT,

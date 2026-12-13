@@ -396,7 +396,7 @@ mod user_space {
     /// End of the user region: one PDPT entry (1 GiB) above [`USER_BASE`].
     pub const USER_END: u64 = USER_BASE + (1 << 30);
     /// 16 KiB of zeroed, writable user stack at the top of that region.
-    pub const USER_STACK_SIZE: u64 = 16 * 1024;
+    pub const USER_STACK_SIZE: u64 = 64 * 1024;
 
     /// Root + PDPT + PD + PT frames per process. 64 is far above the handful
     /// the first user binaries need; hitting the cap is a loud OOM, never a
