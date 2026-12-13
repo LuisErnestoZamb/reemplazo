@@ -340,6 +340,15 @@ const CHAT_FIELD: u32 = 0x111111; // theme::SURFACE_SUNKEN (#111)
 const CHAT_ACCENT: u32 = 0x2266AA; // theme::ACCENT (blue)
 const SEPARATOR: u32 = 0x333333; // theme::BORDER (#333 subtle)
 
+/// Presenter chrome (shell tab bar) pixels: active tab chip + body cell.
+/// The presenter paints the shell's row 0 (48px tall) across the full 864px width.
+/// Active tab (tab 0) spans VGA columns 0..=8 -> 864*9/80 = 97px.
+/// Body starts at row 1 (y=48), first cell at column 0.
+const PRESENTER_CHIP: u32 = 0x2266AA; // theme::CHIP_ACTIVE (blue)
+const PRESENTER_CHIP_TEXT: u32 = 0xF4F7FA; // theme::TEXT on chip
+const PRESENTER_BODY_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN
+const PRESENTER_BODY_TEXT: u32 = 0xF4F7FA; // theme::TEXT on body
+
 /// G4 editor scene pixels: header band, a title glyph, the selection band on
 /// the cursor row, status bar and the typed/absent `-` ink.
 #[allow(dead_code)] // FOCUS_RING is a probe value for future focus ring tests
@@ -722,6 +731,23 @@ fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     )
 }
 
+/// Assert presenter chrome (shell tab bar) pixels: active tab chip + one body cell.
+/// Probes the full-framebuffer screendump at the presenter's fixed geometry.
+/// - Active tab chip: VGA row 0, columns 0..=8 -> ~0..97px, y 0..48 (BAR_HEIGHT)
+/// - Body cell: VGA row 1, column 0 -> x 0..11, y 48..72
+fn assert_presenter_chrome_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
+    require_window_framebuffer(frame)?;
+    // Active tab chip background (left portion of the chip)
+    wmtest::assert_pixels(frame, &[(10, 10, PRESENTER_CHIP)])?;
+    // Active tab chip text (glyph ink on chip)
+    wmtest::assert_pixels(frame, &[(15, 15, PRESENTER_CHIP_TEXT)])?;
+    // Body cell background (first cell of row 1)
+    wmtest::assert_pixels(frame, &[(5, 55, PRESENTER_BODY_BG)])?;
+    // Body cell text (glyph ink on body)
+    wmtest::assert_pixels(frame, &[(8, 58, PRESENTER_BODY_TEXT)])?;
+    Ok(())
+}
+
 fn wait_window_pixels(
     hmp: &mut Hmp,
     observer: &mut Observer,
@@ -1024,6 +1050,41 @@ fn interactions(
         window_dump_monitor,
         bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
     )?;
+
+    // Presenter chrome proof (M1): active tab chip + one body cell on the
+    // full-framebuffer screendump. This gates the recolored presenter chrome
+    // before any hardware photo.
+    let presenter_deadline = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
+    let mut last = String::from("no captured presenter frame");
+    loop {
+        observer.drain();
+        if observer.fatal {
+            return Err("presenter chrome: fatal marker in serial log".into());
+        }
+        if Instant::now() >= presenter_deadline {
+            return Err(format!(
+                "presenter chrome: timed out waiting for pixel assertions; last result: {last}"
+            ));
+        }
+        match capture_window(hmp, window_dump_host, window_dump_monitor) {
+            Ok(frame) => {
+                require_window_framebuffer(&frame)
+                    .map_err(|e| format!("presenter chrome framebuffer gate: {e}"))?;
+                match assert_presenter_chrome_pixels(&frame) {
+                    Ok(()) => {
+                        println!(
+                            "desktoptest: presenter chrome: active-tab chip + body cell pixel assertions passed"
+                        );
+                        break;
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            Err(e) => last = e,
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
     observer.wait_window_marker(bounded_deadline(session_deadline, KEY_STEP_TIMEOUT))?;
     Ok(())
 }

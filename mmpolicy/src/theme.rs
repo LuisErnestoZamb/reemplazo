@@ -58,6 +58,11 @@ pub const ACCENT: u32 = 0x22_66AA;
 pub const ACCENT_IDLE: u32 = 0x46_5565;
 /// The active tab chip (blue accent).
 pub const CHIP_ACTIVE: u32 = 0x22_66AA;
+/// Hover state for the active tab chip — darker than base so TEXT clears 4.5:1.
+pub const CHIP_ACTIVE_HOVER: u32 = press(CHIP_ACTIVE);
+/// Destructive/danger affordance (close buttons, destructive actions).
+/// Darker than typical red-500 so TEXT clears 4.5:1 on it.
+pub const DANGER: u32 = 0xB9_1C1C;
 /// Window borders and separators — subtle #333.
 pub const BORDER: u32 = 0x33_3333;
 /// The focus ring drawn around a keyboard-focused control.
@@ -225,6 +230,9 @@ pub const fn contrast_ratio_x100(first: u32, second: u32) -> u32 {
 /// for normal text).
 pub const CONTRAST_FLOOR_X100: u32 = 450;
 
+/// Compile-time guarantee: TEXT on CHIP_ACTIVE_HOVER clears 4.5:1 (H1 fix).
+const _: () = assert!(contrast_ratio_x100(TEXT, CHIP_ACTIVE_HOVER) >= CONTRAST_FLOOR_X100);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +254,10 @@ mod tests {
             assert!(ACCENT == 0x2266AA);
             assert!(ACCENT_IDLE == 0x465565);
             assert!(CHIP_ACTIVE == 0x2266AA);
+            // Hover for active chip is press(CHIP_ACTIVE) so TEXT clears 4.5:1 (H1)
+            assert!(CHIP_ACTIVE_HOVER == press(CHIP_ACTIVE));
+            // Destructive/danger affordance (darker so TEXT clears 4.5:1)
+            assert!(DANGER == 0xB91C1C);
             // Focus ring is lighter blue for visibility
             assert!(FOCUS_RING == 0x5DA8FF);
             // Text is light gray near-white
@@ -261,10 +273,12 @@ mod tests {
     /// a hover can never be mistaken for a press (packet 50 increment 2).
     #[test]
     fn hover_press_and_focus_differ_from_the_base_and_each_other() {
-        const INTERACTIVE: [(&str, u32); 6] = [
+        const INTERACTIVE: [(&str, u32); 8] = [
             ("ACCENT", ACCENT),
             ("ACCENT_IDLE", ACCENT_IDLE),
             ("CHIP_ACTIVE", CHIP_ACTIVE),
+            ("CHIP_ACTIVE_HOVER", CHIP_ACTIVE_HOVER),
+            ("DANGER", DANGER),
             ("PANEL", PANEL),
             ("PANEL_RAISED", PANEL_RAISED),
             ("BORDER", BORDER),
@@ -307,13 +321,14 @@ mod tests {
     /// Every content role clears 4.5:1 on every surface it is drawn on.
     #[test]
     fn every_content_role_clears_the_contrast_floor() {
-        const SURFACES: [(&str, u32); 6] = [
+        const SURFACES: [(&str, u32); 7] = [
             ("DESKTOP", DESKTOP),
             ("PANEL", PANEL),
             ("PANEL_RAISED", PANEL_RAISED),
             ("ACCENT", ACCENT),
             ("ACCENT_IDLE", ACCENT_IDLE),
             ("CHIP_ACTIVE", CHIP_ACTIVE),
+            ("CHIP_ACTIVE_HOVER", CHIP_ACTIVE_HOVER),
         ];
         for (surface_name, surface) in SURFACES {
             let ratio = contrast_ratio_x100(TEXT, surface);
@@ -329,6 +344,10 @@ mod tests {
             ("PANEL", PANEL),
             ("PANEL_RAISED", PANEL_RAISED),
         ];
+        // DANGER is a surface for destructive buttons; TEXT on it must clear 4.5:1.
+        const {
+            assert!(contrast_ratio_x100(TEXT, DANGER) >= CONTRAST_FLOOR_X100);
+        }
         for (surface_name, surface) in MUTED_SURFACES {
             let ratio = contrast_ratio_x100(TEXT_MUTED, surface);
             assert!(
