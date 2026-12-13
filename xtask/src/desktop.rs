@@ -306,45 +306,45 @@ const WINDOW_MARKER: &str = "DESKTOP_WINDOW_OK";
 const WINDOW_FRAMEBUFFER_WIDTH: usize = 864;
 const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 
-/// Presenter surface geometry (framebuffer minus frame extras).
-/// FRAME_EXTRA_WIDTH = 4, FRAME_EXTRA_HEIGHT = 26 (from presenter.rs).
-#[allow(dead_code)]
-const PRESENTER_WIDTH: usize = WINDOW_FRAMEBUFFER_WIDTH - 4;
-#[allow(dead_code)]
-const PRESENTER_HEIGHT: usize = WINDOW_FRAMEBUFFER_HEIGHT - 26;
-const TAB_STRIP_HEIGHT: usize = 36;
-#[allow(dead_code)]
-const CONTENT_TOP: usize = TAB_STRIP_HEIGHT;
-
 /// Window frame metrics (from mmpolicy).
 const WINDOW_BORDER: i32 = 2;
 const WINDOW_TITLE_HEIGHT: i32 = 22;
 const WINDOW_FRAME_TOP_INSET: i32 = WINDOW_BORDER + WINDOW_TITLE_HEIGHT; // 24
 
-/// GPUI window origin in framebuffer (set by gpui_window::init in userland).
-/// The GPUI window is a separate compositor window positioned at the presenter's content area.
-const GPUI_WINDOW_X: i32 = 2; // FRAME_CLIENT_LEFT
-const GPUI_WINDOW_Y: i32 = 60; // CONTENT_Y + TAB_STRIP_HEIGHT = 24 + 36
+/// Chrome dimensions (painted inside the single GPUI window's client area).
+const TAB_STRIP_HEIGHT: i32 = 36;
+const STATUS_BAR_HEIGHT: i32 = 28;
+const CHROME_HEIGHT: i32 = TAB_STRIP_HEIGHT + STATUS_BAR_HEIGHT; // 64
 
-/// GPUI client area origin (where GPUI scenes actually paint) = window origin + frame inset.
-const GPUI_CLIENT_X: i32 = GPUI_WINDOW_X + WINDOW_BORDER; // 4
-const GPUI_CLIENT_Y: i32 = GPUI_WINDOW_Y + WINDOW_FRAME_TOP_INSET; // 84
-
-/// Presenter client origin in framebuffer (for presenter chrome probes).
-const PRESENTER_CLIENT_X: i32 = 2; // FRAME_CLIENT_LEFT
-const PRESENTER_CLIENT_Y: i32 = 24; // FRAME_CLIENT_TOP
-
+/// Single GPUI window covers full framebuffer at (0,0).
+/// Client area (where GPUI paints) starts at framebuffer (2, 24) due to window frame.
 #[allow(dead_code)]
-const CONTENT_WIDTH: i32 = PRESENTER_WIDTH as i32;
+const GPUI_WINDOW_X: i32 = 0;
 #[allow(dead_code)]
-const CONTENT_HEIGHT: i32 = (PRESENTER_HEIGHT - TAB_STRIP_HEIGHT) as i32;
+const GPUI_WINDOW_Y: i32 = 0;
+const GPUI_CLIENT_X: i32 = WINDOW_BORDER; // 2
+const GPUI_CLIENT_Y: i32 = WINDOW_FRAME_TOP_INSET; // 24
+
+/// Chrome (tab strip + status bar) in framebuffer coordinates:
+/// - Tab strip: y=GPUI_CLIENT_Y .. GPUI_CLIENT_Y+TAB_STRIP_HEIGHT-1 = 24..59
+/// - Status bar: y=GPUI_CLIENT_Y+TAB_STRIP_HEIGHT .. GPUI_CLIENT_Y+CHROME_HEIGHT-1 = 60..87
+/// - Tab content starts at: GPUI_CLIENT_Y+CHROME_HEIGHT = 88
+#[allow(dead_code)]
+const CHROME_TAB_STRIP_Y: i32 = GPUI_CLIENT_Y; // 24
+const CHROME_STATUS_BAR_Y: i32 = GPUI_CLIENT_Y + TAB_STRIP_HEIGHT; // 60
+const CONTENT_Y: i32 = GPUI_CLIENT_Y + CHROME_HEIGHT; // 88
+
+/// Tab content origin in framebuffer (where tab scenes paint).
+#[allow(dead_code)]
+const CONTENT_X: i32 = GPUI_CLIENT_X; // 2
 
 // Live chat scene painted through GPUI (G5): the content area hosts the active tab,
 // so the final capture shows chat, not the original fixed G3 scene.
 //
 // Visualization contract (packet: UI REDESIGN 2026, dark-gray browser-style):
-// - Header band: theme::PANEL (#1e1e1e chrome)
-// - Content body: theme::SURFACE_SUNKEN (#111 near-black)
+// - Chrome tab strip: theme::PANEL (#1e1e1e) with CHIP_ACTIVE blue active tab
+// - Chrome status bar: theme::SURFACE_SUNKEN (#111) with hairline top border
+// - Content body: theme::SURFACE_SUNKEN (#111 near-black) or theme::PANEL
 // - Input field: sunken with ACCENT prompt marker
 // - Submit button: ACCENT blue
 // - Borders: theme::BORDER (#333 subtle gray)
@@ -352,44 +352,41 @@ const CONTENT_HEIGHT: i32 = (PRESENTER_HEIGHT - TAB_STRIP_HEIGHT) as i32;
 //
 // Every probe below is a **solid** surface or a fully covered glyph pixel,
 // so it proves the render without pinning a font's antialiasing curve.
-/// CHAT scene pixels: header band, toolbar, status, prompt, send.
-// Content area origin in framebuffer: (CONTENT_X, CONTENT_FRAMEBUFFER_Y) = (2, 60).
+/// CHAT scene pixels: model caption, scrollback, input bar.
+/// Content area origin in framebuffer: (CONTENT_X, CONTENT_Y) = (2, 88).
 const CHAT_HDR: u32 = 0x1E1E1E; // theme::PANEL (near-black #1e1e1e)
-const CHAT_BG: u32 = 0x1E1E1E; // theme::PANEL (near-black #1e1e1e)
+const CHAT_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN (#111)
 const CHAT_FG: u32 = 0xF4F7FA; // theme::TEXT (light gray)
 #[allow(dead_code)]
 const CHAT_FIELD: u32 = 0x111111; // theme::SURFACE_SUNKEN (#111)
 #[allow(dead_code)]
 const CHAT_ACCENT: u32 = 0x2266AA; // theme::ACCENT (blue)
+#[allow(dead_code)]
 const SEPARATOR: u32 = 0x333333; // theme::BORDER (#333 subtle)
 
-/// Presenter chrome (shell tab bar) pixels: active tab chip + body cell.
-/// The presenter paints the tab strip at framebuffer y=CONTENT_Y..CONTENT_Y+TAB_STRIP_HEIGHT-1 = 24..59.
-/// Active tab chip: presenter y=0..7 (solid CHIP_ACTIVE), y=8..15 (text on chip).
-/// In framebuffer: y=24..31 (chip), y=32..39 (text).
-/// Body starts at presenter y=TAB_STRIP_HEIGHT (36), framebuffer y=CONTENT_Y+36=60.
-#[allow(dead_code)]
-const PRESENTER_CHIP: u32 = 0x2266AA; // theme::CHIP_ACTIVE (blue)
-#[allow(dead_code)]
-const PRESENTER_CHIP_TEXT: u32 = 0xF4F7FA; // theme::TEXT on chip
-const PRESENTER_BODY_BG: u32 = 0x1E1E1E; // theme::PANEL (actual rendered body background)
-/// Body text renders as muted gray glyphs (~#A8A8A8), not theme::TEXT.
-#[allow(dead_code)]
-const PRESENTER_BODY_TEXT: u32 = 0xA8A8A8; // measured glyph color in body cell
+/// Chrome tab strip pixels (framebuffer coordinates).
+/// Active tab chip (Drivers=tab 0) at client y=4..31 (rounded top), framebuffer y=28..55.
+/// Tab label text at client y~14, framebuffer y~38.
+const CHROME_TAB_CHIP: u32 = 0x2266AA; // theme::CHIP_ACTIVE (blue)
+const CHROME_TAB_CHIP_TEXT: u32 = 0xF4F7FA; // theme::TEXT on chip
+const CHROME_TAB_STRIP_BG: u32 = 0x1E1E1E; // theme::PANEL
+const CHROME_STATUS_BAR_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN
+const CHROME_STATUS_BAR_BORDER: u32 = 0x333333; // theme::BORDER (hairline top)
 
-/// G4 editor scene pixels: header band, a title glyph, the selection band on
-/// the cursor row, status bar and the typed/absent `-` ink.
-#[allow(dead_code)] // FOCUS_RING is a probe value for future focus ring tests
-pub const FOCUS_RING: u32 = 0x5DA8FF;
-
-/// G4 editor scene pixels: header band, a title glyph, the selection band on
-/// the cursor row, status bar and the typed/absent `-` ink.
-const EDITOR_HDR: u32 = 0x1E1E1E; // theme::PANEL (near-black #1e1e1e)
+/// G4 editor scene pixels: mode caption, document lines, selection band, scrollbar.
+/// Content area origin in framebuffer: (CONTENT_X, CONTENT_Y) = (2, 88).
+const EDITOR_HDR: u32 = 0x111111; // theme::SURFACE_SUNKEN (content bg)
 const EDITOR_FG: u32 = CHAT_FG; // light gray for text
 const EDITOR_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN (#111)
 const EDITOR_ROW: u32 = 0x262626; // theme::blend(PANEL, PANEL_RAISED, 70)
 #[allow(dead_code)]
 const EDITOR_STATUS: u32 = 0x2A2A2A; // theme::PANEL_RAISED (#2A2A2A)
+
+/// G5 terminal scene pixels.
+#[allow(dead_code)]
+const TERMINAL_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN
+#[allow(dead_code)]
+const TERMINAL_FG: u32 = 0xB7E3C0; // theme::TERMINAL_TEXT
 
 /// The lane's HMP channel. Shared with `lane_tabshell` (`pub(crate)`): both
 /// lanes drive a headless QEMU through the same monitor, and a second copy of
@@ -739,40 +736,69 @@ fn require_window_framebuffer(frame: &wmtest::Ppm) -> Result<(), String> {
 
 fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     require_window_framebuffer(frame)?;
-    // GPUI client area origin in framebuffer: (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (4, 84).
-    // The GPUI window has a frame (title bar + borders) added by the compositor.
+    // Single GPUI window covers full framebuffer.
+    // Client area (where GPUI paints) starts at framebuffer (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 24).
+    // Chrome (tab strip + status bar) occupies client y=0..63.
+    // Tab content starts at client y=CHROME_HEIGHT=64, framebuffer y=CONTENT_Y=88.
     let client_x = GPUI_CLIENT_X;
-    let client_y = GPUI_CLIENT_Y;
-    // The content area repaints with the active tab, so this final proof asserts the
-    // live chat scene (G5 `chat::paint_gpui` on full-width content area) after the
-    // visual modernization: header band and its title glyph 'C', the BORDER
-    // separator under the toolbar, the PANEL body.
+    let content_y = CONTENT_Y; // 88
+    // The content area repaints with the active tab (Chat), so this final proof asserts the
+    // live chat scene: model caption, scrollback area, input bar.
     wmtest::assert_pixels(
         frame,
         &[
-            (client_x, client_y, CHAT_HDR),             // (0,0) header band
-            (client_x + 23, client_y + 5, CHAT_FG),     // 'C' row 1 ink
-            (client_x + 100, client_y + 21, SEPARATOR), // toolbar separator
-            (client_x + 190, client_y + 117, CHAT_BG),  // empty PANEL body below the scrollback
+            (client_x, content_y, CHAT_HDR), // content area top-left (model caption bg)
+            (client_x + 20, content_y + 4, CHAT_FG), // model caption text "model: ..."
+            (client_x + 100, content_y + 50, CHAT_BG), // scrollback area (sunken bg)
+            (client_x + 190, content_y + 117, CHAT_BG), // empty body below scrollback
         ],
     )
 }
 
-/// Assert presenter chrome (shell tab bar) pixels: tab strip background.
-/// Probes the full-framebuffer screendump at the presenter's fixed geometry.
-/// Presenter tab strip in framebuffer: y=PRESENTER_CLIENT_Y..PRESENTER_CLIENT_Y+TAB_STRIP_HEIGHT-1 = 24..59.
-/// The GPUI window starts at y=60, so the tab strip is fully visible.
-fn assert_presenter_chrome_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
+/// Assert GPUI chrome (tab strip + status bar) pixels.
+/// The single GPUI window paints chrome at the top of its client area.
+/// Client area starts at framebuffer (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 24).
+/// Tab strip: client y=0..35 (framebuffer y=24..59).
+/// Status bar: client y=36..63 (framebuffer y=60..87).
+fn assert_gpui_chrome_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     require_window_framebuffer(frame)?;
-    // Presenter tab strip origin in framebuffer coordinates.
-    let px0 = PRESENTER_CLIENT_X; // 2
-    let py0 = PRESENTER_CLIENT_Y; // 24 (top of tab strip in framebuffer)
-    // Tab strip background (solid PANEL at presenter y=5, x=10)
-    // Framebuffer: px0+10=12, py0+5=29
-    wmtest::assert_pixels(frame, &[(px0 + 10, py0 + 5, PRESENTER_BODY_BG)])?;
-    // Tab strip background at another position
-    // Framebuffer: px0+50=52, py0+15=39
-    wmtest::assert_pixels(frame, &[(px0 + 50, py0 + 15, PRESENTER_BODY_BG)])?;
+    let client_x = GPUI_CLIENT_X; // 2
+    let client_y = GPUI_CLIENT_Y; // 24
+
+    // Tab strip background (PANEL) at client y=5, x=10
+    // Framebuffer: client_x+10=12, client_y+5=29
+    wmtest::assert_pixels(frame, &[(client_x + 10, client_y + 5, CHROME_TAB_STRIP_BG)])?;
+
+    // Tab strip background at another position (client y=15, x=50)
+    // Framebuffer: client_x+50=52, client_y+15=39
+    wmtest::assert_pixels(
+        frame,
+        &[(client_x + 50, client_y + 15, CHROME_TAB_STRIP_BG)],
+    )?;
+
+    // Active tab chip (Drivers tab 0) - blue CHIP_ACTIVE at client y=4..31
+    // Chip starts at client x=TAB_START_X=12, rounded top at y=4
+    // Framebuffer: client_x+12=14, client_y+4=28 (top of chip)
+    wmtest::assert_pixels(frame, &[(client_x + 14, client_y + 8, CHROME_TAB_CHIP)])?; // chip body
+    wmtest::assert_pixels(
+        frame,
+        &[(client_x + 18, client_y + 16, CHROME_TAB_CHIP_TEXT)],
+    )?; // "Drivers" text
+
+    // Status bar background (SUNKEN) at client y=36 (framebuffer y=60)
+    // Hairline top border at client y=36 (framebuffer y=60)
+    wmtest::assert_pixels(
+        frame,
+        &[(client_x + 10, CHROME_STATUS_BAR_Y, CHROME_STATUS_BAR_BORDER)],
+    )?; // hairline
+    wmtest::assert_pixels(
+        frame,
+        &[(client_x + 10, CHROME_STATUS_BAR_Y + 1, CHROME_STATUS_BAR_BG)],
+    )?; // status bar bg
+
+    // Status bar content: "Drivers: N" at left
+    wmtest::assert_pixels(frame, &[(client_x + 12, CHROME_STATUS_BAR_Y + 8, 0xA9A9A9)])?; // TEXT_MUTED "Drivers:"
+
     Ok(())
 }
 
@@ -822,16 +848,14 @@ fn wait_window_pixels(
 
 fn assert_editor_pixels(frame: &wmtest::Ppm, expect_dash: Option<bool>) -> Result<(), String> {
     require_window_framebuffer(frame)?;
-    // GPUI client area origin in framebuffer: (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (4, 84).
-    // The GPUI window has a frame (title bar + borders) added by the compositor.
+    // Single GPUI window: client area at (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 24).
+    // Chrome (tab strip + status bar) occupies client y=0..63.
+    // Tab content starts at client y=CHROME_HEIGHT=64, framebuffer y=CONTENT_Y=88.
     let client_x = GPUI_CLIENT_X;
-    let client_y = GPUI_CLIENT_Y;
-    // G4: the editor renders through the GPUI API in the client area. Prove the
-    // toolbar, its title glyph 'E', the BORDER separator, the empty body, and the
-    // cursor line's selection band. On initial entry the cursor sits on the first
-    // `r`, drawn as a reverse-video block whose fill is theme::TEXT; after
-    // End/typing the cursor leaves that cell and the band's row fill shows. A
-    // surviving `-` is fully covered ink at its own advance.
+    let content_y = CONTENT_Y; // 88
+    // G4: the editor renders through the GPUI API in the content area. Prove the
+    // mode caption, document lines, selection band on cursor row, scrollbar.
+    // On initial entry the cursor sits on line 0, drawn as reverse-video TEXT.
     let cursor_probe = match expect_dash {
         // Initial entry: the cursor block sits on line 0 and is TEXT-filled.
         None => EDITOR_FG,
@@ -843,15 +867,14 @@ fn assert_editor_pixels(frame: &wmtest::Ppm, expect_dash: Option<bool>) -> Resul
         Some(false) => EDITOR_ROW,
     };
     let mut probes: Vec<(i32, i32, u32)> = vec![
-        (client_x, client_y, EDITOR_HDR),            // header band
-        (client_x + 22, client_y + 13, EDITOR_FG),   // 'E' title ink
-        (client_x + 100, client_y + 21, SEPARATOR),  // toolbar separator
-        (client_x + 190, client_y + 100, EDITOR_BG), // empty body (upper portion)
-        (client_x + 9, client_y + 31, cursor_probe), // cursor/selection band
+        (client_x, content_y, EDITOR_HDR), // content area top-left (mode caption bg)
+        (client_x + 20, content_y + 4, EDITOR_FG), // mode caption "EDIT"
+        (client_x + 100, content_y + 50, EDITOR_BG), // document area (sunken bg)
+        (client_x + 9, content_y + 31, cursor_probe), // cursor/selection band on line 0
     ];
     match expect_dash {
-        Some(true) => probes.push((client_x + 140, client_y + 38, EDITOR_FG)), // '-' ink
-        Some(false) => probes.push((client_x + 140, client_y + 38, EDITOR_ROW)), // '-' gone
+        Some(true) => probes.push((client_x + 140, content_y + 38, EDITOR_FG)), // '-' ink
+        Some(false) => probes.push((client_x + 140, content_y + 38, EDITOR_ROW)), // '-' gone
         None => {}
     }
     wmtest::assert_pixels(frame, &probes)
@@ -1083,29 +1106,28 @@ fn interactions(
         bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
     )?;
 
-    // Presenter chrome proof (M1): active tab chip + one body cell on the
-    // full-framebuffer screendump. This gates the recolored presenter chrome
-    // before any hardware photo.
-    let presenter_deadline = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
-    let mut last = String::from("no captured presenter frame");
+    // GPUI chrome proof: tab strip (active Drivers tab chip) + status bar.
+    // Single GPUI window paints chrome at top of client area.
+    let chrome_deadline = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
+    let mut last = String::from("no captured chrome frame");
     loop {
         observer.drain();
         if observer.fatal {
-            return Err("presenter chrome: fatal marker in serial log".into());
+            return Err("GPUI chrome: fatal marker in serial log".into());
         }
-        if Instant::now() >= presenter_deadline {
+        if Instant::now() >= chrome_deadline {
             return Err(format!(
-                "presenter chrome: timed out waiting for pixel assertions; last result: {last}"
+                "GPUI chrome: timed out waiting for pixel assertions; last result: {last}"
             ));
         }
         match capture_window(hmp, window_dump_host, window_dump_monitor) {
             Ok(frame) => {
                 require_window_framebuffer(&frame)
-                    .map_err(|e| format!("presenter chrome framebuffer gate: {e}"))?;
-                match assert_presenter_chrome_pixels(&frame) {
+                    .map_err(|e| format!("GPUI chrome framebuffer gate: {e}"))?;
+                match assert_gpui_chrome_pixels(&frame) {
                     Ok(()) => {
                         println!(
-                            "desktoptest: presenter chrome: active-tab chip + body cell pixel assertions passed"
+                            "desktoptest: GPUI chrome: tab strip + status bar pixel assertions passed"
                         );
                         break;
                     }
@@ -1297,12 +1319,12 @@ mod tests {
     /// The four live-chat probes that `assert_window_pixels` checks for the 864x600 test fixture.
     fn exact_window_probes() -> [(i32, i32, u32); 4] {
         let client_x = GPUI_CLIENT_X;
-        let client_y = GPUI_CLIENT_Y;
+        let content_y = CONTENT_Y;
         [
-            (client_x, client_y, CHAT_HDR),             // (0,0) header band
-            (client_x + 23, client_y + 5, CHAT_FG),     // 'C' row 1 ink
-            (client_x + 100, client_y + 21, SEPARATOR), // toolbar separator
-            (client_x + 190, client_y + 117, CHAT_BG),  // empty PANEL body below the scrollback
+            (client_x, content_y, CHAT_HDR), // content area top-left (model caption bg)
+            (client_x + 20, content_y + 4, CHAT_FG), // model caption text "model: ..."
+            (client_x + 100, content_y + 50, CHAT_BG), // scrollback area (sunken bg)
+            (client_x + 190, content_y + 117, CHAT_BG), // empty body below scrollback
         ]
     }
 
@@ -1312,7 +1334,7 @@ mod tests {
     fn window_probe_palette_matches_the_theme() {
         use mmpolicy::theme;
         assert_eq!(CHAT_HDR, theme::PANEL);
-        assert_eq!(CHAT_BG, theme::PANEL);
+        assert_eq!(CHAT_BG, theme::SURFACE_SUNKEN);
         assert_eq!(CHAT_FG, theme::TEXT);
         assert_eq!(CHAT_FIELD, theme::SURFACE_SUNKEN);
         assert_eq!(CHAT_ACCENT, theme::ACCENT);
