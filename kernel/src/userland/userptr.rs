@@ -296,3 +296,22 @@ pub fn validated_slice<'a>(ptr: u64, len: usize) -> Result<&'a [u8], i64> {
     // to user memory is ever created.
     Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) })
 }
+
+/// Validate `(ptr, len)` and only then materialize a mutable slice.
+///
+/// # Safety contract for the kernel caller
+/// Same as [`validated_slice`], but for writing. The caller must ensure the
+/// user process is not concurrently reading/writing this memory (single-core
+/// dispatch guarantees this). The slice must not be retained past the syscall.
+pub fn validated_slice_mut<'a>(ptr: u64, len: usize) -> Result<&'a mut [u8], i64> {
+    validate_write(ptr, len)?;
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    // SAFETY: `validate_write` proved `ptr..ptr+len` lies inside one real user
+    // VMA and inside the user window, `len <= 64 KiB`, the address arithmetic
+    // did not overflow, and every covered page is PRESENT+USER+WRITE in the
+    // current CR3. `&mut [u8]` needs alignment 1 and a non-null pointer, both
+    // satisfied. Single-core IF=0 dispatch keeps the mapping stable.
+    Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) })
+}

@@ -265,19 +265,19 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     crate::userland::install_hooks();
     report_rtc(); // pure port I/O: no PCI needed, and RTC_OK precedes PCI_OK
     let scan = crate::pci::scan();
-    crate::pci::selftest(&scan);
+    crate::pci::selftest(scan);
     // M0 (issue #28): read-only GMA950 probe. NO GPU register writes.
     // Prints GMA_PROBE_OK only when plane base/stride/geometry match the
     // boot framebuffer tag; prints nothing when no GMA950 is present (QEMU),
     // so existing smoke chains stay byte-identical.
-    crate::display::probe_gma950(&scan, &boot);
+    crate::display::probe_gma950(scan, &boot);
     // USB HID keyboard milestone (USB_KBD_OK, between PCI_OK and
     // E1000_OK): probe the UHCI companion(s), enumerate and configure
     // the boot keyboard, prove one live interrupt-IN poll. Prints
     // nothing at all when no UHCI exists (the QEMU default before
     // xtask added `-usb -device usb-kbd` — the marker chain there is
     // untouched); `FATAL: usb:` + halt when one is present but broken.
-    crate::usb::init(&scan);
+    crate::usb::init(scan);
     crate::logdisk::early(0x14); // PCI scan + USB done
     // Installer milestone BLK_OK: prints only when a drive on the legacy
     // primary channel answers IDENTIFY *and* LBA0 carries the installer
@@ -306,7 +306,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     let ahci_drive = if production {
         None
     } else {
-        crate::ahci::probe(&scan) // AHCI_OK — SATA/AHCI port
+        crate::ahci::probe(scan) // AHCI_OK — SATA/AHCI port
     };
     // The block layer both drivers sit behind (`ata::Disk`): IDE first,
     // byte-identical to the pre-AHCI history; AHCI only when the legacy
@@ -381,7 +381,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         crate::logdisk::log(0x15, b"disk probed");
     }
     if source_disk.is_none() && !crate::logdisk::enabled() {
-        let ahci_disks = crate::ahci::list(&scan);
+        let ahci_disks = crate::ahci::list(scan);
         let ide_disks = crate::ata::list();
         crate::logdisk::note_disks(
             ahci_disks.len() as u32,
@@ -409,7 +409,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // 01/01/8f), so neither the AHCI nor the legacy-ISA probe sees
         // its disk. Bind the PCI-native IDE channel directly.
         if !crate::logdisk::enabled() {
-            for channel in crate::ata_pci::probe_all(&scan) {
+            for channel in crate::ata_pci::probe_all(scan) {
                 if crate::logdisk::init_pci(&channel) {
                     crate::logdisk::log(0x18, b"log disk (pci-ide)");
                     break;
@@ -422,13 +422,13 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // Optional drivers for the devices the first inventory tagged as
     // missing. They run before the inventory so a successful bring-up
     // removes the NEEDS_DRIVER tag. All are silent on QEMU.
-    crate::drivers::init(&scan);
+    crate::drivers::init(scan);
 
     // Hardware inventory: every PCI function plus the non-PCI platform
     // devices, with a NEEDS_DRIVER tag for anything this OS cannot yet
     // drive. Runs right after the log is bound so the records survive
     // a reset even on a machine with no serial port.
-    crate::hwdetect::run(&scan);
+    crate::hwdetect::run(scan);
 
     // The install target is probed **once, here** — before either
     // proof runs: the first install rewrites LBA0 (the protective
@@ -441,7 +441,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     let target_disk = match source_disk.as_ref() {
         Some(ata::Disk::Ide(drive)) => crate::ata::probe_target(drive.unit()).map(ata::Disk::Ide),
         Some(ata::Disk::Ahci(disk)) => {
-            crate::ahci::probe_target(&scan, Some(disk.port())).map(ata::Disk::ahci)
+            crate::ahci::probe_target(scan, Some(disk.port())).map(ata::Disk::ahci)
         }
         None => None,
     };
@@ -463,9 +463,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // QEMU's e1000 first (byte-identical history: on a machine with
     // an e1000 the sky2 probe never even runs), then the MacBook's
     // sky2 — `sky2::init` prints nothing when the device is absent.
-    let nic = crate::e1000::init(&scan)
+    let nic = crate::e1000::init(scan)
         .map(netstack::Nic::e1000)
-        .or_else(|| crate::sky2::init(&scan).map(netstack::Nic::sky2));
+        .or_else(|| crate::sky2::init(scan).map(netstack::Nic::sky2));
     let mut stack = nic.map(|dev| {
         // Two draws: smoltcp's random_seed feeds its sPCG32 (TCP ISNs,
         // source ports, DHCP xids) — R1, non-negotiable
@@ -490,7 +490,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
                     stack.set_static_ipv4_at(hwtest::ADDR, hwtest::PREFIX, hwtest::GW);
                 }
                 serial_println!("netinstall: dhcp=ok (static)");
-                crate::install::netinstall_flag_boot(stack, &payloads, &scan);
+                crate::install::netinstall_flag_boot(stack, &payloads, scan);
             }
             None => {
                 serial_println!("netinstall: target=none");
@@ -541,7 +541,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // state and run an aperture readback test. The output lands in the
         // netlog ring (captured from the first serial line) so the next
         // hardware cycle answers the cache-vs-pipeline question over TCP.
-        crate::display::log_boot_diagnostics(&scan);
+        crate::display::log_boot_diagnostics(scan);
         // SAFETY: `SSHD_MODULE` is written once by
         // `capture_sshd_module` before the allocator exists; single
         // core, interrupts still off during capture, read-only here.

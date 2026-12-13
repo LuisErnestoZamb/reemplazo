@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–77)
+# Userland syscall ABI (live, numbers 0–78)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 72 ratified numbers spanning `0..=77`, all with handlers.
+whole live surface is the 73 ratified numbers spanning `0..=78`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -176,6 +176,7 @@ lists the errno values the handler can actually return.
 | 75 | `clip_get` | `buf: *mut u8, len: u64` | bytes copied (`0` when the selection is empty) | `-1` `EINVAL`, `-2` `EFAULT` |
 | 76 | `clip_clear` | `()` | `0` | — |
 | 77 | `sshd_keys` | `out: *mut u8, len: u64` | `64` (the whole `host_seed ‖ authorized key` block) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 78 | `driver_info` | `out: *mut u8, len: u64, count_out: *mut u64` | bytes written (multiple of 80), or negative errno; `count_out` receives entry count | `-1` `EINVAL`, `-2` `EFAULT` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,

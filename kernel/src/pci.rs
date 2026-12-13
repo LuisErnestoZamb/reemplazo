@@ -5,7 +5,7 @@
 //! bus:device, then functions 1..=7 when header type says multi-function.
 
 use crate::port::{inl, outl};
-use pci::{Device, Location, NO_DEVICE_VENDOR};
+pub use pci::{Device, Location, NO_DEVICE_VENDOR};
 
 const CONFIG_ADDRESS: u16 = 0xCF8; // mechanism #1 address port
 const CONFIG_DATA: u16 = 0xCFC; // mechanism #1 data port
@@ -20,6 +20,24 @@ pub struct Scan {
     pub devices: [Option<Device>; MAX_DEVICES],
     /// Total functions found (may exceed what was stored).
     count: usize,
+}
+
+/// Boot-time PCI scan result, stored for later syscall access.
+/// Initialized once during boot before any user process runs.
+pub(crate) static mut BOOT_SCAN: Option<Scan> = None;
+
+/// Get the cached boot-time PCI scan.
+/// SAFETY: Must only be called after `scan()` has been called during boot.
+#[allow(dead_code)]
+pub fn boot_scan() -> &'static Scan {
+    // SAFETY: The scan is initialized during boot (single-threaded) before any
+    // user process runs, and is never modified afterwards. The Option is
+    // guaranteed to be Some by the time userland syscalls can be invoked.
+    // Using raw pointer to avoid shared reference to mutable static (Rust 2024 compat).
+    unsafe {
+        let opt: &Option<Scan> = &*core::ptr::addr_of!(BOOT_SCAN).cast::<Option<Scan>>();
+        opt.as_ref().unwrap_unchecked()
+    }
 }
 
 impl Scan {
@@ -83,8 +101,16 @@ fn probe(loc: Location) -> Option<Device> {
 /// Scan every bus/device (and non-zero functions when multi-function).
 /// Prints each device as found; ~65k config reads worst case, well under
 /// a second on both QEMU and the real chipset.
-pub fn scan() -> Scan {
-    scan_inner(true)
+/// Stores the result in `BOOT_SCAN` for later syscall access.
+pub fn scan() -> &'static Scan {
+    let result = scan_inner(true);
+    // SAFETY: Single-threaded boot, called once before userland starts.
+    unsafe { BOOT_SCAN = Some(result) };
+    // SAFETY: Just stored above. Using raw pointer to avoid shared reference to mutable static.
+    unsafe {
+        let opt: &Option<Scan> = &*core::ptr::addr_of!(BOOT_SCAN).cast::<Option<Scan>>();
+        opt.as_ref().unwrap_unchecked()
+    }
 }
 
 /// [`scan`] without the per-device lines — the re-scan the shell's

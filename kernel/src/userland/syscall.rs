@@ -94,6 +94,21 @@ pub const NR_CLIP_CLEAR: u64 = 76;
 /// kernel/userlib/docs agreement gate sees it.
 pub const NR_SSHD_KEYS: u64 = 77;
 
+// --- Driver info syscall (ABI 78, driver list for ring-3 desktop) ---------
+/// `driver_info(out: *mut u8, len: u64, count_out: *mut u64) -> i64`: copy the
+/// kernel's detected driver table into `out`. Returns the number of bytes
+/// written, or a negative errno. `count_out` receives the number of entries.
+/// Each entry is 80 bytes: location(4) + vendor_id(2) + device_id(2) +
+/// class(1) + subclass(1) + prog_if(1) + revision(1) + state(1) + name(64) +
+/// reserved(3).
+pub const NR_DRIVER_INFO: u64 = 78;
+
+/// Size of one driver info entry in bytes (must match userlib).
+pub const DRIVER_INFO_ENTRY_SIZE: usize = 80;
+
+/// Maximum number of driver entries we can return.
+pub const DRIVER_INFO_MAX_ENTRIES: usize = 64;
+
 // --- Errno values (negative returns, mirrored in `userlib`) --------------
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
@@ -272,6 +287,16 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
                         frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
                     ],
                 )
+            })
+            .or_else(|| {
+                if n == NR_DRIVER_INFO {
+                    let out_ptr = frame.rdi;
+                    let len = frame.rsi;
+                    let count_out_ptr = frame.rdx;
+                    Some(driver_info::sys_driver_info(out_ptr, len, count_out_ptr))
+                } else {
+                    None
+                }
             })
             .unwrap_or(ENOSYS),
             ptr,
@@ -458,6 +483,152 @@ fn sys_clock_sleep(deadline_ns: i64) -> i64 {
         unsafe { crate::power::idle_syscall() };
     }
     0
+}
+
+// --- Driver info syscall handler -----------------------------------------
+mod driver_info {
+    use super::*;
+    use crate::drivers;
+    use crate::hwdetect;
+    use crate::pci::{self, Scan};
+    use pci::Device as PciDevice; // from external `pci` crate
+
+    /// Driver state as reported to userland.
+    #[repr(u8)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum DriverState {
+        /// Device detected but no driver attached.
+        Detected = 0,
+        /// Driver initialized but device not fully operational.
+        DriverLoaded = 1,
+        /// Driver initialized and device operational.
+        Ok = 2,
+    }
+
+    /// Packed driver info entry (80 bytes).
+    /// Layout:
+    ///   bus: u8, device: u8, function: u8, _reserved0: u8 (4)
+    ///   vendor_id: u16, device_id: u16 (4)
+    ///   class: u8, subclass: u8, prog_if: u8, revision: u8 (4)
+    ///   state: u8 (1)
+    ///   name: [u8; 64] (64)
+    ///   _reserved1: [u8; 3] (3)
+    /// Total: 80 bytes
+    #[repr(C, packed)]
+    pub struct DriverInfoEntry {
+        pub bus: u8,
+        pub device: u8,
+        pub function: u8,
+        _reserved0: u8,
+        pub vendor_id: u16,
+        pub device_id: u16,
+        pub class: u8,
+        pub subclass: u8,
+        pub prog_if: u8,
+        pub revision: u8,
+        pub state: u8,
+        pub name: [u8; 64],
+        _reserved1: [u8; 3],
+    }
+
+    const _: () = assert!(core::mem::size_of::<DriverInfoEntry>() == super::DRIVER_INFO_ENTRY_SIZE);
+
+    /// Get the global PCI scan (cached at boot).
+    fn get_scan() -> &'static Scan {
+        crate::pci::boot_scan()
+    }
+
+    /// Classify a device and determine its driver state.
+    fn classify_device(dev: &PciDevice) -> (DriverState, [u8; 64]) {
+        let (driver_name, needs_driver) = hwdetect::classify(dev);
+        let covered = drivers::covers(dev);
+        let state = if covered {
+            DriverState::Ok
+        } else if needs_driver {
+            DriverState::Detected
+        } else {
+            DriverState::DriverLoaded
+        };
+
+        let mut name = [0u8; 64];
+        let bytes = driver_name.as_bytes();
+        let len = bytes.len().min(63);
+        name[..len].copy_from_slice(&bytes[..len]);
+        (state, name)
+    }
+
+    /// Syscall handler: `driver_info(out, len, count_out) -> bytes_written`.
+    pub fn sys_driver_info(out_ptr: u64, len: u64, count_out_ptr: u64) -> i64 {
+        if out_ptr == 0 || count_out_ptr == 0 {
+            return super::EINVAL;
+        }
+        if len == 0 {
+            return super::EINVAL;
+        }
+
+        let scan = get_scan();
+        let max_entries = (len as usize / DRIVER_INFO_ENTRY_SIZE)
+            .min(DRIVER_INFO_MAX_ENTRIES)
+            .min(scan.count());
+
+        // Validate user buffer
+        let out_slice = match super::userptr::validated_slice_mut(
+            out_ptr,
+            max_entries * DRIVER_INFO_ENTRY_SIZE,
+        ) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+
+        // Validate count_out buffer (8 bytes for u64)
+        let count_slice = match super::userptr::validated_slice_mut(count_out_ptr, 8) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+
+        let mut written = 0usize;
+        let mut entry_count = 0u64;
+
+        for dev in scan.devices.iter().flatten() {
+            if entry_count >= max_entries as u64 {
+                break;
+            }
+            let (state, name) = classify_device(dev);
+
+            let entry = DriverInfoEntry {
+                bus: dev.location.bus,
+                device: dev.location.device,
+                function: dev.location.function,
+                _reserved0: 0,
+                vendor_id: dev.vendor_id,
+                device_id: dev.device_id,
+                class: dev.class,
+                subclass: dev.subclass,
+                prog_if: dev.prog_if,
+                revision: dev.revision,
+                state: state as u8,
+                name,
+                _reserved1: [0, 0, 0],
+            };
+
+            // Write entry as bytes
+            let entry_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    &entry as *const DriverInfoEntry as *const u8,
+                    DRIVER_INFO_ENTRY_SIZE,
+                )
+            };
+            let dst = &mut out_slice[written..written + DRIVER_INFO_ENTRY_SIZE];
+            dst.copy_from_slice(entry_bytes);
+            written += DRIVER_INFO_ENTRY_SIZE;
+            entry_count += 1;
+        }
+
+        // Write count
+        count_slice[..8].copy_from_slice(&entry_count.to_le_bytes());
+
+        written as i64
+    }
 }
 
 // --- Internal proof / SYSCALL_OK marker ----------------------------------

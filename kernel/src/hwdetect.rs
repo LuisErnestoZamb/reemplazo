@@ -23,7 +23,7 @@ use crate::pci::Scan;
 /// host-side `readlog` output is meant to surface.
 const NEEDS_DRIVER: &str = "NEEDS_DRIVER";
 
-fn classify(dev: &Device) -> (&'static str, bool) {
+pub fn classify(dev: &Device) -> (&'static str, bool) {
     // Exact IDs first — these are the devices the repo actually knows,
     // so a class-code change in a future chipset cannot mislabel them.
     match (dev.vendor_id, dev.device_id) {
