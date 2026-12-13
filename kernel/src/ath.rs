@@ -19,8 +19,11 @@
 //! nothing on this path can wait on the hardware.
 //!
 //! The reset → EEPROM → MAC → bands steps stay in the crate (`probe`) for the
-//! F1-completion milestone (ar5418-wire #27), each behind its own bring-up
-//! step so a hang is bisectable in one boot. They are *not* called from boot.
+//! F1-completion milestone (ar5418-wire #27). The crate currently keeps the
+//! per-step entry points (`power_on_reset`, `wake_and_clear_power_save`, etc.)
+//! **private** — incremental public entry points (e.g. `pub fn stage_reset`)
+//! are a prerequisite tracked in ar5418-wire #27. They are *not* called from
+//! boot.
 //!
 //! ## Integration pattern
 //!
@@ -69,9 +72,9 @@ const PCI_BAR0_HIGH: u8 = 0x14;
 /// 4 GiB identity map boundary (entry.S maps first 4 GiB).
 const IDENTITY_MAP_BOUND: u64 = 1u64 << 32;
 
-/// Every register the F1 probe touches lies below 0x10000 (`AR_PHY_CHIP_ID`,
-/// 0x9818, is the highest), so the *whole* window — not just the base — has to
-/// sit inside the identity map.
+/// The F1 identity probe reads only `AR_SREV` (0x0020). The crate's full
+/// probe touches registers up to `AR_PHY_RX_CHAINMASK` (0x99A4), so the
+/// 64 KiB window (0x1_0000) bounds the whole probe surface with margin.
 const REGISTER_WINDOW: u64 = 0x1_0000;
 
 // ---------------------------------------------------------------------------
@@ -182,9 +185,10 @@ pub fn init(scan: &Scan) -> bool {
     let bar0_low = read32(dev.location, PCI_BAR0_LOW);
     let bar0_high = read32(dev.location, PCI_BAR0_HIGH);
     let Some(mmio_base) = mem_bar_address(bar0_low, bar0_high) else {
-        serial_println!(
+        let msg = alloc::format!(
             "ath: BAR0 is not a usable memory BAR (raw low={bar0_low:#010x} high={bar0_high:#010x})"
         );
+        crate::logdisk::log(0xED, msg.as_bytes());
         return false;
     };
 
@@ -194,13 +198,54 @@ pub fn init(scan: &Scan) -> bool {
     if mmio_base >= IDENTITY_MAP_BOUND
         || mmio_base.saturating_add(REGISTER_WINDOW) > IDENTITY_MAP_BOUND
     {
-        serial_println!("ath: BAR0 at {mmio_base:#x} (+64 KiB) exceeds the 4 GiB identity map");
+        let msg =
+            alloc::format!("ath: BAR0 at {mmio_base:#x} (+64 KiB) exceeds the 4 GiB identity map");
+        crate::logdisk::log(0xED, msg.as_bytes());
         return false;
     }
 
-    // The MacBook has no serial port: this line is the only record of what the
-    // firmware assigned, and it lands in the persistent log.
-    serial_println!("ath: BAR0 low={bar0_low:#010x} high={bar0_high:#010x} base={mmio_base:#010x}");
+    // Refuse the window if it overlaps any other memory BAR in the PCI scan.
+    // Overlapping decode windows would corrupt both devices' MMIO.
+    let this_start = mmio_base;
+    let this_end = mmio_base.saturating_add(REGISTER_WINDOW);
+    for other in scan.devices.iter().flatten() {
+        if other.location == dev.location {
+            continue;
+        }
+        // Check BAR0-BAR5 of the other device
+        for bar_off in [0x10u8, 0x14, 0x18, 0x1C, 0x20, 0x24] {
+            let other_low = read32(other.location, bar_off);
+            // Only memory BARs (bit 0 = 0) with non-zero base
+            if other_low & 1 == 0 && other_low != 0 {
+                let other_high = if bar_off + 4 <= 0x24 {
+                    read32(other.location, bar_off + 4)
+                } else {
+                    0
+                };
+                if let Some(other_base) = mem_bar_address(other_low, other_high) {
+                    let other_size = 0x1_0000u64; // conservative: assume 64 KiB minimum
+                    let other_end = other_base.saturating_add(other_size);
+                    if this_start < other_end && other_base < this_end {
+                        let msg = alloc::format!(
+                            "ath: BAR0 window {this_start:#x}-{this_end:#x} overlaps {:04x}:{:04x} BAR at {other_base:#x}-{other_end:#x}",
+                            other.vendor_id,
+                            other.device_id
+                        );
+                        crate::logdisk::log(0xED, msg.as_bytes());
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    // This line is recorded to the persistent log (code 0xED); the MacBook has
+    // no serial port, so serial_println is only a mirror.
+    let bar_log = alloc::format!(
+        "ath: BAR0 low={bar0_low:#010x} high={bar0_high:#010x} base={mmio_base:#010x}"
+    );
+    crate::logdisk::log(0xED, bar_log.as_bytes());
+    serial_println!("{}", bar_log);
 
     // --- Stage A: identity only --------------------------------------------
     // No delay object exists on this path: `probe_identity_only` takes
@@ -210,7 +255,7 @@ pub fn init(scan: &Scan) -> bool {
     let mut mmio = Mmio { base: mmio_base };
 
     match wire::probe::probe_identity_only(&mut pci, &mut mmio) {
-        Ok(id) if id.is_target() => {
+        Ok(id) if id.is_target() && id.raw_srev != u32::MAX => {
             serial_println!(
                 "ath: identified {} rev={} BAR0={mmio_base:#010x} srev={:#010x}",
                 id.pci,
@@ -228,15 +273,29 @@ pub fn init(scan: &Scan) -> bool {
             serial_println!("ATH_ID_OK");
             true
         }
+        Ok(id) if id.is_target() => {
+            // raw_srev == u32::MAX means BAR not decoding (all-ones read);
+            // crate tolerates this by design but we don't mint the marker.
+            let msg = alloc::format!(
+                "ath: identity matched but raw_srev=0xFFFFFFFF (BAR not decoding), BAR0={mmio_base:#010x}"
+            );
+            crate::logdisk::log(0xED, msg.as_bytes());
+            serial_println!("{}", msg);
+            false
+        }
         Ok(id) => {
             // `scan.find` already matched; a differing identity here means the
             // config space moved under us. No marker.
-            serial_println!("ath: identity mismatch after scan match ({})", id.pci);
+            let msg = alloc::format!("ath: identity mismatch after scan match ({})", id.pci);
+            crate::logdisk::log(0xED, msg.as_bytes());
+            serial_println!("{}", msg);
             false
         }
         Err(e) => {
-            // Fail-closed: print the error but don't halt.
-            serial_println!("ath: identity probe failed: {e}");
+            // Fail-closed: log the error but don't halt.
+            let msg = alloc::format!("ath: identity probe failed: {e}");
+            crate::logdisk::log(0xED, msg.as_bytes());
+            serial_println!("{}", msg);
             false
         }
     }

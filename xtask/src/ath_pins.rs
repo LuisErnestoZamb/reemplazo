@@ -126,6 +126,11 @@ pub(crate) mod tests {
     /// Mutation that matters: re-adding `wire::probe::probe(&mut pci, &mut
     /// mmio, &mut delay, &config)` to `init` fails the call-shape assertions
     /// here, so the hang cannot come back without this pin being rewritten.
+    ///
+    /// The scan covers the WHOLE FILE (not just `init`) for the forbidden
+    /// needles: `probe(`, `Delay`, `ProbeConfig`, and the EEPROM/reset
+    /// register names. A new `pub fn` anywhere calling the full probe would
+    /// be caught.
     #[test]
     fn the_boot_probe_calls_only_the_identity_stage() {
         let ath = code("kernel/src/ath.rs");
@@ -136,18 +141,23 @@ pub(crate) mod tests {
             1,
             "exactly one identity-stage call in the boot probe"
         );
+
+        // Forbidden across the ENTIRE FILE — a new pub fn with Delay calling
+        // wire::probe::probe would pass the old init-only scan.
         for forbidden in [
             "wire::probe::probe(",
             "ProbeConfig",
             "enable_memory_and_bus_master",
             "read_def_eeprom",
             "power_on_reset",
+            "wake_and_clear_power_save",
             "AR_RTC",
             "AR_EEPROM",
+            "impl wire::platform::Delay",
         ] {
             assert!(
-                !init.contains(forbidden),
-                "the boot probe must not enter the reset/EEPROM stage (`{forbidden}`)"
+                !ath.contains(forbidden),
+                "the file must not contain `{forbidden}` anywhere (Stage A only)"
             );
         }
 
@@ -162,10 +172,6 @@ pub(crate) mod tests {
         // spin loop (µs × 100 iterations, ~seconds on a wrong basis) was the
         // "bounded but slow" hazard; the stage needs no delay at all.
         assert!(
-            !ath.contains("impl wire::platform::Delay"),
-            "Stage A implements no Delay: a boot-time wait is impossible, not merely bounded"
-        );
-        assert!(
             !init.contains("delay_us") && !init.contains("spin_loop"),
             "no delay or spin call in the boot probe"
         );
@@ -176,15 +182,31 @@ pub(crate) mod tests {
 
         // The marker is minted inside the identity arm, after the guard and
         // the logdisk record (marker text is a literal, so read it raw).
+        // There are multiple logdisk calls in the file now; find the one in
+        // the FIRST identity arm (raw_srev != u32::MAX).
         let raw = raw_source("kernel/src/ath.rs");
-        let guard = index_of(&raw, "Ok(id) if id.is_target() =>", "ath");
-        let logdisk = index_of(&raw, "crate::logdisk::log(0xED,", "ath");
-        let marker = index_of(&raw, "serial_println!(\"ATH_ID_OK\");", "ath");
-        assert!(
-            guard < logdisk && logdisk < marker,
-            "identity guard → logdisk record → ATH_ID_OK ({guard} < {logdisk} < {marker})"
+        let _guard = index_of(
+            &raw,
+            "Ok(id) if id.is_target() && id.raw_srev != u32::MAX =>",
+            "ath",
         );
-        let arm = block_after(init, "Ok(id) if id.is_target() =>", "init");
+        // Find the logdisk call within the identity arm by searching after the guard
+        let arm_text = block_after(
+            &raw,
+            "Ok(id) if id.is_target() && id.raw_srev != u32::MAX =>",
+            "ath",
+        );
+        let logdisk_in_arm = index_of(arm_text, "crate::logdisk::log(0xED,", "identity_arm");
+        let marker_in_arm = index_of(arm_text, "serial_println!(\"ATH_ID_OK\");", "identity_arm");
+        assert!(
+            logdisk_in_arm < marker_in_arm,
+            "logdisk record → ATH_ID_OK within identity arm ({logdisk_in_arm} < {marker_in_arm})"
+        );
+        let arm = block_after(
+            init,
+            "Ok(id) if id.is_target() && id.raw_srev != u32::MAX =>",
+            "init",
+        );
         assert!(
             arm.contains("crate::logdisk::log(0xED,") && arm.contains("true"),
             "the identity arm records the line and returns true"
