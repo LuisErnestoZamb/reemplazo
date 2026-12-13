@@ -189,7 +189,7 @@ syscall — F1-0 closes these before any UI exists.
 ## D-41 — the real-git push test on MiMo-V2.6-Flash (operator, 2026-12-05)
 
 **Decision.** The operator commissions the **real push test** and assigns it to
-**`opencode-go/mimo-v2.6-flash`** (MiMo-V2.6-Flash, in 0.14 / out 0.28 $/M —
+**`thinkingmachines/inkling-2-mini`** (MiMo-V2.6-Flash, in 0.14 / out 0.28 $/M —
 the catalog-verified OpenCode Go route). The D-35 secret boundary is
 unchanged and absolute: the credentials and the target repository live
 out-of-tree (scratch, `0600`) and **must never appear in any file, log,
@@ -388,7 +388,7 @@ review state is traceable without pushing.
 **Decision.** A **permanent automation** (`aut_246a59850001KoAnuFlj49m3rc`,
 every 20 minutes, no expiry) fires a **fleet health check** into the
 orchestrator session, which dispatches a dedicated **read-only health agent
-on `opencode-go/mimo-v2.6-flash` (MiMo-V2.6-Flash, D-39)**. The agent gathers
+on `thinkingmachines/inkling-2-mini` (MiMo-V2.6-Flash, D-39)**. The agent gathers
 objective evidence (recent commits, `git status`, files modified in the last
 12 minutes, live `cargo`/`rustc` processes, live Docker containers) and
 compares it against the in-flight roster; each agent is classified

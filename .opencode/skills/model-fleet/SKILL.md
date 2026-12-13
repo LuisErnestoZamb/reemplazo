@@ -231,7 +231,7 @@ deterministic and model-independent.
 | Exceptional code fallback | `opencode-go/glm-5.3-flash` | Only after NVIDIA GLM, Laguna, and OpenRouter are exhausted (D-34). |
 | Docs/code fallback | `opencode/deepseek-v4.1-flash-free` | First free route while quota remains; rate-limited (D-36). |
 | Paid docs/code fallback | `opencode-go/deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1017; use when free quota is exhausted or capacity is required (D-39). |
-| Commissioned real-git lane | `opencode-go/mimo-v2.6-flash` | Operator-commissioned only; D-35 secrets stay out-of-tree (D-41). |
+| Commissioned real-git lane | `thinkingmachines/inkling-2-mini` | Operator-commissioned only; D-35 secrets stay out-of-tree (D-41). |
 
 The 12 free `opencode` routes are admitted (D-36); the two free OpenCode Go
 routes remain privacy-blocked unless the operator enables their training

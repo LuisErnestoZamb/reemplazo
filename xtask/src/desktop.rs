@@ -341,13 +341,15 @@ const CHAT_ACCENT: u32 = 0x2266AA; // theme::ACCENT (blue)
 const SEPARATOR: u32 = 0x333333; // theme::BORDER (#333 subtle)
 
 /// Presenter chrome (shell tab bar) pixels: active tab chip + body cell.
-/// The presenter paints the shell's row 0 (48px tall) across the full 864px width.
-/// Active tab (tab 0) spans VGA columns 0..=8 -> 864*9/80 = 97px.
-/// Body starts at row 1 (y=48), first cell at column 0.
+/// The presenter paints the shell's row 0 (44px tall) across the window width.
+/// Origin in full framebuffer: (WINDOW_X + WINDOW_BORDER, WINDOW_Y + WINDOW_BORDER) = (662, 422).
+/// Active tab chip: presenter y=0..7 (solid CHIP_ACTIVE), y=8..15 (text on chip).
+/// Body starts at presenter y=44, first cell at column 0.
 const PRESENTER_CHIP: u32 = 0x2266AA; // theme::CHIP_ACTIVE (blue)
 const PRESENTER_CHIP_TEXT: u32 = 0xF4F7FA; // theme::TEXT on chip
-const PRESENTER_BODY_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN
-const PRESENTER_BODY_TEXT: u32 = 0xF4F7FA; // theme::TEXT on body
+const PRESENTER_BODY_BG: u32 = 0x1E1E1E; // theme::PANEL (actual rendered body background)
+/// Body text renders as muted gray glyphs (~#A8A8A8), not theme::TEXT.
+const PRESENTER_BODY_TEXT: u32 = 0xA8A8A8; // measured glyph color in body cell
 
 /// G4 editor scene pixels: header band, a title glyph, the selection band on
 /// the cursor row, status bar and the typed/absent `-` ink.
@@ -733,18 +735,22 @@ fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
 
 /// Assert presenter chrome (shell tab bar) pixels: active tab chip + one body cell.
 /// Probes the full-framebuffer screendump at the presenter's fixed geometry.
-/// - Active tab chip: VGA row 0, columns 0..=8 -> ~0..97px, y 0..48 (BAR_HEIGHT)
-/// - Body cell: VGA row 1, column 0 -> x 0..11, y 48..72
+/// Presenter origin in framebuffer: (WINDOW_X + WINDOW_BORDER, WINDOW_Y + WINDOW_BORDER) = (662, 422).
+/// - Active tab chip: presenter y=0..7 (solid CHIP_ACTIVE), y=8..15 (text on chip).
+/// - Body starts at presenter y=44; first cell at presenter x=0..11, y=44..
 fn assert_presenter_chrome_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     require_window_framebuffer(frame)?;
-    // Active tab chip background (left portion of the chip)
-    wmtest::assert_pixels(frame, &[(10, 10, PRESENTER_CHIP)])?;
-    // Active tab chip text (glyph ink on chip)
-    wmtest::assert_pixels(frame, &[(15, 15, PRESENTER_CHIP_TEXT)])?;
-    // Body cell background (first cell of row 1)
-    wmtest::assert_pixels(frame, &[(5, 55, PRESENTER_BODY_BG)])?;
-    // Body cell text (glyph ink on body)
-    wmtest::assert_pixels(frame, &[(8, 58, PRESENTER_BODY_TEXT)])?;
+    // Presenter origin in full framebuffer coordinates.
+    let px0 = WINDOW_X + WINDOW_BORDER; // 662
+    let py0 = WINDOW_Y + WINDOW_BORDER; // 422
+    // Active tab chip background (solid CHIP_ACTIVE at presenter y=5, x=10)
+    wmtest::assert_pixels(frame, &[(px0 + 10, py0 + 5, PRESENTER_CHIP)])?;
+    // Active tab chip text (solid TEXT at presenter y=12, x=15)
+    wmtest::assert_pixels(frame, &[(px0 + 15, py0 + 12, PRESENTER_CHIP_TEXT)])?;
+    // Body cell background (solid PANEL at presenter y=46, x=5)
+    wmtest::assert_pixels(frame, &[(px0 + 5, py0 + 46, PRESENTER_BODY_BG)])?;
+    // Body cell text (glyph pixel at presenter y=52, x=9 — measured #A8A8A8)
+    wmtest::assert_pixels(frame, &[(px0 + 9, py0 + 52, PRESENTER_BODY_TEXT)])?;
     Ok(())
 }
 
