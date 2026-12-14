@@ -7,9 +7,9 @@
 //! the window before re-presenting the remaining scene.
 
 use mmpolicy::{
-    MAX_WINDOWS, SurfaceInfo, WINDOW_TITLE_CAP, checked_surface_info, client_frame,
-    client_frame_avoids_console_band, client_frame_fits, decode_i32, title_fits,
-    title_is_printable_ascii, window_id_decode,
+    MAX_WINDOWS, SurfaceInfo, WINDOW_TITLE_CAP, checked_surface_info,
+    client_frame_avoids_console_band, client_frame_fits, client_frame_for_title, decode_i32,
+    title_fits, title_is_printable_ascii, window_id_decode,
 };
 
 use crate::gfx::compositor::{Client, Compositor, CompositorError, UserSurface};
@@ -174,7 +174,8 @@ fn sys_create(surface: i64, x: u64, y: u64, title: u64, title_len: u64) -> Resul
         if !title_fits(title_len, info.width) {
             return Err(EINVAL);
         }
-        let geometry = client_frame(x, y, info.width, info.height).ok_or(EINVAL)?;
+        let geometry =
+            client_frame_for_title(x, y, info.width, info.height, title_len).ok_or(EINVAL)?;
         let framebuffer = crate::fb::framebuffer().ok_or(ENOSYS)?;
         if !client_frame_fits(
             &geometry,

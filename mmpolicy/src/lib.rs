@@ -295,7 +295,7 @@ pub struct ClientFrame {
     pub client: WindowRect,
 }
 
-/// Derive a window's outer frame and client rect from its surface dimensions.
+/// Derive a titled window's outer frame and client rect from its surface.
 ///
 /// The outer frame adds two 2-pixel borders and the 22-pixel title bar. The
 /// client starts at `(x + 2, y + 24)` and has exactly the surface's size: no
@@ -303,14 +303,45 @@ pub struct ClientFrame {
 /// sub-minimum surfaces and arithmetic that cannot be represented by the
 /// compositor's `i32`/`u32` geometry fail closed.
 pub const fn client_frame(x: i32, y: i32, client_w: u64, client_h: u64) -> Option<ClientFrame> {
+    client_frame_with_title_height(x, y, client_w, client_h, WINDOW_TITLE_HEIGHT)
+}
+
+/// Derive window geometry from the actual title contract.
+///
+/// An empty title explicitly requests a chromeless window: only the neutral
+/// 2-pixel border remains, so the client starts at `(x + 2, y + 2)`. A nonempty
+/// title retains the 22-pixel title bar. The title length selects geometry only
+/// after the normal printable-title validation; a blank string of spaces still
+/// has a title bar.
+pub const fn client_frame_for_title(
+    x: i32,
+    y: i32,
+    client_w: u64,
+    client_h: u64,
+    title_len: usize,
+) -> Option<ClientFrame> {
+    let title_height = if title_len == 0 {
+        0
+    } else {
+        WINDOW_TITLE_HEIGHT
+    };
+    client_frame_with_title_height(x, y, client_w, client_h, title_height)
+}
+
+const fn client_frame_with_title_height(
+    x: i32,
+    y: i32,
+    client_w: u64,
+    client_h: u64,
+    title_height: u32,
+) -> Option<ClientFrame> {
     if x < 0 || y < 0 || client_w < MIN_WINDOW_CLIENT_WIDTH || client_h < MIN_WINDOW_CLIENT_HEIGHT {
         return None;
     }
     let Some(frame_w) = client_w.checked_add(2 * WINDOW_BORDER as u64) else {
         return None;
     };
-    let Some(frame_h) = client_h.checked_add(2 * WINDOW_BORDER as u64 + WINDOW_TITLE_HEIGHT as u64)
-    else {
+    let Some(frame_h) = client_h.checked_add(2 * WINDOW_BORDER as u64 + title_height as u64) else {
         return None;
     };
     if frame_w > u32::MAX as u64
@@ -323,7 +354,7 @@ pub const fn client_frame(x: i32, y: i32, client_w: u64, client_h: u64) -> Optio
     let Some(client_x) = x.checked_add(WINDOW_BORDER as i32) else {
         return None;
     };
-    let Some(client_y) = y.checked_add((WINDOW_BORDER + WINDOW_TITLE_HEIGHT) as i32) else {
+    let Some(client_y) = y.checked_add((WINDOW_BORDER + title_height) as i32) else {
         return None;
     };
     Some(ClientFrame {

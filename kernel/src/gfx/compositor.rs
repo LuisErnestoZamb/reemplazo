@@ -10,7 +10,7 @@ use crate::keyboard::Key;
 use crate::mouse::{MouseButtons, MouseEvent};
 
 use mmpolicy::{
-    DamageRect, DamageTracker, client_frame, client_frame_fits, retire_window_generation,
+    DamageRect, DamageTracker, client_frame_fits, client_frame_for_title, retire_window_generation,
     title_fits, title_is_printable_ascii, window_generation_is_usable, window_id_decode,
     window_id_encode,
 };
@@ -309,14 +309,22 @@ impl Window {
         core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("window")
     }
 
+    /// Title bar height, accounting for empty title (chromeless) windows.
+    /// An empty title (title_len == 0) means no title bar: the window is
+    /// chromeless, with only the 2px border. A non-empty title has a 22px title bar.
+    pub fn title_height(&self) -> u32 {
+        if self.title_len == 0 { 0 } else { TITLE_HEIGHT }
+    }
+
     pub fn title_rect(&self) -> Rect {
         let inner = self.frame.inset(BORDER);
-        Rect::new(inner.x, inner.y, inner.w, TITLE_HEIGHT.min(inner.h))
+        let title_h = self.title_height().min(inner.h);
+        Rect::new(inner.x, inner.y, inner.w, title_h)
     }
 
     pub fn client_rect(&self) -> Rect {
         let inner = self.frame.inset(BORDER);
-        let title = TITLE_HEIGHT.min(inner.h);
+        let title = self.title_height().min(inner.h);
         Rect::new(
             inner.x,
             inner.y.saturating_add(title as i32),
@@ -516,7 +524,12 @@ impl Compositor {
         if !title_is_printable_ascii(title.as_bytes()) || !title_fits(title.len(), user.width) {
             return Err(CompositorError::InvalidWindowTitle);
         }
-        let geometry = client_frame(x, y, user.width, user.height)
+        // The geometry must be derived from the SAME title contract as
+        // `Window::client_rect` and the `gfx_window` preflight: an empty title
+        // is chromeless (no 22px bar), otherwise the frame would grow by the
+        // title height here and be refused against the framebuffer even though
+        // the caller asked for a borderless window.
+        let geometry = client_frame_for_title(x, y, user.width, user.height, title.len())
             .ok_or(CompositorError::InvalidWindowGeometry)?;
         if !client_frame_fits(&geometry, self.surface.width(), self.surface.height()) {
             return Err(CompositorError::InvalidWindowGeometry);
@@ -1035,53 +1048,56 @@ impl Compositor {
     fn draw_window(&mut self, window: &Window, focused: bool) {
         self.surface.fill_rect(window.frame, BORDER_COLOR);
         let title = window.title_rect();
-        self.surface.fill_rect(
-            title,
-            if focused {
+        // Skip title bar for empty-title (chromeless) windows
+        if title.h > 0 {
+            self.surface.fill_rect(
+                title,
+                if focused {
+                    TITLE_ACTIVE
+                } else {
+                    TITLE_INACTIVE
+                },
+            );
+            // Title text: the scalable antialiased path (packet 50 §2). Only the
+            // title switches — the terminal and info clients below, the console
+            // band and the PSF probe stay on their bitmap path, whose exact glyph
+            // pixels `wmtest` asserts.
+            let title_background = if focused {
                 TITLE_ACTIVE
             } else {
                 TITLE_INACTIVE
-            },
-        );
-        // Title text: the scalable antialiased path (packet 50 §2). Only the
-        // title switches — the terminal and info clients below, the console
-        // band and the PSF probe stay on their bitmap path, whose exact glyph
-        // pixels `wmtest` asserts.
-        let title_background = if focused {
-            TITLE_ACTIVE
-        } else {
-            TITLE_INACTIVE
-        };
-        match self.title_font.as_mut() {
-            Some(font) => {
-                let px = TITLE_TEXT_SIZE;
-                // Centering the line box is theme policy, not compositor
-                // arithmetic: the host pins assert the same function.
-                let baseline = title.y.saturating_add(mmpolicy::theme::title_baseline(
-                    TITLE_HEIGHT,
-                    font.ascent(px),
-                    font.descent(px),
-                ));
-                font.draw_text(
+            };
+            match self.title_font.as_mut() {
+                Some(font) => {
+                    let px = TITLE_TEXT_SIZE;
+                    // Centering the line box is theme policy, not compositor
+                    // arithmetic: the host pins assert the same function.
+                    let baseline = title.y.saturating_add(mmpolicy::theme::title_baseline(
+                        TITLE_HEIGHT,
+                        font.ascent(px),
+                        font.descent(px),
+                    ));
+                    font.draw_text(
+                        &mut self.surface,
+                        title.x.saturating_add(TITLE_TEXT_INSET),
+                        baseline,
+                        window.title(),
+                        px,
+                        TITLE_TEXT,
+                    );
+                }
+                None => BitmapFont::Builtin8x8.draw_text(
                     &mut self.surface,
-                    title.x.saturating_add(TITLE_TEXT_INSET),
-                    baseline,
+                    title.x.saturating_add(7),
+                    title.y.saturating_add(7),
                     window.title(),
-                    px,
-                    TITLE_TEXT,
-                );
+                    TextStyle {
+                        fg: TITLE_TEXT,
+                        bg: title_background,
+                        scale: Scale::X1,
+                    },
+                ),
             }
-            None => BitmapFont::Builtin8x8.draw_text(
-                &mut self.surface,
-                title.x.saturating_add(7),
-                title.y.saturating_add(7),
-                window.title(),
-                TextStyle {
-                    fg: TITLE_TEXT,
-                    bg: title_background,
-                    scale: Scale::X1,
-                },
-            ),
         }
         let client = window.client_rect();
         match window.client {

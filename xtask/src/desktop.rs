@@ -307,9 +307,14 @@ const WINDOW_FRAMEBUFFER_WIDTH: usize = 864;
 const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 
 /// Window frame metrics (from mmpolicy).
+/// For empty-title (chromeless) windows: no title bar, only 2px border.
 const WINDOW_BORDER: i32 = 2;
-const WINDOW_TITLE_HEIGHT: i32 = 22;
-const WINDOW_FRAME_TOP_INSET: i32 = WINDOW_BORDER + WINDOW_TITLE_HEIGHT; // 24
+/// CLIENT_INSET_Y depends on title presence (titled windows add a 22px bar):
+/// - Chromeless (empty title): only border = 2px
+/// - Titled window: border + title = 24px
+///
+/// The desktop is chromeless, so the client starts at y = 2.
+const CLIENT_INSET_Y: i32 = WINDOW_BORDER; // 2
 
 /// Chrome dimensions (painted inside the single GPUI window's client area).
 const TAB_STRIP_HEIGHT: i32 = 36;
@@ -317,22 +322,22 @@ const STATUS_BAR_HEIGHT: i32 = 28;
 const CHROME_HEIGHT: i32 = TAB_STRIP_HEIGHT + STATUS_BAR_HEIGHT; // 64
 
 /// Single GPUI window covers full framebuffer at (0,0).
-/// Client area (where GPUI paints) starts at framebuffer (2, 24) due to window frame.
+/// Client area (where GPUI paints) starts at framebuffer (2, 2) for chromeless window.
 #[allow(dead_code)]
 const GPUI_WINDOW_X: i32 = 0;
 #[allow(dead_code)]
 const GPUI_WINDOW_Y: i32 = 0;
 const GPUI_CLIENT_X: i32 = WINDOW_BORDER; // 2
-const GPUI_CLIENT_Y: i32 = WINDOW_FRAME_TOP_INSET; // 24
+const GPUI_CLIENT_Y: i32 = CLIENT_INSET_Y; // 2 (chromeless window, no title bar)
 
 /// Chrome (tab strip + status bar) in framebuffer coordinates:
-/// - Tab strip: y=GPUI_CLIENT_Y .. GPUI_CLIENT_Y+TAB_STRIP_HEIGHT-1 = 24..59
-/// - Status bar: y=GPUI_CLIENT_Y+TAB_STRIP_HEIGHT .. GPUI_CLIENT_Y+CHROME_HEIGHT-1 = 60..87
-/// - Tab content starts at: GPUI_CLIENT_Y+CHROME_HEIGHT = 88
+/// - Tab strip: y=GPUI_CLIENT_Y .. GPUI_CLIENT_Y+TAB_STRIP_HEIGHT-1 = 2..35
+/// - Status bar: y=GPUI_CLIENT_Y+TAB_STRIP_HEIGHT .. GPUI_CLIENT_Y+CHROME_HEIGHT-1 = 38..65
+/// - Tab content starts at: GPUI_CLIENT_Y+CHROME_HEIGHT = 66
 #[allow(dead_code)]
-const CHROME_TAB_STRIP_Y: i32 = GPUI_CLIENT_Y; // 24
-const CHROME_STATUS_BAR_Y: i32 = GPUI_CLIENT_Y + TAB_STRIP_HEIGHT; // 60
-const CONTENT_Y: i32 = GPUI_CLIENT_Y + CHROME_HEIGHT; // 88
+const CHROME_TAB_STRIP_Y: i32 = GPUI_CLIENT_Y; // 2
+const CHROME_STATUS_BAR_Y: i32 = GPUI_CLIENT_Y + TAB_STRIP_HEIGHT; // 38
+const CONTENT_Y: i32 = GPUI_CLIENT_Y + CHROME_HEIGHT; // 66
 
 /// Tab content origin in framebuffer (where tab scenes paint).
 #[allow(dead_code)]
@@ -755,16 +760,16 @@ fn require_window_framebuffer(frame: &wmtest::Ppm) -> Result<(), String> {
 fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     require_window_framebuffer(frame)?;
     // Single GPUI window covers full framebuffer.
-    // Client area (where GPUI paints) starts at framebuffer (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 24).
+    // Client area (where GPUI paints) starts at framebuffer (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 2).
     // Chrome (tab strip + status bar) occupies client y=0..63.
-    // Tab content starts at client y=CHROME_HEIGHT=64, framebuffer y=CONTENT_Y=88.
+    // Tab content starts at client y=CHROME_HEIGHT=64, framebuffer y=CONTENT_Y=66.
     // Chat scene layout (measured): content area filled with SUNKEN, then model caption
     // at content_y+8 (PAD), scrollback below. Model caption text renders as #7C7C7C.
     // Scrollback area background measures as #121212 (slightly lighter than SUNKEN #111111).
     // Empty body below scrollback measures as #A0A0A0 (lighter still).
-    // Note: content_y+8 (framebuffer y=96) has a 1px BORDER line, not PANEL.
+    // Note: content_y+8 (framebuffer y=74) has a 1px BORDER line, not PANEL.
     let client_x = GPUI_CLIENT_X;
-    let content_y = CONTENT_Y; // 88
+    let content_y = CONTENT_Y; // 66
     const CHAT_CAPTION_TEXT: u32 = 0x8B8B8B; // model caption text "model: ..." (measured)
     const CHAT_SCROLLBACK_BG: u32 = 0x1E1E1E; // scrollback background (measured)
     const CHAT_BODY_BG: u32 = 0x1E1E1E; // empty body below scrollback (measured)
@@ -783,16 +788,16 @@ fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
 
 /// Assert GPUI chrome (tab strip + status bar) pixels.
 /// The single GPUI window paints chrome at the top of its client area.
-/// Client area starts at framebuffer (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 24).
-/// Tab strip: client y=0..35 (framebuffer y=24..59).
-/// Status bar: client y=36..63 (framebuffer y=60..87).
+/// Client area starts at framebuffer (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 2) for chromeless window.
+/// Tab strip: client y=0..35 (framebuffer y=2..37).
+/// Status bar: client y=36..63 (framebuffer y=38..65).
 fn assert_gpui_chrome_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     require_window_framebuffer(frame)?;
     let client_x = GPUI_CLIENT_X; // 2
-    let client_y = GPUI_CLIENT_Y; // 24
+    let client_y = GPUI_CLIENT_Y; // 2
 
     // Tab strip background (PANEL) at client y=15, x=600 - well past all tab chips
-    // Framebuffer: client_x+600=602, client_y+15=39
+    // Framebuffer: client_x+600=602, client_y+15=17
     wmtest::assert_pixels(
         frame,
         &[(client_x + 600, client_y + 15, CHROME_TAB_STRIP_BG)],
@@ -802,8 +807,8 @@ fn assert_gpui_chrome_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     // (Drivers -> Chat -> Editor -> Chat -> Terminal -> Chat). The tab strip
     // background probe above verifies chrome integrity regardless of active tab.
 
-    // Status bar background (SUNKEN) at client y=36 (framebuffer y=60)
-    // Hairline top border at client y=36 (framebuffer y=60)
+    // Status bar background (SUNKEN) at client y=36 (framebuffer y=38)
+    // Hairline top border at client y=36 (framebuffer y=38)
     wmtest::assert_pixels(
         frame,
         &[(client_x + 10, CHROME_STATUS_BAR_Y, CHROME_STATUS_BAR_BORDER)],
@@ -892,18 +897,18 @@ fn assert_editor_pixels(
     baseline_ink: Option<usize>,
 ) -> Result<usize, String> {
     require_window_framebuffer(frame)?;
-    // Single GPUI window: client area at (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 24).
+    // Single GPUI window: client area at (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 2).
     // Chrome (tab strip + status bar) occupies client y=0..63.
-    // Tab content starts at client y=CHROME_HEIGHT=64, framebuffer y=CONTENT_Y=88.
+    // Tab content starts at client y=CHROME_HEIGHT=64, framebuffer y=CONTENT_Y=66.
     // Measured layout (widgets::PAD = 8, CAPTION_PX = 13, LINE_HEIGHT = 18):
-    // - content_y = 88: content area top-left (SUNKEN bg)
-    // - content_y+8 = 96: mode_y baseline (PAD below content_y)
-    // - content_y+14 = 102: mode caption "EDIT" in MUTED (#A9A9A9) — measured at (client_x+15, content_y+14)
-    // - content_y+26 = 114: line 0 band top (mode_y+18 = top_px), baseline
+    // - content_y = 66: content area top-left (SUNKEN bg)
+    // - content_y+8 = 74: mode_y baseline (PAD below content_y)
+    // - content_y+14 = 80: mode caption "EDIT" in MUTED (#A9A9A9) — measured at (client_x+15, content_y+14)
+    // - content_y+26 = 92: line 0 band top (mode_y+18 = top_px), baseline
     // - content_y+16..26: line 0 glyph ascent/descent (ink rows)
-    // - content_y+42 = 130: document area (sunken bg) — measured solid SUNKEN
+    // - content_y+42 = 108: document area (sunken bg) — measured solid SUNKEN
     let client_x = GPUI_CLIENT_X;
-    let content_y = CONTENT_Y; // 88
+    let content_y = CONTENT_Y; // 66
     // G4: the editor renders through the GPUI API in the content area. Prove the
     // mode caption, document lines, selection band on cursor row, scrollbar.
     let probes: Vec<(i32, i32, u32)> = vec![
@@ -1109,9 +1114,9 @@ fn interactions(
     // Click Editor tab chip (tab 2) to focus GPUI window and select editor tab.
     // Mouse click (unlike Tab) does not place cursor on line 0, avoiding the
     // selection highlight that pollutes the baseline region (y=114..132).
-    // Editor chip center in framebuffer: client_x=164 -> fb_x=166+36=202, y=42
+    // Editor chip center in framebuffer: client_x=164 -> fb_x=166+36=202, y=20
     let editor_chip_fb_x: i32 = 202;
-    let editor_chip_fb_y: i32 = 42;
+    let editor_chip_fb_y: i32 = 20;
     // Reset pointer to (0,0)
     let mut dx = -1000;
     let mut dy = -1000;
@@ -1180,9 +1185,9 @@ fn interactions(
     )?;
     let click_baseline = typed_ink; // use typed ink count for persistence verification
     // Click Chat tab chip (tab 1) to switch to chat scene (mouse clicks work reliably).
-    // Chat chip center in framebuffer: client_x=88 -> fb_x=90+36=126, y=42
+    // Chat chip center in framebuffer: client_x=88 -> fb_x=90+36=126, y=20
     let chat_chip_fb_x: i32 = 126;
-    let chat_chip_fb_y: i32 = 42;
+    let chat_chip_fb_y: i32 = 20;
     // Reset pointer to (0,0)
     let mut dx = -1000;
     let mut dy = -1000;
@@ -1228,7 +1233,7 @@ fn interactions(
 
     // Click Editor tab chip (tab 2) to return to editor for readback.
     let editor_chip_fb_x: i32 = 202;
-    let editor_chip_fb_y: i32 = 42;
+    let editor_chip_fb_y: i32 = 20;
     dx = editor_chip_fb_x - chat_chip_fb_x;
     dy = editor_chip_fb_y - chat_chip_fb_y;
     while dx != 0 || dy != 0 {
@@ -1257,107 +1262,6 @@ fn interactions(
         bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
         Some(baseline),
     )?;
-    // Shorten the saved document and save again. This is the O_TRUNC
-    // regression: a stale suffix must survive neither the fresh readback nor
-    // the next editor render. Use serial 0x08 for backspace (kernel maps to KEY_BACKSPACE).
-    for _ in 0.."-desktop42".len() + 1 {
-        serial_key(serial, 0x08).map_err(|e| format!("send Backspace/truncate: {e}"))?;
-    }
-    hmp_send_esc(hmp).map_err(|e| format!("send Esc/truncate save: {e}"))?;
-    wait!(
-        "chat-after-truncate-save",
-        1,
-        &["opencode-like ring-3 chat"],
-        None,
-        KEY_STEP_TIMEOUT,
-    )?;
-    serial_key(serial, b'\t').map_err(|e| format!("send Tab/reopen truncated: {e}"))?;
-    // Allow time for the editor to re-render with truncated content after tab switch.
-    std::thread::sleep(Duration::from_millis(300));
-    // Verify truncated content: ink count should drop to baseline.
-    wait_editor_pixels(
-        hmp,
-        observer,
-        window_dump_host,
-        window_dump_monitor,
-        Some(false),
-        "editor-truncated-readback",
-        bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
-        Some(baseline),
-    )?;
-
-    serial_key(serial, b'\t').map_err(|e| format!("send Tab/editor→terminal: {e}"))?;
-    wait!(
-        "terminal",
-        3,
-        &["reemplazo terminal - type help"],
-        None,
-        KEY_STEP_TIMEOUT,
-    )?;
-    serial_line(serial, "echo TERMINAL_ROUNDTRIP_42")
-        .map_err(|e| format!("type terminal echo: {e}"))?;
-    wait!(
-        "terminal-echo",
-        3,
-        &[],
-        Some(("TERMINAL_ROUNDTRIP_42", 2)),
-        KEY_STEP_TIMEOUT,
-    )?;
-
-    hmp_send_esc(hmp).map_err(|e| format!("send Esc/terminal→chat: {e}"))?;
-    wait!(
-        "final-chat",
-        1,
-        &["opencode-like ring-3 chat"],
-        None,
-        KEY_STEP_TIMEOUT,
-    )?;
-
-    // The window-level pixel proof is last: chat/terminal VGA cell checks above
-    // are unchanged; editor moved to GPUI pixel assertions (G4). The window
-    // hosts the active tab, so this asserts the final chat scene. The serial
-    // marker is required only after the real framebuffer proves the pixels.
-    wait_window_pixels(
-        hmp,
-        observer,
-        window_dump_host,
-        window_dump_monitor,
-        bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
-    )?;
-
-    // GPUI chrome proof: tab strip (active Drivers tab chip) + status bar.
-    // Single GPUI window paints chrome at top of client area.
-    let chrome_deadline = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
-    let mut last = String::from("no captured chrome frame");
-    loop {
-        observer.drain();
-        if observer.fatal {
-            return Err("GPUI chrome: fatal marker in serial log".into());
-        }
-        if Instant::now() >= chrome_deadline {
-            return Err(format!(
-                "GPUI chrome: timed out waiting for pixel assertions; last result: {last}"
-            ));
-        }
-        match capture_window(hmp, window_dump_host, window_dump_monitor) {
-            Ok(frame) => {
-                require_window_framebuffer(&frame)
-                    .map_err(|e| format!("GPUI chrome framebuffer gate: {e}"))?;
-                match assert_gpui_chrome_pixels(&frame) {
-                    Ok(()) => {
-                        println!(
-                            "desktoptest: GPUI chrome: tab strip + status bar pixel assertions passed"
-                        );
-                        break;
-                    }
-                    Err(e) => last = e,
-                }
-            }
-            Err(e) => last = e,
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
     // MOUSE CLICK PERSISTENCE PROOF: click a tab chip (Drivers) and assert
     // its frame shows real driver rows; click back to Editor and assert
     // previously typed text is still present.
@@ -1373,23 +1277,23 @@ fn interactions(
     // - GPUI client area at framebuffer (2, 24)
     // - Tab strip at client y=0..35 -> framebuffer y=24..59
     // - Tab chips at client y=4..31 (rounded top), framebuffer y=28..55
-    // - Chip 0 (Drivers): client x=12, w~72, center client x=48 -> fb x=50, y=42
-    // - Chip 1 (Chat):    client x=88, w~72, center client x=124 -> fb x=126, y=42
-    // - Chip 2 (Editor): client x=164, w~72, center client x=200 -> fb x=202, y=42
-    // - Chip 3 (Terminal): client x=240, w~72, center client x=276 -> fb x=278, y=42
+    // - Chip 0 (Drivers): client x=12, w~72, center client x=48 -> fb x=50, y=20
+    // - Chip 1 (Chat):    client x=88, w~72, center client x=124 -> fb x=126, y=20
+    // - Chip 2 (Editor): client x=164, w~72, center client x=200 -> fb x=202, y=20
+    // - Chip 3 (Terminal): client x=240, w~72, center client x=276 -> fb x=278, y=20
     // - Cursor starts at framebuffer center (432, 300) from HMP init
 
     // Pre-calculated chip centers in framebuffer coordinates
     let drivers_chip_fb_x: i32 = 50;
-    let drivers_chip_fb_y: i32 = 42;
+    let drivers_chip_fb_y: i32 = 20;
     let chat_chip_fb_x: i32 = 126;
-    let chat_chip_fb_y: i32 = 42;
+    let chat_chip_fb_y: i32 = 20;
     let editor_chip_fb_x: i32 = 202;
-    let editor_chip_fb_y: i32 = 42;
+    let editor_chip_fb_y: i32 = 20;
     let _terminal_chip_fb_x: i32 = 278;
-    let _terminal_chip_fb_y: i32 = 42;
+    let _terminal_chip_fb_y: i32 = 20;
     // 1. Move to Drivers chip (tab 0) and click
-    // Drivers chip center: framebuffer (50, 42)
+    // Drivers chip center: framebuffer (50, 20)
     // Reset pointer by moving (-1000,-1000) to saturate at (0,0), then move to chip.
     // Move to top-left corner first (large negative moves)
     let mut dx = -1000;
@@ -1568,19 +1472,31 @@ fn interactions(
                     let ink_count = count_pixels_in_region(
                         &frame, region_x, region_y, region_w, region_h, ink_rgb,
                     );
-                    const PERSISTENCE_MARGIN: usize = 30;
-                    if ink_count >= click_baseline + PERSISTENCE_MARGIN {
+                    // Honest persistence property: the typed content is still
+                    // there after switching away and back. `click_baseline` is
+                    // the TYPED ink (111 measured); requiring MORE ink than the
+                    // typed state was arithmetically impossible, and requiring
+                    // only a fixed floor passed even on an empty editor (84).
+                    // Demand the typed ink minus a caret/selection tolerance,
+                    // AND strictly above the empty-editor baseline.
+                    const PERSISTENCE_TOLERANCE: usize = 15;
+                    const EMPTY_MARGIN: usize = 15;
+                    if ink_count + PERSISTENCE_TOLERANCE >= click_baseline
+                        && ink_count >= baseline + EMPTY_MARGIN
+                    {
                         println!(
-                            "desktoptest: mouse click - Editor tab persistence verified ({} ink pixels, baseline {}) of #{:06X}",
-                            ink_count, click_baseline, ink_rgb
+                            "desktoptest: mouse click - Editor tab persistence verified ({} ink pixels, typed {}, empty baseline {}) of #{:06X}",
+                            ink_count, click_baseline, baseline, ink_rgb
                         );
                         break;
                     } else {
                         last_win = format!(
-                            "Editor frame verified but ink {} < baseline+{} ({})",
+                            "Editor persistence: ink {} below typed {} - {} or empty baseline {} + {}",
                             ink_count,
-                            PERSISTENCE_MARGIN,
-                            click_baseline + PERSISTENCE_MARGIN
+                            click_baseline,
+                            PERSISTENCE_TOLERANCE,
+                            baseline,
+                            EMPTY_MARGIN
                         );
                     }
                 }
@@ -1665,33 +1581,43 @@ fn interactions(
             Ok(frame) => {
                 require_window_framebuffer(&frame)
                     .map_err(|e| format!("Chat framebuffer gate: {e}"))?;
-                // Chat-unique frame signals:
-                // - Model caption text at (client_x+20, content_y+12) = #7C7C7C
-                // - Scrollback area at (client_x+100, content_y+50) = #121212
-                // - Body below scrollback at (client_x+190, content_y+117) = #A0A0A0
+                // Chat-unique frame signals, re-measured on the chromeless
+                // layout (the old constants #7C7C7C/#121212/#A0A0A0 belonged
+                // to a chat layout that no longer exists — the current chat
+                // paints PANEL with TEXT/AA body ink):
+                // - Model caption text at (client_x+20, content_y+12) = #8B8B8B
+                // - Scrollback/body background at (client_x+100, content_y+50) = PANEL #1E1E1E
+                // - Body text: real TEXT (#F4F7FA) ink in the message region
+                //   (region proof, robust to antialiasing — a single pixel
+                //   probe cannot pin an antialiased glyph honestly).
                 let client_x = GPUI_CLIENT_X;
                 let content_y = CONTENT_Y;
                 let caption_text = frame.pixel(client_x + 20, content_y + 12);
                 let scroll_bg = frame.pixel(client_x + 100, content_y + 50);
-                let body_bg = frame.pixel(client_x + 190, content_y + 117);
-                if caption_text != Some(0x7C7C7C) {
+                let body_ink = count_pixels_in_region(
+                    &frame,
+                    client_x + 2,
+                    content_y + 26,
+                    300,
+                    60,
+                    EDITOR_TEXT,
+                );
+                if caption_text != Some(0x8B8B8B) {
                     last_chat = format!(
-                        "Chat frame: caption text expected #7C7C7C, got {}",
+                        "Chat frame: caption text expected #8B8B8B, got {}",
                         caption_text.map_or("out of bounds".to_string(), |c| format!("#{:06X}", c))
                     );
-                } else if scroll_bg != Some(0x121212) {
+                } else if scroll_bg != Some(0x1E1E1E) {
                     last_chat = format!(
-                        "Chat frame: scrollback bg expected #121212, got {}",
+                        "Chat frame: scrollback bg expected #1E1E1E, got {}",
                         scroll_bg.map_or("out of bounds".to_string(), |c| format!("#{:06X}", c))
                     );
-                } else if body_bg != Some(0xA0A0A0) {
-                    last_chat = format!(
-                        "Chat frame: body bg expected #A0A0A0, got {}",
-                        body_bg.map_or("out of bounds".to_string(), |c| format!("#{:06X}", c))
-                    );
+                } else if body_ink < 20 {
+                    last_chat =
+                        format!("Chat frame: expected >=20 body TEXT ink pixels, got {body_ink}");
                 } else {
                     println!(
-                        "desktoptest: mouse click - Chat frame verified (caption #7C7C7C, scrollback #121212, body #A0A0A0)"
+                        "desktoptest: mouse click - Chat frame verified (caption #8B8B8B, scrollback #1E1E1E, body ink {body_ink})"
                     );
                     break;
                 }
@@ -1796,19 +1722,24 @@ fn interactions(
                     let ink_count = count_pixels_in_region(
                         &frame, region_x, region_y, region_w, region_h, ink_rgb,
                     );
-                    const PERSISTENCE_MARGIN: usize = 30;
-                    if ink_count >= click_baseline + PERSISTENCE_MARGIN {
+                    const PERSISTENCE_TOLERANCE: usize = 15;
+                    const EMPTY_MARGIN: usize = 15;
+                    if ink_count + PERSISTENCE_TOLERANCE >= click_baseline
+                        && ink_count >= baseline + EMPTY_MARGIN
+                    {
                         println!(
-                            "desktoptest: mouse click - Editor tab persistence verified again ({} ink pixels, baseline {}) of #{:06X}",
-                            ink_count, click_baseline, ink_rgb
+                            "desktoptest: mouse click - Editor tab persistence verified again ({} ink pixels, typed {}, empty baseline {}) of #{:06X}",
+                            ink_count, click_baseline, baseline, ink_rgb
                         );
                         break;
                     } else {
                         last_win2 = format!(
-                            "Editor frame (2) verified but ink {} < baseline+{} ({})",
+                            "Editor frame (2) persistence: ink {} below typed {} - {} or empty baseline {} + {}",
                             ink_count,
-                            PERSISTENCE_MARGIN,
-                            click_baseline + PERSISTENCE_MARGIN
+                            click_baseline,
+                            PERSISTENCE_TOLERANCE,
+                            baseline,
+                            EMPTY_MARGIN
                         );
                     }
                 }
@@ -1819,6 +1750,115 @@ fn interactions(
     }
 
     println!("desktoptest: mouse click persistence proof PASSED");
+
+    // Shorten the saved document and save again. This is the O_TRUNC
+    // regression: a stale suffix must survive neither the fresh readback nor
+    // the next editor render. Use serial 0x08 for backspace (kernel maps to KEY_BACKSPACE).
+    // The editor re-entry above reloads the document from disk with the cursor
+    // at position 0, so the backspaces below would be no-ops. Send End first
+    // (HMP keyboard path — `sys_key_read`'s serial route cannot carry the
+    // 0x85 key code) so the cursor sits on the line end and the barrage
+    // deletes the typed text.
+    hmp.command("sendkey end")
+        .map_err(|e| format!("sendkey end/truncate cursor: {e}"))?;
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0.."-desktop42".len() + 1 {
+        serial_key(serial, 0x08).map_err(|e| format!("send Backspace/truncate: {e}"))?;
+    }
+    hmp_send_esc(hmp).map_err(|e| format!("send Esc/truncate save: {e}"))?;
+    wait!(
+        "chat-after-truncate-save",
+        1,
+        &["opencode-like ring-3 chat"],
+        None,
+        KEY_STEP_TIMEOUT,
+    )?;
+    serial_key(serial, b'\t').map_err(|e| format!("send Tab/reopen truncated: {e}"))?;
+    // Allow time for the editor to re-render with truncated content after tab switch.
+    std::thread::sleep(Duration::from_millis(300));
+    // Verify truncated content: ink count should drop to baseline.
+    wait_editor_pixels(
+        hmp,
+        observer,
+        window_dump_host,
+        window_dump_monitor,
+        Some(false),
+        "editor-truncated-readback",
+        bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
+        Some(baseline),
+    )?;
+
+    serial_key(serial, b'\t').map_err(|e| format!("send Tab/editor→terminal: {e}"))?;
+    wait!(
+        "terminal",
+        3,
+        &["reemplazo terminal - type help"],
+        None,
+        KEY_STEP_TIMEOUT,
+    )?;
+    serial_line(serial, "echo TERMINAL_ROUNDTRIP_42")
+        .map_err(|e| format!("type terminal echo: {e}"))?;
+    wait!(
+        "terminal-echo",
+        3,
+        &[],
+        Some(("TERMINAL_ROUNDTRIP_42", 2)),
+        KEY_STEP_TIMEOUT,
+    )?;
+
+    hmp_send_esc(hmp).map_err(|e| format!("send Esc/terminal→chat: {e}"))?;
+    wait!(
+        "final-chat",
+        1,
+        &["opencode-like ring-3 chat"],
+        None,
+        KEY_STEP_TIMEOUT,
+    )?;
+
+    // The window-level pixel proof is last: chat/terminal VGA cell checks above
+    // are unchanged; editor moved to GPUI pixel assertions (G4). The window
+    // hosts the active tab, so this asserts the final chat scene. The serial
+    // marker is required only after the real framebuffer proves the pixels.
+    wait_window_pixels(
+        hmp,
+        observer,
+        window_dump_host,
+        window_dump_monitor,
+        bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
+    )?;
+
+    // GPUI chrome proof: tab strip (active Drivers tab chip) + status bar.
+    // Single GPUI window paints chrome at top of client area.
+    let chrome_deadline = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
+    let mut last = String::from("no captured chrome frame");
+    loop {
+        observer.drain();
+        if observer.fatal {
+            return Err("GPUI chrome: fatal marker in serial log".into());
+        }
+        if Instant::now() >= chrome_deadline {
+            return Err(format!(
+                "GPUI chrome: timed out waiting for pixel assertions; last result: {last}"
+            ));
+        }
+        match capture_window(hmp, window_dump_host, window_dump_monitor) {
+            Ok(frame) => {
+                require_window_framebuffer(&frame)
+                    .map_err(|e| format!("GPUI chrome framebuffer gate: {e}"))?;
+                match assert_gpui_chrome_pixels(&frame) {
+                    Ok(()) => {
+                        println!(
+                            "desktoptest: GPUI chrome: tab strip + status bar pixel assertions passed"
+                        );
+                        break;
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            Err(e) => last = e,
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 
     observer.wait_window_marker(bounded_deadline(session_deadline, KEY_STEP_TIMEOUT))?;
     Ok(())
