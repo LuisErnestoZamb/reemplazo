@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–78)
+# Userland syscall ABI (live, numbers 0–79)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 73 ratified numbers spanning `0..=78`, all with handlers.
+whole live surface is the 74 ratified numbers spanning `0..=79`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -85,7 +85,7 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → spawn::dispatch_spawn      (22, 23, 24, 50, 59, 61 — and 25 … 27 delegated to ipc)
           → net::dispatch_net          (16 … 21)
           → log::dispatch_log          (28, 29)
-          → gfx_surface::dispatch_gfx_surface (33 … 36)
+          → gfx_surface::dispatch_gfx_surface (33 … 36, 79)
           → gfx_window::dispatch_gfx_window   (37 … 39)
           → gfx_event::dispatch_gfx_event     (40, 41)
           → socket::dispatch_socket             (67…73)
@@ -98,7 +98,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 71 ratified numbers. Number 58 and range `62..=66` remain
+The table lists the 74 ratified numbers. Number 58 and range `62..=66` remain
 reserved. "Failure"
 lists the errno values the handler can actually return.
 
@@ -177,6 +177,7 @@ lists the errno values the handler can actually return.
 | 76 | `clip_clear` | `()` | `0` | — |
 | 77 | `sshd_keys` | `out: *mut u8, len: u64` | `64` (the whole `host_seed ‖ authorized key` block) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 78 | `driver_info` | `out: *mut u8, len: u64, count_out: *mut u64` | bytes written (multiple of 80), or negative errno; `count_out` receives entry count | `-1` `EINVAL`, `-2` `EFAULT` |
+| 79 | `gfx_framebuffer_size` | — | `(width << 32) | height` | `-14` `ENOENT` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -509,6 +510,7 @@ the table above records.
 | `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
+| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no real framebuffer is active (`gfx_framebuffer_size`) |
 | `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
 
@@ -580,7 +582,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `vga_peek`, `log_write`, `log_read`, `fs_open`, `fs_close`, `fs_read`, `fs_write`,
 `fs_stat`, `fs_readdir`, `dns_resolve`, `sock_connect`, `sock_send`, `sock_recv`,
 `sock_close`, `tls_upgrade`, `mmap`, `munmap`, `gfx_surface_create`,
-`gfx_surface_map`, `gfx_surface_read`, `gfx_surface_unmap`, `gfx_window_create`,
+`gfx_surface_map`, `gfx_surface_read`, `gfx_surface_unmap`, `gfx_framebuffer_size`,
+`gfx_window_create`,
 `gfx_window_present`, `gfx_window_destroy`, `gfx_event_read`,
 `gfx_event_read_raw`, `gfx_wait_event`, `gfx_wait_event_raw`,
 `clock_monotonic_ns`, `clock_realtime_ns`, `clock_sleep_until`, `random_bytes`,
@@ -588,7 +591,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `mem_map_aligned`, `thread_create`, `thread_join`, `thread_exit`, `tls_set`,
 `futex_wait`, `futex_wake`, `wait_any`, `pipe_create`, `spawn`,
 `waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`,
-`clip_set`, `clip_get`, `clip_clear`. Four decoding helpers sit beside them and
+`clip_set`, `clip_get`, `clip_clear`, `sshd_keys`, `driver_info`. Four decoding
+helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
 handle for a pid — the kernel encodes only the low PID **slot**, so the
@@ -634,7 +638,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=76` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=79` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

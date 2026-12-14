@@ -15,6 +15,7 @@
 //! 2x (a 1280x400 band at the top of the MacBook's panel).
 
 use crate::bootinfo::{BootInfo, FramebufferDesc, FramebufferKind, PhysAddr};
+use core::fmt::Write as _;
 
 /// Geometry limits for modes this mirror actually supports. They cover the
 /// 1024x768 QEMU mode, the GMA950's 1280x800 panel, and modes through
@@ -31,11 +32,11 @@ const PALETTE: [u32; 16] = [
     0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
 ];
 
-struct Fb {
+pub struct Fb {
     base: *mut u8,
     pitch: usize,
-    width: usize,
-    height: usize,
+    pub width: usize,
+    pub height: usize,
     /// Integer glyph scale (1 or 2): `min(width/640, height/400)`,
     /// capped at 2 so 1280x800 is exactly 80x25 of 16x16 cells.
     scale: usize,
@@ -62,7 +63,7 @@ pub struct FramebufferInfo {
 /// It hands out no references or pointers to MMIO. The WM owns one value for
 /// its flush/readback pass; the text mirror continues to use the private `Fb`.
 pub struct Framebuffer {
-    inner: &'static Fb,
+    pub inner: &'static Fb,
 }
 
 impl Framebuffer {
@@ -188,7 +189,8 @@ pub fn active() -> bool {
     unsafe { core::ptr::addr_of!(FB).read().is_some() }
 }
 
-fn fb() -> Option<&'static Fb> {
+/// Get the current framebuffer, if initialized.
+pub fn fb() -> Option<&'static Fb> {
     // SAFETY: see `active`; `as_ref` borrows the static's place, not a
     // copy, so the reference lives as long as the kernel.
     unsafe { (*core::ptr::addr_of!(FB)).as_ref() }
@@ -201,6 +203,39 @@ pub fn framebuffer() -> Option<Framebuffer> {
     fb().map(|inner| Framebuffer { inner })
 }
 
+/// Heap-free ASCII label buffer for `logdisk::log`. `fb::init` runs from
+/// `sync_vga`, **before** `heap::init` arms the global allocator, so no
+/// allocation may happen on this path. 112 bytes matches logdisk's per-record
+/// label capacity, so a captured label is never truncated twice.
+struct LabelBuf {
+    buf: [u8; 112],
+    len: usize,
+}
+
+impl LabelBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 112],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl core::fmt::Write for LabelBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let room = self.buf.len() - self.len;
+        let n = bytes.len().min(room);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
 /// Bind a direct-RGB framebuffer: validate geometry and boot-memory
 /// provenance, clear to black, and prove one pixel round-trips (a dead MMIO
 /// window must not silently claim success). On any refusal `FB` stays `None`
@@ -210,8 +245,29 @@ pub fn framebuffer() -> Option<Framebuffer> {
 /// changed: the neutral [`FramebufferDesc`] plus the neutral [`BootInfo`]
 /// (whose `overlaps_boot_memory` applies the same "usable RAM + every
 /// boot-owned range" rule as before, with no address-range heuristic).
+///
+/// The persistent-bring-up-log records (0xE7 descriptor, 0xE8 outcome) are the
+/// black-panel diagnostic on the MacBook (no serial port): a boot that dies
+/// before userland still carries the accept/reject reason in the provisioned
+/// log region. `logdisk` binds later in the boot, so these pre-disk records
+/// are captured by `logdisk::log` and replayed when the provisioned region is
+/// found; on unprovisioned disks every call stays a no-op (no sector written).
 pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
+    let mut desc_label = LabelBuf::new();
+    let _ = write!(
+        desc_label,
+        "fb desc kind={} bpp={} w={} h={} pitch={} base={:x}",
+        desc.kind as u8,
+        desc.bpp,
+        desc.width,
+        desc.height,
+        desc.pitch,
+        desc.base.get()
+    );
+    crate::logdisk::log(0xE7, desc_label.as_bytes());
+
     if desc.kind != FramebufferKind::DirectRgb || desc.bpp != 32 {
+        crate::logdisk::log(0xE8, b"no direct-RGB 32bpp");
         serial_println!("fb: no direct-RGB 32bpp mode — text path kept");
         return;
     }
@@ -222,14 +278,17 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
     );
     let base_addr = desc.base.get();
     if width == 0 || height == 0 || base_addr == 0 {
+        crate::logdisk::log(0xE8, b"implausible geometry");
         serial_println!("fb: implausible geometry — text path kept");
         return;
     }
     let Some(row_bytes) = width.checked_mul(4) else {
+        crate::logdisk::log(0xE8, b"geometry overflow");
         serial_println!("fb: geometry overflow — text path kept");
         return;
     };
     let Some(pixels) = width.checked_mul(height) else {
+        crate::logdisk::log(0xE8, b"geometry overflow");
         serial_println!("fb: geometry overflow — text path kept");
         return;
     };
@@ -239,12 +298,14 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
         || pixels > MAX_PIXELS
         || pitch < row_bytes
     {
+        crate::logdisk::log(0xE8, b"unsupported geometry");
         serial_println!("fb: unsupported geometry — text path kept");
         return;
     }
     // Volatile u32 pixel access requires aligned base and pitch: a
     // malformed firmware tag must not make the round-trip store invalid.
     if base_addr & 3 != 0 || pitch & 3 != 0 {
+        crate::logdisk::log(0xE8, b"unaligned base/pitch");
         serial_println!("fb: unaligned base/pitch — text path kept");
         return;
     }
@@ -252,18 +313,22 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
     // framebuffer above it would fault on the very first store. Check
     // the *whole* range (address + height*pitch), not just the base.
     let Some(bytes) = (height as u64).checked_mul(pitch as u64) else {
+        crate::logdisk::log(0xE8, b"range overflow");
         serial_println!("fb: range overflow — text path kept");
         return;
     };
     let Some(end) = base_addr.checked_add(bytes) else {
+        crate::logdisk::log(0xE8, b"range overflow");
         serial_println!("fb: range overflow — text path kept");
         return;
     };
     if end > (1u64 << 32) {
+        crate::logdisk::log(0xE8, b"outside identity map");
         serial_println!("fb: framebuffer outside the identity map — text path kept");
         return;
     }
     if info.overlaps_boot_memory(desc.base, PhysAddr::new(end)) {
+        crate::logdisk::log(0xE8, b"overlaps boot RAM");
         serial_println!("fb: range overlaps boot RAM/metadata — text path kept");
         return;
     }
@@ -295,12 +360,14 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
     // SAFETY: same window, in bounds (0,0 is always inside).
     let read_back = unsafe { core::ptr::read_volatile(base.cast::<u32>()) };
     if read_back != 0x112233 {
+        crate::logdisk::log(0xE8, b"pixel round-trip failed");
         serial_println!("fb: pixel did not round-trip — text path kept");
         // SAFETY: single writer.
         unsafe { FB = None };
         return;
     }
     put_pixel(0, 0, 0x000000);
+    crate::logdisk::log(0xE8, b"ok");
     serial_println!("fb: {width}x{height}x32 pitch={pitch} scale={scale}");
 }
 

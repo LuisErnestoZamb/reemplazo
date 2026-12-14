@@ -113,6 +113,7 @@ pub const DRIVER_INFO_MAX_ENTRIES: usize = 64;
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
 pub const EAGAIN: i64 = -11;
+pub const ENOENT: i64 = -14;
 pub const ENOMEM: i64 = -12;
 pub const EPERM: i64 = -13;
 pub const ENOSYS: i64 = -38;

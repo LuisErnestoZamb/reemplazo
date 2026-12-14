@@ -74,10 +74,26 @@ fn write_at(lba: u32, buf: &[u8; 512]) -> bool {
         }
     }
 }
-/// Phase codes recorded before the disk is probed, replayed in order by
-/// `init`. This is what makes a reset *before* the PCI scan diagnosable.
+/// Records captured before the disk is probed, replayed in order by `init`.
+/// This is what makes a reset *before* the PCI scan diagnosable. `early(code)`
+/// stores plain phase codes (replayed with the same `early phase` label as
+/// always); `log()` itself captures labeled pre-disk records — e.g. the
+/// framebuffer descriptor/outcome pairs from `fb::init`, which runs before any
+/// transport is bound — so the replay keeps the boot's record order.
 const EARLY_CAP: usize = 32;
-static mut EARLY: [u8; EARLY_CAP] = [0; EARLY_CAP];
+
+#[derive(Clone, Copy)]
+struct EarlyRecord {
+    code: u8,
+    len: u8,
+    label: [u8; LABEL_LEN],
+}
+
+static mut EARLY: [EarlyRecord; EARLY_CAP] = [EarlyRecord {
+    code: 0,
+    len: 0,
+    label: [0; LABEL_LEN],
+}; EARLY_CAP];
 static mut EARLY_LEN: usize = 0;
 
 /// Bring-up diagnostics exposed over SSH (`logstatus`): how many disks
@@ -101,15 +117,30 @@ pub fn note_disks(ahci: u32, ide: u32) {
     }
 }
 
+/// Capture one pre-disk record. Drop-when-full: logging must never become a
+/// boot failure path.
+///
+/// SAFETY: single-core boot, no other caller of these statics.
+unsafe fn push_early(code: u8, label: &[u8]) {
+    // SAFETY: see above — the edition-2024 lint requires the block even
+    // inside an `unsafe fn`, which documents the same single-core contract.
+    unsafe {
+        if EARLY_LEN >= EARLY_CAP {
+            return;
+        }
+        let slot = EARLY_LEN;
+        EARLY[slot].code = code;
+        let n = label.len().min(LABEL_LEN);
+        EARLY[slot].label[..n].copy_from_slice(&label[..n]);
+        EARLY[slot].len = n as u8;
+        EARLY_LEN = slot + 1;
+    }
+}
+
 /// Record a pre-disk phase code. Safe before `init`; replayed on it.
 pub fn early(code: u8) {
     // SAFETY: single-core boot, no other caller of these statics.
-    unsafe {
-        if EARLY_LEN < EARLY_CAP {
-            EARLY[EARLY_LEN] = code;
-            EARLY_LEN += 1;
-        }
-    }
+    unsafe { push_early(code, b"early phase") };
 }
 
 /// Bind the boot's already-probed disk (installer source). The borrow
@@ -163,9 +194,12 @@ fn init_sectors(sectors: u32, transport: &'static str) -> bool {
     // SAFETY: see the single-core contract above.
     unsafe {
         let n = EARLY_LEN;
-        let codes = core::ptr::addr_of!(EARLY).cast::<u8>();
+        let records = core::ptr::addr_of!(EARLY);
         for i in 0..n {
-            log(*codes.add(i), b"early phase");
+            // Copy the record out first: `log` must not observe a torn read
+            // of a shared static through the pointer.
+            let record = (*records)[i];
+            log(record.code, &record.label[..record.len as usize]);
         }
         EARLY_LEN = 0;
     }
@@ -202,6 +236,12 @@ fn log_base() -> Option<u32> {
 
 pub fn log(code: u8, label: &[u8]) {
     if !unsafe { ENABLED } {
+        // Pre-disk record: capture it so the provision-time replay below
+        // keeps the boot's record order (e.g. `fb::init` runs before any
+        // transport is bound). Drop-when-full; nothing is written to disk
+        // unless the region is later found provisioned.
+        // SAFETY: single-core boot, no other caller of these statics.
+        unsafe { push_early(code, label) };
         return;
     }
     let Some(base) = log_base() else {

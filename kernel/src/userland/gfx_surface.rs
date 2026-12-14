@@ -23,7 +23,7 @@ use crate::memory::{self, Frame};
 
 use super::sched;
 use super::syscall::mm;
-use super::syscall::{EINVAL, ENOMEM, EPERM};
+use super::syscall::{EINVAL, ENOENT, ENOMEM, EPERM};
 use super::userptr;
 
 // --- Stable syscall numbers (mirrored in `userlib`) -----------------------
@@ -36,6 +36,9 @@ pub const NR_GFX_SURFACE_READ: u64 = 35;
 /// `gfx_surface_unmap(handle: i64) -> 0` (36): release a live owned surface
 /// whether or not it was mapped; a stale handle remains `EINVAL`.
 pub const NR_GFX_SURFACE_UNMAP: u64 = 36;
+/// `gfx_framebuffer_size() -> (width << 32) | height` (79).
+/// Returns ENOENT if no real framebuffer is active.
+pub const NR_GFX_FRAMEBUFFER_SIZE: u64 = 79;
 
 const MAX_WIDTH: u64 = 1280;
 const MAX_HEIGHT: u64 = 800;
@@ -533,6 +536,19 @@ fn sys_read(handle: i64, offset: u64, buf: u64, len: u64) -> i64 {
     })
 }
 
+/// Return the real framebuffer dimensions as (width << 32) | height.
+/// Returns ENOENT if no real framebuffer is active.
+fn sys_framebuffer_size() -> i64 {
+    let irq = IrqGuard::new();
+    irq.with_state(|_state| {
+        if let Some(fb) = crate::fb::fb() {
+            ((fb.width as u64) << 32 | fb.height as u64) as i64
+        } else {
+            ENOENT
+        }
+    })
+}
+
 /// Release a live owned surface whether or not it was mapped. The mapped path
 /// clears its PTEs and VMA before retiring the handle and freeing the frames;
 /// the never-mapped path has no PTEs to clear. Both paths retire exactly once,
@@ -582,6 +598,7 @@ pub fn dispatch_gfx_surface(nr: u64, args: [u64; 6]) -> Option<i64> {
         NR_GFX_SURFACE_MAP => sys_map(args[0] as i64),
         NR_GFX_SURFACE_READ => sys_read(args[0] as i64, args[1], args[2], args[3]),
         NR_GFX_SURFACE_UNMAP => sys_unmap(args[0] as i64),
+        NR_GFX_FRAMEBUFFER_SIZE => sys_framebuffer_size(),
         _ => return None,
     };
     Some(ret)
