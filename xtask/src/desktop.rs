@@ -1484,10 +1484,9 @@ fn interactions(
         .map_err(|e| format!("mouse_button release: {e}"))?;
     std::thread::sleep(Duration::from_millis(500));
 
-    // 4. Assert Editor tab active with previously typed text still present
-    // Use the same region-based ink count assertion via GPUI window capture
+    // 4. Assert Editor tab active via VGA (active_tab(2)) THEN verify editor-unique frame signals
     let editor_deadline = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
-    let mut last_win = String::new();
+    let mut last_vga = String::new();
     loop {
         observer.drain();
         if observer.fatal {
@@ -1495,35 +1494,92 @@ fn interactions(
         }
         if Instant::now() >= editor_deadline {
             return Err(format!(
-                "mouse click: timed out waiting for Editor tab persistence; last: {last_win}"
+                "mouse click: timed out waiting for Editor tab VGA active_tab(2); last: {last_vga}"
+            ));
+        }
+        let _ = std::fs::remove_file(dump_host);
+        let command = format!("pmemsave 0x{text_address:x} {VGA_TEXT_BYTES} \"{dump_monitor}\"");
+        if hmp.command(&command).is_ok() {
+            #[allow(clippy::collapsible_if)]
+            if let Ok(bytes) = std::fs::read(dump_host) {
+                if let Ok(snapshot) = Snapshot::new(bytes) {
+                    last_vga = snapshot.text.clone();
+                    if snapshot.active_tab(2) {
+                        println!(
+                            "desktoptest: mouse click - Editor tab active via VGA active_tab(2)"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Now Editor tab is active per VGA; capture frame and verify editor-unique signals
+    let editor_win_deadline = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
+    let mut last_win = String::new();
+    loop {
+        observer.drain();
+        if observer.fatal {
+            return Err("mouse click: fatal marker in serial log".into());
+        }
+        if Instant::now() >= editor_win_deadline {
+            return Err(format!(
+                "mouse click: timed out waiting for Editor frame signals; last: {last_win}"
             ));
         }
         match capture_window(hmp, window_dump_host, window_dump_monitor) {
             Ok(frame) => {
                 require_window_framebuffer(&frame)
                     .map_err(|e| format!("Editor persistence framebuffer gate: {e}"))?;
-                // Re-use the same ink detection logic: probe at line 0 glyph bbox (below selection highlight)
+                // Editor-unique frame signals:
+                // - Mode caption background at (client_x+16, content_y+14) = #3C3C3C
+                // - Document SUNKEN area at (client_x+100, content_y+42) = #111111
                 let client_x = GPUI_CLIENT_X;
                 let content_y = CONTENT_Y;
-                let ink_rgb = EDITOR_MUTED; // theme::TEXT_MUTED = 0xA9A9A9 — editor text color
-                let region_x = client_x + 2;
-                let region_y = content_y + 32; // glyph bbox start (below selection highlight)
-                let region_w = 300;
-                let region_h = 25; // cover glyph bbox y=120..145
-                let ink_count =
-                    count_pixels_in_region(&frame, region_x, region_y, region_w, region_h, ink_rgb);
-                const PERSISTENCE_MARGIN: usize = 30;
-                if ink_count >= click_baseline + PERSISTENCE_MARGIN {
-                    println!(
-                        "desktoptest: mouse click - Editor tab persistence verified ({} ink pixels, baseline {}) of #{:06X}",
-                        ink_count, click_baseline, ink_rgb
-                    );
-                    break;
-                } else {
+                let caption_bg = frame.pixel(client_x + 16, content_y + 14);
+                let doc_bg = frame.pixel(client_x + 100, content_y + 42);
+                if caption_bg != Some(0x3C3C3C) {
                     last_win = format!(
-                        "Editor tab active but no ink found at line 0 (expected #{:06X})",
-                        ink_rgb
+                        "Editor frame: caption bg at ({},{}) expected #3C3C3C, got {}",
+                        client_x + 16,
+                        content_y + 14,
+                        caption_bg.map_or("out of bounds".to_string(), |c| format!("#{:06X}", c))
                     );
+                } else if doc_bg != Some(EDITOR_HDR) {
+                    last_win = format!(
+                        "Editor frame: doc bg at ({},{}) expected #{:06X}, got {}",
+                        client_x + 100,
+                        content_y + 42,
+                        EDITOR_HDR,
+                        doc_bg.map_or("out of bounds".to_string(), |c| format!("#{:06X}", c))
+                    );
+                } else {
+                    // Editor frame verified; now check ink count (glyph bbox below highlight)
+                    let ink_rgb = EDITOR_MUTED; // theme::TEXT_MUTED = 0xA9A9A9
+                    let region_x = client_x + 2;
+                    let region_y = content_y + 32; // glyph bbox start (below selection highlight)
+                    let region_w = 300;
+                    let region_h = 25; // cover glyph bbox y=120..145
+                    let ink_count = count_pixels_in_region(
+                        &frame, region_x, region_y, region_w, region_h, ink_rgb,
+                    );
+                    const PERSISTENCE_MARGIN: usize = 30;
+                    if ink_count >= click_baseline + PERSISTENCE_MARGIN {
+                        println!(
+                            "desktoptest: mouse click - Editor tab persistence verified ({} ink pixels, baseline {}) of #{:06X}",
+                            ink_count, click_baseline, ink_rgb
+                        );
+                        break;
+                    } else {
+                        last_win = format!(
+                            "Editor frame verified but ink {} < baseline+{} ({})",
+                            ink_count,
+                            PERSISTENCE_MARGIN,
+                            click_baseline + PERSISTENCE_MARGIN
+                        );
+                    }
                 }
             }
             Err(e) => last_win = e,
@@ -1551,7 +1607,7 @@ fn interactions(
         .map_err(|e| format!("mouse_button release: {e}"))?;
     std::thread::sleep(Duration::from_millis(500));
 
-    // Verify Chat tab active via VGA
+    // Verify Chat tab active via VGA active_tab(1)
     let vga_deadline2 = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
     let mut last_vga2 = String::new();
     loop {
@@ -1561,25 +1617,83 @@ fn interactions(
         }
         if Instant::now() >= vga_deadline2 {
             return Err(format!(
-                "mouse click: timed out waiting for Chat tab VGA; last: {last_vga2}"
+                "mouse click: timed out waiting for Chat tab VGA active_tab(1); last: {last_vga2}"
             ));
         }
         let _ = std::fs::remove_file(dump_host);
         let command = format!("pmemsave 0x{text_address:x} {VGA_TEXT_BYTES} \"{dump_monitor}\"");
-        match hmp.command(&command) {
-            Ok(_) => match std::fs::read(dump_host) {
-                Ok(bytes) => {
-                    let snapshot = Snapshot::new(bytes)?;
+        if hmp.command(&command).is_ok() {
+            #[allow(clippy::collapsible_if)]
+            if let Ok(bytes) = std::fs::read(dump_host) {
+                if let Ok(snapshot) = Snapshot::new(bytes) {
                     last_vga2 = snapshot.text.clone();
-                    if snapshot.active_tab(1) && snapshot.text.contains("opencode-like ring-3 chat")
-                    {
-                        println!("desktoptest: mouse click - Chat tab active verified");
+                    if snapshot.active_tab(1) {
+                        println!(
+                            "desktoptest: mouse click - Chat tab active via VGA active_tab(1)"
+                        );
                         break;
                     }
+                } else {
+                    last_vga2 = "Snapshot::new failed".to_string();
                 }
-                Err(e) => last_vga2 = format!("VGA dump read failed: {e}"),
-            },
-            Err(e) => last_vga2 = format!("HMP pmemsave failed: {e}"),
+            } else {
+                last_vga2 = "VGA dump read failed".to_string();
+            }
+        } else {
+            last_vga2 = "HMP pmemsave failed".to_string();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Now Chat tab is active per VGA; capture frame and verify chat-unique signals
+    let chat_win_deadline = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
+    let mut last_chat = String::new();
+    loop {
+        observer.drain();
+        if observer.fatal {
+            return Err("mouse click: fatal marker in serial log".into());
+        }
+        if Instant::now() >= chat_win_deadline {
+            return Err(format!(
+                "mouse click: timed out waiting for Chat frame signals; last: {last_chat}"
+            ));
+        }
+        match capture_window(hmp, window_dump_host, window_dump_monitor) {
+            Ok(frame) => {
+                require_window_framebuffer(&frame)
+                    .map_err(|e| format!("Chat framebuffer gate: {e}"))?;
+                // Chat-unique frame signals:
+                // - Model caption text at (client_x+20, content_y+12) = #7C7C7C
+                // - Scrollback area at (client_x+100, content_y+50) = #121212
+                // - Body below scrollback at (client_x+190, content_y+117) = #A0A0A0
+                let client_x = GPUI_CLIENT_X;
+                let content_y = CONTENT_Y;
+                let caption_text = frame.pixel(client_x + 20, content_y + 12);
+                let scroll_bg = frame.pixel(client_x + 100, content_y + 50);
+                let body_bg = frame.pixel(client_x + 190, content_y + 117);
+                if caption_text != Some(0x7C7C7C) {
+                    last_chat = format!(
+                        "Chat frame: caption text expected #7C7C7C, got {}",
+                        caption_text.map_or("out of bounds".to_string(), |c| format!("#{:06X}", c))
+                    );
+                } else if scroll_bg != Some(0x121212) {
+                    last_chat = format!(
+                        "Chat frame: scrollback bg expected #121212, got {}",
+                        scroll_bg.map_or("out of bounds".to_string(), |c| format!("#{:06X}", c))
+                    );
+                } else if body_bg != Some(0xA0A0A0) {
+                    last_chat = format!(
+                        "Chat frame: body bg expected #A0A0A0, got {}",
+                        body_bg.map_or("out of bounds".to_string(), |c| format!("#{:06X}", c))
+                    );
+                } else {
+                    println!(
+                        "desktoptest: mouse click - Chat frame verified (caption #7C7C7C, scrollback #121212, body #A0A0A0)"
+                    );
+                    break;
+                }
+            }
+            Err(e) => last_chat = e,
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -1604,9 +1718,9 @@ fn interactions(
         .map_err(|e| format!("mouse_button release: {e}"))?;
     std::thread::sleep(Duration::from_millis(500));
 
-    // 7. Assert Editor tab persistence again
+    // 7. Assert Editor tab persistence again: wait VGA active_tab(2), verify editor-unique frame, check ink
     let editor_deadline2 = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
-    let mut last_win2 = String::new();
+    let mut last_vga3 = String::new();
     loop {
         observer.drain();
         if observer.fatal {
@@ -1614,34 +1728,86 @@ fn interactions(
         }
         if Instant::now() >= editor_deadline2 {
             return Err(format!(
-                "mouse click: timed out waiting for Editor tab persistence (2); last: {last_win2}"
+                "mouse click: timed out waiting for Editor tab VGA active_tab(2) (2); last: {last_vga3}"
+            ));
+        }
+        let _ = std::fs::remove_file(dump_host);
+        let command = format!("pmemsave 0x{text_address:x} {VGA_TEXT_BYTES} \"{dump_monitor}\"");
+        if hmp.command(&command).is_ok() {
+            #[allow(clippy::collapsible_if)]
+            if let Ok(bytes) = std::fs::read(dump_host) {
+                if let Ok(snapshot) = Snapshot::new(bytes) {
+                    last_vga3 = snapshot.text.clone();
+                    if snapshot.active_tab(2) {
+                        println!(
+                            "desktoptest: mouse click - Editor tab active via VGA active_tab(2) (2)"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Now Editor tab is active per VGA; capture frame and verify editor-unique signals
+    let editor_win_deadline2 = bounded_deadline(session_deadline, KEY_STEP_TIMEOUT);
+    let mut last_win2 = String::new();
+    loop {
+        observer.drain();
+        if observer.fatal {
+            return Err("mouse click: fatal marker in serial log".into());
+        }
+        if Instant::now() >= editor_win_deadline2 {
+            return Err(format!(
+                "mouse click: timed out waiting for Editor frame signals (2); last: {last_win2}"
             ));
         }
         match capture_window(hmp, window_dump_host, window_dump_monitor) {
             Ok(frame) => {
                 require_window_framebuffer(&frame)
-                    .map_err(|e| format!("Editor persistence framebuffer gate: {e}"))?;
+                    .map_err(|e| format!("Editor persistence framebuffer gate (2): {e}"))?;
+                // Editor-unique frame signals (same as first Editor click)
                 let client_x = GPUI_CLIENT_X;
                 let content_y = CONTENT_Y;
-                let ink_rgb = EDITOR_MUTED; // theme::TEXT_MUTED = 0xA9A9A9 — editor text color
-                let region_x = client_x + 2;
-                let region_y = content_y + 32; // glyph bbox start (below selection highlight)
-                let region_w = 300;
-                let region_h = 25; // cover glyph bbox y=120..145
-                let ink_count =
-                    count_pixels_in_region(&frame, region_x, region_y, region_w, region_h, ink_rgb);
-                const PERSISTENCE_MARGIN: usize = 30;
-                if ink_count >= click_baseline + PERSISTENCE_MARGIN {
-                    println!(
-                        "desktoptest: mouse click - Editor tab persistence verified again ({} ink pixels, baseline {}) of #{:06X}",
-                        ink_count, click_baseline, ink_rgb
-                    );
-                    break;
-                } else {
+                let caption_bg = frame.pixel(client_x + 16, content_y + 14);
+                let doc_bg = frame.pixel(client_x + 100, content_y + 42);
+                if caption_bg != Some(0x3C3C3C) {
                     last_win2 = format!(
-                        "Editor tab active but no ink found at line 0 (expected #{:06X})",
-                        EDITOR_MUTED
+                        "Editor frame (2): caption bg expected #3C3C3C, got {}",
+                        caption_bg.map_or("out of bounds".to_string(), |c| format!("#{:06X}", c))
                     );
+                } else if doc_bg != Some(EDITOR_HDR) {
+                    last_win2 = format!(
+                        "Editor frame (2): doc bg expected #{:06X}, got {}",
+                        EDITOR_HDR,
+                        doc_bg.map_or("out of bounds".to_string(), |c| format!("#{:06X}", c))
+                    );
+                } else {
+                    // Editor frame verified; check ink count
+                    let ink_rgb = EDITOR_MUTED;
+                    let region_x = client_x + 2;
+                    let region_y = content_y + 32; // glyph bbox start (below selection highlight)
+                    let region_w = 300;
+                    let region_h = 25;
+                    let ink_count = count_pixels_in_region(
+                        &frame, region_x, region_y, region_w, region_h, ink_rgb,
+                    );
+                    const PERSISTENCE_MARGIN: usize = 30;
+                    if ink_count >= click_baseline + PERSISTENCE_MARGIN {
+                        println!(
+                            "desktoptest: mouse click - Editor tab persistence verified again ({} ink pixels, baseline {}) of #{:06X}",
+                            ink_count, click_baseline, ink_rgb
+                        );
+                        break;
+                    } else {
+                        last_win2 = format!(
+                            "Editor frame (2) verified but ink {} < baseline+{} ({})",
+                            ink_count,
+                            PERSISTENCE_MARGIN,
+                            click_baseline + PERSISTENCE_MARGIN
+                        );
+                    }
                 }
             }
             Err(e) => last_win2 = e,
