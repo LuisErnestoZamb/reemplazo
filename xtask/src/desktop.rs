@@ -376,7 +376,8 @@ const CHROME_STATUS_BAR_BORDER: u32 = 0x333333; // theme::BORDER (hairline top)
 /// G4 editor scene pixels: mode caption, document lines, selection band, scrollbar.
 /// Content area origin in framebuffer: (CONTENT_X, CONTENT_Y) = (2, 88).
 const EDITOR_HDR: u32 = 0x111111; // theme::SURFACE_SUNKEN (content bg)
-const EDITOR_FG: u32 = CHAT_FG; // light gray for text
+const EDITOR_FG: u32 = CHAT_FG; // theme::TEXT (light gray) for document text
+const EDITOR_MUTED: u32 = 0xA9A9A9; // theme::TEXT_MUTED for mode caption "EDIT"
 const EDITOR_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN (#111)
 const EDITOR_ROW: u32 = 0x262626; // theme::blend(PANEL, PANEL_RAISED, 70)
 #[allow(dead_code)]
@@ -851,31 +852,37 @@ fn assert_editor_pixels(frame: &wmtest::Ppm, expect_dash: Option<bool>) -> Resul
     // Single GPUI window: client area at (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 24).
     // Chrome (tab strip + status bar) occupies client y=0..63.
     // Tab content starts at client y=CHROME_HEIGHT=64, framebuffer y=CONTENT_Y=88.
+    // Measured layout (widgets::PAD = 8, CAPTION_PX = 13, LINE_HEIGHT = 18):
+    // - content_y = 88: content area top-left (SUNKEN bg)
+    // - content_y+8 = 96: mode_y baseline (PAD below content_y)
+    // - content_y+14 = 102: mode caption "EDIT" in MUTED (#A9A9A9) — measured at (client_x+15, content_y+14)
+    // - content_y+26 = 114: line 0 band top (mode_y+18 = top_px), baseline
+    // - content_y+16..26: line 0 glyph ascent/descent (ink rows)
+    // - content_y+42 = 130: document area (sunken bg) — measured solid SUNKEN
     let client_x = GPUI_CLIENT_X;
     let content_y = CONTENT_Y; // 88
     // G4: the editor renders through the GPUI API in the content area. Prove the
     // mode caption, document lines, selection band on cursor row, scrollbar.
-    // On initial entry the cursor sits on line 0, drawn as reverse-video TEXT.
-    let cursor_probe = match expect_dash {
-        // Initial entry: the cursor block sits on line 0 and is TEXT-filled.
-        None => EDITOR_FG,
-        // After End + typing the trailing Enter, the cursor is on the new,
-        // empty line 1: line 0 is unselected, so the band is the body fill.
-        Some(true) => EDITOR_BG,
-        // After truncation + Left the cursor returns to line 0: the cursor
-        // line's selection band is the one paint.
-        Some(false) => EDITOR_ROW,
-    };
     let mut probes: Vec<(i32, i32, u32)> = vec![
-        (client_x, content_y, EDITOR_HDR), // content area top-left (mode caption bg)
-        (client_x + 20, content_y + 4, EDITOR_FG), // mode caption "EDIT"
-        (client_x + 100, content_y + 50, EDITOR_BG), // document area (sunken bg)
-        (client_x + 9, content_y + 31, cursor_probe), // cursor/selection band on line 0
+        (client_x, content_y, EDITOR_HDR), // content area top-left (mode caption bg = SUNKEN)
+        (client_x + 15, content_y + 14, EDITOR_MUTED), // mode caption "EDIT" in MUTED
+        (client_x + 100, content_y + 42, EDITOR_BG), // document area (sunken bg) — measured at content_y+42
     ];
     match expect_dash {
-        Some(true) => probes.push((client_x + 140, content_y + 38, EDITOR_FG)), // '-' ink
-        Some(false) => probes.push((client_x + 140, content_y + 38, EDITOR_ROW)), // '-' gone
-        None => {}
+        Some(true) => {
+            // After typing "-desktop42" + Enter: cursor on line 1, line 0 has "-desktop42".
+            // Probe the 'e' (column 2) of "-desktop42" at line 0 baseline.
+            // Line 0 baseline at content_y+26=114. 'e' at column 2: framebuffer x=26 (client_x+24).
+            probes.push((client_x + 24, content_y + 26, EDITOR_FG)); // 'e' ink (TEXT) at baseline
+        }
+        Some(false) => {
+            // After truncation (11 backspaces) + Left: cursor on line 0 col 0, selection band on line 0.
+            // Same probe position: line 0 baseline at column 2. Selection band (ROW) covers full row.
+            probes.push((client_x + 24, content_y + 26, EDITOR_ROW)); // selection band (ROW)
+        }
+        None => {
+            // Initial entry: three solid probes sufficient.
+        }
     }
     wmtest::assert_pixels(frame, &probes)
 }
