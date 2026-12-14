@@ -1338,19 +1338,21 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
     if let Some(next) = resumed {
         return next;
     }
-    let _guard = IrqGuard::lock();
-    let s = sched_mut();
-    s.current_pid = 0;
-    if let Some(p) = s.proc_mut(0) {
-        p.state = State::Running;
-    }
-    NEED_RESCHED.store(false, Ordering::Release);
-    crate::idt::clear_fs_gs();
-    let idle = s.procs[0].saved_context;
-    if idle.is_null() {
-        fatal("user fault: no idle frame saved");
-    }
-    idle.cast::<InterruptFrame>()
+    // Issue #29: no parent and no other Ready process — there is no user
+    // process left to resume. PID0's `save_idle_frame` is almost entirely
+    // zeroed (only rip/cs are populated), and resuming through it entered
+    // `fault_proof_resume` with RSP=0 and triple-faulted the VM, which the
+    // old smoke chain masked by stopping at USER_FAULT_OK. Refuse honestly
+    // with a named marker and a fail-closed halt instead of returning a
+    // zeroed frame. The normal user-exit path is untouched: it still resumes
+    // `load::idle_resume` (USER_RETURN_OK + the 5 s reboot).
+    serial_println!(
+        "sched: user fault with no resumable parent — refusing PID0's zeroed idle frame"
+    );
+    // Bare marker line: smoke-user's keyboard phase exact-matches the last
+    // marker, so any suffix on this line would never match (issue #29).
+    serial_println!("USER_FAULT_NOPARENT");
+    crate::halt()
 }
 
 /// Save a ring-0 frame for PID0 so a user `exit` can `iretq` back to

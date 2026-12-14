@@ -21,7 +21,7 @@ use crate::{TOOLS_IMAGE, sh};
 /// The `smoke-user` chain, in emission order: the unchanged plain boot chain
 /// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
 /// shell, FS/editor, surface, window, net, one real HMP key, scheduling).
-pub(crate) const SMOKE_USER_MARKERS: [&str; 44] = [
+pub(crate) const SMOKE_USER_MARKERS: [&str; 45] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -89,6 +89,10 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 44] = [
     "SCHED_RR_OK",
     "USER_YIELD_OK",
     "USER_FAULT_OK",
+    // Issue #29: the fault proof child has no parent and no other Ready
+    // process; the kernel now refuses honestly (named marker + halt)
+    // instead of resuming PID0's zeroed idle frame with RSP=0.
+    "USER_FAULT_NOPARENT",
 ];
 
 /// The `smoke-user` **std step**'s marker chain (issue #17), in emission
@@ -956,7 +960,7 @@ mod tests {
     use crate::lane_smoke::BASE_MARKERS;
 
     /// The ring-3 half of [`SMOKE_USER_MARKERS`], after the boot chain.
-    const RING3_TAIL: [&str; 22] = [
+    const RING3_TAIL: [&str; 23] = [
         "ELF_OK",
         "gfx: ring-3 compositor installed",
         "USER_RUN_OK",
@@ -979,6 +983,7 @@ mod tests {
         "SCHED_RR_OK",
         "USER_YIELD_OK",
         "USER_FAULT_OK",
+        "USER_FAULT_NOPARENT",
     ];
 
     /// The user lane must carry the **unchanged** plain boot chain (the 21
@@ -996,8 +1001,8 @@ mod tests {
     }
 
     /// The real HMP action fires on `USER_EVENT_WAITING` and can only ever sit
-    /// inside the boot phase (the last marker, `USER_FAULT_OK`, has no
-    /// keystroke). Pins the index the lane's action tuple depends on.
+    /// inside the boot phase (the last markers have no keystroke). Pins the
+    /// index the lane's action tuple depends on.
     #[test]
     fn smoke_user_event_action_sits_on_the_waiting_marker() {
         let index = SMOKE_USER_MARKERS

@@ -47,14 +47,12 @@ type Ring3FmtExclusion = (
     &'static [(&'static str, &'static str)],
 );
 
-const RING3_FMT_EXCLUSIONS: &[Ring3FmtExclusion] = &[(
-    "git",
-    "pre-existing rustfmt drift; user/** is outside H2's editable scope",
-    &[
-        ("build.rs", "4c46db2ab8012b39419e018f9896eea1a652ae5e"),
-        ("src/main.rs", "e36efa5c3b29724b5b6a632651bc3658d8ca0002"),
-    ],
-)];
+const RING3_FMT_EXCLUSIONS: &[Ring3FmtExclusion] = &[
+    // Empty since the user/git ARGV_BASE correction (64 KiB stack): that
+    // crate was formatted wholesale, ending the pre-existing drift this
+    // exclusion existed for. Re-adding an entry requires a whole-crate
+    // blob baseline plus updating the pin test below.
+];
 
 fn ring3_elf_path(target_dir: &Path, binary: &str) -> PathBuf {
     target_dir.join("x86_64-unknown-none/release").join(binary)
@@ -1806,8 +1804,9 @@ mod tests {
             .collect();
         assert_eq!(
             fmt_excluded,
-            BTreeSet::from(["git"]),
-            "the pre-existing user/git formatting drift is the only fmt exclusion"
+            BTreeSet::<&str>::new(),
+            "no fmt exclusions remain: user/git was formatted wholesale with \
+             its ARGV_BASE correction, ending the drift this list existed for"
         );
         assert!(
             fmt_excluded.is_subset(&covered),

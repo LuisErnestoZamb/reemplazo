@@ -4,7 +4,7 @@ use super::*;
 /// ring-3 boot lane, so the actual parent/child test needs only the offline
 /// slirp mocks. `smoke-user` retains the full boot chain and USER_NET_OK.
 pub(crate) fn smoke_git(root: &Path) -> bool {
-    const MARKERS: [&str; 22] = [
+    const MARKERS: [&str; 23] = [
         "BOOT_OK",
         "VGA_OK",
         "FB_OK",
@@ -27,6 +27,9 @@ pub(crate) fn smoke_git(root: &Path) -> bool {
         "SCHED_RR_OK",
         "USER_YIELD_OK",
         "USER_FAULT_OK",
+        // Same no-parent fault proof as smoke-user (issue #29): the kernel
+        // refuses PID0's zeroed idle frame with a named marker + halt.
+        "USER_FAULT_NOPARENT",
     ];
     if !build::iso_git(root) {
         return false;
