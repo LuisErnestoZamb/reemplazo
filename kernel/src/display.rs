@@ -165,15 +165,73 @@ const REG_VTOTAL_B: u32 = 0x6100C;
 const REG_VBLANK_B: u32 = 0x61010;
 const REG_VSYNC_B: u32 = 0x61014;
 
+/// The GMA950 BAR0 is 1 MiB (0x100000) of register MMIO window.
+const GMA950_BAR0_SIZE: u64 = 0x10_0000;
+
+/// The twelve Gen3 plane/pipe registers the M0 probe reads, in read order.
+const PROBE_REGISTERS: [u32; 12] = [
+    REG_DSPBCNTR,
+    REG_DSPBADDR,
+    REG_DSPBSTRIDE,
+    REG_DSPBSIZE,
+    REG_PIPEBCONF,
+    REG_PIPEBSRC,
+    REG_HTOTAL_B,
+    REG_HBLANK_B,
+    REG_HSYNC_B,
+    REG_VTOTAL_B,
+    REG_VBLANK_B,
+    REG_VSYNC_B,
+];
+
 /// Read a 32-bit MMIO register from a BAR0 base (identity-mapped).
 ///
+/// Returns `None` — **without touching MMIO** — when the 4-byte access would
+/// leave the BAR0 window: `addr < mmio` (an overflowing addend) or
+/// `addr + 4 > mmio + GMA950_BAR0_SIZE`. The bound is a runtime `if` on the
+/// production path, not a `debug_assert!` (which compiles out in release): a
+/// firmware-assigned BAR with a short window must refuse the read, never
+/// wrap around the window or fault the kernel.
+///
 /// # Safety contract (caller)
-/// `mmio + reg` must be a valid, mapped, 4-byte-aligned MMIO address for the
-/// device's BAR0 window (identity-mapped first 4 GiB, as installed by entry.S).
-unsafe fn mmio_read32(mmio: u64, reg: u32) -> u32 {
-    // SAFETY: caller guarantees `mmio + reg` is inside the device's mapped
-    // BAR0 MMIO window; volatile read, no Rust reference to device memory.
-    unsafe { core::ptr::read_volatile((mmio + u64::from(reg)) as *const u32) }
+/// `mmio` must be the identity-mapped BAR0 base and `mmio + reg` 4-byte
+/// aligned (the Gen3 display registers are; the kernel does not remap).
+unsafe fn mmio_read32(mmio: u64, reg: u32) -> Option<u32> {
+    let addr = mmio.checked_add(u64::from(reg))?;
+    let end = mmio.checked_add(GMA950_BAR0_SIZE)?;
+    let access_end = addr.checked_add(4)?;
+    if addr < mmio || access_end > end {
+        return None;
+    }
+    // SAFETY: `addr >= mmio` and `addr + 4 <= mmio + GMA950_BAR0_SIZE` hold
+    // (checked above), so the dword lies inside the caller's identity-mapped
+    // BAR0 window. Volatile read, no Rust reference to device memory.
+    unsafe { Some(core::ptr::read_volatile(addr as *const u32)) }
+}
+
+/// Read every register in [`PROBE_REGISTERS`]. `None` when any access would
+/// leave the BAR0 window; the probe then prints the offending register and
+/// fails closed (no `GMA_PROBE_OK`) instead of dereferencing it.
+///
+/// # Safety
+/// `mmio` must be the identity-mapped BAR0 base (checked by `probe_gma950`).
+unsafe fn read_probe_registers(mmio: u64) -> Option<[u32; 12]> {
+    let mut out = [0u32; 12];
+    for (slot, reg) in out.iter_mut().zip(PROBE_REGISTERS) {
+        // SAFETY: `mmio` is the identity-mapped BAR0 base from PCI config;
+        // `mmio_read32` refuses any offset whose 4 bytes leave the window.
+        let Some(value) = (unsafe { mmio_read32(mmio, reg) }) else {
+            serial_println!(
+                "FATAL: gma: register {:#07x} + 4 exceeds BAR0 window (base {:#010x}, size {:#x})",
+                reg,
+                mmio,
+                GMA950_BAR0_SIZE
+            );
+            return None;
+        };
+        *slot = value;
+    }
+    Some(out)
 }
 
 fn decode_timing(regval: u32) -> (u32, u32) {
@@ -239,37 +297,29 @@ pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
     serial_println!("gma: BAR0 MMIO base={:#010x} (read-only probe)", mmio);
 
     // SAFETY: `mmio` is the GMA950 BAR0 MMIO base read from PCI config; it is
-    // inside the first 4 GiB identity map (checked above). The register offsets
-    // are fixed Gen3 display-register locations within that 1 MiB window. This
+    // inside the first 4 GiB identity map (checked above). Every register read
+    // is bounded against the 1 MiB BAR0 window by `mmio_read32`, which refuses
+    // (rather than dereferencing) an offset whose 4 bytes would leave it. This
     // is a read-only probe (no writes) on the single boot core.
-    let (
-        dspbcntr,
-        dspbaddr,
-        dspbstride,
-        dspbsize,
-        pipebconf,
-        pipebsrc,
-        htotal,
-        hblank,
-        hsync,
-        vtotal,
-        vblank,
-        vsync,
-    ) = unsafe {
-        (
-            mmio_read32(mmio, REG_DSPBCNTR),
-            mmio_read32(mmio, REG_DSPBADDR),
-            mmio_read32(mmio, REG_DSPBSTRIDE),
-            mmio_read32(mmio, REG_DSPBSIZE),
-            mmio_read32(mmio, REG_PIPEBCONF),
-            mmio_read32(mmio, REG_PIPEBSRC),
-            mmio_read32(mmio, REG_HTOTAL_B),
-            mmio_read32(mmio, REG_HBLANK_B),
-            mmio_read32(mmio, REG_HSYNC_B),
-            mmio_read32(mmio, REG_VTOTAL_B),
-            mmio_read32(mmio, REG_VBLANK_B),
-            mmio_read32(mmio, REG_VSYNC_B),
-        )
+    let Some(
+        [
+            dspbcntr,
+            dspbaddr,
+            dspbstride,
+            dspbsize,
+            pipebconf,
+            pipebsrc,
+            htotal,
+            hblank,
+            hsync,
+            vtotal,
+            vblank,
+            vsync,
+        ],
+    ) = (unsafe { read_probe_registers(mmio) })
+    else {
+        serial_println!("FATAL: gma: BAR0 read refused — probe fails closed");
+        return;
     };
 
     let (hactive, vactive) = decode_pipesrc(pipebsrc);

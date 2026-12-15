@@ -55,6 +55,7 @@ mod build;
 mod d53_pins;
 mod desktop;
 mod disk;
+mod display_pins;
 mod exit_guard;
 mod f15_pins;
 mod git;
