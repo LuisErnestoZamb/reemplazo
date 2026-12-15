@@ -1527,6 +1527,71 @@ mod tests {
         );
     }
 
+    /// ABI 77 (`sys_sshd_keys`) is **one-shot**: the staged `host_seed ‖ key`
+    /// block crosses to ring 3 exactly once and the kernel copy is zeroed by
+    /// the transfer. Round 3 found the mutation `swap` → `load` survived every
+    /// gate: a load-based latch never sets, so a second call copies the already
+    /// zeroed block and returns `64` instead of `EPERM`, and two racing callers
+    /// (if the gate ever stops running at IF=0) would both copy. Each pin below
+    /// is the assertion that mutation breaks:
+    ///
+    /// - `KEYS_TAKEN.swap(true, …)` in the guard → a `load` cannot satisfy it
+    ///   (and the `KEYS_TAKEN.load(` negative control rejects read-then-store);
+    /// - the guard's arm returns `EPERM` → deleting the refusal fails it;
+    /// - the copy happens before the zeroing → deleting the wipe fails it;
+    /// - the one-shot is consumed *after* validation and the readiness check →
+    ///   moving the swap first lets a bad call burn the boot's only key block.
+    #[test]
+    fn sshd_keys_is_a_one_shot_that_zeroes_the_kernel_copy() {
+        use crate::f15_pins::tests::{block_after, code, index_of};
+
+        let ring3 = code("kernel/src/sshd/ring3.rs");
+        let body = block_after(&ring3, "pub(crate) fn sys_sshd_keys(", "ring3.rs");
+
+        assert!(
+            body.contains("KEYS_TAKEN.swap(true, Ordering::AcqRel)"),
+            "the latch must be consumed with an atomic swap: a load never sets it, so the transfer is not one-shot"
+        );
+        assert!(
+            !body.contains("KEYS_TAKEN.load("),
+            "the latch must never be read-then-stored: two callers could both pass the guard"
+        );
+
+        let guard = block_after(
+            body,
+            "if KEYS_TAKEN.swap(true, Ordering::AcqRel)",
+            "ring3.rs: the one-shot guard",
+        );
+        assert!(
+            guard.contains("return EPERM;"),
+            "the second call must answer EPERM when the swap reports the latch was already taken"
+        );
+
+        let copy = index_of(body, "core::ptr::copy_nonoverlapping(", "ring3.rs");
+        let wipe = index_of(
+            body,
+            "core::ptr::write_bytes(src, 0, KEY_BLOCK_LEN)",
+            "ring3.rs",
+        );
+        assert!(
+            copy < wipe,
+            "the kernel copy must be zeroed after the destination is initialized, not before"
+        );
+
+        let ready = index_of(body, "KEYS_READY.load(", "ring3.rs");
+        let validate = index_of(body, "userptr::validate_write(", "ring3.rs");
+        let swap = index_of(body, "KEYS_TAKEN.swap(true, Ordering::AcqRel)", "ring3.rs");
+        assert!(
+            ready < swap && validate < swap,
+            "a boot with no keys, or a bad length/destination, must not consume the one-shot"
+        );
+
+        assert!(
+            ring3.contains("NR_SSHD_KEYS => Some(sys_sshd_keys(args[0], args[1]))"),
+            "ABI 77 must stay wired to the one-shot handler"
+        );
+    }
+
     /// `clip_set` rejects an oversized payload **before** reading the user
     /// buffer, and the substrate's two errors both map to `EINVAL` — the table
     /// in §4 promises exactly that pair and no other errno.
