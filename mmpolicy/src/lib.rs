@@ -2774,6 +2774,13 @@ pub const fn perf_ctl_low(perf_ctl: u64, fid: u8) -> u64 {
     (perf_ctl & !0xFF00) | ((fid as u64) << 8)
 }
 
+/// `IA32_PERF_CTL`'s VID (voltage id) field, bits 7:0 (SDM Vol.4). Reported
+/// verbatim in the readback-failure evidence so the next hardware cycle can
+/// show exactly which (FID, VID) pair the CPU was asked for.
+pub const fn perf_ctl_vid(perf_ctl: u64) -> u8 {
+    (perf_ctl & 0xFF) as u8
+}
+
 /// `GenuineIntel`, exactly as CPUID.0 leaf 0 returns it (SDM Vol.2A): the
 /// register triple is EBX="Genu" `0x756E6547`, **EDX**="ineI" `0x49656E69`,
 /// **ECX**="ntel" `0x6C65746E`. The order matters: the kernel used to compare
@@ -2912,6 +2919,126 @@ pub const fn governor_decay(remaining: u16, busy: bool) -> (u16, GovernorAction)
         (0, GovernorAction::Lower)
     } else {
         (next, GovernorAction::Hold)
+    }
+}
+
+/// The MSR seam the bounded P-state transition decides over.
+///
+/// The kernel wires its #GP-guarded accessors (`pstate::read_msr`/
+/// `pstate::write_msr`) to this; host tests wire a scripted table, so the
+/// write -> readback -> restore sequencing is machine-checkable without a
+/// boot. `None` (read) and `false` (write) mean the CPU faulted (#GP).
+pub trait PstateMsr {
+    /// Read one MSR, or `None` on #GP.
+    fn read(&mut self, msr: u32) -> Option<u64>;
+    /// Write one MSR; `false` on #GP.
+    fn write(&mut self, msr: u32, value: u64) -> bool;
+}
+
+/// What one bounded P-state transition did, carrying the raw evidence a
+/// failure leaves behind (issue #26: the next hardware cycle must be able to
+/// show *what the CPU reported*, not only that it did not report the target).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PstateTransition {
+    /// `IA32_PERF_STATUS` reported the requested ratio back.
+    Applied,
+    /// The target write faulted (#GP) before anything was written. The
+    /// fail-safe restore write was still attempted, exactly as the kernel's
+    /// fail-safe latch has always done.
+    WriteFaulted { restored: bool },
+    /// The readback read of `IA32_PERF_STATUS` faulted (#GP).
+    ReadbackFaulted { restored: bool },
+    /// The CPU never reported the requested ratio within the readback budget.
+    /// The fields are the raw failure evidence for the operator line.
+    Timeout {
+        /// The last `IA32_PERF_STATUS` the poll actually read.
+        status: u64,
+        /// `IA32_PERF_CTL` re-read after the timeout: did the write land?
+        /// `None` when even this evidence read faulted.
+        ctl: Option<u64>,
+        /// The requested FID (bits 15:8 of the target).
+        fid: u8,
+        /// The requested VID (bits 7:0 of the target).
+        vid: u8,
+        /// Whether the boot P-state write landed on the way out.
+        restored: bool,
+    },
+}
+
+/// The fixed wiring of one bounded transition: which MSRs to drive and how
+/// long the readback may run.
+pub struct PstateTransitionIo {
+    /// The target register (`IA32_PERF_CTL` in the kernel, 0x199).
+    pub ctl_msr: u32,
+    /// The readback register (`IA32_PERF_STATUS` in the kernel, 0x198).
+    pub status_msr: u32,
+    /// Wall-clock readback budget in monotonic-tick units — the caller
+    /// supplies the same tick counter its interrupts advance. A Merom FID/VID
+    /// transition through the voltage regulator takes ~1 ms (issue #26), so
+    /// the kernel passes 2 PIT ticks (10-20 ms at 100 Hz, phase-dependent).
+    pub budget_ticks: u64,
+    /// Iteration cap for call sites where the tick counter cannot advance
+    /// (an IRQ handler runs with IF masked, so no IRQ0 lands). One iteration
+    /// is one guarded MSR read, priced by the issue #26 evidence at ~50-150
+    /// ns, so the kernel passes 200_000 (~10-30 ms).
+    pub poll_cap: u32,
+}
+
+/// One bounded P-state transition: write the target `IA32_PERF_CTL`, poll
+/// `IA32_PERF_STATUS` until it reports the target's ratio back, and on any
+/// failure write the boot value back (the fan protocol's clamp -> write ->
+/// readback -> latch shape). The readback runs against two independent
+/// bounds ([`PstateTransitionIo`]) and the first one to trip ends it.
+///
+/// Pure over the injected MSR accessors and tick source: no globals, no I/O,
+/// host-testable. The restore write is best-effort and deliberately not
+/// re-verified — the boot value is the firmware's own state, and verifying
+/// the value we retreat to would be circular.
+pub fn pstate_transition<M: PstateMsr, T: FnMut() -> u64>(
+    msr: &mut M,
+    target: u64,
+    boot_ctl: u64,
+    io: PstateTransitionIo,
+    ticks: &mut T,
+) -> PstateTransition {
+    // The fail-safe restore: never write a boot value whose FID is outside
+    // the sane Merom window — that would be a fabricated P-state (the same
+    // rule the kernel's fail-safe latch has always applied).
+    fn restore<M: PstateMsr>(msr: &mut M, ctl_msr: u32, boot_ctl: u64) -> bool {
+        fid_is_sane(perf_ctl_fid(boot_ctl)) && msr.write(ctl_msr, boot_ctl)
+    }
+    let requested = perf_ctl_fid(target);
+    if !msr.write(io.ctl_msr, target) {
+        return PstateTransition::WriteFaulted {
+            restored: restore(msr, io.ctl_msr, boot_ctl),
+        };
+    }
+    let deadline = ticks().saturating_add(io.budget_ticks);
+    let mut polls: u32 = 0;
+    loop {
+        let Some(status) = msr.read(io.status_msr) else {
+            return PstateTransition::ReadbackFaulted {
+                restored: restore(msr, io.ctl_msr, boot_ctl),
+            };
+        };
+        if perf_status_fid(status) == requested {
+            return PstateTransition::Applied;
+        }
+        polls += 1;
+        if polls >= io.poll_cap || ticks() >= deadline {
+            // The evidence reads come BEFORE the restore write: they must
+            // show the state the transition failed in, not the retreated one.
+            let ctl = msr.read(io.ctl_msr);
+            let restored = restore(msr, io.ctl_msr, boot_ctl);
+            return PstateTransition::Timeout {
+                status,
+                ctl,
+                fid: requested,
+                vid: perf_ctl_vid(target),
+                restored,
+            };
+        }
+        core::hint::spin_loop();
     }
 }
 
@@ -3284,6 +3411,10 @@ mod power_thermal_tests {
         );
         // The clamp never raises the multiplier of a lower value.
         assert_eq!(perf_ctl_fid(perf_ctl_low(0x0505, 6)), 6);
+        // The VID field (bits 7:0): the real issue #26 boot pair was
+        // FID 11, VID 0x25, and the low request kept that VID verbatim.
+        assert_eq!(perf_ctl_vid(0x0B25), 0x25);
+        assert_eq!(perf_ctl_vid(perf_ctl_low(0x0B25, 6)), 0x25);
     }
 
     /// Issue #26: the vendor triple is `EBX="Genu", EDX="ineI", ECX="ntel"`.
@@ -3365,6 +3496,225 @@ mod power_thermal_tests {
             pstate_max_fid(Some(0x0B00), 13),
             (13, PstateMaxSource::BootRatioMismatch)
         );
+        // The real Merom capture (issue #26, comment 7724235757): 0xCE
+        // reported max ratio 6 while the firmware had booted at 11. The boot
+        // ratio wins and the source says so.
+        assert_eq!(
+            pstate_max_fid(Some(0x0600), 11),
+            (11, PstateMaxSource::BootRatioMismatch)
+        );
+    }
+
+    // --- the bounded transition over a scripted MSR table (no alloc) --------
+
+    /// The two register ids the transition tests use (the kernel's real MSR
+    /// numbers, so the scripted table reads like the hardware it models).
+    const TEST_CTL: u32 = 0x199;
+    const TEST_STATUS: u32 = 0x198;
+
+    /// A scripted MSR pair for [`pstate_transition`]'s tests. Status reads
+    /// play `status_script` in order and then stick on the last value (a
+    /// non-matching last value therefore drives a timeout); a fault flag
+    /// turns either register's reads into #GP; every accepted write is
+    /// recorded in order so the tests can assert the restore sequencing.
+    struct ScriptMsr {
+        status_script: [Option<u64>; 4],
+        status_len: usize,
+        status_cursor: usize,
+        status_gp: bool,
+        ctl_gp: bool,
+        ctl_value: u64,
+        writes: [(u32, u64); 4],
+        write_count: usize,
+        write_gp: bool,
+    }
+
+    impl ScriptMsr {
+        /// A status script of up to four reads (the last one sticks).
+        fn new(status_script: &[Option<u64>]) -> Self {
+            let mut script = [None; 4];
+            script[..status_script.len()].copy_from_slice(status_script);
+            Self {
+                status_script: script,
+                status_len: status_script.len(),
+                status_cursor: 0,
+                status_gp: false,
+                ctl_gp: false,
+                ctl_value: 0,
+                writes: [(0, 0); 4],
+                write_count: 0,
+                write_gp: false,
+            }
+        }
+
+        /// The writes accepted so far, in order.
+        fn wrote(&self) -> &[(u32, u64)] {
+            &self.writes[..self.write_count]
+        }
+    }
+
+    /// The transition wiring the tests drive: the kernel's real MSR numbers
+    /// and the per-test budget.
+    fn io(budget_ticks: u64, poll_cap: u32) -> PstateTransitionIo {
+        PstateTransitionIo {
+            ctl_msr: TEST_CTL,
+            status_msr: TEST_STATUS,
+            budget_ticks,
+            poll_cap,
+        }
+    }
+
+    impl PstateMsr for ScriptMsr {
+        fn read(&mut self, msr: u32) -> Option<u64> {
+            if msr == TEST_CTL {
+                return if self.ctl_gp {
+                    None
+                } else {
+                    Some(self.ctl_value)
+                };
+            }
+            assert_eq!(msr, TEST_STATUS, "the transition reads only these MSRs");
+            if self.status_gp || self.status_len == 0 {
+                return None;
+            }
+            let value = self.status_script[self.status_cursor.min(self.status_len - 1)];
+            if self.status_cursor + 1 < self.status_len {
+                self.status_cursor += 1;
+            }
+            value
+        }
+
+        fn write(&mut self, msr: u32, value: u64) -> bool {
+            if self.write_gp {
+                return false;
+            }
+            assert!(self.write_count < self.writes.len(), "write log overflow");
+            self.writes[self.write_count] = (msr, value);
+            self.write_count += 1;
+            true
+        }
+    }
+
+    /// (a) The success path: the first readback that reports the requested
+    /// ratio is `Applied`, and no restore write is issued.
+    #[test]
+    fn pstate_transition_applies_when_the_ratio_reports_back() {
+        let mut msr = ScriptMsr::new(&[Some(0x0B00), Some(0x0600)]);
+        let mut frozen = || 0u64;
+        // The real issue #26 pair: boot FID 11 / VID 0x25, the low request
+        // keeps that VID and asks for FID 6.
+        let outcome = pstate_transition(&mut msr, 0x0625, 0x0B25, io(2, 100), &mut frozen);
+        assert_eq!(outcome, PstateTransition::Applied);
+        assert_eq!(
+            msr.wrote(),
+            [(TEST_CTL, 0x0625)],
+            "only the target write: a success never restores"
+        );
+    }
+
+    /// (b) The timeout path: the boot value is written back and the raw
+    /// evidence (last PERF_STATUS, re-read PERF_CTL, the requested pair)
+    /// rides the outcome. This is the real-hardware shape from the issue #26
+    /// capture: the write lands (the CTL re-read shows it) but the ratio
+    /// never reports back.
+    #[test]
+    fn pstate_transition_timeout_restores_boot_and_reports_raw_evidence() {
+        let mut msr = ScriptMsr::new(&[Some(0x0B00)]); // sticks: never FID 6
+        msr.ctl_value = 0x0625; // the write landed
+        let mut frozen = || 0u64; // a frozen tick counter: the poll cap ends it
+        let outcome = pstate_transition(&mut msr, 0x0625, 0x0B25, io(2, 3), &mut frozen);
+        assert_eq!(
+            outcome,
+            PstateTransition::Timeout {
+                status: 0x0B00,
+                ctl: Some(0x0625),
+                fid: 6,
+                vid: 0x25,
+                restored: true,
+            }
+        );
+        assert_eq!(
+            msr.wrote(),
+            [(TEST_CTL, 0x0625), (TEST_CTL, 0x0B25)],
+            "target first, boot value back second"
+        );
+    }
+
+    /// The tick budget ends the readback on its own when the counter
+    /// advances (the poll cap is then not the bound that fires).
+    #[test]
+    fn pstate_transition_timeout_also_fires_on_the_tick_budget() {
+        let mut msr = ScriptMsr::new(&[Some(0x0B00)]);
+        let mut counted = 0u64;
+        let mut advancing = || {
+            counted += 1;
+            counted
+        };
+        let outcome = pstate_transition(&mut msr, 0x0625, 0x0B25, io(2, u32::MAX), &mut advancing);
+        assert!(matches!(outcome, PstateTransition::Timeout { .. }));
+        assert_eq!(msr.wrote().len(), 2, "the boot value was restored");
+    }
+
+    /// (c) A #GP during the readback is the fail-safe path: the boot value is
+    /// still written back (the restore is attempted even though the readback
+    /// read faulted), and the outcome says the restore landed.
+    #[test]
+    fn pstate_transition_gp_on_read_fails_safe_with_the_boot_restore() {
+        let mut msr = ScriptMsr::new(&[Some(0x0B00)]);
+        msr.status_gp = true;
+        let mut frozen = || 0u64;
+        let outcome = pstate_transition(&mut msr, 0x0625, 0x0B25, io(10, 100), &mut frozen);
+        assert_eq!(
+            outcome,
+            PstateTransition::ReadbackFaulted { restored: true }
+        );
+        assert_eq!(msr.wrote(), [(TEST_CTL, 0x0625), (TEST_CTL, 0x0B25)]);
+    }
+
+    /// A #GP on the target write leaves the CPU untouched; the boot restore
+    /// is still attempted (the fail-safe's shape has always done this). On a
+    /// CPU that faults `wrmsr` to the register, the restore write faults too,
+    /// and the outcome honestly reports the restore as failed.
+    #[test]
+    fn pstate_transition_gp_on_write_still_attempts_the_boot_restore() {
+        let mut msr = ScriptMsr::new(&[]);
+        msr.write_gp = true;
+        let mut frozen = || 0u64;
+        let outcome = pstate_transition(&mut msr, 0x0625, 0x0B25, io(10, 100), &mut frozen);
+        assert_eq!(outcome, PstateTransition::WriteFaulted { restored: false });
+        assert_eq!(
+            msr.wrote(),
+            [],
+            "a faulted write is never recorded as accepted"
+        );
+    }
+
+    /// A boot value whose FID is not a sane Merom ratio is never written back
+    /// (it would be a fabricated P-state); the outcome reports the restore as
+    /// failed so the kernel can say so out loud.
+    #[test]
+    fn pstate_transition_never_restores_an_insane_boot_value() {
+        let mut msr = ScriptMsr::new(&[Some(0x0B00)]);
+        msr.ctl_value = 0x0625; // the write landed
+        let mut frozen = || 0u64;
+        let outcome = pstate_transition(
+            &mut msr,
+            0x0625,
+            0, // a zeroed/emulated boot register: ratio 0
+            io(2, 3),
+            &mut frozen,
+        );
+        assert_eq!(
+            outcome,
+            PstateTransition::Timeout {
+                status: 0x0B00,
+                ctl: Some(0x0625),
+                fid: 6,
+                vid: 0x25,
+                restored: false,
+            }
+        );
+        assert_eq!(msr.wrote(), [(TEST_CTL, 0x0625)], "no restore write at all");
     }
 
     /// The clamp holds a request inside `[lo, hi]` in both directions.
