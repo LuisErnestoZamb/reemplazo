@@ -208,6 +208,17 @@ pub(crate) fn build_sshd3_iso(root: &Path) -> Option<PathBuf> {
     // The copied tree carries the lane's own image; it must not be packed into
     // the service image (it is tens of MB and would mask a missing config).
     let _ = std::fs::remove_file(tree.join("os.iso"));
+    // Exclude disk images and security-sensitive files that should not be in the ISO.
+    // These are the same exclusions as the regular os.iso build.
+    for excluded in [
+        "disk.img",
+        "target.img",
+        "disk-ahci.img",
+        "interop_key",
+        "interop_key.pub",
+    ] {
+        let _ = std::fs::remove_file(tree.join(excluded));
+    }
     let dest_elf = tree.join("boot/sshd3.elf");
     std::fs::copy(&elf, &dest_elf)
         .map_err(|e| eprintln!("xtask sshd3: cannot stage {}: {e}", elf.display()))

@@ -18,22 +18,22 @@ mod pin_tests {
     use crate::f15_pins::tests::{block_after, code, index_of};
 
     // Exact palette pins for visual probes
-    const DESKTOP: u32 = 0x17324A;
-    const DESKTOP_RUN: u32 = 0x21445F;
-    const BORDER: u32 = 0x333333;
-    const ACCENT: u32 = 0x2266AA;
-    const ACCENT_IDLE: u32 = 0x465565;
-    const CHIP_ACTIVE: u32 = 0x2266AA;
-    const PANEL: u32 = 0x1E1E1E;
-    const PANEL_RAISED: u32 = 0x2A2A2A;
-    const TEXT: u32 = 0xF4F7FA;
-    const TEXT_MUTED: u32 = 0xA9A9A9;
-    const TERMINAL_TEXT: u32 = 0xB7E3C0;
-    const SURFACE_SUNKEN: u32 = 0x111111;
-    const NOTE_BG: u32 = 0xE7E2D5;
-    const TEXT_INVERSE: u32 = 0x252A30;
-    const CURSOR_FILL: u32 = 0xFFFFFF;
-    const CURSOR_OUTLINE: u32 = 0x000000;
+    const DESKTOP: u32 = 0x17_324A;
+    const DESKTOP_RUN: u32 = 0x21_445F;
+    const BORDER: u32 = 0x33_3333;
+    const ACCENT: u32 = 0x22_66AA;
+    const ACCENT_IDLE: u32 = 0x46_5565;
+    const CHIP_ACTIVE: u32 = 0x22_66AA;
+    const PANEL: u32 = 0x1E_1E1E;
+    const PANEL_RAISED: u32 = 0x2A_2A2A;
+    const TEXT: u32 = 0xF4_F7FA;
+    const TEXT_MUTED: u32 = 0xA9_A9A9;
+    const TERMINAL_TEXT: u32 = 0xB7_E3C0;
+    const SURFACE_SUNKEN: u32 = 0x11_1111;
+    const NOTE_BG: u32 = 0xE7_E2D5;
+    const TEXT_INVERSE: u32 = 0x25_2A30;
+    const CURSOR_FILL: u32 = 0xFF_FFFF;
+    const CURSOR_OUTLINE: u32 = 0x00_0000;
     const FOCUS_RING: u32 = 0x5DA8FF;
 
     /// §2 increment 1: the kernel's **title** text draws through the scalable
@@ -206,24 +206,25 @@ mod pin_tests {
     fn the_palette_has_exact_pins_for_visual_probes() {
         // These are the exact values checked by wmtest probes and compositor.
         // They must match exactly to ensure visual consistency.
+        // The test compares local pin values against the canonical theme constants.
         const {
-            assert!(DESKTOP == 0x17324A);
-            assert!(DESKTOP_RUN == 0x21445F);
-            assert!(BORDER == 0x333333);
-            assert!(ACCENT == 0x2266AA);
-            assert!(ACCENT_IDLE == 0x465565);
-            assert!(CHIP_ACTIVE == 0x2266AA);
-            assert!(PANEL == 0x1E1E1E);
-            assert!(PANEL_RAISED == 0x2A2A2A);
-            assert!(TEXT == 0xF4F7FA);
-            assert!(TEXT_MUTED == 0xA9A9A9);
-            assert!(TERMINAL_TEXT == 0xB7E3C0);
-            assert!(SURFACE_SUNKEN == 0x111111);
-            assert!(NOTE_BG == 0xE7E2D5);
-            assert!(TEXT_INVERSE == 0x252A30);
-            assert!(CURSOR_FILL == 0xFFFFFF);
-            assert!(CURSOR_OUTLINE == 0x000000);
-            assert!(FOCUS_RING == 0x5DA8FF);
+            assert!(DESKTOP == mmpolicy::theme::DESKTOP);
+            assert!(DESKTOP_RUN == mmpolicy::theme::DESKTOP_RUN);
+            assert!(BORDER == mmpolicy::theme::BORDER);
+            assert!(ACCENT == mmpolicy::theme::ACCENT);
+            assert!(ACCENT_IDLE == mmpolicy::theme::ACCENT_IDLE);
+            assert!(CHIP_ACTIVE == mmpolicy::theme::CHIP_ACTIVE);
+            assert!(PANEL == mmpolicy::theme::PANEL);
+            assert!(PANEL_RAISED == mmpolicy::theme::PANEL_RAISED);
+            assert!(TEXT == mmpolicy::theme::TEXT);
+            assert!(TEXT_MUTED == mmpolicy::theme::TEXT_MUTED);
+            assert!(TERMINAL_TEXT == mmpolicy::theme::TERMINAL_TEXT);
+            assert!(SURFACE_SUNKEN == mmpolicy::theme::SURFACE_SUNKEN);
+            assert!(NOTE_BG == mmpolicy::theme::NOTE_BG);
+            assert!(TEXT_INVERSE == mmpolicy::theme::TEXT_INVERSE);
+            assert!(CURSOR_FILL == mmpolicy::theme::CURSOR_FILL);
+            assert!(CURSOR_OUTLINE == mmpolicy::theme::CURSOR_OUTLINE);
+            assert!(FOCUS_RING == mmpolicy::theme::FOCUS_RING);
         }
     }
 
