@@ -423,6 +423,32 @@ fn probe_rpm_key(key: [u8; 4]) -> Option<u16> {
     Some(mmpolicy::smc_fan_rpm(u16::from_be_bytes(raw)))
 }
 
+/// Probe-only read of one 2-byte SMC key as its **raw** big-endian value —
+/// no field decode, no latching. Only keys whose value is already bits must
+/// use this: the RPM decode (`smc_fan_rpm`, `raw >> 2`) belongs to the
+/// 4-RPM-unit tachometer keys (`F0Ac`/`F0Tg`) alone.
+///
+/// # `FS! ` bit layout (AppleSMC `FANS_MANUAL`, Linux v6.6 applesmc.c:74;
+/// value type ui16, read big-endian)
+///
+/// - bit 0: fan 0 in **manual mode** (1 = manual target, 0 = the SMC's own
+///   control loop drives the fan);
+/// - bits 1..15: the same flag for fans 1..15 plus SMC-reserved mode bits —
+///   never invented, never cleared by a fan-0 read-modify-write (the RMW
+///   contract is pinned in `mmpolicy::fan_manual_bitmask_is_a_preserving_rmw`).
+///
+/// This is a bitmask, **not** a 4-RPM tachometer value: decoding it as RPM
+/// destroys bit 0 (`0x0001` → `0x0001 >> 2` = 0 → "auto" while the fan is
+/// manual) and lifts bit 2 into a phantom fan-0 manual bit (`0x0004` → 1).
+/// That was issue #31, which this helper's existence prevents.
+fn probe_raw_key(key: [u8; 4]) -> Option<u16> {
+    let mut raw = [0u8; 2];
+    if !read_key(key, &mut raw) {
+        return None;
+    }
+    Some(u16::from_be_bytes(raw))
+}
+
 /// The current fan state for the shell's `fan` probe: actual RPM (via the
 /// latching tachometer path), the last written target, and whether the SMC
 /// is in manual mode (`FS! ` bit 0). Every field is `None` when its source
@@ -441,8 +467,12 @@ pub struct FanStatus {
 /// Probe the fan state (bounded reads; never latches, never writes).
 #[inline(never)] // cold, IO-bound (bounded SMC port loops): keep out of callers' inlining
 pub fn fan_status() -> FanStatus {
+    // `FS! ` is a bitmask, NOT a 4-RPM tachometer register: read it raw and
+    // test bit 0 on the unshifted word (issue #31 — the `smc_fan_rpm`
+    // `>> 2` decode destroyed bit 0 and fabricated a phantom from bit 2).
+    // See `probe_raw_key` for the full bit layout.
     let manual =
-        probe_rpm_key(mmpolicy::FANS_MANUAL_KEY).map(|bits| mmpolicy::fan_manual_enabled(bits, 0));
+        probe_raw_key(mmpolicy::FANS_MANUAL_KEY).map(|bits| mmpolicy::fan_manual_enabled(bits, 0));
     let min = FAN_MIN_RPM.load(Ordering::Relaxed);
     let max = FAN_MAX_RPM.load(Ordering::Relaxed);
     let range = if min != 0 && max > min {

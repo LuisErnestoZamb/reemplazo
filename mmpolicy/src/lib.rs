@@ -4109,6 +4109,32 @@ mod fan_policy_tests {
         assert!(fan_manual_enabled(fan_manual_bit_set(current, 0), 1));
     }
 
+    /// Issue #31: `FS! ` is a bitmask, **not** a 4-RPM tachometer value.
+    /// Routing the raw word through the RPM decode (`smc_fan_rpm`, i.e.
+    /// the two-bit right shift) destroys fan 0's manual-mode bit — bit 0
+    /// shifts out to 0, so a manual fan reads as "auto" — and lifts bit 2
+    /// into a phantom fan-0 manual bit. The status probe must read `FS! `
+    /// raw and apply [`fan_manual_enabled`] to the unshifted word; this
+    /// pins both halves of the wrong-decode failure so the shift can
+    /// never creep back.
+    #[test]
+    fn fs_manual_bit_does_not_survive_the_rpm_decode() {
+        // The correct decode: raw bit 0 set = fan 0 manual; bit 2 set is
+        // NOT fan 0 (it is fan 2 / reserved, per the ui16 one-bit-per-fan
+        // layout of FANS_MANUAL, applesmc.c:74).
+        assert!(fan_manual_enabled(0x0001, 0));
+        assert!(!fan_manual_enabled(0x0004, 0));
+        // The wrong decode (what the status probe used to do): applying
+        // `fan_manual_enabled` to the RPM-decoded word. A manual fan
+        // (0x0001) reads as "auto" because 0x0001 >> 2 == 0 ...
+        assert_eq!(smc_fan_rpm(0x0001), 0);
+        assert!(!fan_manual_enabled(smc_fan_rpm(0x0001), 0));
+        // ... and a non-manual word (0x0004) reads as manual because
+        // 0x0004 >> 2 == 1 — a phantom bit lifted out of the RPM units.
+        assert_eq!(smc_fan_rpm(0x0004), 1);
+        assert!(fan_manual_enabled(smc_fan_rpm(0x0004), 0));
+    }
+
     /// The SMC fan keys are exactly the applesmc.c bytes.
     #[test]
     fn fan_keys_match_the_linux_driver() {
