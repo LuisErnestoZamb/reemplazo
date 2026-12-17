@@ -3101,6 +3101,50 @@ pub const FAN0_MAX_KEY: [u8; 4] = *b"F0Mx";
 /// any `F0Tg` target, which is why setting the target alone does nothing.
 pub const FANS_MANUAL_KEY: [u8; 4] = *b"FS! ";
 
+/// A typed fan key whose 2-byte value is an **RPM** tachometer reading
+/// (4-RPM units): the only keys the [`smc_fan_rpm`] (`>> 2`) decode may be
+/// applied to.
+///
+/// The constructor is private, so only the three known tachometer keys
+/// (`F0Tg`/`F0Mn`/`F0Mx`) can ever enter the RPM decode — the `FS! `
+/// bitmask (a [`RawKey`]) cannot be wrapped into this type. That makes
+/// issue #31's wrong decode (routing `FANS_MANUAL` through `smc_fan_rpm`,
+/// which destroyed bit 0 and fabricated a phantom from bit 2) a **compile
+/// error** at the probe call sites, not a silent read-path regression.
+#[derive(Clone, Copy)]
+pub struct RpmKey([u8; 4]);
+
+impl RpmKey {
+    /// `F0Tg` — the fan-0 target speed (manual: rw).
+    pub const FAN0_TARGET: Self = Self(FAN0_TARGET_KEY);
+    /// `F0Mn` — the fan-0 minimum speed (rw).
+    pub const FAN0_MIN: Self = Self(FAN0_MIN_KEY);
+    /// `F0Mx` — the fan-0 maximum speed (rw).
+    pub const FAN0_MAX: Self = Self(FAN0_MAX_KEY);
+
+    /// The 4-byte key bytes for the SMC port accessors.
+    #[must_use]
+    pub const fn key(self) -> [u8; 4] {
+        self.0
+    }
+}
+
+/// A typed fan key whose 2-byte value is **already bits** and must be read
+/// raw — never through the RPM decode (issue #31; see [`RpmKey`]).
+#[derive(Clone, Copy)]
+pub struct RawKey([u8; 4]);
+
+impl RawKey {
+    /// `FS! ` — the one-bit-per-fan manual-mode bitmask (applesmc.c:74).
+    pub const FANS_MANUAL: Self = Self(FANS_MANUAL_KEY);
+
+    /// The 4-byte key bytes for the SMC port accessors.
+    #[must_use]
+    pub const fn key(self) -> [u8; 4] {
+        self.0
+    }
+}
+
 /// The fan speed field is 14 bits of RPM in 4-RPM units; the Linux store
 /// path rejects `speed >= 0x4000` before encoding (applesmc.c,
 /// `applesmc_store_fan_speed`: `if (… || speed >= 0x4000) return -EINVAL;`).
@@ -4117,6 +4161,12 @@ mod fan_policy_tests {
     /// raw and apply [`fan_manual_enabled`] to the unshifted word; this
     /// pins both halves of the wrong-decode failure so the shift can
     /// never creep back.
+    ///
+    /// The call site itself is pinned **at compile time** (this test only
+    /// pins the arithmetic): the status probe's RPM path takes [`RpmKey`],
+    /// whose constructor is private, so `FANS_MANUAL` (a [`RawKey`])
+    /// cannot be passed to it — see
+    /// [`rpm_and_raw_key_handles_wrap_their_own_key_family`].
     #[test]
     fn fs_manual_bit_does_not_survive_the_rpm_decode() {
         // The correct decode: raw bit 0 set = fan 0 manual; bit 2 set is
@@ -4142,6 +4192,20 @@ mod fan_policy_tests {
         assert_eq!(FAN0_MIN_KEY, *b"F0Mn");
         assert_eq!(FAN0_MAX_KEY, *b"F0Mx");
         assert_eq!(FANS_MANUAL_KEY, *b"FS! "); // trailing space is part of the key
+    }
+
+    /// The typed key handles wrap exactly their own key family: the RPM
+    /// decode may only ever see the tachometer keys, the raw path only the
+    /// bitmask. Together with the private constructors (which keep the
+    /// `FS! ` bytes out of [`RpmKey`] outside this crate) this is the
+    /// issue #31 compile-time pin: routing `FANS_MANUAL` through the RPM
+    /// decode cannot recompile, whatever the arithmetic test proves.
+    #[test]
+    fn rpm_and_raw_key_handles_wrap_their_own_key_family() {
+        assert_eq!(RpmKey::FAN0_TARGET.key(), FAN0_TARGET_KEY);
+        assert_eq!(RpmKey::FAN0_MIN.key(), FAN0_MIN_KEY);
+        assert_eq!(RpmKey::FAN0_MAX.key(), FAN0_MAX_KEY);
+        assert_eq!(RawKey::FANS_MANUAL.key(), FANS_MANUAL_KEY);
     }
 
     /// The CPUID vendor constants: GenuineIntel accepted, AuthenticAMD

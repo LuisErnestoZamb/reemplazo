@@ -378,10 +378,10 @@ pub(crate) fn init() {
         SMC_PRESENT.store(true, Ordering::Relaxed);
         SMC_WRITABLE.store(true, Ordering::Relaxed);
         let rpm = mmpolicy::smc_fan_rpm(u16::from_be_bytes(raw));
-        if let Some(min) = probe_rpm_key(mmpolicy::FAN0_MIN_KEY) {
+        if let Some(min) = probe_rpm_key(mmpolicy::RpmKey::FAN0_MIN) {
             FAN_MIN_RPM.store(min, Ordering::Relaxed);
         }
-        if let Some(max) = probe_rpm_key(mmpolicy::FAN0_MAX_KEY) {
+        if let Some(max) = probe_rpm_key(mmpolicy::RpmKey::FAN0_MAX) {
             FAN_MAX_RPM.store(max, Ordering::Relaxed);
         }
         let min = FAN_MIN_RPM.load(Ordering::Relaxed);
@@ -415,9 +415,15 @@ static FAN_MAX_RPM: AtomicU16 = AtomicU16::new(0);
 
 /// Probe-only read of one 2-byte SMC key as RPM: no latching — a probe that
 /// fails reports `None` instead of disabling the tachometer.
-fn probe_rpm_key(key: [u8; 4]) -> Option<u16> {
+///
+/// The parameter is [`mmpolicy::RpmKey`], not a bare key array: only the
+/// known tachometer keys (`F0Tg`/`F0Mn`/`F0Mx`) can be wrapped, so the
+/// `FS! ` bitmask (a `RawKey`) cannot reach the `>> 2` decode — issue #31's
+/// wrong decode is a compile error at every call site, not a runtime bug
+/// a test could miss.
+fn probe_rpm_key(key: mmpolicy::RpmKey) -> Option<u16> {
     let mut raw = [0u8; 2];
-    if !read_key(key, &mut raw) {
+    if !read_key(key.key(), &mut raw) {
         return None;
     }
     Some(mmpolicy::smc_fan_rpm(u16::from_be_bytes(raw)))
@@ -440,10 +446,12 @@ fn probe_rpm_key(key: [u8; 4]) -> Option<u16> {
 /// This is a bitmask, **not** a 4-RPM tachometer value: decoding it as RPM
 /// destroys bit 0 (`0x0001` → `0x0001 >> 2` = 0 → "auto" while the fan is
 /// manual) and lifts bit 2 into a phantom fan-0 manual bit (`0x0004` → 1).
-/// That was issue #31, which this helper's existence prevents.
-fn probe_raw_key(key: [u8; 4]) -> Option<u16> {
+/// That was issue #31, which the [`mmpolicy::RawKey`] parameter type
+/// prevents at compile time: only keys typed as already-bits can be
+/// wrapped, so the RPM decode can never be pointed at `FS! ` again.
+fn probe_raw_key(key: mmpolicy::RawKey) -> Option<u16> {
     let mut raw = [0u8; 2];
-    if !read_key(key, &mut raw) {
+    if !read_key(key.key(), &mut raw) {
         return None;
     }
     Some(u16::from_be_bytes(raw))
@@ -471,8 +479,8 @@ pub fn fan_status() -> FanStatus {
     // test bit 0 on the unshifted word (issue #31 — the `smc_fan_rpm`
     // `>> 2` decode destroyed bit 0 and fabricated a phantom from bit 2).
     // See `probe_raw_key` for the full bit layout.
-    let manual =
-        probe_raw_key(mmpolicy::FANS_MANUAL_KEY).map(|bits| mmpolicy::fan_manual_enabled(bits, 0));
+    let manual = probe_raw_key(mmpolicy::RawKey::FANS_MANUAL)
+        .map(|bits| mmpolicy::fan_manual_enabled(bits, 0));
     let min = FAN_MIN_RPM.load(Ordering::Relaxed);
     let max = FAN_MAX_RPM.load(Ordering::Relaxed);
     let range = if min != 0 && max > min {
@@ -482,7 +490,7 @@ pub fn fan_status() -> FanStatus {
     };
     FanStatus {
         rpm: current_fan_rpm(),
-        target_rpm: probe_rpm_key(mmpolicy::FAN0_TARGET_KEY),
+        target_rpm: probe_rpm_key(mmpolicy::RpmKey::FAN0_TARGET),
         manual,
         range,
     }
@@ -582,7 +590,7 @@ pub fn set_fan_target_rpm(target_rpm: u16) -> bool {
     // (4) verify: the register must echo the target and the tachometer must
     // answer (the SMC may take a moment to spin up — accept the tachometer
     // being read as the proof of life, and compare the echo exactly).
-    let echo = probe_rpm_key(mmpolicy::FAN0_TARGET_KEY);
+    let echo = probe_rpm_key(mmpolicy::RpmKey::FAN0_TARGET);
     let wrote_rpm = mmpolicy::smc_fan_rpm(u16::from_be_bytes(clamped_raw));
     if echo != Some(wrote_rpm) {
         restore_auto();
