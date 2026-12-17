@@ -383,24 +383,6 @@ review state is traceable without pushing.
 
 ---
 
-## D-46 — the permanent fleet health check (operator, 2026-12-05)
-
-**Decision.** A **permanent automation** (`aut_246a59850001KoAnuFlj49m3rc`,
-every 20 minutes, no expiry) fires a **fleet health check** into the
-orchestrator session, which dispatches a dedicated **read-only health agent
-on `thinkingmachines/inkling-2-mini` (MiMo-V2.6-Flash, D-39)**. The agent gathers
-objective evidence (recent commits, `git status`, files modified in the last
-12 minutes, live `cargo`/`rustc` processes, live Docker containers) and
-compares it against the in-flight roster; each agent is classified
-**ACTIVE / DUDOSO (no signal > 12 min without an explanation such as
-read-only reviewer) / COMPLETADO**. A DUDOSO agent with no explanation is
-re-dispatched or escalated to the operator **with the evidence** — the
-frozen-agent problem (observed repeatedly on 2026-12-05) is caught
-systematically instead of by accident. The health agent never modifies the
-repository.
-
----
-
 ## D-47 — the slice unit is a COMPLETE FEATURE, not a micro-slice (operator, 2026-12-05)
 
 **Decision.** The default slice size is a **full coherent feature** — one
