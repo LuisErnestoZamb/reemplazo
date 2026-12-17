@@ -91,6 +91,15 @@ const THREAD_FREE: &str = "kernel::userland::thread::free_index";
 const THREAD_RELEASE: &str = "kernel::userland::thread::release_pid";
 const THREAD_RETIRE: &str = "kernel::userland::thread::retire_stack";
 const PROCESS_EXIT: &str = "kernel::userland::process_exit";
+/// The kernel's `#[global_allocator]` entry (`__rust_alloc`, defined in this
+/// crate). The release inliner used to fold this shim into its callers, so
+/// `thread-alloc` went straight from `sys_create`'s wrapper to
+/// [`HEAP_ALLOCATE`]; when the bounded pstate seam landed (issue #26) the
+/// same-crate inlining flipped and the shim survived as a real call edge —
+/// verified by disassembly on both builds (HEAD `270d9f` direct call vs seam
+/// `2a1d35` under the shim). The chain models the artifact, so the hop is a
+/// measured frame like every other.
+const RUST_ALLOC: &str = "__rustc::__rust_alloc";
 const HEAP_ALLOCATE: &str = "<linked_list_allocator::Heap>::allocate_first_fit";
 const HOLE_ALLOCATE: &str = "<linked_list_allocator::hole::HoleList>::allocate_first_fit";
 
@@ -194,7 +203,13 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "thread-alloc",
         entry: Entry::Syscall,
-        tail: &[THREAD_DISPATCH, THREAD_CREATE, HEAP_ALLOCATE, HOLE_ALLOCATE],
+        tail: &[
+            THREAD_DISPATCH,
+            THREAD_CREATE,
+            RUST_ALLOC,
+            HEAP_ALLOCATE,
+            HOLE_ALLOCATE,
+        ],
     },
     ChainSpec {
         name: "thread-join",

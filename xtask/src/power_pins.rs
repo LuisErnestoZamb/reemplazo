@@ -305,42 +305,76 @@ pub(crate) mod tests {
     /// Issue #26, the fan protocol applied to the MSR: clamp -> write ->
     /// bounded readback -> on any disagreement restore the boot value and
     /// latch the governor off. A transition the CPU does not acknowledge is
-    /// never trusted.
+    /// never trusted. The decision logic (write, readback, restore) is the
+    /// host-tested `mmpolicy::pstate_transition`; the kernel wires its
+    /// guarded accessors, the boot value and the bounded budget into it.
     #[test]
     fn the_pstate_transitions_are_readback_verified_and_fail_safe() {
         let pstate = code("kernel/src/pstate.rs");
         let transition = block_after(&pstate, "fn transition(", "pstate.rs");
         assert!(
-            transition.contains("write_msr(IA32_PERF_CTL, target)"),
-            "the transition writes the target ratio"
+            transition.contains("mmpolicy::pstate_transition(") && transition.contains("KernelMsr"),
+            "the transition decision is the host-tested seam over the guarded accessors"
         );
-        let write = index_of(transition, "write_msr(IA32_PERF_CTL, target)", "transition");
-        let verify = index_of(transition, "read_msr(IA32_PERF_STATUS)", "transition");
+        assert!(
+            transition.contains("BOOT_PERF_CTL.load"),
+            "the kernel hands the firmware's boot value to the seam (the restore input)"
+        );
+        assert!(
+            transition.contains("READBACK_TICKS") && transition.contains("READBACK_POLLS"),
+            "the readback is bounded twice (tick budget + poll cap)"
+        );
+        let write = index_of(transition, "ctl_msr: IA32_PERF_CTL", "transition");
+        let verify = index_of(transition, "status_msr: IA32_PERF_STATUS", "transition");
+        assert!(
+            write < verify,
+            "the readback register is named after the target"
+        );
+
+        // The seam itself: write, bounded readback, restore on any failure.
+        let policy = code("mmpolicy/src/lib.rs");
+        let step = block_after(&policy, "pub fn pstate_transition", "lib.rs");
+        let write = index_of(step, "msr.write(io.ctl_msr, target)", "pstate_transition");
+        let verify = index_of(step, "msr.read(io.status_msr)", "pstate_transition");
         assert!(write < verify, "the readback follows the write");
         assert!(
-            transition.contains("READBACK_SPINS") && transition.contains("spin_loop"),
-            "the readback is bounded (a P-state change is not instantaneous)"
+            step.contains("io.poll_cap") && step.contains("io.budget_ticks"),
+            "the readback checks both bounds"
         );
-        // The timeout path (after the bounded loop) must latch off: there is
-        // no "wrote it, probably fine" exit.
-        let latch = transition
-            .rfind("fail_safe(")
-            .expect("transition has a fail-safe latch");
         assert!(
-            verify < latch,
-            "the last latch follows the bounded readback (no unverified success path)"
+            step.contains("spin_loop"),
+            "the readback loop yields between polls (a P-state change is not instantaneous)"
+        );
+        assert!(
+            step.contains("fid_is_sane(perf_ctl_fid(boot_ctl))")
+                && step.contains("msr.write(ctl_msr, boot_ctl)"),
+            "the seam restores the boot P-state, and never a non-sane boot FID"
+        );
+
+        // Every failure arm latches off: there is no "wrote it, probably
+        // fine" exit, only the verified readback returns true.
+        assert!(
+            transition.contains("mmpolicy::PstateTransition::Applied => true"),
+            "only a verified readback is a success"
+        );
+        assert_eq!(
+            transition.matches("fail_safe(").count(),
+            3,
+            "each failure arm (write fault, readback #GP, timeout) latches off"
         );
         let text = raw("kernel/src/pstate.rs");
         assert!(
-            text.contains("the CPU never reported it back"),
-            "the timeout is reported by name"
+            text.contains(
+                "pstate: readback timeout: PERF_STATUS={status:#x} PERF_CTL={ctl:#x} requested fid={fid} vid={vid:#x}"
+            ),
+            "a readback timeout dumps the raw PERF_STATUS/PERF_CTL evidence and the requested (FID, VID) pair"
+        );
+        assert!(
+            text.contains("PERF_CTL=#GP"),
+            "an evidence read that itself faulted is reported, not smoothed over"
         );
 
         let latch = block_after(&pstate, "fn fail_safe(", "pstate.rs");
-        assert!(
-            latch.contains("write_msr(IA32_PERF_CTL, boot)"),
-            "the latch restores the firmware's boot P-state"
-        );
         assert!(
             latch.contains("ENABLED.store(false"),
             "the latch disables the governor for the rest of the boot"

@@ -65,11 +65,15 @@
 //! # Fail-safe transitions (the fan protocol)
 //!
 //! Every transition follows `thermal::set_fan_target_rpm`'s ratified shape:
-//! clamp to a known range, write, **read the state back** (bounded, because a
-//! P-state change is not instantaneous), and on a fault, a timeout or a
-//! different ratio, latch the governor off after restoring the firmware's
-//! boot value ([`fail_safe`]). The CPU is never left in a state we did not
-//! verify.
+//! clamp to a known range, write, **read the state back** (bounded twice: a
+//! ~2-tick wall-clock budget when the PIT counter can advance, and a poll
+//! cap of ~10-30 ms of guarded reads where it cannot — an IRQ handler), and
+//! on a fault, a timeout or a different ratio, latch the governor off after
+//! restoring the firmware's boot value ([`mmpolicy::pstate_transition`]
+//! performs the restore; [`fail_safe`] latches and reports). The CPU is
+//! never left in a state we did not verify, and a timeout dumps the raw
+//! `IA32_PERF_STATUS`/`IA32_PERF_CTL` evidence so the next hardware cycle
+//! shows *what the CPU reported* (issue #26).
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 
@@ -88,10 +92,23 @@ const EIST_ENABLE: u64 = 1 << 16;
 /// multiplier is a CPU-model property (SDM Vol.3B, 14.1), not a platform one.
 const LOW_FID: u8 = 6;
 
-/// Bounded readback window for one transition (the fan protocol's bounded
-/// wait): the CPU applies a P-state request in microseconds, so a bounded
-/// spin of a few thousand relax instructions is generous without being a hang.
-const READBACK_SPINS: u32 = 2_000;
+/// Bounded readback budget for one transition, in PIT ticks (the fan
+/// protocol's bounded wait, now wall-clock). At the kernel's 100 Hz tick the
+/// deadline lands 10-20 ms out depending on phase. A Merom FID/VID transition
+/// through the voltage regulator takes ~1 ms, and the issue #26 netlog
+/// evidence priced the old 2_000-spin window at only ~100-300 µs — so
+/// 10-20 ms is >10x the observed worst case. When IRQ0 cannot advance the
+/// counter at the call site (the raise/lower writes run inside the IRQ0
+/// handler with IF masked), the tick deadline never passes and
+/// [`READBACK_POLLS`] ends the loop instead.
+const READBACK_TICKS: u64 = 2;
+
+/// Iteration cap for the same readback loop, for call sites where the tick
+/// counter is frozen. One iteration is one guarded rdmsr plus the bound
+/// checks; the issue #26 evidence prices that at ~50-150 ns on Merom
+/// (2_000 spins ≈ 100-300 µs), so 200_000 iterations span ~10-30 ms — the
+/// same order as the tick budget, never a hang.
+const READBACK_POLLS: u32 = 200_000;
 
 /// EIST is on for this CPU and its MSRs answered the boot probe.
 static EIST_ON: AtomicBool = AtomicBool::new(false);
@@ -173,18 +190,18 @@ fn disable(reason: &str) {
 }
 
 /// Fail-safe latch (the fan protocol's `latch_off`): a transition the CPU did
-/// not honour is undone by writing the firmware's boot value back, then the
-/// governor is latched off for the rest of the boot. Never leaves a
-/// half-applied or unknown P-state.
+/// not honour leaves the governor latched off for the rest of the boot, and
+/// the restore outcome is printed. Never leaves a half-applied or unknown
+/// P-state.
 ///
-/// The restore write itself is best-effort and deliberately not re-verified:
+/// The restore write itself already happened in the transition step
+/// ([`mmpolicy::pstate_transition`] writes the firmware's boot value back on
+/// every failure path); it is best-effort and deliberately not re-verified:
 /// verifying the value we are retreating to would be circular, and the boot
 /// value is the firmware's own state.
-fn fail_safe(reason: &str) {
+fn fail_safe(reason: &str, restored: bool) {
     ENABLED.store(false, Ordering::Relaxed);
     let boot = BOOT_PERF_CTL.load(Ordering::Relaxed);
-    let restorable = mmpolicy::fid_is_sane(mmpolicy::perf_ctl_fid(boot));
-    let restored = restorable && write_msr(IA32_PERF_CTL, boot);
     if !FAULT_LOGGED.swap(true, Ordering::Relaxed) {
         if restored {
             serial_println!(
@@ -198,34 +215,62 @@ fn fail_safe(reason: &str) {
     }
 }
 
-/// Write a target `IA32_PERF_CTL` and require `IA32_PERF_STATUS` to report the
-/// same ratio back, polling a bounded number of times. A fault, a timeout or
-/// a different ratio is the fail-safe latch. This is the fan protocol's
-/// clamp -> write -> readback -> latch sequence applied to the MSR.
+/// Write a target `IA32_PERF_CTL` and require `IA32_PERF_STATUS` to report
+/// the same ratio back within the bounded readback budget (wall-clock when
+/// the PIT counter can advance, poll-capped where it cannot). A fault, a
+/// timeout or a different ratio is the fail-safe latch. This is the fan
+/// protocol's clamp -> write -> readback -> latch sequence applied to the
+/// MSR; the decision logic is the host-tested [`mmpolicy::pstate_transition`]
+/// over the guarded [`KernelMsr`] accessors, and the boot value travels with
+/// the call so the seam can restore it.
 fn transition(target: u64, reason: &str) -> bool {
-    let requested = mmpolicy::perf_ctl_fid(target);
-    if !write_msr(IA32_PERF_CTL, target) {
-        fail_safe(reason);
-        return false;
-    }
-    let mut spins = 0u32;
-    while spins < READBACK_SPINS {
-        match read_msr(IA32_PERF_STATUS) {
-            Some(status) if mmpolicy::perf_status_fid(status) == requested => return true,
-            Some(_) => {}
-            None => {
-                fail_safe("IA32_PERF_STATUS unavailable for the readback (#GP)");
-                return false;
-            }
-        }
-        spins += 1;
-        core::hint::spin_loop();
-    }
-    serial_println!(
-        "pstate: wrote ratio {requested} but the CPU never reported it back ({READBACK_SPINS} bounded reads)"
+    let boot = BOOT_PERF_CTL.load(Ordering::Relaxed);
+    let outcome = mmpolicy::pstate_transition(
+        &mut KernelMsr,
+        target,
+        boot,
+        mmpolicy::PstateTransitionIo {
+            ctl_msr: IA32_PERF_CTL,
+            status_msr: IA32_PERF_STATUS,
+            budget_ticks: READBACK_TICKS,
+            poll_cap: READBACK_POLLS,
+        },
+        &mut || crate::pit::ticks(),
     );
-    fail_safe(reason);
-    false
+    match outcome {
+        mmpolicy::PstateTransition::Applied => true,
+        mmpolicy::PstateTransition::WriteFaulted { restored } => {
+            fail_safe(reason, restored);
+            false
+        }
+        mmpolicy::PstateTransition::ReadbackFaulted { restored } => {
+            fail_safe(
+                "IA32_PERF_STATUS unavailable for the readback (#GP)",
+                restored,
+            );
+            false
+        }
+        mmpolicy::PstateTransition::Timeout {
+            status,
+            ctl,
+            fid,
+            vid,
+            restored,
+        } => {
+            // The raw evidence, before the restore line: what the CPU
+            // reported, whether the write landed, and what was requested.
+            match ctl {
+                Some(ctl) => serial_println!(
+                    "pstate: readback timeout: PERF_STATUS={status:#x} PERF_CTL={ctl:#x} requested fid={fid} vid={vid:#x}"
+                ),
+                None => serial_println!(
+                    "pstate: readback timeout: PERF_STATUS={status:#x} PERF_CTL=#GP requested fid={fid} vid={vid:#x}"
+                ),
+            }
+            fail_safe(reason, restored);
+            false
+        }
+    }
 }
 
 /// Read an MSR inside the guarded window (shared with the thermal slice).
@@ -254,6 +299,22 @@ pub(crate) fn write_msr(msr: u32, value: u64) -> bool {
     let faulted = FAULTED.swap(outer_faulted, Ordering::Relaxed);
     PROBING.store(outer_probing, Ordering::Relaxed);
     !faulted
+}
+
+/// The guarded-window accessors as the [`mmpolicy::PstateMsr`] seam: the
+/// transition's decision logic is the host-tested
+/// [`mmpolicy::pstate_transition`]; this is its only production wiring, and
+/// it is exactly the accessors the transition used to call directly.
+struct KernelMsr;
+
+impl mmpolicy::PstateMsr for KernelMsr {
+    fn read(&mut self, msr: u32) -> Option<u64> {
+        read_msr(msr)
+    }
+
+    fn write(&mut self, msr: u32, value: u64) -> bool {
+        write_msr(msr, value)
+    }
 }
 
 /// Resume a #GP raised inside a guarded MSR access. Called by
@@ -369,6 +430,10 @@ pub(crate) fn init() {
         );
         return;
     }
+    // TODO(#26): _PSS-derived (FID, VID) pairs. The low state keeps the boot
+    // VID verbatim — a frequency-only clamp — because without ACPI tables the
+    // platform's own low (FID, VID) pair is unknown, and the real-hardware
+    // readback timeout may be exactly the invented pair being refused.
     let low = mmpolicy::perf_ctl_low(perf_ctl, LOW_FID);
     LOW_PERF_CTL.store(low, Ordering::Relaxed);
     // Set the low P-state persistently: the park path no longer touches the
