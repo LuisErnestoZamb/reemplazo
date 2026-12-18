@@ -62,14 +62,18 @@
 //! governor is trusted with anything: three raw register lines
 //! (`IA32_PLATFORM_INFO` full u64, `IA32_MISC_ENABLE` with its EIST/TM1 bits
 //! named, boot `IA32_PERF_STATUS`), a **control write** of the boot state
-//! itself (validates the readback machinery — it distinguishes "poll logic
-//! broken" from "hardware refuses fid 6"), and a **VID sweep** that asks
-//! fid 6 through the boot VID plus ±2 steps ([`mmpolicy::pstate_vid_sweep`],
-//! one bounded transition each, boot restored after every failure). A
-//! candidate the CPU accepts (readback-verified, the same bar the boot-VID
-//! pair always had to clear) becomes the governor's verified low pair; if
-//! every candidate is refused the boot P-state is restored and the governor
-//! is latched off, exactly as before this pass.
+//! itself (a diagnostic with honest limits: STATUS already reports the boot
+//! pair, so a latched control write proves only that the latch detection saw
+//! that pair — the write path is not distinguished; only a genuine #GP
+//! cancels the sweep), and a **VID sweep** that asks fid 6 through the boot
+//! VID plus ±2 steps ([`mmpolicy::pstate_vid_sweep`], one bounded transition
+//! each, boot restored after every failure). A candidate the CPU accepts is
+//! then **re-applied** through one bounded transition and adopted only if it
+//! latches again with the full FID+VID readback (the sweep's final restore
+//! has already put the boot state back, so adoption without a reapply would
+//! leave the governor's model contradicting the silicon); if every candidate
+//! is refused, the boot restore cannot be verified, or the reapply fails,
+//! the governor is latched off — exactly as before this pass.
 
 //! # Fail-soft MSR access
 //!
@@ -218,22 +222,28 @@ fn disable(reason: &str) {
 /// the restore outcome is printed. Never leaves a half-applied or unknown
 /// P-state.
 ///
-/// The restore write itself already happened in the transition step
+/// The restore already happened in the transition step
 /// ([`mmpolicy::pstate_transition`] writes the firmware's boot value back on
-/// every failure path); it is best-effort and deliberately not re-verified:
-/// verifying the value we are retreating to would be circular, and the boot
-/// value is the firmware's own state.
+/// every failure path) and it is **verified** there, not assumed:
+/// `IA32_PERF_CTL` must echo the written pair and `IA32_PERF_STATUS` must
+/// report the complete FID+VID pair back ([`mmpolicy::pstate_restore`] —
+/// reading back the retreat target is exactly how a fail-safe restore is
+/// proven; it clears the same bar every forward transition clears).
+/// `restored == false` therefore means the retreat could not be PROVEN — a
+/// write #GP, a #GP on the verification reads, a register that silently
+/// dropped the write, or an insane boot FID that was never written — and the
+/// P-state is an unknown state, never "restored".
 fn fail_safe(reason: &str, restored: bool) {
     ENABLED.store(false, Ordering::Relaxed);
     let boot = BOOT_PERF_CTL.load(Ordering::Relaxed);
     if !FAULT_LOGGED.swap(true, Ordering::Relaxed) {
         if restored {
             serial_println!(
-                "pstate: {reason} - boot P-state restored (IA32_PERF_CTL={boot:#x}), governor off"
+                "pstate: {reason} - boot P-state restored and verified (IA32_PERF_CTL={boot:#x}), governor off"
             );
         } else {
             serial_println!(
-                "pstate: {reason} - boot P-state restore FAILED, governor off (P-state unknown)"
+                "pstate: {reason} - boot P-state restore FAILED or could not be verified, governor off (P-state unknown)"
             );
         }
     }
@@ -410,13 +420,24 @@ pub(crate) fn init() {
         }
         // The gate must actually close over bit 16: a firmware that refuses
         // the write leaves EIST disabled while every later line would claim
-        // it on. Say so out loud — with EIST left disabled, the P-state
-        // transitions below are expected to be ignored (issue #26).
+        // it on. Fail closed — latch EIST (and the governor) off and stop.
+        // With EIST left disabled, the transitions below would be ignored,
+        // so nothing past this point may run (issue #26).
         match read_msr(IA32_MISC_ENABLE) {
-            Some(now) if now & EIST_ENABLE != 0 => {}
-            Some(now) => serial_println!(
-                "pstate: IA32_MISC_ENABLE readback {now:#x} lost bit 16 - the CPU kept EIST disabled; transitions are expected to be ignored"
-            ),
+            Some(now) if mmpolicy::eist_gate_closed(now) => {}
+            Some(now) => {
+                // The readback lost bit 16: the CPU kept EIST disabled. The
+                // raw readback rides the log line for the next hardware
+                // cycle, then the latch and the stop.
+                serial_println!(
+                    "pstate: IA32_MISC_ENABLE={now:#x} after the enable write - bit 16 lost"
+                );
+                EIST_ON.store(false, Ordering::Relaxed);
+                disable(
+                    "the post-enable IA32_MISC_ENABLE readback lost bit 16 - the CPU kept EIST disabled",
+                );
+                return;
+            }
             None => {
                 disable("the post-enable IA32_MISC_ENABLE readback faulted (#GP)");
                 return;
@@ -505,19 +526,50 @@ pub(crate) fn init() {
     let low = mmpolicy::perf_ctl_low(perf_ctl, LOW_FID);
     LOW_PERF_CTL.store(low, Ordering::Relaxed);
 
-    // --- The control write (machinery validation, 2026-12-17) ---------------
-    // Write the CURRENT boot state back and require it to latch through the
-    // same bounded readback every transition uses: PERF_STATUS already
-    // reports this ratio, so the first poll must succeed. If even this
-    // cannot latch, the readback machinery itself is broken and the sweep
-    // below would only measure that breakage — fail loudly, stop.
-    if !transition(perf_ctl, "the control write") {
-        serial_println!(
-            "pstate: the control write to the boot P-state did NOT latch - the readback machinery is broken, vid sweep cancelled"
-        );
-        return;
+    // --- The control write (diagnostic only, 2026-12-17) --------------------
+    // HONESTY CONSTRAINT (cross-review): this write validates almost nothing.
+    // Its target IS the current boot state, and PERF_STATUS already reports
+    // that (FID, VID) pair — so the latch detection would see the pair even
+    // if the CPU silently ignored the write. A latched control write proves
+    // only "the latch detection saw the boot pair"; the write path is NOT
+    // distinguished, and the outcome must never be read as authorization for
+    // the sweep (every sweep attempt is bounded and restores the boot value
+    // on its own failure path, so the sweep needs no such license). The one
+    // hard fact this write can produce is a genuine #GP: only that cancels
+    // the sweep. A timeout is logged as the undetermined evidence it is, and
+    // the sweep still runs.
+    let control = mmpolicy::pstate_transition(
+        &mut KernelMsr,
+        perf_ctl,
+        perf_ctl,
+        mmpolicy::PstateTransitionIo {
+            ctl_msr: IA32_PERF_CTL,
+            status_msr: IA32_PERF_STATUS,
+            budget_ticks: READBACK_TICKS,
+            poll_cap: READBACK_POLLS,
+        },
+        &mut || crate::pit::ticks(),
+    );
+    match control {
+        mmpolicy::PstateTransition::Applied => serial_println!(
+            "pstate: control write: latch detection saw the boot pair (STATUS already reports it; the write path is not distinguished - this is not sweep authorization)"
+        ),
+        mmpolicy::PstateTransition::WriteFaulted { .. }
+        | mmpolicy::PstateTransition::ReadbackFaulted { .. } => {
+            serial_println!(
+                "pstate: control write faulted (#GP) - the MSR machinery is broken, vid sweep cancelled"
+            );
+            return;
+        }
+        mmpolicy::PstateTransition::Timeout { status, ctl, .. } => match ctl {
+            Some(ctl) => serial_println!(
+                "pstate: control write: the boot pair did not report back (PERF_STATUS={status:#x} PERF_CTL={ctl:#x}) - cause undetermined; the sweep below still runs its own bounded attempts"
+            ),
+            None => serial_println!(
+                "pstate: control write: the boot pair did not report back (PERF_STATUS={status:#x} PERF_CTL=#GP) - cause undetermined; the sweep below still runs its own bounded attempts"
+            ),
+        },
     }
-    serial_println!("pstate: control write latched - readback machinery OK");
 
     // --- The diagnostic VID sweep (issue #26) -------------------------------
     // fid 6 at the boot VID 0x25 is the known-failing baseline; ±2 VID steps

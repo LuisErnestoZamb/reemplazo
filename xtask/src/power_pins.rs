@@ -69,24 +69,53 @@ pub(crate) mod tests {
             init.contains("mmpolicy::perf_ctl_low") && init.contains("LOW_FID"),
             "init computes the low P-state from the boot value (conservative clamp)"
         );
-        // The 2026-12-17 diagnostic pass: the control write validates the
-        // readback machinery against the boot state itself before anything
-        // else is attempted, and the fid-6 VID sweep runs through the
-        // host-tested seam, one bounded transition per candidate. (The
-        // projection blanks literal contents, so the reason strings are
-        // pinned on the raw source.)
+        // The 2026-12-17 diagnostic pass: the control write is a diagnostic
+        // with honest limits — its target IS the boot state STATUS already
+        // reports, so a latched control write proves only that the latch
+        // detection saw the boot pair (the write path is not distinguished)
+        // and must never be read as sweep authorization; only a genuine #GP
+        // cancels the sweep, and a timeout continues with the sweep. The
+        // fid-6 VID sweep runs through the host-tested seam, one bounded
+        // transition per candidate. (The projection blanks literal contents,
+        // so the reason strings are pinned on the raw source.)
+        let control = index_of(init, "let control = mmpolicy::pstate_transition(", "init");
+        let sweep = index_of(init, "mmpolicy::pstate_vid_sweep(", "init");
         assert!(
-            init.contains("transition(perf_ctl"),
-            "the control write validates the readback machinery against the boot state"
+            control < sweep,
+            "the control write (diagnostic only, never sweep authorization) precedes the sweep"
         );
         assert!(
             init.contains("mmpolicy::pstate_vid_sweep(") && init.contains("SWEEP_VIDS"),
             "the fid-6 VID sweep runs through the host-tested seam, one bounded transition per candidate"
         );
+        let text = raw("kernel/src/pstate.rs");
         assert!(
-            raw("kernel/src/pstate.rs")
-                .contains("the readback machinery is broken, vid sweep cancelled"),
-            "a control write that cannot latch cancels the sweep loudly, never silently"
+            text.contains("this is not sweep authorization"),
+            "a latched control write is reported for what it proves (the latch detection saw the boot pair), never as machinery validation"
+        );
+        assert!(
+            text.contains("the MSR machinery is broken, vid sweep cancelled"),
+            "only a genuine #GP on the control write cancels the sweep, and it says so loudly"
+        );
+        assert!(
+            text.contains("cause undetermined; the sweep below still runs"),
+            "a control-write timeout is logged as undetermined evidence and the sweep still runs"
+        );
+        // Cancellation lives ONLY in the #GP arms: the Timeout arm must log
+        // and fall through, never return.
+        let timeout_arm = block_after(
+            init,
+            "mmpolicy::PstateTransition::Timeout { status, ctl, .. } => match ctl {",
+            "pstate.rs",
+        );
+        assert!(
+            !timeout_arm.contains("return;"),
+            "a control-write timeout does not cancel the sweep (cancellation is only for a genuine #GP)"
+        );
+        let text = raw("kernel/src/pstate.rs");
+        assert!(
+            !text.contains("readback machinery OK"),
+            "the old 'readback machinery OK' overclaim must never return"
         );
         let probe = index_of(init, "read_msr(IA32_PERF_CTL)", "init");
         let enable = index_of(init, "ENABLED.store(true", "init");
@@ -361,9 +390,30 @@ pub(crate) mod tests {
             "the readback loop yields between polls (a P-state change is not instantaneous)"
         );
         assert!(
-            step.contains("fid_is_sane(perf_ctl_fid(boot_ctl))")
-                && step.contains("msr.write(ctl_msr, boot_ctl)"),
+            step.matches("pstate_restore(msr, &io, boot_ctl)").count() == 3,
+            "every failure arm (write fault, readback #GP, timeout) retreats through the verified restore"
+        );
+        // The verified fail-safe restore lives in its own helper: "restored"
+        // means written back AND read back — the boot pair must echo through
+        // BOTH registers, and an insane boot FID is never written at all
+        // (the old "verifying the retreat would be circular" claim is gone).
+        let restore = block_after(&policy, "fn pstate_restore", "lib.rs");
+        assert!(
+            restore.contains("fid_is_sane(perf_ctl_fid(boot_ctl))")
+                && restore.contains("msr.write(io.ctl_msr, boot_ctl)"),
             "the seam restores the boot P-state, and never a non-sane boot FID"
+        );
+        let restore_write = index_of(restore, "msr.write(io.ctl_msr, boot_ctl)", "pstate_restore");
+        let ctl_echo = index_of(restore, "msr.read(io.ctl_msr)", "pstate_restore");
+        let status_pair = index_of(restore, "msr.read(io.status_msr)", "pstate_restore");
+        assert!(
+            restore_write < ctl_echo && ctl_echo < status_pair,
+            "the restore is verified: CTL echo first, then the STATUS FID+VID pair"
+        );
+        assert!(
+            restore.contains("perf_status_fid(status) == perf_ctl_fid(boot_ctl)")
+                && restore.contains("perf_status_vid(status) == perf_ctl_vid(boot_ctl)"),
+            "the restore readback compares the COMPLETE FID+VID pair, not the FID alone"
         );
 
         // Every failure arm latches off: there is no "wrote it, probably
@@ -406,5 +456,36 @@ pub(crate) mod tests {
                 "{owner} goes through the verified transition, not a bare write"
             );
         }
+    }
+
+    /// The post-enable EIST gate is fail-closed on the kernel side: a
+    /// `IA32_MISC_ENABLE` readback that lost bit 16 latches EIST off, logs,
+    /// and RETURNS — execution never continues past a gate that did not
+    /// close (the host-testable gate predicate itself is pinned in
+    /// `mmpolicy`; the kernel branch is what the lanes can never execute).
+    #[test]
+    fn the_lost_eist_bit_latches_off_and_stops() {
+        let pstate = code("kernel/src/pstate.rs");
+        let enable = block_after(&pstate, "if misc & EIST_ENABLE == 0 {", "pstate.rs");
+        assert!(
+            enable.contains("mmpolicy::eist_gate_closed(now)"),
+            "the post-enable readback is checked through the host-tested gate predicate"
+        );
+        assert!(
+            enable.contains("EIST_ON.store(false")
+                && enable.contains("disable(")
+                && enable.contains("return;"),
+            "a readback that lost bit 16 latches EIST off, logs, and returns — never log-and-continue"
+        );
+        // The gate is evaluated before EIST is ever declared on.
+        let gate = index_of(&pstate, "mmpolicy::eist_gate_closed(now)", "pstate.rs");
+        let on = index_of(&pstate, "EIST_ON.store(true", "pstate.rs");
+        assert!(gate < on, "the EIST gate precedes any EIST-on claim");
+        assert!(
+            raw("kernel/src/pstate.rs").contains(
+                "the post-enable IA32_MISC_ENABLE readback lost bit 16 - the CPU kept EIST disabled",
+            ),
+            "the lost-bit failure is named exactly, never smoothed over"
+        );
     }
 }
