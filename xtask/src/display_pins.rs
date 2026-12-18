@@ -536,8 +536,7 @@ pub(crate) mod tests {
         );
 
         // Both waits poll the real status registers through the bounded
-        // helpers, own a bounded inter-poll delay, and never dereference
-        // MMIO themselves.
+        // helpers and never dereference MMIO themselves.
         for (body, name) in [(&vblank, "wait_vblank"), (&pipe_off, "wait_pipe_off")] {
             assert!(
                 body.contains("self.read32(") && body.contains("self.window("),
@@ -547,11 +546,40 @@ pub(crate) mod tests {
                 !body.contains("read_volatile") && !body.contains("write_volatile"),
                 "{name} must not dereference MMIO outside the bounded path"
             );
-            assert!(
-                body.contains("Self::inter_poll_delay()"),
-                "{name} must own a bounded inter-poll delay (the crate exposes no sleep)"
-            );
         }
+
+        // Each wait owns ITS OWN bounded delay, and the delay must be the
+        // one its predicate can honestly afford: the vblank wait's event
+        // latch tolerates the possibly-zero wait_ms(1) tick, but the
+        // pipe-off settle loop compares STATE (round-3 HIGH: two samples
+        // one possibly-zero tick apart can land in the same scanline), so
+        // it must call the dedicated minimum-guaranteeing helper and never
+        // the shared inter_poll_delay.
+        assert!(
+            vblank.contains("Self::inter_poll_delay()"),
+            "wait_vblank must own a bounded inter-poll delay (the crate exposes no sleep)"
+        );
+        assert!(
+            pipe_off.contains("Self::pipe_off_settle_delay()"),
+            "wait_pipe_off must settle on the dedicated minimum-guaranteeing delay, not a bare wait_ms(1) tick"
+        );
+        assert!(
+            !pipe_off.contains("Self::inter_poll_delay()"),
+            "wait_pipe_off must never settle on inter_poll_delay: wait_ms(1) quantizes to (0, 10] ms, so two samples can land in the same still-scanning scanline"
+        );
+        let settle_delay = block_after(
+            &source,
+            "fn pipe_off_settle_delay() {",
+            "display.rs: Bar0Mmio::pipe_off_settle_delay",
+        );
+        assert!(
+            settle_delay.contains("crate::power::wait_ms(11);"),
+            "the settle delay must be wait_ms(11) — the first wait_ms argument that guarantees a full 10 ms PIT interval (now_ms advances in +10 ms tick steps, so wait_ms(1) and wait_ms(2) both quantize to (0, 10] ms)"
+        );
+        assert!(
+            !settle_delay.contains("wait_ms(1)") && !settle_delay.contains("wait_ms(2)"),
+            "the settle delay must not regress to a single-tick wait_ms(1)/wait_ms(2): neither has a nonzero guaranteed minimum on this clock"
+        );
 
         // vblank: the sticky W1C clear (read value OR the vblank bit, the
         // upstream idiom) comes BEFORE the poll, the only Ok sits behind the
@@ -585,8 +613,8 @@ pub(crate) mod tests {
             "wait_vblank must name its stage on the timeout paths"
         );
 
-        // pipe-off: PIPEDSL settle — two samples one delay apart reading the
-        // same line — and its own stage on the timeout paths.
+        // pipe-off: PIPEDSL settle — two samples one SETTLE DELAY apart
+        // reading the same line — and its own stage on the timeout paths.
         assert!(
             pipe_off.contains("pipedsl_line(") && pipe_off.contains("REG_PIPEBDSL"),
             "wait_pipe_off must poll the PIPEDSL scanline through the crate's decoder"
@@ -607,8 +635,9 @@ pub(crate) mod tests {
         );
 
         // The caps are the documented conversion of upstream's 50 ms / 100 ms
-        // bounds (one `wait_ms(1)` poll interval), and each wait's loop
-        // actually runs its own cap.
+        // bounds into poll counts (a vblank poll costs one wait_ms(1) tick,
+        // a pipe-off poll one wait_ms(11) settle delay), and each wait's
+        // loop actually runs its own cap.
         assert!(
             source.contains("const VBLANK_POLL_CAP: u32 = 50;")
                 && source.contains("const PIPE_OFF_POLL_CAP: u32 = 100;"),
@@ -618,6 +647,50 @@ pub(crate) mod tests {
             vblank.contains("for _ in 0..VBLANK_POLL_CAP {")
                 && pipe_off.contains("for _ in 0..PIPE_OFF_POLL_CAP {"),
             "each wait's bounded loop must run its own documented cap"
+        );
+    }
+
+    /// The settle floor, mirrored as executable arithmetic (the kernel is
+    /// never host-tested, D-11): the pipe-off delay must be a `wait_ms`
+    /// argument whose PIT-quantized delay has a nonzero guaranteed minimum,
+    /// and that minimum must exceed one scanline of the documented DMT
+    /// 1024x768@60 mode — 1344 pixels per line at a 65_000 kHz dot clock,
+    /// i.e. 1344/65_000_000 s ≈ 20.68 µs per line (the superseded comment's
+    /// ~92 µs claim was wrong by ~4.5×).
+    #[test]
+    fn the_pipe_off_settle_floor_exceeds_one_scanline() {
+        // `clock::now_ms` = pit::ticks() * 1000 / HZ (HZ = 100): it advances
+        // exactly +10 ms per IRQ0, so wait_ms(n) returns at the first tick
+        // boundary at or past now_ms() + n — ceil(n/10) tick periods, with
+        // infimum 10 * (ceil(n/10) - 1) ms.
+        let ticks = |ms: u64| ms.div_ceil(10);
+        let floor_ms = |ms: u64| 10 * (ticks(ms) - 1);
+        assert_eq!(
+            (ticks(1), floor_ms(1)),
+            (1, 0),
+            "wait_ms(1) can exit at the very next tick: infimum 0 ms"
+        );
+        assert_eq!(
+            (ticks(2), floor_ms(2)),
+            (1, 0),
+            "wait_ms(2) quantizes like wait_ms(1) on this +10 ms-step clock — it is not a fix"
+        );
+        assert_eq!(
+            (ticks(11), floor_ms(11)),
+            (2, 10),
+            "wait_ms(11) needs two tick boundaries out: guaranteed minimum > one full 10 ms interval"
+        );
+
+        // One scanline of the documented mode, and the floor in lines.
+        let line_us = 1344.0 / 65_000.0 * 1000.0;
+        assert!(
+            (20.0..21.0).contains(&line_us),
+            "DMT 1024x768@60 scans one line in {line_us:.2} µs (1344 px @ 65 MHz) — the old ~92 µs claim was wrong"
+        );
+        let lines_in_floor = 10_000.0 / line_us;
+        assert!(
+            lines_in_floor > 100.0,
+            "the 10 ms settle floor spans ~{lines_in_floor:.0} scanlines — two samples that far apart cannot land in the same still-scanning line"
         );
     }
 }

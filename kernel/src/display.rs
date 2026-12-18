@@ -533,19 +533,58 @@ impl Bar0Mmio {
         Some(addr)
     }
 
-    /// One inter-poll delay for the bounded quiescence waits below:
-    /// [`crate::power::wait_ms`]`(1)` — the kernel's canonical millisecond
-    /// wait.
+    /// One inter-poll delay for [`Bar0Mmio::wait_vblank`]'s bounded poll
+    /// loop: [`crate::power::wait_ms`]`(1)` — the kernel's canonical
+    /// millisecond wait.
     ///
     /// The waits run on the boot path after `arm_interrupts` (main.rs arms
     /// the IDT/PIC/PIT before `modeset_to_boot_framebuffer`), so the tick
-    /// counter advances and `wait_ms` hlt-sleeps one PIT tick per call —
-    /// bounded by construction. One tick (0–10 ms at the 100 Hz PIT) also
-    /// keeps two consecutive PIPEDSL samples further apart than one
-    /// scanline period (~92 µs at the DMT 1024x768@60 timing), so "two
-    /// equal samples" cannot fire on a pipe that is still scanning out.
+    /// counter advances and `wait_ms` hlt-sleeps until the next PIT tick —
+    /// bounded by construction. On the 100 Hz PIT the call quantizes to
+    /// (0, 10] ms: `clock::now_ms` advances in whole +10 ms tick steps, so
+    /// a deadline one "millisecond" out is crossed by the very next tick,
+    /// and a call landing immediately before IRQ0 delays almost nothing.
+    /// That is safe for the vblank wait's predicate — a latched EVENT the
+    /// W1C clear provably resets, so a too-short delay can only re-poll,
+    /// never fake an `Ok` (see `wait_vblank`) — and unsafe for
+    /// `wait_pipe_off`'s state comparison, which is why the settle loop
+    /// uses [`Bar0Mmio::pipe_off_settle_delay`] instead.
     fn inter_poll_delay() {
         crate::power::wait_ms(1);
+    }
+
+    /// The pipe-off settle delay: [`crate::power::wait_ms`]`(11)`, chosen
+    /// so two PIPEDSL samples cannot land in the same active scanline.
+    ///
+    /// Why not `wait_ms(1)` (the defect the round-3 review caught): the
+    /// kernel's millisecond clock is tick-quantized (`pit::ticks() * 10`),
+    /// so a `wait_ms(1)` deadline one millisecond out is crossed by the
+    /// very next +10 ms tick step — the actual delay is (0, 10] ms and its
+    /// infimum is 0 when the call lands immediately before IRQ0. Two MMIO
+    /// reads less than one scanline apart can then read the same
+    /// (still-advancing) line and fake a settle on the first iteration.
+    ///
+    /// Why not `wait_ms(2)` either: on this clock it quantizes exactly
+    /// like `wait_ms(1)` — a deadline two milliseconds out is still
+    /// crossed by the next +10 ms tick step (delay (0, 10] ms). The first
+    /// `wait_ms` argument that guarantees a full tick period of
+    /// separation is 11: its deadline is only satisfied two tick
+    /// boundaries out, so the delay is (10, 20] ms — more than one
+    /// complete 10 ms PIT interval from any call phase (see
+    /// `power::wait_ms`'s quantization contract).
+    ///
+    /// Why that closes the same-scanline race: DMT 1024x768@60 — the
+    /// documented mode (htotal 1344 at a 65 MHz dot clock) — scans one
+    /// line in 1344 / 65_000_000 s ≈ 20.68 µs, so a 10 ms floor spans
+    /// ≈ 483 lines: two samples ≥ 10 ms apart cannot both land in the same
+    /// still-scanning line. The honest residual of the crate-mandated
+    /// two-sample settle heuristic (upstream's pre-Gen4 line-settle check
+    /// has the same shape): a still-scanning pipe can alias two samples a
+    /// whole frame apart (~16.67 ms at vtotal 806), which can land inside
+    /// the (10, 20] ms band — mode-dependent, and not the same-line race
+    /// this floor closes.
+    fn pipe_off_settle_delay() {
+        crate::power::wait_ms(11);
     }
 }
 
@@ -556,13 +595,16 @@ impl Bar0Mmio {
 /// cap's unit and the inter-poll delay to the implementor — its own tests
 /// model a cap expiry as an immediate error, so only "bounded, real status
 /// register, `Err` on exhaustion" is normative — and pins the upstream
-/// bounds at 50 ms (vblank) / 100 ms (pipe-off). This backend spends one
-/// poll interval in [`Bar0Mmio::inter_poll_delay`] (`wait_ms(1)`) and
-/// converts each upstream millisecond bound 1:1 into a poll count. The PIT
-/// tick is 100 Hz, so a `wait_ms(1)` call quantizes to a single tick
-/// (0–10 ms): each poll costs one tick and the caps bound the waits at
-/// ≤ 50 / ≤ 100 ticks (≤ ~500 ms / ~1000 ms worst case) — strictly bounded,
-/// and several vblank periods wide either way.
+/// bounds at 50 ms (vblank) / 100 ms (pipe-off). This backend converts each
+/// upstream millisecond bound into poll counts and charges every poll to a
+/// real `crate::power::wait_ms` call: the vblank wait spends
+/// [`Bar0Mmio::inter_poll_delay`] (`wait_ms(1)`, (0, 10] ms on the 100 Hz
+/// PIT) per poll, the pipe-off wait spends
+/// [`Bar0Mmio::pipe_off_settle_delay`] (`wait_ms(11)`, (10, 20] ms — the
+/// guaranteed-minimum settle floor). The caps bound the vblank wait at
+/// ≤ 50 × 10 ms ≈ 500 ms and the pipe-off wait at ≤ 100 × 20 ms ≈ 2 s
+/// (> 1 s when the pipe never settles) — strictly bounded, and many
+/// vblank periods wide either way.
 const VBLANK_POLL_CAP: u32 = 50;
 /// See [`VBLANK_POLL_CAP`]: 100 polls model upstream's 100 ms pipe-off
 /// bound the same way.
@@ -613,6 +655,18 @@ impl Mmio for Bar0Mmio {
     /// write cannot satisfy this wait — then poll the bit until a real
     /// vblank sets it again.
     ///
+    /// Why this wait keeps [`Bar0Mmio::inter_poll_delay`] (`wait_ms(1)`,
+    /// (0, 10] ms on the 100 Hz PIT, infimum ~0) while `wait_pipe_off`
+    /// needs a guaranteed floor: the predicate here is a latched EVENT, not
+    /// a state comparison. After the W1C clear the sticky bit reads 0, and
+    /// the only thing that sets it again is a real vblank start — a bit set
+    /// from BEFORE the clear cannot satisfy the poll (the clear wiped it),
+    /// and a vblank racing between the status read and the clear write is
+    /// merely swallowed (one frame's delay, never a false `Ok`). A ~0 first
+    /// poll therefore just re-polls; the [`VBLANK_POLL_CAP`] polls span
+    /// ≈ 500 ms, dozens of frame periods, so a running pipe's next vblank
+    /// (≈ 16.67 ms away at the documented mode) is always caught.
+    ///
     /// Fail-closed: a PIPEBSTAT outside the BAR0 window (no read could ever
     /// see the bit) and a refused clear (the sticky bit would stay set, so
     /// the poll could be satisfied by the stale bit) both return the
@@ -658,7 +712,11 @@ impl Mmio for Bar0Mmio {
     /// Per the trait contract (upstream `intel_wait_for_pipe_off` on this
     /// pre-Gen4 part): a disabled pipe produces no more vblanks, so the
     /// wait polls PIPEDSL and treats a SETTLED scanline — two samples one
-    /// inter-poll delay apart reading the same line — as the pipe stopped.
+    /// [`Bar0Mmio::pipe_off_settle_delay`] apart (`wait_ms(11)`, a
+    /// guaranteed > one full 10 ms PIT interval) reading the same line — as
+    /// the pipe stopped. [`Bar0Mmio::inter_poll_delay`]'s possibly-zero
+    /// tick would let two samples land in the same still-scanning line and
+    /// fake the settle, so the settle loop must never use it.
     ///
     /// Fail-closed: a PIPEDSL outside the BAR0 window refuses immediately —
     /// a refused read returns the neutral 0, so two refusals would
@@ -680,7 +738,7 @@ impl Mmio for Bar0Mmio {
         }
         let mut last = pipedsl_line(self.read32(REG_PIPEBDSL));
         for _ in 0..PIPE_OFF_POLL_CAP {
-            Self::inter_poll_delay();
+            Self::pipe_off_settle_delay();
             let line = pipedsl_line(self.read32(REG_PIPEBDSL));
             if line == last {
                 return Ok(());

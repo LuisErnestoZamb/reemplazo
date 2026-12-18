@@ -14,6 +14,20 @@ use crate::port;
 /// Wait for `ms` milliseconds on the PIT clock (`clock::now_ms` is
 /// monotonic once [`crate::arm_interrupts`] has run), sleeping with
 /// [`idle`] instead of burning a core.
+///
+/// Quantization contract (matters below one tick): `clock::now_ms` is
+/// derived from the 100 Hz tick counter (`pit::ticks() * 1000 / HZ`), so it
+/// advances exactly +10 ms per IRQ0 and `wait_ms(n)` returns at the first
+/// tick boundary at or past `now_ms() + n`. The actual delay spans
+/// `ceil(n / 10)` tick periods: `(10·(ceil(n/10) − 1), 10·ceil(n/10)]` ms.
+/// `wait_ms(1..=10)` therefore has infimum 0 — a call landing immediately
+/// before IRQ0 sleeps almost nothing — while from `wait_ms(11)` up the
+/// delay is bounded below by whole ticks (`wait_ms(11)` guarantees more
+/// than one complete 10 ms interval from any call phase). Callers that
+/// need a guaranteed minimum separation (e.g. `display.rs`'s PIPEDSL
+/// settle loop) must use `wait_ms(11)`, never `wait_ms(1)` or
+/// `wait_ms(2)` — both quantize to a single, possibly-zero tick on this
+/// clock.
 pub fn wait_ms(ms: u64) {
     let deadline = crate::clock::now_ms().saturating_add(ms);
     while crate::clock::now_ms() < deadline {
