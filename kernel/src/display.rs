@@ -1,4 +1,5 @@
-//! Display bring-up diagnostics and the framebuffer cacheability fix.
+//! Display bring-up diagnostics, the pipe-B modeset, and the framebuffer
+//! cacheability fix.
 //!
 //! The MacBook2,1's GMA950 (8086:27a2) exposes the scanout aperture at the
 //! physical address GRUB reports in the Multiboot2 framebuffer tag (observed:
@@ -15,8 +16,24 @@
 //! correct for MMIO/aperture ranges and harmless on QEMU. The instrumentation
 //! here logs the MTRR/PAT/PCI-BAR state to serial so the next hardware cycle's
 //! netlog can confirm the mapping and the display pipeline.
+//!
+//! ## Pipe/plane state vs the boot framebuffer (2026-12-17 hardware finding)
+//!
+//! With GRUB entry "reemplazo" (`gfxpayload=text`) the firmware leaves pipe B
+//! carrying the previous OS's 1280x800 timing and plane B with base 0, while
+//! the Multiboot2 tag reports the 1024x768x32 framebuffer GRUB's VBE setup
+//! used. The read-only probe's self-check — plane/pipe state == boot tag —
+//! then fails closed and the display path is dead, even though boot continues.
+//! [`modeset_to_boot_framebuffer`] now runs FIRST: it programs pipe B + plane
+//! B to the tag's documented mode (VESA DMT 1024x768@60) through the gma950
+//! crate's transactional modeset (snapshot → Linux-v2.6.39 write order →
+//! readback → rollback on mismatch), so [`probe_gma950`]'s self-check passes
+//! because the state genuinely matches — never because it got looser. Every
+//! refusal leaves the firmware state untouched and the probe's verdict
+//! unchanged.
 
 use crate::bootinfo::PhysAddr;
+use gma950::{Mmio, Mode, ModeSetResult, PanelSync, SyncPolarity};
 
 /// IA32_MTRRCAP: VCNT (bits 7:0) = number of variable MTRRs, bit 8 = fix, bit 10 = WC.
 const IA32_MTRRCAP: u32 = 0xFE;
@@ -150,14 +167,32 @@ const GMA950_IDS: [(u16, u16, &str); 2] = [
     (0x8086, 0x27A6, "GMA950-mobile"),
 ];
 
+/// First GMA950 function in the PCI scan (device + display name), or `None`
+/// when no GMA950 exists (QEMU) — the neutrality rule every display entry
+/// point shares.
+fn find_gma950(scan: &crate::pci::Scan) -> Option<(&crate::pci::Device, &'static str)> {
+    GMA950_IDS
+        .iter()
+        .find_map(|(vendor, device, name)| scan.find(*vendor, *device).map(|d| (d, *name)))
+}
+
 // Pipe B / plane B register offsets within BAR0 MMIO (Gen3/945, Intel PRM /
-// Linux i915_reg.h v2.6.39). These are READ-ONLY here (M0 probe, no writes).
+// Linux i915_reg.h v2.6.39). The probe reads these; the ONLY write path is
+// [`modeset_to_boot_framebuffer`], which writes the gma950 crate's own
+// constants through the bounded [`Bar0Mmio`] adapter below.
 const REG_DSPBCNTR: u32 = 0x71180;
 const REG_DSPBADDR: u32 = 0x71184;
 const REG_DSPBSTRIDE: u32 = 0x71188;
 const REG_DSPBSIZE: u32 = 0x71190;
 const REG_PIPEBCONF: u32 = 0x71008;
-const REG_PIPEBSRC: u32 = 0x7101C;
+/// PIPESRC pipe B — `0x6101c` (i915_reg.h v2.6.39 `_PIPEBSRC`, the gma950
+/// crate's `REG_PIPEBSRC`). The offset previously shipped here was
+/// `0x7101C` — an undefined slot between `PIPEBCONF` (`0x71008`) and
+/// `PIPEBSTAT` (`0x71024`) that reads as zero on hardware, decoding to the
+/// bogus "plane 1x1" in the 2026-12-17 MacBook FATAL. The gma950 crate's
+/// probe module documents exactly this correction ("the corrected `0x6101c`
+/// constant ... remain[s] in the replacement repository").
+const REG_PIPEBSRC: u32 = 0x6101C;
 const REG_HTOTAL_B: u32 = 0x61000;
 const REG_HBLANK_B: u32 = 0x61004;
 const REG_HSYNC_B: u32 = 0x61008;
@@ -248,7 +283,9 @@ fn decode_pipesrc(regval: u32) -> (u32, u32) {
     (h, v)
 }
 
-/// M0 (issue #28): read-only GMA950 probe. NO GPU register writes.
+/// M0 (issue #28): read-only GMA950 probe. NO GPU register writes here — the
+/// write path is [`modeset_to_boot_framebuffer`], which the boot flow runs
+/// before this probe so the self-check judges kernel-programmed state.
 ///
 /// Finds 8086:27a2(/27a6), reads BAR0 MMIO plane/pipe registers, and
 /// self-checks them against the Multiboot2 framebuffer tag. Prints
@@ -258,10 +295,7 @@ fn decode_pipesrc(regval: u32) -> (u32, u32) {
 /// marker (fail closed). Prints NOTHING when no GMA950 is present (QEMU /
 /// no-device neutrality, like `ata::probe`).
 pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
-    let Some((dev, name)) = GMA950_IDS
-        .iter()
-        .find_map(|(vendor, device, name)| scan.find(*vendor, *device).map(|d| (d, *name)))
-    else {
+    let Some((dev, name)) = find_gma950(scan) else {
         // No GMA950 (QEMU stdvga / no controller): neutrality rule — no line.
         return;
     };
@@ -394,7 +428,8 @@ pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
     let stride_ok = dspbstride == fb_pitch;
     let size_ok = hactive == fb_w && vactive == fb_h;
     // HTOTAL/VTOTAL encode (total-1); compare to the active geometry the boot
-    // tag reports (the mode the firmware actually programmed).
+    // tag reports (the mode the kernel's modeset programmed — before the
+    // 2026-12-17 fix, whatever state the firmware left behind).
     let htotal_ok = ht_active == fb_w;
     let vtotal_ok = vt_active == fb_h;
 
@@ -426,6 +461,225 @@ pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
     // Consistent: the plane scans the same aperture/stride/geometry the
     // bootloader reported. Marker is minted only on this path.
     serial_println!("GMA_PROBE_OK");
+}
+
+// --- Pipe-B modeset to the boot framebuffer (2026-12-17 hardware finding) ---
+
+/// Kernel-side [`gma950::Mmio`] adapter over the identity-mapped BAR0 window.
+///
+/// Both directions carry the issue #30 bound, extended to the modeset's write
+/// path: an access whose 4 bytes would leave the 1 MiB BAR0 window is refused
+/// — reads return 0 (the crate's transactional readback then mismatches and
+/// rolls back) and writes are dropped — after one log line. Every gma950
+/// register offset is a compile-time constant below `0x72000`, so with a
+/// validated base the refusals can only fire on a broken BAR.
+struct Bar0Mmio {
+    /// Identity-mapped BAR0 base (validated by the caller: nonzero, < 4 GiB).
+    base: u64,
+}
+
+impl Bar0Mmio {
+    /// `Some(addr)` when the dword at `reg` lies fully inside the BAR0
+    /// window; `None` when the access would leave it.
+    fn window(&self, reg: u32) -> Option<u64> {
+        let addr = self.base.checked_add(u64::from(reg))?;
+        let end = self.base.checked_add(GMA950_BAR0_SIZE)?;
+        let access_end = addr.checked_add(4)?;
+        if addr < self.base || access_end > end {
+            return None;
+        }
+        Some(addr)
+    }
+}
+
+impl Mmio for Bar0Mmio {
+    fn read32(&mut self, reg: u32) -> u32 {
+        let Some(addr) = self.window(reg) else {
+            serial_println!(
+                "FATAL: gma: modeset: register {:#07x} + 4 exceeds BAR0 window (base {:#010x}) — read refused",
+                reg,
+                self.base
+            );
+            return 0;
+        };
+        // SAFETY: `window` proved `addr..addr+4` lies inside the
+        // identity-mapped BAR0 MMIO window the caller validated (nonzero,
+        // below 4 GiB, per `modeset_to_boot_framebuffer`). Volatile read, no
+        // Rust reference to device memory.
+        unsafe { core::ptr::read_volatile(addr as *const u32) }
+    }
+
+    fn write32(&mut self, reg: u32, value: u32) {
+        let Some(addr) = self.window(reg) else {
+            serial_println!(
+                "FATAL: gma: modeset: register {:#07x} + 4 exceeds BAR0 window (base {:#010x}) — write refused",
+                reg,
+                self.base
+            );
+            return;
+        };
+        // SAFETY: as in `read32` — `window` proved the dword lies inside the
+        // identity-mapped BAR0 MMIO window. Volatile write, no Rust reference
+        // to device memory.
+        unsafe { core::ptr::write_volatile(addr as *mut u32, value) }
+    }
+}
+
+/// VESA DMT 1024x768@60 — the mode GRUB's VBE setup used for the boot
+/// framebuffer on the MacBook2,1 (the Multiboot2 tag reports 1024x768x32,
+/// pitch 4096 = 1024 * 4). Timings are the standard DMT table values
+/// (VESA Display Monitor Timing, DMT ID 0x10):
+///
+/// - pixel clock 65.000 MHz
+/// - horizontal: active 1024, front porch 24, sync 136, back porch 160
+///   (hsync 1048→1184, htotal 1344)
+/// - vertical: active 768, front porch 3, sync 6, back porch 29
+///   (vsync 771→777, vtotal 806)
+/// - flags: -HSync -VSync
+///
+/// The crate solves the achievable dot clock for the 65 MHz target
+/// (n=2, m1=11, m2=9, p1=2, p2=14 → 65_142 kHz, 0.22 % off — inside LVDS
+/// tolerance and identical in shape to the crate's worked 1280x800 example);
+/// single-channel LVDS (p2 = 14), so the crate's `compose_lvds` keeps the
+/// B0-B3/CLKB pairs off. Driving 1024x768 timing directly on the fixed 1280x800-native
+/// panel is what the firmware itself did for this tag (the VBIOS set VBE
+/// 1024x768x32 to produce it); no panel fitter is modeled (crate scope), and
+/// the panel-power sequencing stays issue #7 — the panel is assumed to be
+/// powered by firmware, which the live pipe/plane state confirms.
+const MODE_1024X768_60: Mode = Mode {
+    hdisplay: 1024,
+    hsync_start: 1048,
+    hsync_end: 1184,
+    htotal: 1344,
+    vdisplay: 768,
+    vsync_start: 771,
+    vsync_end: 777,
+    vtotal: 806,
+    dot_khz: 65_000,
+    sync: PanelSync {
+        h: SyncPolarity::Negative,
+        v: SyncPolarity::Negative,
+    },
+};
+
+/// The documented mode for a boot framebuffer geometry, or `None` when the
+/// tag reports a mode this bring-up has no documented timing for (fail
+/// closed: the modeset is skipped and the probe's self-check then fails
+/// exactly as strictly as before).
+fn mode_for_framebuffer(width: u32, height: u32) -> Option<Mode> {
+    match (width, height) {
+        (1024, 768) => Some(MODE_1024X768_60),
+        _ => None,
+    }
+}
+
+/// Modeset pipe B + plane B to the boot framebuffer's documented mode.
+///
+/// Runs BEFORE [`probe_gma950`] in the boot flow so the probe's fail-closed
+/// self-check compares live hardware state against the Multiboot2 tag that
+/// the kernel itself programmed — the state matches because the modeset made
+/// it match, not because the check got looser.
+///
+/// Fail-closed contract: every refusal (no fb tag, unknown geometry, non-32bpp
+/// tag, padded pitch, out-of-window base, unusable BAR0) logs one line and
+/// returns with the firmware display state untouched. The modeset itself is
+/// the gma950 crate's transactional sequence — snapshot before the first
+/// write, Linux v2.6.39 `intel_crtc_mode_set()` write order, readback of
+/// DPLL/pipe/plane/base, rollback to the snapshot on any mismatch. Prints
+/// nothing when no GMA950 exists (QEMU) — the neutrality rule keeps every
+/// smoke chain byte-identical.
+pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
+    let Some((dev, name)) = find_gma950(scan) else {
+        // No GMA950 (QEMU stdvga / no controller): neutrality rule — no line,
+        // no write.
+        return;
+    };
+    let loc = dev.location;
+
+    let Some(fb) = info.framebuffer else {
+        serial_println!(
+            "gma: modeset: no Multiboot2 framebuffer tag — firmware display state left untouched"
+        );
+        return;
+    };
+    let Some(mode) = mode_for_framebuffer(fb.width, fb.height) else {
+        serial_println!(
+            "gma: modeset: no documented mode for fb {}x{} — firmware display state left untouched",
+            fb.width,
+            fb.height
+        );
+        return;
+    };
+    // The crate derives the plane stride from the mode (hdisplay * 4); a
+    // padded-pitch tag can never match it, so refuse before touching any
+    // register instead of programming a stride the fb does not have.
+    if fb.pitch != fb.width * 4 {
+        serial_println!(
+            "gma: modeset: fb pitch {} != {}x4 — firmware display state left untouched",
+            fb.pitch,
+            fb.width
+        );
+        return;
+    }
+    if fb.bpp != 32 {
+        serial_println!(
+            "gma: modeset: fb bpp {} not 32 — firmware display state left untouched",
+            fb.bpp
+        );
+        return;
+    }
+    // DSPBADDR is a 32-bit register on Gen3; the base must be expressible
+    // (and non-null — a zero base is not a real aperture).
+    if fb.base.get() == 0 || fb.base.get() >= (1u64 << 32) {
+        serial_println!(
+            "FATAL: gma: modeset: fb base {:#x} not a usable 32-bit aperture",
+            fb.base.get()
+        );
+        return;
+    }
+    let fb_base = fb.base.get() as u32;
+
+    let bar0_raw = crate::pci::read32(loc, 0x10);
+    let bar1_raw = crate::pci::read32(loc, 0x14);
+    let Some(mmio) = pci::mem_bar_address(bar0_raw, bar1_raw) else {
+        serial_println!(
+            "FATAL: gma: modeset: BAR0 is not a usable memory BAR (raw={:#010x})",
+            bar0_raw
+        );
+        return;
+    };
+    if mmio == 0 || mmio >= (1u64 << 32) {
+        serial_println!(
+            "FATAL: gma: modeset: BAR0 MMIO {:#x} outside identity map",
+            mmio
+        );
+        return;
+    }
+
+    serial_println!(
+        "gma: modeset: {} at {:02x}:{:02x}.{} — pipe B → DMT 1024x768@60, plane base={:#010x} stride={} (dot 65 MHz target, LVDS single-channel)",
+        name,
+        loc.bus,
+        loc.device,
+        loc.function,
+        fb_base,
+        mode.hdisplay * 4
+    );
+    let mut bar0 = Bar0Mmio { base: mmio };
+    match gma950::modeset_transactional(&mut bar0, &mode, fb_base, 32) {
+        ModeSetResult::Success(regs) => serial_println!(
+            "gma: modeset: ok HTOTAL={:#010x} VTOTAL={:#010x} PIPESRC={:#010x} DSPBSTRIDE={} DSPBADDR={:#010x}",
+            regs.htotal,
+            regs.vtotal,
+            regs.pipesrc,
+            regs.dspstride_bytes,
+            fb_base
+        ),
+        other => serial_println!(
+            "gma: modeset: {:?} — display state rolled back to firmware values; the probe's self-check will judge it",
+            other
+        ),
+    }
 }
 
 /// Log the GMA950 (8086:27a2) PCI BARs and the framebuffer's PCI location.

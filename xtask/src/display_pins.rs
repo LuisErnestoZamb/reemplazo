@@ -126,4 +126,140 @@ pub(crate) mod tests {
             "the refusal must return before GMA_PROBE_OK, so a bad BAR can never mint the marker"
         );
     }
+
+    /// The probe must read PIPESRC at the documented Gen3 offset `0x6101c`
+    /// (i915_reg.h v2.6.39 `_PIPEBSRC`, the gma950 crate's `REG_PIPEBSRC`).
+    /// The shipped probe read `0x7101C` — an undefined slot between
+    /// `PIPEBCONF` (`0x71008`) and `PIPEBSTAT` (`0x71024`) that reads as zero
+    /// on hardware and decoded to the bogus "plane 1x1" in the 2026-12-17
+    /// MacBook FATAL; no modeset can make that read agree with the fb tag.
+    #[test]
+    fn the_probe_reads_pipesrc_at_the_documented_gen3_offset() {
+        let source = code(DISPLAY);
+        assert!(
+            source.contains("const REG_PIPEBSRC: u32 = 0x6101C;"),
+            "PIPESRC pipe B must sit at 0x6101C per i915_reg.h v2.6.39"
+        );
+        assert!(
+            !source.contains("0x7101C"),
+            "the undefined 0x7101C offset must never come back in display.rs code"
+        );
+    }
+
+    /// The modeset must run BEFORE the probe in the boot flow: the probe's
+    /// self-check compares live pipe/plane state against the Multiboot2 tag,
+    /// so it must observe kernel-programmed state, not the previous OS's
+    /// leftovers (the 2026-12-17 MacBook FATAL: firmware left 1280x800 pipe
+    /// timing and plane base 0 against a 1024x768 fb tag).
+    #[test]
+    fn the_modeset_runs_before_the_probe_in_the_boot_flow() {
+        let main_rs = code("kernel/src/main.rs");
+        let modeset = index_of(
+            &main_rs,
+            "crate::display::modeset_to_boot_framebuffer(scan, &boot);",
+            "main.rs: the modeset call",
+        );
+        let probe = index_of(
+            &main_rs,
+            "crate::display::probe_gma950(scan, &boot);",
+            "main.rs: the probe call",
+        );
+        assert!(
+            modeset < probe,
+            "the modeset must run before the probe's self-check, so the check judges kernel-programmed state"
+        );
+    }
+
+    /// The programmed mode is the documented VESA DMT 1024x768@60, the
+    /// fb-tag-driven refusals stay fail-closed (unknown geometry, padded
+    /// pitch, non-32bpp, out-of-window base), and the only modeset is the
+    /// gma950 crate's transactional one (snapshot → write → readback →
+    /// rollback) — not a second hand-rolled write sequence.
+    #[test]
+    fn the_modeset_targets_dmt_1024x768_through_the_transactional_crate_entry() {
+        let source = code(DISPLAY);
+        let modeset = block_after(&source, "pub fn modeset_to_boot_framebuffer(", "display.rs");
+
+        assert!(
+            modeset.contains("mode_for_framebuffer(fb.width, fb.height)"),
+            "the mode must be derived from the boot tag's geometry"
+        );
+        assert!(
+            modeset.contains("fb.pitch != fb.width * 4"),
+            "a padded-pitch fb can never match the crate's mode-derived stride — refuse it"
+        );
+        assert!(
+            modeset.contains("fb.bpp != 32"),
+            "the crate only encodes 32bpp — refuse any other tag"
+        );
+        assert!(
+            modeset.contains("fb.base.get() >= (1u64 << 32)"),
+            "DSPBADDR is a 32-bit register — an out-of-window base must refuse"
+        );
+        assert!(
+            modeset.contains("gma950::modeset_transactional("),
+            "the only modeset is the crate's transactional entry point (rollback on readback mismatch)"
+        );
+
+        // The DMT timing values themselves (numeric literals survive the
+        // projection): VESA DMT ID 0x10 — 65 MHz pixel clock, 1344x806
+        // totals, -HSync -VSync.
+        let mode = block_after(
+            &source,
+            "const MODE_1024X768_60: Mode = Mode {",
+            "display.rs",
+        );
+        for (needle, what) in [
+            ("hdisplay: 1024,", "h active"),
+            ("hsync_start: 1048,", "h front porch 24"),
+            ("hsync_end: 1184,", "h sync width 136"),
+            ("htotal: 1344,", "h total"),
+            ("vdisplay: 768,", "v active"),
+            ("vsync_start: 771,", "v front porch 3"),
+            ("vsync_end: 777,", "v sync width 6"),
+            ("vtotal: 806,", "v total"),
+            ("dot_khz: 65_000,", "DMT pixel clock"),
+        ] {
+            assert!(mode.contains(needle), "DMT 1024x768@60 pins the {what}");
+        }
+    }
+
+    /// The modeset's write path carries the issue #30 bound too: `Bar0Mmio`
+    /// checks every access against the BAR0 window before dereferencing, in
+    /// both directions, through overflow-checked arithmetic — never a bare
+    /// add.
+    #[test]
+    fn the_modeset_mmio_adapter_bounds_reads_and_writes() {
+        let source = code(DISPLAY);
+        let adapter = block_after(&source, "impl Mmio for Bar0Mmio {", "display.rs");
+
+        let window = index_of(adapter, "self.window(reg)", "Bar0Mmio: the window check");
+        let read = index_of(adapter, "read_volatile", "Bar0Mmio: the volatile read");
+        assert!(
+            window < read,
+            "the window check must precede the volatile read in the adapter"
+        );
+        assert!(
+            adapter.contains("write_volatile"),
+            "the adapter implements the crate's write direction (the modeset path)"
+        );
+        assert!(
+            adapter.contains("return 0;"),
+            "a refused read returns a neutral value; the transactional readback then mismatches"
+        );
+
+        let window_fn = block_after(
+            &source,
+            "fn window(&self, reg: u32) -> Option<u64> {",
+            "display.rs: Bar0Mmio::window",
+        );
+        assert!(
+            window_fn.contains("checked_add"),
+            "the window math must be overflow-checked, not a bare add"
+        );
+        assert!(
+            window_fn.contains("return None;"),
+            "an out-of-window access must refuse, never wrap"
+        );
+    }
 }

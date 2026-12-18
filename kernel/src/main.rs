@@ -266,10 +266,20 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     report_rtc(); // pure port I/O: no PCI needed, and RTC_OK precedes PCI_OK
     let scan = crate::pci::scan();
     crate::pci::selftest(scan);
-    // M0 (issue #28): read-only GMA950 probe. NO GPU register writes.
-    // Prints GMA_PROBE_OK only when plane base/stride/geometry match the
-    // boot framebuffer tag; prints nothing when no GMA950 is present (QEMU),
-    // so existing smoke chains stay byte-identical.
+    // Display bring-up (2026-12-17 hardware finding): the firmware leaves
+    // pipe B with the previous OS's 1280x800 timing and plane B unprogrammed
+    // while the Multiboot2 tag reports the 1024x768 framebuffer GRUB's VBE
+    // setup used. The kernel first modesets pipe B + plane B to the tag's
+    // documented mode (VESA DMT 1024x768@60) via the gma950 crate's
+    // transactional modeset — fail-closed: any refusal or readback mismatch
+    // rolls back to firmware state. Prints nothing when no GMA950 exists
+    // (QEMU), so existing smoke chains stay byte-identical.
+    crate::display::modeset_to_boot_framebuffer(scan, &boot);
+    // M0 (issue #28): read-only GMA950 probe. NO GPU register writes — the
+    // modeset above is the only write path. Prints GMA_PROBE_OK only when
+    // plane base/stride/geometry match the boot framebuffer tag; prints
+    // nothing when no GMA950 is present (QEMU), so existing smoke chains
+    // stay byte-identical.
     crate::display::probe_gma950(scan, &boot);
     // USB HID keyboard milestone (USB_KBD_OK, between PCI_OK and
     // E1000_OK): probe the UHCI companion(s), enumerate and configure

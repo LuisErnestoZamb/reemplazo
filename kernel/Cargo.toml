@@ -136,9 +136,11 @@ rtc = { path = "../rtc" }
 # the ones this build has today: no `vendor/` source replacement, no
 # submodule, no sibling-path checkout. Declared here as the consumption
 # proof; `cargo xtask check` compiles it for `x86_64-unknown-none`. The
-# register-level implementation lands with the GMA950 milestone (research
-# issue in flight) — the MMIO `unsafe` glue stays in `kernel/src/`.
-gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "c5870faddb73323261305b9dcfab07a867f396a2" }
+# register-level implementation is live as of rev 5c90351 (transactional
+# modeset with snapshot/readback/rollback — re-exported for this consumer —
+# wired into `kernel/src/display.rs`'s `modeset_to_boot_framebuffer`) — the
+# MMIO `unsafe` glue stays in `kernel/src/`.
+gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "5c903518e972704eafc239e0f8367c1c01ef8c42" }
 # COM1 register I/O (polled TX/RX): default features are empty — no
 # nightly, no alloc; only `bitflags` beyond it.
 uart_16550 = "0.9"
