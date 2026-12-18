@@ -622,41 +622,61 @@ pub(crate) fn init() {
             ),
         }
     }
-    let accepted = match report.applied_vid {
-        Some(vid) => {
-            // The CPU accepted fid 6 at this VID — readback-verified, the
-            // same bar the boot-VID pair always had to clear. Adopt it as
-            // the governor's persistent low pair: no longer an invented
-            // voltage, but one the hardware acknowledged.
-            let verified = mmpolicy::perf_ctl_pair(perf_ctl, LOW_FID, vid);
-            LOW_PERF_CTL.store(verified, Ordering::Relaxed);
+    let Some(vid) = report.applied_vid else {
+        // Every candidate refused: exactly the pre-sweep outcome, with the
+        // sweep's restore as the last word.
+        ENABLED.store(false, Ordering::Relaxed);
+        let boot = BOOT_PERF_CTL.load(Ordering::Relaxed);
+        if report.restored {
             serial_println!(
-                "pstate: sweep verdict: fid {LOW_FID} latched at vid {vid:#x} - adopting the verified pair (IA32_PERF_CTL={verified:#x})"
+                "pstate: sweep verdict: fid {LOW_FID} refused at all {} tested VIDs - boot P-state restored and verified (IA32_PERF_CTL={boot:#x}), governor off",
+                report.attempts_len
             );
-            true
+        } else {
+            serial_println!(
+                "pstate: sweep verdict: fid {LOW_FID} refused at all {} tested VIDs - boot P-state restore FAILED or could not be verified, governor off (P-state unknown)",
+                report.attempts_len
+            );
         }
-        None => {
-            // Every candidate refused: exactly today's outcome, with the
-            // sweep's restore as the last word.
-            ENABLED.store(false, Ordering::Relaxed);
-            let boot = BOOT_PERF_CTL.load(Ordering::Relaxed);
-            if report.restored {
-                serial_println!(
-                    "pstate: sweep verdict: fid {LOW_FID} refused at all {} tested VIDs - boot P-state restored (IA32_PERF_CTL={boot:#x}), governor off",
-                    report.attempts_len
-                );
-            } else {
-                serial_println!(
-                    "pstate: sweep verdict: fid {LOW_FID} refused at all {} tested VIDs - boot P-state restore FAILED, governor off (P-state unknown)",
-                    report.attempts_len
-                );
-            }
-            false
-        }
+        return;
     };
-    if !accepted {
+    // The CPU accepted fid 6 at this VID during the sweep — but the sweep's
+    // final restore then put the boot state back as the last word, so the
+    // silicon is NOT holding the accepted pair right now. Adopting without a
+    // reapply would leave the governor's model (HIGH=false: "we sit at low")
+    // contradicted by the hardware until the first decay cycle. So the pair
+    // is RE-APPLIED through one bounded transition with the full FID+VID
+    // readback, and adopted only if it latches again.
+    //
+    // Refusal path 1: the sweep's boot restore could not be verified. The
+    // machine's P-state is then UNKNOWN; nothing is reapplied and the
+    // governor never engages — never build on an unknown state.
+    if !report.restored {
+        ENABLED.store(false, Ordering::Relaxed);
+        serial_println!(
+            "pstate: sweep verdict: fid {LOW_FID} vid {vid:#x} latched, but the boot restore could not be verified - P-state unknown, governor off (no reapply from an unknown state)"
+        );
         return;
     }
+    // Refusal path 2: the reapply itself fails — a pair the CPU took once
+    // can still refuse a second time, and only a second full readback-verified
+    // latch counts. On failure `transition`'s fail-safe has already restored
+    // the boot value and latched the governor off; only the verdict is added.
+    let verified = mmpolicy::perf_ctl_pair(perf_ctl, LOW_FID, vid);
+    if !transition(verified, "the sweep pair reapply") {
+        serial_println!(
+            "pstate: sweep verdict: the accepted pair did not latch again on the reapply - governor off"
+        );
+        return;
+    }
+    // Now — and only now — the pair is adopted: the CPU is verifiably sitting
+    // at it, the write path is proven for this exact value, and the
+    // governor's model matches the silicon. No longer an invented voltage,
+    // but one the hardware acknowledged twice.
+    LOW_PERF_CTL.store(verified, Ordering::Relaxed);
+    serial_println!(
+        "pstate: sweep verdict: fid {LOW_FID} vid {vid:#x} re-applied and readback-verified - adopting the verified pair (IA32_PERF_CTL={verified:#x})"
+    );
     // The governor engages with a low pair the CPU actually accepted: the
     // park path no longer touches the MSR on every wake (the old pair
     // restored to max on every PIT/USB wake, so the effective frequency was

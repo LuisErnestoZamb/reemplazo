@@ -488,4 +488,39 @@ pub(crate) mod tests {
             "the lost-bit failure is named exactly, never smoothed over"
         );
     }
+
+    /// The sweep's accepted pair is never adopted on the sweep's word alone:
+    /// the boot restore must first verify, then the pair is RE-APPLIED
+    /// through one bounded transition and adopted only if it latches again
+    /// with the full FID+VID readback. Both refusal paths keep the governor
+    /// off (no lane can execute the sweep, so these pins are the
+    /// machine-checkable statement of that wiring).
+    #[test]
+    fn the_sweep_pair_is_reapplied_and_verified_before_adoption() {
+        let pstate = code("kernel/src/pstate.rs");
+        let init = block_after(&pstate, "pub(crate) fn init(", "pstate.rs");
+        let unknown = index_of(init, "if !report.restored {", "init");
+        let reapply = index_of(init, "transition(verified", "init");
+        let adopted = index_of(init, "LOW_PERF_CTL.store(verified", "init");
+        let enabled = index_of(init, "ENABLED.store(true", "init");
+        assert!(
+            unknown < adopted && reapply < adopted && adopted < enabled,
+            "refusals first (unknown state, then the reapply), adoption last, engagement only after adoption"
+        );
+        // A failed reapply returns before any adoption can run.
+        let refuse = block_after(init, "if !transition(verified", "pstate.rs");
+        assert!(
+            refuse.contains("return;"),
+            "a reapply that does not latch returns with the governor off, never adopts"
+        );
+        let text = raw("kernel/src/pstate.rs");
+        assert!(
+            text.contains("no reapply from an unknown state"),
+            "an unverifiable boot restore refuses adoption outright"
+        );
+        assert!(
+            text.contains("did not latch again on the reapply"),
+            "a failed reapply is reported as the sweep verdict"
+        );
+    }
 }
