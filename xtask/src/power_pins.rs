@@ -390,8 +390,10 @@ pub(crate) mod tests {
             "the readback loop yields between polls (a P-state change is not instantaneous)"
         );
         assert!(
-            step.matches("pstate_restore(msr, &io, boot_ctl)").count() == 3,
-            "every failure arm (write fault, readback #GP, timeout) retreats through the verified restore"
+            step.matches("pstate_restore(msr, &io, boot_ctl, ticks)")
+                .count()
+                == 3,
+            "every failure arm (write fault, readback #GP, timeout) retreats through the verified restore, which gets the tick source"
         );
         // The verified fail-safe restore lives in its own helper: "restored"
         // means written back AND read back — the boot pair must echo through
@@ -411,9 +413,39 @@ pub(crate) mod tests {
             "the restore is verified: CTL echo first, then the STATUS FID+VID pair"
         );
         assert!(
-            restore.contains("perf_status_fid(status) == perf_ctl_fid(boot_ctl)")
-                && restore.contains("perf_status_vid(status) == perf_ctl_vid(boot_ctl)"),
+            restore.contains("let boot_fid = perf_ctl_fid(boot_ctl)")
+                && restore.contains("let boot_vid = perf_ctl_vid(boot_ctl)")
+                && restore.contains("perf_status_fid(status) == boot_fid")
+                && restore.contains("perf_status_vid(status) == boot_vid"),
             "the restore readback compares the COMPLETE FID+VID pair, not the FID alone"
+        );
+        // HIGH-2 (cross-review round 2 on 3971d0d): PERF_STATUS "is updated
+        // dynamically" (SDM Vol.3B §16.1.1), so the retreat is asynchronous —
+        // the restore must POLL STATUS to convergence under the same two
+        // independent bounds a forward transition gets (tick deadline + poll
+        // cap), never sample once.
+        assert!(
+            restore.contains("loop {") && restore.contains("spin_loop"),
+            "the restore's STATUS readback is a bounded poll loop, not a single sample"
+        );
+        assert!(
+            restore.contains("let deadline = ticks().saturating_add(io.budget_ticks);")
+                && restore.contains("polls >= io.poll_cap || ticks() >= deadline"),
+            "the restore's poll carries both independent bounds (tick deadline + poll cap)"
+        );
+        // LOW-1 (cross-review round 2 on 3971d0d): the CTL echo is secondary
+        // evidence compared on the MODELED fields (low 16 bits + bit 32) —
+        // the target-state value is 16 bits wide, and a CPU that sanitizes
+        // its reserved bits (or leaves stale garbage there) must not turn a
+        // correct retreat into a false negative. Full 64-bit equality is
+        // gone, and STATUS stays the decisive check.
+        assert!(
+            !restore.contains("ctl != boot_ctl"),
+            "the CTL echo never compares full 64-bit equality again (reserved bits are not part of the contract)"
+        );
+        assert!(
+            restore.contains("ctl & PERF_CTL_MODELED_BITS != boot_ctl & PERF_CTL_MODELED_BITS"),
+            "the CTL echo compares the modeled fields: garbage in reserved bits but the correct low 16 (+ bit 32) does NOT fail verification"
         );
 
         // Every failure arm latches off: there is no "wrote it, probably

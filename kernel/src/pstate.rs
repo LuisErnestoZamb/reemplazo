@@ -225,13 +225,17 @@ fn disable(reason: &str) {
 /// The restore already happened in the transition step
 /// ([`mmpolicy::pstate_transition`] writes the firmware's boot value back on
 /// every failure path) and it is **verified** there, not assumed:
-/// `IA32_PERF_CTL` must echo the written pair and `IA32_PERF_STATUS` must
-/// report the complete FID+VID pair back ([`mmpolicy::pstate_restore`] —
+/// `IA32_PERF_CTL` must echo the written pair (modeled fields — reserved
+/// bits are not part of the contract) and `IA32_PERF_STATUS` must report the
+/// complete FID+VID pair back **within a bounded poll** — the same two
+/// bounds a forward transition clears ([`mmpolicy::pstate_restore`] —
 /// reading back the retreat target is exactly how a fail-safe restore is
-/// proven; it clears the same bar every forward transition clears).
+/// proven, and because PERF_STATUS "is updated dynamically", proving it
+/// takes polling to convergence, not one sample).
 /// `restored == false` therefore means the retreat could not be PROVEN — a
 /// write #GP, a #GP on the verification reads, a register that silently
-/// dropped the write, or an insane boot FID that was never written — and the
+/// dropped the write, a poll that never converged within its bounds, or an
+/// insane boot FID that was never written — and the
 /// P-state is an unknown state, never "restored".
 fn fail_safe(reason: &str, restored: bool) {
     ENABLED.store(false, Ordering::Relaxed);

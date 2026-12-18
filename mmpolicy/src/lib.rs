@@ -2759,7 +2759,12 @@ impl StatusBar {
 
 // --- CPU power and thermal policy (the fan fix) ---------------------------
 
-/// `IA32_PERF_CTL`'s FID (bus ratio) field, bits 15:8 (SDM Vol.4).
+/// `IA32_PERF_CTL`'s FID (bus ratio) field, bits 15:8. The SDM defines only
+/// the 16-bit target-state value (bits 15:0) and leaves its layout
+/// model-specific; this FID-over-VID split is the Merom one — coreboot's
+/// Core 2 SpeedStep code programs `busratio << 8 | vid` — and it is the
+/// split this machine's observed boot pair decodes under (`0x0B25` = FID 11,
+/// VID 0x25).
 pub const fn perf_ctl_fid(perf_ctl: u64) -> u8 {
     ((perf_ctl >> 8) & 0xFF) as u8
 }
@@ -2774,12 +2779,24 @@ pub const fn perf_ctl_low(perf_ctl: u64, fid: u8) -> u64 {
     (perf_ctl & !0xFF00) | ((fid as u64) << 8)
 }
 
-/// `IA32_PERF_CTL`'s VID (voltage id) field, bits 7:0 (SDM Vol.4). Reported
-/// verbatim in the readback-failure evidence so the next hardware cycle can
-/// show exactly which (FID, VID) pair the CPU was asked for.
+/// `IA32_PERF_CTL`'s VID (voltage id) field, bits 7:0 — the VID half of the
+/// Merom-model split of the 16-bit target-state value (see
+/// [`perf_ctl_fid`]; coreboot's Core 2 SpeedStep code programs
+/// `busratio << 8 | vid`, and the observed boot pair `0x0B25` decodes as
+/// FID 11 / VID 0x25). Reported verbatim in the readback-failure evidence so
+/// the next hardware cycle can show exactly which (FID, VID) pair the CPU
+/// was asked for.
 pub const fn perf_ctl_vid(perf_ctl: u64) -> u8 {
     (perf_ctl & 0xFF) as u8
 }
+
+/// The modeled bits of `IA32_PERF_CTL`: the 16-bit target-state value (the
+/// Merom FID 15:8 / VID 7:0 split) plus bit 32 (IDA). Bits 31:16 and 63:33
+/// are SDM-reserved, so a readback comparison must not require them to echo:
+/// a CPU that sanitizes its reserved bits (or leaves stale garbage there)
+/// must not turn a correct retreat into a false negative. [`perf_ctl_pair`]
+/// writes exactly this mask.
+pub const PERF_CTL_MODELED_BITS: u64 = 0x1_0000_FFFF;
 
 /// `GenuineIntel`, exactly as CPUID.0 leaf 0 returns it (SDM Vol.2A): the
 /// register triple is EBX="Genu" `0x756E6547`, **EDX**="ineI" `0x49656E69`,
@@ -2820,16 +2837,21 @@ pub const fn eist_mhz(fid: u8) -> u32 {
     (fid as u32) * 500 / 3
 }
 
-/// `IA32_PERF_STATUS`'s current ratio, bits 15:8 (SDM Vol.4).
+/// `IA32_PERF_STATUS`'s current ratio, bits 15:8 — the FID half of the
+/// Merom-model split of the 16-bit current-state value (see
+/// [`perf_ctl_fid`]: the SDM leaves bits 15:0's layout model-specific;
+/// coreboot's Core 2 code and this machine's observed `0x0B25` boot pair
+/// both decode FID above VID).
 pub const fn perf_status_fid(status: u64) -> u8 {
     ((status >> 8) & 0xFF) as u8
 }
 
-/// `IA32_PERF_STATUS`'s current voltage ID, bits 7:0 (SDM Vol.4) — the same
-/// field position `IA32_PERF_CTL` takes its VID from. A transition only
-/// counts as applied when STATUS reports back BOTH the requested FID and the
-/// requested VID: a candidate that reaches the ratio at the wrong voltage is
-/// not the requested state.
+/// `IA32_PERF_STATUS`'s current voltage ID, bits 7:0 — the VID half of the
+/// Merom-model split, the same field position `IA32_PERF_CTL` takes its VID
+/// from (see [`perf_ctl_fid`]). A transition only counts as applied when
+/// STATUS reports back BOTH the requested FID and the requested VID: a
+/// candidate that reaches the ratio at the wrong voltage is not the
+/// requested state.
 pub const fn perf_status_vid(status: u64) -> u8 {
     (status & 0xFF) as u8
 }
@@ -2985,8 +3007,9 @@ pub enum PstateTransition {
         /// The requested VID (bits 7:0 of the target).
         vid: u8,
         /// Whether the boot P-state was written back **and verified** on the
-        /// way out (CTL echoes the pair and STATUS reports it back; see
-        /// [`pstate_restore`]). `false` also covers an insane boot FID and
+        /// way out (CTL echoes the pair and STATUS reports it back within a
+        /// bounded poll; see [`pstate_restore`]). `false` also covers an
+        /// insane boot FID and
         /// every unverifiable retreat — the caller must treat those as an
         /// unknown state, never as "restored".
         restored: bool,
@@ -3023,9 +3046,11 @@ pub struct PstateTransitionIo {
 ///
 /// Pure over the injected MSR accessors and tick source: no globals, no I/O,
 /// host-testable. The restore is verified, not assumed: `IA32_PERF_CTL` must
-/// echo the written boot pair and `IA32_PERF_STATUS` must report the complete
-/// FID+VID pair back ([`pstate_restore`]); an unverifiable retreat is
-/// reported as `restored: false`, never as success.
+/// echo the written boot pair (modeled fields) and `IA32_PERF_STATUS` must
+/// report the complete FID+VID pair back **within a bounded poll** — the
+/// retreat is asynchronous, so one sample cannot prove it
+/// ([`pstate_restore`]); an unverifiable retreat is reported as
+/// `restored: false`, never as success.
 pub fn pstate_transition<M: PstateMsr, T: FnMut() -> u64>(
     msr: &mut M,
     target: u64,
@@ -3037,7 +3062,7 @@ pub fn pstate_transition<M: PstateMsr, T: FnMut() -> u64>(
     let requested_vid = perf_ctl_vid(target);
     if !msr.write(io.ctl_msr, target) {
         return PstateTransition::WriteFaulted {
-            restored: pstate_restore(msr, &io, boot_ctl),
+            restored: pstate_restore(msr, &io, boot_ctl, ticks),
         };
     }
     let deadline = ticks().saturating_add(io.budget_ticks);
@@ -3045,7 +3070,7 @@ pub fn pstate_transition<M: PstateMsr, T: FnMut() -> u64>(
     loop {
         let Some(status) = msr.read(io.status_msr) else {
             return PstateTransition::ReadbackFaulted {
-                restored: pstate_restore(msr, &io, boot_ctl),
+                restored: pstate_restore(msr, &io, boot_ctl, ticks),
             };
         };
         // Both halves of the requested pair must report back: a status that
@@ -3060,7 +3085,7 @@ pub fn pstate_transition<M: PstateMsr, T: FnMut() -> u64>(
             // The evidence reads come BEFORE the restore write: they must
             // show the state the transition failed in, not the retreated one.
             let ctl = msr.read(io.ctl_msr);
-            let restored = pstate_restore(msr, &io, boot_ctl);
+            let restored = pstate_restore(msr, &io, boot_ctl, ticks);
             return PstateTransition::Timeout {
                 status,
                 ctl,
@@ -3088,30 +3113,68 @@ pub fn pstate_transition<M: PstateMsr, T: FnMut() -> u64>(
 ///    restore honestly reports `false` without touching the register; the
 ///    caller must treat that as an unknown state, never as "restored".
 /// 2. The write must land (no #GP).
-/// 3. `IA32_PERF_CTL` must echo exactly the written pair (a register that
-///    silently drops the write is not the boot state).
-/// 4. `IA32_PERF_STATUS` must report the complete FID+VID pair back.
+/// 3. `IA32_PERF_CTL` must echo the written pair in its **modeled** fields
+///    (low 16 bits + bit 32, [`PERF_CTL_MODELED_BITS`]): the target-state
+///    value is 16 bits wide and a CPU that sanitizes its reserved bits (or
+///    leaves stale garbage there) must not turn a correct retreat into a
+///    false negative. This echo is secondary evidence only — a register
+///    that silently drops the write is not the boot state.
+/// 4. `IA32_PERF_STATUS` must report the complete FID+VID pair back — and
+///    because `IA32_PERF_STATUS` "is updated dynamically" (SDM Vol.3B
+///    §16.1.1), the state after the restore write is **not instantaneous**:
+///    the readback POLLS until the pair reports back, inside the same two
+///    independent bounds as a forward transition ([`PstateTransitionIo`]:
+///    tick deadline + poll cap). One sample could not distinguish a retreat
+///    converging one read later from a stuck one, and would report an
+///    eventually-successful retreat as unverified.
 ///
-/// Any #GP on the readbacks, or any non-matching field, is an unverifiable
-/// retreat: `false`.
-fn pstate_restore<M: PstateMsr>(msr: &mut M, io: &PstateTransitionIo, boot_ctl: u64) -> bool {
+/// Any #GP on the readbacks, any non-matching field, or a poll that never
+/// reports the boot pair within the bounds is an unverifiable retreat:
+/// `false` — fail-closed semantics unchanged, only bounded convergence
+/// instead of a single sample.
+fn pstate_restore<M: PstateMsr, T: FnMut() -> u64>(
+    msr: &mut M,
+    io: &PstateTransitionIo,
+    boot_ctl: u64,
+    ticks: &mut T,
+) -> bool {
     if !fid_is_sane(perf_ctl_fid(boot_ctl)) {
         return false;
     }
     if !msr.write(io.ctl_msr, boot_ctl) {
         return false;
     }
+    // Secondary evidence: the CTL echo, compared on the modeled fields only
+    // (see [`PERF_CTL_MODELED_BITS`]) — never full 64-bit equality. The
+    // decisive check is the STATUS pair below.
     let Some(ctl) = msr.read(io.ctl_msr) else {
         return false;
     };
-    if ctl != boot_ctl {
+    if ctl & PERF_CTL_MODELED_BITS != boot_ctl & PERF_CTL_MODELED_BITS {
         return false;
     }
-    let Some(status) = msr.read(io.status_msr) else {
-        return false;
-    };
-    perf_status_fid(status) == perf_ctl_fid(boot_ctl)
-        && perf_status_vid(status) == perf_ctl_vid(boot_ctl)
+    // The STATUS readback polls, bounded twice exactly like a forward
+    // transition's readback: a fresh tick deadline and the same poll cap.
+    let boot_fid = perf_ctl_fid(boot_ctl);
+    let boot_vid = perf_ctl_vid(boot_ctl);
+    let deadline = ticks().saturating_add(io.budget_ticks);
+    let mut polls: u32 = 0;
+    loop {
+        let Some(status) = msr.read(io.status_msr) else {
+            return false;
+        };
+        // Both halves of the boot pair must report back, as in every forward
+        // transition: a status at the boot ratio at the wrong voltage is not
+        // the boot state.
+        if perf_status_fid(status) == boot_fid && perf_status_vid(status) == boot_vid {
+            return true;
+        }
+        polls += 1;
+        if polls >= io.poll_cap || ticks() >= deadline {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
 }
 
 /// The sweep's target shape: `IA32_PERF_CTL` with the FID (bits 15:8) and the
@@ -3152,8 +3215,9 @@ pub struct PstateSweepReport {
     /// `None` when every attempted candidate was refused (or none ran).
     pub applied_vid: Option<u8>,
     /// Whether the sweep's final boot restore was written back **and
-    /// verified** (CTL echo + STATUS reports the complete pair; see
-    /// [`pstate_restore`]) — attempted after every sweep, accepted or not,
+    /// verified** (CTL echo + STATUS reports the complete pair within a
+    /// bounded poll; see [`pstate_restore`]) — attempted after every sweep,
+    /// accepted or not,
     /// so the firmware's P-state is the last word. `false` also covers an
     /// insane boot FID (never written) and every unverifiable retreat.
     pub restored: bool,
@@ -3219,7 +3283,7 @@ pub fn pstate_vid_sweep<M: PstateMsr, T: FnMut() -> u64>(
     // restore after the loop, accepted or not — verified exactly like the
     // transition's internal restore (never write an insane boot value, and
     // never claim a retreat that did not read back).
-    report.restored = pstate_restore(msr, &io, boot_ctl);
+    report.restored = pstate_restore(msr, &io, boot_ctl, ticks);
     report
 }
 
@@ -3749,9 +3813,16 @@ mod power_thermal_tests {
         status_gp: bool,
         ctl_gp: bool,
         ctl_value: u64,
+        /// Reserved-bit garbage (bits 31:16 / 63:33) the CPU leaves in the
+        /// CTL echo after every accepted write: only the modeled fields (low
+        /// 16 + bit 32) are contractually echoed, so the restore's compare
+        /// must tolerate this and still verify.
+        ctl_reserved: u64,
         writes: [(u32, u64); 4],
         write_count: usize,
         write_gp: bool,
+        /// Successful `IA32_PERF_STATUS` reads so far (any consumer).
+        status_reads: usize,
     }
 
     impl ScriptMsr {
@@ -3766,9 +3837,11 @@ mod power_thermal_tests {
                 status_gp: false,
                 ctl_gp: false,
                 ctl_value: 0,
+                ctl_reserved: 0,
                 writes: [(0, 0); 4],
                 write_count: 0,
                 write_gp: false,
+                status_reads: 0,
             }
         }
 
@@ -3802,6 +3875,7 @@ mod power_thermal_tests {
             if self.status_gp || self.status_len == 0 {
                 return None;
             }
+            self.status_reads += 1;
             let value = self.status_script[self.status_cursor.min(self.status_len - 1)];
             if self.status_cursor + 1 < self.status_len {
                 self.status_cursor += 1;
@@ -3819,7 +3893,11 @@ mod power_thermal_tests {
             // The real machine's documented behaviour (issue #26): PERF_CTL
             // echoes the last written value, so every accepted write updates
             // the CTL readback the verified restore compares against.
-            self.ctl_value = value;
+            // Reserved bits are NOT part of that contract: the echo carries
+            // `ctl_reserved` there (a CPU that sanitizes reserved bits, or
+            // leaves stale garbage), while the modeled fields (low 16 +
+            // bit 32) carry through.
+            self.ctl_value = (value & PERF_CTL_MODELED_BITS) | self.ctl_reserved;
             true
         }
     }
@@ -3943,7 +4021,9 @@ mod power_thermal_tests {
     /// A retreat whose STATUS never reports the boot pair back is an
     /// unverifiable restore: the write landed, the CTL echoes it, but the
     /// fail-safe reports `false` — the caller must treat the state as
-    /// unknown, never as "restored".
+    /// unknown, never as "restored". The restore POLLS for the pair (the
+    /// retreat is asynchronous), so a sticky mismatch burns the full poll
+    /// budget before it reports `false`.
     #[test]
     fn pstate_transition_a_retreat_that_cannot_be_verified_reports_false() {
         // The status sticks at the refused state (FID 11, VID 0x00): after
@@ -3968,6 +4048,10 @@ mod power_thermal_tests {
             msr.wrote(),
             [(TEST_CTL, 0x0625), (TEST_CTL, 0x0B25)],
             "the restore write itself still happened"
+        );
+        assert!(
+            msr.status_reads >= 6,
+            "the restore polled STATUS to its bound (3 forward + 3 restore reads), it did not sample once"
         );
     }
 
@@ -4015,6 +4099,117 @@ mod power_thermal_tests {
             }
         );
         assert_eq!(msr.wrote(), [(TEST_CTL, 0x0625)], "no restore write at all");
+    }
+
+    /// HIGH-2 (cross-review round 2 on 3971d0d): `IA32_PERF_STATUS` "is
+    /// updated dynamically" (SDM Vol.3B §16.1.1), so the state after the
+    /// restore write is NOT instantaneous. Here STATUS still reports the
+    /// refused state's VID for one read AFTER the boot restore write and
+    /// only then reports the boot pair: the restore must POLL to convergence
+    /// within the same two bounds a forward transition gets (tick deadline +
+    /// poll cap), not sample once. The single-sample restore reported this
+    /// eventual success as `restored: false` — a false negative that latched
+    /// the governor off an honest machine and left the state "unknown".
+    #[test]
+    fn pstate_transition_restore_polls_until_the_boot_pair_converges() {
+        // Forward poll: the boot state twice (never the target 0x0625, so
+        // the poll cap of 2 ends it), then the restore's STATUS poll sees
+        // the stale VID once and the boot pair on its second read.
+        let mut msr = ScriptMsr::new(&[
+            Some(0x0B25), // forward read 1: boot state, not the target
+            Some(0x0B25), // forward read 2: still not the target -> timeout
+            Some(0x0B00), // restore poll 1: the retreat has not latched yet
+            Some(0x0B25), // restore poll 2: converged - the boot pair reports
+        ]);
+        msr.ctl_value = 0x0625; // the target write landed
+        let mut frozen = || 0u64;
+        let outcome = pstate_transition(&mut msr, 0x0625, 0x0B25, io(2, 2), &mut frozen);
+        assert_eq!(
+            outcome,
+            PstateTransition::Timeout {
+                status: 0x0B25,
+                ctl: Some(0x0625),
+                fid: 6,
+                vid: 0x25,
+                restored: true,
+            },
+            "a retreat that converges within the bounds IS verified"
+        );
+        assert_eq!(
+            msr.wrote(),
+            [(TEST_CTL, 0x0625), (TEST_CTL, 0x0B25)],
+            "target first, boot value back second"
+        );
+        assert!(
+            msr.status_reads >= 4,
+            "the restore polled STATUS more than once (2 forward + 2 restore reads)"
+        );
+    }
+
+    /// The restore's STATUS poll honors the TICK bound too (the second
+    /// independent bound): with the poll cap effectively unlimited and the
+    /// tick counter advancing, a STATUS that never reports the boot pair
+    /// makes the restore give up `false` when its deadline passes — never an
+    /// unbounded wait, never a single sample.
+    #[test]
+    fn pstate_transition_restore_poll_honors_the_tick_deadline() {
+        let mut msr = ScriptMsr::new(&[Some(0x0B00)]); // the VID half never matches
+        msr.ctl_value = 0x0625; // the write landed
+        let mut counted = 0u64;
+        let mut advancing = || {
+            counted += 1;
+            counted
+        };
+        let outcome = pstate_transition(&mut msr, 0x0625, 0x0B25, io(2, u32::MAX), &mut advancing);
+        assert!(
+            matches!(
+                outcome,
+                PstateTransition::Timeout {
+                    restored: false,
+                    ..
+                }
+            ),
+            "a STATUS that never reports the boot pair is an unverifiable retreat, bounded by the tick deadline"
+        );
+        assert_eq!(
+            msr.wrote().len(),
+            2,
+            "the boot value was still written back"
+        );
+    }
+
+    /// LOW-1 (cross-review round 2 on 3971d0d): the CTL echo must compare
+    /// the MODELED fields (low 16 bits + bit 32), never full 64-bit
+    /// equality — the target-state value is 16 bits wide and bit 32 is IDA;
+    /// bits 31:16 and 63:33 are reserved, and a CPU that sanitizes them (or
+    /// leaves stale garbage there) must not turn a correct retreat into a
+    /// false negative. STATUS remains the decisive check.
+    #[test]
+    fn pstate_transition_restore_accepts_a_ctl_echo_with_reserved_bit_garbage() {
+        // The target write lands, the CTL echo carries garbage in reserved
+        // bits 19:16 (0xF) — exactly the shape the full-64-bit compare used
+        // to false-negative — and STATUS reports the boot pair back.
+        let mut msr = ScriptMsr::new(&[Some(0x0B25)]);
+        msr.ctl_reserved = 0x000F_0000;
+        let mut frozen = || 0u64;
+        let outcome = pstate_transition(&mut msr, 0x0625, 0x0B25, io(2, 3), &mut frozen);
+        assert_eq!(
+            outcome,
+            PstateTransition::Timeout {
+                status: 0x0B25,
+                // The evidence read shows the raw echo, garbage included.
+                ctl: Some(0x000F_0625),
+                fid: 6,
+                vid: 0x25,
+                restored: true,
+            },
+            "a CTL with garbage in reserved bits but the correct low 16 (+ bit 32) does NOT fail the restore"
+        );
+        assert_eq!(
+            msr.wrote(),
+            [(TEST_CTL, 0x0625), (TEST_CTL, 0x0B25)],
+            "target first, boot value back second"
+        );
     }
 
     /// A scripted MSR pair for [`pstate_vid_sweep`]'s tests. PERF_STATUS
