@@ -98,12 +98,18 @@ const PROCESS_EXIT: &str = "kernel::userland::process_exit";
 /// same-crate inlining and the shim survived as a real call edge (verified by
 /// disassembly on both builds: HEAD `270d9f` direct call vs seam `2a1d35`
 /// under the shim); the GMA950 display bring-up (2026-12-17, pipe-B modeset
-/// landed in the binary) flipped it back — the wrapper now calls
+/// landed in the binary) flipped it back — the wrapper called
 /// `__rust_no_alloc_shim_is_unstable_v2` and then `Heap::allocate_first_fit`
 /// directly, with no `__rust_alloc` call edge left (verified by disassembly
-/// on both builds). The chain models the artifact, so the inlined-away hop is
-/// not modeled: the alloc path is still walked end-to-end with measured
+/// on both builds). The third flip came with the gma950 readback rev
+/// (`6757869`, cross-review fixes): the same-crate inlining folded again and
+/// the shim is a real edge once more — the wrapper calls
+/// `__rust_no_alloc_shim_is_unstable_v2` and then `__rust_alloc`, which calls
+/// [`HEAP_ALLOCATE`] (verified by disassembly before and after the bump).
+/// The chain models the artifact, so the model carries the hop the binary
+/// actually has: the alloc path is still walked end-to-end with measured
 /// frames, and every remaining edge must still be a real call in the binary.
+const RUST_ALLOC: &str = "__rustc::__rust_alloc";
 const HEAP_ALLOCATE: &str = "<linked_list_allocator::Heap>::allocate_first_fit";
 const HOLE_ALLOCATE: &str = "<linked_list_allocator::hole::HoleList>::allocate_first_fit";
 
@@ -207,7 +213,13 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "thread-alloc",
         entry: Entry::Syscall,
-        tail: &[THREAD_DISPATCH, THREAD_CREATE, HEAP_ALLOCATE, HOLE_ALLOCATE],
+        tail: &[
+            THREAD_DISPATCH,
+            THREAD_CREATE,
+            RUST_ALLOC,
+            HEAP_ALLOCATE,
+            HOLE_ALLOCATE,
+        ],
     },
     ChainSpec {
         name: "thread-join",

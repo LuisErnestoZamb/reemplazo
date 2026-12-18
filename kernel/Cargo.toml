@@ -139,8 +139,12 @@ rtc = { path = "../rtc" }
 # register-level implementation is live as of rev 5c90351 (transactional
 # modeset with snapshot/readback/rollback — re-exported for this consumer —
 # wired into `kernel/src/display.rs`'s `modeset_to_boot_framebuffer`) — the
-# MMIO `unsafe` glue stays in `kernel/src/`.
-gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "5c903518e972704eafc239e0f8367c1c01ef8c42" }
+# MMIO `unsafe` glue stays in `kernel/src/`. Rev 6757869 makes `Mmio::write32`
+# fallible (`MmioError::WriteRefused` — a refused write aborts the transaction
+# into rollback instead of faking a success) and readbacks every programmed
+# register (`ModeSetResult::RegReadbackMismatch`); `kernel/src/display.rs`'s
+# `Bar0Mmio` implements the new signature.
+gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "6757869e4460735a357e29157e483a5a5531ea0d" }
 # COM1 register I/O (polled TX/RX): default features are empty — no
 # nightly, no alloc; only `bitflags` beyond it.
 uart_16550 = "0.9"

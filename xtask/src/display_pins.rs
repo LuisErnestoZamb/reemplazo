@@ -59,15 +59,21 @@ pub(crate) mod tests {
             "the offset add must be overflow-checked, not a bare `mmio + reg`"
         );
         assert!(
-            body.contains("if addr < mmio || access_end > end {"),
-            "the production path must bound the 4-byte access against the BAR0 window"
+            body.contains(
+                "if addr < mmio || access_end > end || access_end > IDENTITY_MAP_LIMIT {"
+            ),
+            "the production path must bound the 4-byte access against the BAR0 window AND the 4 GiB identity map"
         );
         assert!(
             body.contains("return None;"),
             "an out-of-window register must return None, never a wrapped address"
         );
 
-        let guard = index_of(body, "if addr < mmio || access_end > end {", "mmio_read32");
+        let guard = index_of(
+            body,
+            "if addr < mmio || access_end > end || access_end > IDENTITY_MAP_LIMIT {",
+            "mmio_read32",
+        );
         let fence = index_of(body, "return None;", "mmio_read32: the guard's return");
         let volatile = index_of(body, "read_volatile(addr as *const u32)", "mmio_read32");
         assert!(
@@ -260,6 +266,223 @@ pub(crate) mod tests {
         assert!(
             window_fn.contains("return None;"),
             "an out-of-window access must refuse, never wrap"
+        );
+    }
+
+    /// The identity-map bound (cross-review finding 2 on the modeset slice):
+    /// the caller proves only `base < 4 GiB`, but entry.S identity-maps just
+    /// the first 4 GiB — a base near the top of the 32-bit range leaves
+    /// `base + reg + 4` unmapped. The shipped guards must therefore bound
+    /// EVERY access's end (`base + reg + 4`) against `IDENTITY_MAP_LIMIT` —
+    /// in the probe's read helper, the modeset adapter's window check, and
+    /// the adapter's validated construction — and the modeset must build the
+    /// adapter only through that constructor (a bare struct literal bypasses
+    /// the construction-time window bound).
+    #[test]
+    fn the_mmio_bounds_every_access_end_against_the_identity_map() {
+        let source = code(DISPLAY);
+
+        assert!(
+            source.contains("const IDENTITY_MAP_LIMIT: u64 = 1u64 << 32;"),
+            "the identity-map limit must be a named constant (entry.S maps only the first 4 GiB)"
+        );
+
+        let read32 = block_after(&source, "unsafe fn mmio_read32(", "display.rs");
+        assert!(
+            read32.contains("access_end > IDENTITY_MAP_LIMIT"),
+            "the probe's read helper must refuse accesses crossing the identity-map limit"
+        );
+
+        let constructor = block_after(
+            &source,
+            "fn new(base: u64) -> Option<Self> {",
+            "display.rs: Bar0Mmio::new",
+        );
+        assert!(
+            constructor.contains("window_end > IDENTITY_MAP_LIMIT"),
+            "the adapter must refuse a BAR whose full 1 MiB window crosses the identity-map limit at construction"
+        );
+        assert!(
+            constructor.contains("base == 0"),
+            "the constructor must keep refusing a zero base"
+        );
+
+        let window_fn = block_after(
+            &source,
+            "fn window(&self, reg: u32) -> Option<u64> {",
+            "display.rs: Bar0Mmio::window",
+        );
+        assert!(
+            window_fn.contains("access_end > IDENTITY_MAP_LIMIT"),
+            "every modeset access must be bounded against the identity-map limit, not just the BAR0 window"
+        );
+
+        let modeset = block_after(&source, "pub fn modeset_to_boot_framebuffer(", "display.rs");
+        assert!(
+            modeset.contains("Bar0Mmio::new(mmio)"),
+            "the modeset must build the adapter through the validated constructor"
+        );
+        assert!(
+            !modeset.contains("Bar0Mmio { base:"),
+            "a bare struct literal bypasses the construction-time window bound"
+        );
+
+        let adapter = block_after(&source, "impl Mmio for Bar0Mmio {", "display.rs");
+        let window = index_of(adapter, "self.window(reg)", "Bar0Mmio: the window check");
+        let read = index_of(adapter, "read_volatile", "Bar0Mmio: the volatile read");
+        let write = index_of(adapter, "write_volatile", "Bar0Mmio: the volatile write");
+        assert!(
+            window < read && window < write,
+            "the window check must precede BOTH volatile dereferences in the adapter"
+        );
+    }
+
+    /// The bound's edge semantics, mirrored as executable arithmetic: the
+    /// kernel is never host-tested (D-11), so the host proves the SHAPE of
+    /// the guards the source pins above require — an access may END exactly
+    /// at the 4 GiB identity-map limit; anything crossing it is refused. Keep
+    /// in sync with `mmio_read32` / `Bar0Mmio::new` / `Bar0Mmio::window` (the
+    /// source pins fail when a guard's shape changes).
+    #[test]
+    fn the_identity_map_bound_allows_an_access_ending_exactly_at_the_limit() {
+        const LIMIT: u64 = 1u64 << 32;
+        const BAR0_SIZE: u64 = 0x10_0000;
+
+        // Access shape (window()/mmio_read32): refuse when
+        // `access_end > LIMIT` — so ending exactly at the limit is valid.
+        let access_allowed = |access_end: u64| access_end <= LIMIT;
+        assert!(
+            access_allowed(LIMIT),
+            "the last dword ending exactly at the 4 GiB limit is valid"
+        );
+        assert!(
+            !access_allowed(LIMIT + 4),
+            "the first dword crossing the 4 GiB limit is refused"
+        );
+
+        // Construction shape (Bar0Mmio::new): refuse when
+        // `window_end > LIMIT` — a window ending exactly at the limit is the
+        // last valid BAR placement.
+        let construct =
+            |base: u64| base != 0 && base.checked_add(BAR0_SIZE).is_some_and(|end| end <= LIMIT);
+        assert!(
+            construct(LIMIT - BAR0_SIZE),
+            "a BAR whose window ends exactly at the 4 GiB limit is valid"
+        );
+        assert!(
+            !construct(LIMIT - BAR0_SIZE + 4),
+            "a BAR whose window crosses the 4 GiB limit is refused"
+        );
+        assert!(!construct(0), "a zero base is not a real BAR");
+    }
+
+    /// A refused MMIO write must surface as `MmioError::WriteRefused`, never
+    /// be silently dropped (a dropped write can read back as
+    /// stale-but-plausible state and fake a success): the adapter's write
+    /// direction carries the crate's fallible signature, refuses with the
+    /// error BEFORE any dereference, and returns `Ok(())` only after the
+    /// volatile write completes.
+    #[test]
+    fn the_adapter_propagates_refused_writes_instead_of_dropping_them() {
+        let source = code(DISPLAY);
+        let adapter = block_after(&source, "impl Mmio for Bar0Mmio {", "display.rs");
+
+        assert!(
+            adapter
+                .contains("fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {"),
+            "the adapter must implement the crate's fallible write signature"
+        );
+        let write32 = block_after(
+            &source,
+            "fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {",
+            "display.rs: Bar0Mmio::write32",
+        );
+        let refusal = index_of(
+            write32,
+            "Err(MmioError::WriteRefused { reg })",
+            "Bar0Mmio::write32: the refusal",
+        );
+        let write = index_of(
+            write32,
+            "write_volatile",
+            "Bar0Mmio::write32: the volatile write",
+        );
+        let ok = index_of(
+            write32,
+            "Ok(())",
+            "Bar0Mmio::write32: the ok after the write",
+        );
+        assert!(
+            refusal < write,
+            "the refusal must return BEFORE the volatile write, not after it"
+        );
+        assert!(
+            write < ok,
+            "Ok(()) is returned only after the volatile write completes"
+        );
+    }
+
+    /// Every `ModeSetResult` variant gets its own honest report line — the
+    /// old blanket "rolled back" catch-all lied twice: `RestoreFailed` means
+    /// the rollback explicitly failed (never describable as completed), and
+    /// `ValidationRefused` means nothing was written and nothing needed
+    /// rolling back. The match must stay exhaustive (no catch-all arm), so a
+    /// future variant cannot inherit the wrong message.
+    #[test]
+    fn the_modeset_reports_each_result_variant_honestly() {
+        let source = code(DISPLAY);
+        let report = block_after(
+            &source,
+            "match gma950::modeset_transactional(",
+            "display.rs: the modeset result report",
+        );
+
+        assert!(
+            !report.contains("other =>"),
+            "no catch-all arm: every ModeSetResult variant must name its own honest message"
+        );
+        for variant in [
+            "ModeSetResult::Success(",
+            "ModeSetResult::ValidationRefused",
+            "ModeSetResult::DpllWrite",
+            "ModeSetResult::LvdsWrite",
+            "ModeSetResult::PipeTimingWrite",
+            "ModeSetResult::DpllReadbackMismatch",
+            "ModeSetResult::PipeReadbackMismatch",
+            "ModeSetResult::PlaneReadbackMismatch",
+            "ModeSetResult::RegReadbackMismatch { reg }",
+            "ModeSetResult::WriteRefused { reg }",
+            "ModeSetResult::RestoreFailed(",
+            "ModeSetResult::Timeout",
+        ] {
+            assert!(report.contains(variant), "the report must match {variant}");
+        }
+
+        // The emitted strings are literals (blanked by the projection), so
+        // the wording is pinned on the raw text.
+        let raw_source = raw(DISPLAY);
+        assert!(
+            raw_source
+                .contains("ROLLBACK FAILED ({:?}) — display state NOT restored to firmware values"),
+            "a failed rollback must be reported loudly, never as a completed one"
+        );
+        assert!(
+            raw_source.contains("no value written; display state rolled back to firmware values"),
+            "a refused write must be reported as refused, with the rolled-back state named"
+        );
+        assert!(
+            raw_source.contains(
+                "read back different from the written value — display state rolled back to firmware values"
+            ),
+            "a readback mismatch must name the register and the rolled-back state"
+        );
+        assert!(
+            raw_source.contains("no register written, firmware display state untouched"),
+            "a validation refusal touched nothing — it must not claim a rollback happened"
+        );
+        assert!(
+            !raw_source.contains("{:?} — display state rolled back to firmware values"),
+            "the old blanket catch-all message (any variant 'rolled back') must never return"
         );
     }
 }

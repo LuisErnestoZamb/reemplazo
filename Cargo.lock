@@ -550,7 +550,7 @@ dependencies = [
 [[package]]
 name = "gma950"
 version = "0.1.0"
-source = "git+https://github.com/LuisErnestoZamb/drivers.git?rev=5c903518e972704eafc239e0f8367c1c01ef8c42#5c903518e972704eafc239e0f8367c1c01ef8c42"
+source = "git+https://github.com/LuisErnestoZamb/drivers.git?rev=6757869e4460735a357e29157e483a5a5531ea0d#6757869e4460735a357e29157e483a5a5531ea0d"
 
 [[package]]
 name = "gptwire"

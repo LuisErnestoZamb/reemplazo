@@ -33,7 +33,7 @@
 //! unchanged.
 
 use crate::bootinfo::PhysAddr;
-use gma950::{Mmio, Mode, ModeSetResult, PanelSync, SyncPolarity};
+use gma950::{Mmio, MmioError, Mode, ModeSetResult, PanelSync, SyncPolarity};
 
 /// IA32_MTRRCAP: VCNT (bits 7:0) = number of variable MTRRs, bit 8 = fix, bit 10 = WC.
 const IA32_MTRRCAP: u32 = 0xFE;
@@ -202,6 +202,12 @@ const REG_VSYNC_B: u32 = 0x61014;
 
 /// The GMA950 BAR0 is 1 MiB (0x100000) of register MMIO window.
 const GMA950_BAR0_SIZE: u64 = 0x10_0000;
+/// The kernel identity-maps only the first 4 GiB (entry.S: PDPT[0..3] =
+/// PD0..PD3 with 2 MiB leaves). An MMIO access above this limit would
+/// dereference memory no page table covers, so every BAR0 access must end at
+/// or below it — an access ending exactly at the limit is still mapped and
+/// allowed.
+const IDENTITY_MAP_LIMIT: u64 = 1u64 << 32;
 
 /// The twelve Gen3 plane/pipe registers the M0 probe reads, in read order.
 const PROBE_REGISTERS: [u32; 12] = [
@@ -222,8 +228,12 @@ const PROBE_REGISTERS: [u32; 12] = [
 /// Read a 32-bit MMIO register from a BAR0 base (identity-mapped).
 ///
 /// Returns `None` — **without touching MMIO** — when the 4-byte access would
-/// leave the BAR0 window: `addr < mmio` (an overflowing addend) or
-/// `addr + 4 > mmio + GMA950_BAR0_SIZE`. The bound is a runtime `if` on the
+/// leave the BAR0 window (`addr < mmio`, an overflowing addend, or
+/// `addr + 4 > mmio + GMA950_BAR0_SIZE`) or cross the 4 GiB identity-map
+/// limit (`addr + 4 > IDENTITY_MAP_LIMIT`): the kernel identity-maps only the
+/// first 4 GiB (entry.S), so a BAR0 base near the top of the 32-bit range
+/// would otherwise dereference unmapped memory even though the base itself
+/// passed the caller's `base < 4 GiB` check. The bound is a runtime `if` on the
 /// production path, not a `debug_assert!` (which compiles out in release): a
 /// firmware-assigned BAR with a short window must refuse the read, never
 /// wrap around the window or fault the kernel.
@@ -235,12 +245,14 @@ unsafe fn mmio_read32(mmio: u64, reg: u32) -> Option<u32> {
     let addr = mmio.checked_add(u64::from(reg))?;
     let end = mmio.checked_add(GMA950_BAR0_SIZE)?;
     let access_end = addr.checked_add(4)?;
-    if addr < mmio || access_end > end {
+    if addr < mmio || access_end > end || access_end > IDENTITY_MAP_LIMIT {
         return None;
     }
-    // SAFETY: `addr >= mmio` and `addr + 4 <= mmio + GMA950_BAR0_SIZE` hold
-    // (checked above), so the dword lies inside the caller's identity-mapped
-    // BAR0 window. Volatile read, no Rust reference to device memory.
+    // SAFETY: `addr >= mmio`, `addr + 4 <= mmio + GMA950_BAR0_SIZE`, and
+    // `addr + 4 <= IDENTITY_MAP_LIMIT` all hold (checked above), so the dword
+    // lies inside the caller's BAR0 window AND inside the identity-mapped
+    // first 4 GiB (entry.S) — the dereference cannot fault on unmapped
+    // memory. Volatile read, no Rust reference to device memory.
     unsafe { Some(core::ptr::read_volatile(addr as *const u32)) }
 }
 
@@ -331,8 +343,11 @@ pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
     serial_println!("gma: BAR0 MMIO base={:#010x} (read-only probe)", mmio);
 
     // SAFETY: `mmio` is the GMA950 BAR0 MMIO base read from PCI config; it is
-    // inside the first 4 GiB identity map (checked above). Every register read
-    // is bounded against the 1 MiB BAR0 window by `mmio_read32`, which refuses
+    // nonzero and below 4 GiB (checked above), and `mmio_read32` additionally
+    // refuses every access whose 4 bytes would cross `IDENTITY_MAP_LIMIT`, so
+    // `base + reg + 4` — not just the base — is proven inside the
+    // identity-mapped first 4 GiB (entry.S). Every register read is also
+    // bounded against the 1 MiB BAR0 window by `mmio_read32`, which refuses
     // (rather than dereferencing) an offset whose 4 bytes would leave it. This
     // is a read-only probe (no writes) on the single boot core.
     let Some(
@@ -468,24 +483,47 @@ pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
 /// Kernel-side [`gma950::Mmio`] adapter over the identity-mapped BAR0 window.
 ///
 /// Both directions carry the issue #30 bound, extended to the modeset's write
-/// path: an access whose 4 bytes would leave the 1 MiB BAR0 window is refused
-/// — reads return 0 (the crate's transactional readback then mismatches and
-/// rolls back) and writes are dropped — after one log line. Every gma950
-/// register offset is a compile-time constant below `0x72000`, so with a
-/// validated base the refusals can only fire on a broken BAR.
+/// path: an access whose 4 bytes would leave the 1 MiB BAR0 window — or cross
+/// the 4 GiB identity-map limit — is refused after one log line. Reads
+/// return 0 (the crate's transactional readback then mismatches and rolls
+/// back); writes surface as `MmioError::WriteRefused`, which aborts the
+/// transaction into rollback — a silently dropped write could read back as
+/// stale-but-plausible state and fake a success. Every gma950 register offset
+/// is a compile-time constant below `0x72000`, so with a validated base the
+/// refusals can only fire on a broken BAR.
 struct Bar0Mmio {
-    /// Identity-mapped BAR0 base (validated by the caller: nonzero, < 4 GiB).
+    /// BAR0 base, validated by [`Bar0Mmio::new`]: nonzero, and the full 1 MiB
+    /// window ends at or below [`IDENTITY_MAP_LIMIT`].
     base: u64,
 }
 
 impl Bar0Mmio {
-    /// `Some(addr)` when the dword at `reg` lies fully inside the BAR0
-    /// window; `None` when the access would leave it.
+    /// `Some(adapter)` when the full BAR0 window
+    /// `[base, base + GMA950_BAR0_SIZE)` lies inside the kernel's
+    /// identity-mapped first 4 GiB (entry.S) — a base near the top of the
+    /// 32-bit range would leave `base + reg + 4` unmapped even though the
+    /// base itself passed the caller's `base < 4 GiB` check. `None`
+    /// otherwise.
+    fn new(base: u64) -> Option<Self> {
+        if base == 0 {
+            return None;
+        }
+        let window_end = base.checked_add(GMA950_BAR0_SIZE)?;
+        if window_end > IDENTITY_MAP_LIMIT {
+            return None;
+        }
+        Some(Self { base })
+    }
+
+    /// `Some(addr)` when the dword at `reg` lies fully inside the BAR0 window
+    /// AND at or below the identity-map limit; `None` when the access would
+    /// leave either bound. An access ending exactly at the 4 GiB boundary is
+    /// still inside the identity map and is allowed.
     fn window(&self, reg: u32) -> Option<u64> {
         let addr = self.base.checked_add(u64::from(reg))?;
         let end = self.base.checked_add(GMA950_BAR0_SIZE)?;
         let access_end = addr.checked_add(4)?;
-        if addr < self.base || access_end > end {
+        if addr < self.base || access_end > end || access_end > IDENTITY_MAP_LIMIT {
             return None;
         }
         Some(addr)
@@ -502,26 +540,29 @@ impl Mmio for Bar0Mmio {
             );
             return 0;
         };
-        // SAFETY: `window` proved `addr..addr+4` lies inside the
-        // identity-mapped BAR0 MMIO window the caller validated (nonzero,
-        // below 4 GiB, per `modeset_to_boot_framebuffer`). Volatile read, no
-        // Rust reference to device memory.
+        // SAFETY: `window` proved `addr..addr+4` lies inside the BAR0 MMIO
+        // window AND at or below `IDENTITY_MAP_LIMIT`; `Bar0Mmio::new` proved
+        // `base + GMA950_BAR0_SIZE <= IDENTITY_MAP_LIMIT`, so the dword is
+        // inside the identity-mapped first 4 GiB (entry.S) — the dereference
+        // cannot fault on unmapped memory. Volatile read, no Rust reference
+        // to device memory.
         unsafe { core::ptr::read_volatile(addr as *const u32) }
     }
 
-    fn write32(&mut self, reg: u32, value: u32) {
+    fn write32(&mut self, reg: u32, value: u32) -> Result<(), MmioError> {
         let Some(addr) = self.window(reg) else {
             serial_println!(
                 "FATAL: gma: modeset: register {:#07x} + 4 exceeds BAR0 window (base {:#010x}) — write refused",
                 reg,
                 self.base
             );
-            return;
+            return Err(MmioError::WriteRefused { reg });
         };
         // SAFETY: as in `read32` — `window` proved the dword lies inside the
-        // identity-mapped BAR0 MMIO window. Volatile write, no Rust reference
-        // to device memory.
-        unsafe { core::ptr::write_volatile(addr as *mut u32, value) }
+        // BAR0 MMIO window and at or below the identity-map limit. Volatile
+        // write, no Rust reference to device memory.
+        unsafe { core::ptr::write_volatile(addr as *mut u32, value) };
+        Ok(())
     }
 }
 
@@ -585,7 +626,9 @@ fn mode_for_framebuffer(width: u32, height: u32) -> Option<Mode> {
 /// returns with the firmware display state untouched. The modeset itself is
 /// the gma950 crate's transactional sequence — snapshot before the first
 /// write, Linux v2.6.39 `intel_crtc_mode_set()` write order, readback of
-/// DPLL/pipe/plane/base, rollback to the snapshot on any mismatch. Prints
+/// every programmed register, rollback to the snapshot on any mismatch or
+/// refused write — and every result variant gets its own honest report line
+/// (a failed rollback is never described as a completed one). Prints
 /// nothing when no GMA950 exists (QEMU) — the neutrality rule keeps every
 /// smoke chain byte-identical.
 pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
@@ -655,6 +698,18 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
         );
         return;
     }
+    // A base below 4 GiB is not enough on its own: the FULL 1 MiB window must
+    // end at or below the identity-map limit (entry.S maps only the first
+    // 4 GiB), or a late register (`base + 0x71000`) would dereference memory
+    // no page table covers. `Bar0Mmio::new` also re-checks the nonzero base.
+    let Some(mut bar0) = Bar0Mmio::new(mmio) else {
+        serial_println!(
+            "FATAL: gma: modeset: BAR0 window {:#x}..{:#x} not fully inside the 4 GiB identity map",
+            mmio,
+            mmio + GMA950_BAR0_SIZE
+        );
+        return;
+    };
 
     serial_println!(
         "gma: modeset: {} at {:02x}:{:02x}.{} — pipe B → DMT 1024x768@60, plane base={:#010x} stride={} (dot 65 MHz target, LVDS single-channel)",
@@ -665,7 +720,6 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
         fb_base,
         mode.hdisplay * 4
     );
-    let mut bar0 = Bar0Mmio { base: mmio };
     match gma950::modeset_transactional(&mut bar0, &mode, fb_base, 32) {
         ModeSetResult::Success(regs) => serial_println!(
             "gma: modeset: ok HTOTAL={:#010x} VTOTAL={:#010x} PIPESRC={:#010x} DSPBSTRIDE={} DSPBADDR={:#010x}",
@@ -675,9 +729,41 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             regs.dspstride_bytes,
             fb_base
         ),
-        other => serial_println!(
-            "gma: modeset: {:?} — display state rolled back to firmware values; the probe's self-check will judge it",
-            other
+        ModeSetResult::ValidationRefused => serial_println!(
+            "gma: modeset: validation refused (mode/PLL unsolvable) — no register written, firmware display state untouched"
+        ),
+        ModeSetResult::DpllWrite => serial_println!(
+            "FATAL: gma: modeset: DPLL write failed — display state rolled back to firmware values; the probe's self-check will judge it"
+        ),
+        ModeSetResult::LvdsWrite => serial_println!(
+            "FATAL: gma: modeset: LVDS write failed — display state rolled back to firmware values; the probe's self-check will judge it"
+        ),
+        ModeSetResult::PipeTimingWrite => serial_println!(
+            "FATAL: gma: modeset: pipe timing write failed — display state rolled back to firmware values; the probe's self-check will judge it"
+        ),
+        ModeSetResult::DpllReadbackMismatch => serial_println!(
+            "FATAL: gma: modeset: DPLL readback mismatch — display state rolled back to firmware values; the probe's self-check will judge it"
+        ),
+        ModeSetResult::PipeReadbackMismatch => serial_println!(
+            "FATAL: gma: modeset: PIPEBCONF readback mismatch — display state rolled back to firmware values; the probe's self-check will judge it"
+        ),
+        ModeSetResult::PlaneReadbackMismatch => serial_println!(
+            "FATAL: gma: modeset: plane readback mismatch — display state rolled back to firmware values; the probe's self-check will judge it"
+        ),
+        ModeSetResult::RegReadbackMismatch { reg } => serial_println!(
+            "FATAL: gma: modeset: register {:#07x} read back different from the written value — display state rolled back to firmware values; the probe's self-check will judge it",
+            reg
+        ),
+        ModeSetResult::WriteRefused { reg } => serial_println!(
+            "FATAL: gma: modeset: write to register {:#07x} refused — no value written; display state rolled back to firmware values; the probe's self-check will judge it",
+            reg
+        ),
+        ModeSetResult::RestoreFailed(error) => serial_println!(
+            "FATAL: gma: modeset: ROLLBACK FAILED ({:?}) — display state NOT restored to firmware values; the machine is half-restored, do not trust the display",
+            error
+        ),
+        ModeSetResult::Timeout => serial_println!(
+            "FATAL: gma: modeset: timed out waiting for the hardware — display state rolled back to firmware values; the probe's self-check will judge it"
         ),
     }
 }
