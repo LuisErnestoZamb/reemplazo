@@ -53,6 +53,24 @@
 //! stands in and the line says which source it used
 //! ([`mmpolicy::PstateMaxSource`]).
 //!
+//! # The 2026-12-17 diagnostic pass (issue #26)
+//!
+//! The real-hardware capture (MacBook2,1, kernel b079dd1): the fid-6 write
+//! lands (`PERF_CTL` reads back verbatim, no #GP) yet `PERF_STATUS` stays at
+//! the boot ratio for the whole bounded poll — the CPU refuses the
+//! transition silently. Boot now runs a bounded diagnostic before the
+//! governor is trusted with anything: three raw register lines
+//! (`IA32_PLATFORM_INFO` full u64, `IA32_MISC_ENABLE` with its EIST/TM1 bits
+//! named, boot `IA32_PERF_STATUS`), a **control write** of the boot state
+//! itself (validates the readback machinery — it distinguishes "poll logic
+//! broken" from "hardware refuses fid 6"), and a **VID sweep** that asks
+//! fid 6 through the boot VID plus ±2 steps ([`mmpolicy::pstate_vid_sweep`],
+//! one bounded transition each, boot restored after every failure). A
+//! candidate the CPU accepts (readback-verified, the same bar the boot-VID
+//! pair always had to clear) becomes the governor's verified low pair; if
+//! every candidate is refused the boot P-state is restored and the governor
+//! is latched off, exactly as before this pass.
+
 //! # Fail-soft MSR access
 //!
 //! `rdmsr`/`wrmsr` raise #GP for a register the CPU does not implement.
@@ -85,8 +103,14 @@ const IA32_PERF_STATUS: u32 = 0x198;
 const IA32_PLATFORM_INFO: u32 = 0xCE;
 /// `IA32_MISC_ENABLE`: bit 16 gates SpeedStep (writes are ignored when clear).
 const IA32_MISC_ENABLE: u32 = 0x1A0;
-/// Enhanced Intel SpeedStep Technology enable (SDM Vol.4, IA32_MISC_ENABLE).
+/// Enhanced Intel SpeedStep Technology enable (SDM Vol.4, IA32_MISC_ENABLE,
+/// bit 16: `0 = disabled, 1 = enabled`).
 const EIST_ENABLE: u64 = 1 << 16;
+/// `IA32_MISC_ENABLE` bit 3: the automatic thermal control circuit /
+/// Thermal Monitor 1 enable (SDM Vol.4, IA32_MISC_ENABLE). NOT an EIST bit —
+/// the diagnostic dump names it explicitly so a set bit is never misread as
+/// an EIST gate.
+const MISC_TM1_ENABLE: u64 = 1 << 3;
 
 /// Merom's lowest bus ratio: 6 -> 1.0 GHz at the 166 MHz FSB. The lowest
 /// multiplier is a CPU-model property (SDM Vol.3B, 14.1), not a platform one.
@@ -384,6 +408,20 @@ pub(crate) fn init() {
             disable("enabling EIST faulted (#GP)");
             return;
         }
+        // The gate must actually close over bit 16: a firmware that refuses
+        // the write leaves EIST disabled while every later line would claim
+        // it on. Say so out loud — with EIST left disabled, the P-state
+        // transitions below are expected to be ignored (issue #26).
+        match read_msr(IA32_MISC_ENABLE) {
+            Some(now) if now & EIST_ENABLE != 0 => {}
+            Some(now) => serial_println!(
+                "pstate: IA32_MISC_ENABLE readback {now:#x} lost bit 16 - the CPU kept EIST disabled; transitions are expected to be ignored"
+            ),
+            None => {
+                disable("the post-enable IA32_MISC_ENABLE readback faulted (#GP)");
+                return;
+            }
+        }
     }
     let fid = mmpolicy::perf_ctl_fid(perf_ctl);
     if !mmpolicy::fid_is_sane(fid) {
@@ -396,11 +434,41 @@ pub(crate) fn init() {
         return;
     }
 
+    // --- The 2026-12-17 diagnostic dump (issue #26) --------------------------
+    // Three raw register lines, one register each, BEFORE any transition
+    // attempt — so they show the firmware's state, not ours (the MISC_ENABLE
+    // line is the boot-time read; the "EIST was disabled - enabling" line
+    // above, when it fires, records our own write separately). On QEMU the
+    // zeroed registers never reach this point: the ratio sanity check above
+    // returns first. `IA32_MISC_ENABLE` bit 3 is named explicitly because a
+    // set bit there is the automatic thermal circuit (TM1/TCC), NOT an EIST
+    // gate — the EIST gate is bit 16, printed alongside it.
+    let platform_info = read_msr(IA32_PLATFORM_INFO);
+    match platform_info {
+        Some(info) => serial_println!(
+            "pstate: IA32_PLATFORM_INFO={info:#x} (max-ratio bits 15:8 = {})",
+            mmpolicy::platform_info_max_fid(info)
+        ),
+        None => serial_println!("pstate: IA32_PLATFORM_INFO unavailable (#GP)"),
+    }
+    serial_println!(
+        "pstate: IA32_MISC_ENABLE={misc:#x} (bit 16 EIST enable={}, bit 3 TM1/TCC enable={})",
+        misc & EIST_ENABLE != 0,
+        misc & MISC_TM1_ENABLE != 0,
+    );
+    match read_msr(IA32_PERF_STATUS) {
+        Some(status) => serial_println!(
+            "pstate: boot IA32_PERF_STATUS={status:#x} (fid {}, vid {:#x})",
+            mmpolicy::perf_status_fid(status),
+            mmpolicy::perf_ctl_vid(status),
+        ),
+        None => serial_println!("pstate: boot IA32_PERF_STATUS unavailable (#GP)"),
+    }
+
     // The maximum ratio: `IA32_PLATFORM_INFO` bits 15:8, corroborated by the
     // firmware's boot ratio. A missing, zeroed or disagreeing read does not
     // become a fabricated maximum -- the boot ratio stands in and the line
     // says so (fail-closed, attributed).
-    let platform_info = read_msr(IA32_PLATFORM_INFO);
     let (max_fid, max_source) = mmpolicy::pstate_max_fid(platform_info, fid);
     match max_source {
         mmpolicy::PstateMaxSource::PlatformInfo => {}
@@ -430,19 +498,117 @@ pub(crate) fn init() {
         );
         return;
     }
-    // TODO(#26): _PSS-derived (FID, VID) pairs. The low state keeps the boot
-    // VID verbatim — a frequency-only clamp — because without ACPI tables the
-    // platform's own low (FID, VID) pair is unknown, and the real-hardware
-    // readback timeout may be exactly the invented pair being refused.
+    // TODO(#26): _PSS-derived (FID, VID) pairs. Until then the low state
+    // keeps the boot VID — a frequency-only clamp — and the sweep below is
+    // the direct test of whether an invented pair was exactly what the
+    // real-hardware readback timeout was about.
     let low = mmpolicy::perf_ctl_low(perf_ctl, LOW_FID);
     LOW_PERF_CTL.store(low, Ordering::Relaxed);
-    // Set the low P-state persistently: the park path no longer touches the
-    // MSR on every wake (the old pair restored to max on every PIT/USB wake,
-    // so the effective frequency was ~max always). The transition is written
-    // and read back before the governor is trusted with it.
-    if !transition(low, "the initial low write") {
+
+    // --- The control write (machinery validation, 2026-12-17) ---------------
+    // Write the CURRENT boot state back and require it to latch through the
+    // same bounded readback every transition uses: PERF_STATUS already
+    // reports this ratio, so the first poll must succeed. If even this
+    // cannot latch, the readback machinery itself is broken and the sweep
+    // below would only measure that breakage — fail loudly, stop.
+    if !transition(perf_ctl, "the control write") {
+        serial_println!(
+            "pstate: the control write to the boot P-state did NOT latch - the readback machinery is broken, vid sweep cancelled"
+        );
         return;
     }
+    serial_println!("pstate: control write latched - readback machinery OK");
+
+    // --- The diagnostic VID sweep (issue #26) -------------------------------
+    // fid 6 at the boot VID 0x25 is the known-failing baseline; ±2 VID steps
+    // ask whether ANY voltage pair makes the ratio acceptable. Every
+    // candidate is one bounded transition over the seam (tick budget + poll
+    // cap unchanged per attempt — the sweep adds attempts, it does not
+    // lengthen them), and every failed attempt restores the boot P-state on
+    // its own failure path before the next candidate runs.
+    const SWEEP_VIDS: [u8; mmpolicy::PSTATE_VID_SWEEP_CAP] = [0x25, 0x23, 0x27, 0x22, 0x28];
+    let report = mmpolicy::pstate_vid_sweep(
+        &mut KernelMsr,
+        perf_ctl,
+        LOW_FID,
+        &SWEEP_VIDS,
+        mmpolicy::PstateTransitionIo {
+            ctl_msr: IA32_PERF_CTL,
+            status_msr: IA32_PERF_STATUS,
+            budget_ticks: READBACK_TICKS,
+            poll_cap: READBACK_POLLS,
+        },
+        &mut || crate::pit::ticks(),
+    );
+    if report.truncated {
+        serial_println!(
+            "pstate: vid sweep list exceeded the {}-candidate cap - the tail was not attempted",
+            mmpolicy::PSTATE_VID_SWEEP_CAP
+        );
+    }
+    // One evidence line per attempted candidate: the raw timeout shape the
+    // single-transition dump prints, prefixed `sweep:` so the log names
+    // WHICH vid was refused.
+    for &(vid, outcome) in &report.attempts[..report.attempts_len] {
+        match outcome {
+            mmpolicy::PstateTransition::Applied => serial_println!(
+                "pstate: sweep: fid {LOW_FID} vid {vid:#x} latched (PERF_STATUS reported it back)"
+            ),
+            mmpolicy::PstateTransition::Timeout { status, ctl, .. } => match ctl {
+                Some(ctl) => serial_println!(
+                    "pstate: sweep: readback timeout: PERF_STATUS={status:#x} PERF_CTL={ctl:#x} requested fid={LOW_FID} vid={vid:#x}"
+                ),
+                None => serial_println!(
+                    "pstate: sweep: readback timeout: PERF_STATUS={status:#x} PERF_CTL=#GP requested fid={LOW_FID} vid={vid:#x}"
+                ),
+            },
+            mmpolicy::PstateTransition::WriteFaulted { .. } => serial_println!(
+                "pstate: sweep: fid {LOW_FID} vid {vid:#x} - the target write faulted (#GP)"
+            ),
+            mmpolicy::PstateTransition::ReadbackFaulted { .. } => serial_println!(
+                "pstate: sweep: fid {LOW_FID} vid {vid:#x} - the readback faulted (#GP)"
+            ),
+        }
+    }
+    let accepted = match report.applied_vid {
+        Some(vid) => {
+            // The CPU accepted fid 6 at this VID — readback-verified, the
+            // same bar the boot-VID pair always had to clear. Adopt it as
+            // the governor's persistent low pair: no longer an invented
+            // voltage, but one the hardware acknowledged.
+            let verified = mmpolicy::perf_ctl_pair(perf_ctl, LOW_FID, vid);
+            LOW_PERF_CTL.store(verified, Ordering::Relaxed);
+            serial_println!(
+                "pstate: sweep verdict: fid {LOW_FID} latched at vid {vid:#x} - adopting the verified pair (IA32_PERF_CTL={verified:#x})"
+            );
+            true
+        }
+        None => {
+            // Every candidate refused: exactly today's outcome, with the
+            // sweep's restore as the last word.
+            ENABLED.store(false, Ordering::Relaxed);
+            let boot = BOOT_PERF_CTL.load(Ordering::Relaxed);
+            if report.restored {
+                serial_println!(
+                    "pstate: sweep verdict: fid {LOW_FID} refused at all {} tested VIDs - boot P-state restored (IA32_PERF_CTL={boot:#x}), governor off",
+                    report.attempts_len
+                );
+            } else {
+                serial_println!(
+                    "pstate: sweep verdict: fid {LOW_FID} refused at all {} tested VIDs - boot P-state restore FAILED, governor off (P-state unknown)",
+                    report.attempts_len
+                );
+            }
+            false
+        }
+    };
+    if !accepted {
+        return;
+    }
+    // The governor engages with a low pair the CPU actually accepted: the
+    // park path no longer touches the MSR on every wake (the old pair
+    // restored to max on every PIT/USB wake, so the effective frequency was
+    // ~max always). Every write it will ever make is readback-verified.
     ENABLED.store(true, Ordering::Relaxed);
     HIGH.store(false, Ordering::Relaxed);
     DECAY.store(0, Ordering::Relaxed);

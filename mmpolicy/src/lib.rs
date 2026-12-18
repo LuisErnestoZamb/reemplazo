@@ -2966,7 +2966,9 @@ pub enum PstateTransition {
 }
 
 /// The fixed wiring of one bounded transition: which MSRs to drive and how
-/// long the readback may run.
+/// long the readback may run. Plain data (a value the caller may hand to
+/// several attempts in a row — the sweep does exactly that), hence `Copy`.
+#[derive(Clone, Copy)]
 pub struct PstateTransitionIo {
     /// The target register (`IA32_PERF_CTL` in the kernel, 0x199).
     pub ctl_msr: u32,
@@ -3040,6 +3042,107 @@ pub fn pstate_transition<M: PstateMsr, T: FnMut() -> u64>(
         }
         core::hint::spin_loop();
     }
+}
+
+/// The sweep's target shape: the same `IA32_PERF_CTL` value with **both**
+/// the FID (bits 15:8) and the VID (bits 7:0) replaced, keeping every higher
+/// bit untouched (the real machine's register carries set bits above bit 16
+/// that must survive the sweep — the 2026-12-17 capture shows
+/// `PERF_CTL=0x625` against a boot `0xb25`, i.e. only the low two bytes
+/// differ). With the boot VID this is exactly [`perf_ctl_low`].
+pub const fn perf_ctl_pair(perf_ctl: u64, fid: u8, vid: u8) -> u64 {
+    (perf_ctl & !0xFFFF) | ((fid as u64) << 8) | vid as u64
+}
+
+/// Maximum candidates one [`pstate_vid_sweep`] call will attempt. The
+/// documented candidate set (the boot VID plus ±2 steps) fits with room to
+/// spare; a longer caller list is truncated and reported, never silently
+/// attempted past the bound.
+pub const PSTATE_VID_SWEEP_CAP: usize = 5;
+
+/// What one diagnostic VID sweep did, carrying the per-candidate evidence
+/// the caller prints (issue #26: the next hardware cycle must show *which*
+/// candidate failed, not only that the ratio was refused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PstateSweepReport {
+    /// One attempt per candidate, in candidate order: `(requested vid,
+    /// outcome)`. Entries at or above [`PstateSweepReport::attempts_len`]
+    /// are fillers and carry no evidence.
+    pub attempts: [(u8, PstateTransition); PSTATE_VID_SWEEP_CAP],
+    /// How many entries of [`PstateSweepReport::attempts`] are evidence.
+    pub attempts_len: usize,
+    /// The caller passed more candidates than [`PSTATE_VID_SWEEP_CAP`]; the
+    /// tail was **not** attempted (and the verdict only covers what ran).
+    pub truncated: bool,
+    /// The VID whose transition latched (`Applied`), ending the sweep early.
+    /// `None` when every attempted candidate was refused (or none ran).
+    pub applied_vid: Option<u8>,
+    /// Whether the sweep's final boot-restore write landed — attempted after
+    /// every sweep, accepted or not, so the firmware's P-state is the last
+    /// word. `false` also covers an insane boot FID (never written back).
+    pub restored: bool,
+}
+
+/// One diagnostic VID sweep: attempt the same FID through a small,
+/// documented set of candidate VIDs — one bounded [`pstate_transition`]
+/// each — and leave the firmware's boot P-state as the last word.
+///
+/// The 2026-12-17 real-hardware evidence (MacBook2,1 T7400, kernel b079dd1):
+/// the write of fid 6 / boot vid 0x25 lands in `IA32_PERF_CTL` (the
+/// readback shows it verbatim, no #GP) yet `IA32_PERF_STATUS` stays at the
+/// boot fid for the whole bounded poll — the CPU refuses the transition
+/// silently. A refused *write* is indistinguishable from a refused
+/// `(FID, VID)` *pair*, so the sweep brackets the neighbourhood: the boot
+/// VID is the known-failing baseline and ±2 VID steps ask whether ANY
+/// voltage makes the ratio acceptable.
+///
+/// Every attempt runs inside the caller's existing bounds (`io`), and every
+/// failed attempt already restored the boot value inside
+/// [`pstate_transition`]. After the loop — accepted or not — one final boot
+/// restore write is issued. An accepted candidate is **reported, never
+/// adopted here**: whether the verified pair becomes the governor's low
+/// state is the caller's decision (this crate owns the evidence, not the
+/// power policy). The same fail-safe rules as the transition itself apply to
+/// the final restore: an insane boot FID is never written back, and the
+/// retreat is deliberately not re-verified (the boot value is the
+/// firmware's own state; verifying it would be circular).
+pub fn pstate_vid_sweep<M: PstateMsr, T: FnMut() -> u64>(
+    msr: &mut M,
+    boot_ctl: u64,
+    fid: u8,
+    vids: &[u8],
+    io: PstateTransitionIo,
+    ticks: &mut T,
+) -> PstateSweepReport {
+    let mut report = PstateSweepReport {
+        // Fillers: entries at or above `attempts_len` are never read.
+        attempts: [(0, PstateTransition::Applied); PSTATE_VID_SWEEP_CAP],
+        attempts_len: 0,
+        truncated: false,
+        applied_vid: None,
+        restored: false,
+    };
+    for &vid in vids {
+        if report.attempts_len == PSTATE_VID_SWEEP_CAP {
+            report.truncated = true;
+            break;
+        }
+        let target = perf_ctl_pair(boot_ctl, fid, vid);
+        let outcome = pstate_transition(msr, target, boot_ctl, io, ticks);
+        let applied = matches!(outcome, PstateTransition::Applied);
+        report.attempts[report.attempts_len] = (vid, outcome);
+        report.attempts_len += 1;
+        if applied {
+            report.applied_vid = Some(vid);
+            break;
+        }
+    }
+    // The sweep's last word is the firmware's boot P-state: one explicit
+    // restore write after the loop, accepted or not (the same fail-safe rule
+    // as the transition's internal restore — never write an insane boot
+    // value, and never re-verify the state we retreated to).
+    report.restored = fid_is_sane(perf_ctl_fid(boot_ctl)) && msr.write(io.ctl_msr, boot_ctl);
+    report
 }
 
 /// Sanity range for an `IA32_TEMPERATURE_TARGET` TCC activation value (C).
@@ -3759,6 +3862,190 @@ mod power_thermal_tests {
             }
         );
         assert_eq!(msr.wrote(), [(TEST_CTL, 0x0625)], "no restore write at all");
+    }
+
+    /// A scripted MSR pair for [`pstate_vid_sweep`]'s tests. PERF_STATUS
+    /// reports the boot state until a PERF_CTL write whose (FID, VID) matches
+    /// `accept_vid` lands (then it reports `accepted_status`); PERF_CTL
+    /// echoes the last written value — the real machine's documented
+    /// behaviour, "the write lands, the ratio never reports back". Every
+    /// accepted write is recorded in order so the tests can assert the
+    /// restore sequencing across the whole sweep (one restore per failed
+    /// attempt, plus the sweep's final one).
+    struct SweepMsr {
+        /// PERF_STATUS while the target is refused: the boot state.
+        boot_status: u64,
+        /// PERF_STATUS once the accepted candidate's write lands.
+        accepted_status: u64,
+        /// The VID the CPU accepts (`None` = everything is refused).
+        accept_vid: Option<u8>,
+        /// PERF_CTL echo of the last written value.
+        ctl: u64,
+        writes: [(u32, u64); 24],
+        write_count: usize,
+    }
+
+    impl SweepMsr {
+        /// A machine that boots at `boot_ctl` and refuses every fid-6
+        /// candidate (the 2026-12-17 real-hardware shape).
+        fn refusing(boot_ctl: u64) -> Self {
+            Self {
+                boot_status: perf_ctl_pair(
+                    boot_ctl,
+                    perf_ctl_fid(boot_ctl),
+                    perf_ctl_vid(boot_ctl),
+                ),
+                accepted_status: 0,
+                accept_vid: None,
+                ctl: boot_ctl,
+                writes: [(0, 0); 24],
+                write_count: 0,
+            }
+        }
+    }
+
+    impl PstateMsr for SweepMsr {
+        fn read(&mut self, msr: u32) -> Option<u64> {
+            if msr == TEST_CTL {
+                return Some(self.ctl);
+            }
+            assert_eq!(msr, TEST_STATUS, "the sweep reads only these MSRs");
+            let latched =
+                matches!(self.accept_vid, Some(vid) if self.ctl == perf_ctl_pair(0, 6, vid));
+            Some(if latched {
+                self.accepted_status
+            } else {
+                self.boot_status
+            })
+        }
+
+        fn write(&mut self, msr: u32, value: u64) -> bool {
+            assert_eq!(msr, TEST_CTL, "the sweep writes only PERF_CTL");
+            assert!(self.write_count < self.writes.len(), "write log overflow");
+            self.writes[self.write_count] = (msr, value);
+            self.write_count += 1;
+            self.ctl = value;
+            true
+        }
+    }
+
+    /// The sweep's target shape: FID and VID replaced together, every higher
+    /// bit preserved, and with the boot VID exactly the value
+    /// [`perf_ctl_low`] produces (the frequency-only clamp).
+    #[test]
+    fn perf_ctl_pair_replaces_fid_and_vid_and_keeps_higher_bits() {
+        // The documented 2026-12-17 baseline pair and its ±2-step neighbours.
+        assert_eq!(perf_ctl_pair(0x0B25, 6, 0x25), 0x0625);
+        assert_eq!(perf_ctl_pair(0x0B25, 6, 0x23), 0x0623);
+        assert_eq!(perf_ctl_pair(0x0B25, 6, 0x27), 0x0627);
+        assert_eq!(perf_ctl_pair(0x0B25, 6, 0x22), 0x0622);
+        assert_eq!(perf_ctl_pair(0x0B25, 6, 0x28), 0x0628);
+        // Higher bits (a set bit 32 among them) survive both replacements.
+        assert_eq!(perf_ctl_pair(0x1_0000_0B25, 6, 0x22), 0x1_0000_0622);
+        assert_eq!(
+            perf_ctl_pair(0xFFFF_FFFF_FFFF_0B25, 6, 0x28),
+            0xFFFF_FFFF_FFFF_0628
+        );
+        // With the boot VID the pair is the frequency-only clamp.
+        for fid in [6u8, 11, 13] {
+            assert_eq!(perf_ctl_pair(0x0B25, fid, 0x25), perf_ctl_low(0x0B25, fid));
+        }
+    }
+
+    /// The sweep's refuse-everything shape over the exact documented
+    /// candidate set: every candidate is one bounded transition that times
+    /// out with the write landed, the boot value is written back after EVERY
+    /// failed attempt, and one final restore ends the sweep with the
+    /// firmware's state as the last word.
+    #[test]
+    fn vid_sweep_refuses_every_candidate_restoring_after_each_and_at_the_end() {
+        let mut msr = SweepMsr::refusing(0x0B25);
+        let vids = [0x25u8, 0x23, 0x27, 0x22, 0x28];
+        let mut frozen = || 0u64;
+        let report = pstate_vid_sweep(&mut msr, 0x0B25, 6, &vids, io(2, 3), &mut frozen);
+        assert_eq!(report.attempts_len, 5, "every candidate was attempted");
+        assert_eq!(report.applied_vid, None, "nothing latched");
+        assert!(report.restored, "the final restore landed");
+        assert!(!report.truncated);
+        for (i, &(vid, outcome)) in report.attempts[..report.attempts_len].iter().enumerate() {
+            let target = perf_ctl_pair(0x0B25, 6, vid);
+            assert_eq!(
+                outcome,
+                PstateTransition::Timeout {
+                    status: 0x0B25,
+                    ctl: Some(target),
+                    fid: 6,
+                    vid,
+                    restored: true,
+                },
+                "candidate {i} (vid {vid:#x}) carries its own raw evidence"
+            );
+        }
+        // 5 targets + 5 per-attempt restores + 1 final restore, in order.
+        assert_eq!(msr.write_count, 11);
+        for (i, &vid) in vids.iter().enumerate() {
+            assert_eq!(msr.writes[2 * i], (TEST_CTL, perf_ctl_pair(0x0B25, 6, vid)));
+            assert_eq!(
+                msr.writes[2 * i + 1],
+                (TEST_CTL, 0x0B25),
+                "the boot value is back before candidate {} is tried",
+                i + 1
+            );
+        }
+        assert_eq!(
+            msr.writes[10],
+            (TEST_CTL, 0x0B25),
+            "the sweep's final restore is the last write"
+        );
+    }
+
+    /// An accepted candidate terminates the sweep early — candidates after
+    /// it are never attempted — and the final restore still hands the boot
+    /// P-state back: the sweep REPORTS the verified pair, it does not hold
+    /// it (adoption is the caller's decision).
+    #[test]
+    fn vid_sweep_stops_at_the_accepting_candidate_and_still_restores_boot() {
+        let mut msr = SweepMsr::refusing(0x0B25);
+        // The third candidate (0x27) is the one the CPU accepts.
+        msr.accept_vid = Some(0x27);
+        msr.accepted_status = 0x0627;
+        let vids = [0x25u8, 0x23, 0x27, 0x22, 0x28];
+        let mut frozen = || 0u64;
+        let report = pstate_vid_sweep(&mut msr, 0x0B25, 6, &vids, io(2, 3), &mut frozen);
+        assert_eq!(report.applied_vid, Some(0x27));
+        assert_eq!(report.attempts_len, 3, "candidates 4 and 5 never ran");
+        assert_eq!(report.attempts[2], (0x27, PstateTransition::Applied));
+        assert!(report.restored, "the final restore landed");
+        assert!(!report.truncated);
+        // 2 failed candidates (target + restore each), the accepted target,
+        // then the sweep's final restore — nothing else.
+        assert_eq!(msr.write_count, 6);
+        assert_eq!(msr.writes[0], (TEST_CTL, 0x0625));
+        assert_eq!(msr.writes[1], (TEST_CTL, 0x0B25));
+        assert_eq!(msr.writes[2], (TEST_CTL, 0x0623));
+        assert_eq!(msr.writes[3], (TEST_CTL, 0x0B25));
+        assert_eq!(msr.writes[4], (TEST_CTL, 0x0627));
+        assert_eq!(
+            msr.writes[5],
+            (TEST_CTL, 0x0B25),
+            "the accepted pair is reported, not held"
+        );
+    }
+
+    /// An over-cap candidate list is truncated honestly: the cap bounds the
+    /// attempts, the flag says the verdict is partial, and the final restore
+    /// still lands.
+    #[test]
+    fn vid_sweep_refuses_to_attempt_beyond_the_cap() {
+        let mut msr = SweepMsr::refusing(0x0B25);
+        let vids = [0x25u8, 0x23, 0x27, 0x22, 0x28, 0x21, 0x29];
+        let mut frozen = || 0u64;
+        let report = pstate_vid_sweep(&mut msr, 0x0B25, 6, &vids, io(2, 3), &mut frozen);
+        assert_eq!(report.attempts_len, PSTATE_VID_SWEEP_CAP);
+        assert!(report.truncated, "the tail is reported, never silent");
+        assert_eq!(report.applied_vid, None);
+        assert!(report.restored);
+        assert_eq!(msr.write_count, 11, "the cap bounds the writes too");
     }
 
     /// The clamp holds a request inside `[lo, hi]` in both directions.

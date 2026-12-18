@@ -69,9 +69,24 @@ pub(crate) mod tests {
             init.contains("mmpolicy::perf_ctl_low") && init.contains("LOW_FID"),
             "init computes the low P-state from the boot value (conservative clamp)"
         );
+        // The 2026-12-17 diagnostic pass: the control write validates the
+        // readback machinery against the boot state itself before anything
+        // else is attempted, and the fid-6 VID sweep runs through the
+        // host-tested seam, one bounded transition per candidate. (The
+        // projection blanks literal contents, so the reason strings are
+        // pinned on the raw source.)
         assert!(
-            init.contains("transition(low"),
-            "init sets the low P-state persistently (once at boot), readback-verified"
+            init.contains("transition(perf_ctl"),
+            "the control write validates the readback machinery against the boot state"
+        );
+        assert!(
+            init.contains("mmpolicy::pstate_vid_sweep(") && init.contains("SWEEP_VIDS"),
+            "the fid-6 VID sweep runs through the host-tested seam, one bounded transition per candidate"
+        );
+        assert!(
+            raw("kernel/src/pstate.rs")
+                .contains("the readback machinery is broken, vid sweep cancelled"),
+            "a control write that cannot latch cancels the sweep loudly, never silently"
         );
         let probe = index_of(init, "read_msr(IA32_PERF_CTL)", "init");
         let enable = index_of(init, "ENABLED.store(true", "init");
