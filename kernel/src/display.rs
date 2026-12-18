@@ -33,7 +33,11 @@
 //! unchanged.
 
 use crate::bootinfo::PhysAddr;
-use gma950::{Mmio, MmioError, Mode, ModeSetResult, PanelSync, SyncPolarity};
+use gma950::{
+    Mmio, MmioError, Mode, ModeSetResult, PIPEBSTAT_VBLANK_INTERRUPT_STATUS, PanelSync,
+    QuiesceStage, QuiesceTimeout, REG_PIPEBDSL, REG_PIPEBSTAT, SyncPolarity,
+    pipebstat_vblank_pending, pipedsl_line,
+};
 
 /// IA32_MTRRCAP: VCNT (bits 7:0) = number of variable MTRRs, bit 8 = fix, bit 10 = WC.
 const IA32_MTRRCAP: u32 = 0xFE;
@@ -528,7 +532,41 @@ impl Bar0Mmio {
         }
         Some(addr)
     }
+
+    /// One inter-poll delay for the bounded quiescence waits below:
+    /// [`crate::power::wait_ms`]`(1)` — the kernel's canonical millisecond
+    /// wait.
+    ///
+    /// The waits run on the boot path after `arm_interrupts` (main.rs arms
+    /// the IDT/PIC/PIT before `modeset_to_boot_framebuffer`), so the tick
+    /// counter advances and `wait_ms` hlt-sleeps one PIT tick per call —
+    /// bounded by construction. One tick (0–10 ms at the 100 Hz PIT) also
+    /// keeps two consecutive PIPEDSL samples further apart than one
+    /// scanline period (~92 µs at the DMT 1024x768@60 timing), so "two
+    /// equal samples" cannot fire on a pipe that is still scanning out.
+    fn inter_poll_delay() {
+        crate::power::wait_ms(1);
+    }
 }
+
+/// The bounded quiescence waits the gma950 crate's `Mmio` trait REQUIRES
+/// (rev `00f558e`), expressed as iteration caps.
+///
+/// Conversion assumption (documented, not invented): the trait leaves the
+/// cap's unit and the inter-poll delay to the implementor — its own tests
+/// model a cap expiry as an immediate error, so only "bounded, real status
+/// register, `Err` on exhaustion" is normative — and pins the upstream
+/// bounds at 50 ms (vblank) / 100 ms (pipe-off). This backend spends one
+/// poll interval in [`Bar0Mmio::inter_poll_delay`] (`wait_ms(1)`) and
+/// converts each upstream millisecond bound 1:1 into a poll count. The PIT
+/// tick is 100 Hz, so a `wait_ms(1)` call quantizes to a single tick
+/// (0–10 ms): each poll costs one tick and the caps bound the waits at
+/// ≤ 50 / ≤ 100 ticks (≤ ~500 ms / ~1000 ms worst case) — strictly bounded,
+/// and several vblank periods wide either way.
+const VBLANK_POLL_CAP: u32 = 50;
+/// See [`VBLANK_POLL_CAP`]: 100 polls model upstream's 100 ms pipe-off
+/// bound the same way.
+const PIPE_OFF_POLL_CAP: u32 = 100;
 
 impl Mmio for Bar0Mmio {
     fn read32(&mut self, reg: u32) -> u32 {
@@ -563,6 +601,95 @@ impl Mmio for Bar0Mmio {
         // write, no Rust reference to device memory.
         unsafe { core::ptr::write_volatile(addr as *mut u32, value) };
         Ok(())
+    }
+
+    /// Bounded vblank wait — one of the two quiescence waits the crate's
+    /// `Mmio` trait makes REQUIRED (rev `00f558e`).
+    ///
+    /// Per the trait contract (upstream `intel_wait_for_vblank`, Linux
+    /// v2.6.39): clear the sticky vblank status FIRST — PIPEBSTAT is
+    /// write-1-to-clear, so the clear writes the read value OR the vblank
+    /// bit back, and a stale bit latched BEFORE the preceding plane-disable
+    /// write cannot satisfy this wait — then poll the bit until a real
+    /// vblank sets it again.
+    ///
+    /// Fail-closed: a PIPEBSTAT outside the BAR0 window (no read could ever
+    /// see the bit) and a refused clear (the sticky bit would stay set, so
+    /// the poll could be satisfied by the stale bit) both return the
+    /// timeout immediately; cap exhaustion returns it after
+    /// [`VBLANK_POLL_CAP`] polls. Every register access goes through the
+    /// bounded adapter path (`window()`/`read32`/`write32` — the
+    /// `IDENTITY_MAP_LIMIT` bound lives inside them); no raw derefs here.
+    /// The restore maps this timeout to `RestoreError::Quiesce` and STOPS.
+    fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {
+        if self.window(REG_PIPEBSTAT).is_none() {
+            serial_println!(
+                "FATAL: gma: modeset: register {:#07x} + 4 exceeds BAR0 window (base {:#010x}) — vblank wait cannot run",
+                REG_PIPEBSTAT,
+                self.base
+            );
+            return Err(QuiesceTimeout {
+                stage: QuiesceStage::Vblank,
+            });
+        }
+        let stat = self.read32(REG_PIPEBSTAT);
+        // W1C: writing the read value OR the vblank bit clears the sticky
+        // status.
+        let cleared = self.write32(REG_PIPEBSTAT, stat | PIPEBSTAT_VBLANK_INTERRUPT_STATUS);
+        if cleared.is_err() {
+            return Err(QuiesceTimeout {
+                stage: QuiesceStage::Vblank,
+            });
+        }
+        for _ in 0..VBLANK_POLL_CAP {
+            if pipebstat_vblank_pending(self.read32(REG_PIPEBSTAT)) {
+                return Ok(());
+            }
+            Self::inter_poll_delay();
+        }
+        Err(QuiesceTimeout {
+            stage: QuiesceStage::Vblank,
+        })
+    }
+
+    /// Bounded pipe-off wait — the second REQUIRED quiescence wait (rev
+    /// `00f558e`).
+    ///
+    /// Per the trait contract (upstream `intel_wait_for_pipe_off` on this
+    /// pre-Gen4 part): a disabled pipe produces no more vblanks, so the
+    /// wait polls PIPEDSL and treats a SETTLED scanline — two samples one
+    /// inter-poll delay apart reading the same line — as the pipe stopped.
+    ///
+    /// Fail-closed: a PIPEDSL outside the BAR0 window refuses immediately —
+    /// a refused read returns the neutral 0, so two refusals would
+    /// otherwise "settle" at 0 with no hardware condition behind them;
+    /// cap exhaustion returns the timeout after [`PIPE_OFF_POLL_CAP`]
+    /// polls. Every read goes through the bounded adapter path — no raw
+    /// derefs here. The restore maps this timeout to
+    /// `RestoreError::Quiesce` and STOPS.
+    fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {
+        if self.window(REG_PIPEBDSL).is_none() {
+            serial_println!(
+                "FATAL: gma: modeset: register {:#07x} + 4 exceeds BAR0 window (base {:#010x}) — pipe-off wait cannot run",
+                REG_PIPEBDSL,
+                self.base
+            );
+            return Err(QuiesceTimeout {
+                stage: QuiesceStage::PipeOff,
+            });
+        }
+        let mut last = pipedsl_line(self.read32(REG_PIPEBDSL));
+        for _ in 0..PIPE_OFF_POLL_CAP {
+            Self::inter_poll_delay();
+            let line = pipedsl_line(self.read32(REG_PIPEBDSL));
+            if line == last {
+                return Ok(());
+            }
+            last = line;
+        }
+        Err(QuiesceTimeout {
+            stage: QuiesceStage::PipeOff,
+        })
     }
 }
 

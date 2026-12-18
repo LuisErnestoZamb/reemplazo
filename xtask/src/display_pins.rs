@@ -485,4 +485,139 @@ pub(crate) mod tests {
             "the old blanket catch-all message (any variant 'rolled back') must never return"
         );
     }
+
+    /// The gma950 git dependency is pinned to the quiescence-contract rev —
+    /// the FULL 00f558e hash (the one that makes `wait_vblank` /
+    /// `wait_pipe_off` REQUIRED on the `Mmio` trait with no default
+    /// bodies), never the pre-quiescence 6757869 pin.
+    #[test]
+    fn the_gma950_dependency_is_pinned_to_the_quiescence_contract_rev() {
+        let manifest = raw("kernel/Cargo.toml");
+        assert!(
+            manifest.contains("rev = \"00f558e6ea6030b3ec1ccd5d106491413231cb32\""),
+            "gma950 must be pinned to the full 00f558e hash — the quiescence-contract rev"
+        );
+        assert!(
+            !manifest.contains("6757869e4460735a357e29157e483a5a5531ea0d"),
+            "the pre-quiescence 6757869 pin must not come back"
+        );
+    }
+
+    /// The two REQUIRED quiescence waits (gma950 00f558e) exist on
+    /// `Bar0Mmio`, poll the real status registers ONLY through the bounded
+    /// adapter path (no raw volatile derefs inside the waits), carry
+    /// upstream's 50 ms / 100 ms bounds as documented poll caps, and fail
+    /// closed: every refusal/exhaustion path returns `Err(QuiesceTimeout)`
+    /// naming its stage — `Ok` only behind the real hardware condition.
+    #[test]
+    fn the_quiescence_waits_poll_the_bounded_path_and_fail_closed() {
+        let source = code(DISPLAY);
+        let adapter = block_after(&source, "impl Mmio for Bar0Mmio {", "display.rs");
+
+        for signature in [
+            "fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {",
+            "fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {",
+        ] {
+            assert!(
+                adapter.contains(signature),
+                "Bar0Mmio must implement the crate's REQUIRED quiescence method: {signature}"
+            );
+        }
+
+        let vblank = block_after(
+            &source,
+            "fn wait_vblank(&mut self) -> Result<(), QuiesceTimeout> {",
+            "display.rs: Bar0Mmio::wait_vblank",
+        );
+        let pipe_off = block_after(
+            &source,
+            "fn wait_pipe_off(&mut self) -> Result<(), QuiesceTimeout> {",
+            "display.rs: Bar0Mmio::wait_pipe_off",
+        );
+
+        // Both waits poll the real status registers through the bounded
+        // helpers, own a bounded inter-poll delay, and never dereference
+        // MMIO themselves.
+        for (body, name) in [(&vblank, "wait_vblank"), (&pipe_off, "wait_pipe_off")] {
+            assert!(
+                body.contains("self.read32(") && body.contains("self.window("),
+                "{name} must poll through the bounded adapter path (window/read32), not raw derefs"
+            );
+            assert!(
+                !body.contains("read_volatile") && !body.contains("write_volatile"),
+                "{name} must not dereference MMIO outside the bounded path"
+            );
+            assert!(
+                body.contains("Self::inter_poll_delay()"),
+                "{name} must own a bounded inter-poll delay (the crate exposes no sleep)"
+            );
+        }
+
+        // vblank: the sticky W1C clear (read value OR the vblank bit, the
+        // upstream idiom) comes BEFORE the poll, the only Ok sits behind the
+        // real status predicate, and the timeout names its stage.
+        assert!(
+            vblank.contains("self.write32(")
+                && vblank.contains("PIPEBSTAT_VBLANK_INTERRUPT_STATUS"),
+            "wait_vblank must clear the sticky status with the upstream write-1-to-clear idiom before polling"
+        );
+        let clear = index_of(
+            vblank,
+            "self.write32(",
+            "wait_vblank: the sticky-status clear",
+        );
+        let pending = index_of(
+            vblank,
+            "pipebstat_vblank_pending(",
+            "wait_vblank: the real status predicate",
+        );
+        assert!(
+            clear < pending,
+            "wait_vblank must clear the sticky bit BEFORE polling for a fresh vblank"
+        );
+        let ok = index_of(vblank, "return Ok(())", "wait_vblank: the success return");
+        assert!(
+            pending < ok,
+            "wait_vblank may return Ok only after the real vblank-status predicate fires"
+        );
+        assert!(
+            vblank.contains("QuiesceStage::Vblank"),
+            "wait_vblank must name its stage on the timeout paths"
+        );
+
+        // pipe-off: PIPEDSL settle — two samples one delay apart reading the
+        // same line — and its own stage on the timeout paths.
+        assert!(
+            pipe_off.contains("pipedsl_line(") && pipe_off.contains("REG_PIPEBDSL"),
+            "wait_pipe_off must poll the PIPEDSL scanline through the crate's decoder"
+        );
+        let settle = index_of(pipe_off, "line == last", "wait_pipe_off: the settle test");
+        let ok = index_of(
+            pipe_off,
+            "return Ok(())",
+            "wait_pipe_off: the success return",
+        );
+        assert!(
+            settle < ok,
+            "wait_pipe_off may return Ok only when the scanline settled"
+        );
+        assert!(
+            pipe_off.contains("QuiesceStage::PipeOff"),
+            "wait_pipe_off must name its stage on the timeout paths"
+        );
+
+        // The caps are the documented conversion of upstream's 50 ms / 100 ms
+        // bounds (one `wait_ms(1)` poll interval), and each wait's loop
+        // actually runs its own cap.
+        assert!(
+            source.contains("const VBLANK_POLL_CAP: u32 = 50;")
+                && source.contains("const PIPE_OFF_POLL_CAP: u32 = 100;"),
+            "the poll caps must pin upstream's 50 ms / 100 ms quiescence bounds as documented iteration caps"
+        );
+        assert!(
+            vblank.contains("for _ in 0..VBLANK_POLL_CAP {")
+                && pipe_off.contains("for _ in 0..PIPE_OFF_POLL_CAP {"),
+            "each wait's bounded loop must run its own documented cap"
+        );
+    }
 }

@@ -143,8 +143,17 @@ rtc = { path = "../rtc" }
 # fallible (`MmioError::WriteRefused` — a refused write aborts the transaction
 # into rollback instead of faking a success) and readbacks every programmed
 # register (`ModeSetResult::RegReadbackMismatch`); `kernel/src/display.rs`'s
-# `Bar0Mmio` implements the new signature.
-gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "6757869e4460735a357e29157e483a5a5531ea0d" }
+# `Bar0Mmio` implements the new signature. Rev 00f558e makes the two
+# quiescence waits REQUIRED on the `Mmio` trait (`wait_vblank` /
+# `wait_pipe_off`, no default bodies): the restore proves the plane/pipe
+# stopped scanning before it touches the scanned-out values, mapping a wait
+# timeout to `RestoreError::Quiesce` and stopping — fail-closed;
+# `Bar0Mmio` polls the real status registers (PIPEBSTAT write-1-to-clear,
+# PIPEDSL settle) through the bounded window path. This rev is not on the
+# GitHub remote yet (the drivers repo holds the push behind its own review
+# gate), so it rides the warm cargo git cache seeded from the sibling
+# `drivers` checkout — the warm-cache resolution this pinning note describes.
+gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "00f558e6ea6030b3ec1ccd5d106491413231cb32" }
 # COM1 register I/O (polled TX/RX): default features are empty — no
 # nightly, no alloc; only `bitflags` beyond it.
 uart_16550 = "0.9"
