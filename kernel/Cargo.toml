@@ -162,11 +162,44 @@ rtc = { path = "../rtc" }
 # "write ignored/clamped at write time" from "changed later" in one
 # hardware log; the write sequence, rollback and fail-closed contract are
 # unchanged (diagnosis-only — the 2026-12-18 MacBook FP0_B FATAL stopped at
-# the table's first entry and carried no values). Neither rev is on the
-# GitHub remote yet (the drivers repo holds the push behind its own review
-# gate), so they ride the warm cargo git cache seeded from the sibling
-# `drivers` checkout — the warm-cache resolution this pinning note
-# describes.
+# the table's first entry and carried no values). Drivers rev 00f558e
+# through fb0dd45 are on the GitHub remote and this pin resolves cold.
+#
+# PENDING PIN BUMP (2026-12-19 quiesce fix): drivers rev 3a2c695 (LOCAL ONLY
+# — the drivers repo has not pushed it) makes `modeset_transactional`
+# quiesce the firmware-owned scanout before the first PLL/modeset write.
+# The 2026-12-19 hardware run proved why: the firmware boots with pipe B
+# enabled driving the LVDS panel (PIPEBCONF=0x80000000, DPLL_B VCO on,
+# native 1280x800 timing), and on 945 silicon every write to
+# FP0_B/FP1_B/DPLL_B and the pipe-timing block of an ENABLED pipe is
+# ignored (the immediate readbacks recorded the firmware's values). The
+# quiesce — upstream's DPMS-off teardown (plane off → flush → bounded
+# vblank wait → pipe off → bounded PIPEDSL settle → LVDS port off → DPLL
+# VCO off), each step with a bounded readback acknowledgment — is the
+# fix, and it alone is not enough: the kernel side must ALSO change, and
+# those kernel-side changes RIDE THE PIN-BUMP COMMIT, not this tree:
+#
+#   1. DSPBADDR takes the surface address in graphics/GTT space, NOT the
+#      CPU aperture address: the firmware ran the framebuffer (aperture
+#      base = BAR2/GMADR) with DSPBADDR=0x00000000, and the 2026-12-19 run
+#      proved a write of the CPU aperture address 0xc0000000 is ignored
+#      (the register kept 0x00000000 — beyond the GTT's 256 MiB
+#      graphics-address window). `modeset_to_boot_framebuffer` must
+#      program `fb_base - GMADR` (0 for the boot fb) and the probe's
+#      base_ok must judge the same quantity, or a successful quiesced
+#      modeset still fails the self-check on base.
+#   2. The entry-state evidence print (both pipe-confs, both planes,
+#      both DPLLs, LVDS select) before the modeset — the read that made
+#      the 2026-12-19 diagnosis decidable, kept in every future log.
+#
+# Both compile against fb0dd45 AND 3a2c695 (the API is unchanged); they
+# were held out of this tree because any kernel code change reshuffles
+# the release codegen partitioning and the stack-budget gate's modeled
+# call edges with it (the `sched::exit` / `with_current_process::<i64,
+# _>` edges) — that work belongs in the same gated commit that activates
+# the fix. The pin bump to 3a2c695 must therefore ride the next push of
+# the drivers repo TOGETHER with the two kernel-side changes above —
+# never point this pin at a commit the remote does not have.
 gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "fb0dd45cf36822be0522430e8520abe0cc3e0cdf" }
 # COM1 register I/O (polled TX/RX): default features are empty — no
 # nightly, no alloc; only `bitflags` beyond it.
