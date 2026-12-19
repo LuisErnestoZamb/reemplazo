@@ -447,10 +447,10 @@ pub(crate) mod tests {
             "ModeSetResult::DpllWrite",
             "ModeSetResult::LvdsWrite",
             "ModeSetResult::PipeTimingWrite",
-            "ModeSetResult::DpllReadbackMismatch",
-            "ModeSetResult::PipeReadbackMismatch",
-            "ModeSetResult::PlaneReadbackMismatch",
-            "ModeSetResult::RegReadbackMismatch { reg }",
+            "ModeSetResult::DpllReadbackMismatch(report)",
+            "ModeSetResult::PipeReadbackMismatch(report)",
+            "ModeSetResult::PlaneReadbackMismatch(report)",
+            "ModeSetResult::RegReadbackMismatch(report)",
             "ModeSetResult::WriteRefused { reg }",
             "ModeSetResult::RestoreFailed(",
             "ModeSetResult::Timeout",
@@ -472,10 +472,20 @@ pub(crate) mod tests {
         );
         assert!(
             raw_source.contains(
-                "read back different from the written value — display state rolled back to firmware values"
+                "read back different from the written value (expected={:#010x} actual={:#010x}) — display state rolled back to firmware values"
             ),
-            "a readback mismatch must name the register and the rolled-back state"
+            "a readback mismatch must name the register, the expected AND actual values, and the rolled-back state"
         );
+        for headline in [
+            "DPLL readback mismatch (reg={:#07x} expected={:#010x} actual={:#010x})",
+            "PIPEBCONF readback mismatch (reg={:#07x} expected={:#010x} actual={:#010x})",
+            "plane readback mismatch (reg={:#07x} expected={:#010x} actual={:#010x})",
+        ] {
+            assert!(
+                raw_source.contains(headline),
+                "the dedicated readback variants must keep their honest headline with values: {headline}"
+            );
+        }
         assert!(
             raw_source.contains("no register written, firmware display state untouched"),
             "a validation refusal touched nothing — it must not claim a rollback happened"
@@ -486,20 +496,89 @@ pub(crate) mod tests {
         );
     }
 
-    /// The gma950 git dependency is pinned to the quiescence-contract rev —
-    /// the FULL 00f558e hash (the one that makes `wait_vblank` /
-    /// `wait_pipe_off` REQUIRED on the `Mmio` trait with no default
-    /// bodies), never the pre-quiescence 6757869 pin.
+    /// The modeset's readback-mismatch report prints the FULL divergence
+    /// set the crate collected before rolling back (the 2026-12-18 MacBook
+    /// FATAL stopped at the table's first entry, FP0_B, and the other
+    /// sixteen registers were never evaluated) plus the PLL-group
+    /// immediate readbacks that separate "write ignored/clamped at write
+    /// time" (`match=false`) from "changed later" (`match=true`) in one
+    /// hardware log — and every readback-mismatch arm goes through it.
+    #[test]
+    fn the_modeset_reports_every_divergence_and_the_pll_immediate_readbacks() {
+        let source = code(DISPLAY);
+        let reporter = block_after(&source, "fn report_readback_divergences(", "display.rs");
+
+        // The full set: one line per divergence, in table order — never
+        // just the first.
+        assert!(
+            reporter.contains("for divergence in report.iter() {"),
+            "the report must walk EVERY divergence the crate collected, not stop at the first"
+        );
+        // The PLL-group immediate readbacks: written vs read-back plus the
+        // match flag, for every recorded entry.
+        assert!(
+            reporter.contains("for immediate in report.pll_immediate.iter().flatten() {"),
+            "the report must print every PLL-group immediate readback"
+        );
+
+        // The value formats are emitted strings (blanked by the
+        // projection), so they are pinned on the raw text.
+        let raw_source = raw(DISPLAY);
+        for needle in [
+            "expected={:#010x} actual={:#010x}",
+            "written={:#010x} read={:#010x} match=",
+        ] {
+            assert!(
+                raw_source.contains(needle),
+                "the divergence report must print {needle}"
+            );
+        }
+
+        // All four readback-mismatch arms report through the helper, so no
+        // variant can drop the divergence set or the immediates.
+        let modeset = block_after(
+            &source,
+            "match gma950::modeset_transactional(",
+            "display.rs: the modeset result report",
+        );
+        for arm in [
+            "ModeSetResult::DpllReadbackMismatch(report) =>",
+            "ModeSetResult::PipeReadbackMismatch(report) =>",
+            "ModeSetResult::PlaneReadbackMismatch(report) =>",
+            "ModeSetResult::RegReadbackMismatch(report) =>",
+        ] {
+            assert!(modeset.contains(arm), "the report must match {arm}");
+        }
+        assert_eq!(
+            modeset
+                .matches("report_readback_divergences(&report);")
+                .count(),
+            4,
+            "every readback-mismatch arm must report the full divergence set"
+        );
+    }
+
+    /// The gma950 git dependency is pinned to the divergence-report rev —
+    /// the FULL fb0dd45 hash (which builds on the quiescence-contract
+    /// 00f558e: the `wait_vblank` / `wait_pipe_off` REQUIRED `Mmio`
+    /// methods are still there, and the readback-mismatch results now
+    /// carry the full divergence set plus the PLL-group immediate
+    /// readbacks), never the pre-quiescence 6757869 pin and never the
+    /// value-blind 00f558e pin.
     #[test]
     fn the_gma950_dependency_is_pinned_to_the_quiescence_contract_rev() {
         let manifest = raw("kernel/Cargo.toml");
         assert!(
-            manifest.contains("rev = \"00f558e6ea6030b3ec1ccd5d106491413231cb32\""),
-            "gma950 must be pinned to the full 00f558e hash — the quiescence-contract rev"
+            manifest.contains("rev = \"fb0dd45cf36822be0522430e8520abe0cc3e0cdf\""),
+            "gma950 must be pinned to the full fb0dd45 hash — the divergence-report rev on top of the quiescence contract"
         );
         assert!(
             !manifest.contains("6757869e4460735a357e29157e483a5a5531ea0d"),
             "the pre-quiescence 6757869 pin must not come back"
+        );
+        assert!(
+            !manifest.contains("rev = \"00f558e6ea6030b3ec1ccd5d106491413231cb32\""),
+            "the value-blind 00f558e pin must not come back — the readback report needs fb0dd45"
         );
     }
 

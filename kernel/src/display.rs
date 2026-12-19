@@ -35,7 +35,7 @@
 use crate::bootinfo::PhysAddr;
 use gma950::{
     Mmio, MmioError, Mode, ModeSetResult, PIPEBSTAT_VBLANK_INTERRUPT_STATUS, PanelSync,
-    QuiesceStage, QuiesceTimeout, REG_PIPEBDSL, REG_PIPEBSTAT, SyncPolarity,
+    QuiesceStage, QuiesceTimeout, REG_PIPEBDSL, REG_PIPEBSTAT, ReadbackReport, SyncPolarity,
     pipebstat_vblank_pending, pipedsl_line,
 };
 
@@ -799,6 +799,38 @@ fn mode_for_framebuffer(width: u32, height: u32) -> Option<Mode> {
     }
 }
 
+/// Report the full readback-divergence data of a failed modeset.
+///
+/// The crate collects EVERY diverging register before it rolls back (reads
+/// are side-effect-free; the rollback itself is unchanged), so the kernel
+/// prints the full set instead of only the first register — the 2026-12-18
+/// MacBook FATAL stopped at FP0_B (the readback table's first entry) and
+/// the state of the other sixteen registers was never learned. It also
+/// records what each PLL-group register read back DIRECTLY after its
+/// write, which lets the next hardware log separate "write ignored or
+/// clamped at write time" (`match=false` here, the same stale value at the
+/// final readback) from "changed later" (`match=true` here, divergent
+/// value at the final readback) without another code change.
+fn report_readback_divergences(report: &ReadbackReport) {
+    for divergence in report.iter() {
+        serial_println!(
+            "gma: modeset: readback divergence reg={:#07x} expected={:#010x} actual={:#010x}",
+            divergence.reg,
+            divergence.expected,
+            divergence.actual
+        );
+    }
+    for immediate in report.pll_immediate.iter().flatten() {
+        serial_println!(
+            "gma: modeset: pll immediate readback reg={:#07x} written={:#010x} read={:#010x} match={}",
+            immediate.reg,
+            immediate.written,
+            immediate.read_back,
+            immediate.written == immediate.read_back
+        );
+    }
+}
+
 /// Modeset pipe B + plane B to the boot framebuffer's documented mode.
 ///
 /// Runs BEFORE [`probe_gma950`] in the boot flow so the probe's fail-closed
@@ -926,19 +958,46 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
         ModeSetResult::PipeTimingWrite => serial_println!(
             "FATAL: gma: modeset: pipe timing write failed — display state rolled back to firmware values; the probe's self-check will judge it"
         ),
-        ModeSetResult::DpllReadbackMismatch => serial_println!(
-            "FATAL: gma: modeset: DPLL readback mismatch — display state rolled back to firmware values; the probe's self-check will judge it"
-        ),
-        ModeSetResult::PipeReadbackMismatch => serial_println!(
-            "FATAL: gma: modeset: PIPEBCONF readback mismatch — display state rolled back to firmware values; the probe's self-check will judge it"
-        ),
-        ModeSetResult::PlaneReadbackMismatch => serial_println!(
-            "FATAL: gma: modeset: plane readback mismatch — display state rolled back to firmware values; the probe's self-check will judge it"
-        ),
-        ModeSetResult::RegReadbackMismatch { reg } => serial_println!(
-            "FATAL: gma: modeset: register {:#07x} read back different from the written value — display state rolled back to firmware values; the probe's self-check will judge it",
-            reg
-        ),
+        ModeSetResult::DpllReadbackMismatch(report) => {
+            report_readback_divergences(&report);
+            let first = report.first();
+            serial_println!(
+                "FATAL: gma: modeset: DPLL readback mismatch (reg={:#07x} expected={:#010x} actual={:#010x}) — display state rolled back to firmware values; the probe's self-check will judge it",
+                first.reg,
+                first.expected,
+                first.actual
+            );
+        }
+        ModeSetResult::PipeReadbackMismatch(report) => {
+            report_readback_divergences(&report);
+            let first = report.first();
+            serial_println!(
+                "FATAL: gma: modeset: PIPEBCONF readback mismatch (reg={:#07x} expected={:#010x} actual={:#010x}) — display state rolled back to firmware values; the probe's self-check will judge it",
+                first.reg,
+                first.expected,
+                first.actual
+            );
+        }
+        ModeSetResult::PlaneReadbackMismatch(report) => {
+            report_readback_divergences(&report);
+            let first = report.first();
+            serial_println!(
+                "FATAL: gma: modeset: plane readback mismatch (reg={:#07x} expected={:#010x} actual={:#010x}) — display state rolled back to firmware values; the probe's self-check will judge it",
+                first.reg,
+                first.expected,
+                first.actual
+            );
+        }
+        ModeSetResult::RegReadbackMismatch(report) => {
+            report_readback_divergences(&report);
+            let first = report.first();
+            serial_println!(
+                "FATAL: gma: modeset: register {:#07x} read back different from the written value (expected={:#010x} actual={:#010x}) — display state rolled back to firmware values; the probe's self-check will judge it",
+                first.reg,
+                first.expected,
+                first.actual
+            );
+        }
         ModeSetResult::WriteRefused { reg } => serial_println!(
             "FATAL: gma: modeset: write to register {:#07x} refused — no value written; display state rolled back to firmware values; the probe's self-check will judge it",
             reg

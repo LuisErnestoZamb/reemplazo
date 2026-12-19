@@ -154,11 +154,20 @@ rtc = { path = "../rtc" }
 # stopped scanning before it touches the scanned-out values, mapping a wait
 # timeout to `RestoreError::Quiesce` and stopping — fail-closed;
 # `Bar0Mmio` polls the real status registers (PIPEBSTAT write-1-to-clear,
-# PIPEDSL settle) through the bounded window path. This rev is not on the
+# PIPEDSL settle) through the bounded window path. Rev fb0dd45 makes the
+# readback-mismatch results carry a `ReadbackReport` — every diverging
+# register of the 17-entry readback table with (reg, expected, actual),
+# collected before the rollback, plus an immediate post-write readback per
+# PLL-group write (FP0 / DPLL VCO-off / DPLL VCO-on / FP1) that separates
+# "write ignored/clamped at write time" from "changed later" in one
+# hardware log; the write sequence, rollback and fail-closed contract are
+# unchanged (diagnosis-only — the 2026-12-18 MacBook FP0_B FATAL stopped at
+# the table's first entry and carried no values). Neither rev is on the
 # GitHub remote yet (the drivers repo holds the push behind its own review
-# gate), so it rides the warm cargo git cache seeded from the sibling
-# `drivers` checkout — the warm-cache resolution this pinning note describes.
-gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "00f558e6ea6030b3ec1ccd5d106491413231cb32" }
+# gate), so they ride the warm cargo git cache seeded from the sibling
+# `drivers` checkout — the warm-cache resolution this pinning note
+# describes.
+gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "fb0dd45cf36822be0522430e8520abe0cc3e0cdf" }
 # COM1 register I/O (polled TX/RX): default features are empty — no
 # nightly, no alloc; only `bitflags` beyond it.
 uart_16550 = "0.9"
