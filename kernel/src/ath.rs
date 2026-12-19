@@ -49,7 +49,9 @@
 use crate::pci::{Scan, read32, write32};
 use ath_wire as wire;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use pci::{Location, mem_bar_address};
+use wire::rx::IrqOutcome;
 
 // ---------------------------------------------------------------------------
 // PCI constants
@@ -118,6 +120,23 @@ impl wire::platform::PciConfig for PciConfig {
         let old = read32(self.loc, aligned);
         let new = (old & !mask) | (u32::from(value) << shift);
         write32(self.loc, aligned, new);
+    }
+
+    fn write_u32(&mut self, offset: u8, value: u32) {
+        // PCI mechanism #1 has no byte enables: the crate's `pci::write_u16`
+        // helper performs its own RMW and hands this method dword-ALIGNED
+        // offsets only (ar5418-wire pci.rs:139 at rev 55a86a1), so a u32
+        // write is one config-space dword store. The command-register dword
+        // arrives through exactly that helper (the crate's RMW of the status
+        // half at 0x06), so the same bus-master guard as `write_u16` applies
+        // here: F1 performs no DMA, and the bit stays clear until F2.
+        let aligned = offset & !3;
+        let value = if aligned == PCI_COMMAND {
+            value & !u32::from(CMD_BUS_MASTER)
+        } else {
+            value
+        };
+        write32(self.loc, aligned, value);
     }
 }
 
@@ -297,6 +316,241 @@ pub fn init(scan: &Scan) -> bool {
             crate::logdisk::log(0xED, msg.as_bytes());
             serial_println!("{}", msg);
             false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared-IRQ consumer — ar5418-wire #10, kernel half
+// ---------------------------------------------------------------------------
+//
+// The AR5418's IRQ line is shared with the rest of the chipset, so the
+// kernel-side ISR (wired up when the F2 RX ring lands, ar5418-wire #27)
+// calls `RxRing::handle_interrupt` and hands the result to
+// [`consume_irq_result`] — the crate composes the register-level logic
+// (`#![forbid(unsafe_code)]`), the kernel owns the dispatch decision
+// (ar5418-wire rx.rs:819-820 at rev 55a86a1). The contract per outcome:
+//
+// - `Fatal { cause }`: the crate has ALREADY silenced the line
+//   (`kill_interrupts`) and acked the latched causes (`ack_sync`,
+//   ar9002_mac.c:204-205 — rx.rs:864-867). The kernel's duty is the reset
+//   decision: "The caller must reset the chip — deciding to reset stays
+//   with the kernel, which owns the chip" (rx.rs:253-255). The crate's
+//   reset sequence is what hangs real silicon (issue #27) and stays behind
+//   the F1-completion gate, so the fail-closed action available today is to
+//   mark the device DEAD: the cause can neither re-assert the line (enables
+//   killed) nor reach a second empty `Handled` (rx.rs:246-249), and nothing
+//   downstream touches the device again. The chip reset hooks into the
+//   F1-completion gate when it lands.
+// - `SyncAcked { cause }`: the crate acked the non-fatal DEFAULT causes
+//   WITHOUT killing the enables (rx.rs:869-883, ar9002_mac.c:199-205) —
+//   killing here would brick a working device until an external reset.
+//   The kernel counts the pass and reports the bits; the line stays armed.
+// - `Error::RxInterruptNotEnabled`: the ISR was dispatched on a
+//   polling-configured ring — a kernel misconfiguration. The crate refused
+//   before touching any register (rx.rs:831-833), so the kernel must not
+//   ack either (acking a polling-owned line would double-deliver frames
+//   the poll loop also owns — exactly what the error prevents). Clean bail.
+//
+// Log volume: `Fatal` is terminal (one logdisk write — the cause cannot
+// re-assert after kill+ack); the recurring paths (`SyncAcked`, refusals)
+// print on the serial console and bump counters only, because logdisk is
+// synchronous ATA I/O and the refusals in particular can re-fire
+// unboundedly while nothing was acked (bounded to the first
+// [`REFUSED_LOG_CAP`]).
+
+/// Bounded console-log budget for refused ISR results: the first N, then
+/// the counter alone (the crate did not ack a refused dispatch, so a broken
+/// dispatcher would re-fire the line unboundedly).
+const REFUSED_LOG_CAP: u32 = 8;
+
+/// The kernel's decision for one `RxRing::handle_interrupt` result.
+///
+/// Every variant of `IrqOutcome` and the two kernel-relevant error shapes
+/// are matched explicitly — no catch-all, so a new crate outcome fails the
+/// build here instead of being silently swallowed.
+#[allow(dead_code)] // consumed by the shared-IRQ dispatcher when the F2 ring lands (ar5418-wire #10/#27)
+pub(crate) enum AthIrqAction {
+    /// The pending causes are not this chip's (or the spurious all-ones
+    /// read): report the line unhandled to the IRQ dispatcher. Nothing was
+    /// acked and the ring was untouched (ar5418-wire rx.rs:777-779).
+    NotOurs,
+    /// RX work was serviced within the ISR budget. `more_pending` hands the
+    /// leftovers to the kernel's bounded poll fallback
+    /// (ar5418-wire rx.rs:210-211) — never a second in-IRQ drain
+    /// (`MAX_ISR_DESCRIPTORS`, rx.rs:191-197, bounds the handler's time).
+    Handled { more_pending: bool },
+    /// Non-fatal sync causes were acked by the crate without a kill
+    /// (ar9002_mac.c:199-205 semantics); the line stays armed. Counted and
+    /// reported; no dead marking.
+    SyncAcked { cause: u32 },
+    /// A fatal sync cause: the crate killed the enables and acked
+    /// (rx.rs:864-867); the kernel marked the device dead and reported the
+    /// cause. The chip reset is the F1-completion gate's business
+    /// (ar5418-wire #27) — until it lands, dead is the fail-closed state.
+    Fatal { cause: u32 },
+    /// The crate refused the dispatch or the drain failed after the ack:
+    /// the kernel takes no register action, logs (bounded) and counts.
+    Refused,
+}
+
+/// Latched once a fatal sync cause marked the device dead. Ring bring-up
+/// (F2) and any later ath register access must check this and refuse to
+/// touch a dead device.
+static DEVICE_DEAD: AtomicBool = AtomicBool::new(false);
+
+/// `SyncAcked` passes: non-fatal sync causes acked without a kill.
+static SYNC_ACKED_PASSES: AtomicU32 = AtomicU32::new(0);
+
+/// Refused ISR results (`RxInterruptNotEnabled`, `RxNotStarted`, drain
+/// errors after the ack).
+static REFUSED_RESULTS: AtomicU32 = AtomicU32::new(0);
+
+/// True once a fatal sync cause marked the device dead. Fail-closed gate
+/// for every later ath register access.
+#[allow(dead_code)] // read by the F2 ring bring-up when it lands (ar5418-wire #27)
+pub(crate) fn device_dead() -> bool {
+    DEVICE_DEAD.load(Ordering::Relaxed)
+}
+
+/// `(sync-acked passes, refused results)` — the ISR-path counters for
+/// diagnostics, mirroring the D-53 driver-boundary counter pattern.
+#[allow(dead_code)] // read by the future ath diagnostics line (F2, ar5418-wire #27)
+pub(crate) fn irq_passes() -> (u32, u32) {
+    (
+        SYNC_ACKED_PASSES.load(Ordering::Relaxed),
+        REFUSED_RESULTS.load(Ordering::Relaxed),
+    )
+}
+
+/// `(sync-cause mask, name)` table for the console report.
+const FATAL_SYNC_BITS: &[(u32, &str)] = &[
+    (wire::regs::AR_INTR_SYNC_HOST1_FATAL, "host1-fatal"),
+    (wire::regs::AR_INTR_SYNC_HOST1_PERR, "host1-perr"),
+    (
+        wire::regs::AR_INTR_SYNC_RADM_CPL_TIMEOUT,
+        "radm-cpl-timeout",
+    ),
+];
+
+const NONFATAL_SYNC_BITS: &[(u32, &str)] = &[
+    (wire::regs::AR_INTR_SYNC_LOCAL_TIMEOUT, "local-timeout"),
+    (
+        wire::regs::AR_INTR_SYNC_MAC_SLEEP_ACCESS,
+        "mac-sleep-access",
+    ),
+    (wire::regs::AR_INTR_SYNC_RADM_CPL_EP, "radm-cpl-ep"),
+    (
+        wire::regs::AR_INTR_SYNC_RADM_CPL_DLLP_ABORT,
+        "radm-cpl-dllp-abort",
+    ),
+    (
+        wire::regs::AR_INTR_SYNC_RADM_CPL_TLP_ABORT,
+        "radm-cpl-tlp-abort",
+    ),
+    (
+        wire::regs::AR_INTR_SYNC_RADM_CPL_ECRC_ERR,
+        "radm-cpl-ecrc-err",
+    ),
+];
+
+/// Name the latched bits of `cause` from `(mask, name)` table `bits`
+/// (`"none"` when nothing latched matches the table).
+fn cause_names(cause: u32, bits: &[(u32, &str)]) -> alloc::string::String {
+    let mut names = alloc::string::String::new();
+    for &(mask, name) in bits {
+        if cause & mask == mask {
+            if !names.is_empty() {
+                names.push('|');
+            }
+            names.push_str(name);
+        }
+    }
+    if names.is_empty() {
+        names.push_str("none");
+    }
+    names
+}
+
+/// Consume one `RxRing::handle_interrupt` result: report it, take the
+/// kernel-side action the crate's contract requires (see the section
+/// comment above) and hand the dispatcher the decision. No register access
+/// happens here — the crate performed every ack/kill the outcome implies
+/// before returning.
+#[allow(dead_code)] // consumed by the shared-IRQ dispatcher when the F2 ring lands (ar5418-wire #10/#27)
+pub(crate) fn consume_irq_result(result: Result<IrqOutcome, wire::error::Error>) -> AthIrqAction {
+    match result {
+        Ok(outcome) => match outcome {
+            IrqOutcome::NotOurs => AthIrqAction::NotOurs,
+            IrqOutcome::Handled(drain) => AthIrqAction::Handled {
+                more_pending: drain.more_pending,
+            },
+            IrqOutcome::SyncAcked { cause } => {
+                // The crate acked the non-fatal causes WITHOUT killing the
+                // enables (ar5418-wire rx.rs:869-883, ar9002_mac.c:199-205):
+                // killing here would brick a working device until an
+                // external reset. Count the pass and report the acked bits
+                // (upstream only logs a local timeout, ar9002_mac.c:199-202).
+                // The line stays armed — no dead marking, no AR_ISR write
+                // (no async MAC_IRQ was pending alongside).
+                let passes = SYNC_ACKED_PASSES.fetch_add(1, Ordering::Relaxed);
+                let names = cause_names(cause, NONFATAL_SYNC_BITS);
+                serial_println!(
+                    "ath: sync cause acked, line stays armed: {names} ({cause:#010x}) pass #{passes}"
+                );
+                AthIrqAction::SyncAcked { cause }
+            }
+            IrqOutcome::Fatal { cause } => {
+                // The crate already killed the enables and acked the latched
+                // causes BEFORE returning (ar5418-wire rx.rs:864-867) — the
+                // kernel must not re-kill or re-ack. The caller's duty is the
+                // reset decision (rx.rs:253-255); the crate's reset sequence
+                // hangs real silicon (issue #27) and stays behind the
+                // F1-completion gate, so the fail-closed action today is to
+                // mark the device dead and report the cause loudly.
+                DEVICE_DEAD.store(true, Ordering::Relaxed);
+                let names = cause_names(cause, FATAL_SYNC_BITS);
+                serial_println!("ath: FATAL sync cause {names} ({cause:#010x})");
+                serial_println!(
+                    "ath: device marked dead; ath-wire killed the enables and acked the causes (rx.rs:864-867); chip reset stays behind the F1-completion gate (ar5418-wire #27)"
+                );
+                let line = alloc::format!(
+                    "ath: FATAL sync cause {names} ({cause:#010x}); device marked dead; reset deferred (ar5418-wire #27)"
+                );
+                crate::logdisk::log(0xED, line.as_bytes());
+                AthIrqAction::Fatal { cause }
+            }
+        },
+        Err(wire::error::Error::RxInterruptNotEnabled) => {
+            // The ISR was dispatched on a ring configured for polling — a
+            // kernel misconfiguration (ar5418-wire error.rs:66-70,
+            // rx.rs:765-771). The crate refused BEFORE touching any register
+            // (rx.rs:831-833): nothing was acked, so the kernel must not ack
+            // either — acking a polling-owned line would double-deliver
+            // frames the poll loop also owns, exactly what this error
+            // prevents. Clean bail (no panic, no halt), logged for the
+            // first REFUSED_LOG_CAP dispatches only.
+            let n = REFUSED_RESULTS.fetch_add(1, Ordering::Relaxed);
+            if n < REFUSED_LOG_CAP {
+                serial_println!(
+                    "ath: ISR dispatched on a polling-configured ring (RxInterruptNotEnabled); refusing, count {n}"
+                );
+            }
+            AthIrqAction::Refused
+        }
+        Err(other) => {
+            // Every other error keeps the kernel out of the register file:
+            // RxNotStarted means `start` never programmed the interrupt
+            // state (rx.rs:834-840); a drain error (e.g. DmaShortRead)
+            // propagated AFTER the crate acked the serviced causes
+            // (rx.rs:816-818), so retrying from the kernel cannot livelock
+            // on the same cause. Log and count; the ring's own RxStats
+            // carry the RX-side detail.
+            let n = REFUSED_RESULTS.fetch_add(1, Ordering::Relaxed);
+            if n < REFUSED_LOG_CAP {
+                serial_println!("ath: ISR result refused: {other} (count {n})");
+            }
+            AthIrqAction::Refused
         }
     }
 }

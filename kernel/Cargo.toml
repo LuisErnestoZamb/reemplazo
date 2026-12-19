@@ -84,11 +84,16 @@ ahci-wire = { path = "../ahci-wire" }
 sky2-wire = { path = "../sky2-wire" }
 # Atheros AR5418 Wi-Fi chip (168c:0024) — the MacBook2,1's WiFi: register
 # layouts, EEPROM parsing, descriptor/status decode, PHY initvals. From-scratch
-# under dependency-policy exception (a): zero deps, forbid(unsafe_code),
-# Adversarially host-tested; the MMIO/PCI/DMA glue lives in kernel/src/ath.rs.
-# `539cc1b` is the staged F1 identity-only entry point (probe_identity_only):
-# the boot probe no longer enters the reset/EEPROM path (issue #27).
-ath-wire = { git = "https://github.com/LuisErnestoZamb/ar5418-wire.git", rev = "539cc1b2cd650dc107b4d3830f3cb70cd8e2b128" }
+# under dependency-policy exception (a): forbid(unsafe_code), adversarially
+# host-tested; the MMIO/PCI/DMA glue lives in kernel/src/ath.rs. `55a86a1`
+# keeps the staged F1 identity-only boot entry point (probe_identity_only —
+# the boot probe still never enters the reset/EEPROM path, issue #27) and
+# adds the shared-IRQ outcome API (`rx::IrqOutcome`, `intr::FATAL_SYNC_CAUSES`)
+# that `ath::consume_irq_result` consumes (issue #10 kernel half). The crate
+# now carries three `no_std` RustCrypto deps (`sha1`/`sha2`/`hmac`,
+# default-features off) for its WPA key-wrap path — same dependency-policy
+# exception as the kernel's other RustCrypto crates.
+ath-wire = { git = "https://github.com/LuisErnestoZamb/ar5418-wire.git", rev = "55a86a1b9109504ac3d7766a8a09207e76ab2d2c" }
 # SSH key exchange (S2, docs/git-ssh-deps.md §B.1): audited dalek
 # crates for X25519/Ed25519, `default-features = false` (no getrandom,
 # no serde, no alloc — `static_secrets` only). Review recorded in the
