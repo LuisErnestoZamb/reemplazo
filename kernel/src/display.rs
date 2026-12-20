@@ -70,9 +70,10 @@
 use crate::bootinfo::PhysAddr;
 use gma950::{
     DPLL_VCO_ENABLE, DSPCNTR_ENABLE, LVDS_PIPE_B_SELECT, LVDS_PORT_EN, Mmio, MmioError, Mode,
-    ModeSetResult, PIPEBSTAT_VBLANK_INTERRUPT_STATUS, PIPECONF_ENABLE, PanelSync, QuiesceStage,
-    QuiesceTimeout, REG_DPLL_B, REG_LVDS, REG_PIPEBDSL, REG_PIPEBSTAT, ReadbackReport,
-    SyncPolarity, pipebstat_vblank_pending, pipedsl_line,
+    ModeSetResult, PIPEBSTAT_VBLANK_INTERRUPT_STATUS, PIPECONF_ENABLE, PP_CONTROL_BACKLIGHT_ON,
+    PP_CONTROL_VDD_ON, PanelSync, QuiesceStage, QuiesceTimeout, REG_DPLL_B, REG_LVDS, REG_PIPEBDSL,
+    REG_PIPEBSTAT, REG_PP_CONTROL, ReadbackReport, SyncPolarity, pipebstat_vblank_pending,
+    pipedsl_line,
 };
 
 /// IA32_MTRRCAP: VCNT (bits 7:0) = number of variable MTRRs, bit 8 = fix, bit 10 = WC.
@@ -84,6 +85,15 @@ const IA32_PAT: u32 = 0x277;
 /// First variable MTRR base/mask pair.
 const IA32_MTRR_PHYSBASE0: u32 = 0x200;
 const IA32_MTRR_PHYSMASK0: u32 = 0x201;
+
+/// PP_CONTROL bits 31:16 — the mode-set register unlock key upstream ORs
+/// in before every mode-set write (`intel_lvds_prepare`) and clears at
+/// commit. Local copy: the pinned gma950 rev exports `REG_PP_CONTROL` but
+/// not this constant (Linux v2.6.39 `i915_reg.h` line 3250,
+/// `PANEL_UNLOCK_REGS (0xabcd << 16)`). Evidence-only use below — the
+/// print answers "did firmware leave the unlock key set?" for the next
+/// hardware run.
+const PANEL_UNLOCK_REGS: u32 = 0xabcd << 16;
 
 /// 2 MiB page size used by entry.S identity map.
 const PAGE_2M: u64 = 0x20_0000;
@@ -1057,24 +1067,35 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
     );
     // Entry evidence (the read that made the 2026-12-19 diagnosis
     // decidable, now in every log): BOTH pipe-conf registers, both planes,
-    // both DPLLs and the LVDS port, read BEFORE the modeset touches
-    // anything. Reads are side-effect-free. The facts these values carry:
-    // which pipes/planes the firmware left enabled (the scanout the crate's
-    // quiesce must stop), whether either DPLL's VCO runs, and which pipe
-    // the LVDS port selects (bit 30) — the 2026-12-19 log proved the panel
-    // was on pipe B (PIPEBCONF enabled, DSPBCNTR bit 24 =
+    // both DPLLs, the LVDS port and PP_CONTROL, read BEFORE the modeset
+    // touches anything. Reads are side-effect-free. The facts these values
+    // carry: which pipes/planes the firmware left enabled (the scanout the
+    // crate's quiesce must stop), whether either DPLL's VCO runs, which
+    // pipe the LVDS port selects (bit 30) — the 2026-12-19 log proved the
+    // panel was on pipe B (PIPEBCONF enabled, DSPBCNTR bit 24 =
     // DISPPLANE_SEL_PIPE_B), the same pipe this modeset programs, so the
     // readback table's pipe-B block (0x61000..0x61014 = HTOTAL_B..VSYNC_B)
-    // needs no pipe correction.
+    // needs no pipe correction — and whether the firmware left the PP
+    // mode-set unlock key set (PANEL_UNLOCK_REGS, bits 31:16) plus the
+    // panel VDD/backlight bits: upstream ORs that key into PP_CONTROL
+    // before every mode-set write (intel_lvds_prepare), and the key state
+    // firmware hands over is the baseline the gma950 crate's new unlock
+    // prologue starts from.
+    //
+    // EVIDENCE-ONLY (fail-closed-neutral): this dump is never a gate. No
+    // branch consumes any of these values as a pass/fail condition — the
+    // modeset transaction's own readback gates are the only fail-closed
+    // judges; a "bad-looking" value here must change nothing but the log.
     let (pipeaconf, dspacntr) = (bar0.read32(REG_PIPEACONF), bar0.read32(REG_DSPACNTR));
     let (pipebconf, dspbcntr) = (bar0.read32(REG_PIPEBCONF), bar0.read32(REG_DSPBCNTR));
-    let (dpll_a, dpll_b, lvds) = (
+    let (dpll_a, dpll_b, lvds, pp_control) = (
         bar0.read32(REG_DPLL_A),
         bar0.read32(REG_DPLL_B),
         bar0.read32(REG_LVDS),
+        bar0.read32(REG_PP_CONTROL),
     );
     serial_println!(
-        "gma: modeset: entry: PIPEACONF={:#010x} DSPACNTR={:#010x} PIPEBCONF={:#010x} DSPBCNTR={:#010x} DPLL_A={:#010x} DPLL_B={:#010x} LVDS={:#010x} (pipe A {}, plane A {}, pipe B {}, plane B {}, DPLL A VCO {}, DPLL B VCO {}, LVDS selects pipe {})",
+        "gma: modeset: entry: PIPEACONF={:#010x} DSPACNTR={:#010x} PIPEBCONF={:#010x} DSPBCNTR={:#010x} DPLL_A={:#010x} DPLL_B={:#010x} LVDS={:#010x} PP_CONTROL={:#010x} (pipe A {}, plane A {}, pipe B {}, plane B {}, DPLL A VCO {}, DPLL B VCO {}, LVDS selects pipe {}, unlock key {}, panel VDD {}, backlight {})",
         pipeaconf,
         dspacntr,
         pipebconf,
@@ -1082,6 +1103,7 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
         dpll_a,
         dpll_b,
         lvds,
+        pp_control,
         if pipeaconf & PIPECONF_ENABLE != 0 {
             "enabled"
         } else {
@@ -1116,11 +1138,26 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             "B"
         } else {
             "A"
+        },
+        if pp_control & PANEL_UNLOCK_REGS == PANEL_UNLOCK_REGS {
+            "present"
+        } else {
+            "absent"
+        },
+        if pp_control & PP_CONTROL_VDD_ON != 0 {
+            "on"
+        } else {
+            "off"
+        },
+        if pp_control & PP_CONTROL_BACKLIGHT_ON != 0 {
+            "on"
+        } else {
+            "off"
         }
     );
     if lvds & LVDS_PORT_EN != 0 && lvds & LVDS_PIPE_B_SELECT == 0 {
         serial_println!(
-            "gma: modeset: entry: LVDS port ENABLED selecting pipe A — the crate's compose_lvds switches ownership to pipe B (the programmed pipe); the quiesce takes the port down first"
+            "gma: modeset: entry: LVDS port ENABLED selecting pipe A — the crate's compose_lvds switches ownership to pipe B (the programmed pipe); the mode program rewrites the port as part of its LVDS RMW (the quiesce never touches REG_LVDS)"
         );
     }
     match gma950::modeset_transactional(&mut bar0, &mode, plane_base, 32) {
