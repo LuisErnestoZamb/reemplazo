@@ -109,6 +109,13 @@ const PROCESS_EXIT: &str = "kernel::userland::process_exit";
 /// The chain models the artifact, so the model carries the hop the binary
 /// actually has: the alloc path is still walked end-to-end with measured
 /// frames, and every remaining edge must still be a real call in the binary.
+/// The fourth flip (the display bring-up's entry-evidence print, 2026-12-19)
+/// is no longer a hand edit of this table: a missing `__rust_alloc` edge
+/// whose caller calls [`HEAP_ALLOCATE`] directly is the positive evidence of
+/// the inlined shim, and the model folds the hop itself — the shim's
+/// reservation moves into the caller's measured frame, the row walks the
+/// binary's real path, and without that evidence the missing edge still
+/// refuses (see [`alloc_shim_folded`]).
 const RUST_ALLOC: &str = "__rustc::__rust_alloc";
 const HEAP_ALLOCATE: &str = "<linked_list_allocator::Heap>::allocate_first_fit";
 const HOLE_ALLOCATE: &str = "<linked_list_allocator::hole::HoleList>::allocate_first_fit";
@@ -497,6 +504,41 @@ fn parse_disassembly(text: &str) -> Result<Tables, String> {
     Ok(tables)
 }
 
+/// Is the `caller → RUST_ALLOC` hop folded into `caller` by inlining?
+///
+/// The one codegen-dependent hop the model tolerates. The stack-budget
+/// gate's property is the worst-case per-PID stack depth (STOP 6), measured
+/// over chains whose every hop must be a real `call` in the release binary —
+/// a frame the disassembly cannot see cannot be measured. That requirement
+/// is wrong for exactly one hop: the global-allocator shim. Its call sites
+/// are compiler-generated (every `alloc`-lowering in the kernel), so no
+/// kernel-source attribute can pin them, and rustc is free to inline the
+/// shim into its caller — it has flipped between "real edge" and "inlined"
+/// four times now (see the [`RUST_ALLOC`] comment), each flip failing the
+/// gate on a binary whose true worst-case stack path had not moved.
+///
+/// When the edge `caller → __rust_alloc` is absent BUT `caller` calls the
+/// shim's own callee ([`HEAP_ALLOCATE`]) directly, the only way that call
+/// can exist is the inlined shim: no kernel source names
+/// `allocate_first_fit` — the sole path to it is the `#[global_allocator]`
+/// entry rustc lowers to `__rust_alloc`. The caller's measured frame already
+/// carries the inlined body's reservation (the parser sums every `sub` in
+/// the function body, transient ones included), so the honest model of the
+/// binary is the chain WITHOUT the shim hop: one frame less and one return
+/// address less, both really gone from the stack. The property is
+/// unchanged — the row still walks the allocation path end-to-end with
+/// measured frames, every other hop must still be a real call, and without
+/// the positive heap-call evidence a missing shim edge still fails the gate.
+fn alloc_shim_folded(tables: &Tables, caller: &str, next: &str) -> bool {
+    if next != RUST_ALLOC {
+        return false;
+    }
+    let caller = tables.functions.get(caller);
+    let calls_shim = caller.is_some_and(|f| f.callees.contains(RUST_ALLOC));
+    let calls_heap = caller.is_some_and(|f| f.callees.contains(HEAP_ALLOCATE));
+    !calls_shim && calls_heap
+}
+
 /// Resolve one canonical name, refusing a name the release built twice.
 fn resolve<'a>(tables: &'a Tables, name: &str) -> Result<&'a Function, String> {
     let function = tables
@@ -572,24 +614,51 @@ fn evaluate_with_threshold(text: &str, threshold: usize) -> Result<BudgetReport,
     for spec in CHAINS {
         let mut path: Vec<&'static str> = spec.entry.prefix().to_vec();
         path.extend_from_slice(spec.tail);
+        // Which path entries did rustc fold into their caller? Only the
+        // allocator shim folds, and only on the positive evidence of
+        // [`alloc_shim_folded`] — see its docs for the property.
+        let folded: Vec<bool> = path
+            .iter()
+            .enumerate()
+            .map(|(index, name)| index > 0 && alloc_shim_folded(&tables, path[index - 1], name))
+            .collect();
         let mut frames = Vec::new();
         let mut bytes = entry + ENTRY_ALIGN_SLACK;
         for (index, name) in path.iter().enumerate() {
-            frames.push((*name, resolve(&tables, name)?.frame));
-            if index + 1 < path.len()
-                && !declared_entry_hop(name, path[index + 1])
-                && !resolve(&tables, name)?.callees.contains(path[index + 1])
+            if folded[index] {
+                // The shim's reservation lives inside the caller's measured
+                // frame; the row walks the binary's real path without it.
+                continue;
+            }
+            let function = resolve(&tables, name)?;
+            frames.push((*name, function.frame));
+            let Some(next) = path.get(index + 1).copied() else {
+                continue;
+            };
+            if folded[index + 1]
+                || declared_entry_hop(name, next)
+                || function.callees.contains(next)
             {
+                continue;
+            }
+            if next == RUST_ALLOC {
                 return Err(format!(
-                    "chain `{}`: `{name}` does not call `{}` in the release kernel",
-                    spec.name,
-                    path[index + 1]
+                    "chain `{}`: `{name}` does not call `{next}` in the release kernel, \
+                     and no inlined-shim evidence (a direct `{HEAP_ALLOCATE}` call from \
+                     `{name}`) replaces it",
+                    spec.name
                 ));
             }
+            return Err(format!(
+                "chain `{}`: `{name}` does not call `{next}` in the release kernel",
+                spec.name
+            ));
         }
         bytes += frames.iter().map(|(_, frame)| *frame).sum::<usize>();
-        // One return address per edge beyond the ISR's own call.
-        bytes += RETURN_ADDRESS_BYTES * (path.len() - 1);
+        // One return address per edge beyond the ISR's own call; a folded
+        // hop is one call the binary no longer makes.
+        bytes += RETURN_ADDRESS_BYTES
+            * (path.len() - 1 - folded.iter().filter(|folded| **folded).count());
         rows.push(Row {
             name: spec.name,
             bytes,
@@ -796,6 +865,8 @@ mod tests {
     /// `dropped` removes one edge, `extra` adds edges/functions on top.
     struct Fixture<'a> {
         dispatch_inner_frame: usize,
+        /// `THREAD_CREATE`'s frame — the caller the alloc-shim fold grows.
+        alloc_caller_frame: usize,
         dropped: Option<(&'a str, &'a str)>,
         extra_edges: &'a [(&'a str, &'a str)],
         extra_functions: &'a [&'a str],
@@ -805,6 +876,7 @@ mod tests {
         fn baseline() -> Fixture<'static> {
             Fixture {
                 dispatch_inner_frame: 440,
+                alloc_caller_frame: 100,
                 dropped: None,
                 extra_edges: &[],
                 extra_functions: &[],
@@ -866,6 +938,8 @@ mod tests {
                     .collect();
                 let sub = if name == DISPATCH_INNER {
                     self.dispatch_inner_frame
+                } else if name == THREAD_CREATE {
+                    self.alloc_caller_frame
                 } else {
                     100
                 };
@@ -980,6 +1054,67 @@ mod tests {
         assert!(
             error.contains(SYS_MMAP) && error.contains(INITIALIZE),
             "{error}"
+        );
+    }
+
+    /// The alloc-shim fold ([`alloc_shim_folded`]): when rustc inlines
+    /// `__rust_alloc` into its caller (the four-times-observed flip the
+    /// [`RUST_ALLOC`] comment documents), the caller's direct heap call is
+    /// the positive evidence, and the gate must measure the binary's real
+    /// path instead of refusing a legitimate build: the caller's frame —
+    /// which now carries the inlined shim's reservation — plus the
+    /// untouched heap chain, minus the shim frame and the return address
+    /// the binary no longer spends.
+    #[test]
+    fn an_inlined_alloc_shim_is_folded_into_its_caller() {
+        // The caller's frame grew by the inlined shim's reservation
+        // (100 → 180 B here, an 80 B body), and the shim edge is gone
+        // while the direct heap call appeared — the fold's evidence.
+        let fixture = Fixture {
+            alloc_caller_frame: 180,
+            dropped: Some((THREAD_CREATE, RUST_ALLOC)),
+            extra_edges: &[(THREAD_CREATE, HEAP_ALLOCATE)],
+            ..Fixture::baseline()
+        };
+        let report = evaluate(&fixture.text())
+            .expect("a direct heap call is positive evidence of the inlined shim");
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.name == "thread-alloc")
+            .expect("thread-alloc row");
+        // The binary's real path: prefix (3 frames) + THREAD_DISPATCH +
+        // THREAD_CREATE (shim inside) + HEAP_ALLOCATE + HOLE_ALLOCATE —
+        // 7 measured frames, 6 real calls.
+        let frames: usize = [440, 100, 100, 100, 180, 100, 100].iter().sum();
+        assert_eq!(
+            row.bytes,
+            report.entry + ENTRY_ALIGN_SLACK + frames + RETURN_ADDRESS_BYTES * 6,
+            "the folded row must be the binary's real path, not a guess"
+        );
+        // The reservation moved, the walk did not get shorter: the path
+        // still reaches `HOLE_ALLOCATE` through measured frames.
+        assert_eq!(
+            row.frames.last().map(|(name, _)| *name),
+            Some(HOLE_ALLOCATE),
+            "the alloc path must still be walked end-to-end"
+        );
+    }
+
+    /// A missing shim edge WITHOUT the heap-call evidence is still an
+    /// error — the fold fires on positive evidence only, never on absence.
+    #[test]
+    fn a_missing_alloc_shim_edge_without_evidence_is_refused() {
+        let fixture = Fixture {
+            dropped: Some((THREAD_CREATE, RUST_ALLOC)),
+            ..Fixture::baseline()
+        };
+        let error = evaluate(&fixture.text()).expect_err("no shim edge and no evidence");
+        assert!(error.contains("chain `thread-alloc`"), "{error}");
+        assert!(error.contains(RUST_ALLOC), "{error}");
+        assert!(
+            error.contains(HEAP_ALLOCATE) && error.contains("inlined-shim evidence"),
+            "the error must name the evidence that would legitimise the fold: {error}"
         );
     }
 
