@@ -558,19 +558,26 @@ pub(crate) mod tests {
         );
     }
 
-    /// The gma950 git dependency is pinned to the divergence-report rev —
-    /// the FULL fb0dd45 hash (which builds on the quiescence-contract
-    /// 00f558e: the `wait_vblank` / `wait_pipe_off` REQUIRED `Mmio`
-    /// methods are still there, and the readback-mismatch results now
-    /// carry the full divergence set plus the PLL-group immediate
-    /// readbacks), never the pre-quiescence 6757869 pin and never the
+    /// The gma950 git dependency is pinned to the quiesce rev — the FULL
+    /// 3a2c695 hash (which builds on the divergence-report fb0dd45 and the
+    /// quiescence-contract 00f558e: `modeset_transactional` now QUIESCES
+    /// the firmware-owned scanout — plane off → flush → bounded vblank
+    /// wait → pipe off → bounded PIPEDSL settle → LVDS port off → DPLL VCO
+    /// off, each with a bounded readback acknowledgment — before the first
+    /// PLL/modeset write, because the 2026-12-19 hardware run proved an
+    /// enabled pipe ignores every FP/DPLL/timing write on 945 silicon),
+    /// never the pre-quiesce fb0dd45/6757869 pins and never the
     /// value-blind 00f558e pin.
     #[test]
-    fn the_gma950_dependency_is_pinned_to_the_quiescence_contract_rev() {
+    fn the_gma950_dependency_is_pinned_to_the_quiesce_rev() {
         let manifest = raw("kernel/Cargo.toml");
         assert!(
-            manifest.contains("rev = \"fb0dd45cf36822be0522430e8520abe0cc3e0cdf\""),
-            "gma950 must be pinned to the full fb0dd45 hash — the divergence-report rev on top of the quiescence contract"
+            manifest.contains("rev = \"3a2c69505d6fa4900079b99753daebde2cf5fc4f\""),
+            "gma950 must be pinned to the full 3a2c695 hash — the quiesce rev on top of the divergence report"
+        );
+        assert!(
+            !manifest.contains("rev = \"fb0dd45cf36822be0522430e8520abe0cc3e0cdf\""),
+            "the pre-quiesce fb0dd45 pin must not come back — an enabled pipe ignores the PLL writes"
         );
         assert!(
             !manifest.contains("6757869e4460735a357e29157e483a5a5531ea0d"),

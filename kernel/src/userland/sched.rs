@@ -571,6 +571,19 @@ fn publish_exited(s: &mut Scheduler, pid: u32) {
 
 /// Mark a live process `Exited`. Its slot stays as a tombstone and is skipped
 /// by the picker. Returns false for an unknown, unused, or already-exited pid.
+///
+/// `#[inline(never)]`: the release-derived stack gate (`xtask/src/stack_budget.rs`)
+/// models the `teardown-fault` and `teardown-kill` chains *through* this
+/// function (`fault_hook → spawn::terminate → sched::exit → teardown_pid`,
+/// likewise from the kill path) and measures each frame from the
+/// disassembly. A release build that inlines this body into `terminate`
+/// erases the call edge and the symbol (observed when the display
+/// bring-up's entry-evidence print landed — same shape as the
+/// `exit_current` pin below), which makes the gate red rather than wrong:
+/// a call target it cannot see cannot be measured. This is the pin that
+/// keeps the modeled edges real — both call sites are cold teardown paths,
+/// so the extra call is free.
+#[inline(never)]
 pub fn exit(pid: u32) -> bool {
     let _guard = IrqGuard::lock();
     let s = sched_mut();

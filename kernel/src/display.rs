@@ -31,12 +31,48 @@
 //! because the state genuinely matches — never because it got looser. Every
 //! refusal leaves the firmware state untouched and the probe's verdict
 //! unchanged.
+//!
+//! ## Entry state, DSPBADDR semantics and the quiesce (2026-12-19 hardware
+//! finding)
+//!
+//! The v4 hardware deploy made the modeset failure decidable. At entry the
+//! firmware's scanout was RUNNING: pipe B enabled (`PIPEBCONF = 0x80000000`),
+//! plane B enabled (`DSPBCNTR` bit 31 with bit 24 = `DISPPLANE_SEL_PIPE_B`),
+//! DPLL_B VCO on, pipe timing at the panel's native 1280x800, and
+//! `DSPBADDR = 0x00000000` while the Multiboot2 tag's framebuffer sits at the
+//! aperture base `0xc0000000` (BAR2/GMADR). The immediate post-write
+//! readbacks recorded `FP0_B` written `0x00020b09` read `0x00041507`, `FP1_B`
+//! written `0x00020b09` read `0x00031108`, `DPLL_B` written `0x18020000` read
+//! `0x98026000`, and the six timing registers `0x61000..0x61014` reading the
+//! firmware's native 1280x800 — the FP/DPLL group and the pipe-timing block
+//! of an ENABLED pipe ignore writes on 945 silicon. Two consequences:
+//!
+//! 1. **The scanout must be quiesced first.** The gma950 crate's
+//!    transactional modeset now runs the upstream DPMS-off teardown (plane
+//!    off → flush → bounded vblank wait → pipe off → bounded PIPEDSL settle
+//!    → LVDS port off → DPLL VCO off) with a bounded readback acknowledgment
+//!    after every disable, fail-closed on non-convergence. That quiesce
+//!    lives in the crate; the pin in `kernel/Cargo.toml` records which rev
+//!    carries it.
+//! 2. **`DSPBADDR` takes the surface address in graphics/GTT space, not the
+//!    CPU aperture address.** The firmware ran the framebuffer (aperture
+//!    base = BAR2/GMADR) with `DSPBADDR = 0x00000000` — the surface lives at
+//!    graphics address 0, which the aperture maps at its base — and our
+//!    write of the CPU aperture address `0xc0000000` was ignored (beyond the
+//!    GTT's 256 MiB graphics-address window). The programmed value is the
+//!    framebuffer's offset within the aperture (`fb_base - GMADR`, 0 for the
+//!    boot fb), and the probe's base check judges the same quantity.
+//!
+//! [`modeset_to_boot_framebuffer`] prints the entry pipe/plane/DPLL/LVDS
+//! state before the modeset — the evidence that made the diagnosis decidable
+//! stays in every future log.
 
 use crate::bootinfo::PhysAddr;
 use gma950::{
-    Mmio, MmioError, Mode, ModeSetResult, PIPEBSTAT_VBLANK_INTERRUPT_STATUS, PanelSync,
-    QuiesceStage, QuiesceTimeout, REG_PIPEBDSL, REG_PIPEBSTAT, ReadbackReport, SyncPolarity,
-    pipebstat_vblank_pending, pipedsl_line,
+    DPLL_VCO_ENABLE, DSPCNTR_ENABLE, LVDS_PIPE_B_SELECT, LVDS_PORT_EN, Mmio, MmioError, Mode,
+    ModeSetResult, PIPEBSTAT_VBLANK_INTERRUPT_STATUS, PIPECONF_ENABLE, PanelSync, QuiesceStage,
+    QuiesceTimeout, REG_DPLL_B, REG_LVDS, REG_PIPEBDSL, REG_PIPEBSTAT, ReadbackReport,
+    SyncPolarity, pipebstat_vblank_pending, pipedsl_line,
 };
 
 /// IA32_MTRRCAP: VCNT (bits 7:0) = number of variable MTRRs, bit 8 = fix, bit 10 = WC.
@@ -203,6 +239,18 @@ const REG_HSYNC_B: u32 = 0x61008;
 const REG_VTOTAL_B: u32 = 0x6100C;
 const REG_VBLANK_B: u32 = 0x61010;
 const REG_VSYNC_B: u32 = 0x61014;
+// The other half of the entry-state evidence (2026-12-19 hardware finding):
+// the pipe A block and the shared clock/LVDS group, read BEFORE the modeset
+// so every hardware log records which pipes/planes the firmware left
+// enabled and which pipe the LVDS port selects. Read-only here — the only
+// write path is the gma950 crate's transactional modeset. DPLL_B and LVDS
+// come from the crate's own register table (REG_DPLL_B, REG_LVDS); the
+// pipe A block is not in that table yet, so those offsets are cited from
+// i915_reg.h v2.6.39 here (_PIPEACONF 0x70008, _DSPACNTR 0x70180,
+// _DPLL_A 0x6014).
+const REG_PIPEACONF: u32 = 0x70008;
+const REG_DSPACNTR: u32 = 0x70180;
+const REG_DPLL_A: u32 = 0x6014;
 
 /// The GMA950 BAR0 is 1 MiB (0x100000) of register MMIO window.
 const GMA950_BAR0_SIZE: u64 = 0x10_0000;
@@ -440,10 +488,43 @@ pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
         fb.bpp
     );
 
-    // Self-consistency gate (issue #28 M0): plane base/stride must equal the
-    // boot framebuffer aperture, and decoded active/totals must equal the FB
-    // geometry. Any disagreement => no GMA_PROBE_OK (fail closed).
-    let base_ok = dspbaddr == fb_base;
+    // DSPBADDR semantics (2026-12-19 hardware finding, see the module doc):
+    // the register takes the surface address in graphics/GTT space. The
+    // firmware ran the framebuffer (which sits at the aperture base, BAR2 =
+    // GMADR) with DSPBADDR = 0x00000000, and a write of the CPU aperture
+    // address was ignored — so the expected plane base is the framebuffer's
+    // OFFSET WITHIN the aperture (fb_base - GMADR, 0 for the boot fb), and
+    // the base check judges that quantity. A GMADR that does not decode is
+    // fail-closed: the base relation cannot be judged, so no marker is
+    // minted.
+    let bar2_raw = crate::pci::read32(loc, 0x18);
+    let gmadr = pci::mem_bar_address(bar2_raw, 0);
+    let plane_base_expected = match gmadr {
+        Some(aperture) if aperture < (1u64 << 32) && (fb_base as u64) >= aperture => {
+            let gmadr = aperture as u32;
+            serial_println!(
+                "gma: GMADR={:#010x} (BAR2 raw={:#010x}) — expected DSPBADDR (graphics address)={:#010x}",
+                gmadr,
+                bar2_raw,
+                fb_base - gmadr
+            );
+            fb_base - gmadr
+        }
+        _ => {
+            serial_println!(
+                "FATAL: gma: BAR2/GMADR not a usable aperture (raw={:#010x}) — the plane-base relation cannot be judged",
+                bar2_raw
+            );
+            return;
+        }
+    };
+
+    // Self-consistency gate (issue #28 M0): the plane must scan the boot
+    // framebuffer's aperture region (base compared in graphics-address
+    // space, per the DSPBADDR semantics above) with the tag's stride, and
+    // decoded active/totals must equal the FB geometry. Any disagreement =>
+    // no GMA_PROBE_OK (fail closed).
+    let base_ok = dspbaddr == plane_base_expected;
     let stride_ok = dspbstride == fb_pitch;
     let size_ok = hactive == fb_w && vactive == fb_h;
     // HTOTAL/VTOTAL encode (total-1); compare to the active geometry the boot
@@ -462,7 +543,7 @@ pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
             vtotal_ok
         );
         serial_println!(
-            "FATAL: gma: plane {:#010x}/{} {}x{} total {}x{} != fb {:#010x}/{} {}x{}",
+            "FATAL: gma: plane {:#010x}/{} {}x{} total {}x{} != fb {:#010x}/{} {}x{} (DSPBADDR expect {:#010x} graphics)",
             dspbaddr,
             dspbstride,
             hactive,
@@ -472,7 +553,8 @@ pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
             fb_base,
             fb_pitch,
             fb_w,
-            fb_h
+            fb_h,
+            plane_base_expected
         );
         return;
     }
@@ -899,6 +981,40 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
     }
     let fb_base = fb.base.get() as u32;
 
+    // The value DSPBADDR must receive is the framebuffer's surface address
+    // in GRAPHICS/GTT space (2026-12-19 hardware finding, module doc): the
+    // framebuffer's offset within the aperture BAR2/GMADR — 0 for the boot
+    // fb, whose CPU address IS the aperture base. The 2026-12-19 run wrote
+    // the CPU aperture address instead and the hardware ignored it (the
+    // register kept the firmware's 0x00000000). Fail-closed: an unusable
+    // GMADR means the graphics address cannot be derived, so no register is
+    // written at all.
+    let bar2_raw = crate::pci::read32(loc, 0x18);
+    let Some(aperture) = pci::mem_bar_address(bar2_raw, 0) else {
+        serial_println!(
+            "FATAL: gma: modeset: BAR2/GMADR is not a usable memory BAR (raw={:#010x}) — cannot derive the DSPBADDR graphics address",
+            bar2_raw
+        );
+        return;
+    };
+    if aperture == 0 || aperture >= (1u64 << 32) {
+        serial_println!(
+            "FATAL: gma: modeset: BAR2/GMADR {:#x} outside the 32-bit graphics-address space",
+            aperture
+        );
+        return;
+    }
+    let gmadr = aperture as u32;
+    if fb_base < gmadr {
+        serial_println!(
+            "FATAL: gma: modeset: fb base {:#010x} below GMADR {:#010x} — not an aperture offset",
+            fb_base,
+            gmadr
+        );
+        return;
+    }
+    let plane_base = fb_base - gmadr;
+
     let bar0_raw = crate::pci::read32(loc, 0x10);
     let bar1_raw = crate::pci::read32(loc, 0x14);
     let Some(mmio) = pci::mem_bar_address(bar0_raw, bar1_raw) else {
@@ -929,21 +1045,92 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
     };
 
     serial_println!(
-        "gma: modeset: {} at {:02x}:{:02x}.{} — pipe B → DMT 1024x768@60, plane base={:#010x} stride={} (dot 65 MHz target, LVDS single-channel)",
+        "gma: modeset: {} at {:02x}:{:02x}.{} — pipe B → DMT 1024x768@60, fb aperture {:#010x} → DSPBADDR graphics base {:#010x} (GMADR {:#010x}), stride={} (dot 65 MHz target, LVDS single-channel)",
         name,
         loc.bus,
         loc.device,
         loc.function,
         fb_base,
+        plane_base,
+        gmadr,
         mode.hdisplay * 4
     );
-    match gma950::modeset_transactional(&mut bar0, &mode, fb_base, 32) {
+    // Entry evidence (the read that made the 2026-12-19 diagnosis
+    // decidable, now in every log): BOTH pipe-conf registers, both planes,
+    // both DPLLs and the LVDS port, read BEFORE the modeset touches
+    // anything. Reads are side-effect-free. The facts these values carry:
+    // which pipes/planes the firmware left enabled (the scanout the crate's
+    // quiesce must stop), whether either DPLL's VCO runs, and which pipe
+    // the LVDS port selects (bit 30) — the 2026-12-19 log proved the panel
+    // was on pipe B (PIPEBCONF enabled, DSPBCNTR bit 24 =
+    // DISPPLANE_SEL_PIPE_B), the same pipe this modeset programs, so the
+    // readback table's pipe-B block (0x61000..0x61014 = HTOTAL_B..VSYNC_B)
+    // needs no pipe correction.
+    let (pipeaconf, dspacntr) = (bar0.read32(REG_PIPEACONF), bar0.read32(REG_DSPACNTR));
+    let (pipebconf, dspbcntr) = (bar0.read32(REG_PIPEBCONF), bar0.read32(REG_DSPBCNTR));
+    let (dpll_a, dpll_b, lvds) = (
+        bar0.read32(REG_DPLL_A),
+        bar0.read32(REG_DPLL_B),
+        bar0.read32(REG_LVDS),
+    );
+    serial_println!(
+        "gma: modeset: entry: PIPEACONF={:#010x} DSPACNTR={:#010x} PIPEBCONF={:#010x} DSPBCNTR={:#010x} DPLL_A={:#010x} DPLL_B={:#010x} LVDS={:#010x} (pipe A {}, plane A {}, pipe B {}, plane B {}, DPLL A VCO {}, DPLL B VCO {}, LVDS selects pipe {})",
+        pipeaconf,
+        dspacntr,
+        pipebconf,
+        dspbcntr,
+        dpll_a,
+        dpll_b,
+        lvds,
+        if pipeaconf & PIPECONF_ENABLE != 0 {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        if dspacntr & DSPCNTR_ENABLE != 0 {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        if pipebconf & PIPECONF_ENABLE != 0 {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        if dspbcntr & DSPCNTR_ENABLE != 0 {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        if dpll_a & DPLL_VCO_ENABLE != 0 {
+            "on"
+        } else {
+            "off"
+        },
+        if dpll_b & DPLL_VCO_ENABLE != 0 {
+            "on"
+        } else {
+            "off"
+        },
+        if lvds & LVDS_PIPE_B_SELECT != 0 {
+            "B"
+        } else {
+            "A"
+        }
+    );
+    if lvds & LVDS_PORT_EN != 0 && lvds & LVDS_PIPE_B_SELECT == 0 {
+        serial_println!(
+            "gma: modeset: entry: LVDS port ENABLED selecting pipe A — the crate's compose_lvds switches ownership to pipe B (the programmed pipe); the quiesce takes the port down first"
+        );
+    }
+    match gma950::modeset_transactional(&mut bar0, &mode, plane_base, 32) {
         ModeSetResult::Success(regs) => serial_println!(
-            "gma: modeset: ok HTOTAL={:#010x} VTOTAL={:#010x} PIPESRC={:#010x} DSPBSTRIDE={} DSPBADDR={:#010x}",
+            "gma: modeset: ok HTOTAL={:#010x} VTOTAL={:#010x} PIPESRC={:#010x} DSPBSTRIDE={} DSPBADDR={:#010x} (graphics; fb aperture {:#010x})",
             regs.htotal,
             regs.vtotal,
             regs.pipesrc,
             regs.dspstride_bytes,
+            plane_base,
             fb_base
         ),
         ModeSetResult::ValidationRefused => serial_println!(
