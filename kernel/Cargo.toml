@@ -189,7 +189,30 @@ rtc = { path = "../rtc" }
 #   2. The entry-state evidence print (both pipe-confs, both planes,
 #      both DPLLs, LVDS select) before the modeset — the read that made
 #      the 2026-12-19 diagnosis decidable, kept in every future log.
-gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "3a2c69505d6fa4900079b99753daebde2cf5fc4f" }
+# PIN (2026-12-20 LVDS/unlock fix): drivers rev 10cafa0 removes the
+# quiesce's LVDS port-off step and adds the upstream mode-set unlock.
+# The 2026-12-20 hardware run (deploy #4) proved the quiesce works
+# through plane-off (Q1 ack) and pipe-off (Q2 ack) — and base_ok became
+# true, validating the DSPBADDR graphics-address translation on silicon
+# — but the LVDS port-off (Q3) never landed: bit 31 read back set after
+# 100 bounded reads with the pipe already off
+# (0x61180 expected=0x40300300 actual=0xc0300300). Upstream v2.6.39
+# never clears LVDS_PORT_EN during a modeset (i9xx_crtc_disable = plane
+# → pipe → PLL with LVDS untouched; the port-off exists only in the
+# fire-and-forget DPMS path with a posting read and no ack), so the
+# step was a DPMS import with no modeset counterpart — and the mode-set
+# register group was never unlocked: upstream's intel_lvds_prepare ORs
+# PANEL_UNLOCK_REGS (0xabcd << 16) into PP_CONTROL before every
+# mode-set write, and the registers hw-v4 showed ignored (FP0/FP1,
+# DPLL, pipe timings) are exactly the group the key may gate. The new
+# sequence: unlock prologue (RMW OR the key, gated) → quiesce
+# (plane off → flush → bounded vblank → pipe off → bounded PIPEDSL
+# settle → DPLL VCO off, each acked) → mode program → 17-entry final
+# table → exact-value relock, with PP_CONTROL restored LAST in the
+# rollback so every scanned-out value is written while the key is
+# still set. rev 3a2c695 must not come back: its port-off ack blocks
+# every modeset on this silicon.
+gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "10cafa07dec789450d482ef3d9111ee5b8b22b4d" }
 # COM1 register I/O (polled TX/RX): default features are empty — no
 # nightly, no alloc; only `bitflags` beyond it.
 uart_16550 = "0.9"

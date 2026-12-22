@@ -71,9 +71,9 @@ use crate::bootinfo::PhysAddr;
 use gma950::{
     DPLL_VCO_ENABLE, DSPCNTR_ENABLE, LVDS_PIPE_B_SELECT, LVDS_PORT_EN, Mmio, MmioError, Mode,
     ModeSetResult, PIPEBSTAT_VBLANK_INTERRUPT_STATUS, PIPECONF_ENABLE, PP_CONTROL_BACKLIGHT_ON,
-    PP_CONTROL_VDD_ON, PanelSync, QuiesceStage, QuiesceTimeout, REG_DPLL_B, REG_LVDS, REG_PIPEBDSL,
-    REG_PIPEBSTAT, REG_PP_CONTROL, ReadbackReport, SyncPolarity, pipebstat_vblank_pending,
-    pipedsl_line,
+    PP_CONTROL_UNLOCK_REGS, PP_CONTROL_VDD_ON, PanelSync, QuiesceStage, QuiesceTimeout, REG_DPLL_B,
+    REG_LVDS, REG_PIPEBDSL, REG_PIPEBSTAT, REG_PP_CONTROL, ReadbackReport, SyncPolarity,
+    pipebstat_vblank_pending, pipedsl_line,
 };
 
 /// IA32_MTRRCAP: VCNT (bits 7:0) = number of variable MTRRs, bit 8 = fix, bit 10 = WC.
@@ -85,15 +85,6 @@ const IA32_PAT: u32 = 0x277;
 /// First variable MTRR base/mask pair.
 const IA32_MTRR_PHYSBASE0: u32 = 0x200;
 const IA32_MTRR_PHYSMASK0: u32 = 0x201;
-
-/// PP_CONTROL bits 31:16 — the mode-set register unlock key upstream ORs
-/// in before every mode-set write (`intel_lvds_prepare`) and clears at
-/// commit. Local copy: the pinned gma950 rev exports `REG_PP_CONTROL` but
-/// not this constant (Linux v2.6.39 `i915_reg.h` line 3250,
-/// `PANEL_UNLOCK_REGS (0xabcd << 16)`). Evidence-only use below — the
-/// print answers "did firmware leave the unlock key set?" for the next
-/// hardware run.
-const PANEL_UNLOCK_REGS: u32 = 0xabcd << 16;
 
 /// 2 MiB page size used by entry.S identity map.
 const PAGE_2M: u64 = 0x20_0000;
@@ -1139,7 +1130,7 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
         } else {
             "A"
         },
-        if pp_control & PANEL_UNLOCK_REGS == PANEL_UNLOCK_REGS {
+        if pp_control & PP_CONTROL_UNLOCK_REGS == PP_CONTROL_UNLOCK_REGS {
             "present"
         } else {
             "absent"

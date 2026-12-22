@@ -558,22 +558,33 @@ pub(crate) mod tests {
         );
     }
 
-    /// The gma950 git dependency is pinned to the quiesce rev — the FULL
-    /// 3a2c695 hash (which builds on the divergence-report fb0dd45 and the
-    /// quiescence-contract 00f558e: `modeset_transactional` now QUIESCES
-    /// the firmware-owned scanout — plane off → flush → bounded vblank
-    /// wait → pipe off → bounded PIPEDSL settle → LVDS port off → DPLL VCO
-    /// off, each with a bounded readback acknowledgment — before the first
-    /// PLL/modeset write, because the 2026-12-19 hardware run proved an
-    /// enabled pipe ignores every FP/DPLL/timing write on 945 silicon),
-    /// never the pre-quiesce fb0dd45/6757869 pins and never the
+    /// The gma950 git dependency is pinned to the unlock+quiesce rev — the
+    /// FULL 10cafa0 hash (which builds on the quiesce 3a2c695, the
+    /// divergence-report fb0dd45 and the quiescence-contract 00f558e:
+    /// `modeset_transactional` QUIESCES the firmware-owned scanout —
+    /// plane off → flush → bounded vblank wait → pipe off → bounded
+    /// PIPEDSL settle → DPLL VCO off, each with a bounded readback
+    /// acknowledgment — before the first PLL/modeset write, because the
+    /// 2026-12-19 hardware run proved an enabled pipe ignores every
+    /// FP/DPLL/timing write on 945 silicon; 10cafa0 then REMOVES the
+    /// quiesce's LVDS port-off step — the 2026-12-20 deploy proved its
+    /// enable-bit ack never lands with the pipe off, and upstream v2.6.39
+    /// never clears LVDS_PORT_EN during a modeset — and UNLOCKS the
+    /// mode-set register group with PP_CONTROL's 0xabcd key before every
+    /// write, upstream's intel_lvds_prepare, restoring the exact
+    /// original value last on every rollback), never the port-off
+    /// 3a2c695 pin, the pre-quiesce fb0dd45/6757869 pins and never the
     /// value-blind 00f558e pin.
     #[test]
-    fn the_gma950_dependency_is_pinned_to_the_quiesce_rev() {
+    fn the_gma950_dependency_is_pinned_to_the_unlock_quiesce_rev() {
         let manifest = raw("kernel/Cargo.toml");
         assert!(
-            manifest.contains("rev = \"3a2c69505d6fa4900079b99753daebde2cf5fc4f\""),
-            "gma950 must be pinned to the full 3a2c695 hash — the quiesce rev on top of the divergence report"
+            manifest.contains("rev = \"10cafa07dec789450d482ef3d9111ee5b8b22b4d\""),
+            "gma950 must be pinned to the full 10cafa0 hash — the unlock+quiesce rev on top of the quiesce"
+        );
+        assert!(
+            !manifest.contains("rev = \"3a2c69505d6fa4900079b99753daebde2cf5fc4f\""),
+            "the port-off quiesce pin must not come back — its LVDS enable-bit ack never lands with the pipe off (hw-v5)"
         );
         assert!(
             !manifest.contains("rev = \"fb0dd45cf36822be0522430e8520abe0cc3e0cdf\""),
