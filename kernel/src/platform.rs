@@ -19,6 +19,7 @@ pub enum BootProfile {
     ShellSmoke,
     WmSmoke,
     LocalProduction,
+    Q35Smoke,
 }
 
 impl BootProfile {
@@ -93,6 +94,13 @@ impl BootProfile {
                 LOCAL_PRODUCTION_DEVICES,
                 NO_EXTERNAL_PROOFS,
             ),
+            Self::Q35Smoke => (
+                "q35-smoke",
+                Machine::QemuQ35,
+                Console::Com1AndVgaCells,
+                Q35_DEVICES,
+                NO_EXTERNAL_PROOFS,
+            ),
         };
         PlatformProfile {
             name,
@@ -142,6 +150,9 @@ pub enum Machine {
     /// PC boot contract under QEMU; required devices below name the supported
     /// alternatives explicitly.
     LegacyPcBios,
+    /// q35 chipset (ICH9 southbridge). Uses AHCI IDE instead of PIIX4,
+    /// different PCIe IRQ routing, and no USB keyboard in early boot.
+    QemuQ35,
 }
 
 impl Machine {
@@ -149,6 +160,7 @@ impl Machine {
         match self {
             Self::QemuI440Fx => "QEMU pc/i440fx",
             Self::LegacyPcBios => "legacy PC BIOS (MacBook2,1 or QEMU production fixture)",
+            Self::QemuQ35 => "QEMU q35 (ICH9 southbridge)",
         }
     }
 }
@@ -181,6 +193,13 @@ pub enum Device {
     SupportedNic,
     /// i8042 or UHCI HID, depending on the machine.
     LocalKeyboard,
+    /// AHCI controller (q35 uses ICH9)
+    AhciController,
+    /// An AHCI-attached FAT16 source volume. Modelled as a generic
+    /// capability ("this profile needs an AHCI data disk"), not as
+    /// q35-specific hardware — the q35 lane profile is its only
+    /// consumer today.
+    AhciFatDisk,
 }
 
 /// Non-kernel services or fixtures required by a profile's automated proof.
@@ -247,6 +266,17 @@ const LOCAL_PRODUCTION_DEVICES: &[Device] = &[
     Device::CmosRtc,
     Device::LocalKeyboard,
     Device::SupportedNic,
+];
+
+/// Q35 chipset devices: i8042 keyboard (PS/2 only, no USB), AHCI disk,
+/// and e1000 network.
+const Q35_DEVICES: &[Device] = &[
+    Device::Pci,
+    Device::CmosRtc,
+    Device::I8042Keyboard,
+    Device::AhciController,
+    Device::AhciFatDisk,
+    Device::E1000,
 ];
 
 const NO_EXTERNAL_PROOFS: &[ExternalService] = &[];
@@ -329,5 +359,36 @@ mod tests {
                 .is_empty()
         );
         assert!(BootProfile::WmSmoke.definition().external_proofs.is_empty());
+    }
+
+    /// The q35 lane's profile is its own machine, not an i440fx variant:
+    /// pin it so a future edit cannot fold `Q35Smoke` into the i440fx
+    /// baseline or silently drop the AHCI/i8042 requirements the lane's
+    /// marker chain depends on (PORT-5 review finding).
+    #[test]
+    fn q35_smoke_profile_is_pinned_to_its_own_machine_and_devices() {
+        let q35 = BootProfile::Q35Smoke.definition();
+        assert_eq!(q35.name, "q35-smoke");
+        assert_eq!(q35.machine, Machine::QemuQ35);
+        assert_eq!(q35.console, Console::Com1AndVgaCells);
+        assert_eq!(q35.firmware, Firmware::BiosGrubI386PcMultiboot2);
+        assert_eq!(q35.architecture, Architecture::X86_64V1);
+        assert!(q35.external_proofs.is_empty());
+        assert_eq!(q35.expected_devices, Q35_DEVICES);
+        for required in [
+            Device::I8042Keyboard,
+            Device::AhciController,
+            Device::AhciFatDisk,
+            Device::E1000,
+        ] {
+            assert!(
+                q35.expected_devices.contains(&required),
+                "q35 profile lost {required:?}"
+            );
+        }
+        // Early q35 boot has no USB HID — the lane types over i8042.
+        assert!(!q35.expected_devices.contains(&Device::UhciHidKeyboard));
+        // Not part of the i440fx baseline slice.
+        assert!(!BootProfile::SMOKE.contains(&BootProfile::Q35Smoke));
     }
 }

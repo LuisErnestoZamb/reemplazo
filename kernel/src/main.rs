@@ -172,6 +172,12 @@ fn install_mode(info: &BootInfo) -> bool {
     info.modules.contains(ModuleKind::Install)
 }
 
+/// True when GRUB passed a `q35` module: boot the q35 chipset test path
+/// with AHCI disk staging for the hello ELF.
+fn q35_mode(info: &BootInfo) -> bool {
+    info.modules.contains(ModuleKind::Q35)
+}
+
 /// Called from `entry.S` with System V AMD64 args.
 ///
 /// # Safety
@@ -232,6 +238,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     let tabshell = tabshell_mode(&boot);
     let wm = wm_mode(&boot);
     let production = production_mode(&boot);
+    let q35 = q35_mode(&boot);
     if install {
         serial_println!("netinstall: mode=flag");
     }
@@ -535,6 +542,49 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
                 crate::power::wait_ms(5_000);
                 crate::power::reboot();
             }
+        }
+    }
+
+    if q35 {
+        // PORT-5: q35 chipset test lane.
+        // q35 uses ICH9 AHCI (not ICH7) and has no USB keyboard in early boot.
+        // Marker order: BOOT_OK → VGA_OK → FB_OK → MEM_OK → ALLOC_OK → RTC_OK → PCI_OK
+        // → AHCI_OK → FAT_OK → FS_WRITE_OK → E1000_OK → platform: q35-smoke
+        // → INT_OK → SHELL_OK → Q35_SHELL_OK
+        // Note: E1000_OK is printed by e1000::init() earlier in main.rs.
+        // AHCI_OK / FAT_OK / FS_WRITE_OK also already printed above: the
+        // main flow's `ahci::probe` (the q35 disk carries the installer
+        // magic) and `fs::prove` ran before e1000 init, so this branch
+        // must not probe or prove again — a second AHCI sweep re-pays the
+        // empty-port COMRESET cost on every implemented port.
+        //
+        // `run_bare`, not `run`: `shell::run`'s ring-3 boot proof ends
+        // in the no-parent fault refusal (`USER_FAULT_NOPARENT` +
+        // `crate::halt()`, issue #29), so a staged user ELF's demo would
+        // halt the kernel before the prompt — and therefore the lane's
+        // typed i8042 echo — could ever be reached. The ring-3 proof is
+        // `smoke-user`'s (same CPU, i440fx); this lane's unique value is
+        // the chipset + i8042 path.
+        //
+        // No `shell::arm_watchdog` here, on purpose: by `shell.rs`'s
+        // contract the reset deadline stays zero for QEMU and every boot
+        // proof; the lane's external timeout (`Q35_TIMEOUT`) is the bound.
+        let profile = platform::BootProfile::Q35Smoke.definition();
+        serial_println!("platform: {}", profile.name);
+
+        // Prints INT_OK.
+        test_interrupts();
+
+        if let Some(stack) = stack.as_mut() {
+            stack.set_static_ipv4();
+
+            // shell::run_bare prints SHELL_OK and parks at the prompt;
+            // the lane types `echo Q35_SHELL_OK` over the i8042 path.
+            shell::run_bare(stack, &payloads)
+        } else {
+            serial_println!("FATAL: q35 mode needs a NIC for its local shell stack");
+            crate::power::wait_ms(5_000);
+            crate::power::reboot()
         }
     }
 

@@ -65,6 +65,7 @@ mod hwauto_pins;
 mod install_pins;
 mod lane_common;
 mod lane_install;
+mod lane_q35;
 mod lane_smoke;
 mod lane_ssh;
 mod lane_tabshell;
@@ -96,8 +97,8 @@ pub(crate) use disk::{DISK_IMAGE_BYTES, README_CONTENT, write_disk_image};
 #[cfg(test)]
 pub(crate) use lane_common::checkout_hash;
 pub(crate) use lane_common::{
-    INSTALL_TIMEOUT, boot_assert, drive_vm, monitor_port, monitor_port_n, spawn_line_reader,
-    vm_container,
+    INSTALL_TIMEOUT, boot_assert, drive_vm, is_guest_halt, monitor_port, monitor_port_n,
+    spawn_line_reader, vm_container,
 };
 pub(crate) use lane_smoke::smoke;
 pub(crate) use lane_ssh::{INTEROP_KEY_FILE, generate_ssh_smoke_keys, parse_openssh_ed25519};
@@ -117,7 +118,7 @@ const TOOLS_IMAGE: &str = "reemplazo-tools";
 
 /// The user-facing subcommand list; the usage line and the dispatch `match`
 /// below must agree (pinned by `usage_lists_every_dispatch_word`).
-const USAGE: &str = "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-urepo|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|tabshell|wmtest|stdhello-test|provisionlog|readlog|logtest>";
+const USAGE: &str = "usage: cargo xtask <check|build|user|iso|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|tabshell|wmtest|stdhello-test|provisionlog|readlog|logtest>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -145,6 +146,7 @@ fn main() {
         "iso" => iso(&root),
         "smoke" => lane_smoke::smoke(&root),
         "smoke-install" => lane_install::smoke_install(&root),
+        "smoke-q35" => lane_q35::smoke_q35(&root),
         "smoke-urepo" => lane_install::smoke_urepo(&root),
         "smoke-ssh" => lane_ssh::smoke_ssh(&root),
         "smoke-git-real" => git_real::smoke_git_real(&root),
@@ -208,6 +210,7 @@ mod tests {
             "smoke-git-real",
             "smoke-production",
             "smoke-install",
+            "smoke-q35",
             "smoke-urepo",
             "smoke-ssh",
             "smoke-netinstall-real",
