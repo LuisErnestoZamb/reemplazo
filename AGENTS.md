@@ -51,84 +51,50 @@ execution packets derived from it. When the two disagree, the roadmap wins.
 
 ## Model routing and review policy
 
-- **Code is written by GLM-5.3-Flash** (`nvidia/z-ai/glm-5.3-flash`) — **operator decision, 2026-12-04 (ledger D-30)**, which swapped the code/review roles: Kimi K3.1 Pro is now the **review-side** model and MiniMax-M3.1-Flash (`nvidia/minimaxai/minimax-m3.1-flash`) remains on research, analysis, audits and documentation (including code-bearing briefs). Kimi K3.1 Pro (`nvidia/moonshotai/kimi-k3.1-pro`) remains the **first review** model: every slice is authored by GLM and **reviewed by Kimi**. Which model authored a slice is recorded in the milestone report.
-- **The provider reality behind D-30.** Kimi's provider was **saturated** on 2026-12-04 (HTTP 429 "Too Many Requests", "Service temporarily overloaded", and router `max_wait_ms` stalls) — three consecutive failures on one slice — while GLM was healthy. The swap is therefore both a routing decision and a capacity decision. The **cross-model review requirement is unchanged**: a GLM-authored slice needs a reviewer that is **not** GLM, and **Kimi is that reviewer**.
-- **Kimi concurrency: at most two Kimi agents at a time.** GLM and MiniMax have no such cap.
-- **Fallback chains (canonical statement is the fleet table above; details in D-14/D-20/D-31/D-32/D-34/D-36/D-39/D-41/D-43):** code degrades GLM → Laguna → OpenRouter-GLM → OpenCode-Go GLM → DeepSeek/free; reviews degrade Kimi → GLM → MiniMax → Laguna, with the author-eligibility exception. A failed attempt is **retried, never silently replaced**: the successor judges the interrupted attempt's **untrusted draft** against the packet, and the author/reviewer change is recorded. **The invariant that does not move: a model never reviews its own work.** Walk the chain **immediately on a provider failure** (max two hops before reporting back), naming the failed model and its exact ID (D-43 M1).
-- **Report every provider failure by name (operator rule, 2026-12-04).** Whenever an agent fails with a provider error — HTTP **429 "Too Many Requests"**, **"Service temporarily overloaded"**, a router **`max_wait_ms`** stall, or an **"OpenAI Chat stream ended without finish_reason"** — the operator must **say which model failed**, by name and with its exact ID, in the same turn the failure is observed. A silent retry hides the only signal that tells the operator whether to keep waiting, to switch models, or to reduce concurrency. The failure, the model, and the fallback actually taken are all recorded in the milestone report.
+- **Only Claude models are used (operator decision, 2026-12-23, ledger D-59).** **Opus writes the code**; every other delegated task runs in an agent on **Sonnet** or **Haiku**. No NVIDIA, OpenRouter, OpenCode or other third-party route is used, not even as a fallback. This supersedes every earlier model roster, fallback chain and Kimi cap.
+- **The invariant that does not move: a model never reviews its own work.** Opus code is reviewed by Sonnet. Which model authored and which reviewed a slice is recorded in the commit message.
+- **A failed attempt is retried, never silently replaced.** Name the model and the error in the same turn. If the successor is another model, it judges the interrupted attempt's **untrusted draft** against the packet, and the change is recorded.
 - **Every `unsafe` block carries a concrete `// SAFETY:` comment** stating the exact invariant it relies on; `mmpolicy` is `#![forbid(unsafe_code)]`. (Carried from the briefs README's former rules table.)
 - **Commit hygiene on the shared branch:** commit with **explicit paths only** (`git add -- <paths>` for new files, then `git commit -F <msg> -- <paths>`); **never** `git commit --amend`, `git stash`, `git reset`, `git checkout --`, or `git add -A` — six tree sweeps on 2026-12-05 destroyed agents' in-flight work, and the rule existed only in dispatch prompts until the 2026-12-05 dedup moved it here. The M3 split's amend (2026-12-05) is the recorded exception.
 - **Docker/QEMU lanes are exclusive per lane (D-43 M4 pending): one lane at a time on this machine** (fixed shared host ports force it structurally today); always reap containers and VMs on every exit path. (Carried from the briefs README's former rules table.)
 - **Do not replace Debian on the target machine.** No wipe marker, no partition write, no GRUB/bootloader write, no install over the running Debian without the operator's explicit confirmation in this session (D-9/D-35; the installer's own `reemplazo-target-v1` refusal is the machine-side backstop). (Carried from the briefs README's former rules table — the third dedup gate caught it.)
 - **Never weaken a fail-closed gate.** Every refusal stays a loud panic or an explicit errno; a marker's meaning never softens to pass. (Carried from the briefs README's former rules table — the only place it lived, which the 2026-12-05 dedup caught.)
-- **Every slice must be reviewed by a model other than the one that authored it before it is trusted** — **Kimi** is the reviewer of record for a GLM-authored slice, **MiniMax** for a Kimi-authored one, and Laguna never reviews its own work. The reviewer attacks the slice adversarially (correctness, memory safety, fail-closed behavior, invariant preservation, test quality), fixes the confirmed defects surgically, and pins each fix with a machine-checkable test. A slice without such a cross-model review is not "verified" and must not be described as such in a commit message, in `docs/roadmap.md`, or in a milestone report.
-- Do not saturate the Kimi provider: run at most two Kimi agents concurrently, prefer one when the provider is returning 429s, and retry later instead of stacking retries. A failed Kimi attempt is retried, never silently replaced by a MiniMax *unreviewed* change.
+- **Every slice must be reviewed by a model other than the one that authored it before it is trusted.** The reviewer attacks the slice adversarially (correctness, memory safety, fail-closed behavior, invariant preservation, test quality) and is read-only; the author fixes the confirmed defects surgically and pins each fix with a machine-checkable test. A slice without such a cross-model review is not "verified" and must not be described as such in a commit message, in `docs/roadmap.md`, or in a milestone report.
 
-## The model fleet — every dispatch goes through it
+## The model fleet — Claude only
 
-**Operator mandate, 2026-12-04: use the `model-fleet` skill for every new
-task and launch as many agents as the work needs.** The skill lives at
-`.opencode/skills/model-fleet/SKILL.md`; this section is its **binding
-summary** inside the repository, so a fresh session that reads only
-`AGENTS.md` still routes correctly. Where this section and the skill
-disagree, **this section and the decisions ledger win** — the skill is
-advisory, the ledger is law.
+**This section and ledger D-59 are the binding roster.** The
+`model-fleet` skill (`.opencode/skills/model-fleet/SKILL.md`) only points here.
 
-### The roster — one distinct role per model, exact IDs
+| Role | Model | Writes |
+|---|---|---|
+| **Orchestrator and code author** | Opus | Yes |
+| **Cross-model reviewer** (every slice) | Sonnet | **No — read-only** |
+| **Research, audits, brief critique** | Sonnet | **No — report only** |
+| **Documentation** | Sonnet | **Docs only** |
+| **Visual QA** of the `cargo xtask desktoptest` dumps | Sonnet | **No — report only** |
+| **Smoke / CI log triage** | Haiku | **No — report only** |
+| **Pre-commit safety gate** (secrets and sensitive data in the staged diff; complements the deterministic scan) | Haiku | **No — report only** |
 
-| Role | Model (exact ID) | Variant | Lane | Writes |
-|---|---|---|---|---|
-| **Orchestrator** (the session that plans) | `nvidia/nvidia/nemotron-3-ultra-550b-a55b` | `#high` | Reads `docs/agent-briefs/`, decomposes milestones, dispatches, consolidates, runs the operator-exclusive lanes | **Plans only**; delegates code |
-| **Code author** | `nvidia/z-ai/glm-5.3-flash` | `#thinking` for kernel/unsafe/ABI work; default for mechanical | Authors code and feature packets (D-30); chain when degraded: Laguna → OpenRouter-GLM (D-32, small contexts) → OpenCode-Go GLM (D-34) → DeepSeek V4.1 Flash 1017 / the free routes (D-39/D-36) | Yes — its own slice/worktree |
-| **First-line reviewer POOL (D-43 M2)** | Kimi `nvidia/moonshotai/kimi-k3.1-pro` ×2 · MiniMax `nvidia/minimaxai/minimax-m3.1-flash` · GLM-as-reviewer `nvidia/z-ai/glm-5.3-flash` | `#high` | **Assigned at dispatch time** (health-probed), not a fallback chain: a model never reviews what its own family authored (D-31); kernel/unsafe/ABI features get a two-layer parallel review; the reviewer is recorded per slice (D-13) | **No — read-only** |
-| **Research / audits / docs / second reviewer** | `nvidia/minimaxai/minimax-m3.1-flash` | `#thinking` for audits; default for docs | Research, analysis, audits, documentation (including code-bearing briefs), and the review after Kimi (D-30/D-31) | **Docs only** |
-| **Code + review, last fallback** | `nvidia/poolside/laguna-xs-2.1` | default | Taken only when the chain above actually failed (D-14/D-20/D-31) | Yes, if invoked |
-| **Brief / plan critic** | `nvidia/mistralai/mistral-large-4-1t-a52b` | `#high` | Pre-implementation critique of a packet: are the acceptance gates testable, are the risks named, is the scope protected? Runs **before** the author starts | **No — report only** |
-| **Visual QA** | `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` | default (`#thinking` if ambiguous) | Reads the `pmemsave` dumps from `cargo xtask desktoptest` (`xtask/src/desktop.rs`) and reports rendering regressions | **No — report only** |
-| **Smoke / CI log triage** | `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b` | default | Parses the `cargo xtask smoke*` marker chains and serial logs (under `target/iso-root/`), classifies the failing layer, proposes the next debug step | **No — report only** |
-| **Pre-commit safety gate** | `nvidia/nvidia/nemotron-3.5-content-safety` | default | Scans the staged diff and docs for secrets, credentials and sensitive data before a commit (complements, never replaces, the deterministic checks) | **No — report only** |
+### Dispatching
 
-**Models deliberately excluded** (the skill carries the rationale): `nemotron-3.5-bolt-e4b` (too small for a distinct lane — deterministic checks beat a model for mechanical scans), `inkling-2-small` (its niche overlaps Lightning), `step-5-preview` (unproven quality is not admitted to a fail-closed pipeline), `nemotron-3-nano-omni` (vision is covered by Super VL), `riva-translate-4b` (no translation workload), `paligemma` (no use here). **Admitting one requires an operator decision recorded in `docs/agent-briefs/91-decisions-ledger.md` first.**
+- **Set `model` explicitly on every dispatch.** Use the current release of each
+  tier.
+- Launch independent read-only lanes in parallel, in one turn.
+- Kernel, `unsafe` and ABI slices get **two parallel Sonnet reviews**: one on
+  memory/unsafe/ABI, one on semantics and tests.
+- Agents on **disjoint files** may share the checkout. Agents that could touch
+  the **same file** get their own worktree or are **sequenced** (D-28).
 
-### Dispatching — parallel by default, one turn
+### Hard gates
 
-1. **Launch the coders first**, one `subagent` call per coder **in the same turn** so they run concurrently: `subagent(agent: "general", model: "nvidia/z-ai/glm-5.3-flash#thinking", prompt: "<slice + packet>")`.
-2. **In the same turn**, launch the read-only lanes that do not collide: research (MiniMax), log triage (Lightning), brief critique (Mistral `#high`).
-3. **When a coder goes idle**, dispatch its reviewer: `subagent(agent: "general", model: "nvidia/moonshotai/kimi-k3.1-pro#high", prompt: "<review the diff of slice X; read-only; findings in severity order with file:line>")`.
-4. **Visual QA** runs after `cargo xtask desktoptest`; the **safety gate** runs on the staged diff immediately before the commit.
-5. **Always set `model`** on every fleet dispatch — the operator has explicitly requested model-specific dispatch.
-
-### Write isolation
-
-- Coders on **disjoint files** may share the checkout.
-- Coders whose slices could touch the **same file** each get their **own worktree** (`worktree_create({name})`), and the prompt must say: *"All reads, writes and shell commands must target `<absolute worktree path>`."* Verify in the coder's report that **every** changed file lies inside that worktree. If external-directory access is denied, **serialize** those coders instead.
-- **Reviewers, critics, triage, visual QA and the safety gate never edit.**
-- **The D-28 rule still binds**: never let two agents edit the same file concurrently when both will need to commit it — **sequence** them.
-
-### Kimi cap bookkeeping
-
-**Count the running `kimi-k3.1-pro` subagents before launching; never start a third.** If both slots are busy, queue the review or take the fallback chain (**MiniMax → Laguna**). The cap is **two**; **GLM and MiniMax are uncapped**.
-
-### Degradation and fallback
-
-Provider failures here are **infrastructural** (HTTP 429, "Service temporarily overloaded", router `max_wait_ms` stalls, "OpenAI Chat stream ended without finish_reason"), **not quality signals**.
-
-- **Code author degraded (GLM):** next author is **Laguna XS 2.1** (D-14/D-20).
-- **Review degraded (Kimi):** next reviewer is **GLM-5.3-Flash**, then **MiniMax-M3.1-Flash**, then **Laguna XS 2.1** (D-31).
-- **Retry the same model first** when the failure looks transient; switch only after an actual failure, and **record the author/reviewer change** in the milestone report.
-- **A failed attempt is retried, never silently replaced** (D-20). The successor judges the interrupted attempt's **untrusted draft** against the packet rather than inheriting it.
-- **A failed attempt that repeatedly dies on a long output** should be re-dispatched with an instruction to build the artifact **incrementally** (small `write`/`edit` calls anchored on a unique trailing marker) rather than in one giant write — a partially-written file that is then completed beats a lost response.
-
-### Hard gates on every dispatch
-
-- The coder reports **done** only after `cargo xtask check` passes (**Docker must be running** — verify before dispatching). Boot-path changes additionally need the relevant operator lane (`cargo xtask smoke` / `smoke-install` / `smoke-ssh`).
-- **No slice is described as "verified" without a cross-model review by a model that did not author it** (D-13).
-- Commits are **conventional** and record **what was actually verified**, including the **author** and the **reviewer**.
-- The **safety gate** (Content Safety) and the deterministic secret scan both pass before any commit.
-
-### Reporting a fleet run
-
-Report a **table** of role → model → what it did → verdict; then the **open items** (failed gates, queued reviews, degraded providers); then the **next dispatch**. **Name the author and the reviewer of every slice.**
+- A slice is **done** only after `cargo xtask check` passes (**Docker must be
+  running**). Boot-path changes also need the relevant operator lane
+  (`cargo xtask smoke` / `smoke-install` / `smoke-ssh`).
+- **No slice is "verified" without a review by a model that did not author it** (D-13).
+- The **safety gate** and the deterministic secret scan both pass before any commit.
+- Commits are **conventional** and record **what was actually verified**, with
+  the **author** and the **reviewer**.
 
 ## Workflow
 

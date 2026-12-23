@@ -601,3 +601,15 @@ orchestrator's double-dispatch pattern (packets 48, the wedge, the cleanup ×2)
 is now the top process finding — the dispatch ledger must gate same-file
 re-dispatches on the FIRST dispatch's observed death (the ping + the session
 error), not on silence alone.
+
+## D-59 — Claude models only: Opus codes, Sonnet and Haiku do the rest (operator, 2026-12-23)
+
+**Binding rule.** Only Claude models are used. **Opus** writes the code;
+every other delegated task runs in an agent on **Sonnet** or **Haiku**. The
+role table lives in `AGENTS.md` (§ The model fleet).
+
+**Supersedes** the model rosters, fallback chains and the Kimi cap of D-14,
+D-20, D-30, D-31, D-32, D-34, D-36, D-39 and D-43 (M1, M2). **Still binding:**
+D-13 (cross-model review), D-31's "a model never reviews its own work", D-20's
+"retried, never silently replaced", D-28, and the rest of D-43. Sonnet reviews
+Opus code. Older entries keep their model names as history.
