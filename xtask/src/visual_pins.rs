@@ -30,6 +30,10 @@ mod pin_tests {
     const TEXT_MUTED: u32 = 0xA9_A9A9;
     const TERMINAL_TEXT: u32 = 0xB7_E3C0;
     const SURFACE_SUNKEN: u32 = 0x11_1111;
+    const TAB_STRIP: u32 = 0x08_0808;
+    const TAB_ACTIVE: u32 = 0x33_3333;
+    const TAB_HOVER: u32 = 0x21_2121;
+    const TAB_SEPARATOR: u32 = 0x4A_4A4A;
     const NOTE_BG: u32 = 0xE7_E2D5;
     const TEXT_INVERSE: u32 = 0x25_2A30;
     const CURSOR_FILL: u32 = 0xFF_FFFF;
@@ -220,6 +224,10 @@ mod pin_tests {
             assert!(TEXT_MUTED == mmpolicy::theme::TEXT_MUTED);
             assert!(TERMINAL_TEXT == mmpolicy::theme::TERMINAL_TEXT);
             assert!(SURFACE_SUNKEN == mmpolicy::theme::SURFACE_SUNKEN);
+            assert!(TAB_STRIP == mmpolicy::theme::TAB_STRIP);
+            assert!(TAB_ACTIVE == mmpolicy::theme::TAB_ACTIVE);
+            assert!(TAB_HOVER == mmpolicy::theme::TAB_HOVER);
+            assert!(TAB_SEPARATOR == mmpolicy::theme::TAB_SEPARATOR);
             assert!(NOTE_BG == mmpolicy::theme::NOTE_BG);
             assert!(TEXT_INVERSE == mmpolicy::theme::TEXT_INVERSE);
             assert!(CURSOR_FILL == mmpolicy::theme::CURSOR_FILL);
