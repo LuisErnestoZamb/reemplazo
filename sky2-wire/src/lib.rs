@@ -305,8 +305,8 @@ pub fn locally_administered(mac: &[u8; 6]) -> bool {
 
 /// `PHY_MARV_PHY_STAT` speed field (sky2.h:1356-1359).
 const PS_SPEED_MSK: u16 = 3 << 14;
-/// Speed field value "1000 Mbps" (sky2.h:1357).
-const PS_SPEED_1000: u16 = 3 << 14;
+/// Speed field value "1000 Mbps" (sky2.h:1357, bit 15 alone; 3 is reserved).
+const PS_SPEED_1000: u16 = 2 << 14;
 /// Speed field value "100 Mbps" (sky2.h:1358).
 const PS_SPEED_100: u16 = 1 << 14;
 /// `PHY_M_PS_FULL_DUP` (sky2.h:1360).
@@ -1002,7 +1002,7 @@ mod tests {
     #[test]
     fn link_resolved_1000_full() {
         // Measured link: 1000 Mbps full duplex (docs/hardware.md §1.1).
-        let phystat = PS_SPDUP_RES | PS_LINK_UP | (3 << 14) | PS_FULL_DUP;
+        let phystat = 0xac00; // 1000 | full duplex | resolved | link up
         assert_eq!(
             resolve_link(phystat),
             Some(ResolvedLink {

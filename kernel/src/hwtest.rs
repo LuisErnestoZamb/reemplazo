@@ -29,9 +29,9 @@ use crate::netstack::Stack;
 /// operator's own. DHCP is deliberately not used: the address must be
 /// known without reading the screen.
 pub const ADDR: [u8; 4] = [192, 168, 1, 79];
-/// Default gateway of that network (any responder is fine; sshd needs
-/// only the local segment).
-pub const GW: [u8; 4] = [192, 168, 1, 1];
+/// Default gateway of that network; its router also answers DNS (both as
+/// Debian's DHCP lease on the MacBook reports them, 2026-12-23).
+pub const GW: [u8; 4] = [192, 168, 1, 254];
 /// Prefix length of the bring-up network.
 pub const PREFIX: u8 = 24;
 

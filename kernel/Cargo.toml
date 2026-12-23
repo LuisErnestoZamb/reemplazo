@@ -211,8 +211,10 @@ rtc = { path = "../rtc" }
 # table → exact-value relock, with PP_CONTROL restored LAST in the
 # rollback so every scanned-out value is written while the key is
 # still set. rev 3a2c695 must not come back: its port-off ack blocks
-# every modeset on this silicon.
-gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "10cafa07dec789450d482ef3d9111ee5b8b22b4d" }
+# every modeset on this silicon. a90b9c4 (2026-12-23) keeps the plane off
+# the pipe palette nobody loads (dark greys showed as blue and green) and
+# puts PFIT_CONTROL in the transaction.
+gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "a90b9c4da6d95b7f9570920858ac33e8ae3e5cf5" }
 # COM1 register I/O (polled TX/RX): default features are empty — no
 # nightly, no alloc; only `bitflags` beyond it.
 uart_16550 = "0.9"

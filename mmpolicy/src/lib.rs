@@ -205,6 +205,12 @@ pub const MAX_WINDOWS: usize = 8;
 /// Width of the border on each side of a compositor window.
 pub const WINDOW_BORDER: u32 = 2;
 
+/// Border of a window with a `title_len`-byte title. A chromeless window (empty
+/// title) has none, so a full-screen client reaches every edge of the panel.
+pub const fn window_border(title_len: usize) -> u32 {
+    if title_len == 0 { 0 } else { WINDOW_BORDER }
+}
+
 /// Height of a compositor window's title bar.
 pub const WINDOW_TITLE_HEIGHT: u32 = 22;
 
@@ -303,13 +309,13 @@ pub struct ClientFrame {
 /// sub-minimum surfaces and arithmetic that cannot be represented by the
 /// compositor's `i32`/`u32` geometry fail closed.
 pub const fn client_frame(x: i32, y: i32, client_w: u64, client_h: u64) -> Option<ClientFrame> {
-    client_frame_with_title_height(x, y, client_w, client_h, WINDOW_TITLE_HEIGHT)
+    client_frame_with_insets(x, y, client_w, client_h, WINDOW_BORDER, WINDOW_TITLE_HEIGHT)
 }
 
 /// Derive window geometry from the actual title contract.
 ///
-/// An empty title explicitly requests a chromeless window: only the neutral
-/// 2-pixel border remains, so the client starts at `(x + 2, y + 2)`. A nonempty
+/// An empty title explicitly requests a chromeless window: no title bar and no
+/// border, so the client is the whole frame. A nonempty
 /// title retains the 22-pixel title bar. The title length selects geometry only
 /// after the normal printable-title validation; a blank string of spaces still
 /// has a title bar.
@@ -325,23 +331,31 @@ pub const fn client_frame_for_title(
     } else {
         WINDOW_TITLE_HEIGHT
     };
-    client_frame_with_title_height(x, y, client_w, client_h, title_height)
+    client_frame_with_insets(
+        x,
+        y,
+        client_w,
+        client_h,
+        window_border(title_len),
+        title_height,
+    )
 }
 
-const fn client_frame_with_title_height(
+const fn client_frame_with_insets(
     x: i32,
     y: i32,
     client_w: u64,
     client_h: u64,
+    border: u32,
     title_height: u32,
 ) -> Option<ClientFrame> {
     if x < 0 || y < 0 || client_w < MIN_WINDOW_CLIENT_WIDTH || client_h < MIN_WINDOW_CLIENT_HEIGHT {
         return None;
     }
-    let Some(frame_w) = client_w.checked_add(2 * WINDOW_BORDER as u64) else {
+    let Some(frame_w) = client_w.checked_add(2 * border as u64) else {
         return None;
     };
-    let Some(frame_h) = client_h.checked_add(2 * WINDOW_BORDER as u64 + title_height as u64) else {
+    let Some(frame_h) = client_h.checked_add(2 * border as u64 + title_height as u64) else {
         return None;
     };
     if frame_w > u32::MAX as u64
@@ -351,10 +365,10 @@ const fn client_frame_with_title_height(
     {
         return None;
     }
-    let Some(client_x) = x.checked_add(WINDOW_BORDER as i32) else {
+    let Some(client_x) = x.checked_add(border as i32) else {
         return None;
     };
-    let Some(client_y) = y.checked_add((WINDOW_BORDER + title_height) as i32) else {
+    let Some(client_y) = y.checked_add((border + title_height) as i32) else {
         return None;
     };
     Some(ClientFrame {
@@ -5085,5 +5099,15 @@ mod fan_policy_tests {
             Some([0xFF, 0xFC]),
             "the encoder's None branch is unreachable through the clamp"
         );
+    }
+
+    #[test]
+    fn a_chromeless_client_covers_the_whole_panel() {
+        let full = client_frame_for_title(0, 0, 1280, 800, 0).unwrap();
+        assert_eq!(full.client, full.frame);
+        assert_eq!((full.client.w, full.client.h), (1280, 800));
+        assert!(client_frame_fits(&full, 1280, 800));
+        let titled = client_frame_for_title(0, 0, 1280, 800, 1).unwrap();
+        assert!(!client_frame_fits(&titled, 1280, 800));
     }
 }

@@ -184,8 +184,10 @@ pub fn mirroring() -> bool {
 /// True when a graphics framebuffer is live (used by the marker and
 /// by `vga`'s mirror hooks, which stay no-ops otherwise).
 pub fn active() -> bool {
-    // SAFETY: `FB` is written once by `init` during early boot
-    // (single core, interrupts off); readers run afterwards.
+    // SAFETY: `FB` is written only by `init`, on the single boot core before
+    // any task runs (once for the boot tag, once more if the panel's native
+    // mode replaces it). Handlers can reach it through `vga::mirror`, but
+    // `cell` returns first while the mirror is off, as it is until then.
     unsafe { core::ptr::addr_of!(FB).read().is_some() }
 }
 
@@ -335,10 +337,12 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
     // The glyph-scale rule lives in `mmpolicy` (host-testable, D-12). The
     // kernel calls it; it does not keep a second copy that could drift.
     let scale = mmpolicy::text_scale(width, height);
-    // SAFETY: the bootloader reports this MMIO window and `entry.S`
-    // identity-maps the first 4 GiB, which covers it; single core.
+    // The window comes from the boot tag, or from `display` once it proved
+    // that video memory backs the panel's native mode. `entry.S`
+    // identity-maps the first 4 GiB, which covers it (checked above).
     let base = base_addr as usize as *mut u8;
-    // SAFETY: single writer, early boot.
+    // SAFETY: single writer on the boot core, before any task runs, and no
+    // `&'static Fb` is held across either call.
     unsafe {
         FB = Some(Fb {
             base,

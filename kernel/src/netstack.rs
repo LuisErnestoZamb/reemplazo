@@ -843,6 +843,13 @@ impl Stack {
             let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(guest, prefix)));
         });
         let _ = self.iface.routes_mut().add_default_ipv4_route(gateway);
+        // Slirp answers DNS on its own address, which the socket starts with;
+        // on a real LAN the router does.
+        if gateway.octets() != SLIRP_GATEWAY {
+            self.sockets
+                .get_mut::<dns::Socket>(self.dns_handle)
+                .update_servers(&[IpAddress::Ipv4(gateway)]);
+        }
     }
 
     /// Push an **additional** address (the hardware bring-up repro

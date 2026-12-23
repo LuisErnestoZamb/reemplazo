@@ -307,15 +307,9 @@ const WINDOW_MARKER: &str = "DESKTOP_WINDOW_OK";
 const WINDOW_FRAMEBUFFER_WIDTH: usize = 864;
 const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 
-/// Window frame metrics (from mmpolicy).
-/// For empty-title (chromeless) windows: no title bar, only 2px border.
-const WINDOW_BORDER: i32 = 2;
-/// CLIENT_INSET_Y depends on title presence (titled windows add a 22px bar):
-/// - Chromeless (empty title): only border = 2px
-/// - Titled window: border + title = 24px
-///
-/// The desktop is chromeless, so the client starts at y = 2.
-const CLIENT_INSET_Y: i32 = WINDOW_BORDER; // 2
+/// The desktop window has no title and therefore no border: its client starts
+/// at the framebuffer's origin.
+const WINDOW_BORDER: i32 = mmpolicy::window_border(0) as i32;
 
 /// Chrome dimensions (painted inside the single GPUI window's client area).
 /// Written out here, and tied to `user_gpui::tab_strip` by a host test, so a
@@ -326,18 +320,18 @@ const CHROME_HEIGHT: i32 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT; // 70
 const CONTENT_MARGIN: i32 = 4;
 
 /// Single GPUI window covers full framebuffer at (0,0).
-/// Client area (where GPUI paints) starts at framebuffer (2, 2) for chromeless window.
-const GPUI_CLIENT_X: i32 = WINDOW_BORDER; // 2
-const GPUI_CLIENT_Y: i32 = CLIENT_INSET_Y; // 2 (chromeless window, no title bar)
+/// Client area (where GPUI paints) starts at framebuffer (0, 0).
+const GPUI_CLIENT_X: i32 = WINDOW_BORDER;
+const GPUI_CLIENT_Y: i32 = WINDOW_BORDER;
 
 /// Content panel origin in framebuffer coordinates:
-/// - Tab strip: y = 2..41
-/// - Toolbar row: y = 42..71
-/// - Content panel: from y = 72, inside a 4 px margin
-const CONTENT_Y: i32 = GPUI_CLIENT_Y + CHROME_HEIGHT; // 72
+/// - Tab strip: y = 0..39
+/// - Toolbar row: y = 40..69
+/// - Content panel: from y = 70, inside a 4 px margin
+const CONTENT_Y: i32 = GPUI_CLIENT_Y + CHROME_HEIGHT;
 
 /// Tab content origin in framebuffer (where tab scenes paint).
-const CONTENT_X: i32 = GPUI_CLIENT_X + CONTENT_MARGIN; // 6
+const CONTENT_X: i32 = GPUI_CLIENT_X + CONTENT_MARGIN;
 
 // Live chat scene painted through GPUI (G5): the content area hosts the active tab,
 // so the final capture shows chat, not the original fixed G3 scene.
@@ -355,7 +349,7 @@ const CONTENT_X: i32 = GPUI_CLIENT_X + CONTENT_MARGIN; // 6
 // Every probe below is a **solid** surface or a fully covered glyph pixel,
 // so it proves the render without pinning a font's antialiasing curve.
 /// CHAT scene pixels: model caption, scrollback, input bar.
-/// Content area origin in framebuffer: (CONTENT_X, CONTENT_Y) = (6, 72).
+/// Content area origin in framebuffer: (CONTENT_X, CONTENT_Y) = (4, 70).
 const CHAT_HDR: u32 = 0x1E1E1E; // chat scene content area bg (measured PANEL)
 #[allow(dead_code)]
 const CHAT_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN (#111)
@@ -381,7 +375,7 @@ const CLOSE_LIT_INACTIVE: u32 = 0x3C3C3C;
 const MENU_BG: u32 = 0x2A2A2A; // theme::PANEL_RAISED
 
 /// G4 editor scene pixels: mode caption, document lines, selection band, scrollbar.
-/// Content area origin in framebuffer: (CONTENT_X, CONTENT_Y) = (6, 72).
+/// Content area origin in framebuffer: (CONTENT_X, CONTENT_Y) = (4, 70).
 const EDITOR_HDR: u32 = 0x111111; // theme::SURFACE_SUNKEN (content bg)
 #[allow(dead_code)]
 const EDITOR_FG: u32 = CHAT_FG; // theme::TEXT (light gray) for document text
@@ -626,6 +620,25 @@ impl Observer {
         next == BOOT_MARKERS.len() && self.graphics && !self.fatal
     }
 
+    /// Wait for a serial line that ends with `wanted`.
+    fn wait_line(&mut self, wanted: &str, deadline: Instant) -> Result<(), String> {
+        while !self
+            .lines
+            .iter()
+            .any(|line| line.trim_end().ends_with(wanted))
+        {
+            if self.fatal {
+                return Err(format!("fatal serial output while waiting for {wanted:?}"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(line) => self.record(line),
+                Err(_) => return Err(format!("no serial line {wanted:?}")),
+            }
+        }
+        Ok(())
+    }
+
     fn wait_window_marker(&mut self, deadline: Instant) -> Result<(), String> {
         while !self.window_marker {
             if self.fatal {
@@ -758,16 +771,16 @@ fn require_window_framebuffer(frame: &wmtest::Ppm) -> Result<(), String> {
 fn assert_window_pixels(frame: &wmtest::Ppm) -> Result<(), String> {
     require_window_framebuffer(frame)?;
     // Single GPUI window covers full framebuffer.
-    // Client area (where GPUI paints) starts at framebuffer (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 2).
+    // Client area (where GPUI paints) starts at framebuffer (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (0, 0).
     // Chrome (tab strip + toolbar row) occupies client y=0..69; the content panel
-    // starts at framebuffer (CONTENT_X, CONTENT_Y) = (6, 72).
+    // starts at framebuffer (CONTENT_X, CONTENT_Y) = (4, 70).
     // Chat scene layout (measured): content area filled with SUNKEN, then model caption
     // at content_y+8 (PAD), scrollback below. Model caption text renders as #7C7C7C.
     // Scrollback area background measures as #121212 (slightly lighter than SUNKEN #111111).
     // Empty body below scrollback measures as #A0A0A0 (lighter still).
-    // Note: content_y+8 (framebuffer y=80) has a 1px BORDER line, not PANEL.
+    // Note: content_y+8 (framebuffer y=78) has a 1px BORDER line, not PANEL.
     let content_x = CONTENT_X;
-    let content_y = CONTENT_Y; // 72
+    let content_y = CONTENT_Y;
     const CHAT_CAPTION_TEXT: u32 = 0x8B8B8B; // model caption text "model: ..." (measured)
     const CHAT_SCROLLBACK_BG: u32 = 0x1E1E1E; // scrollback background (measured)
     const CHAT_BODY_BG: u32 = 0x1E1E1E; // empty body below scrollback (measured)
@@ -1078,18 +1091,18 @@ fn assert_editor_pixels(
     baseline_ink: Option<usize>,
 ) -> Result<usize, String> {
     require_window_framebuffer(frame)?;
-    // Single GPUI window: client area at (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (2, 2).
+    // Single GPUI window: client area at (GPUI_CLIENT_X, GPUI_CLIENT_Y) = (0, 0).
     // Chrome (tab strip + toolbar row) occupies client y=0..69; the content panel
-    // starts at framebuffer (CONTENT_X, CONTENT_Y) = (6, 72).
+    // starts at framebuffer (CONTENT_X, CONTENT_Y) = (4, 70).
     // Measured layout (widgets::PAD = 8, CAPTION_PX = 13, LINE_HEIGHT = 18):
-    // - content_y = 72: content area top-left (SUNKEN bg)
-    // - content_y+8 = 80: mode_y baseline (PAD below content_y)
-    // - content_y+14 = 86: mode caption "EDIT" in MUTED (#A9A9A9) — measured at (content_x+15, content_y+14)
-    // - content_y+26 = 98: line 0 band top (mode_y+18 = top_px), baseline
+    // - content_y = 70: content area top-left (SUNKEN bg)
+    // - content_y+8 = 78: mode_y baseline (PAD below content_y)
+    // - content_y+14 = 84: mode caption "EDIT" in MUTED (#A9A9A9) — measured at (content_x+15, content_y+14)
+    // - content_y+26 = 96: line 0 band top (mode_y+18 = top_px), baseline
     // - content_y+16..26: line 0 glyph ascent/descent (ink rows)
-    // - content_y+42 = 114: document area (sunken bg) — measured solid SUNKEN
+    // - content_y+42 = 112: document area (sunken bg) — measured solid SUNKEN
     let content_x = CONTENT_X;
-    let content_y = CONTENT_Y; // 72
+    let content_y = CONTENT_Y;
     // G4: the editor renders through the GPUI API in the content area. Prove the
     // mode caption, document lines, selection band on cursor row, scrollbar.
     let probes: Vec<(i32, i32, u32)> = vec![
@@ -2047,6 +2060,20 @@ fn interactions(
     println!("desktoptest: GPUI chrome: tab strip proof PASSED");
 
     observer.wait_window_marker(bounded_deadline(session_deadline, KEY_STEP_TIMEOUT))?;
+
+    // Leaving the desktop reboots the machine. The MacBook froze here on
+    // 2026-12-23: the kernel halted with the last frame still on the panel.
+    // The first line is only printed for a clean exit, not for a killed
+    // process; the last only after a wait that needs a running clock.
+    hmp_send_esc(hmp).map_err(|e| format!("send Esc/quit: {e}"))?;
+    for line in [
+        "syscall: exit(0) -> back to idle",
+        "user: demo finished — rebooting to the previous system",
+        "power: reboot via the 8042 reset line",
+    ] {
+        observer.wait_line(line, bounded_deadline(session_deadline, KEY_STEP_TIMEOUT))?;
+    }
+    println!("desktoptest: Esc leaves the desktop and reboots");
     Ok(())
 }
 
@@ -2124,9 +2151,8 @@ fn drive_desktop(
             session_deadline,
         )?;
         observer.drain();
-        // Editor save/readback marker not generated via mouse tab switching;
-        // keyboard event routing issue prevents Esc key from reaching compositor.
-        // Window geometry, chrome, and mouse-click proofs are the primary targets.
+        // The editor's save/readback marker is not generated by mouse tab
+        // switching, so it is not asserted here.
         Ok(())
     })();
     observer.drain();
@@ -2301,11 +2327,11 @@ mod tests {
         }
         // The MacBook's panel: four 240 px tabs, then the plus.
         let state = StripState::new(0, None);
-        let layout = state.layout(1276);
+        let layout = state.layout(1280);
         let lefts = layout.tabs.map(|slot| slot.expect("open").frame.origin.x.0);
         assert_eq!(lefts, [10, 250, 490, 730]);
         assert_eq!(layout.plus.origin.x.0, 978);
-        assert_eq!(strip_target(&state, 1280, Hit::Tab(2)), (592, 22));
+        assert_eq!(strip_target(&state, 1280, Hit::Tab(2)), (590, 20));
     }
 
     /// Paint a strip state on the host with the shipped painter, as the
@@ -2316,8 +2342,8 @@ mod tests {
         const W: usize = 1280;
         const H: usize = 800;
         let size = Size {
-            width: px(W as i32 - 4),
-            height: px(H as i32 - 4),
+            width: px(W as i32),
+            height: px(H as i32),
         };
         let tab = |title, icon| Tab { title, icon };
         let tabs = [
@@ -2326,7 +2352,7 @@ mod tests {
             tab("Editor", TabIcon::Document),
             tab("Terminal", TabIcon::Terminal),
         ];
-        let mut client = vec![0u32; (W - 4) * (H - 4)];
+        let mut client = vec![0u32; (W) * (H)];
         let mut canvas = Canvas::new(&mut client, size);
         let layout = state.layout(size.width.0);
         tab_strip::paint(
@@ -2348,7 +2374,7 @@ mod tests {
         }
         let mut raster = vec![0u8; W * H * 3];
         for (at, word) in client.iter().enumerate() {
-            let (x, y) = (at % (W - 4) + 2, at / (W - 4) + 2);
+            let (x, y) = (at % W, at / W);
             raster[(y * W + x) * 3..][..3].copy_from_slice(&word.to_be_bytes()[1..]);
         }
         raster
@@ -2394,12 +2420,12 @@ mod tests {
             }
         }
         let state = &states[6];
-        for (x, y, _) in strip_probes(state, 1276) {
+        for (x, y, _) in strip_probes(state, 1280) {
             let mut raster = rasters[6].clone();
             let at = ((y + GPUI_CLIENT_Y) as usize * 1280 + (x + GPUI_CLIENT_X) as usize) * 3;
             raster[at] ^= 1;
             let error = assert_strip(&strip_frame(&raster), state).expect_err("one pixel off");
-            assert!(error.contains(&format!("({},{})", x + 2, y + 2)), "{error}");
+            assert!(error.contains(&format!("({x},{y})")), "{error}");
         }
     }
 

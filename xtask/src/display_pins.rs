@@ -162,7 +162,7 @@ pub(crate) mod tests {
         let main_rs = code("kernel/src/main.rs");
         let modeset = index_of(
             &main_rs,
-            "crate::display::modeset_to_boot_framebuffer(scan, &boot);",
+            "crate::display::modeset_to_boot_framebuffer(scan, &boot)",
             "main.rs: the modeset call",
         );
         let probe = index_of(
@@ -228,6 +228,36 @@ pub(crate) mod tests {
         ] {
             assert!(mode.contains(needle), "DMT 1024x768@60 pins the {what}");
         }
+    }
+
+    /// The panel's own size is tried before the boot tag's (2026-12-23: the
+    /// 1024x768 tag left part of the 1280x800 panel unscanned), only when the
+    /// firmware's live pipe proves it and video memory covers it, and the
+    /// kernel then rebinds its framebuffer to what is scanned out.
+    #[test]
+    fn the_native_panel_mode_is_tried_first_and_rebinds_the_framebuffer() {
+        let source = code(DISPLAY);
+        let native = block_after(&source, "fn native_panel_mode(", "display.rs");
+        assert!(native.contains("(hdisplay, vdisplay) != (PANEL_WIDTH, PANEL_HEIGHT)"));
+
+        let modeset = block_after(&source, "pub fn modeset_to_boot_framebuffer(", "display.rs");
+        assert!(modeset.contains("[native, Some(mode)]"));
+        assert!(modeset.contains("&& gtt_backs(loc, info, plane_base, bytes)"));
+        assert!(modeset.contains("!info.overlaps_boot_memory(fb.base, end)"));
+        assert!(modeset.contains("ModeSetResult::RestoreFailed(_) => return None"));
+
+        let main_rs = code("kernel/src/main.rs");
+        let modeset = index_of(
+            &main_rs,
+            "crate::display::modeset_to_boot_framebuffer(scan, &boot)",
+            "main.rs: the modeset call",
+        );
+        let rebind = index_of(
+            &main_rs,
+            "fb::init(&boot, &scanned_out);",
+            "main.rs: rebind",
+        );
+        assert!(modeset < rebind);
     }
 
     /// The modeset's write path carries the issue #30 bound too: `Bar0Mmio`
@@ -433,7 +463,7 @@ pub(crate) mod tests {
         let source = code(DISPLAY);
         let report = block_after(
             &source,
-            "match gma950::modeset_transactional(",
+            "fn report_modeset(",
             "display.rs: the modeset result report",
         );
 
@@ -538,7 +568,7 @@ pub(crate) mod tests {
         // variant can drop the divergence set or the immediates.
         let modeset = block_after(
             &source,
-            "match gma950::modeset_transactional(",
+            "fn report_modeset(",
             "display.rs: the modeset result report",
         );
         for arm in [
@@ -551,7 +581,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             modeset
-                .matches("report_readback_divergences(&report);")
+                .matches("report_readback_divergences(report);")
                 .count(),
             4,
             "every readback-mismatch arm must report the full divergence set"
@@ -559,7 +589,7 @@ pub(crate) mod tests {
     }
 
     /// The gma950 git dependency is pinned to the unlock+quiesce rev — the
-    /// FULL 10cafa0 hash (which builds on the quiesce 3a2c695, the
+    /// FULL a90b9c4 hash (10cafa0 before it builds on the quiesce 3a2c695, the
     /// divergence-report fb0dd45 and the quiescence-contract 00f558e:
     /// `modeset_transactional` QUIESCES the firmware-owned scanout —
     /// plane off → flush → bounded vblank wait → pipe off → bounded
@@ -572,15 +602,20 @@ pub(crate) mod tests {
     /// never clears LVDS_PORT_EN during a modeset — and UNLOCKS the
     /// mode-set register group with PP_CONTROL's 0xabcd key before every
     /// write, upstream's intel_lvds_prepare, restoring the exact
-    /// original value last on every rollback), never the port-off
+    /// original value last on every rollback; a90b9c4 then bypasses the pipe
+    /// palette and owns the panel fitter), never the port-off
     /// 3a2c695 pin, the pre-quiesce fb0dd45/6757869 pins and never the
     /// value-blind 00f558e pin.
     #[test]
-    fn the_gma950_dependency_is_pinned_to_the_unlock_quiesce_rev() {
+    fn the_gma950_dependency_is_pinned_to_the_palette_bypass_rev() {
         let manifest = raw("kernel/Cargo.toml");
         assert!(
-            manifest.contains("rev = \"10cafa07dec789450d482ef3d9111ee5b8b22b4d\""),
-            "gma950 must be pinned to the full 10cafa0 hash — the unlock+quiesce rev on top of the quiesce"
+            manifest.contains("rev = \"a90b9c4da6d95b7f9570920858ac33e8ae3e5cf5\""),
+            "gma950 must be pinned to the full a90b9c4 hash — palette bypass and panel fitter on top of the unlock+quiesce"
+        );
+        assert!(
+            !manifest.contains("rev = \"10cafa07dec789450d482ef3d9111ee5b8b22b4d\""),
+            "the 10cafa0 pin must not come back — it shows dark greys as blue and green on the real panel"
         );
         assert!(
             !manifest.contains("rev = \"3a2c69505d6fa4900079b99753daebde2cf5fc4f\""),

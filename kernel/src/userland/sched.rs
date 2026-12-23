@@ -83,6 +83,17 @@ static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static mut SAVED_IDLE_FRAME: [u8; core::mem::size_of::<InterruptFrame>()] =
     [0; core::mem::size_of::<InterruptFrame>()];
 
+/// Set by the boot modes a person uses (desktop, tab shell): when their
+/// ring-3 process ends, the machine reboots instead of running the boot
+/// proofs, whose last step halts by design. Off everywhere else, so
+/// `smoke-user` and `smoke-git` keep their chains.
+static REBOOT_ON_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// Make the end of the boot process's life reboot the machine.
+pub(crate) fn reboot_on_exit() {
+    REBOOT_ON_EXIT.store(true, Ordering::Release);
+}
+
 const STACK_GUARD_WORDS: usize = 8;
 const STACK_GUARD_MAGIC: u64 = 0x4b53_5441_434b_4755; // "KSTACKGU"
 
@@ -863,6 +874,10 @@ pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     };
     let _ = (pid, frame); // the exiting frame stays on its own kernel stack
 
+    if REBOOT_ON_EXIT.load(Ordering::Acquire) {
+        leave_for_idle_resume();
+    }
+
     if idle.is_null() || user_cr3 == 0 || user_entry == 0 {
         fatal("exit: no idle frame or user context");
     }
@@ -1055,6 +1070,44 @@ extern "C" fn fault_proof_resume() -> ! {
     // frame; it lies inside PID0's 4 KiB kernel stack and iretq consumes it
     // exactly once (ring-0 frame: no RSP/SS pop).
     unsafe { resume_frame(frame.cast::<InterruptFrame>()) }
+}
+
+/// Make PID0 current again and run `load::idle_resume` on PID0's own stack,
+/// interrupts still masked: it unmasks them itself before it waits.
+///
+/// `save_idle_frame`'s frame cannot be used for this: in long mode `iretq`
+/// always pops RSP and SS, and that frame holds zero in both (issue #29).
+fn leave_for_idle_resume() -> ! {
+    let stack = {
+        let _guard = IrqGuard::lock();
+        let s = sched_mut();
+        s.current_pid = 0;
+        if let Some(p) = s.proc_mut(0) {
+            p.state = State::Running;
+        }
+        NEED_RESCHED.store(false, Ordering::Release);
+        install_context(s, 0); // kernel CR3 + RSP0 back
+        crate::idt::clear_fs_gs();
+        s.procs[0].kernel_stack_top
+    };
+    // SAFETY: `stack` is the 16-byte aligned top of slot 0's static 16 KiB
+    // kernel stack, identity-mapped in the CR3 just loaded. Nothing live is on
+    // it: the boot path runs on the boot stack, and PID0's idle frame there is
+    // never resumed after this. The function never returns, so the abandoned
+    // stack is not used again. `call` leaves RSP as SysV wants it at entry,
+    // and every scheduler borrow has ended.
+    unsafe {
+        core::arch::asm!(
+            "cli",
+            "mov rsp, {stack}",
+            "xor ebp, ebp",
+            "call {resume}",
+            "ud2",
+            stack = in(reg) stack,
+            resume = in(reg) super::load::resume_address(),
+            options(noreturn),
+        );
+    }
 }
 
 /// Switch `rsp` to `frame` and `iretq`. CR3/RSP0 are already PID0's;
@@ -1351,14 +1404,19 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
     if let Some(next) = resumed {
         return next;
     }
+    // A machine somebody is using has no serial port to read the halt below
+    // from: leave the reason on the disk log and reboot.
+    if REBOOT_ON_EXIT.load(Ordering::Acquire) {
+        crate::logdisk::log(0xAA, kind.as_bytes());
+        leave_for_idle_resume();
+    }
     // Issue #29: no parent and no other Ready process — there is no user
     // process left to resume. PID0's `save_idle_frame` is almost entirely
     // zeroed (only rip/cs are populated), and resuming through it entered
     // `fault_proof_resume` with RSP=0 and triple-faulted the VM, which the
     // old smoke chain masked by stopping at USER_FAULT_OK. Refuse honestly
     // with a named marker and a fail-closed halt instead of returning a
-    // zeroed frame. The normal user-exit path is untouched: it still resumes
-    // `load::idle_resume` (USER_RETURN_OK + the 5 s reboot).
+    // zeroed frame.
     serial_println!(
         "sched: user fault with no resumable parent — refusing PID0's zeroed idle frame"
     );

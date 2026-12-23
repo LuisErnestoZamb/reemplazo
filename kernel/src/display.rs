@@ -30,7 +30,8 @@
 //! readback → rollback on mismatch), so [`probe_gma950`]'s self-check passes
 //! because the state genuinely matches — never because it got looser. Every
 //! refusal leaves the firmware state untouched and the probe's verdict
-//! unchanged.
+//! unchanged. Since 2026-12-23 it tries the panel's native 1280x800 first
+//! ([`native_panel_mode`]) and falls back to the tag's mode.
 //!
 //! ## Entry state, DSPBADDR semantics and the quiesce (2026-12-19 hardware
 //! finding)
@@ -481,7 +482,7 @@ pub fn probe_gma950(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
     let fb_w = fb.width;
     let fb_h = fb.height;
     serial_println!(
-        "gma: boot fb tag: base={:#010x} pitch={} {}x{}x{}",
+        "gma: framebuffer: base={:#010x} pitch={} {}x{}x{}",
         fb_base,
         fb_pitch,
         fb_w,
@@ -882,6 +883,103 @@ fn mode_for_framebuffer(width: u32, height: u32) -> Option<Mode> {
     }
 }
 
+/// The MacBook2,1 panel. The kernel's graphics surfaces are sized for it too.
+const PANEL_WIDTH: u32 = 1280;
+const PANEL_HEIGHT: u32 = 800;
+
+/// The panel's own mode, read from the pipe the firmware left running.
+///
+/// GRUB can only offer the video BIOS's modes and 1280x800 is not one of
+/// them, so the boot tag says 1024x768 while the pipe still carries the
+/// panel's native timing (2026-12-19 entry state, module doc). Driving the
+/// tag's timing instead left the right and bottom of the panel unscanned
+/// (2026-12-23 photo). `None` — and the caller keeps the tag's mode — unless
+/// the live pipe is running exactly the panel's size.
+fn native_panel_mode(bar0: &mut Bar0Mmio) -> Option<Mode> {
+    if bar0.read32(REG_PIPEBCONF) & PIPECONF_ENABLE == 0 {
+        return None;
+    }
+    let (hdisplay, htotal) = decode_timing(bar0.read32(REG_HTOTAL_B));
+    let (vdisplay, vtotal) = decode_timing(bar0.read32(REG_VTOTAL_B));
+    let (hsync_start, hsync_end) = decode_timing(bar0.read32(REG_HSYNC_B));
+    let (vsync_start, vsync_end) = decode_timing(bar0.read32(REG_VSYNC_B));
+    serial_println!(
+        "gma: modeset: entry timing: h {hdisplay} {hsync_start} {hsync_end} {htotal}, v {vdisplay} {vsync_start} {vsync_end} {vtotal}, PIPESRC={:#010x} PFIT_CONTROL={:#010x} FP0={:#010x} FP1={:#010x}",
+        bar0.read32(REG_PIPEBSRC),
+        bar0.read32(gma950::REG_PFIT_CONTROL),
+        bar0.read32(gma950::REG_FP0_B),
+        bar0.read32(gma950::REG_FP1_B)
+    );
+    if (hdisplay, vdisplay) != (PANEL_WIDTH, PANEL_HEIGHT) {
+        return None;
+    }
+    // Same polarity the port already drives the panel with.
+    let lvds = bar0.read32(REG_LVDS);
+    let polarity = |bit: u32| {
+        if lvds & bit != 0 {
+            SyncPolarity::Negative
+        } else {
+            SyncPolarity::Positive
+        }
+    };
+    Some(Mode {
+        hdisplay,
+        hsync_start,
+        hsync_end,
+        htotal,
+        vdisplay,
+        vsync_start,
+        vsync_end,
+        vtotal,
+        // 60 Hz: total pixels per frame * 60 / 1000. Both totals are 16-bit
+        // register halves, so u64 cannot overflow.
+        dot_khz: u32::try_from(u64::from(htotal) * u64::from(vtotal) * 60 / 1000).ok()?,
+        sync: PanelSync {
+            h: polarity(gma950::LVDS_HSYNC_POLARITY),
+            v: polarity(gma950::LVDS_VSYNC_POLARITY),
+        },
+    })
+}
+
+/// Whether the graphics translation table backs `bytes` bytes from graphics
+/// address `plane_base` with one contiguous physical range outside usable RAM
+/// and boot-owned memory. The firmware only had to map its own smaller mode:
+/// clearing a larger one through stray entries would overwrite RAM.
+fn gtt_backs(
+    loc: pci::Location,
+    info: &crate::bootinfo::BootInfo,
+    plane_base: u32,
+    bytes: u32,
+) -> bool {
+    /// Gen3 GTT window (BAR3): 64 Ki 32-bit entries, bit 0 = valid.
+    const GTT_BYTES: u64 = 256 * 1024;
+    const PTE_VALID: u32 = 1;
+    /// Physical address bits 35:32, never set on this 32-bit-DMA machine.
+    const PTE_HIGH_ADDRESS: u32 = 0xF0;
+    let Some(gtt) = pci::mem_bar_address(crate::pci::read32(loc, 0x1c), 0) else {
+        return false;
+    };
+    let first = u64::from(plane_base / 4096);
+    let last = (u64::from(plane_base) + u64::from(bytes)).div_ceil(4096);
+    if gtt == 0 || gtt + GTT_BYTES > IDENTITY_MAP_LIMIT || last * 4 > GTT_BYTES {
+        return false;
+    }
+    let entry = |page: u64| {
+        // SAFETY: `page * 4 + 4 <= GTT_BYTES`, so the aligned dword lies in
+        // the GMA950's own GTT BAR, whose whole window was checked to be
+        // nonzero and inside the identity-mapped first 4 GiB. Read-only.
+        let pte = unsafe { core::ptr::read_volatile((gtt + page * 4) as *const u32) };
+        (pte & PTE_VALID != 0 && pte & PTE_HIGH_ADDRESS == 0).then_some(u64::from(pte & !0xFFF))
+    };
+    let Some(start) = entry(first) else {
+        return false;
+    };
+    let end = start + (last - first) * 4096;
+    serial_println!("gma: modeset: video memory {start:#x}..{end:#x}");
+    (first..last).all(|page| entry(page) == Some(start + (page - first) * 4096))
+        && !info.overlaps_boot_memory(PhysAddr::new(start), PhysAddr::new(end))
+}
+
 /// Report the full readback-divergence data of a failed modeset.
 ///
 /// The crate collects EVERY diverging register before it rolls back (reads
@@ -931,11 +1029,20 @@ fn report_readback_divergences(report: &ReadbackReport) {
 /// (a failed rollback is never described as a completed one). Prints
 /// nothing when no GMA950 exists (QEMU) — the neutrality rule keeps every
 /// smoke chain byte-identical.
-pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootinfo::BootInfo) {
+///
+/// Returns the framebuffer that is now being scanned out, or `None` when the
+/// boot tag still describes it. The panel's native mode is tried first and
+/// the tag's own mode is the fallback, so the caller must rebind to the
+/// returned geometry.
+#[must_use]
+pub fn modeset_to_boot_framebuffer(
+    scan: &crate::pci::Scan,
+    info: &crate::bootinfo::BootInfo,
+) -> Option<crate::bootinfo::FramebufferDesc> {
     let Some((dev, name)) = find_gma950(scan) else {
         // No GMA950 (QEMU stdvga / no controller): neutrality rule — no line,
         // no write.
-        return;
+        return None;
     };
     let loc = dev.location;
 
@@ -943,7 +1050,7 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
         serial_println!(
             "gma: modeset: no Multiboot2 framebuffer tag — firmware display state left untouched"
         );
-        return;
+        return None;
     };
     let Some(mode) = mode_for_framebuffer(fb.width, fb.height) else {
         serial_println!(
@@ -951,7 +1058,7 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             fb.width,
             fb.height
         );
-        return;
+        return None;
     };
     // The crate derives the plane stride from the mode (hdisplay * 4); a
     // padded-pitch tag can never match it, so refuse before touching any
@@ -962,14 +1069,14 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             fb.pitch,
             fb.width
         );
-        return;
+        return None;
     }
     if fb.bpp != 32 {
         serial_println!(
             "gma: modeset: fb bpp {} not 32 — firmware display state left untouched",
             fb.bpp
         );
-        return;
+        return None;
     }
     // DSPBADDR is a 32-bit register on Gen3; the base must be expressible
     // (and non-null — a zero base is not a real aperture).
@@ -978,7 +1085,7 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             "FATAL: gma: modeset: fb base {:#x} not a usable 32-bit aperture",
             fb.base.get()
         );
-        return;
+        return None;
     }
     let fb_base = fb.base.get() as u32;
 
@@ -996,14 +1103,14 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             "FATAL: gma: modeset: BAR2/GMADR is not a usable memory BAR (raw={:#010x}) — cannot derive the DSPBADDR graphics address",
             bar2_raw
         );
-        return;
+        return None;
     };
     if aperture == 0 || aperture >= (1u64 << 32) {
         serial_println!(
             "FATAL: gma: modeset: BAR2/GMADR {:#x} outside the 32-bit graphics-address space",
             aperture
         );
-        return;
+        return None;
     }
     let gmadr = aperture as u32;
     if fb_base < gmadr {
@@ -1012,7 +1119,7 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             fb_base,
             gmadr
         );
-        return;
+        return None;
     }
     let plane_base = fb_base - gmadr;
 
@@ -1023,14 +1130,14 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             "FATAL: gma: modeset: BAR0 is not a usable memory BAR (raw={:#010x})",
             bar0_raw
         );
-        return;
+        return None;
     };
     if mmio == 0 || mmio >= (1u64 << 32) {
         serial_println!(
             "FATAL: gma: modeset: BAR0 MMIO {:#x} outside identity map",
             mmio
         );
-        return;
+        return None;
     }
     // A base below 4 GiB is not enough on its own: the FULL 1 MiB window must
     // end at or below the identity-map limit (entry.S maps only the first
@@ -1042,19 +1149,20 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             mmio,
             mmio + GMA950_BAR0_SIZE
         );
-        return;
+        return None;
     };
 
     serial_println!(
-        "gma: modeset: {} at {:02x}:{:02x}.{} — pipe B → DMT 1024x768@60, fb aperture {:#010x} → DSPBADDR graphics base {:#010x} (GMADR {:#010x}), stride={} (dot 65 MHz target, LVDS single-channel)",
+        "gma: modeset: {} at {:02x}:{:02x}.{} — boot tag {}x{}, fb aperture {:#010x} → DSPBADDR graphics base {:#010x} (GMADR {:#010x})",
         name,
         loc.bus,
         loc.device,
         loc.function,
+        fb.width,
+        fb.height,
         fb_base,
         plane_base,
-        gmadr,
-        mode.hdisplay * 4
+        gmadr
     );
     // Entry evidence (the read that made the 2026-12-19 diagnosis
     // decidable, now in every log): BOTH pipe-conf registers, both planes,
@@ -1151,7 +1259,48 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             "gma: modeset: entry: LVDS port ENABLED selecting pipe A — the crate's compose_lvds switches ownership to pipe B (the programmed pipe); the mode program rewrites the port as part of its LVDS RMW (the quiesce never touches REG_LVDS)"
         );
     }
-    match gma950::modeset_transactional(&mut bar0, &mode, plane_base, 32) {
+    let native = native_panel_mode(&mut bar0).filter(|native| {
+        let bytes = native.hdisplay * 4 * native.vdisplay;
+        let end = PhysAddr::new(fb.base.get() + u64::from(bytes));
+        let usable = end.get() <= IDENTITY_MAP_LIMIT
+            && !info.overlaps_boot_memory(fb.base, end)
+            && gtt_backs(loc, info, plane_base, bytes);
+        if !usable {
+            serial_println!(
+                "gma: modeset: video memory does not cover the native panel mode — keeping the boot tag's"
+            );
+        }
+        usable
+    });
+    for mode in [native, Some(mode)].into_iter().flatten() {
+        serial_println!(
+            "gma: modeset: programming {}x{} ({} kHz)",
+            mode.hdisplay,
+            mode.vdisplay,
+            mode.dot_khz
+        );
+        let result = gma950::modeset_transactional(&mut bar0, &mode, plane_base, 32);
+        report_modeset(&result, plane_base, fb_base);
+        match result {
+            ModeSetResult::Success(regs) => {
+                return Some(crate::bootinfo::FramebufferDesc {
+                    width: mode.hdisplay,
+                    height: mode.vdisplay,
+                    pitch: regs.dspstride_bytes,
+                    ..fb
+                });
+            }
+            // Half-restored hardware: do not program anything else over it.
+            ModeSetResult::RestoreFailed(_) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// One honest line per modeset outcome (see [`modeset_to_boot_framebuffer`]).
+fn report_modeset(result: &ModeSetResult, plane_base: u32, fb_base: u32) {
+    match result {
         ModeSetResult::Success(regs) => serial_println!(
             "gma: modeset: ok HTOTAL={:#010x} VTOTAL={:#010x} PIPESRC={:#010x} DSPBSTRIDE={} DSPBADDR={:#010x} (graphics; fb aperture {:#010x})",
             regs.htotal,
@@ -1174,7 +1323,7 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             "FATAL: gma: modeset: pipe timing write failed — display state rolled back to firmware values; the probe's self-check will judge it"
         ),
         ModeSetResult::DpllReadbackMismatch(report) => {
-            report_readback_divergences(&report);
+            report_readback_divergences(report);
             let first = report.first();
             serial_println!(
                 "FATAL: gma: modeset: DPLL readback mismatch (reg={:#07x} expected={:#010x} actual={:#010x}) — display state rolled back to firmware values; the probe's self-check will judge it",
@@ -1184,7 +1333,7 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             );
         }
         ModeSetResult::PipeReadbackMismatch(report) => {
-            report_readback_divergences(&report);
+            report_readback_divergences(report);
             let first = report.first();
             serial_println!(
                 "FATAL: gma: modeset: PIPEBCONF readback mismatch (reg={:#07x} expected={:#010x} actual={:#010x}) — display state rolled back to firmware values; the probe's self-check will judge it",
@@ -1194,7 +1343,7 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             );
         }
         ModeSetResult::PlaneReadbackMismatch(report) => {
-            report_readback_divergences(&report);
+            report_readback_divergences(report);
             let first = report.first();
             serial_println!(
                 "FATAL: gma: modeset: plane readback mismatch (reg={:#07x} expected={:#010x} actual={:#010x}) — display state rolled back to firmware values; the probe's self-check will judge it",
@@ -1204,7 +1353,7 @@ pub fn modeset_to_boot_framebuffer(scan: &crate::pci::Scan, info: &crate::bootin
             );
         }
         ModeSetResult::RegReadbackMismatch(report) => {
-            report_readback_divergences(&report);
+            report_readback_divergences(report);
             let first = report.first();
             serial_println!(
                 "FATAL: gma: modeset: register {:#07x} read back different from the written value (expected={:#010x} actual={:#010x}) — display state rolled back to firmware values; the probe's self-check will judge it",

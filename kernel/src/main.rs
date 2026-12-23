@@ -274,12 +274,23 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // Display bring-up (2026-12-17 hardware finding): the firmware leaves
     // pipe B with the previous OS's 1280x800 timing and plane B unprogrammed
     // while the Multiboot2 tag reports the 1024x768 framebuffer GRUB's VBE
-    // setup used. The kernel first modesets pipe B + plane B to the tag's
-    // documented mode (VESA DMT 1024x768@60) via the gma950 crate's
+    // setup used. The kernel first modesets pipe B + plane B to the panel's
+    // native mode, or to the tag's if that fails, via the gma950 crate's
     // transactional modeset — fail-closed: any refusal or readback mismatch
     // rolls back to firmware state. Prints nothing when no GMA950 exists
     // (QEMU), so existing smoke chains stay byte-identical.
-    crate::display::modeset_to_boot_framebuffer(scan, &boot);
+    let mut boot = boot;
+    if let Some(scanned_out) = crate::display::modeset_to_boot_framebuffer(scan, &boot) {
+        let resized = boot
+            .framebuffer
+            .is_none_or(|tag| (tag.width, tag.height) != (scanned_out.width, scanned_out.height));
+        boot.framebuffer = Some(scanned_out);
+        if resized {
+            // The panel's native mode replaced the boot tag's: every later
+            // reader of the screen size goes through `fb`.
+            fb::init(&boot, &scanned_out);
+        }
+    }
     // M0 (issue #28): read-only GMA950 probe. NO GPU register writes — the
     // modeset above is the only write path. Prints GMA_PROBE_OK only when
     // plane base/stride/geometry match the boot framebuffer tag; prints
@@ -722,6 +733,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // stream itself stays live in RAM for the lane's text readbacks.
         fb::disable_mirror();
         // With the required module present this never returns here.
+        crate::userland::sched::reboot_on_exit();
         crate::userland::boot_proof(false);
         serial_println!("FATAL: desktop: user-desktop module missing");
         halt();
@@ -771,6 +783,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // The framebuffer mirror and the compositor are installed here, and
         // console ownership transfers to the spawned shell (load.rs). The
         // mirror stays on: the tabshell's scene keeps the console band.
+        crate::userland::sched::reboot_on_exit();
         crate::userland::boot_proof(true);
         serial_println!("FATAL: tabshell: tab-shell module missing");
         halt();

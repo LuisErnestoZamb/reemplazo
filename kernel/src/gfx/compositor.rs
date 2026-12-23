@@ -21,7 +21,6 @@ use super::surface::{Color, Rect, Surface};
 
 pub const MAX_WINDOWS: usize = mmpolicy::MAX_WINDOWS;
 pub const BACK_BUFFER_WIDTH: usize = 1280;
-const BORDER: u32 = mmpolicy::WINDOW_BORDER;
 const TITLE_HEIGHT: u32 = mmpolicy::WINDOW_TITLE_HEIGHT;
 const TERMINAL_COLS: usize = 56;
 const TERMINAL_ROWS: usize = 14;
@@ -311,19 +310,23 @@ impl Window {
 
     /// Title bar height, accounting for empty title (chromeless) windows.
     /// An empty title (title_len == 0) means no title bar: the window is
-    /// chromeless, with only the 2px border. A non-empty title has a 22px title bar.
+    /// chromeless, without a border either. A non-empty title has a 22px title bar.
     pub fn title_height(&self) -> u32 {
         if self.title_len == 0 { 0 } else { TITLE_HEIGHT }
     }
 
+    fn border(&self) -> u32 {
+        mmpolicy::window_border(self.title_len)
+    }
+
     pub fn title_rect(&self) -> Rect {
-        let inner = self.frame.inset(BORDER);
+        let inner = self.frame.inset(self.border());
         let title_h = self.title_height().min(inner.h);
         Rect::new(inner.x, inner.y, inner.w, title_h)
     }
 
     pub fn client_rect(&self) -> Rect {
-        let inner = self.frame.inset(BORDER);
+        let inner = self.frame.inset(self.border());
         let title = self.title_height().min(inner.h);
         Rect::new(
             inner.x,
@@ -1169,7 +1172,9 @@ impl Compositor {
                 }
             }
         }
-        self.surface.rect_outline(window.frame, BORDER_COLOR);
+        if window.border() > 0 {
+            self.surface.rect_outline(window.frame, BORDER_COLOR);
+        }
     }
 
     fn draw_cursor(&mut self) {

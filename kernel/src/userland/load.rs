@@ -559,6 +559,12 @@ extern "C" fn idle_resume() -> ! {
     // stranded the MacBook twice and required a physical power cycle.
     // Wait a few seconds so the final banner stays readable, then reset.
     serial_println!("user: demo finished — rebooting to the previous system");
+    // Interrupts on only now: the wait counts PIT ticks, which stand still at
+    // IF=0, and the tick's service pump must not run inside the log's disk
+    // write above.
+    // SAFETY: ring 0 on PID0's stack with no scheduler borrow live; the IDT
+    // and PIC have been set up since before ring 3 was entered.
+    unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
     crate::power::wait_ms(5_000);
     crate::power::reboot()
 }
