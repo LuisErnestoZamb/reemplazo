@@ -412,9 +412,25 @@ const PHY_M_AN_RF: u16 = 1 << 13;
 /// SMI PHY address: `PHY_ADDR_MARV = 0` (sky2.h:815).
 const PHY_ADDR_MARV: u8 = 0;
 
+/// How long the error stays on the panel before the reset.
+const FATAL_GRACE_MS: u64 = 15_000;
+
+/// The card is here but unusable: say so on the panel and in the disk log,
+/// then reset. Only the MacBook has this card, and a halt there left a frozen
+/// screen that needed the power button; the one-shot GRUB entry makes the next
+/// boot Debian.
 fn fatal(msg: &str) -> ! {
     serial_println!("FATAL: sky2: {msg}");
-    crate::halt()
+    crate::logdisk::log(0xDF, msg.as_bytes());
+    serial_println!("sky2: rebooting in {} s", FATAL_GRACE_MS / 1000);
+    // Repaint after the last line: nothing refreshes the panel in the wait.
+    crate::fb::enable_mirror();
+    crate::vga::idle_flush();
+    // With interrupts masked the clock is stopped and a wait would not end.
+    if crate::power::interrupts_enabled() {
+        crate::power::wait_ms(FATAL_GRACE_MS);
+    }
+    crate::power::reboot()
 }
 
 /// Unwrap an SMI result on the boot-critical path: a dead or timed

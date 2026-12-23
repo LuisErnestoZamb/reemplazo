@@ -550,7 +550,8 @@ mod driver_info {
         let covered = drivers::covers(dev);
         let state = if covered {
             DriverState::Ok
-        } else if needs_driver {
+        } else if needs_driver || matches!(dev.class, 0x06 | 0x11) {
+            // Bridges and performance counters run without a driver of ours.
             DriverState::Detected
         } else {
             DriverState::DriverLoaded

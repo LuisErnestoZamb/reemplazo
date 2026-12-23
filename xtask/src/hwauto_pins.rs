@@ -445,6 +445,46 @@ mod tests {
         );
     }
 
+    /// Defects read back from the MacBook's own boot log (2026-12-23): a
+    /// bridge window taken for a BAR refused the WiFi card, a disk record per
+    /// HID report flooded the log, and an "SD" driver wrote to the chipset's
+    /// performance counters.
+    #[test]
+    fn macbook_boot_log_defects_stay_fixed() {
+        let ath = code("kernel/src/ath.rs");
+        assert_eq!(
+            ath.matches("pci::memory_bars(other.header_type, raw)")
+                .count(),
+            1
+        );
+        assert!(!ath.contains("for bar_off in"));
+
+        let usb = code("kernel/src/usb.rs");
+        let gated = usb.matches("if self.last_report_len == 0 {").count();
+        assert_eq!(usb.matches("crate::logdisk::log(0xF5,").count(), 2);
+        assert_eq!(gated, 2, "one record per device, not one per report");
+
+        // The "SMBus / SMC" driver talked to an address with no SMC behind it.
+        for gone in ["kernel/src/sdhost.rs", "kernel/src/smbus.rs"] {
+            assert!(!repo_root().join(gone).exists(), "{gone}");
+        }
+        // EHCI is inventoried, never written, so UHCI keeps its keyboard.
+        let ehci = code("kernel/src/ehci.rs");
+        assert!(!ehci.contains("write"));
+        assert_eq!(ehci.matches("read32(base + operational, ").count(), 2);
+
+        // A dead link must end in a reset, not in a frozen screen.
+        let sky2 = code("kernel/src/sky2.rs");
+        let fatal = block_after(&sky2, "fn fatal(", "sky2 fatal");
+        assert!(fatal.contains("crate::power::reboot()") && !fatal.contains("halt()"));
+        assert!(fatal.contains("if crate::power::interrupts_enabled() {"));
+
+        // The drivers tab: nothing without a driver may read as loaded.
+        let syscall = code("kernel/src/userland/syscall.rs");
+        assert!(syscall.contains("needs_driver || matches!(dev.class, 0x06 | 0x11)"));
+        assert!(!raw("kernel/src/hwdetect.rs").contains("SD controller"));
+    }
+
     /// ABI 80 can run every remote command: only the spawned sshd may use it,
     /// everything is checked before the command runs, and the service reaches
     /// it from the authenticated channel phase alone.

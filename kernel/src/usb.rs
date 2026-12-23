@@ -1881,9 +1881,13 @@ impl UsbKbd {
                         got,
                     );
                 }
+                // Once per device: a record per report would put a disk write
+                // behind every key and fill the log with one line.
+                if self.last_report_len == 0 {
+                    crate::logdisk::log(0xF5, b"usb: hid first report");
+                }
                 self.last_report_len = got;
                 self.int_toggle = !self.int_toggle;
-                crate::logdisk::log(0xF5, b"usb: hid first report");
                 Ok(Some(Report::Keyboard(report)))
             }
             Role::Pointer => {
@@ -1903,9 +1907,13 @@ impl UsbKbd {
                         got,
                     );
                 }
+                // Once per device: a record per report would put a disk write
+                // behind every key and fill the log with one line.
+                if self.last_report_len == 0 {
+                    crate::logdisk::log(0xF5, b"usb: hid first report");
+                }
                 self.last_report_len = got;
                 self.int_toggle = !self.int_toggle;
-                crate::logdisk::log(0xF5, b"usb: hid first report");
                 Ok(Some(Report::Pointer(report)))
             }
             Role::Trackpad => {

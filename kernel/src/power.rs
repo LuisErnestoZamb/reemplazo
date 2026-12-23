@@ -101,7 +101,7 @@ pub(crate) unsafe fn idle_syscall() {
 }
 
 /// RFLAGS.IF: is the CPU accepting maskable interrupts right now?
-fn interrupts_enabled() -> bool {
+pub(crate) fn interrupts_enabled() -> bool {
     let flags: u64;
     // SAFETY: `pushfq; pop` snapshots RFLAGS into a register; the only
     // memory touched is this function's own frame (hence no

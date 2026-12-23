@@ -58,11 +58,9 @@ mod power;
 mod pstate;
 mod rtc;
 mod screenshot;
-mod sdhost;
 mod services;
 mod shell;
 mod sky2;
-mod smbus;
 mod ssh;
 mod sshd;
 mod status_bar;
@@ -483,6 +481,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     let nic = crate::e1000::init(scan)
         .map(netstack::Nic::e1000)
         .or_else(|| crate::sky2::init(scan).map(netstack::Nic::sky2));
+    if let Some(nic) = nic.as_ref() {
+        crate::drivers::nic_is_up(nic.kind());
+    }
     let mut stack = nic.map(|dev| {
         // Two draws: smoltcp's random_seed feeds its sPCG32 (TCP ISNs,
         // source ports, DHCP xids) — R1, non-negotiable

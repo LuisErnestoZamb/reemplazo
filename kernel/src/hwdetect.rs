@@ -31,9 +31,9 @@ pub fn classify(dev: &Device) -> (&'static str, bool) {
         (0x11AB, 0x4362) => return ("sky2", false),
         (0x8086, 0x27C4) => return ("pci-ide (log path)", false),
         (0x8086, 0x27D8) => return ("HDA audio", true),
-        (0x8086, 0x27A3) => return ("SD controller", true),
+        (0x8086, 0x27A3) => return ("performance counters", false),
         (0x8086, 0x27CC) => return ("EHCI USB", true),
-        (0x8086, 0x27DA) => return ("SMBus / SMC", true),
+        (0x8086, 0x27DA) => return ("SMBus", true),
         (0x168C, 0x0023) | (0x168C, 0x0024) => return ("ath9k wifi", true),
         (0x11C1, 0x5811) => return ("FireWire", true),
         _ => {}
@@ -51,7 +51,10 @@ pub fn classify(dev: &Device) -> (&'static str, bool) {
         (0x0C, 0x03, 0x00) => ("UHCI keyboard", false),
         (0x0C, 0x03, _) => (NEEDS_DRIVER, true),
         (0x0C, 0x05, _) => (NEEDS_DRIVER, true),
-        (0x06, _, _) => ("host bridge", false),
+        (0x06, 0x00, _) => ("host bridge", false),
+        (0x06, 0x01, _) => ("LPC bridge", false),
+        (0x06, 0x04, _) => ("PCI bridge", false),
+        (0x06, _, _) => ("bridge", false),
         _ => (NEEDS_DRIVER, true),
     }
 }

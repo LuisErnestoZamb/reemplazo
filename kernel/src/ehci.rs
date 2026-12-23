@@ -1,100 +1,83 @@
-//! Minimal EHCI host-controller bring-up (USB 2.0 high speed).
+//! EHCI (USB 2.0) inventory: read-only on purpose.
 //!
-//! The MacBook has four UHCI controllers (keyboard already works) plus
-//! `00:1d.7 EHCI [0c03/20]`. This driver does what a real boot needs
-//! before any device class driver can run: reset the controller, leave
-//! it running, and inventory the downstream ports so the log can say
-//! which one is empty, full-speed (companion-owned) or high-speed.
-//!
-//! It never touches our UHCI keyboard path, never allocates DMA (that
-//! is follow-up work for mass storage), and is silent when absent.
+//! The MacBook has `00:1d.7 EHCI [0c03/20]` beside four UHCI controllers. We
+//! have no high-speed driver, and a controller reset would need the BIOS
+//! handoff first and could take ports away from the UHCI keyboard. So this
+//! reads what the controller says and leaves it exactly as firmware left it.
+//! Silent when no controller exists.
 
 use crate::pci::Scan;
 
 const CLASS: u8 = 0x0C;
 const SUBCLASS: u8 = 0x03;
 const PROG_IF: u8 = 0x20;
-const POLL_LIMIT: u32 = 2_000_000;
 
-const USBCMD: usize = 0x00;
+/// Capability registers, at the BAR: CAPLENGTH (byte 0) and HCSPARAMS.
+const CAPLENGTH: usize = 0x00;
 const HCSPARAMS: usize = 0x04;
+/// Operational registers, at the BAR **plus CAPLENGTH** (EHCI 1.0 §2.3).
+const CONFIGFLAG: usize = 0x40;
 const PORTSC_BASE: usize = 0x44;
-const CMD_RUN: u32 = 1 << 0;
-const CMD_RESET: u32 = 1 << 1;
 
-// SAFETY: the base comes from a memory-space BAR with bus-master and
-// memory decode enabled by `probe`; identity mapping covers it; single
-// core and no other driver touches these registers.
+/// Read one controller register.
+///
+/// # Safety
+/// `base + offset` must lie in an identity-mapped, decoded memory BAR.
 unsafe fn read32(base: usize, offset: usize) -> u32 {
+    // SAFETY: the caller guarantees the mapping; volatile device register.
     unsafe { core::ptr::read_volatile((base + offset) as *const u32) }
 }
 
-unsafe fn write32(base: usize, offset: usize, value: u32) {
-    unsafe { core::ptr::write_volatile((base + offset) as *mut u32, value) }
-}
-
 fn report(text: &str, code: u8) {
-    let mut tag = [0u8; 112];
-    let n = text.len().min(tag.len());
-    tag[..n].copy_from_slice(&text.as_bytes()[..n]);
-    crate::logdisk::log(code, &tag[..n]);
+    let bytes = text.as_bytes();
+    crate::logdisk::log(code, &bytes[..bytes.len().min(112)]);
+    serial_println!("{}", text);
 }
 
-/// Reset + port inventory. Returns `true` when a controller was driven.
-pub(crate) fn probe(scan: &Scan) -> bool {
-    let dev = scan
+/// Log the controller's ports. Writes nothing to the device.
+pub(crate) fn inspect(scan: &Scan) {
+    let Some(dev) = scan
         .devices
         .iter()
         .flatten()
-        .find(|d| d.class == CLASS && d.subclass == SUBCLASS && d.prog_if == PROG_IF);
-    let Some(dev) = dev else {
-        return false;
+        .find(|d| d.class == CLASS && d.subclass == SUBCLASS && d.prog_if == PROG_IF)
+    else {
+        return;
     };
-    let command = crate::pci::read32(dev.location, 0x04);
-    crate::pci::write32(dev.location, 0x04, command | 0x06); // IO? no: mem + bus master
-    let bar0 = crate::pci::read32(dev.location, 0x10);
-    if bar0 & 1 != 0 {
-        return false; // expected a memory BAR
-    }
-    let base = (bar0 as usize) & !0xFFusize;
-    if base == 0 {
-        return false;
-    }
-    serial_println!("ehci: controller at {base:#x}");
+    let decoding = crate::pci::read32(dev.location, 0x04) & u32::from(pci::CMD_MEMORY_SPACE) != 0;
+    let bar = pci::mem_bar_address(crate::pci::read32(dev.location, 0x10), 0);
+    let (true, Some(base)) = (decoding, bar) else {
+        report("ehci: memory window off, not inspected", 0xEA);
+        return;
+    };
+    let base = base as usize; // a 32-bit BAR: inside the 4 GiB identity map
 
-    // SAFETY: see the module-level note.
+    // SAFETY: a decoded 32-bit memory BAR, identity-mapped. Every offset is
+    // below 0x100 + 0x44 + 15 * 4, inside the controller's 1 KiB window.
     unsafe {
-        write32(base, USBCMD, CMD_RESET);
-        let mut spins = 0u32;
-        while read32(base, USBCMD) & CMD_RESET != 0 {
-            spins += 1;
-            if spins > POLL_LIMIT {
-                serial_println!("ehci: reset timeout");
-                report("ehci reset timeout", 0xE7);
-                return false;
-            }
-            core::hint::spin_loop();
+        let caps = read32(base, CAPLENGTH);
+        let operational = (caps & 0xFF) as usize;
+        if caps == u32::MAX || operational < 0x0C {
+            report("ehci: capability registers unreadable", 0xEA);
+            return;
         }
-        write32(base, USBCMD, CMD_RUN);
         let ports = read32(base, HCSPARAMS) & 0x0F;
-        serial_println!("ehci: {} ports", ports);
+        let owned = read32(base + operational, CONFIGFLAG) & 1 != 0;
         for port in 0..ports {
-            let sc = read32(base, PORTSC_BASE + port as usize * 4);
-            let connected = sc & 1 != 0;
-            let speed = (sc >> 10) & 0x03;
-            let speed_name = match speed {
-                1 => "low",
-                2 => "full",
-                3 => "high",
-                _ => "unknown",
-            };
-            let state = if connected { speed_name } else { "empty" };
-            let line = alloc::format!("ehci port {port}: {}", state);
-            serial_println!("ehci: port {port}: {state}");
-            report(&line, if connected { 0xE8 } else { 0xE9 });
+            let status = read32(base + operational, PORTSC_BASE + port as usize * 4);
+            if status & 1 != 0 {
+                report(
+                    &alloc::format!("ehci port {port}: connected, PORTSC={status:#x}"),
+                    0xE9,
+                );
+            }
         }
-        let line = alloc::format!("ehci ready at {base:#x} ports={ports}");
-        report(&line, 0xEA);
+        report(
+            &alloc::format!(
+                "ehci at {base:#x}: {ports} ports, routed to {}, no driver",
+                if owned { "ehci" } else { "uhci" }
+            ),
+            0xEA,
+        );
     }
-    true
 }

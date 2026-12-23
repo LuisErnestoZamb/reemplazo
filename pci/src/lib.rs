@@ -154,9 +154,71 @@ pub fn is_multifunction(header_type: u8) -> bool {
     header_type & 0x80 != 0
 }
 
+/// Base addresses of the memory BARs in `raw`, the six dwords at config
+/// offsets 0x10..0x28.
+///
+/// Only the slots that are BARs for this header type are read: six on an
+/// ordinary device (type 0), two on a PCI-to-PCI bridge (type 1, whose next
+/// dwords are bus numbers and forwarding windows), none otherwise. The high
+/// half of a 64-bit BAR is consumed with its low half. I/O BARs and unassigned
+/// (zero) BARs are skipped.
+pub fn memory_bars(header_type: u8, raw: [u32; 6]) -> impl Iterator<Item = u64> {
+    let count = match header_type & 0x7F {
+        0 => 6,
+        1 => 2,
+        _ => 0,
+    };
+    let mut slot = 0usize;
+    core::iter::from_fn(move || {
+        while slot < count {
+            let low = raw[slot];
+            slot += 1;
+            let mut high = 0;
+            if low & 0b111 == 0b100 && slot < count {
+                high = raw[slot];
+                slot += 1;
+            }
+            if let Some(base) = mem_bar_address(low, high) {
+                return Some(base);
+            }
+        }
+        None
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bars(header_type: u8, raw: [u32; 6]) -> std::vec::Vec<u64> {
+        memory_bars(header_type, raw).collect()
+    }
+
+    /// The MacBook2,1's bridge 00:1c.1: 0x20 is its forwarding window, which
+    /// contains the AR5418 behind it. Read as a BAR it "overlapped" the card.
+    #[test]
+    fn a_bridge_window_is_not_a_bar() {
+        let raw = [0, 0, 0x0002_0200, 0x0000_2020, 0xD010_D010, 0x0001_FFF1];
+        assert!(bars(0x01, raw).is_empty());
+        assert!(
+            bars(0x81, raw).is_empty(),
+            "the multifunction bit is ignored"
+        );
+        assert!(bars(0x02, raw).is_empty(), "CardBus has no BARs we decode");
+    }
+
+    #[test]
+    fn memory_bars_skip_io_and_pair_64_bit_halves() {
+        let raw = [0xD010_0004, 0x0000_0001, 0x0000_1801, 0xD044_5400, 0, 0x8];
+        assert_eq!(bars(0x80, raw), [0x1_D010_0000, 0xD044_5400]);
+        // A bridge's own two BARs still count.
+        assert_eq!(
+            bars(0x01, [0xD000_0000, 0xD100_0000, 7, 7, 7, 7]),
+            [0xD000_0000, 0xD100_0000]
+        );
+        // A 64-bit type in the last slot has no high half to read.
+        assert_eq!(bars(0x00, [0, 0, 0, 0, 0, 0xD020_0004]), [0xD020_0000]);
+    }
     use std::string::ToString;
 
     #[test]
