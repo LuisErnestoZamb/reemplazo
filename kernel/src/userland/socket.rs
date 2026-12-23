@@ -26,6 +26,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
+use smoltcp::time::Duration;
 use smoltcp::wire::Ipv4Address;
 
 use crate::clock;
@@ -224,6 +225,12 @@ pub fn sys_open() -> i64 {
     encode_socket(slot, SOCK_TABLE[slot].generation.load(Ordering::Relaxed))
 }
 
+/// Silence limit while a handshake is pending (ring 0's accept-window value).
+const LISTEN_TIMEOUT_SECS: u64 = 20;
+/// Silence limit once connected. The service's own deadlines are shorter; this
+/// only reclaims a socket whose peer vanished.
+const CONNECTED_TIMEOUT_SECS: u64 = 120;
+
 /// `sock_bind(handle, ip_ptr, ip_len, port)` (67).
 ///
 /// Binds a listening socket to the specified IP and port. The handle must be
@@ -270,6 +277,9 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
         if sock.is_open() {
             sock.abort();
         }
+        // Without it a peer that sends a SYN and goes silent holds the one
+        // listener in `SynReceived` forever.
+        sock.set_timeout(Some(Duration::from_secs(LISTEN_TIMEOUT_SECS)));
         if sock.listen(port).is_err() {
             // Bind failed (address in use, no address assigned, …).
             return false;
@@ -325,7 +335,8 @@ pub fn sys_listen(handle: i64, backlog: u64) -> i64 {
 ///
 /// Returns the handle on success, or a negative errno:
 ///
-/// - `-1` EINVAL: bad handle
+/// - `-1` EINVAL: the socket is no longer listening (the peer reset or timed
+///   out before the accept): close the handle and open a new one
 /// - `-11` EAGAIN: no pending connection
 /// - `-13` EPERM: handle not valid or not listening
 pub fn sys_accept(handle: i64) -> i64 {
@@ -353,9 +364,21 @@ pub fn sys_accept(handle: i64) -> i64 {
         None => return EINVAL,
     };
 
-    if state != tcp::State::Established {
-        return EAGAIN;
+    match state {
+        // `CloseWait` is a completed handshake whose peer already sent FIN:
+        // it is accepted, and the caller reads the orderly close.
+        tcp::State::Established | tcp::State::CloseWait => {}
+        tcp::State::Listen | tcp::State::SynReceived => return EAGAIN,
+        // Nothing can arrive on this socket any more. EAGAIN here would make
+        // the caller wait forever with no listener.
+        _ => return EINVAL,
     }
+    with_stack(|stack| {
+        stack
+            .sockets
+            .get_mut::<tcp::Socket>(listener_handle)
+            .set_timeout(Some(Duration::from_secs(CONNECTED_TIMEOUT_SECS)));
+    });
 
     // The accepted handle is the same as the listener - in smoltcp 0.14,
     // the listening socket becomes the connected socket.
@@ -457,6 +480,9 @@ pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
                 }
             }
         }
+        // Offer the last chunk to the wire now: the caller may close right
+        // away. Nagle can still hold it behind unacknowledged data.
+        stack.poll();
         total_sent as i64
     });
 
@@ -555,7 +581,11 @@ pub fn sys_close(fd: i64) -> i64 {
     // Close the netstack socket
     if let Some(sock_handle) = socket_handle(index) {
         with_stack(|stack| {
+            // Flush queued data, then send the reset now: the next `listen`
+            // clears the peer's address, and the peer would wait forever.
+            stack.poll();
             stack.sockets.get_mut::<tcp::Socket>(sock_handle).abort();
+            stack.poll();
         });
     }
 

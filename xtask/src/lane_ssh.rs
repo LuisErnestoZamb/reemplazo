@@ -319,6 +319,118 @@ pub(crate) fn run_ring3_probe(container: &str, serial: &Path) -> bool {
     }
 }
 
+/// D-57 increment 3: whole sessions against the CPL3 service with the real
+/// OpenSSH client. An authorized `exec` must round-trip, a key that is not in
+/// `/AUTH.KEY` must be refused, and a second authorized session must still
+/// work afterwards (the service re-opens its listener per connection).
+pub(crate) fn run_ring3_sessions(container: &str, serial: &Path) -> bool {
+    let port = SSHD3_HOST_PORT.to_string();
+    if !run_openssh_interop(container, &port) {
+        eprintln!("smoke-ssh: FAIL — first OpenSSH session against the ring-3 sshd");
+        return false;
+    }
+    if !run_ring3_wrong_key(container, &port) {
+        return false;
+    }
+    if !run_openssh_interop(container, &port) {
+        eprintln!("smoke-ssh: FAIL — the ring-3 sshd did not serve after a refused key");
+        return false;
+    }
+    // Connect and hang up at once, repeatedly: each one can end before the
+    // service accepts it, and none may leave it without a listener. Spaced out
+    // so the service is listening again for most of them.
+    let before = ring3_drops_seen(serial);
+    let drops = format!(
+        "timeout 30 bash -c 'for i in $(seq {RING3_DROPS}); do \
+         (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; sleep 0.3; done; true'"
+    );
+    let dropped = Command::new("docker")
+        .args(["exec", container, "sh", "-c", &drops])
+        .status();
+    if !dropped.is_ok_and(|status| status.success()) {
+        eprintln!("smoke-ssh: FAIL — the connect-and-drop burst did not run");
+        return false;
+    }
+    let seen = ring3_drops_seen(serial).saturating_sub(before);
+    if seen < RING3_DROPS_SEEN_MIN {
+        eprintln!(
+            "smoke-ssh: FAIL — only {seen} of {RING3_DROPS} dropped connections reached the \
+             ring-3 sshd (need {RING3_DROPS_SEEN_MIN})"
+        );
+        return false;
+    }
+    if !run_openssh_interop(container, &port) {
+        eprintln!("smoke-ssh: FAIL — the ring-3 sshd went deaf after dropped connections");
+        return false;
+    }
+    println!(
+        "smoke-ssh: ring-3 PASS — three OpenSSH sessions, unauthorized key refused, \
+         {seen} dropped connections survived"
+    );
+    true
+}
+
+/// Dropped connections the ring-3 service has reported: ended before the
+/// accept, or accepted and closed before a banner.
+fn ring3_drops_seen(serial: &Path) -> usize {
+    let text = std::fs::read_to_string(serial).unwrap_or_default();
+    text.matches("sshd: peer gone before accept").count()
+        + text
+            .matches("sshd: session dropped: connection closed before the client banner")
+            .count()
+}
+
+/// Offer a freshly generated key the volume does not authorize. Only an
+/// explicit `Permission denied` counts: a dropped or refused connection is not
+/// an authentication verdict, so it is retried until the deadline and fails.
+fn run_ring3_wrong_key(container: &str, port: &str) -> bool {
+    let keygen = Command::new("docker")
+        .args(["exec", container, "sh", "-c"])
+        .arg(format!(
+            "rm -f {WRONG_KEY_CONTAINER} {WRONG_KEY_CONTAINER}.pub && \
+             ssh-keygen -q -t ed25519 -N '' -f {WRONG_KEY_CONTAINER}"
+        ))
+        .status();
+    if !keygen.is_ok_and(|status| status.success()) {
+        eprintln!("smoke-ssh: FAIL — cannot generate the unauthorized key");
+        return false;
+    }
+    let deadline = Instant::now() + SSH_INTEROP_TIMEOUT;
+    loop {
+        let out = match docker_ssh_command_with_key(
+            container,
+            port,
+            INTEROP_COMMAND,
+            WRONG_KEY_CONTAINER,
+        )
+        .output()
+        {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("smoke-ssh: cannot run the wrong-key ssh in {container}: {e}");
+                return false;
+            }
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for line in stdout.lines().chain(stderr.lines()) {
+            println!("smoke-ssh|wrong-key| {line}");
+        }
+        if out.status.success() || stdout.contains(INTEROP_TOKEN) {
+            eprintln!("smoke-ssh: FAIL — the ring-3 sshd ACCEPTED an unauthorized key");
+            return false;
+        }
+        if stderr.contains("Permission denied (publickey") {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("smoke-ssh: FAIL — no auth verdict for the unauthorized key");
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// The client VM's chain: its normal boot still resolves/fetches GitHub
 /// (DNS_OK, SSH_KEX_OK), then the S5 leg prints SSHD_OK after auth and
 /// SSHD_EXEC_OK after the exec output came back.
@@ -341,7 +453,14 @@ pub(crate) const SSH_SERVER_MARKERS: [&str; 4] = [
 /// itself after `sock_open`+`sock_bind`+`sock_listen` returned 0 at CPL3;
 /// `SSHD_RING3_ACCEPT_OK` after `sock_accept` completed a TCP handshake. Both
 /// come from the spawned process, never from ring 0.
-pub(crate) const SSHD3_SERIAL_MARKERS: [&str; 2] = ["SSHD_RING3_LISTEN_OK", "SSHD_RING3_ACCEPT_OK"];
+/// Increment 3 adds a whole OpenSSH session: `SSHD_RING3_KEXINIT_OK` after
+/// negotiation, `SSHD_RING3_INTEROP_OK` after the authenticated `exec` closed.
+pub(crate) const SSHD3_SERIAL_MARKERS: [&str; 4] = [
+    "SSHD_RING3_LISTEN_OK",
+    "SSHD_RING3_ACCEPT_OK",
+    "SSHD_RING3_KEXINIT_OK",
+    "SSHD_RING3_INTEROP_OK",
+];
 
 /// The ring-3 service's guest port (its `LISTEN_PORT`) published on a
 /// **different** container port than the ring-0 sshd's `:2222` — the two
@@ -402,6 +521,16 @@ pub(crate) const INTEROP_KEY_FILE: &str = "interop_key";
 /// Where the tools container sees [`INTEROP_KEY_FILE`] (the bind mount
 /// at `/iso`).
 pub(crate) const INTEROP_KEY_CONTAINER: &str = "/iso/interop_key";
+/// Connections opened and dropped at once against the ring-3 service.
+const RING3_DROPS: usize = 20;
+/// How many of them must show up in the service's own log.
+const RING3_DROPS_SEEN_MIN: usize = 5;
+/// Hard limit on one `ssh` run (seconds). `ConnectTimeout` stops at the key
+/// exchange, so a server that goes silent later would hang the lane.
+const SSH_RUN_TIMEOUT_SECS: &str = "30";
+/// A key generated inside the container for the refusal proof; it never
+/// touches the bind mount.
+const WRONG_KEY_CONTAINER: &str = "/tmp/ring3_wrong_key";
 /// The exec command the interop client runs — its echoed output is the
 /// assertion token.
 pub(crate) const INTEROP_COMMAND: &str = "echo INTEROP_OK";
@@ -1008,7 +1137,8 @@ pub(crate) fn run_two_vm_ssh(
     // the ring-0 sshd's bounded accept windows, so the proven chain keeps its
     // exact timing. The connect through the container loopback (:2223 → guest
     // :2222) mints `SSHD_RING3_ACCEPT_OK`; the banner is read back from CPL3.
-    let ring3_ok = run_ring3_probe(&container, &sshd3_log);
+    let ring3_ok =
+        run_ring3_probe(&container, &sshd3_log) && run_ring3_sessions(&container, &sshd3_log);
 
     let mut no_mock = None;
     stop_vm(&mut child, Some(&container), &mut no_mock);
@@ -1185,15 +1315,22 @@ pub(crate) fn retain_ssh_server_serial(root: &Path, server_log: &Path) -> std::i
 /// QEMU. Setting LANG makes this harness exercise the same request path
 /// as the real machine.
 fn docker_ssh_command(container: &str, port: &str, command: &str) -> Command {
+    docker_ssh_command_with_key(container, port, command, INTEROP_KEY_CONTAINER)
+}
+
+/// [`docker_ssh_command`] with an explicit private key path.
+fn docker_ssh_command_with_key(container: &str, port: &str, command: &str, key: &str) -> Command {
     let mut cmd = Command::new("docker");
     cmd.args([
         "exec",
         "-e",
         "LANG=en_US.UTF-8",
         container,
+        "timeout",
+        SSH_RUN_TIMEOUT_SECS,
         "ssh",
         "-i",
-        INTEROP_KEY_CONTAINER,
+        key,
         "-p",
         port,
         "-o",
@@ -1297,33 +1434,7 @@ pub(crate) fn run_openssh_interop(container: &str, port: &str) -> bool {
 pub(crate) fn run_openssh_sh(container: &str, port: &str) -> bool {
     const PROBES: [(&str, &str); 2] = [("sh help", "commands:"), ("sh meminfo", "frames free")];
     for (command, expect) in PROBES {
-        let out = Command::new("docker")
-            .args([
-                "exec",
-                container,
-                "ssh",
-                "-i",
-                INTEROP_KEY_CONTAINER,
-                "-p",
-                port,
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "GlobalKnownHostsFile=/dev/null",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "IdentitiesOnly=yes",
-                "-o",
-                "PreferredAuthentications=publickey",
-                "-o",
-                "ConnectTimeout=5",
-                "reemplazo@127.0.0.1",
-                command,
-            ])
-            .output();
+        let out = docker_ssh_command(container, port, command).output();
         match out {
             Ok(o) => {
                 let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -1516,6 +1627,8 @@ mod tests {
             "SSHD_INTEROP_OK",
             "SSHD_RING3_LISTEN_OK",
             "SSHD_RING3_ACCEPT_OK",
+            "SSHD_RING3_KEXINIT_OK",
+            "SSHD_RING3_INTEROP_OK",
             "SSHD_OK",
             "SSHD_EXEC_OK",
             "INTEROP_OK",
@@ -1596,13 +1709,86 @@ mod tests {
         );
     }
 
-    /// The ring-3 marker list is exactly the two lines the CPL3 service mints;
+    /// No stock client can exercise these two (OpenSSH refuses to sign with a
+    /// mismatched key, and its first channel is always 0), so they are pinned
+    /// in the service source: a bad signature is refused, and every channel
+    /// reply names the client's channel.
+    #[test]
+    fn ring3_sshd_refuses_bad_signatures_and_answers_the_clients_channel() {
+        use crate::f15_pins::tests::{block_after, code, index_of};
+        let sshd = code("user/sshd/src/main.rs");
+        let auth = block_after(&sshd, "fn auth_request(", "user/sshd");
+        let verify = index_of(auth, ".verify(&signed[..n]", "auth_request");
+        let accepted = index_of(auth, "Ok(AuthOutcome::Accepted)", "auth_request");
+        assert!(verify < accepted, "the signature is checked first");
+        assert_eq!(auth.matches("AuthOutcome::Accepted").count(), 1);
+        let bad = block_after(&auth[verify..], ".is_err()", "user/sshd");
+        assert!(
+            bad.contains("send_failure(wire)?") && bad.contains("Ok(AuthOutcome::Rejected)"),
+            "a signature that does not verify is rejected"
+        );
+
+        let channel = block_after(&sshd, "fn channel_phase(", "user/sshd");
+        assert_eq!(
+            channel.matches("SERVER_CHANNEL").count(),
+            2,
+            "our own number appears only in the confirmation and the inbound check"
+        );
+        assert!(channel.contains("req.recipient_channel != SERVER_CHANNEL"));
+    }
+
+    /// A listener whose peer vanished must be reported, never waited on.
+    #[test]
+    fn a_dead_listener_is_reported_and_reopened() {
+        use crate::f15_pins::tests::{block_after, code, index_of};
+        let socket = code("kernel/src/userland/socket.rs");
+        let accept = block_after(&socket, "pub fn sys_accept(", "socket.rs");
+        assert!(
+            accept.contains("tcp::State::Listen | tcp::State::SynReceived => return EAGAIN,")
+                && accept.contains("_ => return EINVAL,")
+                && accept.matches("return EAGAIN").count() == 1,
+            "only a socket that can still connect answers EAGAIN"
+        );
+        assert!(accept.contains("CONNECTED_TIMEOUT_SECS"));
+        let close = block_after(&socket, "pub fn sys_close(", "socket.rs");
+        let abort = index_of(close, ".abort();", "sys_close");
+        assert!(
+            close[..abort].contains("stack.poll();") && close[abort..].contains("stack.poll();"),
+            "close flushes queued data, then puts the reset on the wire"
+        );
+        let send = block_after(&socket, "pub fn sys_send(", "socket.rs");
+        let queued = index_of(send, "total_sent += n", "sys_send");
+        assert!(
+            send[queued..].contains("stack.poll();"),
+            "the last chunk is offered to the wire before returning"
+        );
+        let bind = block_after(&socket, "pub fn sys_bind(", "socket.rs");
+        assert!(
+            index_of(bind, "set_timeout(", "sys_bind") < index_of(bind, "sock.listen(", "sys_bind"),
+            "a half-open peer cannot hold the listener"
+        );
+        let sshd = code("user/sshd/src/main.rs");
+        let main = block_after(&sshd, "fn main(", "user/sshd");
+        assert!(
+            block_after(main, "if conn == sys::EINVAL {", "main").contains("break None;")
+                && block_after(main, "let Some(conn) = conn else {", "main")
+                    .contains("sys::sock_close2(handle);"),
+            "the service closes the dead listener and opens another"
+        );
+    }
+
+    /// The ring-3 marker list is exactly the lines the CPL3 service mints;
     /// a ring-0 marker sneaking in would let the lane pass without a spawn.
     #[test]
     fn ring3_markers_are_the_service_own_lines() {
         assert_eq!(
             SSHD3_SERIAL_MARKERS,
-            ["SSHD_RING3_LISTEN_OK", "SSHD_RING3_ACCEPT_OK"]
+            [
+                "SSHD_RING3_LISTEN_OK",
+                "SSHD_RING3_ACCEPT_OK",
+                "SSHD_RING3_KEXINIT_OK",
+                "SSHD_RING3_INTEROP_OK",
+            ]
         );
         assert_eq!(SSHD3_BANNER, b"SSH-2.0-reemplazo_0.1\r\n");
         assert_eq!(SSHD3_BANNER.len(), 23);

@@ -486,8 +486,10 @@ the table above records.
   **`sock_accept`** (69) uses the smoltcp 0.14 semantics where the listening socket
   transitions to `Established` state when a connection is fully accepted. There
   is no separate accept handle — the same handle is used for both listening and
-  data transfer. The syscall polls once and returns EAGAIN if state is not
-  `Established`. On success, the handle now works for `sock_send2`/`sock_recv2`.
+  data transfer. The syscall polls once. It returns EAGAIN while the
+  socket is in `Listen` or `SynReceived`, accepts `Established` and `CloseWait`,
+  and returns `EINVAL` in any other state: the peer reset or timed out, so the
+  caller must close the handle and open a new one. On success, the handle now works for `sock_send2`/`sock_recv2`.
 
 - **77 `sshd_keys`** (`kernel/src/sshd/ring3.rs`) is the key-material primitive
   the ring-3 sshd needs and no earlier syscall provided. The FAT16 key volume is
