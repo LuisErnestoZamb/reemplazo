@@ -293,7 +293,19 @@ fn fan_command(rest: &str) {
             Some((min, max)) => alloc::format!(", range {min}-{max}"),
             None => alloc::string::String::new(),
         };
-        serial_println!("fan: {rpm}, target {target}, {mode}{range}");
+        let raw_mode = match st.manual_bits {
+            Some(bits) => alloc::format!("{bits:#06x}"),
+            None => String::from("--"),
+        };
+        let celsius = |value: Option<u8>| match value {
+            Some(c) => alloc::format!("{c}C"),
+            None => String::from("--"),
+        };
+        serial_println!(
+            "fan: {rpm}, target {target}, mode {raw_mode} ({mode}){range}, dts {}, TC0D {}",
+            celsius(st.dts_c),
+            celsius(st.cpu_key_c)
+        );
     } else if rest == "auto" {
         crate::thermal::fan_set_auto();
     } else {

@@ -248,6 +248,138 @@ pub(crate) mod tests {
         );
     }
 
+    /// Issue #31: boot hands a stale manual fan back first, then reports the
+    /// SMC's own state, and never writes a fan target.
+    #[test]
+    fn the_boot_clears_stale_manual_and_never_writes_a_fan_target() {
+        let thermal = code("kernel/src/thermal.rs");
+        let init = block_after(&thermal, "pub(crate) fn init(", "thermal.rs");
+        let probed = index_of(init, "SMC_PRESENT.store(true", "init");
+        let hygiene = index_of(init, "clear_stale_manual()", "init");
+        let report = index_of(init, "report_smc()", "init");
+        assert!(
+            probed < hygiene && hygiene < report,
+            "the safety write runs before the optional keys are swept"
+        );
+        let report = block_after(&thermal, "fn report_smc(", "thermal.rs");
+        assert!(
+            report.contains("mmpolicy::MACBOOK2_TEMP_KEYS")
+                && report.contains("RawKey::FANS_MANUAL"),
+            "the boot line carries the SMC temperatures and the raw mode word"
+        );
+        assert!(!report.contains("write_key("), "the report is read-only");
+
+        let hygiene = block_after(&thermal, "fn clear_stale_manual(", "thermal.rs");
+        let clear_bit = "if !mmpolicy::fan_manual_enabled(before, 0) {";
+        assert!(
+            block_after(hygiene, clear_bit, "thermal.rs").contains("return;"),
+            "an automatic fan is left alone"
+        );
+        assert!(
+            index_of(hygiene, clear_bit, "hygiene")
+                < index_of(hygiene, "clear_manual_verified()", "hygiene"),
+            "the mode is checked before the write"
+        );
+        assert!(
+            hygiene.contains("Err(reason) => latch_off(reason)"),
+            "an unverified clear latches off"
+        );
+        for block in [init, hygiene] {
+            assert!(
+                !block.contains("FAN0_TARGET_KEY") && !block.contains("set_fan_target_rpm("),
+                "no fan target is written at boot"
+            );
+        }
+        let probe = block_after(&thermal, "fn probe_temp_key(", "thermal.rs");
+        assert!(
+            probe.contains("mmpolicy::smc_sp78_celsius(raw)") && !probe.contains("SMC_PRESENT"),
+            "temperatures use the host-tested decode and never latch the SMC"
+        );
+    }
+
+    /// Issue #31: the host-tested permission decides before the first write,
+    /// and every return to automatic mode is read back. Each check looks
+    /// inside the exact branch, so an inverted condition or a deleted refusal
+    /// fails here.
+    #[test]
+    fn the_fan_is_never_lowered_blind_and_auto_is_verified() {
+        let thermal = code("kernel/src/thermal.rs");
+        let set = block_after(&thermal, "pub fn set_fan_target_rpm(", "thermal.rs");
+        let guard = index_of(set, "if !mmpolicy::fan_target_permitted(", "set");
+        let write = index_of(set, "write_key(", "set");
+        assert!(guard < write, "the guard precedes every write");
+        let refusal = block_after(set, "if !mmpolicy::fan_target_permitted(", "thermal.rs");
+        assert!(
+            refusal.contains("return false;") && !refusal.contains("latch_off("),
+            "a blind target is refused without latching"
+        );
+        assert!(
+            set.contains(
+                "let temperature = celsius().or_else(|| probe_temp_key(mmpolicy::SMC_CPU_TEMP_KEY));"
+            ) && set[guard..write].contains("temperature.is_some(),"),
+            "the permission sees the DTS, then TC0D"
+        );
+        assert!(
+            set[guard..write]
+                .contains("mmpolicy::fan_manual_enabled(u16::from_be_bytes(bits), 0),"),
+            "the permission sees the real mode, never an assumed one"
+        );
+        let armed = index_of(set, "FAN_MANUAL.store(true", "set");
+        assert!(
+            armed < write,
+            "manual ownership is recorded before the write"
+        );
+        assert_eq!(
+            set.matches("restore_auto();").count(),
+            set.matches("latch_off(").count(),
+            "every latching failure first tries to restore automatic mode"
+        );
+
+        let clear = block_after(&thermal, "fn clear_manual_verified(", "thermal.rs");
+        let write = index_of(clear, "write_key(", "clear");
+        let after = &clear[write..];
+        let readback = index_of(
+            after,
+            "let after = probe_raw_key(mmpolicy::RawKey::FANS_MANUAL);",
+            "clear",
+        );
+        let verify = "if !mmpolicy::fan_auto_verified(after) {";
+        assert!(
+            readback < index_of(after, verify, "clear"),
+            "the mode word is read back after the write"
+        );
+        assert!(
+            block_after(after, verify, "thermal.rs").contains("return Err("),
+            "an unproven automatic mode is an error"
+        );
+        for owner in [
+            "pub fn fan_set_auto(",
+            "fn restore_auto(",
+            "fn clear_stale_manual(",
+        ] {
+            assert!(
+                block_after(&thermal, owner, "thermal.rs").contains("clear_manual_verified()"),
+                "{owner} uses the verified clear"
+            );
+        }
+        let auto = block_after(&thermal, "pub fn fan_set_auto(", "thermal.rs");
+        let failed = block_after(
+            auto,
+            "if let Err(reason) = clear_manual_verified() {",
+            "thermal.rs",
+        );
+        assert!(
+            failed.contains("latch_off(reason);") && failed.contains("return false;"),
+            "a failed clear latches off"
+        );
+
+        let tach = block_after(&thermal, "fn fan_rpm(", "thermal.rs");
+        assert!(
+            block_after(tach, "if FAN_MANUAL.swap(false", "thermal.rs").contains("restore_auto();"),
+            "a tachometer latch never strands a manual fan"
+        );
+    }
+
     /// The shipped bar appends the thermal fields to the pinned prefix, with
     /// placeholders when a source is absent (the writer truncates, never
     /// wraps).

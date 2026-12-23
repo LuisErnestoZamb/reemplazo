@@ -3350,9 +3350,9 @@ pub const FANS_MANUAL_KEY: [u8; 4] = *b"FS! ";
 /// (4-RPM units): the only keys the [`smc_fan_rpm`] (`>> 2`) decode may be
 /// applied to.
 ///
-/// The constructor is private, so only the three known tachometer keys
-/// (`F0Tg`/`F0Mn`/`F0Mx`) can ever enter the RPM decode — the `FS! `
-/// bitmask (a [`RawKey`]) cannot be wrapped into this type. That makes
+/// The constructor is private, so only the known speed keys
+/// (`F0Tg`/`F0Mn`/`F0Mx`/`F0Ac`/`F0Sf`) can ever enter the RPM decode —
+/// the `FS! ` bitmask (a [`RawKey`]) cannot be wrapped into this type. That makes
 /// issue #31's wrong decode (routing `FANS_MANUAL` through `smc_fan_rpm`,
 /// which destroyed bit 0 and fabricated a phantom from bit 2) a **compile
 /// error** at the probe call sites, not a silent read-path regression.
@@ -3366,6 +3366,10 @@ impl RpmKey {
     pub const FAN0_MIN: Self = Self(FAN0_MIN_KEY);
     /// `F0Mx` — the fan-0 maximum speed (rw).
     pub const FAN0_MAX: Self = Self(FAN0_MAX_KEY);
+    /// `F0Ac` — the fan-0 actual speed.
+    pub const FAN0_ACTUAL: Self = Self(*b"F0Ac");
+    /// `F0Sf` — the fan-0 safe speed (not present on every model).
+    pub const FAN0_SAFE: Self = Self(*b"F0Sf");
 
     /// The 4-byte key bytes for the SMC port accessors.
     #[must_use]
@@ -3446,6 +3450,76 @@ pub const fn fan_manual_bit_clear(current: u16, fan: u16) -> u16 {
 /// True when bit `fan` of the `FS! ` bitmask is set (fan *n* is manual).
 pub const fn fan_manual_enabled(current: u16, fan: u16) -> bool {
     (current >> fan) & 1 == 1
+}
+
+/// True unless `new` is provably no lower than both the current target and
+/// the actual speed. An unreadable speed counts as lowering: a write that
+/// might reduce cooling needs a valid temperature (issue #31).
+pub const fn fan_target_lowers(target: Option<u16>, actual: Option<u16>, new: u16) -> bool {
+    match (target, actual) {
+        (Some(target), Some(actual)) => new < target || new < actual,
+        _ => true,
+    }
+}
+
+/// Whether a new manual target may be written. A valid CPU temperature always
+/// permits it. Without one, only a fan that is already manual may move, and
+/// only upwards: leaving automatic mode disables the SMC's own curve, which
+/// reduces cooling whatever the target is (issue #31).
+pub const fn fan_target_permitted(
+    temperature_known: bool,
+    already_manual: bool,
+    target: Option<u16>,
+    actual: Option<u16>,
+    new: u16,
+) -> bool {
+    temperature_known || (already_manual && !fan_target_lowers(target, actual, new))
+}
+
+/// Whether the `FS! ` readback proves fan 0 is back in automatic mode. An
+/// unreadable word proves nothing.
+pub const fn fan_auto_verified(readback: Option<u16>) -> bool {
+    match readback {
+        Some(bits) => !fan_manual_enabled(bits, 0),
+        None => false,
+    }
+}
+
+/// `TC0D` — the SMC's CPU die temperature.
+pub const SMC_CPU_TEMP_KEY: [u8; 4] = *b"TC0D";
+
+/// The MacBook2,1's SMC temperature keys (`sp78`), from the applesmc sensor
+/// set for this model (LKML, R. Oktarianto, 2007-11-28).
+pub const MACBOOK2_TEMP_KEYS: [[u8; 4]; 10] = [
+    *b"TB0T",
+    SMC_CPU_TEMP_KEY,
+    *b"TC0P",
+    *b"TM0P",
+    *b"TN0P",
+    *b"TN1P",
+    *b"TTF0",
+    *b"Th0H",
+    *b"Th0S",
+    *b"Th1H",
+];
+
+/// Decode an `sp78` SMC temperature (signed big-endian, 8 fractional bits),
+/// truncated to whole degrees C.
+///
+/// Only 1..=110 C is a reading. Anything else is a sentinel (`0x8000` is the
+/// no-battery value) or a dead sensor (all zeros) and must not count as
+/// "cool".
+pub const fn smc_sp78_celsius(raw: [u8; 2]) -> Option<u8> {
+    let raw = i16::from_be_bytes(raw);
+    if raw < 0 {
+        return None;
+    }
+    let celsius = raw >> 8;
+    if celsius < 1 || celsius > 110 {
+        None
+    } else {
+        Some(celsius as u8)
+    }
 }
 
 // --- CPU identity (the P-state detection verdict, Issue #10) ----------------
@@ -4896,6 +4970,60 @@ mod fan_policy_tests {
         // 0x0004 >> 2 == 1 — a phantom bit lifted out of the RPM units.
         assert_eq!(smc_fan_rpm(0x0004), 1);
         assert!(fan_manual_enabled(smc_fan_rpm(0x0004), 0));
+    }
+
+    /// `sp78` against the MacBook2,1 register dump; sentinels and
+    /// implausible values are never temperatures.
+    #[test]
+    fn sp78_decodes_the_macbook2_dump_and_refuses_sentinels() {
+        assert_eq!(smc_sp78_celsius([0x3E, 0x00]), Some(62));
+        assert_eq!(smc_sp78_celsius([0x3A, 0x00]), Some(58));
+        assert_eq!(smc_sp78_celsius([0x33, 0x80]), Some(51), "51.5 truncates");
+        assert_eq!(smc_sp78_celsius([0x37, 0x20]), Some(55));
+        assert_eq!(smc_sp78_celsius([0x00, 0x00]), None, "dead sensor");
+        assert_eq!(smc_sp78_celsius([0x01, 0x00]), Some(1));
+        assert_eq!(smc_sp78_celsius([0x6E, 0x00]), Some(110));
+        assert_eq!(smc_sp78_celsius([0x6F, 0x00]), None);
+        assert_eq!(smc_sp78_celsius([0x7F, 0xFF]), None);
+        assert_eq!(smc_sp78_celsius([0x80, 0x00]), None);
+        assert_eq!(smc_sp78_celsius([0xFF, 0x00]), None);
+    }
+
+    /// Lowering is judged against both the target and the actual speed, and
+    /// an unreadable speed is never assumed safe.
+    #[test]
+    fn fan_lowering_is_fail_closed_on_unknown_speeds() {
+        assert!(!fan_target_lowers(Some(3000), Some(3000), 3000));
+        assert!(!fan_target_lowers(Some(2000), Some(3000), 4000));
+        assert!(fan_target_lowers(Some(6200), Some(3000), 4000));
+        assert!(fan_target_lowers(Some(2000), Some(6200), 4000));
+        assert!(fan_target_lowers(None, Some(3000), 6200));
+        assert!(fan_target_lowers(Some(3000), None, 6200));
+    }
+
+    /// Without a temperature the fan may only be raised, and only when it is
+    /// already manual.
+    #[test]
+    fn a_blind_target_never_reduces_cooling() {
+        let speeds = (Some(3000), Some(3000));
+        assert!(fan_target_permitted(true, false, speeds.0, speeds.1, 1800));
+        assert!(fan_target_permitted(true, false, None, None, 1800));
+        assert!(fan_target_permitted(false, true, speeds.0, speeds.1, 4000));
+        assert!(!fan_target_permitted(false, true, speeds.0, speeds.1, 2000));
+        assert!(!fan_target_permitted(false, true, None, speeds.1, 6200));
+        assert!(
+            !fan_target_permitted(false, false, speeds.0, speeds.1, 6200),
+            "leaving the SMC's curve needs a temperature"
+        );
+    }
+
+    /// Only a readable word with bit 0 clear proves automatic mode.
+    #[test]
+    fn automatic_mode_needs_a_clear_readback() {
+        assert!(fan_auto_verified(Some(0x0000)));
+        assert!(fan_auto_verified(Some(0x0002)));
+        assert!(!fan_auto_verified(Some(0x0001)));
+        assert!(!fan_auto_verified(None));
     }
 
     /// The SMC fan keys are exactly the applesmc.c bytes.
