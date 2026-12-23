@@ -1022,7 +1022,7 @@ mod appletouch_pins {
             "the claim marker must land in the persistent log too"
         );
 
-        let channel = code("kernel/src/sshd/channel.rs");
+        let channel = code("kernel/src/sshd/exec.rs");
         assert!(
             channel.contains("crate::usb::trackpad_debug()"),
             "usbdebug must expose the claim counters remotely"

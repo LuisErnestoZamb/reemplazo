@@ -58,7 +58,7 @@ fn stack_ptr() -> Option<*mut Stack> {
     Some(ptr as *mut Stack)
 }
 
-fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
+pub(crate) fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
     let ptr = STACK_PTR.load(Ordering::Relaxed);
     if ptr == 0 {
         return None;

@@ -12,9 +12,10 @@
 //! - **Overflow guard**: the base of the stack carries a canary, written on
 //!   entry and checked after the switch back; a smash is a loud `FATAL` +
 //!   halt (the same fail-closed idea as the boot stack's guard gap).
-//! - Interrupt safety: the syscall caller enters with IF=0. The boot-side SSH
-//!   caller may have IF=1; only IRQ0 is unmasked there, it does not reschedule
-//!   a ring-0 frame, and BUSY still excludes every other bigstack consumer.
+//! - Interrupt safety: a syscall caller enters with IF=0, but its worker may
+//!   enable interrupts (ABI 80 does), and the boot-side SSH caller may have
+//!   IF=1. Only IRQ0 is unmasked, it does not reschedule a ring-0 frame, and
+//!   BUSY still excludes every other bigstack consumer.
 //! - **Panic path**: a panic in the worker reaches `main.rs:997–1003` (print
 //!   + `halt()`); `BUSY` is never released, but this is benign as the
 //!   kernel is dead. The latch remains set until the next boot.
@@ -220,7 +221,7 @@ fn check() {
 /// # Interrupt safety
 ///
 /// A syscall caller enters through the DPL3 interrupt gate with IF=0. A boot
-/// caller may instead have IF=1: IRQ0 can then nest on the big stack, but only
+/// caller, or a worker that enables interrupts (ABI 80), may have IF=1: IRQ0 can then nest on the big stack, but only
 /// IRQ0 is unmasked and `pit::on_tick` refuses to reschedule a ring-0 frame.
 /// No interrupt handler calls `on_big_stack`, and BUSY refuses nested consumers.
 ///
@@ -250,8 +251,8 @@ pub(crate) fn on_big_stack() -> Option<u8> {
     let worker: fn() = unsafe { core::mem::transmute::<u64, fn()>(worker_ptr) };
 
     // SAFETY:
-    // - Caller is non-preemptible in ring 0: syscall IF=0, or boot IF=1 with
-    //   only IRQ0 unmasked and its ring-0 rescheduling gate refusing a switch.
+    // - Caller is non-preemptible in ring 0: IF=0, or IF=1 (boot, or the ABI-80
+    //   worker) with only IRQ0 unmasked and its ring-0 rescheduling gate refusing a switch.
     // - Caller has taken BUSY latch, preventing concurrent use.
     // - BIG_STACK is 64 KiB, properly aligned via `and rax, -16`.
     // - The inline asm saves RSP, switches to BIG_STACK's top, calls worker,

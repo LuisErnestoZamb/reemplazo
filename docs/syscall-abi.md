@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–79)
+# Userland syscall ABI (live, numbers 0–80)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 74 ratified numbers spanning `0..=79`, all with handlers.
+whole live surface is the 75 ratified numbers spanning `0..=80`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -89,6 +89,8 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → gfx_window::dispatch_gfx_window   (37 … 39)
           → gfx_event::dispatch_gfx_event     (40, 41)
           → socket::dispatch_socket             (67…73)
+          → sshd::ring3::dispatch_sshd3         (77, 80)
+          → driver_info::sys_driver_info        (78)
           → ENOSYS (-38)
 ```
 
@@ -98,7 +100,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 74 ratified numbers. Number 58 and range `62..=66` remain
+The table lists the 75 ratified numbers. Number 58 and range `62..=66` remain
 reserved. "Failure"
 lists the errno values the handler can actually return.
 
@@ -178,6 +180,7 @@ lists the errno values the handler can actually return.
 | 77 | `sshd_keys` | `out: *mut u8, len: u64` | `64` (the whole `host_seed ‖ authorized key` block) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 78 | `driver_info` | `out: *mut u8, len: u64, count_out: *mut u64` | bytes written (multiple of 80), or negative errno; `count_out` receives entry count | `-1` `EINVAL`, `-2` `EFAULT` |
 | 79 | `gfx_framebuffer_size` | — | `(width << 32) | height` | `-14` `ENOENT` |
+| 80 | `sshd_exec` | `cmd: *const u8, cmd_len: u64, out: *mut u8, out_len: u64` | `(status << 32) + bytes written` | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -503,6 +506,19 @@ the table above records.
   cannot stage keys listens but refuses every session — it never serves with a
   predictable zero host key.
 
+- **80 `sshd_exec`** (`kernel/src/sshd/ring3.rs`) runs one remote command for
+  the ring-3 sshd: the same closed list the ring-0 server offers
+  (`kernel/src/sshd/exec.rs`: `echo`, `sh` and its allowed builtins, `logstatus`,
+  `showcase`, `usbdebug`, `kbdtest`, `screenshot`, `reboot`). Only the PID the
+  `sshd3` boot spawned may call it; everyone else gets `EPERM`, and so does a
+  boot with no network stack or with the services timer pump armed. The kernel cannot
+  see SSH authentication, so the service must call it only after
+  `USERAUTH_SUCCESS`. `cmd_len` is 1 to 256 and `out_len` exactly 4096, else
+  `EINVAL`; both ranges are validated before anything runs. The command runs on
+  the 64 KiB deep-work stack with IRQ0 enabled, because several commands wait on
+  the PIT clock, and blocks the caller until it ends (`showcase` takes about
+  24 s). Longer output ends in `[truncated]`. `reboot` does not return.
+
 ## 5. Errno values
 
 | Value | Name | Defined in | Meaning |
@@ -640,7 +656,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=79` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=80` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

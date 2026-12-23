@@ -1436,7 +1436,8 @@ fn step_enc_channel_exec(stack: &mut Stack) -> Step {
             // run command
             let mut cmd = [0u8; ssh_wire::EXEC_COMMAND_MAX];
             cmd[..cmd_len].copy_from_slice(&p.exec_cmd[..cmd_len]);
-            let (out, out_len, status) = super::channel::run_command(stack, &cmd[..cmd_len]);
+            let mut out = [0u8; ssh_wire::EXEC_COMMAND_MAX];
+            let (out_len, status) = super::exec::run_command(stack, &cmd[..cmd_len], &mut out);
             let p = pump();
             p.out_buf[..out_len].copy_from_slice(&out[..out_len]);
             p.out_len = out_len;

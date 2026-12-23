@@ -94,6 +94,11 @@ pub const NR_CLIP_CLEAR: u64 = 76;
 /// kernel/userlib/docs agreement gate sees it.
 pub const NR_SSHD_KEYS: u64 = 77;
 
+/// `sshd_exec(cmd, cmd_len, out, out_len) -> (status << 32) | bytes`: run one
+/// remote command for the ring-3 sshd. Handler and policy in
+/// `kernel/src/sshd/ring3.rs`.
+pub const NR_SSHD_EXEC: u64 = 80;
+
 // --- Driver info syscall (ABI 78, driver list for ring-3 desktop) ---------
 /// `driver_info(out: *mut u8, len: u64, count_out: *mut u64) -> i64`: copy the
 /// kernel's detected driver table into `out`. Returns the number of bytes

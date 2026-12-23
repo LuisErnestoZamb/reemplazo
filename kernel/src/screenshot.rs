@@ -95,8 +95,9 @@ struct BuffersInner {
 // listener exists; `pump` is the only reader/writer and never overlaps
 // itself: the services pump calls `Stack::poll` either inside the int 0x80
 // gate (yield path) or from the IRQ0 handler (timer path), both with
-// interrupts masked on this core, and the port can only be armed from an
-// sshd exec served by that same pump. One transfer at a time; no
+// interrupts masked on this core. Without that pump only ring-0 code outside
+// interrupt handlers polls (the boot path, or a syscall, possibly with IF=1),
+// and the IRQ0 handler never touches the stack. One transfer at a time; no
 // reference outlives a call.
 unsafe impl Sync for Buffers {}
 

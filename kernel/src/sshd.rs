@@ -80,6 +80,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 mod accept;
 mod auth;
 mod channel;
+mod exec;
 mod ring3;
 
 pub(crate) use accept::serve_once;

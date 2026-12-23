@@ -370,6 +370,80 @@ pub(crate) fn run_ring3_sessions(container: &str, serial: &Path) -> bool {
     true
 }
 
+/// The remote commands the ring-3 sshd must run, besides `screenshot` and
+/// `reboot` (their own probes): command, text its output must hold, exit status.
+const RING3_COMMANDS: [(&str, &str, i32); 19] = [
+    ("echo ring3", "ring3", 0),
+    // The last line of the list: the whole text arrived, not 256 bytes of it.
+    ("sh help", "run a builtin over ssh", 0),
+    ("about", "from-scratch Rust OS", 0),
+    ("uptime", "ticks @", 0),
+    ("meminfo", "frames free", 0),
+    ("sh netinfo", "netinfo: 10.0.2.15", 0),
+    ("ping 10.0.2.2", "ping: reply from 10.0.2.2", 0),
+    // Nobody owns this address. It can only end if the clock runs in the call.
+    ("ping 10.0.2.77", "ping: no reply (timeout)", 0),
+    ("resolve github.com", "github.com -> ", 0),
+    ("disks", "ide0", 0),
+    ("fan", "target ", 0),
+    ("logstatus", "log: enabled=", 0),
+    ("usbdebug", " cursor=", 0),
+    ("kbdtest", "usb: avail=", 0),
+    ("showcase", "showcase ok", 0),
+    ("sh", "usage: sh <command>", 2),
+    // Keyboard-bound, and writing to disks: refused, never run.
+    ("sh edit", "not runnable over ssh", 2),
+    ("sh install ide0 yes", "not runnable over ssh", 2),
+    ("nonsense", "sshd: unknown command", 127),
+];
+
+/// Run every command of [`RING3_COMMANDS`] through the real OpenSSH client.
+fn run_ring3_commands(container: &str, serial: &Path) -> bool {
+    let port = SSHD3_HOST_PORT.to_string();
+    let requests = || {
+        std::fs::read_to_string(serial)
+            .unwrap_or_default()
+            .matches("sshd: exec request:")
+            .count()
+    };
+    for (command, expect, status) in RING3_COMMANDS {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let before = requests();
+            let out = match docker_ssh_command(container, &port, command).output() {
+                Ok(out) => out,
+                Err(e) => {
+                    eprintln!("smoke-ssh: cannot run the ring-3 ssh: {e}");
+                    return false;
+                }
+            };
+            let text = String::from_utf8_lossy(&out.stdout);
+            if out.status.code() == Some(status) && text.contains(expect) {
+                println!("smoke-ssh: ring-3 `{command}` PASS (exit {status}, attempt {attempt})");
+                break;
+            }
+            // 255 is ssh's own failure. Retry it only if the command never
+            // started (the one listener was still closing the previous
+            // session): a drop after that point is a server bug.
+            if out.status.code() == Some(255) && attempt < 3 {
+                std::thread::sleep(Duration::from_secs(1));
+                if requests() == before {
+                    continue;
+                }
+            }
+            eprintln!(
+                "smoke-ssh: FAIL — ring-3 `{command}` exited {:?}, wanted {status} and \
+                 {expect:?}: {text}{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return false;
+        }
+    }
+    true
+}
+
 /// Dropped connections the ring-3 service has reported: ended before the
 /// accept, or accepted and closed before a banner.
 fn ring3_drops_seen(serial: &Path) -> usize {
@@ -466,6 +540,8 @@ pub(crate) const SSHD3_SERIAL_MARKERS: [&str; 4] = [
 /// **different** container port than the ring-0 sshd's `:2222` — the two
 /// proofs run in separate VMs and can never be confused.
 pub(crate) const SSHD3_HOST_PORT: u16 = 2223;
+/// Container port that reaches the ring-3 VM's screenshot port.
+pub(crate) const SSHD3_SHOT_PORT: u16 = 2227;
 
 /// The ring-3 sshd's banner, sent before its KEXINIT. The probe reads exactly
 /// these bytes back from the CPL3 service, so a bare TCP accept cannot pass as
@@ -526,8 +602,9 @@ const RING3_DROPS: usize = 20;
 /// How many of them must show up in the service's own log.
 const RING3_DROPS_SEEN_MIN: usize = 5;
 /// Hard limit on one `ssh` run (seconds). `ConnectTimeout` stops at the key
-/// exchange, so a server that goes silent later would hang the lane.
-const SSH_RUN_TIMEOUT_SECS: &str = "30";
+/// exchange, so a server that goes silent later would hang the lane. The
+/// longest command, `showcase`, takes about 24 s.
+const SSH_RUN_TIMEOUT_SECS: &str = "60";
 /// A key generated inside the container for the refusal proof; it never
 /// touches the bind mount.
 const WRONG_KEY_CONTAINER: &str = "/tmp/ring3_wrong_key";
@@ -784,11 +861,16 @@ pub(crate) fn parse_openssh_ed25519(file: &[u8]) -> std::io::Result<([u8; 32], [
 /// one-shot port for this authenticated peer, the PPM is fetched off the raw
 /// port inside the container's namespace, and the bytes are validated on the
 /// host (never an HMP screendump).
-pub(crate) fn run_screenshot_probe(container: &str, iso_dir: &Path) -> bool {
+pub(crate) fn run_screenshot_probe(
+    container: &str,
+    iso_dir: &Path,
+    ssh_port: &str,
+    shot_port: u16,
+) -> bool {
     let deadline = Instant::now() + SSH_SCREENSHOT_TIMEOUT;
     let mut armed = false;
     while Instant::now() < deadline {
-        match docker_ssh_command(container, "2222", "screenshot").output() {
+        match docker_ssh_command(container, ssh_port, "screenshot").output() {
             Ok(output) => {
                 let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
                 text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -814,12 +896,14 @@ pub(crate) fn run_screenshot_probe(container: &str, iso_dir: &Path) -> bool {
         std::thread::sleep(Duration::from_secs(1));
     }
     if !armed {
-        eprintln!("smoke-ssh: FAIL — the screenshot exec never armed :{SHOT_PORT}");
+        eprintln!("smoke-ssh: FAIL — the screenshot exec never armed :{shot_port}");
         return false;
     }
 
+    // A dump left by an earlier phase must not pass for this one.
+    let _ = std::fs::remove_file(iso_dir.join("smoke-ssh-shot.ppm"));
     let script =
-        format!("exec 3<>/dev/tcp/127.0.0.1/{SHOT_PORT}; cat <&3 > /iso/smoke-ssh-shot.ppm");
+        format!("exec 3<>/dev/tcp/127.0.0.1/{shot_port}; cat <&3 > /iso/smoke-ssh-shot.ppm");
     // The reader is bounded: without `timeout` a stalled kernel-side stream
     // blocks `cat` forever (the operator-measured hang). A partial file then
     // fails the length check below loudly.
@@ -853,7 +937,7 @@ pub(crate) fn run_screenshot_probe(container: &str, iso_dir: &Path) -> bool {
     match validate_shot_dump(&bytes) {
         Ok((width, height)) => {
             println!(
-                "smoke-ssh: screenshot PASS — {width}x{height} P6, {} bytes over :{SHOT_PORT}",
+                "smoke-ssh: screenshot PASS — {width}x{height} P6, {} bytes over :{shot_port}",
                 bytes.len()
             );
             true
@@ -888,9 +972,14 @@ pub(crate) fn validate_shot_dump(bytes: &[u8]) -> Result<(usize, usize), String>
 /// Packet 46 increment 5: the remote `reboot`. The exec must reach
 /// `power::reboot` (both serial lines), and `-no-reboot` must end the server
 /// QEMU process within [`SSH_REBOOT_TIMEOUT`]. It never installs: the command
-/// path in `sshd/channel.rs` only calls `crate::power::reboot`.
-pub(crate) fn run_reboot_probe(container: &str, server_log: &Path) -> bool {
-    match docker_ssh_command(container, "2222", "reboot").output() {
+/// path in `sshd/exec.rs` only calls `crate::power::reboot`.
+pub(crate) fn run_reboot_probe(
+    container: &str,
+    server_log: &Path,
+    ssh_port: &str,
+    disk: &str,
+) -> bool {
+    match docker_ssh_command(container, ssh_port, "reboot").output() {
         Ok(output) => {
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -924,11 +1013,13 @@ pub(crate) fn run_reboot_probe(container: &str, server_log: &Path) -> bool {
     // always matched the scanning `sh -c` itself, so the old form reported
     // the VM alive forever. Filter on `comm` first (sh/grep are not QEMU),
     // then match the disk path in QEMU's cmdline.
-    let scan = "for p in /proc/[0-9]*; do c=$(cat \"$p/comm\" 2>/dev/null || true); if [ \"$c\" = qemu-system-x86 ]; then if grep -qa sshd-server.img \"$p/cmdline\" 2>/dev/null; then exit 0; fi; fi; done; exit 1";
+    let scan = format!(
+        "for p in /proc/[0-9]*; do c=$(cat \"$p/comm\" 2>/dev/null || true); if [ \"$c\" = qemu-system-x86 ]; then if grep -qa {disk} \"$p/cmdline\" 2>/dev/null; then exit 0; fi; fi; done; exit 1"
+    );
     let deadline = Instant::now() + SSH_REBOOT_TIMEOUT;
     loop {
         let status = Command::new("docker")
-            .args(["exec", container, "sh", "-c", scan])
+            .args(["exec", container, "sh", "-c", &scan])
             .status();
         if matches!(status, Ok(s) if !s.success()) {
             println!("smoke-ssh: reboot PASS — the 8042 reset exited the server VM (-no-reboot)");
@@ -1025,7 +1116,10 @@ pub(crate) fn run_two_vm_ssh(
         "/iso/sshd3.iso",
         &format!("tcp:0.0.0.0:{},server,nowait", monitor_port_n(root, 2)),
         "file:/iso/sshd3-serial.log",
-        &[("0.0.0.0", SSHD3_HOST_PORT, 2222)],
+        &[
+            ("0.0.0.0", SSHD3_HOST_PORT, 2222),
+            ("0.0.0.0", SSHD3_SHOT_PORT, SHOT_PORT),
+        ],
     );
     sshd3_args.push("-drive".into());
     sshd3_args.push(format!("file=/iso/{sshd3_name},if=ide,format=raw"));
@@ -1110,13 +1204,13 @@ pub(crate) fn run_two_vm_ssh(
     // is fetched off the raw port; then `reboot` must reach the 8042 reset
     // and exit the server VM (`-no-reboot`).
     let screenshot_ok = if interop_ok {
-        run_screenshot_probe(&container, iso_dir)
+        run_screenshot_probe(&container, iso_dir, "2222", SHOT_PORT)
     } else {
         eprintln!("smoke-ssh: screenshot skipped (no authenticated interop session)");
         false
     };
     let reboot_ok = if screenshot_ok {
-        run_reboot_probe(&container, &server_log)
+        run_reboot_probe(&container, &server_log, "2222", server_name)
     } else {
         eprintln!("smoke-ssh: reboot skipped (the screenshot phase failed first)");
         false
@@ -1137,8 +1231,21 @@ pub(crate) fn run_two_vm_ssh(
     // the ring-0 sshd's bounded accept windows, so the proven chain keeps its
     // exact timing. The connect through the container loopback (:2223 → guest
     // :2222) mints `SSHD_RING3_ACCEPT_OK`; the banner is read back from CPL3.
-    let ring3_ok =
-        run_ring3_probe(&container, &sshd3_log) && run_ring3_sessions(&container, &sshd3_log);
+    let ring3_ok = run_ring3_probe(&container, &sshd3_log)
+        && run_ring3_sessions(&container, &sshd3_log)
+        && run_ring3_commands(&container, &sshd3_log)
+        && run_screenshot_probe(
+            &container,
+            iso_dir,
+            &SSHD3_HOST_PORT.to_string(),
+            SSHD3_SHOT_PORT,
+        )
+        && run_reboot_probe(
+            &container,
+            &sshd3_log,
+            &SSHD3_HOST_PORT.to_string(),
+            sshd3_name,
+        );
 
     let mut no_mock = None;
     stop_vm(&mut child, Some(&container), &mut no_mock);

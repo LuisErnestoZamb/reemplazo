@@ -37,8 +37,9 @@ use smoltcp::socket::tcp;
 use crate::keyfile::ServerConfig;
 use crate::netstack::Stack;
 use crate::userland::module;
+use crate::userland::net::EAGAIN;
 use crate::userland::sched;
-use crate::userland::syscall::{EINVAL, EPERM};
+use crate::userland::syscall::{EINVAL, EPERM, NR_SSHD_EXEC};
 use crate::userland::userptr;
 
 /// `sshd_keys(out: *mut u8, len: u64) -> i64` (ABI 77): copy the boot's staged
@@ -117,11 +118,128 @@ pub(crate) fn sys_sshd_keys(buf: u64, len: u64) -> i64 {
     KEY_BLOCK_LEN as i64
 }
 
-/// Dispatch ABI 77. `Some(..)` when the number is ours, `None` otherwise.
+/// Exact output buffer length ABI 80 requires.
+pub(crate) const EXEC_OUT_CAP: usize = 4096;
+
+/// The command and reply of the one ABI-80 call in flight. The worker runs on
+/// another stack, so nothing can be borrowed across the switch.
+struct ExecSlot {
+    cmd: [u8; ssh_wire::EXEC_COMMAND_MAX],
+    cmd_len: usize,
+    out: [u8; EXEC_OUT_CAP],
+    out_len: usize,
+    status: u32,
+}
+
+struct ExecCell(UnsafeCell<ExecSlot>);
+
+// SAFETY: touched only by `sys_sshd_exec` and the worker it runs to completion,
+// never at the same time. Single core, a ring-0 frame is never rescheduled, and
+// no interrupt handler uses it.
+unsafe impl Sync for ExecCell {}
+
+static EXEC: ExecCell = ExecCell(UnsafeCell::new(ExecSlot {
+    cmd: [0; ssh_wire::EXEC_COMMAND_MAX],
+    cmd_len: 0,
+    out: [0; EXEC_OUT_CAP],
+    out_len: 0,
+    status: 0,
+}));
+
+/// Runs the staged command on the 64 KiB stack (`shell::execute` and the
+/// full-screen apps do not fit the 16 KiB per-process one).
+fn exec_worker() {
+    crate::bigstack::verify_bigstack_sp();
+    // SAFETY: `sys_sshd_exec` holds the bigstack latch and keeps no reference
+    // to the slot while this worker runs.
+    let slot = unsafe { &mut *EXEC.0.get() };
+    let ran = crate::userland::socket::with_stack(|stack| {
+        // `ping`, `resolve`, `showcase` and `reboot` wait on the PIT clock,
+        // which is frozen while IF=0.
+        // SAFETY: the IDT, PIC and PIT are armed and only IRQ0 is unmasked. Its
+        // handler counts the tick and returns this ring-0 frame unswitched; the
+        // service pump, the only other user of `Stack`, is not armed (checked
+        // by the caller). No scheduler borrow is live. IF=0 is restored below,
+        // before returning to the syscall path.
+        unsafe { core::arch::asm!("sti", options(nostack)) };
+        let (len, status) =
+            super::exec::run_command(stack, &slot.cmd[..slot.cmd_len], &mut slot.out);
+        // SAFETY: restores the `int 0x80` gate's IF=0.
+        unsafe { core::arch::asm!("cli", options(nostack)) };
+        slot.out_len = len;
+        slot.status = status;
+    });
+    match ran {
+        Some(()) => crate::bigstack::set_success(),
+        None => crate::bigstack::set_failure(),
+    }
+}
+
+/// ABI 80: run one command of the closed list in `exec.rs` for the ring-3 sshd.
+///
+/// The kernel cannot see whether the SSH peer authenticated: the service calls
+/// this only after `USERAUTH_SUCCESS`, and the PID check keeps every other
+/// process out. The service therefore holds this authority, and nothing wider.
+///
+/// Returns `(status << 32) | bytes written`, or a negative errno:
+///
+/// - `-13` `EPERM`: not the spawned service, no network stack, or a boot whose
+///   timer pump also drives the stack
+/// - `-1` `EINVAL`: `cmd_len` is not `1..=256`, or `out_len` is not
+///   [`EXEC_OUT_CAP`]
+/// - `-2` `EFAULT`: a bad user range; nothing was run
+/// - `-11` `EAGAIN`: the deep-work stack is in use
+#[inline(never)]
+pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64) -> i64 {
+    if SERVICE_PID.load(Ordering::Acquire) != sched::current_pid()
+        || crate::services::timer_pump_armed()
+    {
+        return EPERM;
+    }
+    if cmd_len == 0 || cmd_len > ssh_wire::EXEC_COMMAND_MAX as u64 || out_len != EXEC_OUT_CAP as u64
+    {
+        return EINVAL;
+    }
+    // Both ranges are checked before the command can have any effect.
+    if let Err(errno) = userptr::validate_write(out, EXEC_OUT_CAP) {
+        return errno;
+    }
+    let command = match userptr::validated_slice(cmd, cmd_len as usize) {
+        Ok(bytes) => bytes,
+        Err(errno) => return errno,
+    };
+    if !crate::bigstack::try_acquire_busy() {
+        return EAGAIN;
+    }
+    {
+        // SAFETY: the latch is held and the worker has not started.
+        let slot = unsafe { &mut *EXEC.0.get() };
+        slot.cmd[..command.len()].copy_from_slice(command);
+        slot.cmd_len = command.len();
+        slot.out_len = 0;
+        slot.status = 0;
+    }
+    // SAFETY: `exec_worker` is a plain `fn()` that reads only statics.
+    unsafe { crate::bigstack::set_worker(exec_worker) };
+    if crate::bigstack::on_big_stack() != Some(1) {
+        return EPERM;
+    }
+    // SAFETY: the worker returned, so this is the only reference to the slot.
+    let slot = unsafe { &*EXEC.0.get() };
+    let len = slot.out_len.min(EXEC_OUT_CAP);
+    // SAFETY: `validate_write` proved the whole output range writable, and the
+    // process (its only mapper) has not run since. `len` is within it, and a
+    // kernel static cannot overlap a user range.
+    unsafe { core::ptr::copy_nonoverlapping(slot.out.as_ptr(), out as *mut u8, len) };
+    (i64::from(slot.status) << 32) | len as i64
+}
+
+/// Dispatch ABI 77 and 80. `Some(..)` when the number is ours.
 #[inline(never)]
 pub(crate) fn dispatch_sshd3(nr: u64, args: [u64; 6]) -> Option<i64> {
     match nr {
         NR_SSHD_KEYS => Some(sys_sshd_keys(args[0], args[1])),
+        NR_SSHD_EXEC => Some(sys_sshd_exec(args[0], args[1], args[2], args[3])),
         _ => None,
     }
 }

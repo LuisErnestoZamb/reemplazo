@@ -76,6 +76,8 @@ const FAULT_RESUME: &str = "kernel::userland::sched::fault_proof_resume";
 const FAULT_HOOK: &str = "kernel::userland::fault_hook";
 const GFX_SURFACE: &str = "kernel::userland::gfx_surface::dispatch_gfx_surface";
 const DISPATCH_NET: &str = "kernel::userland::net::dispatch_net";
+const DISPATCH_SSHD: &str = "kernel::sshd::ring3::dispatch_sshd3";
+const SSHD_EXEC: &str = "kernel::sshd::ring3::sys_sshd_exec";
 const ON_BIG_STACK: &str = "kernel::bigstack::on_big_stack";
 const TLS_OPEN: &str = "kernel::tls::tls_open_soft";
 const TLS_WORKER: &str = "kernel::userland::net::tls_worker";
@@ -268,6 +270,11 @@ const CHAINS: &[ChainSpec] = &[
         name: "tls-to-switch",
         entry: Entry::Syscall,
         tail: &[DISPATCH_NET, ON_BIG_STACK],
+    },
+    ChainSpec {
+        name: "exec-to-switch",
+        entry: Entry::Syscall,
+        tail: &[DISPATCH_SSHD, SSHD_EXEC, ON_BIG_STACK],
     },
 ];
 

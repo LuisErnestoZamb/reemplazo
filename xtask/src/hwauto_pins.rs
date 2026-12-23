@@ -399,7 +399,7 @@ mod tests {
             1,
             "exactly one arm call site (the authenticated exec): {arm_sites:?}"
         );
-        assert_eq!(arm_sites[0].0, "kernel/src/sshd/channel.rs");
+        assert_eq!(arm_sites[0].0, "kernel/src/sshd/exec.rs");
         assert!(
             !listen_sites.is_empty()
                 && listen_sites
@@ -409,20 +409,82 @@ mod tests {
         );
 
         let channel = code("kernel/src/sshd/channel.rs");
-        let run = block_after(&channel, "fn run_command(", "run_command");
+        let exec = code("kernel/src/sshd/exec.rs");
+        let run = block_after(&exec, "fn run_command(", "run_command");
         assert!(
             run.contains("crate::screenshot::arm("),
             "the arm must live in the command handler"
         );
-        // `run_command` is called only from the channel phase, which the
-        // session reaches only after `USERAUTH_SUCCESS`.
+        // Every caller of `run_command` runs only after `USERAUTH_SUCCESS`.
+        let callers: Vec<_> = kernel_sources()
+            .into_iter()
+            .filter(|(_, source)| source.contains("run_command("))
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(callers.len(), 4, "exec.rs and its callers: {callers:?}");
         assert_eq!(
             channel.matches("run_command(stack,").count(),
             1,
-            "run_command must have exactly one call site (channel_phase)"
+            "channel.rs calls run_command only from channel_phase"
         );
         let phase = block_after(&channel, "pub(super) fn channel_phase(", "channel_phase");
         assert!(phase.contains("run_command(stack,"));
+        // The other two callers: the ring-0 pump's exec step, and ABI 80.
+        let accept = code("kernel/src/sshd/accept.rs");
+        assert_eq!(accept.matches("run_command(").count(), 1);
+        let step = block_after(&accept, "fn step_enc_channel_exec(", "exec step");
+        assert!(step.contains("exec::run_command("));
+        let ring3 = code("kernel/src/sshd/ring3.rs");
+        assert_eq!(ring3.matches("run_command(").count(), 1);
+        let worker = block_after(&ring3, "fn exec_worker()", "exec_worker");
+        assert!(worker.contains("exec::run_command("));
+        assert_eq!(
+            ring3.matches("exec_worker").count(),
+            2,
+            "the worker is only defined and staged, never called on the small stack"
+        );
+    }
+
+    /// ABI 80 can run every remote command: only the spawned sshd may use it,
+    /// everything is checked before the command runs, and the service reaches
+    /// it from the authenticated channel phase alone.
+    #[test]
+    fn sshd_exec_is_gated_before_it_runs() {
+        let ring3 = code("kernel/src/sshd/ring3.rs");
+        let call = block_after(&ring3, "fn sys_sshd_exec(", "sys_sshd_exec");
+        let call = &call.split_whitespace().collect::<Vec<_>>().join(" ");
+        let run = index_of(call, "on_big_stack()", "sys_sshd_exec");
+        for gate in [
+            "SERVICE_PID.load(Ordering::Acquire) != sched::current_pid() || crate::services::timer_pump_armed()",
+            "out_len != EXEC_OUT_CAP as u64",
+            "userptr::validate_write(out, EXEC_OUT_CAP)",
+            "userptr::validated_slice(cmd, cmd_len as usize)",
+            "try_acquire_busy()",
+        ] {
+            assert!(index_of(call, gate, "sys_sshd_exec") < run, "{gate}");
+        }
+        let worker = block_after(&ring3, "fn exec_worker()", "exec_worker");
+        assert_eq!(worker.matches("asm!(").count(), 2);
+        // The instructions are string literals, so read them in the raw text.
+        let source = raw("kernel/src/sshd/ring3.rs");
+        let on = index_of(&source, "asm!(\"sti\", options(nostack))", "ring3.rs");
+        let ran = index_of(&source, "super::exec::run_command(", "ring3.rs");
+        let off = index_of(&source, "asm!(\"cli\", options(nostack))", "ring3.rs");
+        assert!(
+            on < ran && ran < off,
+            "interrupts are enabled for the command only, and masked again"
+        );
+
+        let sshd = crate::f15_pins::tests::code("user/sshd/src/main.rs");
+        assert_eq!(sshd.matches("sys::sshd_exec(").count(), 1);
+        assert_eq!(sshd.matches("run_command(").count(), 2);
+        let phase = block_after(&sshd, "fn channel_phase(", "user/sshd");
+        assert!(phase.contains("run_command("));
+        // One call, after the loop that ends only on an accepted signature.
+        assert_eq!(sshd.matches("channel_phase(").count(), 2);
+        let accepted = index_of(&sshd, "AuthOutcome::Accepted => {", "user/sshd");
+        let open = index_of(&sshd, "channel_phase(&mut wire)?;", "user/sshd");
+        assert!(accepted < open);
     }
 
     /// The port, the named arm deadline, and the wrong-peer re-arm path are
@@ -534,7 +596,7 @@ mod tests {
     /// 8042 reset path, with no disk/partition/bootloader/filesystem write.
     #[test]
     fn reboot_command_only_resets() {
-        let channel = raw("kernel/src/sshd/channel.rs");
+        let channel = raw("kernel/src/sshd/exec.rs");
         let reboot = block_after(&channel, "if rest == b\"reboot\" {", "reboot branch");
         assert!(reboot.contains("crate::power::reboot()"));
         for forbidden in [

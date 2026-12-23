@@ -20,12 +20,10 @@ const CAP: usize = 8 * 1024;
 static mut BUF: [u8; CAP] = [0; CAP];
 static LEN: AtomicUsize = AtomicUsize::new(0);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
-static TRUNCATED: AtomicBool = AtomicBool::new(false);
 
 /// Start a capture: clears the buffer, arms the sink.
 pub(crate) fn begin() {
     LEN.store(0, Ordering::Relaxed);
-    TRUNCATED.store(false, Ordering::Relaxed);
     CAPTURING.store(true, Ordering::Relaxed);
 }
 
@@ -39,11 +37,6 @@ pub(crate) fn end() -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(BUF) as *const u8, len) }
 }
 
-/// True when the capture was cut short by the buffer capacity.
-pub(crate) fn truncated() -> bool {
-    TRUNCATED.load(Ordering::Relaxed)
-}
-
 /// Forward one formatted write into the sink. No-op (and lock-free)
 /// when no capture is armed.
 pub(crate) fn push(args: fmt::Arguments<'_>) {
@@ -53,8 +46,8 @@ pub(crate) fn push(args: fmt::Arguments<'_>) {
     let _ = fmt::write(&mut Sink, args);
 }
 
-/// The write sink: appends into `BUF` until capacity, then sets
-/// `TRUNCATED` and drops further bytes (never grows, never allocates).
+/// The write sink: appends into `BUF` until capacity, then drops further
+/// bytes (never grows, never allocates).
 struct Sink;
 
 impl fmt::Write for Sink {
@@ -62,7 +55,6 @@ impl fmt::Write for Sink {
         let mut len = LEN.load(Ordering::Relaxed);
         for &b in s.as_bytes() {
             if len >= CAP {
-                TRUNCATED.store(true, Ordering::Relaxed);
                 LEN.store(CAP, Ordering::Relaxed);
                 return Ok(());
             }

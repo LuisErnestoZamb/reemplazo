@@ -417,6 +417,38 @@ pub struct Storage {
     pub dns_servers: [IpAddress; 1],
 }
 
+/// The ICMP socket's `'static` buffers, kept as pointers so the socket can be
+/// rebuilt after an unanswered echo ([`Stack::reset_icmp`]).
+struct IcmpBuffers {
+    rx_pkts: *mut [icmp::PacketMetadata; 1],
+    rx: *mut [u8; 256],
+    tx_pkts: *mut [icmp::PacketMetadata; 1],
+    tx: *mut [u8; 256],
+}
+
+impl IcmpBuffers {
+    /// A fresh, empty ICMP socket over the buffers.
+    ///
+    /// # Safety
+    /// No other socket over these buffers may be alive.
+    unsafe fn socket(&self) -> icmp::Socket<'static> {
+        // SAFETY: the pointers come from exclusive `'static` borrows, so they
+        // are valid and aligned for good; the caller rules out a second user.
+        let (rx_pkts, rx, tx_pkts, tx) = unsafe {
+            (
+                &mut *self.rx_pkts,
+                &mut *self.rx,
+                &mut *self.tx_pkts,
+                &mut *self.tx,
+            )
+        };
+        icmp::Socket::new(
+            icmp::PacketBuffer::new(&mut rx_pkts[..], &mut rx[..]),
+            icmp::PacketBuffer::new(&mut tx_pkts[..], &mut tx[..]),
+        )
+    }
+}
+
 impl Storage {
     pub const fn new() -> Self {
         Storage {
@@ -515,6 +547,7 @@ pub struct Stack {
     /// boot.
     pub netlog_syn_deadline: u64,
     pub icmp_handle: SocketHandle,
+    icmp_buffers: IcmpBuffers,
     pub dns_handle: SocketHandle,
     /// Added only after PING_OK (R7 — see module docs).
     pub dhcp_handle: Option<SocketHandle>,
@@ -652,10 +685,15 @@ impl Stack {
             tcp::SocketBuffer::new(&mut tcp12_rx[..]),
             tcp::SocketBuffer::new(&mut tcp12_tx[..]),
         ));
-        let icmp_handle = sockets.add(icmp::Socket::new(
-            icmp::PacketBuffer::new(&mut icmp_rx_pkts[..], &mut icmp_rx[..]),
-            icmp::PacketBuffer::new(&mut icmp_tx_pkts[..], &mut icmp_tx[..]),
-        ));
+        let icmp_buffers = IcmpBuffers {
+            rx_pkts: icmp_rx_pkts,
+            rx: icmp_rx,
+            tx_pkts: icmp_tx_pkts,
+            tx: icmp_tx,
+        };
+        // SAFETY: the pointers were just made from the exclusive `'static`
+        // borrows of `storage`, and no socket uses them yet.
+        let icmp_handle = sockets.add(unsafe { icmp_buffers.socket() });
         let dns_handle = sockets.add(dns::Socket::new(&dns_servers[..], &mut dns_queries[..]));
         for handle in [
             tcp_handle,
@@ -701,6 +739,7 @@ impl Stack {
             netlog_syn_deadline: 0,
             shot_handle,
             icmp_handle,
+            icmp_buffers,
             dns_handle,
             dhcp_handle: None,
             lazy_dhcp_active: false,
@@ -1155,9 +1194,20 @@ impl Stack {
             }
             if clock::now_ms() > deadline {
                 serial_println!("ping: no reply (timeout)");
+                self.reset_icmp();
                 return false;
             }
         }
+    }
+
+    /// Drop an echo nobody answered. smoltcp cannot empty a transmit queue, and
+    /// a request to an address with no ARP reply would stay in it for good:
+    /// `ping` has room for one packet, and the retry takes the one ARP request
+    /// per second the interface allows, so DNS could not find its server.
+    fn reset_icmp(&mut self) {
+        drop(self.sockets.remove(self.icmp_handle));
+        // SAFETY: the only socket over these buffers was dropped just above.
+        self.icmp_handle = self.sockets.add(unsafe { self.icmp_buffers.socket() });
     }
 
     fn icmp_can_send(&mut self) -> bool {
