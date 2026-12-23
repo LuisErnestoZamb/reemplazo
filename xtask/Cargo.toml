@@ -44,6 +44,10 @@ git-store = { path = "../git-store" }
 # D-56: source moved to the sibling userland repo; vendor/userland is the
 # gitignored in-repo sync but cargo manifest deps need a stable path.
 user-tabshell = { path = "../../userland/user/tabshell" }
+# The `desktoptest` lane aims its clicks and pixel probes with the desktop's own
+# tab-strip layout, so it cannot click where no tab is; the lane keeps its own
+# colours and a host test pins the geometry. Already linked via tabshell.
+user-gpui = { path = "../../userland/user/gpui" }
 # mmpolicy is used by wmtest for theme palette values during runtime tests.
 mmpolicy = { path = "../mmpolicy" }
 

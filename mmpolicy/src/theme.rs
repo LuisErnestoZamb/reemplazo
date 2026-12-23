@@ -39,6 +39,19 @@ pub const SURFACE_SUNKEN: u32 = 0x111111;
 /// The light note card (the kernel's `About` client).
 pub const NOTE_BG: u32 = 0xE7_E2D5;
 
+// --- tab strip --------------------------------------------------------------
+
+/// The band the tabs stand on: near black, so the active tab stands out by
+/// lightness alone.
+pub const TAB_STRIP: u32 = 0x08_0808;
+/// The active tab and the toolbar row it merges with. Deliberately the same
+/// word as [`BORDER`], so the compositor's window frame continues the toolbar.
+pub const TAB_ACTIVE: u32 = 0x33_3333;
+/// An inactive tab, or the new-tab button, under the pointer.
+pub const TAB_HOVER: u32 = 0x21_2121;
+/// Hairline between two inactive tabs, and the outline of the tab menu.
+pub const TAB_SEPARATOR: u32 = 0x4A_4A4A;
+
 // --- content ----------------------------------------------------------------
 
 /// Primary text on dark chrome. Light gray near-white.
@@ -260,6 +273,12 @@ mod tests {
             assert!(DANGER == 0xB91C1C);
             // Focus ring is lighter blue for visibility
             assert!(FOCUS_RING == 0x5DA8FF);
+            // Tab strip: near-black band, active tab continuous with the frame
+            assert!(TAB_STRIP == 0x080808);
+            assert!(TAB_ACTIVE == 0x333333);
+            assert!(TAB_ACTIVE == BORDER);
+            assert!(TAB_HOVER == 0x212121);
+            assert!(TAB_SEPARATOR == 0x4A4A4A);
             // Text is light gray near-white
             assert!(TEXT == 0xF4F7FA);
             // Terminal text is cyan-ish for contrast
@@ -321,7 +340,10 @@ mod tests {
     /// Every content role clears 4.5:1 on every surface it is drawn on.
     #[test]
     fn every_content_role_clears_the_contrast_floor() {
-        const SURFACES: [(&str, u32); 7] = [
+        const SURFACES: [(&str, u32); 10] = [
+            ("TAB_STRIP", TAB_STRIP),
+            ("TAB_ACTIVE", TAB_ACTIVE),
+            ("TAB_HOVER", TAB_HOVER),
             ("DESKTOP", DESKTOP),
             ("PANEL", PANEL),
             ("PANEL_RAISED", PANEL_RAISED),
@@ -339,7 +361,10 @@ mod tests {
         }
         // `TEXT_MUTED` is chrome text for dark panels only; it is not a role
         // for the accent bar.
-        const MUTED_SURFACES: [(&str, u32); 3] = [
+        const MUTED_SURFACES: [(&str, u32); 6] = [
+            ("TAB_STRIP", TAB_STRIP),
+            ("TAB_ACTIVE", TAB_ACTIVE),
+            ("TAB_HOVER", TAB_HOVER),
             ("DESKTOP", DESKTOP),
             ("PANEL", PANEL),
             ("PANEL_RAISED", PANEL_RAISED),
@@ -369,6 +394,10 @@ mod tests {
             // A border is subtle (not text); it has to be visually separable
             // #333 on #1E1E1E gives ~132:1 ratio
             assert!(contrast_ratio_x100(BORDER, PANEL) >= 120);
+            // The active tab, a hovered tab and a separator read on the band.
+            assert!(contrast_ratio_x100(TAB_ACTIVE, TAB_STRIP) >= 150);
+            assert!(contrast_ratio_x100(TAB_HOVER, TAB_STRIP) >= 120);
+            assert!(contrast_ratio_x100(TAB_SEPARATOR, TAB_STRIP) >= 200);
             // The desktop run line is decorative; text on it must still pass.
             assert!(contrast_ratio_x100(TEXT, DESKTOP_RUN) >= CONTRAST_FLOOR_X100);
         }

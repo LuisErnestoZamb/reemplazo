@@ -1672,6 +1672,7 @@ dependencies = [
  "gptwire",
  "mmpolicy",
  "ssh-wire",
+ "user-gpui",
  "user-tabshell",
  "userlib",
 ]
