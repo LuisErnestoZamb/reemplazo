@@ -69,6 +69,7 @@
 //! stays in every future log.
 
 use crate::bootinfo::PhysAddr;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use gma950::{
     DPLL_VCO_ENABLE, DSPCNTR_ENABLE, LVDS_PIPE_B_SELECT, LVDS_PORT_EN, Mmio, MmioError, Mode,
     ModeSetResult, PIPEBSTAT_VBLANK_INTERRUPT_STATUS, PIPECONF_ENABLE, PP_CONTROL_BACKLIGHT_ON,
@@ -219,7 +220,8 @@ fn find_gma950(scan: &crate::pci::Scan) -> Option<(&crate::pci::Device, &'static
 }
 
 // Pipe B / plane B register offsets within BAR0 MMIO (Gen3/945, Intel PRM /
-// Linux i915_reg.h v2.6.39). The probe reads these; the ONLY write path is
+// Linux i915_reg.h v2.6.39). Apart from the backlight
+// ([`change_brightness`]), the ONLY write path is
 // [`modeset_to_boot_framebuffer`], which writes the gma950 crate's own
 // constants through the bounded [`Bar0Mmio`] adapter below.
 const REG_DSPBCNTR: u32 = 0x71180;
@@ -1638,4 +1640,63 @@ pub fn remap_framebuffer_uc(base: PhysAddr, size_bytes: u64) {
         size_bytes
     );
     remap_range_uc(base, size_bytes);
+}
+
+/// BAR0 of the GMA950 whose backlight answered at boot; 0 = no brightness
+/// control on this machine. Written once by [`init_backlight`].
+static BACKLIGHT_BAR0: AtomicU64 = AtomicU64::new(0);
+
+/// How many brightness changes still go to the disk log. A few prove the keys
+/// work on hardware; one per press would keep waking the disk.
+static BRIGHTNESS_LOG_LEFT: AtomicU32 = AtomicU32::new(8);
+
+/// Find out whether this machine's panel brightness can be controlled
+/// (issue #33). Read-only. Prints nothing when no GMA950 exists (QEMU).
+pub fn init_backlight(scan: &crate::pci::Scan) {
+    let Some((dev, _)) = find_gma950(scan) else {
+        return;
+    };
+    let bar0_raw = crate::pci::read32(dev.location, 0x10);
+    let bar1_raw = crate::pci::read32(dev.location, 0x14);
+    let Some(base) = pci::mem_bar_address(bar0_raw, bar1_raw) else {
+        return;
+    };
+    let Some(mut bar0) = Bar0Mmio::new(base) else {
+        return;
+    };
+    let line = match gma950::read_backlight(&mut bar0) {
+        Ok(light) => {
+            BACKLIGHT_BAR0.store(base, Ordering::Relaxed);
+            alloc::format!("backlight {}/{}", light.level, light.max)
+        }
+        Err(why) => alloc::format!("backlight off: {why:?}"),
+    };
+    serial_println!("gma: {line}");
+    crate::logdisk::log(0xC1, line.as_bytes());
+}
+
+/// Make the panel one step brighter or darker. A no-op without a backlight.
+pub fn change_brightness(brighter: bool) {
+    let Some(mut bar0) = Bar0Mmio::new(BACKLIGHT_BAR0.load(Ordering::Relaxed)) else {
+        return;
+    };
+    let result = gma950::read_backlight(&mut bar0).and_then(|light| {
+        let level = if brighter {
+            light.brighter()
+        } else {
+            light.darker()
+        };
+        gma950::set_backlight(&mut bar0, level)
+    });
+    let left = BRIGHTNESS_LOG_LEFT.load(Ordering::Relaxed);
+    if left == 0 {
+        return;
+    }
+    BRIGHTNESS_LOG_LEFT.store(left - 1, Ordering::Relaxed);
+    // Disk log only: a console line would scroll over a full-screen program.
+    let line = match result {
+        Ok(light) => alloc::format!("backlight {}/{}", light.level, light.max),
+        Err(why) => alloc::format!("backlight failed: {why:?}"),
+    };
+    crate::logdisk::log(0xC1, line.as_bytes());
 }

@@ -161,6 +161,7 @@ use alloc::format;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 use pci::Device;
+use usbwire::special::{MediaKey, SpecialKeys};
 use usbwire::{
     BootKeyboard, BootMouse, Translator, find_boot_keyboard, find_boot_mouse, parse_boot_mouse,
     parse_boot_report, parse_device,
@@ -652,6 +653,8 @@ struct UsbKbd {
     /// The frame value already counted in `int_stalled_frames`
     /// (`mmpolicy::STALLED_FRAME_NONE` before the first observation).
     int_stalled_frame: u16,
+    /// What this model's printed special keys mean (issue #33).
+    special: SpecialKeys,
     /// HID usage → set-1 diff engine (`usbwire`).
     translator: Translator,
     /// Translated bytes waiting for `keyboard.rs`.
@@ -738,6 +741,7 @@ fn new_pipe(
         int_deadline: 0,
         int_stalled_frames: 0,
         int_stalled_frame: mmpolicy::STALLED_FRAME_NONE,
+        special: SpecialKeys::none(),
         translator: Translator::new(),
         pending: [0; PENDING_LEN],
         pending_pos: 0,
@@ -1185,6 +1189,7 @@ fn classify(kbd: &mut UsbKbd, address: u8) -> Result<Classified, EnumErr> {
             kbd.endpoint = boot.endpoint;
             kbd.int_toggle = false; // DATA0 at endpoint enable (USB 2.0 §5.6.3)
             kbd.role = Role::Keyboard;
+            kbd.special = SpecialKeys::for_device(dd.vendor_id, dd.product_id);
             log_enumerated(
                 kbd,
                 boot.endpoint.address,
@@ -2086,7 +2091,11 @@ impl UsbKbd {
     /// the newest bytes are dropped on overflow — never a partial
     /// transition, `usbwire` commits atomically).
     fn enqueue(&mut self, raw: &[u8; 8]) -> Result<(), &'static str> {
-        let report = parse_boot_report(raw).map_err(|_| "malformed boot report")?;
+        let mut raw = *raw;
+        for key in self.special.rewrite(&mut raw).into_iter().flatten() {
+            media_key(key);
+        }
+        let report = parse_boot_report(&raw).map_err(|_| "malformed boot report")?;
         let mut buf = [0u8; Translator::MAX_BYTES];
         let n = self
             .translator
@@ -2528,6 +2537,20 @@ pub fn is_dead() -> bool {
     }
     // SAFETY: as `poll` — single consumer, read-only.
     unsafe { (*core::ptr::addr_of!(KBD)).as_ref().is_none_or(|k| k.dead) }
+}
+
+/// Carry out one special key. It works the same in the shell and under any
+/// ring-3 program, because it never reaches either of them. It does need
+/// something to be reading the keyboard, which is what polls the device.
+///
+/// Volume and mute are recognised but do nothing: there is no audio driver
+/// yet (issue #33, phase E).
+fn media_key(key: MediaKey) {
+    match key {
+        MediaKey::BrightnessDown => crate::display::change_brightness(false),
+        MediaKey::BrightnessUp => crate::display::change_brightness(true),
+        MediaKey::Mute | MediaKey::VolumeDown | MediaKey::VolumeUp => {}
+    }
 }
 
 /// Pop one translated set-1 scancode byte for `keyboard.rs`'s

@@ -589,7 +589,7 @@ pub(crate) mod tests {
     }
 
     /// The gma950 git dependency is pinned to the unlock+quiesce rev — the
-    /// FULL a90b9c4 hash (10cafa0 before it builds on the quiesce 3a2c695, the
+    /// FULL 8fa5fd9 hash (a90b9c4 plus the backlight; 10cafa0 before it builds on the quiesce 3a2c695, the
     /// divergence-report fb0dd45 and the quiescence-contract 00f558e:
     /// `modeset_transactional` QUIESCES the firmware-owned scanout —
     /// plane off → flush → bounded vblank wait → pipe off → bounded
@@ -610,8 +610,8 @@ pub(crate) mod tests {
     fn the_gma950_dependency_is_pinned_to_the_palette_bypass_rev() {
         let manifest = raw("kernel/Cargo.toml");
         assert!(
-            manifest.contains("rev = \"a90b9c4da6d95b7f9570920858ac33e8ae3e5cf5\""),
-            "gma950 must be pinned to the full a90b9c4 hash — palette bypass and panel fitter on top of the unlock+quiesce"
+            manifest.contains("rev = \"8fa5fd9d24efd6202fb84f29a5764a725cd03920\""),
+            "gma950 must be pinned to the full 8fa5fd9 hash — backlight, palette bypass and panel fitter on top of the unlock+quiesce"
         );
         assert!(
             !manifest.contains("rev = \"10cafa07dec789450d482ef3d9111ee5b8b22b4d\""),

@@ -214,7 +214,8 @@ rtc = { path = "../rtc" }
 # every modeset on this silicon. a90b9c4 (2026-12-23) keeps the plane off
 # the pipe palette nobody loads (dark greys showed as blue and green) and
 # puts PFIT_CONTROL in the transaction.
-gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "a90b9c4da6d95b7f9570920858ac33e8ae3e5cf5" }
+# 8fa5fd9 (2026-12-23) adds the panel brightness (issue #33).
+gma950 = { git = "https://github.com/LuisErnestoZamb/drivers.git", rev = "8fa5fd9d24efd6202fb84f29a5764a725cd03920" }
 # COM1 register I/O (polled TX/RX): default features are empty — no
 # nightly, no alloc; only `bitflags` beyond it.
 uart_16550 = "0.9"

@@ -69,6 +69,7 @@
 #![forbid(unsafe_code)]
 
 pub mod geyser;
+pub mod special;
 
 #[cfg(test)]
 extern crate std;
