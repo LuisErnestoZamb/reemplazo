@@ -68,6 +68,27 @@ mod tests {
             assert!(index_of(guided, check, "guided_install") < write, "{check}");
         }
 
+        let flat = |text: &str| text.split_whitespace().collect::<String>();
+        let shown = "before.first_chunk() != Some(start) { return Err(";
+        let guided = flat(guided);
+        assert!(
+            index_of(&guided, &flat(shown), "guided_install")
+                < index_of(&guided, "install_payload(", "guided_install")
+        );
+
+        // The installer's source and a disk that cannot be read are never erased.
+        let screen = code("kernel/src/install_console.rs");
+        for rule in [
+            "match (entry.marker, start) { (Marker::Target, _) => Permission::Marked, \
+             (Marker::Unmarked, Some(_)) => Permission::Unmarked, _ => Permission::Never,",
+            "(entry.marker == Marker::Unmarked && entry.disk.read_sectors(0, &mut start))",
+        ] {
+            index_of(flat(&screen), &flat(rule), "install_console.rs");
+        }
+        let shell = code("kernel/src/shell.rs");
+        index_of(&shell, "install::Permit::Marked", "shell.rs");
+        assert!(!shell.contains("Permit::Shown"));
+
         let mock = code("kernel/src/install/mock.rs");
         let run = block_after(&mock, "pub(crate) fn netinstall_run(", "mock.rs");
         let refuse = index_of(run, "stack.dev.kind() !=", "netinstall_run");

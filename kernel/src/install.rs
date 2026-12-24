@@ -85,12 +85,13 @@
 //!   (see there),
 //! - and the read-only inventory the shell builds from [`ata::inventory`],
 //!   which is where the wipe-marker rule is enforced:
-//!   **only a disk carrying `reemplazo-target-v1` is ever written**,
+//!   **these builtins only write a disk carrying `reemplazo-target-v1`**,
 //!   with the device line (id, model, size) printed before anything
 //!   happens and the literal confirmation `yes` required on top. An
 //!   unmarked disk is refused even then — that rule is what lets the
 //!   boot proofs stay automatic while a *manual* wipe always needs a
-//!   marked disk (AGENTS.md).
+//!   marked disk (AGENTS.md). The install screen (`install_console.rs`) is
+//!   the one exception: there a person can allow an unmarked disk (D-62).
 //!
 //! ## I2b: the real HTTPS source (opt-in, docs/installer.md §8.8)
 //!
@@ -158,7 +159,7 @@ pub(crate) use disk::GptDev;
 use disk::{check_room, check_size, fatal, fatal_msg, install_payload, prepare, prepare_target};
 use mock::{DOWNLOAD, DOWNLOAD_CAP, NET_SCRATCH};
 pub(crate) use mock::{netinstall_run, netprove};
-pub(crate) use offline::{guided_install, prove};
+pub(crate) use offline::{Permit, SHOWN_BYTES, guided_install, prove};
 use payload::{MAX_PAYLOAD_FILES, PayloadFile, parse_tar, preflight, qualify};
 pub(crate) use payloads::{Payloads, capture_modules, captured};
 

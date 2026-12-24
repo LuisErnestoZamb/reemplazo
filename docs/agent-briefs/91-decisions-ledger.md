@@ -640,3 +640,14 @@ x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
 - Limits: 32 files and directories of 32 KiB. They cost 1 MiB of memory.
 - Without that partition the files are temporary and the editor says so.
 - **Not decided:** where the session of #35 is kept. Until then only in memory.
+
+## D-62 — an unmarked disk can be allowed on the install screen (operator, 2026-12-24)
+
+- On the install screen of the user ISO, a disk without the wipe marker can be
+  erased after typing `MARCAR` and then `BORRAR`. The screen shows what is on it.
+- The permission is for that disk and that install, and only in memory: leaving
+  or a refusal leaves the disk as it was. Right before writing, its boot sector
+  and GPT header must still be the ones that were listed.
+- The shell's `install` / `netinstall` and the boot proofs still need the marker.
+
+**Still binding:** D-9. No agent installs over Debian without explicit confirmation.

@@ -1,6 +1,7 @@
 //! `smoke-desktop-install`: a disk installed from the user ISO starts the
 //! desktop by itself (issue #39). One install with the ISO's install screen
-//! (issue #41), next to a disk it must not touch, then three boots of the disk
+//! (issue #41) on a disk with the wipe marker and one on a disk without it
+//! (D-62), next to a disk it must not touch, then three boots of the last disk
 //! alone: with a network, with the cable out, and with no network card.
 //! Each boot adds to the editor's file and is then killed; the file must have
 //! it all at the end, also after a save cut in the middle (issue #40).
@@ -75,11 +76,13 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
     let iso_dir = root.join("target/iso-root");
     let other = iso_dir.join("disk.img");
     let target = iso_dir.join("target.img");
-    if let Err(e) = install(root, &iso_dir, &other, &target) {
-        eprintln!("smoke-desktop-install: FAIL — install screen: {e}");
-        return false;
+    for (label, marked) in [("marked", true), ("unmarked", false)] {
+        if let Err(e) = install(root, &iso_dir, &other, &target, marked) {
+            eprintln!("smoke-desktop-install: FAIL — install screen, {label} disk: {e}");
+            return false;
+        }
+        println!("smoke-desktop-install: install screen, {label} disk: passed");
     }
-    println!("smoke-desktop-install: install screen: passed");
     let mut notes = String::from("reemplazo user editor\n");
     for (i, case) in CASES.iter().enumerate() {
         notes.insert_str(0, case.types);
@@ -112,13 +115,13 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
     true
 }
 
-/// A Linux partition of 60 MiB on a disk nobody marked for erasing.
-fn other_disk() -> Vec<u8> {
+/// A Linux partition on a disk of 64 MiB nobody marked for erasing.
+fn unmarked_disk(sectors: u32) -> Vec<u8> {
     let mut disk = vec![0x5A; 64 << 20];
     disk[..512].fill(0);
     disk[450] = 0x83;
     disk[454..458].copy_from_slice(&2048u32.to_le_bytes());
-    disk[458..462].copy_from_slice(&122_880u32.to_le_bytes());
+    disk[458..462].copy_from_slice(&sectors.to_le_bytes());
     disk[510..512].copy_from_slice(&[0x55, 0xAA]);
     disk
 }
@@ -146,12 +149,25 @@ fn try_it(root: &Path, iso_dir: &Path, disks: &[&Path; 2]) -> Result<(), String>
 }
 
 /// Install through the screen, as a person does.
-fn install(root: &Path, iso_dir: &Path, other: &Path, target: &Path) -> Result<(), String> {
-    let untouched = other_disk();
+fn install(
+    root: &Path,
+    iso_dir: &Path,
+    other: &Path,
+    target: &Path,
+    marked: bool,
+) -> Result<(), String> {
+    let untouched = unmarked_disk(122_880);
     std::fs::write(other, &untouched).map_err(|e| format!("cannot write a disk: {e}"))?;
-    write_target_image(target).map_err(|e| format!("cannot write a disk: {e}"))?;
+    if marked {
+        write_target_image(target)
+    } else {
+        std::fs::write(target, unmarked_disk(81_920))
+    }
+    .map_err(|e| format!("cannot write a disk: {e}"))?;
     let before = std::fs::read(target).map_err(|e| e.to_string())?;
-    try_it(root, iso_dir, &[other, target])?;
+    if marked {
+        try_it(root, iso_dir, &[other, target])?;
+    }
     let iso = iso_dir.join("os.iso");
     let container = vm_container(root, "smoke-desktop-install");
     let invocation = qemu_invocation(root, &iso, &container, &[other, target], &[])
@@ -185,21 +201,35 @@ fn install(root: &Path, iso_dir: &Path, other: &Path, target: &Path) -> Result<(
             let screen = |hmp: &mut Hmp, wanted: &[&str]| {
                 expect_text(hmp, cells, iso_dir, monitor_dir, "install.bin", wanted)
             };
-            let steps: [(&str, &[&str]); 5] = [
-                ("", &["> ide0", "Linux 62 MB", "ide1", "Sin particiones"]),
-                ("\n", &["no esta autorizado"]),
+            let list: &[&str] = if marked {
+                &["> ide0", "Linux 62 MB", "ide1", "Sin particiones"]
+            } else {
+                &["> ide0", "Linux 62 MB", "ide1", "Linux 41 MB"]
+            };
+            const ERASE: &[&str] = &["Se borrara todo lo que hay en ide1", "Escribe BORRAR"];
+            // Everything but the last word on the disk to keep, then back.
+            let mut steps: Vec<(&str, &[&str])> = vec![
+                ("", list),
+                ("\n", &["ide0 no lleva la marca", "Escribe MARCAR"]),
+                ("BORRAR\n", &["La palabra no coincide", "Escribe MARCAR"]),
+                ("MARCAR\n", &["Se borrara todo lo que hay en ide0"]),
+                ("ESC", &["Flechas: elegir"]),
                 ("DOWN", &["> ide1"]),
-                (
-                    "\n",
-                    &["Se borrara todo lo que hay en ide1", "Escribe BORRAR"],
-                ),
-                ("no\n", &["La palabra no coincide"]),
             ];
+            if marked {
+                steps.push(("\n", ERASE));
+            } else {
+                steps.push(("\n", &["ide1 no lleva la marca", "Escribe MARCAR"]));
+                steps.push(("MARCAR\n", ERASE));
+            }
+            steps.push(("no\n", &["La palabra no coincide", "Escribe BORRAR"]));
             for (typed, wanted) in steps {
-                if typed == "DOWN" {
-                    hmp.key("down").map_err(|e| format!("sendkey down: {e}"))?;
-                } else {
-                    keys(&mut hmp, typed)?;
+                match typed {
+                    "DOWN" | "ESC" => {
+                        let key = typed.to_lowercase();
+                        hmp.key(&key).map_err(|e| format!("sendkey {key}: {e}"))?;
+                    }
+                    _ => keys(&mut hmp, typed)?,
                 }
                 screen(&mut hmp, wanted)?;
             }

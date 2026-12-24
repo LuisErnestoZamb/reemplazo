@@ -1,17 +1,18 @@
 //! The install screen of the user ISO (issue #41): choose a disk, see what is
 //! on it, type a word, install.
 //!
-//! It runs before the desktop, so nothing has a disk in use. The rule of who
-//! may erase a disk is the shell's: only one that carries the wipe marker
-//! (`Marker::Target`). Every other disk is listed and refused.
+//! It runs before the desktop, so nothing has a disk in use. A disk that
+//! carries the wipe marker needs one word. One without it may hold somebody's
+//! data, so it needs another word first (D-62). The installer's own source and
+//! a disk that cannot be read are listed and refused.
 
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write as _;
 
 use gptwire::Guid;
-use mmpolicy::installer::{Action, Input, Problem, Step, WORD, Wizard};
+use mmpolicy::installer::{Action, Input, MARK_WORD, Permission, Problem, Step, WORD, Wizard};
 
-use crate::install::{self, GptDev, Payloads};
+use crate::install::{self, GptDev, Payloads, Permit, SHOWN_BYTES};
 use crate::keyboard::Key;
 use crate::setup_console::{BAD, BRIGHT, GOOD, NORMAL, Row};
 use crate::shell::{Entry, Marker, inventory};
@@ -20,22 +21,32 @@ use crate::{ata, keyboard, vga};
 const LIST_ROW: usize = 5;
 /// Rows a disk takes: what it is, and what is on it.
 const DISK_ROWS: usize = 2;
+/// What fits of a disk's contents, with room to say that there is more.
+const CONTENTS_CHARS: usize = 64;
 
 pub(crate) fn run(payloads: &Payloads) -> ! {
     crate::fb::enable_mirror();
-    let entries = inventory();
+    // Listing the AHCI disks takes their ports over, and the log may be on one.
+    let entries: &'static [Entry] = inventory().leak();
+    crate::logdisk::replace_handle(entries.iter().map(|entry| &entry.disk));
+    let permits: Vec<Option<Start>> = entries.iter().map(start_of).collect();
     let contents: Vec<String> = entries.iter().map(|entry| contents(&entry.disk)).collect();
-    let allowed: Vec<bool> = entries
+    let disks: Vec<Permission> = entries
         .iter()
-        .map(|entry| entry.marker == Marker::Target)
+        .zip(&permits)
+        .map(|(entry, start)| match (entry.marker, start) {
+            (Marker::Target, _) => Permission::Marked,
+            (Marker::Unmarked, Some(_)) => Permission::Unmarked,
+            _ => Permission::Never,
+        })
         .collect();
-    let mut wizard = Wizard::new(&allowed);
+    let mut wizard = Wizard::new(&disks);
     let mut refusal = String::new();
     // The last line the log writes: from here on the screen is the form's.
     serial_println!("INSTALL_CONSOLE_OK");
     vga::set_owned(true);
     vga::clear_screen();
-    draw(&wizard, &entries, &contents, &refusal);
+    draw(&wizard, entries, &contents, &refusal);
     loop {
         vga::idle_flush();
         let Some(key) = keyboard::next_event() else {
@@ -60,7 +71,11 @@ pub(crate) fn run(payloads: &Payloads) -> ! {
                 vga::clear_screen();
                 vga::set_owned(false);
                 serial_println!("Instalando. No apagues el equipo.");
-                let result = install::guided_install(&entries[at].disk, payloads, None);
+                let permit = match &permits[at] {
+                    Some(start) => Permit::Shown(start),
+                    None => Permit::Marked,
+                };
+                let result = install::guided_install(&entries[at].disk, permit, payloads, None);
                 if let Err(e) = &result {
                     serial_println!("install: {e}");
                 } else {
@@ -77,8 +92,16 @@ pub(crate) fn run(payloads: &Payloads) -> ! {
                 }
             }
         }
-        draw(&wizard, &entries, &contents, &refusal);
+        draw(&wizard, entries, &contents, &refusal);
     }
+}
+
+type Start = [u8; SHOWN_BYTES];
+
+/// How an unmarked disk starts, to know it again before erasing it.
+fn start_of(entry: &Entry) -> Option<Start> {
+    let mut start = [0; SHOWN_BYTES];
+    (entry.marker == Marker::Unmarked && entry.disk.read_sectors(0, &mut start)).then_some(start)
 }
 
 fn draw(wizard: &Wizard, entries: &[Entry], contents: &[String], refusal: &str) {
@@ -112,18 +135,6 @@ fn draw(wizard: &Wizard, entries: &[Entry], contents: &[String], refusal: &str) 
     if entries.is_empty() {
         line(LIST_ROW, BAD, "No se encontro ningun disco compatible.");
     }
-    if !entries.is_empty() && entries.iter().all(|entry| entry.marker != Marker::Target) {
-        line(
-            rows.saturating_sub(4),
-            BAD,
-            "Aqui no se puede instalar: ningun disco lleva la marca de borrado.",
-        );
-        line(
-            rows.saturating_sub(3),
-            NORMAL,
-            "Sin ella no se borra ningun disco, para no perder datos por error.",
-        );
-    }
     // The chosen disk stays on the screen however many there are.
     let room = (rows.saturating_sub(LIST_ROW + 6) / DISK_ROWS).max(1);
     let first = (wizard.selected + 1).saturating_sub(room);
@@ -153,15 +164,26 @@ fn draw(wizard: &Wizard, entries: &[Entry], contents: &[String], refusal: &str) 
     }
     let y = rows.saturating_sub(5);
     let id = entries.get(wizard.selected).map_or("", |e| e.id.as_str());
-    if wizard.step == Step::Confirm {
+    if matches!(wizard.step, Step::Mark | Step::Confirm) {
         let mut row = Row::at(1, y, BAD);
-        let _ = write!(
-            row,
-            "Se borrara todo lo que hay en {id}. No se puede deshacer."
-        );
+        let _ = if wizard.step == Step::Mark {
+            write!(
+                row,
+                "{id} no lleva la marca de borrado: puede tener datos tuyos."
+            )
+        } else {
+            write!(
+                row,
+                "Se borrara todo lo que hay en {id}. No se puede deshacer."
+            )
+        };
         row.finish(cols);
         let mut row = Row::at(1, y + 1, BRIGHT);
-        let _ = write!(row, "Escribe {WORD} para instalar: ");
+        let _ = if wizard.step == Step::Mark {
+            write!(row, "Escribe {MARK_WORD} si se puede borrar: ")
+        } else {
+            write!(row, "Escribe {WORD} para instalar: ")
+        };
         for &byte in wizard.typed() {
             row.put(byte);
         }
@@ -173,7 +195,7 @@ fn draw(wizard: &Wizard, entries: &[Entry], contents: &[String], refusal: &str) 
             line(
                 y + 2,
                 BAD,
-                "Este disco no esta autorizado para borrarse. No se ha tocado.",
+                "En este disco no se puede instalar. No se ha tocado.",
             );
         }
         Some(Problem::WrongWord) => {
@@ -193,6 +215,7 @@ fn draw(wizard: &Wizard, entries: &[Entry], contents: &[String], refusal: &str) 
         rows.saturating_sub(1),
         NORMAL,
         match wizard.step {
+            Step::Mark => "Enter: continuar   Esc: volver",
             Step::Confirm => "Enter: instalar   Esc: volver",
             _ => "Flechas: elegir   Enter: continuar   Esc: reiniciar sin instalar",
         },
@@ -216,11 +239,17 @@ impl core::fmt::Display for Size {
 /// The partitions on `disk`, in words. Only reads.
 fn contents(disk: &ata::Disk) -> String {
     let mut out = String::new();
+    let mut hidden = 0;
     let mut add = |name: &str, sectors: u64| {
+        let part = alloc::format!("{name} {}", Size(sectors));
+        if hidden > 0 || out.len() + part.len() + 2 > CONTENTS_CHARS {
+            hidden += 1;
+            return;
+        }
         if !out.is_empty() {
             out.push_str(", ");
         }
-        let _ = write!(out, "{name} {}", Size(sectors));
+        out.push_str(&part);
     };
     let mut mbr = [0u8; 512];
     if !disk.read_sectors(0, &mut mbr) {
@@ -240,6 +269,9 @@ fn contents(disk: &ata::Disk) -> String {
     }
     if out.is_empty() {
         out.push_str("Sin particiones reconocidas.");
+    }
+    if hidden > 0 {
+        let _ = write!(out, " y {hidden} mas");
     }
     out
 }

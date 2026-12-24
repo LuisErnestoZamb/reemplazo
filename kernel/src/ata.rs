@@ -80,12 +80,11 @@ const MAGIC: &[u8] = b"reemplazo-disk-v1";
 /// confused. Must stay byte-identical to `TARGET_DISK_MAGIC` in
 /// `xtask/src/main.rs`.
 ///
-/// Safety rule this encodes: the installer only ever formats a disk
-/// that carries this marker (fail-closed — an unmarked second disk is
-/// ignored, never wiped). Real-hardware installs with an unmarked disk
-/// go through the guided `install <id>` shell builtin instead
-/// (docs/installer.md §7.1), which enforces this same marker before
-/// it writes anything.
+/// Safety rule this encodes: the boot proofs and the shell only ever format
+/// a disk that carries this marker (fail-closed — an unmarked second disk is
+/// ignored, never wiped). Only on the install screen can a person allow
+/// another disk, with two typed words (D-62). The shell's `install <id>`
+/// (docs/installer.md §7.1) checks this same marker before it writes.
 ///
 /// It doubles as the text the shell prints when it *refuses* an
 /// unmarked disk ([`TARGET_MARKER_TEXT`]) — one literal, so the

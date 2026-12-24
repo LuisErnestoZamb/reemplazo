@@ -537,7 +537,7 @@ pub(crate) enum Marker {
     /// read from, never written by these builtins.
     Source,
     /// The wipe marker (`reemplazo-target-v1`) — the only state an
-    /// install may write.
+    /// install may write without asking on the install screen (D-62).
     Target,
     /// Neither magic: a disk the installer knows nothing about.
     Unmarked,
@@ -643,8 +643,8 @@ fn print_entry(cmd: &str, entry: &Entry) {
 /// 3. the disk must carry the `reemplazo-target-v1` wipe marker: an
 ///    unmarked (or unreadable) disk is refused **even with** the
 ///    confirmation typed out. This is the fail-closed rule that makes
-///    a guided installer safe at all — the machine may only ever
-///    format a disk someone deliberately marked (AGENTS.md),
+///    these commands safe at all: they only ever format a disk
+///    someone deliberately marked (AGENTS.md),
 /// 4. the confirmation must be the literal `yes`.
 ///
 /// Every refusal above is a line and a fresh prompt (the shell's
@@ -726,7 +726,7 @@ fn guided_cmd(stack: &mut Stack, payloads: &Payloads, cmd: &str, rest: &str) {
             install::NETINSTALL_REAL_URL,
         )
     } else {
-        install::guided_install(&entry.disk, payloads, source)
+        install::guided_install(&entry.disk, install::Permit::Marked, payloads, source)
     };
     match result {
         Ok(()) => serial_println!(

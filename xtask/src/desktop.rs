@@ -444,8 +444,21 @@ impl Hmp {
                     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
                     stream.set_write_timeout(Some(MONITOR_COMMAND_TIMEOUT))?;
                     let mut this = Self { stream };
-                    this.read_prompt(deadline)?;
-                    return Ok(this);
+                    match this.read_prompt(deadline) {
+                        Ok(_) => return Ok(this),
+                        // Docker takes the connection before QEMU listens,
+                        // and then drops it.
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::UnexpectedEof
+                                    | std::io::ErrorKind::ConnectionReset
+                            ) && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 Err(e) if Instant::now() < deadline => {
                     let _ = e;

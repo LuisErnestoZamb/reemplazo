@@ -390,7 +390,15 @@ pub(super) fn expect_text(
             "pmemsave {cells_at:#x} {TEXT_BYTES} \"{monitor_dir}/{name}\""
         ))
         .map_err(|e| e.to_string())?;
-        let cells = std::fs::read(iso_dir.join(name)).map_err(|e| e.to_string())?;
+        let cells = match std::fs::read(iso_dir.join(name)) {
+            Ok(cells) => cells,
+            // Docker shows a new file on the host a little later.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            Err(e) => return Err(format!("cannot read {name}: {e}")),
+        };
         let text: String = cells.iter().step_by(2).map(|&b| char::from(b)).collect();
         if text.contains(TOKEN) {
             return Err("the token is readable on the screen".into());

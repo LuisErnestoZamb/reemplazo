@@ -100,6 +100,20 @@ pub(crate) fn prove(source: &ata::Disk, target: Option<&ata::Disk>, payloads: &P
     serial_println!("INST_OK"); // machine-checked by `cargo xtask smoke-install`
 }
 
+/// The bytes of a disk that say which disk it is: the boot sector and the GPT
+/// header, whose checksum covers the partitions.
+pub(crate) const SHOWN_BYTES: usize = 1024;
+
+/// Why a disk may be erased.
+#[derive(Clone, Copy)]
+pub(crate) enum Permit<'a> {
+    /// It carries the wipe marker.
+    Marked,
+    /// The person allowed it on the install screen (D-62). These are its first
+    /// bytes when the screen listed it.
+    Shown(&'a [u8; SHOWN_BYTES]),
+}
+
 /// The guided shell `install <device> yes` builtin (docs/installer.md
 /// §7.1): the *same* [`install_payload`] the boot proofs run — GPT →
 /// format p2 → copy → byte-exact re-read → GRUB last — reached through
@@ -117,10 +131,11 @@ pub(crate) fn prove(source: &ata::Disk, target: Option<&ata::Disk>, payloads: &P
 /// Every refusal here is an `Err` the shell prints and returns from —
 /// the builtin never halts the machine. Once [`install_payload`] starts
 /// writing, a disk failure stays `FATAL:` + halt exactly like the boot
-/// proof: a half-written target must never look like a success (the
-/// wipe marker already guaranteed the disk *may* be written).
+/// proof: a half-written target must never look like a success (`permit`
+/// already guaranteed the disk *may* be written).
 pub(crate) fn guided_install(
     target: &ata::Disk,
+    permit: Permit<'_>,
     payloads: &Payloads,
     source: Option<&ata::Disk>,
 ) -> Result<(), alloc::string::String> {
@@ -133,9 +148,19 @@ pub(crate) fn guided_install(
 
     let before = old_start(target)?;
     // Read again: the disk may have been changed for another since it was
-    // listed, and only a marked one may be erased.
-    if !before.first_chunk().is_some_and(ata::has_target_magic) {
-        return Err("the disk no longer has the wipe marker".into());
+    // listed. Nothing marks a disk that was allowed on the screen: a refusal
+    // below has to leave it as it was.
+    match permit {
+        Permit::Marked => {
+            if !before.first_chunk().is_some_and(ata::has_target_magic) {
+                return Err("the disk no longer has the wipe marker".into());
+            }
+        }
+        Permit::Shown(start) => {
+            if before.first_chunk() != Some(start) {
+                return Err("the disk is not the one that was listed".into());
+            }
+        }
     }
     let mut first = [0u8; PAYLOAD_CAP];
     let mut second = [0u8; PAYLOAD_CAP];
