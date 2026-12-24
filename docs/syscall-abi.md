@@ -130,7 +130,7 @@ lists the errno values the handler can actually return.
 | 21 | `tls_upgrade` | `handle: i64, host: *const u8, host_len: u64` | the same handle, now TLS-flagged | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 22 | `spawn` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | child pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 23 | `waitpid` | `pid: u32, opts: u64` | the child's exit code, or `0` with `WNOHANG` | `-1` `EINVAL`, `-16` `EBUSY` |
-| 24 | `kill` | `pid: u32` | `0` | `-13` `EPERM` |
+| 24 | `kill` | `pid: u32` | `0`; killing oneself (`0` or the own pid) is `exit(0)` and does not return | `-13` `EPERM` |
 | 25 | `ipc_send` | `handle: u64, buf: *const u8, len: u64` | bytes queued | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 26 | `ipc_recv` | `buf: *mut u8, len: u64` | bytes copied, `0` when the inbox is empty | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 27 | `ipc_close` | — | `0` | `-13` `EPERM` |
@@ -173,7 +173,7 @@ lists the errno values the handler can actually return.
 | 70 | `sock_send2` | `fd: i64, buf: *const u8, len: u64` | bytes sent | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 71 | `sock_recv2` | `fd: i64, buf: *mut u8, len: u64` | bytes copied, `0` on close | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 72 | `sock_close2` | `fd: i64` | `0` | `-1` `EINVAL` |
-| 73 | `sock_open` | `()` | fd (this process's one server-mode listener handle) | `-1` `EINVAL`, `-13` `EPERM` |
+| 73 | `sock_open` | `()` | fd (the system's one server-mode listener handle) | `-1` `EINVAL`, `-13` `EPERM` (also while any process holds it) |
 | 74 | `clip_set` | `buf: *const u8, len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT` |
 | 75 | `clip_get` | `buf: *mut u8, len: u64` | bytes copied (`0` when the selection is empty) | `-1` `EINVAL`, `-2` `EFAULT` |
 | 76 | `clip_clear` | `()` | `0` | — |
@@ -457,7 +457,7 @@ the table above records.
   that hands the stack to the service and never resumes the ring-0 chain. Until
   `sock_open` (73) landed, a ring-3 service had no way to name a server socket:
   the per-PID slot was empty and only `bind` could fill it, so `bind` could
-  never validate its own handle. `sock_open` allocates the process's one
+  never validate its own handle. `sock_open` allocates the system's one
   listener (the stack's server socket) and returns the opaque handle; `bind`
   then installs the port. **On the ordinary boot path socket syscalls are NOT
   registered**, and the ring-0 sshd's `sshd::listen` owns `listen_handle` on

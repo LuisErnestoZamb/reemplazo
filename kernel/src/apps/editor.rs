@@ -1057,7 +1057,7 @@ fn next_key() -> EdKey {
         // Keep polling with the CPU's spin hint; the dead-keyboard guard
         // above guarantees that a machine without input cannot spin here
         // forever.
-        core::hint::spin_loop();
+        crate::power::idle();
     }
 }
 

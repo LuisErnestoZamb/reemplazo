@@ -98,7 +98,8 @@ static mut EARLY_LEN: usize = 0;
 
 /// Bring-up diagnostics exposed over SSH (`logstatus`): how many disks
 /// were tried and why the last one was rejected. 0 = ok, 1 = LBA out of
-/// range, 2 = sector read failed, 3 = magic mismatch.
+/// range, 2 = sector read failed, 3 = magic mismatch, 4 = the region is
+/// inside a partition (or the partition table cannot be read).
 static mut PROBES: u32 = 0;
 static mut LAST_FAIL: u8 = 0xFF;
 static mut AHCI_SEEN: u32 = 0;
@@ -184,6 +185,11 @@ fn init_sectors(sectors: u32, transport: &'static str) -> bool {
         unsafe { LAST_FAIL = 3 };
         return false;
     }
+    if !region_is_unpartitioned(sectors, base) {
+        unsafe { LAST_FAIL = 4 };
+        serial_println!("log: a partition covers the log region — logging off");
+        return false;
+    }
     unsafe {
         ENABLED = true;
         SEQ = 0;
@@ -205,6 +211,65 @@ fn init_sectors(sectors: u32, transport: &'static str) -> bool {
     }
     unsafe { LAST_FAIL = 0 };
     true
+}
+
+/// Read-only view of the bound disk for the GPT parser.
+struct LogDev(u32);
+
+impl gptwire::Device for LogDev {
+    fn size_bytes(&self) -> u64 {
+        u64::from(self.0) * 512
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), gptwire::Error> {
+        if !offset.is_multiple_of(512) || !buf.len().is_multiple_of(512) {
+            return Err(gptwire::Error::OutOfRange);
+        }
+        for (i, chunk) in buf.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+            let lba = u32::try_from(offset / 512 + i as u64)
+                .ok()
+                .filter(|lba| *lba < self.0)
+                .ok_or(gptwire::Error::OutOfRange)?;
+            if !read_at(lba, chunk) {
+                return Err(gptwire::Error::Read);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether no partition reaches into the log region. The magic alone cannot
+/// tell: it survives a partition that later grew over it, and logging would
+/// then overwrite that partition's files.
+fn region_is_unpartitioned(sectors: u32, base: u32) -> bool {
+    let end = base + LOG_SECTORS - 1;
+    let mut mbr = [0u8; 512];
+    if !read_at(0, &mut mbr) {
+        return false;
+    }
+    if mbr[510..] != [0x55, 0xAA] {
+        return true; // no partition table at all
+    }
+    let mut entries = mbr[446..510].as_chunks::<16>().0.iter();
+    if entries.clone().any(|entry| entry[4] == 0xEE) {
+        return gptwire::read(&LogDev(sectors)).is_ok_and(|gpt| {
+            gpt.partitions()
+                .iter()
+                .all(|p| p.last_lba < u64::from(base) || p.first_lba > u64::from(end))
+        });
+    }
+    entries.all(|entry| {
+        let word = |at: usize| {
+            u64::from(u32::from_le_bytes([
+                entry[at],
+                entry[at + 1],
+                entry[at + 2],
+                entry[at + 3],
+            ]))
+        };
+        let (first, count) = (word(8), word(12));
+        entry[4] == 0 || first + count <= u64::from(base) || first > u64::from(end)
+    })
 }
 
 pub fn enabled() -> bool {

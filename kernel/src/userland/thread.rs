@@ -145,6 +145,7 @@ fn stack_layout() -> Result<Layout, i64> {
     Layout::from_size_align(THREAD_KERNEL_STACK_SIZE, 16).map_err(|_| EAGAIN)
 }
 
+#[inline(never)] // measured by xtask's stack gate
 fn retire_stack(stack: u64) {
     if stack == 0 {
         return;
@@ -185,6 +186,8 @@ pub(crate) fn reset() {
 
 /// Detach every stack owned by a dying process before the PCB tombstone.
 /// Actual deallocation remains deferred to a non-IRQ thread syscall.
+// A frame of its own: xtask's stack gate measures the chains through it.
+#[inline(never)]
 pub(crate) fn release_pid(pid: u32) {
     for tcb in table_mut().0.iter_mut() {
         if tcb.pid != pid || tcb.state == ThreadState::Empty {
@@ -209,6 +212,7 @@ fn active_index(table: &ThreadTable, process: &Process) -> Option<usize> {
         .flatten()
 }
 
+#[inline(never)] // measured by xtask's stack gate
 fn free_index(table: &ThreadTable) -> Option<usize> {
     table
         .0
@@ -216,6 +220,7 @@ fn free_index(table: &ThreadTable) -> Option<usize> {
         .position(|tcb| tcb.state == ThreadState::Empty)
 }
 
+#[inline(never)] // measured by xtask's stack gate
 fn ensure_main(process: &mut Process, frame: *mut Frame) -> Option<usize> {
     if let Some(index) = active_index(table_mut(), process) {
         return Some(index);
@@ -260,6 +265,14 @@ pub(crate) fn has_ready(process: &Process) -> bool {
             .0
             .iter()
             .any(|tcb| tcb.pid == process.pid && tcb.state == ThreadState::Ready)
+}
+
+/// Whether some thread will become ready by itself, when its futex times out.
+pub(crate) fn has_timed_wait() -> bool {
+    table_mut()
+        .0
+        .iter()
+        .any(|tcb| tcb.state == ThreadState::FutexParked && tcb.deadline_ns >= 0)
 }
 
 fn has_ready_sibling(table: &ThreadTable, process: &Process) -> bool {
@@ -335,6 +348,7 @@ pub(crate) fn incoming_fs(process: &Process) -> u64 {
 /// Switch between two saved CPL3 frames in one CR3. The caller holds the
 /// scheduler's IF=0 guard; the interrupt epilogue performs the actual RSP
 /// change only after this Rust call has returned.
+#[inline(never)] // measured by xtask's stack gate
 fn switch_to_ready(
     process: &mut Process,
     frame: *mut Frame,
@@ -839,6 +853,8 @@ pub(crate) fn exit_current(frame: *mut Frame, code: i64) -> ExitOutcome {
 
 /// Inline dispatch: join/wait/exit can return a different saved user frame,
 /// which the ordinary Option<i64> fallthrough chain cannot represent.
+// A frame of its own: xtask's stack gate measures the chains through it.
+#[inline(never)]
 pub fn dispatch_thread(nr: u64, args: [u64; 6], frame: *mut Frame) -> (i64, *mut Frame) {
     match nr {
         NR_THREAD_CREATE => (sys_create(args[0], args[1], args[2], args[3]), frame),

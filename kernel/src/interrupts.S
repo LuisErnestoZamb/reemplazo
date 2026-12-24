@@ -91,6 +91,9 @@ isr_unexpected:
 
 /* --- Common prologue/epilogue ---------------------------------------- */
 isr_common:
+    cld                     /* SysV: DF=0. Gates keep the interrupted DF, and a
+                             * ring-3 `std` would run our `rep movs` backwards.
+                             * iretq restores the interrupted RFLAGS. */
     pushq %rax              /* order here must match `Frame` in idt.rs */
     pushq %rcx
     pushq %rdx

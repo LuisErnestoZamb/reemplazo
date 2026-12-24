@@ -258,14 +258,19 @@ pub(crate) struct AhciDisk {
     /// Model name, IDENTIFY words 27..46 decoded (untrusted bytes;
     /// sanitized on output like `ata::Drive::model_name`).
     model: [u8; 40],
-    dma: Dma,
+    /// Freed by `Drop` only once the HBA has let go of it.
+    dma: core::mem::ManuallyDrop<Dma>,
 }
 
 impl Drop for AhciDisk {
     fn drop(&mut self) {
         // The HBA may still reference the DMA frames: stop the port's
-        // engines first (bounded), then `Dma`'s drop returns the frames.
-        let _ = self.stop_engines();
+        // engines first (bounded), then return the frames. A port that will
+        // not stop keeps them: a late DMA write must not land in reused RAM.
+        if self.stop_engines() {
+            // SAFETY: `dma` is dropped here once and never used again.
+            unsafe { core::mem::ManuallyDrop::drop(&mut self.dma) };
+        }
     }
 }
 
@@ -469,6 +474,11 @@ impl AhciDisk {
         // sees PxCI (the same ordering `e1000::transmit` uses for TDT).
         fence(Ordering::SeqCst);
 
+        // A stopped port ignores PxCI, which then reads as "completed": a disk
+        // whose port another handle re-attached and dropped would lose writes.
+        if port_read(self.mmio, self.port, reg::PORT_CMD).is_none_or(|cmd| cmd & reg::CMD_ST == 0) {
+            return false;
+        }
         // Clear stale port status, then issue slot 0.
         if !port_write(self.mmio, self.port, reg::PORT_IS, 0xFFFF_FFFF) {
             return false;
@@ -910,7 +920,16 @@ pub(crate) fn list(scan: &Scan) -> alloc::vec::Vec<AhciDisk> {
 /// Bring one port up and `IDENTIFY` its disk. `None` for a port that is
 /// not a ready ATA (non-ATAPI) disk — the caller silently moves on.
 fn attach(mmio: u64, port: u8, dma: Dma) -> Option<AhciDisk> {
-    if !bring_up(mmio, port, &dma) {
+    // Owned by the disk from the start, so that every early return below stops
+    // the engines before the frames go back to the allocator.
+    let mut disk = AhciDisk {
+        mmio,
+        port,
+        sectors: 0,
+        model: [0u8; 40],
+        dma: core::mem::ManuallyDrop::new(dma),
+    };
+    if !bring_up(mmio, port, &disk.dma) {
         return None;
     }
     let sig = port_read(mmio, port, reg::PORT_SIG)?;
@@ -919,13 +938,6 @@ fn attach(mmio: u64, port: u8, dma: Dma) -> Option<AhciDisk> {
         // not a disk this driver serves.
         return None;
     }
-    let mut disk = AhciDisk {
-        mmio,
-        port,
-        sectors: 0,
-        model: [0u8; 40],
-        dma,
-    };
     if !disk.identify() {
         return None;
     }

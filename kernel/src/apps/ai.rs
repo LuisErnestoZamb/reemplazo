@@ -523,7 +523,7 @@ fn session_wait() {
         {
             return;
         }
-        core::hint::spin_loop();
+        crate::power::idle();
     }
 }
 

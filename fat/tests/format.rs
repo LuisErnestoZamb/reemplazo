@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use fat::{BlockDevice, Error, Fat16, FormatOpts, format_fat16, geometry};
+use fat::{BlockDevice, Error, Fat16, FormatOpts, format_fat16, geometry, geometry_with};
 
 /// Strict in-memory device (same contract as the kernel's ATA
 /// adapter): aligned whole sectors, range-checked both directions.
@@ -119,6 +119,15 @@ fn geometry_large_device_uses_max_clusters() {
     let geo = geometry(4_000_000).expect("FAT16 at 64 spc");
     assert_eq!(geo.sectors_per_cluster, 64);
     assert!(geo.clusters <= 65_524);
+}
+
+/// The installer caps p2 at 4,000,000 sectors with 8 KiB minimum clusters and
+/// checks this before it writes the partition table.
+#[test]
+fn geometry_accepts_the_installers_largest_partition() {
+    assert!(geometry_with(4_000_000, 16).is_ok());
+    // A 120 GB disk used whole: what the cap exists for.
+    assert_eq!(geometry_with(234_440_000, 16), Err(Error::NotFat16));
 }
 
 #[test]

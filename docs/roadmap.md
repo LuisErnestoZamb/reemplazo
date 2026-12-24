@@ -25,7 +25,9 @@ disagrees with it is stale.
    network protocols, editor, git, ssh, and syscall service semantics are assets, not part
    of the boot/architecture rewrite.
 5. **Defer SMP.** Single-bootstrap-CPU operation on each supported machine is the
-   portability goal. Starting secondary CPUs is a separate correctness project.
+   portability goal. Running kernel code on secondary CPUs is a separate correctness
+   project; on the MacBook2,1 the second core is only started to put it to sleep
+   (`kernel/src/second_core.rs`).
 
 Linux application/binary compatibility is not part of this roadmap. It would require a
 separate ABI plan and must not be mixed into the architecture ports.

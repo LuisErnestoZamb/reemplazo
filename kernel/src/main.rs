@@ -58,6 +58,7 @@ mod power;
 mod pstate;
 mod rtc;
 mod screenshot;
+mod second_core;
 mod services;
 mod shell;
 mod sky2;
@@ -260,7 +261,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // armed -- the probe's #GP on a CPU without IA32_PERF_CTL is resumed by the
     // guarded-window fixup -- then let the park path clamp the multiplier.
     // Fail-soft: a missing MSR or firmware-disabled EIST only logs.
-    crate::pstate::init();
+    crate::pstate::init(memory::free_low_page(&boot));
     // Thermal telemetry (the fan evidence): the DTS MSR and the Apple SMC's
     // fan tachometer. Same fail-soft contract -- the bar renders `--` when a
     // source did not answer.
@@ -486,6 +487,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // S5 (docs/git-ssh-deps.md §B.4 row S5): the two key-file reads ran
     // above, before the IDE drive entered the block enum.
 
+    if let Some(secret_len) = sshd_len {
+        // SAFETY: `SSHD_MODULE` is written once by `capture_sshd_module` before
+        // the allocator exists; single core, read-only here, `secret_len` is its
+        // initialized length.
+        let raw = unsafe {
+            core::slice::from_raw_parts(core::ptr::addr_of!(SSHD_MODULE) as *const u8, secret_len)
+        };
+        entropy::mix_secret(raw);
+    }
     // QEMU's e1000 first (byte-identical history: on a machine with
     // an e1000 the sky2 probe never even runs), then the MacBook's
     // sky2 — `sky2::init` prints nothing when the device is absent.

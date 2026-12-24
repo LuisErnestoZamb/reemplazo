@@ -32,8 +32,8 @@ fn put(out: &mut [u8], text: &[u8]) -> usize {
 /// Callers: the ring-0 channel phase and its pump, and ABI 80 for the ring-3
 /// sshd (`ring3.rs`). `ping`, `resolve`, `showcase` and `reboot` wait on the
 /// PIT clock, so the caller must run this with IRQ0 enabled. The ring-0 pump
-/// (`tabshell` combined mode) does not: there those commands never return when
-/// they have to wait. That goes away with the ring-0 sshd (issue #13).
+/// (`tabshell` combined mode) does not, so it refuses the first three; `reboot`
+/// is safe there because `power::wait_ms` does not need the clock.
 pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> (usize, u32) {
     const UNKNOWN: &[u8] =
         b"sshd: unknown command (echo|sh|logstatus|showcase|screenshot|reboot)\n";
@@ -73,6 +73,13 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
             pstatus
         );
         return (put(out, text.as_bytes()), 0);
+    }
+    // These wait on the PIT clock, which stands still inside the IRQ0 pump.
+    const STOPS_CLOCK: &[u8] =
+        b"not available while the tab shell runs: it would stop the clock it waits on\n";
+    let in_pump = crate::services::timer_pump_armed();
+    if rest == b"showcase" && in_pump {
+        return (put(out, STOPS_CLOCK), 2);
     }
     if rest == b"showcase" {
         // Remote visual demo: run the two full-screen apps on the
@@ -139,6 +146,9 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
                 SSH_EXECUTABLE.join(" ")
             );
             return (put(out, msg.as_bytes()), 2);
+        }
+        if in_pump && ["ping", "resolve"].contains(&cmd) {
+            return (put(out, STOPS_CLOCK), 2);
         }
         crate::console::begin();
         crate::shell::execute(stack, crate::install::captured(), line);

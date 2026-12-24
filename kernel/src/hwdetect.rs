@@ -105,5 +105,6 @@ pub(crate) fn run(scan: &Scan) {
     record(0xD3, "hardware inventory complete");
     let summary = format!("devices={devices} missing={missing}");
     record(0xD4, &summary);
+    crate::pstate::log_state();
     serial_println!("hwdetect: {}", summary);
 }

@@ -26,9 +26,9 @@
 //! # The conservative clamp
 //!
 //! The platform's full P-state table is unknown (no `_PSS`), so nothing is
-//! invented: the VID the firmware programmed (bits 7:0) is kept, so the
-//! voltage never drops below what the current state needs, and only the FID
-//! (bits 15:8) is lowered to [`LOW_FID`] = 6, Merom's lowest bus ratio
+//! invented: the VID (bits 7:0) is the one the CPU itself reports for its
+//! lowest state ([`mmpolicy::perf_status_low_vid`]) or, without that report,
+//! one near the firmware's, and the FID (bits 15:8) is lowered to [`LOW_FID`] = 6, Merom's lowest bus ratio
 //! (1.0 GHz at the 166 MHz FSB, Debian-verified). The firmware's exact value
 //! is read FIRST and restored verbatim on a forced raise/panic
 //! ([`mmpolicy::perf_ctl_low`] is the host-tested bit policy).
@@ -75,6 +75,14 @@
 //! is refused, the boot restore cannot be verified, or the reapply fails,
 //! the governor is latched off — exactly as before this pass.
 
+//!
+//! # The cause (2026-12-23)
+//!
+//! Not the voltage: the other core still requested full speed, and the higher
+//! request of the two wins. [`crate::second_core`] puts it to sleep first, and
+//! the sweep then tries only the voltage the CPU itself reports for its lowest
+//! ratio; the list described above is for a CPU that reports none.
+//!
 //! # Fail-soft MSR access
 //!
 //! `rdmsr`/`wrmsr` raise #GP for a register the CPU does not implement.
@@ -115,6 +123,10 @@ const EIST_ENABLE: u64 = 1 << 16;
 /// the diagnostic dump names it explicitly so a set bit is never misread as
 /// an EIST gate.
 const MISC_TM1_ENABLE: u64 = 1 << 3;
+
+/// The voltages tried at the low ratio when the CPU reports none itself: the
+/// one the firmware booted with in the 2026-12-17 capture, and its neighbours.
+const SWEEP_VIDS: [u8; mmpolicy::PSTATE_VID_SWEEP_CAP] = [0x25, 0x23, 0x27, 0x22, 0x28];
 
 /// Merom's lowest bus ratio: 6 -> 1.0 GHz at the 166 MHz FSB. The lowest
 /// multiplier is a CPU-model property (SDM Vol.3B, 14.1), not a platform one.
@@ -380,7 +392,9 @@ pub(crate) fn on_probe_fault(frame: *mut crate::idt::Frame) -> bool {
 /// Probe SpeedStep once at boot (after the IDT is armed: the probe's #GP
 /// needs the fixup), then set the low P-state PERSISTENTLY. Fail-soft: a
 /// missing MSR or firmware-disabled EIST leaves the multiplier untouched.
-pub(crate) fn init() {
+///
+/// `low_page` is where the second core's code goes ([`crate::second_core`]).
+pub(crate) fn init(low_page: Option<u64>) {
     let cpu = crate::cpu::id();
     if !cpu.intel {
         // Not a GenuineIntel vendor: EIST's MSRs are not ours to assume. Say
@@ -452,7 +466,8 @@ pub(crate) fn init() {
     if !mmpolicy::fid_is_sane(fid) {
         // A zeroed/emulated register (QEMU) reads as ratio 0. Requesting that
         // would be a fabricated P-state, so EIST stays off and the line says
-        // what the register actually held.
+        // what the register actually held. The second core still goes to sleep.
+        let _ = crate::second_core::park(low_page, 0);
         serial_println!(
             "pstate: EIST off (IA32_PERF_CTL={perf_ctl:#x} reads ratio {fid}, not a Merom ratio)"
         );
@@ -514,6 +529,17 @@ pub(crate) fn init() {
     let max_mhz = mmpolicy::eist_mhz(max_fid);
     EIST_ON.store(true, Ordering::Relaxed);
     BOOT_PERF_CTL.store(perf_ctl, Ordering::Relaxed);
+    // The voltage the CPU itself pairs with its lowest ratio, when it says so.
+    let factory_vid = read_msr(IA32_PERF_STATUS)
+        .and_then(|status| mmpolicy::perf_status_low_vid(status, perf_ctl, LOW_FID));
+    // Before the first transition: while the other core still requests full
+    // speed, none of the attempts below can take effect. Without a factory
+    // voltage it requests the lowest one they try, or its own would win.
+    let other_vid = factory_vid.unwrap_or(SWEEP_VIDS.iter().copied().fold(u8::MAX, u8::min));
+    let other = mmpolicy::perf_ctl_pair(perf_ctl, LOW_FID, other_vid);
+    if crate::second_core::park(low_page, other as u16) {
+        crate::second_core::enable_deep_idle();
+    }
     if fid <= LOW_FID {
         serial_println!(
             "pstate: EIST on, cur={}MHz max={max_mhz}MHz (family {} model {}), already at the low ratio",
@@ -523,10 +549,7 @@ pub(crate) fn init() {
         );
         return;
     }
-    // TODO(#26): _PSS-derived (FID, VID) pairs. Until then the low state
-    // keeps the boot VID — a frequency-only clamp — and the sweep below is
-    // the direct test of whether an invented pair was exactly what the
-    // real-hardware readback timeout was about.
+    // Placeholder until the sweep below has a pair the CPU accepted.
     let low = mmpolicy::perf_ctl_low(perf_ctl, LOW_FID);
     LOW_PERF_CTL.store(low, Ordering::Relaxed);
 
@@ -576,18 +599,20 @@ pub(crate) fn init() {
     }
 
     // --- The diagnostic VID sweep (issue #26) -------------------------------
-    // fid 6 at the boot VID 0x25 is the known-failing baseline; ±2 VID steps
-    // ask whether ANY voltage pair makes the ratio acceptable. Every
+    // The factory pair alone when the CPU reports one, else `SWEEP_VIDS`. Every
     // candidate is one bounded transition over the seam (tick budget + poll
     // cap unchanged per attempt — the sweep adds attempts, it does not
     // lengthen them), and every failed attempt restores the boot P-state on
     // its own failure path before the next candidate runs.
-    const SWEEP_VIDS: [u8; mmpolicy::PSTATE_VID_SWEEP_CAP] = [0x25, 0x23, 0x27, 0x22, 0x28];
+    // The factory pair needs no search: a refusal of it is not a voltage
+    // problem, and higher voltages at the same ratio would only add heat.
+    let factory = factory_vid.map(|vid| [vid]);
+    let vids: &[u8] = factory.as_ref().map_or(&SWEEP_VIDS, |vid| vid);
     let report = mmpolicy::pstate_vid_sweep(
         &mut KernelMsr,
         perf_ctl,
         LOW_FID,
-        &SWEEP_VIDS,
+        vids,
         mmpolicy::PstateTransitionIo {
             ctl_msr: IA32_PERF_CTL,
             status_msr: IA32_PERF_STATUS,
@@ -753,6 +778,22 @@ pub(crate) fn status() -> Status {
             None
         },
     }
+}
+
+/// Put clock, temperature and fan on the disk log: on the MacBook there is no
+/// other way to read them after the fact.
+pub(crate) fn log_state() {
+    let state = status();
+    let thermal = crate::thermal::sample();
+    let text = alloc::format!(
+        "cpu {}MHz governed={} core2_asleep={} temp={}C fan={}rpm",
+        state.cur_mhz.unwrap_or(0),
+        state.governed,
+        crate::second_core::asleep(),
+        thermal.temp_c.unwrap_or(0),
+        thermal.fan_rpm.unwrap_or(0),
+    );
+    crate::logdisk::log(0xC0, text.as_bytes());
 }
 
 /// Raise to the firmware's max P-state (idempotent). Used by the governor on

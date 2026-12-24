@@ -465,7 +465,7 @@ fn next_key() -> Key {
         {
             return key;
         }
-        core::hint::spin_loop();
+        crate::power::idle();
     }
 }
 

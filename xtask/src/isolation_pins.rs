@@ -1,0 +1,137 @@
+//! Source pins for kernel fixes no QEMU lane drives: a hostile ring-3 program,
+//! a disk larger than FAT16, a log region inside a partition.
+
+#[cfg(test)]
+mod tests {
+    use crate::f15_pins::tests::{block_after, code, index_of};
+
+    #[test]
+    fn interrupt_entry_clears_the_direction_flag_first() {
+        let path = crate::repo_root().join("kernel/src/interrupts.S");
+        let asm = std::fs::read_to_string(path).expect("interrupts.S");
+        let entry = asm.split("\nisr_common:").nth(1).expect("isr_common");
+        assert!(entry.trim_start().starts_with("cld"));
+    }
+
+    #[test]
+    fn ring3_exceptions_kill_the_task_except_machine_ones() {
+        let idt = code("kernel/src/idt.rs");
+        index_of(
+            &idt,
+            "vector @ 0..=31 if cs & 3 == 3 && !matches!(vector, 2 | 8 | 18)",
+            "idt.rs",
+        );
+    }
+
+    #[test]
+    fn a_dead_process_is_never_resumed() {
+        let hook = code("kernel/src/userland/mod.rs");
+        let hook = block_after(&hook, "fn syscall_hook(", "mod.rs");
+        let kill = index_of(hook, "f.rax == spawn::NR_KILL", "syscall_hook");
+        assert!(kill < index_of(hook, "dispatch_resume(f)", "syscall_hook"));
+
+        let sched = code("kernel/src/userland/sched.rs");
+        let schedule = block_after(&sched, "pub fn schedule(", "sched.rs");
+        index_of(schedule, "wait_for_timed_peer()", "schedule");
+        let fault = block_after(&sched, "pub fn on_user_fault(", "sched.rs");
+        index_of(fault, "wait_for_timed_peer()", "on_user_fault");
+        let none = block_after(schedule, "let Some(next_idx) = next_idx else {", "schedule");
+        let refuse = index_of(none, "if dead {", "schedule");
+        assert!(refuse < index_of(none, "p.state = State::Running", "schedule"));
+    }
+
+    #[test]
+    fn the_server_socket_has_one_owner_system_wide() {
+        let socket = code("kernel/src/userland/socket.rs");
+        let open = block_after(&socket, "pub fn sys_open(", "socket.rs");
+        index_of(open, ".any(|entry| entry.used", "sys_open");
+    }
+
+    #[test]
+    fn the_installer_decides_before_it_writes() {
+        let disk = code("kernel/src/install/disk.rs");
+        let check = block_after(&disk, "pub(super) fn check_size(", "disk.rs");
+        index_of(check, "fat::geometry_with(p2,", "check_size");
+        let last = block_after(&disk, "fn p2_last_lba(", "disk.rs");
+        index_of(
+            last,
+            ".min(P2_FIRST_LBA + P2_MAX_SECTORS - 1)",
+            "p2_last_lba",
+        );
+
+        let mock = code("kernel/src/install/mock.rs");
+        let run = block_after(&mock, "pub(crate) fn netinstall_run(", "mock.rs");
+        let refuse = index_of(run, "stack.dev.kind() !=", "netinstall_run");
+        assert!(refuse < index_of(run, "download(stack", "netinstall_run"));
+    }
+
+    #[test]
+    fn commands_that_wait_for_the_clock_are_refused_in_the_irq_pump() {
+        let exec = code("kernel/src/sshd/exec.rs");
+        index_of(&exec, "&& in_pump {", "exec.rs");
+        let refuse = index_of(&exec, "in_pump && [", "exec.rs");
+        assert!(refuse < index_of(&exec, "crate::shell::execute(", "exec.rs"));
+        let power = code("kernel/src/power.rs");
+        let wait = block_after(&power, "pub fn wait_ms(", "power.rs");
+        index_of(wait, "if !interrupts_enabled()", "wait_ms");
+    }
+
+    #[test]
+    fn a_process_slot_starts_clean() {
+        let mm = code("kernel/src/userland/mm.rs");
+        assert!(!mm.contains("table_count: self.table_count"));
+        let spawn = code("kernel/src/userland/spawn.rs");
+        let free = block_after(&spawn, "fn free_slot(", "spawn.rs");
+        index_of(free, "reap(child)", "free_slot");
+    }
+
+    #[test]
+    fn a_running_ahci_port_keeps_its_frames() {
+        let ahci = code("kernel/src/ahci.rs");
+        let drop = block_after(&ahci, "impl Drop for AhciDisk", "ahci.rs");
+        index_of(drop, "if self.stop_engines()", "drop");
+        let attach = block_after(&ahci, "fn attach(", "ahci.rs");
+        let owned = index_of(attach, "AhciDisk {", "attach");
+        assert!(owned < index_of(attach, "bring_up(", "attach"));
+        let program = block_after(&ahci, "fn program(", "ahci.rs");
+        let check = index_of(program, "cmd & reg::CMD_ST == 0", "program");
+        assert!(check < index_of(program, "reg::PORT_CI, 1", "program"));
+    }
+
+    #[test]
+    fn logging_needs_an_unpartitioned_region() {
+        let log = code("kernel/src/logdisk.rs");
+        let init = block_after(&log, "fn init_sectors(", "logdisk.rs");
+        let check = index_of(init, "!region_is_unpartitioned(", "init_sectors");
+        assert!(check < index_of(init, "ENABLED = true", "init_sectors"));
+    }
+
+    /// The clock both cores share only drops when both request it, so the
+    /// second core has to be asleep before the first transition is tried.
+    #[test]
+    fn the_second_core_sleeps_before_the_clock_is_lowered() {
+        let pstate = code("kernel/src/pstate.rs");
+        let init = block_after(&pstate, "pub(crate) fn init(", "pstate.rs");
+        let merom = index_of(init, "!mmpolicy::eist_supported(", "init");
+        let park = index_of(init, "second_core::park(low_page, other as u16)", "init");
+        let first = index_of(init, "let control = mmpolicy::pstate_transition(", "init");
+        assert!(merom < park && park < first);
+        index_of(init, "second_core::enable_deep_idle()", "init");
+        let shell = code("kernel/src/shell.rs");
+        let idle = block_after(&shell, "fn idle(", "shell.rs");
+        index_of(idle, "crate::power::idle()", "shell idle");
+    }
+
+    #[test]
+    fn entropy_is_mixed_and_renewed() {
+        let entropy = code("kernel/src/entropy.rs");
+        let ensure = block_after(&entropy, "fn ensure_seeded(", "entropy.rs");
+        index_of(ensure, ">= RESEED_TICKS", "ensure_seeded");
+        index_of(code("kernel/src/pit.rs"), "entropy::note_event()", "pit.rs");
+        index_of(
+            code("kernel/src/main.rs"),
+            "entropy::mix_secret(raw)",
+            "main.rs",
+        );
+    }
+}

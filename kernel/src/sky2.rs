@@ -1454,7 +1454,7 @@ impl Sky2 {
                 core::ptr::copy_nonoverlapping(self.rx_saved, buf.as_mut_ptr(), n);
             }
             self.rx_saved_len = 0;
-            crate::entropy::note_rx();
+            crate::entropy::note_event();
             return Some(n);
         }
         let mut processed = false;
@@ -1479,7 +1479,7 @@ impl Sky2 {
                     }
                     self.resubmit_rx(b);
                     self.ack_status(processed);
-                    crate::entropy::note_rx();
+                    crate::entropy::note_event();
                     return Some(len);
                 }
                 wire::StatusEntry::Rx { len: None } => {

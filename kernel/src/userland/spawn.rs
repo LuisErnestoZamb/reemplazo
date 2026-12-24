@@ -10,11 +10,8 @@
 //!
 //! `Waitpid(pid, opts)` is a bounded poll: it returns [`EBUSY`] (`-16`) while
 //! the child is alive, and the `user/git` wrapper loops with `Yield` until the
-//! child terminates. Each exited child can be reaped only once. `Kill(0)` terminates
-//! the caller **without** taking the boot-proof exit path
-//! (`sched::exit_current`), so a short-lived child can hand control back to its
-//! parent with one `Yield` instead of triggering the hito-2 proof chain that
-//! ends the smoke. Every termination releases the process's owned resources
+//! child terminates. Each exited child can be reaped only once. `Kill(0)` is
+//! `Exit(0)` (`syscall_hook` routes it there) and never returns. Every termination releases the process's owned resources
 //! before publishing its waitable status.
 //!
 //! The integrator only has to chain one call into `syscall.rs`'s default arm:
@@ -128,6 +125,15 @@ const CHILD_REAPED: u8 = 3;
 static CHILDREN: [Child; MAX_PROCS] = [const { Child::new() }; MAX_PROCS];
 
 fn free_slot() -> Option<usize> {
+    // Nobody is left to wait for a child whose parent is gone.
+    for child in CHILDREN.iter() {
+        if child.pid.load(Ordering::Relaxed) != 0
+            && child.state.load(Ordering::Acquire) == CHILD_EXITED
+            && !sched::process_is_live(child.parent.load(Ordering::Relaxed))
+        {
+            let _ = reap(child);
+        }
+    }
     CHILDREN
         .iter()
         .position(|c| c.pid.load(Ordering::Relaxed) == 0)

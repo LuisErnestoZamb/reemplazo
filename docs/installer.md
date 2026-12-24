@@ -169,7 +169,7 @@ available as a PCI device in the container's QEMU 10.0.13 *(verified with
   |---|---|---|---|
   | — | GPT header/entries + backup | LBA0 protective MBR, LBA1 header, LBA2.. entries, backup at end | CRC32-protected |
   | p1 | `bios_grub` (EF02, GUID `21686148-6449-6e6f-744e-656564454649`) | 1 MiB @ 1 MiB | `core.img` (≈172 KB, §4.2) |
-  | p2 | Microsoft Basic Data (or EFI System — GRUB doesn't care, but Basic Data is honest here) | rest of disk, 1 MiB-aligned | FAT32 volume (§4.3) |
+  | p2 | Microsoft Basic Data (or EFI System — GRUB doesn't care, but Basic Data is honest here) | rest of disk, 1 MiB-aligned, at most 4,000,000 sectors (FAT16's limit) | FAT32 volume (§4.3) |
 
 ---
 
@@ -666,7 +666,7 @@ the target image on the host.
   (64 MiB superfloppy, the 126943-sector p2, 8 MiB, ~2 GiB, refusal edges), boot-sector
   contract, file round-trip, hidden-sectors, label/refusal cases. `fat` totals **79 host tests**.
 - **Install flow (`kernel/src/install.rs`):** validate target capacity (≥ 8 MiB) → write the
-  §3.2 layout (p1 `bios_grub` 1 MiB @ 1 MiB, p2 Microsoft Basic Data to the last usable LBA —
+  §3.2 layout (p1 `bios_grub` 1 MiB @ 1 MiB, p2 Microsoft Basic Data to the last usable LBA or 4,000,000 sectors —
   GUIDs from `gptwire`, verified against Microsoft's `PARTITION_BASIC_DATA_GUID`) → **re-read
   through `gptwire::read`** (the marker asserts the device's state, not our intent) → format p2
   with `fat::format_fat16` → copy `/README.TXT` + `/RESULT.TXT` from the source volume (bounded

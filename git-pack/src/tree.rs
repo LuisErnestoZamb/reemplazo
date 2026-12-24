@@ -110,6 +110,11 @@ pub fn parse_tree_entry(buf: &[u8]) -> Result<(TreeEntry<'_>, usize), ObjectErro
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
         return Err(ObjectError::BadName);
     }
+    // As git itself refuses: a checkout must not write into the repository.
+    // `git~1` is the 8.3 alias a FAT volume gives `.git`.
+    if name.eq_ignore_ascii_case(b".git") || name.eq_ignore_ascii_case(b"git~1") {
+        return Err(ObjectError::BadName);
+    }
     if !name.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
         return Err(ObjectError::BadName);
     }
@@ -173,6 +178,15 @@ mod tests {
         out.push(0);
         out.extend_from_slice(&OID);
         out
+    }
+
+    #[test]
+    fn refuses_the_repository_directory_in_any_case() {
+        for name in [&b".git"[..], b".GIT", b"git~1", b"GIT~1"] {
+            let bytes = entry(b"40000", name);
+            assert_eq!(parse_tree_entry(&bytes).err(), Some(ObjectError::BadName));
+        }
+        assert!(parse_tree_entry(&entry(b"100644", b".gitignore")).is_ok());
     }
 
     #[test]

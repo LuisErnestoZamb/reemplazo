@@ -116,6 +116,16 @@ pub(crate) fn report_due_now() {
     let (percent, tx, rx, err) = window();
     // ONE line: the ring's 50-row band must keep the boot markers visible on a
     // photograph. 12 lines/minute leaves ~4 minutes of history on the panel.
-    serial_println!("idle: {percent}% net: tx={tx} rx={rx} err={err}");
+    if crate::fb::mirroring() {
+        serial_println!("idle: {percent}% net: tx={tx} rx={rx} err={err}");
+    } else {
+        // Nobody sees the text screen, and a line there would scroll away the
+        // cells the desktop drew: it only redraws when something changes.
+        let mut port = crate::serial::SerialPort::COM1;
+        let _ = core::fmt::Write::write_fmt(
+            &mut port,
+            format_args!("idle: {percent}% net: tx={tx} rx={rx} err={err}\n"),
+        );
+    }
     REPORTING.store(false, Ordering::Relaxed);
 }

@@ -38,6 +38,7 @@ pub fn init() {
 /// Called from the IRQ0 handler in `idt.rs`.
 pub fn tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    crate::entropy::note_event();
     // D-54: consume the park latch for **this** tick before anything else can
     // run. The idle meter's unit is the tick, so the accounting has to happen
     // in the tick itself — a park site cannot know later whether its wakeup

@@ -76,3 +76,14 @@ pub(crate) fn id() -> Cpu {
         model,
     }
 }
+
+/// The `mwait` hint of the deepest sleep state this CPU reports, or `None`
+/// without MONITOR/MWAIT. On the T7400 that is 0x31, the state Debian's idle
+/// driver uses on the same machine 97 % of the time.
+pub(crate) fn deepest_mwait_hint() -> Option<u32> {
+    const MONITOR: u32 = 1 << 3;
+    if cpuid(0, 0).0 < 5 || cpuid(1, 0).2 & MONITOR == 0 {
+        return None;
+    }
+    Some(mmpolicy::deepest_mwait_hint(cpuid(5, 0).3))
+}

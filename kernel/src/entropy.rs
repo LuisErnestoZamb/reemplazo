@@ -5,22 +5,20 @@
 //! ClientHello random and ECDH private keys.
 //!
 //! Design:
-//! - The pool collects `rdtsc` samples — one per received frame
-//!   (arrival time carries host/network jitter) plus a boot spin — up
-//!   to [`CAP`] entries.
-//! - The CSPRNG seed is SHA-256 over the pool (audited hash, no
-//!   hand-rolled mixer) and feeds `rand_chacha`'s ChaCha12 — the `rand`
-//!   project's `StdRng` construction, audited, `no_std`.
+//! - The pool is a ring of `rdtsc` samples: a boot spin, then one per timer
+//!   tick (the PIT and the TSC run on different crystals) and one per
+//!   received frame. A sample is mixed into its slot, never dropped.
+//! - The seed is SHA-256 over the previous generator's output, a secret when
+//!   the boot has one ([`mix_secret`]), and the pool. It feeds `rand_chacha`'s
+//!   ChaCha12 — the `rand` project's `StdRng` construction, audited, `no_std`.
+//! - The generator is reseeded every [`RESEED_TICKS`], so that learning one
+//!   seed does not give away what comes after it.
 //!
 //! Documented limits (not hidden bugs): the Core2 Duo T7400 has no
-//! RDRAND/RDSEED, so this is *best-effort* boot entropy — it defeats
-//! constant or per-boot-fixed secrets, but the entropy is not
-//! quantified. Interrupts are armed before the network chain
-//! (`arm_interrupts` in main.rs), so IRQ0 preemption perturbs every
-//! `rdtsc` sample the pool absorbs; explicitly sampling
-//! interrupt-arrival times into the pool (and reseeding after boot)
-//! arrives with the entropy milestone. The pool is one-shot (samples
-//! after [`CAP`] are dropped).
+//! RDRAND/RDSEED, so this is *best-effort* entropy and not quantified. The
+//! first seconds of a boot without a secret (the desktop) are the weakest.
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use embassy_crypto::Sha256;
 // Force-link the RustCrypto driver registrations (SHA-256, HMAC-SHA256,
@@ -33,11 +31,15 @@ use rand_core::{RngCore as _, SeedableRng as _};
 /// Maximum pool entries. 512 × 8 bytes = 4 KiB of seed material.
 const CAP: usize = 512;
 /// Domain separation for the seed hash (versioned, protocol-named).
-const SEED_LABEL: &[u8] = b"reemplazo entropy seed v1";
+const SEED_LABEL: &[u8] = b"reemplazo entropy seed v2";
 
-static mut POOL: [u64; CAP] = [0; CAP];
-static mut LEN: usize = 0;
-static mut SEEDED: bool = false;
+/// How long one seed is used: 1 s of PIT ticks.
+const RESEED_TICKS: u64 = 100;
+
+static POOL: [AtomicU64; CAP] = [const { AtomicU64::new(0) }; CAP];
+static NEXT: AtomicU64 = AtomicU64::new(0);
+/// Tick of the last seeding plus one; 0 = never seeded.
+static SEEDED_AT: AtomicU64 = AtomicU64::new(0);
 static mut CSPRNG: core::mem::MaybeUninit<ChaCha12Rng> = core::mem::MaybeUninit::uninit();
 
 /// Four bytes from the seeded CSPRNG: the boot chain feeds these into
@@ -51,20 +53,25 @@ pub(crate) fn boot_entropy() -> u32 {
     u32::from_le_bytes(b)
 }
 
-/// Record one received frame's arrival jitter. Called from the e1000 RX
-/// path for every frame, before the TLS handshake seeds the CSPRNG.
-pub(crate) fn note_rx() {
-    // SAFETY: single-core; the only handler in play (IRQ0's tick
-    // counter) never touches POOL/LEN, so `absorb` cannot reenter.
-    unsafe { absorb(rdtsc()) }
+/// Record the time of a hardware event: a received frame or a timer tick.
+/// Safe from IRQ0: the pool is atomic and a lost race only loses a sample.
+pub(crate) fn note_event() {
+    absorb(rdtsc());
+}
+
+/// Seed from `secret` too. An outsider can time a boot but cannot guess the
+/// SSH host key, so recorded sessions stay safe even if the timing is known.
+pub(crate) fn mix_secret(secret: &[u8]) {
+    seed(secret);
 }
 
 /// Fill `buf` from the seeded CSPRNG — the entry point behind
 /// `embassy_crypto::rng_fill_bytes` (TLS randomness).
 fn rng_fill(buf: &mut [u8]) {
     ensure_seeded();
-    // SAFETY: `ensure_seeded` just initialized CSPRNG exactly once, on
-    // this single core, and nothing deinitializes it.
+    // SAFETY: `ensure_seeded` initialized CSPRNG and nothing deinitializes it.
+    // Single core; the callers run at IF=0 or before the IRQ0 network pump is
+    // armed, so no second borrow of it can start here.
     unsafe {
         (*core::ptr::addr_of_mut!(CSPRNG))
             .assume_init_mut()
@@ -72,50 +79,52 @@ fn rng_fill(buf: &mut [u8]) {
     }
 }
 
-/// Seed the CSPRNG once: top the pool up with boot jitter, hash it
-/// with SHA-256, and write the ChaCha12 state.
+/// Seed the CSPRNG when it has no seed yet or an old one.
 fn ensure_seeded() {
-    // SAFETY: single-core boot path; SEEDED flips false → true here and
-    // never back, so the initialization below runs exactly once.
-    unsafe {
-        if *core::ptr::addr_of!(SEEDED) {
-            return;
-        }
-        for _ in 0..CAP {
-            let t = rdtsc();
-            absorb(t);
-            core::hint::spin_loop();
-        }
-        let len = *core::ptr::addr_of!(LEN);
-        let mut h = Sha256::new();
-        h.update(SEED_LABEL);
-        // SAFETY: LEN <= CAP by absorb's bound, so this slice is inside
-        // POOL; it is read-only and nothing else runs concurrently.
-        let bytes = core::slice::from_raw_parts(
-            core::ptr::addr_of!(POOL).cast::<u8>(),
-            len * core::mem::size_of::<u64>(),
-        );
-        h.update(bytes);
-        let seed = h.finalize();
-        (*core::ptr::addr_of_mut!(CSPRNG)).write(ChaCha12Rng::from_seed(seed));
-        *core::ptr::addr_of_mut!(SEEDED) = true;
+    let seeded_at = SEEDED_AT.load(Ordering::Relaxed);
+    if seeded_at == 0 || crate::pit::ticks() + 1 - seeded_at >= RESEED_TICKS {
+        seed(&[]);
     }
 }
 
-/// Push one sample into the pool; drops samples past [`CAP`] (one-shot
-/// pool — see the module docs).
-///
-/// # Safety
-/// Caller must serialize access to POOL/LEN (single-core, see callers).
-unsafe fn absorb(sample: u64) {
-    // SAFETY: uphold the caller's contract; LEN is only ever <= CAP.
-    let len = unsafe { *core::ptr::addr_of!(LEN) };
-    if len < CAP {
-        unsafe {
-            core::ptr::write(core::ptr::addr_of_mut!(POOL).cast::<u64>().add(len), sample);
-            *core::ptr::addr_of_mut!(LEN) = len + 1;
+fn seed(secret: &[u8]) {
+    let first = SEEDED_AT.load(Ordering::Relaxed) == 0;
+    if first {
+        for _ in 0..CAP {
+            absorb(rdtsc());
+            core::hint::spin_loop();
         }
     }
+    let mut h = Sha256::new();
+    h.update(SEED_LABEL);
+    let mut previous = [0u8; 32];
+    if !first {
+        // SAFETY: SEEDED_AT is only set after the write below, so CSPRNG is
+        // initialized; exclusive for the reason given in `rng_fill`.
+        unsafe {
+            (*core::ptr::addr_of_mut!(CSPRNG))
+                .assume_init_mut()
+                .fill_bytes(&mut previous);
+        }
+    }
+    h.update(&previous);
+    h.update(&(secret.len() as u64).to_le_bytes());
+    h.update(secret);
+    h.update(&rdtsc().to_le_bytes());
+    for sample in &POOL {
+        h.update(&sample.load(Ordering::Relaxed).to_le_bytes());
+    }
+    // SAFETY: as above; `ChaCha12Rng` has no destructor, so overwriting the
+    // previous generator leaks nothing.
+    unsafe { (*core::ptr::addr_of_mut!(CSPRNG)).write(ChaCha12Rng::from_seed(h.finalize())) };
+    SEEDED_AT.store(crate::pit::ticks() + 1, Ordering::Relaxed);
+}
+
+/// Mix one sample into the next slot of the ring.
+fn absorb(sample: u64) {
+    let slot = NEXT.fetch_add(1, Ordering::Relaxed) as usize % CAP;
+    let old = POOL[slot].load(Ordering::Relaxed);
+    POOL[slot].store(old.rotate_left(17) ^ sample, Ordering::Relaxed);
 }
 
 /// The timestamp counter (baseline x86, present on the Core2 Duo T7400

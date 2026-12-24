@@ -86,6 +86,23 @@ pub fn init(info: &BootInfo) {
     }
 }
 
+/// A page of usable RAM below 640 KiB that no boot structure touches. [`init`]
+/// keeps all of low memory away from the allocator, so it stays free. The first
+/// 32 KiB are skipped: BIOS data and real-mode leftovers live there.
+pub(crate) fn free_low_page(info: &BootInfo) -> Option<u64> {
+    (0x8000..0x8_0000)
+        .step_by(FRAME_SIZE as usize)
+        .find(|&page| {
+            let end = page + FRAME_SIZE;
+            info.memory.iter().any(|area| {
+                let start = area.base.get();
+                area.usable && start <= page && end <= start.saturating_add(area.length)
+            }) && info
+                .owned_ranges()
+                .all(|range| range.end.get() <= page || range.start.get() >= end)
+        })
+}
+
 /// Set frames in `[start, end)` to used/free.
 ///
 /// `used=true` reserves every frame the range *touches* (conservative);

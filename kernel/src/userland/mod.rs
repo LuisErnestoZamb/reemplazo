@@ -80,6 +80,11 @@ fn syscall_hook(frame: *mut crate::idt::Frame) -> *mut crate::idt::Frame {
         if f.rax == syscall::NR_EXIT {
             return process_exit(frame, f.rdi as i64);
         }
+        // Killing oneself is an exit: returning here would resume a process
+        // whose stack, files and mappings are already released.
+        if f.rax == spawn::NR_KILL && [0, sched::current_pid()].contains(&(f.rdi as u32)) {
+            return process_exit(frame, 0);
+        }
         // Yield/thread syscalls may switch tasks inside the dispatch.
         syscall::dispatch_resume(f)
     }

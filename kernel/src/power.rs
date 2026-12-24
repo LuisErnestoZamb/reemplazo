@@ -29,15 +29,21 @@ use crate::port;
 /// `wait_ms(2)` — both quantize to a single, possibly-zero tick on this
 /// clock.
 pub fn wait_ms(ms: u64) {
+    if !interrupts_enabled() {
+        // The tick clock stands still here. One write to the diagnostic port
+        // takes about 1 us on the LPC bus (Linux's `io_delay`); inexact, but
+        // it always ends, so a reset that did not take reaches the next one.
+        for _ in 0..ms.saturating_mul(1_000) {
+            // SAFETY: port 0x80 only latches a POST code; nothing reads it.
+            unsafe { port::outb(0x80, 0) };
+        }
+        return;
+    }
     let deadline = crate::clock::now_ms().saturating_add(ms);
     while crate::clock::now_ms() < deadline {
         // The IRQ0-driven clock keeps ticking while the CPU sleeps, so
         // the deadline is hit at the same instant a spin would have
-        // hit it — `hlt` only changes how the wait is spent. With
-        // IF=0 (`wait_ms` before `arm_interrupts`) `idle` falls back
-        // to `spin_loop`, which is exactly the old behaviour: the tick
-        // counter is frozen there, so the loop is bounded by nothing
-        // but the reset itself either way.
+        // hit it — `hlt` only changes how the wait is spent.
         idle();
     }
 }
@@ -67,7 +73,16 @@ pub(crate) fn idle() {
         // loop re-checks its condition). Same pattern as
         // `main::test_interrupts`; the kernel is single-core, so no
         // other context can observe the sleep.
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }
+        // The `mwait` form is the same sleep, only deeper: any interrupt ends it.
+        unsafe {
+            match crate::second_core::idle_hint() {
+                0 => core::arch::asm!("hlt", options(nomem, nostack)),
+                hint => {
+                    arm_monitor();
+                    core::arch::asm!("mwait", in("eax") hint, in("ecx") 0, options(nomem, nostack));
+                }
+            }
+        }
     } else {
         // With IF=0 no maskable interrupt can wake a `hlt` — only an
         // NMI would, and this kernel raises none — so it would sleep
@@ -96,8 +111,41 @@ pub(crate) unsafe fn idle_syscall() {
     // cannot lose an interrupt between enabling IRQs and sleeping. IRQ entry
     // clears IF and uses the current (lower) kernel RSP, leaving the outer
     // syscall frame untouched; IRQ0's `iretq` restores IF=1 only briefly
-    // before `cli` re-establishes the syscall gate's return state.
-    unsafe { core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)) }
+    // before `cli` re-establishes the syscall gate's return state. `mwait`
+    // sleeps under the same shadow, with the hint CPUID reported.
+    unsafe {
+        match crate::second_core::idle_hint() {
+            0 => core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)),
+            hint => {
+                arm_monitor();
+                core::arch::asm!(
+                    "sti", "mwait", "cli",
+                    in("eax") hint,
+                    in("ecx") 0,
+                    options(nomem, nostack)
+                );
+            }
+        }
+    }
+}
+
+/// `mwait` only sleeps after a `monitor`. Nobody writes the watched line: the
+/// interrupt is what wakes the CPU.
+fn arm_monitor() {
+    #[repr(align(64))]
+    struct Line(#[allow(dead_code)] [u8; 64]);
+    static WATCHED: Line = Line([0; 64]);
+    // SAFETY: `monitor` only reads the address; the caller saw a non-zero
+    // `idle_hint`, which is set only when CPUID reports MONITOR/MWAIT.
+    unsafe {
+        core::arch::asm!(
+            "monitor",
+            in("rax") &raw const WATCHED,
+            in("ecx") 0,
+            in("edx") 0,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
 }
 
 /// RFLAGS.IF: is the CPU accepting maskable interrupts right now?

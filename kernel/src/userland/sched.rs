@@ -739,6 +739,25 @@ fn resume_context(s: &mut Scheduler, next_idx: usize) -> Option<*mut InterruptFr
     }
 }
 
+/// After the current process died with nobody ready: a peer whose threads all
+/// sleep on a timeout becomes ready on a later tick, so wait for it. `None`
+/// when no thread will wake by itself.
+///
+/// The caller holds IF=0 and no scheduler borrow it uses afterwards.
+fn wait_for_timed_peer() -> Option<usize> {
+    while super::thread::has_timed_wait() {
+        // SAFETY: the current process is dead, so this runs in its int 0x80 or
+        // CPL3-fault gate with IF=0, on its kernel stack, which stays allocated
+        // until another process runs. IRQ0 only marks threads ready: it never
+        // switches away from a ring-0 frame.
+        unsafe { crate::power::idle_syscall() };
+        if let Some(index) = sched_mut().next_ready(0) {
+            return Some(index);
+        }
+    }
+    None
+}
+
 /// The core cooperative switch. Returns the frame pointer that
 /// `isr_common` (m-privilege) must restore:
 ///
@@ -778,9 +797,20 @@ pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         s.head = (cur_idx + 1) % s.len.max(1);
     }
 
-    let next_idx = s.next_ready(s.head).or_else(|| s.next_ready(0));
+    let mut next_idx = s.next_ready(s.head).or_else(|| s.next_ready(0));
+    let dead = s.proc(old_pid).is_some_and(|p| p.state == State::Exited);
+    if next_idx.is_none() && dead {
+        next_idx = wait_for_timed_peer();
+    }
+    let s = sched_mut();
     let Some(next_idx) = next_idx else {
-        // Nobody else to run: resume the current context.
+        // Nobody else to run: resume the current context, unless it is dead.
+        if dead {
+            if REBOOT_ON_EXIT.load(Ordering::Acquire) {
+                leave_for_idle_resume();
+            }
+            fatal("the last runnable process exited");
+        }
         if let Some(p) = s.proc_mut(old_pid) {
             p.state = State::Running;
         }
@@ -822,6 +852,9 @@ pub fn first_frame(pid: u32) -> Option<*mut InterruptFrame> {
 }
 
 /// Syscall entry for `Yield`: same switch, current stays runnable.
+// Not a frame of its own: xtask's stack gate measures the syscall dispatcher
+// calling `schedule` directly.
+#[inline(always)]
 pub fn yield_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     let next = {
         let _guard = IrqGuard::lock();
@@ -1202,6 +1235,8 @@ pub fn need_resched() -> bool {
 /// Run one bounded thread operation against the current PCB with IF=0.
 /// No reference escapes the closure; the int 0x80 gate prevents a process
 /// switch until the operation has selected its explicit replacement frame.
+// A frame of its own: xtask's stack gate measures the chains through it.
+#[inline(never)]
 pub(crate) fn with_current_process<R>(f: impl FnOnce(&mut Process) -> R) -> Option<R> {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
@@ -1386,7 +1421,11 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
             let start = s
                 .queue_index(pid)
                 .map_or(0, |index| (index + 1) % s.len.max(1));
-            let candidate = s.next_ready(start).or_else(|| s.next_ready(0));
+            let mut candidate = s.next_ready(start).or_else(|| s.next_ready(0));
+            if candidate.is_none() && super::spawn::has_parent(pid) {
+                candidate = wait_for_timed_peer();
+            }
+            let s = sched_mut();
             match mmpolicy::fault_resume(super::spawn::has_parent(pid), candidate.is_some()) {
                 mmpolicy::FaultResume::Ready => {
                     candidate.and_then(|index| resume_context(s, index))

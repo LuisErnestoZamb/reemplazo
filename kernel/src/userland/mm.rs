@@ -242,8 +242,11 @@ impl ProcessMm {
             root_phys: root.start_phys(),
             layout,
             generation,
-            table_frames: self.table_frames,
-            table_count: self.table_count,
+            // This slot's previous process went away with its whole address
+            // space. Counting its parent tables against this one would make
+            // `mmap` fail after a few processes had used the slot.
+            table_frames: [0; MAX_TABLE_FRAMES_PER_PROCESS],
+            table_count: 0,
             vmas,
         };
         Ok(())
@@ -1064,8 +1067,8 @@ pub(in crate::userland) fn unmap_surface(pid: u32, base: u64, frames: &[u64]) ->
 /// whose leaf cannot be walked is left untouched (its frame leaks, bounded
 /// by the policy caps) rather than guessed at. Empty parent page-table
 /// frames are never freed: they are shared with the loader's mapping
-/// hierarchy. Their physical addresses stay in `table_frames` after the live
-/// state resets, giving a future teardown an exact, bounded reclaim list.
+/// hierarchy. They leak with the rest of the address space until a full
+/// teardown exists.
 pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
     if pid == 0 {
         // PID0 is the ring-0 idle context and can never own mappings

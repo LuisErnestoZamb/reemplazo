@@ -90,6 +90,13 @@ pub(crate) fn netinstall_run(
     target: &ata::Disk,
     payloads: &Payloads,
 ) -> Result<(), alloc::string::String> {
+    // Plain HTTP with no signature, from QEMU's own gateway address. On a real
+    // network whoever answers for that address would choose the kernel.
+    if stack.dev.kind() != "e1000" {
+        return Err(alloc::string::String::from(
+            "this download is unauthenticated and only for the QEMU lab",
+        ));
+    }
     check_size(target)?;
     if payloads.grub().is_none() {
         return Err(alloc::string::String::from(

@@ -377,11 +377,19 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
             None
         }
         // --- user faults: kill the task, return to the scheduler ---
-        vector @ 13 | vector @ 14 if cs & 3 == 3 => {
-            let kind = if vector == 14 {
-                "page_fault"
-            } else {
-                "general_protection"
+        // Every exception ring 3 can raise itself. NMI (2), #DF (8) and #MC
+        // (18) describe the machine, not the program: they stay fatal below.
+        vector @ 0..=31 if cs & 3 == 3 && !matches!(vector, 2 | 8 | 18) => {
+            let kind = match vector {
+                0 => "divide_error",
+                1 => "debug",
+                6 => "invalid_opcode",
+                12 => "stack_fault",
+                13 => "general_protection",
+                14 => "page_fault",
+                16 | 19 => "floating_point",
+                17 => "alignment_check",
+                _ => "exception",
             };
             serial_println!(
                 "USER_FAULT: {kind} at rip={:#x} err={:#x} cr2={:#x} — killing task",

@@ -2804,6 +2804,43 @@ pub const fn perf_ctl_vid(perf_ctl: u64) -> u8 {
     (perf_ctl & 0xFF) as u8
 }
 
+/// The VID the CPU pairs with `low_fid`, from `IA32_PERF_STATUS` on Core 2:
+/// bits 63:48 hold its lowest (FID, VID) state and bits 47:32 its highest. The
+/// layout is not in the SDM, so it is believed only when the highest state is
+/// no slower than the one the firmware booted in and the lowest really is
+/// `low_fid` at no more voltage than either. The MacBook2,1 reads `0613_0d2b_0600_0d2b`.
+pub const fn perf_status_low_vid(status: u64, boot_ctl: u64, low_fid: u8) -> Option<u8> {
+    let (lowest, highest) = (status >> 48, (status >> 32) & 0xFFFF);
+    let vid = perf_ctl_vid(lowest);
+    if perf_ctl_fid(highest) >= perf_ctl_fid(boot_ctl)
+        && fid_is_sane(perf_ctl_fid(highest))
+        && vid <= perf_ctl_vid(boot_ctl)
+        && perf_ctl_fid(lowest) == low_fid
+        && vid != 0
+        && vid <= perf_ctl_vid(highest)
+    {
+        Some(vid)
+    } else {
+        None
+    }
+}
+
+/// The `mwait` hint for the deepest state in CPUID leaf 5's EDX (four bits per
+/// C-state: its number of sub-states). Capped at C4, the deepest one Debian's
+/// idle driver uses on the MacBook2,1; the hint is `(C-state - 1) << 4 | sub`.
+pub const fn deepest_mwait_hint(leaf5_edx: u32) -> u32 {
+    let mut state = 4;
+    while state > 1 {
+        let sub_states = (leaf5_edx >> (state * 4)) & 0xF;
+        if sub_states > 0 {
+            let sub = if sub_states > 1 { 1 } else { 0 };
+            return (state - 1) << 4 | sub;
+        }
+        state -= 1;
+    }
+    0
+}
+
 /// The modeled bits of `IA32_PERF_CTL`: the 16-bit target-state value (the
 /// Merom FID 15:8 / VID 7:0 split) plus bit 32 (IDA). Bits 31:16 and 63:33
 /// are SDM-reserved, so a readback comparison must not require them to echo:
@@ -5109,5 +5146,29 @@ mod fan_policy_tests {
         assert!(client_frame_fits(&full, 1280, 800));
         let titled = client_frame_for_title(0, 0, 1280, 800, 1).unwrap();
         assert!(!client_frame_fits(&titled, 1280, 800));
+    }
+
+    #[test]
+    fn the_lowest_voltage_comes_from_the_cpu_only_when_it_adds_up() {
+        // Read on the MacBook2,1.
+        let status = 0x0613_0d2b_0600_0d2b;
+        assert_eq!(perf_status_low_vid(status, 0x0d2b, 6), Some(0x13));
+        // The firmware does not always boot in the highest state.
+        assert_eq!(perf_status_low_vid(status, 0x0b25, 6), Some(0x13));
+        assert_eq!(perf_status_low_vid(status, 0x0e2b, 6), None);
+        assert_eq!(perf_status_low_vid(status, 0x0d12, 6), None);
+        assert_eq!(perf_status_low_vid(status, 0x0d2b, 7), None);
+        assert_eq!(perf_status_low_vid(0x0600_0d2b_0600_0d2b, 0x0d2b, 6), None);
+        assert_eq!(perf_status_low_vid(0x0630_0d2b_0600_0d2b, 0x0d2b, 6), None);
+        assert_eq!(perf_status_low_vid(0, 0, 6), None);
+    }
+
+    #[test]
+    fn the_deepest_mwait_hint_stops_at_c4() {
+        assert_eq!(deepest_mwait_hint(0x0002_2220), 0x31);
+        assert_eq!(deepest_mwait_hint(0x0112_2220), 0x31);
+        assert_eq!(deepest_mwait_hint(0x0001_2220), 0x30);
+        assert_eq!(deepest_mwait_hint(0x0000_0120), 0x10);
+        assert_eq!(deepest_mwait_hint(0), 0);
     }
 }

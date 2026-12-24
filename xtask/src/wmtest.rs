@@ -13,12 +13,17 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
 const MONITOR_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
-const BOOT_MARKERS: [&str; 12] = [
+/// The target's CPU model and core count: the one lane where the kernel finds a
+/// second core to put to sleep.
+const CPU_ARGS: [&str; 4] = ["-cpu", "core2duo", "-smp", "2"];
+
+const BOOT_MARKERS: [&str; 13] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
     "MEM_OK",
     "ALLOC_OK",
+    "core2: asleep",
     "RTC_OK",
     "PCI_OK",
     "USB_KBD_OK",
@@ -779,7 +784,8 @@ fn invocation(root: &Path, evidence: &Path, container: &str) -> Option<(Invocati
             eprintln!("wmtest: evidence path contains whitespace: {monitor_dir}");
             return None;
         }
-        let args = qemu_std_args_ex(&iso, &monitor, "stdio", None);
+        let mut args = qemu_std_args_ex(&iso, &monitor, "stdio", None);
+        args.extend(CPU_ARGS.map(String::from));
         Some((("qemu-system-x86_64".into(), args, None, None), monitor_dir))
     } else {
         let monitor = format!("tcp:0.0.0.0:{port},server,nowait");
@@ -799,6 +805,7 @@ fn invocation(root: &Path, evidence: &Path, container: &str) -> Option<(Invocati
             "qemu-system-x86_64".into(),
         ];
         args.extend(qemu_std_args_ex("/iso/os.iso", &monitor, "stdio", None));
+        args.extend(CPU_ARGS.map(String::from));
         Some((
             ("docker".into(), args, Some(container.into()), None),
             "/evidence".into(),

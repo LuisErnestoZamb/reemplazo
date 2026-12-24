@@ -26,7 +26,7 @@ pub(crate) mod tests {
         let body = block_after(&source, "pub fn sys_open()", "socket.rs");
         let guard = index_of(
             body,
-            "SOCK_TABLE[slot].used.load(Ordering::Relaxed) == 1",
+            ".any(|entry| entry.used.load(Ordering::Relaxed) == 1)",
             "sys_open",
         );
         let store = index_of(body, "store_handle(slot, listen_handle)", "sys_open");

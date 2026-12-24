@@ -249,21 +249,8 @@ fn idle() {
     }
     // M1: leave the mirror exact before halting the CPU for a spin.
     crate::vga::idle_flush();
-    let rflags: u64;
-    // SAFETY: `pushfq`/`pop` is the documented way to read RFLAGS; the
-    // output register is written by the `pop` alone, and flags are
-    // preserved (`preserves_flags`). No `nostack`: `pushfq` pushes.
-    unsafe {
-        core::arch::asm!("pushfq", "pop {}", out(reg) rflags, options(preserves_flags));
-    }
-    if rflags & 0x200 != 0 {
-        // SAFETY: IF is set (checked above), and the IDT/PIC/PIT were
-        // armed before the shell ran — an IRQ0 tick resumes right after
-        // this instruction (the `test_interrupts` pattern).
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
-    } else {
-        core::hint::spin_loop();
-    }
+    // Counted as idle time, so the clock can go down at the prompt too.
+    crate::power::idle();
 }
 
 /// Split one input line into a command and its argument text and run

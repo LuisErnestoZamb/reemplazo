@@ -13,6 +13,9 @@ const P1_LAST_LBA: u64 = 4095;
 /// comes from [`gptwire::usable_range`], the same function the writer
 /// uses, so writer and installer cannot disagree.
 const P2_FIRST_LBA: u64 = 4096;
+/// FAT16 ends at 65524 clusters of 32 KiB (just under 2 GiB); p2 stops at a
+/// round number below that and the rest of a larger disk stays unallocated.
+const P2_MAX_SECTORS: u64 = 4_000_000;
 /// Refuse anything smaller than this: GPT's fixed layout needs 34
 /// sectors of bookkeeping at each end, and p2 must reach FAT16's
 /// 4085-cluster window at 512 B/cluster (≈4218 sectors). 16384
@@ -189,7 +192,22 @@ pub(super) fn check_size(target: &ata::Disk) -> Result<(), alloc::string::String
             "target too small ({total} sectors, need {MIN_TARGET_SECTORS})"
         ));
     }
+    // Format on paper first: a refusal after the GPT write would leave the
+    // disk with neither its old table nor a system.
+    let p2 = p2_last_lba(total)
+        .and_then(|last| u32::try_from(last + 1 - P2_FIRST_LBA).ok())
+        .ok_or_else(|| alloc::string::String::from("target cannot hold the p1+p2 layout"))?;
+    fat::geometry_with(p2, MIN_SECTORS_PER_CLUSTER)
+        .map_err(|e| alloc::format!("p2 cannot be FAT16: {e:?}"))?;
     Ok(())
+}
+
+/// Last sector of p2 on a disk of `total` sectors: the end of the usable area,
+/// or [`P2_MAX_SECTORS`] on a disk larger than FAT16 can address.
+fn p2_last_lba(total: u64) -> Option<u64> {
+    let (_, last_usable) = gptwire::usable_range(total * 512)?;
+    let last = last_usable.min(P2_FIRST_LBA + P2_MAX_SECTORS - 1);
+    (last >= P2_FIRST_LBA).then_some(last)
 }
 
 /// [`check_size`] plus the one target report line the boot proofs print
@@ -231,12 +249,9 @@ pub(super) fn prepare_target(target: Option<&ata::Disk>) -> Option<&ata::Disk> {
 pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], payloads: &Payloads) {
     // --- Step 1: GPT (docs/installer.md §3.2) ---
     let total = u64::from(target.sectors());
-    let Some((_, last_usable)) = gptwire::usable_range(total * 512) else {
-        fatal_msg("target cannot hold a GPT");
-    };
-    if P2_FIRST_LBA > last_usable {
+    let Some(p2_last) = p2_last_lba(total) else {
         fatal_msg("target cannot hold the p1+p2 layout");
-    }
+    };
     let layout = [
         match Partition::new(TYPE_BIOS_GRUB, P1_UNIQUE_GUID, P1_FIRST_LBA, P1_LAST_LBA)
             .with_name(b"BIOSGRUB")
@@ -244,7 +259,7 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
             Ok(p) => p,
             Err(e) => fatal(e),
         },
-        match Partition::new(TYPE_BASIC_DATA, P2_UNIQUE_GUID, P2_FIRST_LBA, last_usable)
+        match Partition::new(TYPE_BASIC_DATA, P2_UNIQUE_GUID, P2_FIRST_LBA, p2_last)
             .with_name(b"REEMPLAZO")
         {
             Ok(p) => p,
@@ -269,7 +284,7 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
     let Some(p2) = p2 else {
         fatal_msg("p2 missing from the freshly written GPT");
     };
-    if p2.first_lba != P2_FIRST_LBA || p2.last_lba != last_usable {
+    if p2.first_lba != P2_FIRST_LBA || p2.last_lba != p2_last {
         fatal_msg("p2 bounds on disk differ from the layout");
     }
     serial_println!(
