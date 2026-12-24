@@ -7,10 +7,11 @@
 //! dev-dependency), so the guest and the lane cannot drift.
 //!
 //! F6 pins: `TABSHELL_KEY_ROUTED` is lowercase hex (`TABSHELL_KEY_ROUTED 78`
-//! for `x`); the singleton re-open has its own assertion; `OPEN_FAILED`,
-//! `TAB_CAP` and `TAB_WEDGED` are **declared lane-unreachable in v1** and are
-//! deliberately not asserted (the app always acks or exits nonzero, and the
-//! two compiled-in roles can never fill a third slot).
+//! for `x`); the singleton re-open has its own assertion; `TAB_CAP` is proved
+//! by opening a third of the four compiled-in roles while both app slots are
+//! taken. `OPEN_FAILED` and `TAB_WEDGED` are deliberately not asserted: they
+//! need a refused start or a child that stops answering, and the lane has no
+//! way to cause either.
 
 use super::*;
 use crate::desktop::{Hmp, capture_window};
@@ -1117,6 +1118,25 @@ fn drive(
             bounded(session, STEP_TIMEOUT),
         )?;
 
+        // Both app slots are taken, so a third role is refused before any
+        // spawn. Esc puts the selector on row 0 and Up wraps to the last row
+        // (Agent, not open). Left from Home wraps to the last tab, the crash
+        // tab, which must still be there.
+        hmp.key("esc")
+            .map_err(|error| format!("send Esc (tab cap): {error}"))?;
+        observer.wait(model::MARK_FOCUS_HOME, bounded(session, STEP_TIMEOUT))?;
+        hmp.key("up")
+            .map_err(|error| format!("send Up (tab cap): {error}"))?;
+        hmp.key("ret")
+            .map_err(|error| format!("send Enter (tab cap): {error}"))?;
+        observer.wait(model::MARK_TAB_CAP, bounded(session, STEP_TIMEOUT))?;
+        hmp.key("left")
+            .map_err(|error| format!("send Left (tab cap): {error}"))?;
+        observer.wait(
+            &format!("{} crash", model::MARK_TAB_ACTIVE),
+            bounded(session, STEP_TIMEOUT),
+        )?;
+
         // Increment 4: the crash closes only the crash tab; the shell lives.
         // The kernel's own `USER_FAULT_OK` is expected — only a return to PID0
         // (the reboot) is forbidden.
@@ -1555,6 +1575,26 @@ mod tests {
         assert_eq!(line.finish(), "TABSHELL_SINGLETON_OK app\n");
         let mut line = model::crash_closed(1);
         assert_eq!(line.finish(), "TABSHELL_CRASH_TAB_CLOSED code=1\n");
+    }
+
+    /// A child that refuses to start sends its errno and exits at once, so the
+    /// shell can see the death first. The errno is still in the inbox then: the
+    /// death branch must read it before reporting, and only the open path may
+    /// use it.
+    #[test]
+    fn a_refused_start_keeps_its_errno_when_the_death_is_seen_first() {
+        use crate::f15_pins::tests::{block_after, code, index_of};
+
+        let shell = code("user/tabshell/src/shell.rs");
+        let wait = block_after(&shell, "fn await_ack(", "shell.rs");
+        let dead = block_after(wait, "if code != sys::EBUSY {", "await_ack");
+        assert!(
+            index_of(dead, "self.drain(None)", "await_ack")
+                < index_of(dead, "return Ack::Dead { code, refused }", "await_ack")
+        );
+        let spawn = block_after(&shell, "fn spawn_role(", "shell.rs");
+        index_of(spawn, "model::start_error(code, refused)", "spawn_role");
+        assert_eq!(shell.matches("Ack::Dead { code, .. }").count(), 2);
     }
 
     /// The crash sequence emits its markers in one burst. A wait must consume

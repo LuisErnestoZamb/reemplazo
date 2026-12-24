@@ -1258,6 +1258,38 @@ mod tests {
         let forged = (3u64 << 32) | userlib::IPC_TAG | 2;
         assert_eq!(decode(forged).0, 2);
         assert_ne!(decode(forged).1, decode(fresh).1);
+        // The widest PID still fits the generation the kernel's decode accepts.
+        assert_eq!(userlib::ipc_handle(u32::MAX) >> 32, 0x00FF_FFFF);
+    }
+
+    /// The test above decodes with a local copy, so it cannot see the kernel.
+    /// `encode_pid` masks the generation to 24 bits: without the bound in
+    /// `ipc::decode`, a handle with `generation | 1 << 24` passes the liveness
+    /// check and leaves an owner generation that blocks every real sender.
+    #[test]
+    fn kernel_ipc_decode_refuses_a_generation_a_pid_cannot_carry() {
+        use crate::f15_pins::tests::{block_after, code, index_of};
+
+        let process = code("kernel/src/userland/process.rs");
+        for item in [
+            "const PID_GENERATION_BITS: u32 = 24;",
+            "pub const PID_GENERATION_MAX: u32 = (1 << PID_GENERATION_BITS) - 1;",
+        ] {
+            index_of(&process, item, "process.rs");
+        }
+        let encode = block_after(&process, "pub const fn encode_pid(", "process.rs");
+        index_of(encode, "generation & PID_GENERATION_MAX", "encode_pid");
+
+        let ipc = code("kernel/src/userland/ipc.rs");
+        let decode = block_after(&ipc, "fn decode(", "ipc.rs");
+        let guard = "if slot == 0 || slot >= MAX_PROCS || generation > PID_GENERATION_MAX {";
+        let refused = block_after(decode, guard, "ipc::decode");
+        assert_eq!(refused.trim(), "return None;");
+        let send = block_after(&ipc, "fn sys_send(", "ipc.rs");
+        assert!(
+            index_of(send, "= decode(target) else", "sys_send")
+                < index_of(send, "encode_pid(", "sys_send")
+        );
     }
 
     /// The prose summary is a second, human-facing statement of the table's

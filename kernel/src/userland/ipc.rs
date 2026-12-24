@@ -24,7 +24,7 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use super::process::{MAX_PROCS, decode_pid, encode_pid};
+use super::process::{MAX_PROCS, PID_GENERATION_MAX, decode_pid, encode_pid};
 use super::sched;
 use super::sched::current_pid;
 use super::syscall::{EINVAL, EPERM};
@@ -80,7 +80,8 @@ static INBOXES: [Inbox; MAX_PROCS] = [const { Inbox::new() }; MAX_PROCS];
 /// Layout (u64): bits [63:32] = generation, bits [31:8] = IPC_TAG,
 /// bits [7:0] = slot. The tag in the low 32 bits keeps the handle
 /// unmistakably IPC-owned; the generation in the high 32 bits makes the
-/// handle specific to one PID lifetime.
+/// handle specific to one PID lifetime. A PID keeps only 24 generation bits, so
+/// bits [63:56] are always zero and [`decode`] refuses a handle that sets them.
 #[inline]
 pub fn handle(pid: u32) -> u64 {
     let (slot_decoded, generation) = decode_pid(pid);
@@ -90,15 +91,19 @@ pub fn handle(pid: u32) -> u64 {
 /// Decode an opaque IPC handle into `(slot, generation)`.
 ///
 /// Rejects: missing tag, slot 0 (PID0 never owns an inbox), out-of-range
-/// slot. Generation is returned unchecked here; callers verify it against the
-/// live inbox owner / live PID.
+/// slot, and a generation above [`PID_GENERATION_MAX`]. `encode_pid` masks the
+/// generation, so a wider one would pass the liveness check of the PID it masks
+/// to and then be stored as an owner that no real handle matches: real senders
+/// are refused until the target next receives, which empties the inbox. Whether the generation is the current
+/// one is not checked here; callers verify it against the live inbox owner /
+/// live PID.
 fn decode(handle: u64) -> Option<(usize, u32)> {
     if handle & 0xFFFF_FF00 != IPC_TAG {
         return None;
     }
     let slot = (handle & 0xFF) as usize;
     let generation = (handle >> 32) as u32;
-    if slot == 0 || slot >= MAX_PROCS {
+    if slot == 0 || slot >= MAX_PROCS || generation > PID_GENERATION_MAX {
         return None;
     }
     Some((slot, generation))

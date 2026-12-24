@@ -21,10 +21,11 @@
 //! generation and is refused with EINVAL (ESRCH not in ABI).
 //!
 //! **Generation masking:** The generation counter is masked to 24 bits at encode time.
-//! After 2^24 recycles of a slot, generation wraps to 0 — the same as a never-used
-//! slot. This is bounded and acceptable: the system expects far fewer spawns in
-//! practice. Slots are indexed by slot number (lower 8 bits of PID), with generation
-//! stored alongside for ownership validation.
+//! The scheduler's own counter is wider and does not wrap there: past 24 bits no PID
+//! matches the slot any more, so its processes stop being found (fail closed, never
+//! an alias). Each reuse adds two, so that takes about 8 million spawns in one slot,
+//! far more than the system expects. Slots are indexed by slot number (lower 8
+//! bits of PID), with generation stored alongside for ownership validation.
 //
 // Several fields become live only in milestone 2 (ELF loader, syscalls,
 // preemption). Keep them documented in place instead of hiding them behind
@@ -69,15 +70,17 @@ pub const MAX_FREE_FRAMES: usize = 16;
 /// headroom and alignment with MAX_PROCS).
 pub const PID_SLOT_BITS: u32 = 8;
 const PID_GENERATION_BITS: u32 = 24;
+/// Largest generation a PID can carry. A decoder that reads a generation from
+/// a wider field must refuse anything above it: [`encode_pid`] would mask the
+/// value into another, possibly live, PID.
+pub const PID_GENERATION_MAX: u32 = (1 << PID_GENERATION_BITS) - 1;
 
 /// Encode a PID: (slot, generation) -> u32. Slot is lower bits, generation upper.
-/// Generation is masked to 24 bits to prevent wrap-around aliasing.
-/// After 2^24 recycles of a slot, generation wraps to 0 (same as never-used).
+/// The mask only keeps the generation out of the slot bits. A slot whose counter
+/// is past [`PID_GENERATION_MAX`] is no longer matched by any PID.
 #[inline]
 pub const fn encode_pid(slot: u32, generation: u32) -> u32 {
-    // Mask generation to 24 bits at encode time; after wrap, behavior matches
-    // generation 0 (first use of the slot)
-    ((generation & 0x00FF_FFFF) << PID_SLOT_BITS) | slot
+    ((generation & PID_GENERATION_MAX) << PID_SLOT_BITS) | slot
 }
 
 /// Decode a PID: extract slot index (lower bits) and generation (upper bits).
