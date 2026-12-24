@@ -19,6 +19,8 @@ use multiboot2::{
     MemoryAreaType,
 };
 
+use mmpolicy::rgb::{Channel, RgbLayout};
+
 use super::{
     BasicMemory, BootInfo, BootModule, ConsoleCaps, FramebufferDesc, FramebufferKind, KernelImage,
     LoaderInfo, MAX_MEMORY_AREAS, MAX_MODULES, MemoryArea, MemoryMap, ModuleKind, ModuleTable,
@@ -237,6 +239,16 @@ fn normalize(info: &BootInformation, addr: u64) -> Result<BootInfo, BootInfoErro
             Ok(FramebufferType::Indexed { .. }) => FramebufferKind::Indexed,
             Err(_) => FramebufferKind::Unknown,
         };
+        let layout = match tag.buffer_type() {
+            Ok(FramebufferType::RGB { red, green, blue }) => {
+                let [red, green, blue] = [red, green, blue].map(|field| Channel {
+                    position: field.position,
+                    size: field.size,
+                });
+                RgbLayout::new(u32::from(tag.bpp()), red, green, blue)
+            }
+            _ => None,
+        };
         FramebufferDesc {
             base: PhysAddr::new(tag.address()),
             width: tag.width(),
@@ -244,6 +256,7 @@ fn normalize(info: &BootInformation, addr: u64) -> Result<BootInfo, BootInfoErro
             pitch: tag.pitch(),
             bpp: u32::from(tag.bpp()),
             kind,
+            layout,
         }
     });
 

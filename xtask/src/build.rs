@@ -1575,6 +1575,31 @@ fn iso_inner_ex(
     )
 }
 
+/// Pack `target/iso-root` again after a lane changed its `grub.cfg`.
+pub(crate) fn repack_iso(root: &Path) -> bool {
+    let iso_root = root.join("target/iso-root");
+    // The previous image sits in the tree being packed.
+    if let Err(e) = std::fs::remove_file(iso_root.join("os.iso")) {
+        eprintln!("xtask: cannot remove the previous ISO: {e}");
+        return false;
+    }
+    sh(
+        root,
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "-v",
+            &format!("{}:/work", iso_root.display()),
+            TOOLS_IMAGE,
+            "grub-mkrescue",
+            "-o",
+            "/work/os.iso",
+            "/work",
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

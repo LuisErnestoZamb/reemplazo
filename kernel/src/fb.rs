@@ -8,14 +8,17 @@
 //! reads it back byte-for-byte), and this module **mirrors** each
 //! cell as an 8x8 glyph into the framebuffer after every change.
 //!
-//! Scope: direct RGB, 32 bpp only. Indexed or 16/24 bpp modes fall
-//! back to the text path with a note, never to invented memory.
+//! Scope: direct RGB at 15, 16, 24 or 32 bpp. The kernel draws in
+//! `0x00RRGGBB`; any other layout is converted pixel by pixel on its way
+//! to video memory (issue #34). Indexed modes fall back to the text path
+//! with a note, never to invented memory.
 //! The font is `font8x8` (MIT, `no_std`), scaled 1x or 2x depending
 //! on the mode: 1024x768 → 1x (640x200 pixels of text), 1280x800 →
 //! 2x (a 1280x400 band at the top of the MacBook's panel).
 
 use crate::bootinfo::{BootInfo, FramebufferDesc, FramebufferKind, PhysAddr};
 use core::fmt::Write as _;
+use mmpolicy::rgb::RgbLayout;
 
 /// Geometry limits for modes this mirror actually supports. They cover the
 /// 1024x768 QEMU mode, the GMA950's 1280x800 panel, and modes through
@@ -40,6 +43,73 @@ pub struct Fb {
     /// Integer glyph scale (1 or 2): `min(width/640, height/400)`,
     /// capped at 2 so 1280x800 is exactly 80x25 of 16x16 cells.
     scale: usize,
+    layout: RgbLayout,
+}
+
+impl Fb {
+    /// Store `pixels` from `(x, y)` on. Returns how many fit in the row.
+    fn store(&self, x: usize, y: usize, pixels: impl ExactSizeIterator<Item = u32>) -> usize {
+        if y >= self.height || x >= self.width {
+            return 0;
+        }
+        let count = pixels.len().min(self.width - x);
+        let bytes = self.layout.bytes;
+        let native = self.layout.is_native();
+        // SAFETY: `init` validated the window: `height` rows of `pitch` bytes,
+        // each at least `width * bytes` long, identity-mapped, with base and
+        // pitch aligned for the store used below. `count` is clipped to the
+        // row, so every store lands on a visible pixel.
+        unsafe {
+            let mut p = self.base.add(y * self.pitch + x * bytes);
+            for rgb in pixels.take(count) {
+                let value = if native { rgb } else { self.layout.pack(rgb) };
+                match bytes {
+                    4 => core::ptr::write_volatile(p.cast::<u32>(), value),
+                    2 => core::ptr::write_volatile(p.cast::<u16>(), value as u16),
+                    _ => {
+                        for (i, byte) in value.to_le_bytes()[..3].iter().enumerate() {
+                            core::ptr::write_volatile(p.add(i), *byte);
+                        }
+                    }
+                }
+                p = p.add(bytes);
+            }
+        }
+        count
+    }
+
+    /// The colour at `(x, y)`, which the caller keeps inside the screen.
+    fn load(&self, x: usize, y: usize) -> u32 {
+        assert!(x < self.width && y < self.height);
+        // SAFETY: as in `store`; the assertion bounds the pixel.
+        let value = unsafe {
+            let p = self.base.add(y * self.pitch + x * self.layout.bytes);
+            match self.layout.bytes {
+                4 => core::ptr::read_volatile(p.cast::<u32>()),
+                2 => u32::from(core::ptr::read_volatile(p.cast::<u16>())),
+                _ => u32::from_le_bytes([
+                    core::ptr::read_volatile(p),
+                    core::ptr::read_volatile(p.add(1)),
+                    core::ptr::read_volatile(p.add(2)),
+                    0,
+                ]),
+            }
+        };
+        if self.layout.is_native() {
+            value
+        } else {
+            self.layout.unpack(value)
+        }
+    }
+
+    /// What a pixel written with `rgb` reads back as.
+    fn shown(&self, rgb: u32) -> u32 {
+        if self.layout.is_native() {
+            rgb
+        } else {
+            self.layout.shown(rgb)
+        }
+    }
 }
 
 /// Pixel encoding exposed to the kernel-owned 2D stack. This is the existing
@@ -92,39 +162,19 @@ impl Framebuffer {
         if x >= self.inner.width || y >= self.inner.height {
             return None;
         }
-        // SAFETY: init validated the direct-RGB window, base/pitch alignment,
-        // identity-map range and geometry; x/y were checked just above.
-        Some(unsafe {
-            core::ptr::read_volatile(
-                self.inner
-                    .base
-                    .add(y * self.inner.pitch + x * 4)
-                    .cast::<u32>(),
-            )
-        })
+        Some(self.inner.load(x, y))
+    }
+
+    /// What a pixel written with `rgb` reads back as: on a screen with fewer
+    /// colours, the closest one it has.
+    pub fn shown(&self, rgb: u32) -> u32 {
+        self.inner.shown(rgb)
     }
 
     /// Write at most one visible row, clipped at the right edge. Returns the
     /// number of source pixels consumed. Padding bytes are never touched.
     pub fn write_row(&mut self, x: usize, y: usize, pixels: &[u32]) -> usize {
-        if y >= self.inner.height || x >= self.inner.width {
-            return 0;
-        }
-        let count = pixels.len().min(self.inner.width - x);
-        // SAFETY: same validated window as read_pixel; the loop is clipped to
-        // this row and uses volatile u32 stores, never Rust MMIO references.
-        unsafe {
-            let mut destination = self
-                .inner
-                .base
-                .add(y * self.inner.pitch + x * 4)
-                .cast::<u32>();
-            for &pixel in &pixels[..count] {
-                core::ptr::write_volatile(destination, pixel);
-                destination = destination.add(1);
-            }
-        }
-        count
+        self.inner.store(x, y, pixels.iter().copied())
     }
 
     /// Read at most one visible row into caller-owned storage. Used for the
@@ -134,18 +184,8 @@ impl Framebuffer {
             return 0;
         }
         let count = out.len().min(self.inner.width - x);
-        // SAFETY: source is the validated framebuffer row and `out` is a real
-        // Rust slice of at least `count` elements; all accesses are bounded.
-        unsafe {
-            let mut source = self
-                .inner
-                .base
-                .add(y * self.inner.pitch + x * 4)
-                .cast::<u32>();
-            for pixel in &mut out[..count] {
-                *pixel = core::ptr::read_volatile(source);
-                source = source.add(1);
-            }
+        for (i, pixel) in out[..count].iter_mut().enumerate() {
+            *pixel = self.inner.load(x + i, y);
         }
         count
     }
@@ -268,11 +308,17 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
     );
     crate::logdisk::log(0xE7, desc_label.as_bytes());
 
-    if desc.kind != FramebufferKind::DirectRgb || desc.bpp != 32 {
-        crate::logdisk::log(0xE8, b"no direct-RGB 32bpp");
-        serial_println!("fb: no direct-RGB 32bpp mode — text path kept");
-        return;
-    }
+    // At 32 bpp a loader that describes its channels badly still gets the
+    // kernel's own format, as it always did.
+    let layout = match (desc.kind, desc.layout, desc.bpp) {
+        (FramebufferKind::DirectRgb, Some(layout), _) => layout,
+        (FramebufferKind::DirectRgb, None, 32) => RgbLayout::NATIVE,
+        _ => {
+            crate::logdisk::log(0xE8, b"no direct-RGB mode");
+            serial_println!("fb: no usable direct-RGB mode — text path kept");
+            return;
+        }
+    };
     let (width, height, pitch) = (
         desc.width as usize,
         desc.height as usize,
@@ -284,7 +330,7 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
         serial_println!("fb: implausible geometry — text path kept");
         return;
     }
-    let Some(row_bytes) = width.checked_mul(4) else {
+    let Some(row_bytes) = width.checked_mul(layout.bytes) else {
         crate::logdisk::log(0xE8, b"geometry overflow");
         serial_println!("fb: geometry overflow — text path kept");
         return;
@@ -304,9 +350,11 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
         serial_println!("fb: unsupported geometry — text path kept");
         return;
     }
-    // Volatile u32 pixel access requires aligned base and pitch: a
-    // malformed firmware tag must not make the round-trip store invalid.
-    if base_addr & 3 != 0 || pitch & 3 != 0 {
+    // Volatile pixel access requires aligned base and pitch: a malformed
+    // firmware tag must not make the round-trip store invalid. Three-byte
+    // pixels are stored byte by byte.
+    let align = if layout.bytes == 3 { 1 } else { layout.bytes };
+    if !base_addr.is_multiple_of(align as u64) || !pitch.is_multiple_of(align) {
         crate::logdisk::log(0xE8, b"unaligned base/pitch");
         serial_println!("fb: unaligned base/pitch — text path kept");
         return;
@@ -350,6 +398,7 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
             width,
             height,
             scale,
+            layout,
         });
     }
     // The aperture must be UC, not WB: entry.S maps the first 4 GiB as WB
@@ -361,9 +410,7 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
     clear(0x000000);
     // Pixel round-trip proof: write a sentinel and read it back.
     put_pixel(0, 0, 0x112233);
-    // SAFETY: same window, in bounds (0,0 is always inside).
-    let read_back = unsafe { core::ptr::read_volatile(base.cast::<u32>()) };
-    if read_back != 0x112233 {
+    if fb().is_none_or(|f| f.load(0, 0) != f.shown(0x112233)) {
         crate::logdisk::log(0xE8, b"pixel round-trip failed");
         serial_println!("fb: pixel did not round-trip — text path kept");
         // SAFETY: single writer.
@@ -372,7 +419,10 @@ pub fn init(info: &BootInfo, desc: &FramebufferDesc) {
     }
     put_pixel(0, 0, 0x000000);
     crate::logdisk::log(0xE8, b"ok");
-    serial_println!("fb: {width}x{height}x32 pitch={pitch} scale={scale}");
+    serial_println!(
+        "fb: {width}x{height}x{} pitch={pitch} scale={scale}",
+        desc.bpp
+    );
 }
 
 fn put_pixel(x: usize, y: usize, rgb: u32) {
@@ -383,23 +433,11 @@ fn put_pixel(x: usize, y: usize, rgb: u32) {
 
 /// Write a run of `n` same-colour pixels on one row, clipped to the
 /// framebuffer. The hot path: one bounds check per run, then a tight
-/// `u32` store loop — per-pixel helper calls would dominate the mirror
+/// store loop — per-pixel helper calls would dominate the mirror
 /// cost at scale 2 (the install boot blew its 60 s budget before this).
 #[inline]
 fn row_run(f: &Fb, y: usize, x: usize, n: usize, rgb: u32) {
-    if y >= f.height || x >= f.width {
-        return;
-    }
-    let n = n.min(f.width - x);
-    // SAFETY: clipped to the tag's geometry; 32bpp rows, pitch bytes
-    // apart, inside the identity-mapped MMIO window.
-    unsafe {
-        let mut p = f.base.add(y * f.pitch + x * 4).cast::<u32>();
-        for _ in 0..n {
-            core::ptr::write_volatile(p, rgb);
-            p = p.add(1);
-        }
-    }
+    f.store(x, y, core::iter::repeat_n(rgb, n));
 }
 
 fn fill_rect(x: usize, y: usize, w: usize, h: usize, rgb: u32) {

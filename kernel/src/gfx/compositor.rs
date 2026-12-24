@@ -1327,7 +1327,7 @@ impl Compositor {
                 .enumerate()
                 .take(expected.len())
             {
-                if actual != expected {
+                if actual != self.framebuffer.shown(expected) {
                     return Err((x, y));
                 }
             }

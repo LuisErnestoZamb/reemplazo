@@ -60,6 +60,7 @@ mod rtc;
 mod screenshot;
 mod second_core;
 mod services;
+mod setup_console;
 mod shell;
 mod sky2;
 mod ssh;
@@ -714,20 +715,37 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // the live slirp stack to the real user-desktop ELF. Local test
         // fixtures use IP literals, so no DNS/TLS whitelist changes are needed.
         serial_println!("hw: desktop mode — entering ring-3 user-desktop");
-        let Some(stack) = stack.as_mut() else {
-            serial_println!("FATAL: desktop mode needs a NIC for its stack");
-            halt();
-        };
-        crate::userland::net::register(stack);
-        crate::userland::socket::register(stack);
-        if stack.dev.kind() == "e1000" {
-            stack.set_static_ipv4();
+        // Without a supported NIC nothing is registered, and every network
+        // call from ring 3 fails while the rest of the desktop works.
+        if let Some(stack) = stack.as_mut() {
+            crate::userland::net::register(stack);
+            crate::userland::socket::register(stack);
+            if stack.dev.kind() == "e1000" {
+                stack.set_static_ipv4();
+            } else {
+                // The same desktop ISO also boots on the MacBook: use the existing
+                // wired-LAN bring-up address there rather than slirp's QEMU subnet.
+                stack.set_static_ipv4_at(hwtest::ADDR, hwtest::PREFIX, hwtest::GW);
+            }
         } else {
-            // The same desktop ISO also boots on the MacBook: use the existing
-            // wired-LAN bring-up address there rather than slirp's QEMU subnet.
-            stack.set_static_ipv4_at(hwtest::ADDR, hwtest::PREFIX, hwtest::GW);
+            serial_println!("hw: desktop: no supported NIC — running without a network");
         }
         keyboard::init();
+        if !gfx::available() {
+            serial_println!("hw: desktop: no graphics screen it fits on — setup console");
+            crate::logdisk::log(0xAB, b"setup console: no graphics screen for the desktop");
+            if fb::framebuffer().is_none()
+                && boot
+                    .framebuffer
+                    .is_some_and(|tag| tag.kind != FramebufferKind::Text)
+            {
+                // The adapter is in a graphics mode `fb` cannot draw in, where
+                // text cells do not show either. Leave the reason on record.
+                serial_println!("hw: desktop: the console is NOT visible in this graphics mode");
+                crate::logdisk::log(0xAC, b"setup console: not visible in this graphics mode");
+            }
+            setup_console::run(stack.is_some());
+        }
         // Packet 52 I2: the desktop uses the same pointer bring-up as the tab
         // shell. USB HID boot-pointer reports cover the MacBook trackpad; the
         // i8042 AUX path covers an external PS/2 mouse. Both are soft failures:

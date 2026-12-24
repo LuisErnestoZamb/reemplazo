@@ -353,6 +353,9 @@ pub(crate) struct FramebufferDesc {
     pub pitch: u32,
     pub bpp: u32,
     pub kind: FramebufferKind,
+    /// Where the colour channels sit in a direct-RGB pixel. `None` when the
+    /// loader gave none, or gave a set that makes no sense.
+    pub layout: Option<mmpolicy::rgb::RgbLayout>,
 }
 
 /// Console capabilities of the firmware path that was actually booted.

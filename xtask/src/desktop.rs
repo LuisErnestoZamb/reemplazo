@@ -1,6 +1,8 @@
 //! Build-time and HMP support for the real ring-3 desktop ISO.
 
 use super::*;
+
+pub(crate) mod video;
 use std::process::ChildStdin;
 use user_gpui::tab_strip::{Hit, Layout, Menu};
 

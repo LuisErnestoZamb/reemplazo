@@ -1,0 +1,387 @@
+//! `videotest`: the desktop on a computer whose display has no driver
+//! (issue #34). Four boots of the desktop ISO, each with what a different
+//! machine's firmware could hand over:
+//!
+//! - a 16-bit framebuffer, and a 24-bit one with no network card: the tabs
+//!   are drawn and answer a click;
+//! - a framebuffer too small for the desktop, and none at all: the setup console takes the email and the token,
+//!   the token reaches neither the screen nor the serial port, and Escape
+//!   restarts the machine.
+
+use super::*;
+
+const EMAIL: &str = "ana@example.org";
+const TOKEN: &str = "tok-7f3q";
+const TEXT_WINDOW: u64 = 0xb8000;
+const TEXT_BYTES: usize = 80 * 25 * 2;
+
+struct Case {
+    label: &'static str,
+    /// GRUB's `gfxpayload`, set after the kernel's own request for 32 bits.
+    payload: &'static str,
+    /// What the kernel must say it got.
+    mode: Option<&'static str>,
+    network: bool,
+    /// The desktop fits, so the tabs must show; otherwise the console.
+    desktop: bool,
+}
+
+const CASES: [Case; 4] = [
+    Case {
+        label: "video-16",
+        payload: "1024x768x16",
+        mode: Some("fb: 1024x768x16 "),
+        network: true,
+        desktop: true,
+    },
+    Case {
+        label: "video-24",
+        payload: "1024x768x24",
+        mode: Some("fb: 1024x768x24 "),
+        network: false,
+        desktop: true,
+    },
+    Case {
+        label: "video-small",
+        payload: "640x480x32",
+        mode: Some("fb: 640x480x32 "),
+        network: false,
+        desktop: false,
+    },
+    Case {
+        label: "video-text",
+        payload: "text",
+        mode: None,
+        network: true,
+        desktop: false,
+    },
+];
+
+pub(crate) fn videotest(root: &Path) -> bool {
+    if !build::iso_desktop(root) {
+        return false;
+    }
+    let iso_dir = root.join("target/iso-root");
+    let cfg_path = iso_dir.join("boot/grub/grub.cfg");
+    let base = match std::fs::read_to_string(&cfg_path) {
+        Ok(base) => base,
+        Err(e) => {
+            eprintln!("videotest: cannot read {}: {e}", cfg_path.display());
+            return false;
+        }
+    };
+    let passed = CASES.iter().all(|case| {
+        let result = with_payload(&base, case.payload).and_then(|cfg| {
+            std::fs::write(&cfg_path, cfg)
+                .map_err(|e| format!("cannot write {}: {e}", cfg_path.display()))?;
+            if !build::repack_iso(root) {
+                return Err("cannot pack the ISO".into());
+            }
+            run(root, &iso_dir, case)
+        });
+        if let Err(e) = result {
+            eprintln!("videotest: FAIL — {}: {e}", case.label);
+            return false;
+        }
+        println!("videotest: {}: passed", case.label);
+        true
+    });
+    // Leave the ordinary desktop ISO behind, not the last case's.
+    if let Err(e) = std::fs::write(&cfg_path, &base) {
+        eprintln!("videotest: cannot restore {}: {e}", cfg_path.display());
+        return false;
+    }
+    if !build::repack_iso(root) {
+        return false;
+    }
+    if passed {
+        println!(
+            "videotest: PASS — tabs at 16 and 24 bits (24 without a network card); setup console on a small and on a text screen, token hidden"
+        );
+    }
+    passed
+}
+
+/// `multiboot2` sets `gfxpayload` from the kernel's header, so the override
+/// goes right before `boot`.
+fn with_payload(cfg: &str, payload: &str) -> Result<String, String> {
+    if !cfg.contains("    boot\n") {
+        return Err("grub.cfg no longer has a boot line".into());
+    }
+    // Every entry gets it, so it does not matter which one is the default.
+    Ok(cfg.replace(
+        "    boot\n",
+        &format!("    set gfxpayload={payload}\n    boot\n"),
+    ))
+}
+
+/// Take the network card out of a QEMU command line.
+fn without_network(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut args = args.into_iter().peekable();
+    while let Some(arg) = args.next() {
+        let card = arg == "-netdev"
+            || (arg == "-device" && args.peek().is_some_and(|v| v.starts_with("e1000,")));
+        if card {
+            args.next();
+        } else {
+            out.push(arg);
+        }
+    }
+    out.extend(["-nic".into(), "none".into()]);
+    out
+}
+
+fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
+    let (prog, mut args, container, mut mock) = qemu_invocation(
+        root,
+        &iso_dir.join("os.iso"),
+        &vm_container(root, "videotest"),
+        &[],
+        &[],
+    )
+    .ok_or("cannot prepare QEMU")?;
+    if !case.network {
+        args = without_network(args);
+    }
+    if let Some(name) = &container {
+        rm_container(name);
+    }
+    let mut child = match Command::new(&prog)
+        .args(&args)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(mock) = mock.as_mut() {
+                let _ = mock.kill();
+                let _ = mock.wait();
+            }
+            return Err(format!("cannot start {prog}: {e}"));
+        }
+    };
+    let mut observer = Observer::new(spawn_line_reader(&mut child));
+    let monitor_dir = if host_qemu() {
+        iso_dir.display().to_string()
+    } else {
+        "/iso".into()
+    };
+    let verdict = if case.desktop {
+        tabs(root, iso_dir, &monitor_dir, case, &mut observer)
+    } else {
+        console(root, iso_dir, &monitor_dir, case, &mut observer)
+    };
+    stop_vm(&mut child, container.as_deref(), &mut mock);
+    observer.drain();
+    let log = iso_dir.join(format!("{}-serial.log", case.label));
+    if let Err(e) = std::fs::write(&log, observer.lines.join("\n")) {
+        eprintln!("videotest: cannot save {}: {e}", log.display());
+    }
+    verdict?;
+    if let Some(mode) = case.mode
+        && !observer.lines.iter().any(|line| line.starts_with(mode))
+    {
+        return Err(format!("the kernel did not report {mode:?}"));
+    }
+    let offline = "hw: desktop: no supported NIC — running without a network";
+    if case.network == observer.lines.iter().any(|line| line.contains(offline)) {
+        return Err("the network card's presence was misreported".into());
+    }
+    if observer.fatal {
+        return Err("fatal marker in the serial log".into());
+    }
+    if observer.lines.iter().any(|line| line.contains(TOKEN)) {
+        return Err("the token reached the serial port".into());
+    }
+    Ok(())
+}
+
+fn tabs(
+    root: &Path,
+    iso_dir: &Path,
+    monitor_dir: &str,
+    case: &Case,
+    observer: &mut Observer,
+) -> Result<(), String> {
+    observer.wait_window_marker(Instant::now() + BOOT_TIMEOUT)?;
+    let mut hmp = Hmp::connect(root, Instant::now() + KEY_STEP_TIMEOUT)
+        .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
+    let host = iso_dir.join(format!("{}.ppm", case.label));
+    let monitor = format!("{monitor_dir}/{}.ppm", case.label);
+    let wait = |hmp: &mut Hmp, state: StripState| {
+        let deadline = Instant::now() + KEY_STEP_TIMEOUT;
+        loop {
+            let result =
+                capture_window(hmp, &host, &monitor).and_then(|frame| strip_close(&frame, &state));
+            if result.is_ok() || Instant::now() >= deadline {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let first = StripState::new(0, None);
+    wait(&mut hmp, first)?;
+    let target = Hit::Tab(2);
+    point_at(&mut hmp, strip_target(&first, 1024, target))?;
+    click(&mut hmp)?;
+    wait(&mut hmp, StripState::new(2, Some(target)))
+}
+
+/// [`assert_strip`] for a screen with fewer colours: each channel may be off
+/// by the step between two neighbouring 5-bit levels.
+fn strip_close(frame: &wmtest::Ppm, state: &StripState) -> Result<(), String> {
+    require_window_framebuffer(frame)?;
+    for (x, y, want) in strip_probes(state, frame.width as i32) {
+        let got = frame.pixel(x, y).ok_or("a probe is off the screen")?;
+        let near = [16, 8, 0]
+            .iter()
+            .all(|shift| (got >> shift & 0xFF).abs_diff(want >> shift & 0xFF) <= 8);
+        if !near {
+            return Err(format!(
+                "{state:?}: pixel ({x},{y}) expected about #{want:06X}, got #{got:06X}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn console(
+    root: &Path,
+    iso_dir: &Path,
+    monitor_dir: &str,
+    case: &Case,
+    observer: &mut Observer,
+) -> Result<(), String> {
+    observer.wait_line("SETUP_CONSOLE_OK", Instant::now() + BOOT_TIMEOUT)?;
+    let mut hmp = Hmp::connect(root, Instant::now() + KEY_STEP_TIMEOUT)
+        .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
+    // On a graphics screen the cells live in kernel RAM and are drawn as pixels.
+    let cells_at = if case.mode.is_some() {
+        vga_text_address(root)?
+    } else {
+        TEXT_WINDOW
+    };
+    let expect = |hmp: &mut Hmp, label: &str, wanted: &[&str]| -> Result<(), String> {
+        let deadline = Instant::now() + KEY_STEP_TIMEOUT;
+        let name = format!("{}.bin", case.label);
+        loop {
+            let _ = std::fs::remove_file(iso_dir.join(&name));
+            hmp.command(&format!(
+                "pmemsave {cells_at:#x} {TEXT_BYTES} \"{monitor_dir}/{name}\""
+            ))
+            .map_err(|e| format!("{label}: {e}"))?;
+            let cells = std::fs::read(iso_dir.join(&name)).map_err(|e| format!("{label}: {e}"))?;
+            let text: String = cells.iter().step_by(2).map(|&b| char::from(b)).collect();
+            if text.contains(TOKEN) {
+                return Err(format!("{label}: the token is readable on the screen"));
+            }
+            match wanted.iter().find(|want| !text.contains(**want)) {
+                None => return Ok(()),
+                Some(want) if Instant::now() >= deadline => {
+                    return Err(format!("{label}: {want:?} is not on the screen:\n{text}"));
+                }
+                Some(_) => std::thread::sleep(Duration::from_millis(200)),
+            }
+        }
+    };
+    expect(
+        &mut hmp,
+        "first screen",
+        &[
+            "configuracion inicial",
+            "Correo:  _",
+            if case.network {
+                "Red: tarjeta detectada."
+            } else {
+                "Red: ninguna tarjeta compatible."
+            },
+            "Dispositivos sin driver: ",
+            "Video           1234:1111",
+        ],
+    )?;
+    let (user, domain) = EMAIL.split_at(3);
+    keys(&mut hmp, user)?;
+    keys(&mut hmp, "\n")?;
+    expect(&mut hmp, "bad email", &["Revisa el correo"])?;
+    keys(&mut hmp, domain)?;
+    keys(&mut hmp, "\n")?;
+    keys(&mut hmp, TOKEN)?;
+    let masked = format!("Token:   {}_", "*".repeat(TOKEN.len()));
+    expect(&mut hmp, "token", &[EMAIL, &masked])?;
+    keys(&mut hmp, "\n")?;
+    expect(
+        &mut hmp,
+        "ready",
+        &["Datos completos.", "no se ha enviado nada"],
+    )?;
+    let frame = capture_window(
+        &mut hmp,
+        &iso_dir.join(format!("{}.ppm", case.label)),
+        &format!("{monitor_dir}/{}.ppm", case.label),
+    )?;
+    if case.mode.is_some() {
+        // Row 1 holds the title in white, drawn at 8 pixels a cell.
+        let lit = (8..16)
+            .flat_map(|y| (8..400).map(move |x| (x, y)))
+            .filter(|&(x, y)| frame.pixel(x, y) == Some(0xFF_FFFF))
+            .count();
+        if lit < 100 {
+            return Err(format!("the title is not drawn: {lit} white pixels"));
+        }
+    }
+    // The monitor closes with the machine, so the key's own reply is moot.
+    let _ = hmp.key("esc");
+    observer.wait_line(
+        "power: reboot via the 8042 reset line",
+        Instant::now() + KEY_STEP_TIMEOUT,
+    )
+}
+
+fn keys(hmp: &mut Hmp, text: &str) -> Result<(), String> {
+    for c in text.chars() {
+        let key = match c {
+            '@' => "shift-2".into(),
+            '.' => "dot".into(),
+            '-' => "minus".into(),
+            '\n' => "ret".into(),
+            c => c.to_string(),
+        };
+        hmp.key(&key).map_err(|e| format!("sendkey {key}: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_payload_goes_right_before_boot() {
+        let cfg = "    multiboot2 /boot/kernel.elf\n    boot\n";
+        assert_eq!(
+            with_payload(cfg, "text").unwrap(),
+            "    multiboot2 /boot/kernel.elf\n    set gfxpayload=text\n    boot\n"
+        );
+        assert!(with_payload("", "text").is_err());
+    }
+
+    #[test]
+    fn only_the_network_card_is_taken_out() {
+        let args = [
+            "-netdev",
+            "user,id=net0",
+            "-device",
+            "e1000,netdev=net0",
+            "-device",
+            "usb-kbd",
+        ];
+        assert_eq!(
+            without_network(args.map(String::from).to_vec()),
+            ["-device", "usb-kbd", "-nic", "none"]
+        );
+    }
+}

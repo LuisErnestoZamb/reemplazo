@@ -1289,6 +1289,8 @@ pub fn modeset_to_boot_framebuffer(
                     width: mode.hdisplay,
                     height: mode.vdisplay,
                     pitch: regs.dspstride_bytes,
+                    // The modeset programs this plane format itself.
+                    layout: Some(mmpolicy::rgb::RgbLayout::NATIVE),
                     ..fb
                 });
             }
@@ -1466,7 +1468,7 @@ pub fn aperture_readback_test() {
         }
         let _ = fb.write_pixel(x, y, pat);
         let back = fb.read_pixel(x, y).unwrap_or(0xFFFF_FFFF);
-        let pass = back == pat;
+        let pass = back == fb.shown(pat);
         if pass {
             ok += 1;
         }

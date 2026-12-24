@@ -208,14 +208,14 @@ fn prove_user_window(compositor: &mut Compositor) -> Result<(), WmError> {
         if guard.compositor.present() != Err(CompositorError::UserBlitFailed) {
             return Err(WmError::UserProofRefusal);
         }
-        let actual = fb::framebuffer()
-            .ok_or(WmError::NoFramebuffer)?
+        let screen = fb::framebuffer().ok_or(WmError::NoFramebuffer)?;
+        let actual = screen
             .read_pixel(client_x, client_y)
             .ok_or(WmError::ReadbackMismatch {
                 x: client_x,
                 y: client_y,
             })?;
-        if actual != top_left {
+        if actual != screen.shown(top_left) {
             return Err(WmError::ReadbackMismatch {
                 x: client_x,
                 y: client_y,

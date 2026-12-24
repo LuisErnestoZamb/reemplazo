@@ -25,6 +25,13 @@ pub(crate) fn covers(dev: &pci::Device) -> bool {
     id == NIC.load(Ordering::Relaxed)
 }
 
+/// True for a device this kernel cannot drive. Bridges and performance
+/// counters run without a driver.
+pub(crate) fn is_missing(dev: &pci::Device) -> bool {
+    let (_, needs_driver) = crate::hwdetect::classify(dev);
+    needs_driver && !covers(dev) && !matches!(dev.class, 0x06 | 0x11)
+}
+
 /// Look at every optional device. Absent hardware means no output.
 pub(crate) fn init(scan: &Scan) {
     crate::ehci::inspect(scan);

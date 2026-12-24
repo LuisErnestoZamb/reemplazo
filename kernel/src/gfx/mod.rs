@@ -47,6 +47,16 @@ impl Drop for CompositorBorrow {
     }
 }
 
+fn supported(info: &crate::fb::FramebufferInfo) -> bool {
+    (800..=BACK_BUFFER_WIDTH).contains(&info.width)
+        && (600..=BACK_BUFFER_HEIGHT).contains(&info.height)
+}
+
+/// Can this screen show the graphical desktop?
+pub fn available() -> bool {
+    crate::fb::framebuffer().is_some_and(|screen| supported(&screen.info()))
+}
+
 /// Install the kernel's one compositor and take its one-shot back buffer.
 ///
 /// The WM calls this before its event loop; B2's ring-3 modes call it before
@@ -56,11 +66,7 @@ pub fn install_compositor() -> Result<(), CompositorError> {
     let _borrow = CompositorBorrow::acquire();
     let framebuffer = crate::fb::framebuffer().ok_or(CompositorError::NoFramebuffer)?;
     let info = framebuffer.info();
-    if info.width < 800
-        || info.height < 600
-        || info.width > BACK_BUFFER_WIDTH
-        || info.height > BACK_BUFFER_HEIGHT
-    {
+    if !supported(&info) {
         return Err(CompositorError::UnsupportedGeometry);
     }
     let surface =
