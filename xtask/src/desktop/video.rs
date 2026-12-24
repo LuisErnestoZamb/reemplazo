@@ -13,7 +13,7 @@ use super::*;
 
 /// The service's own example address; nothing real is ever sent.
 const EMAIL: &str = "ana@example.com";
-const TOKEN: &str = "tok-7f3q";
+pub(super) const TOKEN: &str = "tok-7f3q";
 pub(super) const TEXT_WINDOW: u64 = 0xb8000;
 /// DHCP, DNS, the TLS handshake under emulation and the reply.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(45);
@@ -165,13 +165,6 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
     {
         return Err(format!("the kernel did not report {mode:?}"));
     }
-    if observer.lines.iter().any(|line| line.contains(TOKEN)) {
-        return Err("the token reached the serial port".into());
-    }
-    // How the header of every JSON web token starts.
-    if observer.lines.iter().any(|line| line.contains("eyJ")) {
-        return Err("the access token reached the serial port".into());
-    }
     Ok(())
 }
 
@@ -221,6 +214,13 @@ pub(super) fn boot(
     if let Err(e) = std::fs::write(&log, observer.lines.join("\n")) {
         eprintln!("xtask: cannot save {}: {e}", log.display());
     }
+    if observer.lines.iter().any(|line| line.contains(TOKEN)) {
+        return Err("the token reached the serial port".into());
+    }
+    // How the header of every JSON web token starts.
+    if observer.lines.iter().any(|line| line.contains("eyJ")) {
+        return Err("the access token reached the serial port".into());
+    }
     verdict?;
     if observer.fatal {
         return Err("fatal marker in the serial log".into());
@@ -230,6 +230,51 @@ pub(super) fn boot(
         return Err("the network card's presence was misreported".into());
     }
     Ok(observer)
+}
+
+/// Fill in the account console that comes before the tabs. With `network` the
+/// service has to accept the account; without it, nothing opens the tabs.
+pub(super) fn sign_in(
+    root: &Path,
+    port: u16,
+    iso_dir: &Path,
+    monitor_dir: &str,
+    network: bool,
+    observer: &mut Observer,
+) -> Result<(), String> {
+    observer.wait_line("SETUP_CONSOLE_OK", Instant::now() + BOOT_TIMEOUT)?;
+    let mut hmp = Hmp::connect_to(port, Instant::now() + KEY_STEP_TIMEOUT)
+        .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
+    let cells = vga_text_address(root)?;
+    let expect = |hmp: &mut Hmp, wanted: &[&str]| {
+        expect_text(hmp, cells, iso_dir, monitor_dir, "account.bin", wanted)
+    };
+    expect(&mut hmp, &["Inicia sesion para entrar", "Correo:  _"])?;
+    keys(&mut hmp, &format!("{EMAIL}\n{TOKEN}"))?;
+    let hidden = "*".repeat(TOKEN.len());
+    expect(&mut hmp, &[EMAIL, &hidden])?;
+    keys(&mut hmp, "\n")?;
+    observer.wait_line("SETUP_SIGN_IN_DONE", Instant::now() + SIGN_IN_TIMEOUT)?;
+    if network {
+        let accepted = |line: &String| line.contains("setup: sign-in Accepted");
+        if !observer.lines.iter().any(accepted) {
+            return Err("the account service did not accept the example account".into());
+        }
+        return Ok(());
+    }
+    // Keys that do something elsewhere, and time for the tabs to open.
+    keys(&mut hmp, "\t\nx")?;
+    std::thread::sleep(Duration::from_secs(3));
+    expect(&mut hmp, &["No hay red", &hidden])?;
+    observer.drain();
+    if observer
+        .lines
+        .iter()
+        .any(|line| line.contains(WINDOW_MARKER))
+    {
+        return Err("the tabs opened without an account".into());
+    }
+    Ok(())
 }
 
 /// The tabs are drawn and answer a click.

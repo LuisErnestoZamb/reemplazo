@@ -72,7 +72,13 @@ fn exchange(stack: &mut Stack, body: &[u8]) -> Outcome {
         Ok(ReadFlow::Continue)
     });
     let outcome = match result {
-        Ok((200, _)) if parse_session(&reply[..got]).is_some() => Outcome::Accepted,
+        Ok((200, _)) => match parse_session(&reply[..got]) {
+            Some(session) => {
+                crate::session::keep(session.access_token, session.expires_in);
+                Outcome::Accepted
+            }
+            None => Outcome::ServerError(200),
+        },
         Ok((400 | 401 | 403 | 422, _)) => Outcome::Rejected,
         Ok((status, _)) => Outcome::ServerError(status),
         Err(why) => {

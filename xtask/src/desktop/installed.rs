@@ -6,10 +6,14 @@
 //! Each boot adds to the editor's file and is then killed; the file must have
 //! it all at the end, also after a save cut in the middle (issue #40).
 //!
+//! The tabs ask for an account first (issue #35). The first boot of the disk
+//! signs in with the service's example account, which needs internet; the next
+//! ones enter with the saved session, also without a network.
+//!
 //! QEMU's card does not report its cable to the driver, so "cable out" here is
 //! a network where nobody answers; only the sky2 shows a missing link.
 
-use super::video::{TEXT_WINDOW, boot, expect_text, keys, tabs};
+use super::video::{TEXT_WINDOW, TOKEN, boot, expect_text, keys, sign_in, tabs};
 use super::*;
 use crate::disk::{FilesPart, old_start, verify_installed_image, write_target_image};
 use crate::lane_common::{monitor_port, monitor_port_n};
@@ -17,6 +21,8 @@ use crate::qemu::{qemu_invocation, qemu_invocation_disk};
 
 struct Case {
     label: &'static str,
+    /// Nobody has signed in on this disk yet.
+    signs_in: bool,
     card: bool,
     cable: bool,
     /// What the kernel says when a program needs the network.
@@ -34,6 +40,7 @@ struct Case {
 const CASES: [Case; 3] = [
     Case {
         label: "installed-online",
+        signs_in: true,
         card: true,
         cable: true,
         dhcp: Some("dhcp: lease 10.0.2.15/24"),
@@ -48,6 +55,7 @@ const CASES: [Case; 3] = [
     },
     Case {
         label: "installed-no-cable",
+        signs_in: false,
         card: true,
         cable: false,
         dhcp: Some("dhcp: no answer"),
@@ -58,6 +66,7 @@ const CASES: [Case; 3] = [
     },
     Case {
         label: "installed-no-card",
+        signs_in: false,
         card: false,
         cable: false,
         dhcp: None,
@@ -87,7 +96,14 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
     for (i, case) in CASES.iter().enumerate() {
         notes.insert_str(0, case.types);
         let result = run(root, &iso_dir, &target, case).and_then(|()| {
+            let image = std::fs::read(&target).map_err(|e| e.to_string())?;
+            if image.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()) {
+                return Err("the typed token is on the disk".into());
+            }
             let part = FilesPart::open(&target)?;
+            if !part.has_session() {
+                return Err("the session is not on the disk".into());
+            }
             let files = part.files();
             let mut want: std::collections::BTreeMap<_, _> = case
                 .left
@@ -126,22 +142,27 @@ fn unmarked_disk(sectors: u32) -> Vec<u8> {
     disk
 }
 
-/// Leave the menu alone: it has to start the tabs, and write on no disk.
+/// Leave the menu alone: it has to ask for an account, start the tabs only with
+/// one, and write on no disk.
 fn try_it(root: &Path, iso_dir: &Path, disks: &[&Path; 2]) -> Result<(), String> {
     let read = || disks.map(|disk| std::fs::read(disk).map_err(|e| e.to_string()));
     let before = read();
     let container = vm_container(root, "smoke-desktop-install");
-    let invocation = qemu_invocation(root, &iso_dir.join("os.iso"), &container, disks, &[])
-        .ok_or("cannot prepare QEMU")?;
     let port = monitor_port(root);
-    boot(
-        root,
-        iso_dir,
-        "try",
-        true,
-        invocation,
-        |observer, monitor_dir| tabs(port, iso_dir, monitor_dir, "try", observer).map(drop),
-    )?;
+    for (label, network) in [("try-offline", false), ("try", true)] {
+        let invocation = qemu_invocation(root, &iso_dir.join("os.iso"), &container, disks, &[])
+            .ok_or("cannot prepare QEMU")?;
+        let drive = |observer: &mut Observer, monitor_dir: &str| {
+            sign_in(root, port, iso_dir, monitor_dir, network, observer)?;
+            if network {
+                observer.wait_line("session: not on the disk, only in memory", Instant::now())?;
+                tabs(port, iso_dir, monitor_dir, label, observer)?;
+            }
+            Ok(())
+        };
+        boot(root, iso_dir, label, network, invocation, drive)
+            .map_err(|e| format!("{label}: {e}"))?;
+    }
     if read() != before {
         return Err("trying the system wrote on a disk".into());
     }
@@ -280,7 +301,14 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case) -> Result<(), Stri
     // The disk boots use the second monitor port.
     let port = monitor_port_n(root, 2);
     let drive = |observer: &mut Observer, monitor_dir: &str| {
+        if case.signs_in {
+            sign_in(root, port, iso_dir, monitor_dir, true, observer)?;
+            observer.wait_line("session: saved", Instant::now())?;
+        }
         let mut hmp = tabs(port, iso_dir, monitor_dir, case.label, observer)?;
+        if !case.signs_in {
+            observer.wait_line("session: restored", Instant::now())?;
+        }
         if case.card && !case.cable {
             hmp.command("set_link net0 off")
                 .map_err(|e| format!("cannot take the cable out: {e}"))?;

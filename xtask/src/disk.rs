@@ -1126,6 +1126,12 @@ impl FilesPart {
         files
     }
 
+    /// Somebody signed in on this disk.
+    pub(crate) fn has_session(&self) -> bool {
+        let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
+        filestore::load_session(self, &mut buf).is_some()
+    }
+
     /// Cut the power in the middle of saving `path`.
     pub(crate) fn cut_save(&self, path: &str) -> Result<(), String> {
         struct Cut<'a>(&'a FilesPart);

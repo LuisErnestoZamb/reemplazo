@@ -47,8 +47,10 @@ const _: () = assert!(vfs::MAX_FILES <= u32::BITS as usize);
 static mut STATE: Option<State> = None;
 
 fn state() -> Option<&'static mut State> {
-    // SAFETY: single core. `mount` runs before the first program; afterwards
-    // only system calls get here, with interrupts off, and none of them keeps
+    // SAFETY: single core. `mount` and then `session` run on the boot path,
+    // before the first program. Afterwards only system calls and the end of a
+    // program that faulted in ring 3 get here, with interrupts off, and no
+    // hardware interrupt handler does. None of them keeps
     // the reference or reaches this function again while it holds one.
     unsafe { (*addr_of_mut!(STATE)).as_mut() }
 }
@@ -121,6 +123,24 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
         })
     };
     commit(None);
+}
+
+/// The sign-in session a previous boot saved. Programs have no way to it.
+pub(crate) fn load_session() -> Option<Vec<u8>> {
+    let state = state()?;
+    let session = filestore::load_session(&state.part, &mut state.buf).map(<[u8]>::to_vec);
+    crate::tls::wipe(&mut state.buf[..]);
+    session
+}
+
+/// `false` when there is no disk for it or the disk did not take it.
+pub(crate) fn save_session(session: &[u8]) -> bool {
+    let Some(state) = state() else {
+        return false;
+    };
+    let saved = filestore::save_session(&state.part, &mut state.buf, session);
+    crate::tls::wipe(&mut state.buf[..]);
+    saved
 }
 
 /// Whether `slot` would be lost if the machine went off. A file still being

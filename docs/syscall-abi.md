@@ -197,6 +197,9 @@ the table above records.
 
 ### Notes on individual rows
 
+- **78 `driver_info`**: an entry's state is 0 (detected, runs without a driver of
+  ours), 1 (loaded), 2 (working) or 3 (needs a driver and has none: the same ones
+  the account console counts, `kernel/src/drivers.rs::is_missing`).
 - **0 `write` is the console write**, not a filesystem write: fd `1` and `2` are the
   same console and fd `0` is refused with `EINVAL`. The buffer must be UTF-8; a
   non-UTF-8 payload is refused with `EINVAL` rather than reinterpreted

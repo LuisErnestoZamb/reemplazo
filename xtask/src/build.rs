@@ -819,13 +819,15 @@ boot
 ";
 
 /// The same for a disk installed from the user ISO, which starts the desktop.
-/// The kernel takes the `desktop` flag from a module's name and never reads
-/// that module, so the one file serves for both.
+/// The kernel takes the `desktop` and `account` flags from a module's name and
+/// never reads that module, so the one file serves for all. `account` asks for
+/// a signed-in account before the tabs (issue #35).
 const DESKTOP_EARLY_CFG: &str = "\
 search --no-floppy --file /KERNEL.ELF --set=root
 multiboot2 /KERNEL.ELF
 module2 /DESKTOP.ELF hello
 module2 /DESKTOP.ELF desktop
+module2 /DESKTOP.ELF account
 boot
 ";
 

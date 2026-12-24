@@ -214,6 +214,8 @@ pub(crate) enum ModuleKind {
     Install,
     /// The install screen of the user ISO (issue #41).
     Setup,
+    /// The desktop starts only with a signed-in account (issue #35).
+    Account,
     /// q35 chipset test lane: flag module whose cmdline selects the q35
     /// boot branch — `bootinfo` classifies by name and never reads the
     /// payload bytes.
@@ -241,6 +243,7 @@ impl ModuleKind {
             "production" => Self::Production,
             "install" => Self::Install,
             "setup" => Self::Setup,
+            "account" => Self::Account,
             "q35" => Self::Q35,
             _ => Self::Other,
         }

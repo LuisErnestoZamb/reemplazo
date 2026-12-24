@@ -62,6 +62,7 @@ mod rtc;
 mod screenshot;
 mod second_core;
 mod services;
+mod session;
 mod setup_console;
 mod shell;
 mod sky2;
@@ -724,6 +725,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
 
     if desktop {
         crate::userland::storage::mount(ata::inventory(scan));
+        session::restore();
         // The user ISO and the installed system: skip the internet-only boot
         // proofs and hand the network stack to the real user-desktop ELF. Local test
         // fixtures use IP literals, so no DNS/TLS whitelist changes are needed.
@@ -751,7 +753,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
                 serial_println!("hw: desktop: the console is NOT visible in this graphics mode");
                 crate::logdisk::log(0xAC, b"setup console: not visible in this graphics mode");
             }
-            setup_console::run(stack.as_mut());
+            setup_console::run(stack.as_mut(), false);
+            halt(); // it only returns for the desktop
+        }
+        if boot.modules.contains(ModuleKind::Account) && !session::exists() {
+            setup_console::run(stack.as_mut(), true);
         }
         // Packet 52 I2: the desktop uses the same pointer bring-up as the tab
         // shell. USB HID boot-pointer reports cover the MacBook trackpad; the

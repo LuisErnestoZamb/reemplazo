@@ -280,3 +280,73 @@ fn files_are_saved_in_an_order_a_power_cut_can_stop_anywhere() {
     assert_eq!(deleted.next(None), Some(0));
     assert_eq!(Pending::default().next(Some(usize::MAX)), None);
 }
+
+fn session(disk: &Ram) -> Option<Vec<u8>> {
+    load_session(disk, &mut buffer()).map(<[u8]>::to_vec)
+}
+
+/// `bytes` is nowhere on the disk.
+fn is_gone(disk: &Ram, bytes: &[u8]) -> bool {
+    let all = disk.bytes.borrow();
+    !all.windows(bytes.len()).any(|window| window == bytes)
+}
+
+#[test]
+fn the_session_is_kept_apart_from_the_files() {
+    let disk = Ram::new();
+    assert_eq!(session(&disk), None);
+    assert!(save_session(&disk, &mut buffer(), b"secret-1"));
+    assert!(!disk.cached.get(), "still in the drive's cache");
+    assert_eq!(session(&disk).as_deref(), Some(&b"secret-1"[..]));
+    // Nobody finds it among the files, and they are still new.
+    let (mut store, found) = mount(&disk);
+    assert!(store.is_new() && found.is_empty());
+    let full = vec![7u8; DATA_CAP];
+    for slot in 0..SLOTS {
+        for _ in 0..2 {
+            assert!(put(
+                &mut store,
+                &disk,
+                slot,
+                &std::format!("/{slot}"),
+                &full
+            ));
+        }
+    }
+    assert_eq!(session(&disk).as_deref(), Some(&b"secret-1"[..]));
+    // Either copy is enough, also when the other stops reading.
+    for (copy, good_reads) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        disk.bad.set((place(SESSION, copy), good_reads));
+        assert_eq!(session(&disk).as_deref(), Some(&b"secret-1"[..]));
+    }
+    disk.bad.set((u32::MAX, 0));
+    assert!(!save_session(&disk, &mut buffer(), b""));
+    assert!(!save_session(&disk, &mut buffer(), &[1; DATA_CAP + 1]));
+    assert!(Store::format(&disk));
+    assert!(session(&disk).is_none() && is_gone(&disk, b"secret"));
+}
+
+#[test]
+fn a_new_session_replaces_every_trace_of_the_old_one() {
+    let old = [b"old".repeat(400), b"tail".to_vec()].concat();
+    let base = Ram::new();
+    assert!(save_session(&base, &mut buffer(), &old));
+    let base = base.bytes.into_inner();
+    let sectors = 2 * (RECORD_SECTORS as usize - 1 + 2);
+    for backwards in [false, true] {
+        // One more than it writes, so that the last one is not cut.
+        for cut in 0..=sectors + 1 {
+            let disk = Ram::with(base.clone(), cut, backwards);
+            let saved = save_session(&disk, &mut buffer(), b"new");
+            disk.left.set(usize::MAX);
+            let found = session(&disk).unwrap();
+            assert!(found == old || found == b"new", "cut {cut} {backwards}");
+            assert_eq!(saved, cut > sectors, "cut {cut} {backwards}");
+            if saved {
+                assert!(found == b"new" && is_gone(&disk, b"old") && is_gone(&disk, b"tail"));
+            }
+            assert!(save_session(&disk, &mut buffer(), b"later"));
+            assert_eq!(session(&disk).as_deref(), Some(&b"later"[..]));
+        }
+    }
+}

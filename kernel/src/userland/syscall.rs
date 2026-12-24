@@ -511,6 +511,8 @@ mod driver_info {
         DriverLoaded = 1,
         /// Driver initialized and device operational.
         Ok = 2,
+        /// The device needs a driver and there is none.
+        Missing = 3,
     }
 
     /// Packed driver info entry (80 bytes).
@@ -549,9 +551,11 @@ mod driver_info {
     /// Classify a device and determine its driver state.
     fn classify_device(dev: &PciDevice) -> (DriverState, [u8; 64]) {
         let (driver_name, needs_driver) = hwdetect::classify(dev);
-        let covered = drivers::covers(dev);
-        let state = if covered {
+        let state = if drivers::covers(dev) {
             DriverState::Ok
+        } else if drivers::is_missing(dev) {
+            // The same devices as on the account console.
+            DriverState::Missing
         } else if needs_driver || matches!(dev.class, 0x06 | 0x11) {
             // Bridges and performance counters run without a driver of ours.
             DriverState::Detected

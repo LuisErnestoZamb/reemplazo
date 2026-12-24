@@ -6,6 +6,9 @@
 //! touched. A checksum covers the whole record: a half-written copy does not
 //! count, in whatever order the drive wrote its sectors.
 //!
+//! The sign-in session has a place of its own after the files. It is never
+//! handed over with them, so no program can read it (issue #35).
+//!
 //! No crate fits: FAT, which the system partition uses, updates its tables in
 //! place and a cut can lose the old file with the new one.
 
@@ -28,8 +31,12 @@ pub const PATH_CAP: usize = 256;
 /// One copy of one slot: a header sector and the data.
 pub const RECORD_BYTES: usize = SECTOR + DATA_CAP;
 const RECORD_SECTORS: u32 = (RECORD_BYTES / SECTOR) as u32;
+/// Where the sign-in session goes, in the same format as a file.
+const SESSION: usize = SLOTS;
+/// No file has this path: theirs start with a slash.
+const SESSION_PATH: &[u8] = b"session";
 /// What the partition needs at least.
-pub const SECTORS: u32 = RECORD_SECTORS * 2 * SLOTS as u32;
+pub const SECTORS: u32 = RECORD_SECTORS * 2 * (SLOTS as u32 + 1);
 
 /// What the installer sets aside, a round number of MiB.
 pub const PARTITION_SECTORS: u32 = SECTORS.next_multiple_of(2048);
@@ -163,11 +170,86 @@ fn record(kind: Kind, buf: &Buffer) -> Record<'_> {
     }
 }
 
+/// Write one copy of one slot. The data is already in
+/// `buf[SECTOR..SECTOR + data_len]`.
+fn write(
+    disk: &impl Disk,
+    buf: &mut Buffer,
+    (slot, copy): (usize, u32),
+    seq: u64,
+    kind: Kind,
+    path: &[u8],
+    data_len: usize,
+) -> bool {
+    let end = used(data_len);
+    buf[SECTOR + data_len..end].fill(0);
+    let header = &mut buf[..SECTOR];
+    header.fill(0);
+    header[..8].copy_from_slice(&MAGIC);
+    header[SEQ..SEQ + 8].copy_from_slice(&seq.to_le_bytes());
+    header[KIND] = match kind {
+        Kind::Free => 0,
+        Kind::File => 1,
+        Kind::Dir => 2,
+    };
+    header[PATH_LEN..PATH_LEN + 2].copy_from_slice(&(path.len() as u16).to_le_bytes());
+    header[DATA_LEN..DATA_LEN + 4].copy_from_slice(&(data_len as u32).to_le_bytes());
+    header[PATH..PATH + path.len()].copy_from_slice(path);
+    let crc = crc32(&buf[..end]);
+    buf[CRC..CRC + 4].copy_from_slice(&crc.to_le_bytes());
+    disk.write(place(slot, copy), &buf[..end]) && disk.flush()
+}
+
+/// The good copies of the session, the one saved last first.
+fn find_session(disk: &impl Disk, buf: &mut Buffer) -> [Option<Current>; 2] {
+    let mut copies = [0, 1].map(|copy| load(disk, SESSION, copy, buf));
+    copies.sort_unstable_by_key(|found| core::cmp::Reverse(found.map(|found| found.seq)));
+    copies
+}
+
+/// The session saved last, if there is one.
+pub fn load_session<'a>(disk: &impl Disk, buf: &'a mut Buffer) -> Option<&'a [u8]> {
+    let found = find_session(disk, buf)
+        .into_iter()
+        .flatten()
+        .find(|found| reload(disk, SESSION, found.copy, buf))?;
+    Some(record(found.kind, buf).data).filter(|data| !data.is_empty())
+}
+
+/// Replace the session. A power cut leaves the old one or the new one; when it
+/// returns `true`, no copy of the old one is left.
+pub fn save_session(disk: &impl Disk, buf: &mut Buffer, data: &[u8]) -> bool {
+    if data.is_empty() || data.len() > DATA_CAP {
+        return false;
+    }
+    let (first, seq) = find_session(disk, buf)[0].map_or((0, 0), |old| (1 - old.copy, old.seq));
+    [first, 1 - first].into_iter().zip(1..).all(|(copy, more)| {
+        // What the old one leaves past the end of a shorter new one.
+        buf[SECTOR..].fill(0);
+        if !disk.write(place(SESSION, copy) + 1, &buf[SECTOR..]) {
+            return false;
+        }
+        buf[SECTOR..SECTOR + data.len()].copy_from_slice(data);
+        let seq = seq.saturating_add(more);
+        write(
+            disk,
+            buf,
+            (SESSION, copy),
+            seq,
+            Kind::File,
+            SESSION_PATH,
+            data.len(),
+        )
+    })
+}
+
 impl Store {
-    /// Make the partition an empty store. Whatever it held is gone.
+    /// Make the partition an empty store. Whatever it held is gone, and the
+    /// session is overwritten, not only forgotten.
     pub fn format(disk: &impl Disk) -> bool {
         let blank = [0u8; SECTOR];
         (0..SLOTS).all(|slot| (0..2).all(|copy| disk.write(place(slot, copy), &blank)))
+            && (place(SESSION, 0)..SECTORS).all(|sector| disk.write(sector, &blank))
             && disk.flush()
     }
 
@@ -281,26 +363,10 @@ impl Store {
             return false;
         }
         let copy = self.slots[slot].map_or(0, |current| 1 - current.copy);
-        let end = used(data_len);
-        buf[SECTOR + data_len..end].fill(0);
-        let header = &mut buf[..SECTOR];
-        header.fill(0);
-        header[..8].copy_from_slice(&MAGIC);
-        header[SEQ..SEQ + 8].copy_from_slice(&self.next_seq.to_le_bytes());
-        header[KIND] = match kind {
-            Kind::Free => 0,
-            Kind::File => 1,
-            Kind::Dir => 2,
-        };
-        header[PATH_LEN..PATH_LEN + 2].copy_from_slice(&(path.len() as u16).to_le_bytes());
-        header[DATA_LEN..DATA_LEN + 4].copy_from_slice(&(data_len as u32).to_le_bytes());
-        header[PATH..PATH + path.len()].copy_from_slice(path);
-        let crc = crc32(&buf[..end]);
-        buf[CRC..CRC + 4].copy_from_slice(&crc.to_le_bytes());
         // Used up even if the save fails: the copy may have reached the disk.
         let seq = self.next_seq;
         self.next_seq = seq.saturating_add(1);
-        if !disk.write(place(slot, copy), &buf[..end]) || !disk.flush() {
+        if !write(disk, buf, (slot, copy), seq, kind, path, data_len) {
             return false;
         }
         self.slots[slot] = Some(Current {

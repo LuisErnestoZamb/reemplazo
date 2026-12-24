@@ -639,7 +639,7 @@ x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
   can lose the old file with the new one.
 - Limits: 32 files and directories of 32 KiB. They cost 1 MiB of memory.
 - Without that partition the files are temporary and the editor says so.
-- **Not decided:** where the session of #35 is kept. Until then only in memory.
+- Where the session of #35 is kept: D-63.
 
 ## D-62 — an unmarked disk can be allowed on the install screen (operator, 2026-12-24)
 
@@ -651,3 +651,17 @@ x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
 - The shell's `install` / `netinstall` and the boot proofs still need the marker.
 
 **Still binding:** D-9. No agent installs over Debian without explicit confirmation.
+
+## D-63 — a signed-in account is required, and its session is on disk (issue #35; operator, 2026-12-24)
+
+- The user ISO and a disk installed from it start the tabs only with a session.
+  There is no way to skip it. The `account` boot module asks for it; the test
+  ISOs do not carry it.
+- What the service grants is saved, never the token the user types. It goes in
+  the files' partition after the files, where no program can read it. The disk
+  is not encrypted: whoever has the machine can read it. The operator accepts it.
+- Trying the system from the ISO on a machine that has it installed uses that
+  disk's files and session.
+- A saved session opens the tabs without a network, and also after it expired:
+  the service grants one hour, and asking at every boot is what saving avoids.
+  (The agent's reading of the decision, not yet confirmed by the operator.)

@@ -527,6 +527,11 @@ mod tests {
         // The drivers tab: nothing without a driver may read as loaded.
         let syscall = code("kernel/src/userland/syscall.rs");
         assert!(syscall.contains("needs_driver || matches!(dev.class, 0x06 | 0x11)"));
+        // And it counts the same missing drivers as the account console.
+        assert!(syscall.contains("} else if drivers::is_missing(dev) {"));
+        assert!(
+            code("kernel/src/setup_console.rs").contains("filter(|dev| drivers::is_missing(dev))")
+        );
         assert!(!raw("kernel/src/hwdetect.rs").contains("SD controller"));
     }
 

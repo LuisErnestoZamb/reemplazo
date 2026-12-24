@@ -297,7 +297,13 @@ pub(crate) fn user_grub_config(desktop: &str) -> Result<String, String> {
             "    module2 /boot/setup.flag setup\n    boot\n",
             1,
         );
-    let entry = entry.replacen(title, "menuentry \"Probar reemplazo sin instalar\" {", 1);
+    let entry = entry
+        .replacen(title, "menuentry \"Probar reemplazo sin instalar\" {", 1)
+        .replacen(
+            "    boot\n",
+            "    module2 /boot/desktop.flag account\n    boot\n",
+            1,
+        );
     let head = desktop[..at].replacen("set timeout=0", "set timeout=10", 1);
     Ok(format!("{head}{entry}\n\n{install}\n"))
 }
@@ -2497,6 +2503,7 @@ mod tests {
             .expect("two entries");
         assert!(try_it.contains("set timeout=10") && try_it.contains("Probar"));
         assert!(!try_it.contains("setup.flag"), "trying must not install");
+        assert!(try_it.contains("desktop.flag account\n    boot\n}"));
         assert!(install.contains("setup.flag setup\n    boot\n}"));
         assert!(install.contains("module2 /boot/kernel.elf payload"));
     }

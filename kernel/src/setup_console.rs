@@ -1,7 +1,8 @@
-//! The temporary setup console: what a machine shows when its screen cannot
-//! hold the graphical desktop (issue #34).
+//! The account console. It opens before the desktop on a system nobody has
+//! signed in to (issue #35), and it is all a machine shows when its screen
+//! cannot hold the graphical desktop (issue #34).
 //!
-//! It shows on a text screen, and on a graphics screen `fb` can draw on but
+//! In the second case it shows on a text screen, and on a graphics screen `fb` can draw on but
 //! the desktop does not fit. In a graphics mode `fb` refuses, nothing shows.
 //!
 //! It asks for the account's email and token, checks them with the account
@@ -67,8 +68,10 @@ impl core::fmt::Write for Row {
     }
 }
 
-/// Run the console until Escape restarts the machine.
-pub(crate) fn run(mut stack: Option<&mut Stack>) -> ! {
+/// Run the console. `desktop` says that the desktop comes next: then it returns
+/// once the service accepted the account. There is no other way past it, and
+/// Escape restarts the machine.
+pub(crate) fn run(mut stack: Option<&mut Stack>, desktop: bool) {
     let network = stack.is_some();
     // On a graphics screen too small or too large for the desktop, the text
     // cells reach the panel through the mirror.
@@ -78,7 +81,7 @@ pub(crate) fn run(mut stack: Option<&mut Stack>) -> ! {
     vga::set_owned(true);
     vga::clear_screen();
     let mut form = Form::new();
-    draw(&form, network);
+    draw(&form, network, desktop);
     loop {
         vga::idle_flush();
         let Some(key) = keyboard::next_event() else {
@@ -96,7 +99,7 @@ pub(crate) fn run(mut stack: Option<&mut Stack>) -> ! {
             _ => continue,
         };
         let sign_in = form.apply(input);
-        draw(&form, network);
+        draw(&form, network, desktop);
         if sign_in {
             vga::idle_flush();
             let outcome = match stack.as_deref_mut() {
@@ -108,12 +111,17 @@ pub(crate) fn run(mut stack: Option<&mut Stack>) -> ! {
             form.finish(outcome);
             // Keys typed while it was busy were not meant for the next field.
             while keyboard::next_event().is_some() {}
-            draw(&form, network);
+            if desktop && form.step == Step::Done {
+                vga::clear_screen();
+                vga::set_owned(false);
+                return;
+            }
+            draw(&form, network, desktop);
         }
     }
 }
 
-fn draw(form: &Form, network: bool) {
+fn draw(form: &Form, network: bool, desktop: bool) {
     let Some((cols, rows)) = vga::dims() else {
         return;
     };
@@ -126,12 +134,20 @@ fn draw(form: &Form, network: bool) {
     line(
         3,
         NORMAL,
-        "Este equipo todavia no puede mostrar el escritorio.",
+        if desktop {
+            "Inicia sesion para entrar en el sistema."
+        } else {
+            "Este equipo todavia no puede mostrar el escritorio."
+        },
     );
     line(
         4,
         NORMAL,
-        "Escribe los datos de tu cuenta para pedir los drivers que faltan.",
+        if desktop {
+            "Escribe el correo y el token de tu cuenta."
+        } else {
+            "Escribe los datos de tu cuenta para pedir los drivers que faltan."
+        },
     );
 
     // One column stays free for the cursor.
