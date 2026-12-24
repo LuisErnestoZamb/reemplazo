@@ -111,7 +111,21 @@ mod tests {
         assert!(!mm.contains("table_count: self.table_count"));
         let spawn = code("kernel/src/userland/spawn.rs");
         let free = block_after(&spawn, "fn free_slot(", "spawn.rs");
-        index_of(free, "reap(child)", "free_slot");
+        index_of(free, "reap_orphans()", "free_slot");
+        // An orphan's memory goes when anybody ends or waits, but never while
+        // the processor is still on it.
+        let orphans = block_after(&spawn, "fn reap_orphans(", "spawn.rs");
+        let loaded = index_of(orphans, "!memory::is_loaded(", "reap_orphans");
+        assert!(loaded < index_of(orphans, "reap(child)", "reap_orphans"));
+        for caller in ["fn terminate(", "fn sys_waitpid(", "fn sys_wait_any("] {
+            let body = block_after(&spawn, caller, "spawn.rs");
+            index_of(body, "reap_orphans()", caller);
+        }
+        let end = block_after(&spawn, "fn terminate(", "spawn.rs");
+        assert!(
+            index_of(end, "publish_exit(pid, code)", "terminate")
+                < index_of(end, "reap_orphans()", "terminate")
+        );
     }
 
     #[test]
@@ -164,20 +178,19 @@ mod tests {
         );
     }
 
-    /// It used to restart the computer after four minutes without a key.
+    /// It used to restart the computer after four minutes without a key, and
+    /// then on Esc. Now nothing the user does ends it: only a machine where it
+    /// cannot work at all does.
     #[test]
-    fn the_desktop_only_leaves_when_asked_to() {
+    fn the_desktop_only_leaves_when_it_cannot_work() {
         let main = code("user/desktop/src/main.rs");
-        let leaves = |text: &str| text.matches("summary(").count();
-        assert_eq!(leaves(&main), 3, "the function and its two Esc calls");
-        let key = block_after(&main, "fn handle_key(", "main.rs");
-        let esc = block_after(key, "if key == sys::KEY_ESC", "handle_key");
-        assert_eq!(leaves(esc), 2);
+        let exits = |text: &str| text.matches("sys::exit(").count();
+        let fatal = block_after(&main, "fn fatal(", "main.rs");
         let entry = block_after(&main, "fn main()", "main.rs");
         let event_loop = block_after(entry, "    loop {", "main");
-        assert_eq!(leaves(event_loop), 0);
-        assert!(!event_loop.contains("sys::time("), "no timed exit");
-        let exits = main.matches("sys::exit(").count();
-        assert_eq!(exits, 4, "`summary` and three failures");
+        assert_eq!((exits(fatal), exits(entry), exits(&main)), (1, 1, 2));
+        assert_eq!(exits(event_loop), 0, "the exit is before the loop");
+        let shell = code("user/desktop/src/shell.rs");
+        assert_eq!(exits(&shell), 0);
     }
 }

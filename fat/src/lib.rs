@@ -115,6 +115,7 @@ pub mod format;
 /// FS3's directory + long-name half: mkdir, nested paths, LFN writes and
 /// the alias rules live here.
 pub mod tree;
+pub use dir::DirItem;
 pub use format::{FormatOpts, Geometry, format_fat16, geometry, geometry_with};
 /// The write half (FS2): [`write::Stamp`] and the writer's module docs
 /// (ordering, naming rule, refusals) live here.

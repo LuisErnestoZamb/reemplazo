@@ -912,6 +912,14 @@ that makes "install" mean "bootable".
   `mbi` unit tests now 9 (4 range + 5 module) plus its 10 adversarial `tests/hostile.rs`
   cases.
 
+### 8.6.1 The desktop's programs: `/APPS` (issue #42)
+
+An ISO with a desktop carries its programs as the boot module `apps`, a ustar archive of
+`<NAME>.ELF` files. Every install copies them to `/APPS/<NAME>.ELF` on p2 and reads them
+back like the other files. `check_room` counts them, and their directory, before the first
+write, also for the network installs. A disk boot has no such module: the kernel lists
+`/APPS` and reads a program only when somebody opens it.
+
 ### 8.7 shell-install landed — the guided builtins (`disks` / `install` / `netinstall`)
 
 §7.1's interactive path is in: three builtins in `kernel/src/shell.rs` on top of

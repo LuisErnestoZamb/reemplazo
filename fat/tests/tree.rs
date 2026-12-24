@@ -1118,3 +1118,69 @@ fn oracle_randomized_tree_matches_a_model() {
         ..(RESERVED as usize + 2 * FAT_SECTORS as usize) * SECTOR];
     assert_eq!(fat0, fat1, "FAT mirrors diverged");
 }
+
+// --- Listing a directory -------------------------------------------------
+
+fn listing(fs: &Fat16<'_, Mem>, path: &str) -> Result<Vec<([u8; 11], Kind, u32)>, Error> {
+    let mut out = Vec::new();
+    fs.read_dir(path, |item| out.push((item.short, item.kind, item.size)))?;
+    Ok(out)
+}
+
+#[test]
+fn read_dir_gives_files_and_directories_and_nothing_else() {
+    let mem = Mem::new(image());
+    let fs = mount(&mem);
+    fs.write_file_all("/APPS/DRIVERS.ELF", &[1; 5000], STAMP)
+        .unwrap();
+    fs.write_file_all("/APPS/SUB/X.TXT", b"x", STAMP).unwrap();
+    fs.write_file_all("/APPS/a long name.elf", b"long", STAMP)
+        .unwrap();
+
+    // `.` and `..`, the free slots and the long name's own entries stay out.
+    let found = listing(&fs, "/APPS").unwrap();
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert_eq!(found[0], (*b"DRIVERS ELF", Kind::File, 5000));
+    assert_eq!(found[1], (*b"SUB        ", Kind::Dir, 0));
+    assert_eq!((found[2].1, found[2].2), (Kind::File, 4));
+
+    let root = listing(&fs, "/").unwrap();
+    assert!(root.contains(&(*b"APPS       ", Kind::Dir, 0)), "{root:?}");
+
+    assert_eq!(listing(&fs, "/NOTHERE"), Err(Error::NotFound));
+    assert_eq!(listing(&fs, "/APPS/DRIVERS.ELF"), Err(Error::Path));
+}
+
+#[test]
+fn read_dir_follows_the_chain_and_refuses_a_cyclic_one() {
+    let mem = Mem::new(image());
+    let fs = mount(&mem);
+    // 4 KiB clusters hold 128 entries, two of them `.` and `..`.
+    for n in 0..200 {
+        fs.write_file_all(&format!("/D/F{n}.TXT"), b"", STAMP)
+            .unwrap();
+    }
+    assert_eq!(listing(&fs, "/D").unwrap().len(), 200);
+
+    let head = (0..ROOT_ENTRIES)
+        .map(|slot| root_raw(&mem, slot))
+        .find(|raw| name_of(raw) == b"D          ")
+        .map(|raw| cluster_of(&raw))
+        .unwrap();
+    let second = u32::from(fat_of(&mem, head));
+    // Fill the second cluster, so that no free slot ends the scan, and point
+    // it back at the first.
+    for slot in 0..SPC * 16 {
+        let off = cluster_off(second) + slot as usize * 32;
+        let entry = raw_entry(b"FULL    ", b"TXT", 0x20, 0, 0);
+        mem.data.borrow_mut()[off..off + 32].copy_from_slice(&entry);
+    }
+    fat_set(&mut mem.data.borrow_mut(), second, head as u16);
+    let fs = mount(&mem);
+    // It ends at the limit of a directory, however many clusters there are.
+    // Two of the 256 entries of each turn are `.` and `..`.
+    let mut given = 0;
+    let result = fs.read_dir("/D", |_| given += 1);
+    assert_eq!(result, Err(Error::BadChain));
+    assert_eq!(given, 65536 / 256 * 254);
+}

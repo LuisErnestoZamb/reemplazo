@@ -155,7 +155,7 @@ use smoltcp::socket::tcp;
 use smoltcp::wire::Ipv4Address;
 use url::Url;
 
-pub(crate) use disk::GptDev;
+pub(crate) use disk::{GptDev, Part, system_partition};
 use disk::{check_room, check_size, fatal, fatal_msg, install_payload, prepare, prepare_target};
 use mock::{DOWNLOAD, DOWNLOAD_CAP, NET_SCRATCH};
 pub(crate) use mock::{netinstall_run, netprove};
@@ -922,6 +922,7 @@ pub(crate) fn netprove_https(
     let count = parse_tar(archive, &mut files)?;
     serial_println!("netinstall: payload carries {count} files");
     preflight(&files[..count])?;
+    check_room(target, &files[..count], payloads)?;
 
     install_payload(target, &files[..count], payloads);
     Ok(())

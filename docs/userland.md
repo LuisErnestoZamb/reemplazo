@@ -34,7 +34,7 @@ Estado: **hito 1 completado** (`e53295e`).kernel+apps separados por una frontera
 | 4 · FS | ✅ (mergeado) | syscalls 10–15, fds opacos por PID, volumen RAM acotado, `user/edit` con readback byte-exacto; deuda: volumen FAT-backed real, `Seek`, persistencia |
 | 5 · red/TLS | ✅ (mergeado) | syscalls 16–21, handles opacos por PID con generación, pool backing exclusivo, puertos efímeros rotados por generación, whitelist de hosts, waits TLS/plain acotados, `USER_NET_OK`; deuda: prueba específica de contención entre dos PIDs, `tls_open` fail-closed con `FATAL` en boot proofs, migrar AI |
 | 6 · git/ssh/instalador | ✅ código (slot compartido) | syscalls 22–27 (`Spawn/Waitpid/Kill/IpcSend/Recv/Close`), `user/git` con hijo real + readback byte-exacto; `Kill` termina el PCB, exit/fault liberan sockets/TLS/fds/IPC/consola y cada child se reaper una vez; deuda: `/GIT.ELF` usa el slot único del módulo `hello`, `USER_GIT_OK` tiene su propio `smoke-git` dedicado, falta segundo módulo/p2 FAT-backed; migrar ABI a `userlib` |
-| 7 · corte total | 🚧 desktop ring 3 | `reemplazo-desktop` + `desktoptest`: tabs chat/editor/terminal, save/readback + truncado; falta migrar el shell completo, init/multi-ELF y `USER_ONLY_OK`; **conservar los boot proofs** de la cadena de 27 o convertirlos en módulos `#[cfg]` |
+| 7 · corte total | 🚧 desktop ring 3 | `reemplazo-desktop` + `desktoptest`: una pestaña por programa, cada uno un proceso cargado al abrirlo desde el módulo `apps` o `/APPS` del disco (issue #42, `kernel/src/userland/apps.rs`); chat, editor y terminal aún sin convertir; falta migrar el shell completo, init/multi-ELF y `USER_ONLY_OK`; **conservar los boot proofs** de la cadena de 27 o convertirlos en módulos `#[cfg]` |
 
 ## Deuda y decisiones
 

@@ -1305,9 +1305,10 @@ fn drive(
         // §8-#10(c), F2: re-open the crash tab — a **fresh spawn after the
         // crash**, with the shell's two surfaces and the demo's one already
         // live. It exercises three reclamation invariants at once:
-        //   * the crashed tab's surface must be pruned by `prune_dead` before
-        //     the new create (2 + 1 + 1 == the registry's MAX_SURFACES = 4;
-        //     a missed prune is ENOMEM → `TABSHELL_OPEN_FAILED -12`);
+        //   * the crashed tab's surface is pruned by `prune_dead`. Since the
+        //     registry holds ten surfaces (issue #42) a missed prune no longer
+        //     fails this create; `the_kernel_holds_no_program_and_frees_a_
+        //     finished_one` pins the prune at reap instead;
         //   * the crashed PCB slot is recycled with a new generation, so the
         //     masked IPC handle is exercised again on a second recycled slot;
         //   * the PCB slot itself is reused by the new spawn.

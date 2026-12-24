@@ -256,6 +256,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // here, before the first frame can be handed out.
     memory::init(&boot);
     memory::selftest(&boot); // MEM_OK
+    crate::userland::apps::capture(&boot);
     heap::init(); // carve a contiguous run, init the global heap
     heap::prove_alloc(); // ALLOC_OK — before the network chain
 
@@ -725,6 +726,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
 
     if desktop {
         crate::userland::storage::mount(ata::inventory(scan));
+        crate::userland::apps::mount();
         session::restore();
         // The user ISO and the installed system: skip the internet-only boot
         // proofs and hand the network stack to the real user-desktop ELF. Local test

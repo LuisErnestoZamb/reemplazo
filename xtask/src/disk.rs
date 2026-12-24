@@ -928,6 +928,39 @@ fn host_git_accepts_pack(
     true
 }
 
+/// `/APPS` on the system partition has the programs of `archive`, byte by byte,
+/// and nothing else. Returns how many.
+fn installed_programs<D: fat::BlockDevice>(
+    fs: &fat::Fat16<'_, D>,
+    archive: &[u8],
+) -> Result<usize, String> {
+    use mmpolicy::apps;
+    let programs = apps::read_archive(archive)?;
+    let mut found = Vec::new();
+    match fs.read_dir(apps::DIR, |item| found.push(item)) {
+        Err(fat::Error::NotFound) if programs.is_empty() => return Ok(0),
+        result => result.map_err(|e| format!("{}: {e:?}", apps::DIR))?,
+    }
+    for item in &found {
+        let known = apps::Name::from_short(&item.short).and_then(|name| programs.find(name));
+        if known.is_none() {
+            let name = String::from_utf8_lossy(&item.short);
+            return Err(format!("{} has {name:?}, not in the image", apps::DIR));
+        }
+    }
+    for (name, want) in programs.iter() {
+        let mut path = [0; apps::MAX_PATH];
+        let path = name.path(&mut path);
+        let mut got = vec![0; want.len()];
+        match fs.read_file(path, &mut got) {
+            Ok(n) if n == want.len() && got == want => {}
+            Ok(n) => return Err(format!("{path} differs ({n} bytes read)")),
+            Err(e) => return Err(format!("{path}: {e:?}")),
+        }
+    }
+    Ok(found.len())
+}
+
 /// Host-side verification of `target.img` after the VM passed —
 /// docs/installer.md §7.3's "assert after QEMU exits". Parses the
 /// GPT with `gptwire` (independent of the kernel process that wrote
@@ -1041,6 +1074,17 @@ pub(crate) fn verify_installed_image(path: &Path, fixtures: bool) -> bool {
             Ok(n) if n == want.len() && got == want => {}
             Ok(n) => return fail(format_args!("/DESKTOP.ELF differs ({n} bytes read)")),
             Err(e) => return fail(format_args!("/DESKTOP.ELF: {e:?}")),
+        }
+    }
+    // And the programs its desktop opens: these files, no other one.
+    let archive = repo_root().join("target/iso-root/boot/apps.tar");
+    if archive.exists() {
+        let checked = std::fs::read(&archive)
+            .map_err(|e| format!("cannot read {}: {e}", archive.display()))
+            .and_then(|tar| installed_programs(&fs, &tar));
+        match checked {
+            Ok(count) => println!("smoke-install: /APPS has the image's {count} programs"),
+            Err(e) => return fail(e),
         }
     }
     // I1b: the disk is *bootable*, not merely populated — LBA0 must be
@@ -1264,6 +1308,34 @@ fn verify_grub_image(img: &MemImage, p1_first: u64, p2: &gptwire::Partition) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_installed_programs_are_the_images_and_no_other() {
+        let elf = [&b"\x7fELF"[..], &[7; 9000]].concat();
+        let archive = crate::apps::archive(&[("DRIVERS", elf.clone())]).unwrap();
+
+        let img = MemImage::new(DISK_IMAGE_BYTES as usize);
+        let options = fat::FormatOpts {
+            label: b"REEMPLAZO  ",
+            volume_id: 1,
+            hidden_sectors: 0,
+            min_sectors_per_cluster: 16,
+        };
+        fat::format_fat16(&img, &options).unwrap();
+        let fs = fat::Fat16::mount(&img).unwrap();
+        assert!(installed_programs(&fs, &archive).is_err(), "no directory");
+        fs.write_file_all("/APPS/DRIVERS.ELF", &elf, SOURCE_STAMP)
+            .unwrap();
+        assert_eq!(installed_programs(&fs, &archive), Ok(1));
+        fs.write_file("/APPS/DRIVERS.ELF", &elf[..9000], SOURCE_STAMP)
+            .unwrap();
+        assert!(installed_programs(&fs, &archive).is_err(), "cut short");
+        fs.write_file("/APPS/DRIVERS.ELF", &elf, SOURCE_STAMP)
+            .unwrap();
+        fs.write_file("/APPS/TESTAPP.ELF", &elf, SOURCE_STAMP)
+            .unwrap();
+        assert!(installed_programs(&fs, &archive).is_err(), "one more");
+    }
 
     /// Host-side proof of the formatter↔reader contract, before any VM
     /// runs: the image `write_disk_image` emits must mount through the

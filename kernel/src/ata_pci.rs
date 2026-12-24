@@ -205,6 +205,10 @@ impl PciIde {
     }
 
     /// Read one or more 512-byte sectors. Exactly one command per sector.
+    ///
+    /// `#[inline(never)]`: a row of the stack budget gate
+    /// (`xtask/src/stack_budget.rs`), which needs its symbol.
+    #[inline(never)]
     pub(crate) fn read_sectors(&self, lba: u32, buf: &mut [u8]) -> bool {
         let count = buf.len() / 512;
         if self.sectors == 0

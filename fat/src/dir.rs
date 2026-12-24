@@ -278,7 +278,88 @@ fn short_matches(raw: &[u8; 32], component: &str) -> bool {
         .all(|(&r, &w)| r.to_ascii_uppercase() == w)
 }
 
+/// 2 MiB of 32-byte entries, the FAT specification's limit.
+const MAX_DIR_ENTRIES: u32 = 65536;
+
+/// One entry of [`Fat16::read_dir`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirItem {
+    /// The raw 8.3 name: base and extension, each padded with spaces.
+    pub short: [u8; 11],
+    pub kind: Kind,
+    /// Size in bytes, 0 for a directory.
+    pub size: u32,
+}
+
 impl<'a, D: BlockDevice + ?Sized> Fat16<'a, D> {
+    /// Call `each` with every file and directory in the directory `path`, in
+    /// the order they are stored. `.` and `..` are left out. Only the 8.3 names
+    /// are given: a caller that needs a long name has to know it.
+    ///
+    /// A FAT directory has at most 65536 entries, so a longer walk is a cyclic
+    /// chain: [`Error::BadChain`].
+    pub fn read_dir(&self, path: &str, mut each: impl FnMut(DirItem)) -> Result<(), Error> {
+        let mut cluster = if path == "/" {
+            None
+        } else {
+            let entry = self.resolve(path)?.ok_or(Error::NotFound)?;
+            if !entry.is_dir() {
+                return Err(Error::Path);
+            }
+            if entry.first_cluster < 2 {
+                return Err(Error::BadDirectory);
+            }
+            Some(entry.first_cluster)
+        };
+        let mut seen = 0u32;
+        loop {
+            let slots = match cluster {
+                None => self.root_entries,
+                Some(_) => self.cluster_bytes / 32,
+            };
+            for slot in 0..slots {
+                seen += 1;
+                if seen > MAX_DIR_ENTRIES {
+                    return Err(Error::BadChain);
+                }
+                let at = match cluster {
+                    None => self.root_byte(slot)?,
+                    Some(cluster) => self.cluster_byte(cluster)? + u64::from(slot) * 32,
+                };
+                let mut raw = [0u8; 32];
+                read_bytes(self.dev, at, &mut raw)?;
+                match raw[0] {
+                    0x00 => return Ok(()),
+                    0xE5 | b'.' => continue,
+                    _ => {}
+                }
+                // A volume label, or a piece of a long name.
+                if raw[11] & 0x08 != 0 {
+                    continue;
+                }
+                let entry = DirEntry::from_raw(&raw)?;
+                let mut short = [0; 11];
+                short.copy_from_slice(&raw[..11]);
+                each(DirItem {
+                    short,
+                    kind: if entry.is_dir() {
+                        Kind::Dir
+                    } else {
+                        Kind::File
+                    },
+                    size: entry.size,
+                });
+            }
+            let Some(current) = cluster else {
+                return Ok(());
+            };
+            match classify(self.fat_entry(current)?)? {
+                Next::Eoc => return Ok(()),
+                Next::Data(next) => cluster = Some(next),
+            }
+        }
+    }
+
     /// What does `path` name? [`Error::NotFound`] when nothing does;
     /// otherwise [`Kind::Dir`] or [`Kind::File`] — the read-side check a
     /// caller uses instead of attempting a read that would fail with

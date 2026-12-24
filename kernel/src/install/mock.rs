@@ -124,6 +124,7 @@ pub(crate) fn netinstall_run(
     // Validate every output name and require a bootable kernel before
     // install_payload performs the first GPT/FAT write.
     preflight(&files[..count]).map_err(alloc::string::String::from)?;
+    check_room(target, &files[..count], payloads)?;
 
     install_payload(target, &files[..count], payloads);
     Ok(())

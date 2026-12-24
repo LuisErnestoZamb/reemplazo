@@ -15,7 +15,7 @@
 //!
 //! # What is derived, and what is declared
 //!
-//! - Derived: every function frame (prologue pushes + every immediate
+//! - Derived: every function frame (every push + every immediate
 //!   `sub …, %rsp` in the function body — a conservative upper bound, since
 //!   transient alignment reservations are summed rather than netted), every
 //!   call edge between modeled functions, and the asm entry term
@@ -65,7 +65,25 @@ const SYS_MUNMAP: &str = "kernel::userland::syscall::mm::sys_munmap";
 const D5B_MUNMAP: &str = "kernel::userland::syscall::d5b::sys_munmap";
 const TEARDOWN: &str = "kernel::userland::syscall::mm::teardown_pid";
 const SPAWN: &str = "kernel::userland::spawn::dispatch_spawn";
+/// Reading a program from the disk (issue #42), down to the disk driver.
+const APP_OPEN: &str = "kernel::userland::apps::open";
+const FAT_READ_FILE: &str = "<fat::Fat16<kernel::install::disk::Part>>::read_file";
+const FAT_LOCATE: &str = "<fat::Fat16<kernel::install::disk::Part>>::locate";
+const FAT_SCAN_DIR: &str = "<fat::Fat16<kernel::install::disk::Part>>::scan_dir";
+const FAT_READ_BYTES: &str = "fat::read_bytes::<kernel::install::disk::Part>";
+const DISK_READ: &str = "<kernel::ata::Disk>::read_sectors";
+/// The MacBook's disk.
+const PCI_IDE_READ: &str = "<kernel::ata_pci::PciIde>::read_sectors";
+const AHCI_COMMAND: &str = "<kernel::ahci::AhciDisk>::one_command";
+const AHCI_PROGRAM: &str = "<kernel::ahci::AhciDisk>::program";
 const TERMINATE: &str = "kernel::userland::spawn::terminate";
+/// The one place a spawn loads its image, reached directly for a boot module
+/// or a program of the store, and through the file scratch for a user's file.
+const START: &str = "kernel::userland::spawn::start";
+const WITH_ELF_BUF: &str = "kernel::userland::spawn::with_elf_buf::<core::result::Result<u32, i64>, kernel::userland::spawn::spawn_path::{closure#1}>";
+const REAP_ORPHANS: &str = "kernel::userland::spawn::reap_orphans";
+const REAP: &str = "kernel::userland::spawn::reap";
+const RELEASE: &str = "mmpolicy::teardown::release::<kernel::memory::user_space::free_user_space::{closure#0}, kernel::memory::user_space::free_user_space::{closure#1}>";
 const LOAD: &str = "kernel::userland::load::load";
 const EXIT_CURRENT: &str = "kernel::userland::sched::exit_current";
 const SCHED_EXIT: &str = "kernel::userland::sched::exit";
@@ -158,7 +176,61 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "spawn",
         entry: Entry::Syscall,
-        tail: &[SPAWN, LOAD, ELF_PARSE],
+        tail: &[SPAWN, START, LOAD, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "spawn-file",
+        entry: Entry::Syscall,
+        tail: &[SPAWN, WITH_ELF_BUF, START, LOAD, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "reap",
+        entry: Entry::Syscall,
+        tail: &[SPAWN, REAP, RELEASE],
+    },
+    ChainSpec {
+        name: "app-open",
+        entry: Entry::Syscall,
+        tail: &[
+            SPAWN,
+            APP_OPEN,
+            FAT_READ_FILE,
+            FAT_LOCATE,
+            FAT_SCAN_DIR,
+            FAT_READ_BYTES,
+            DISK_READ,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+        ],
+    },
+    ChainSpec {
+        name: "app-open-ide",
+        entry: Entry::Syscall,
+        tail: &[
+            SPAWN,
+            APP_OPEN,
+            FAT_READ_FILE,
+            FAT_LOCATE,
+            FAT_SCAN_DIR,
+            FAT_READ_BYTES,
+            DISK_READ,
+            PCI_IDE_READ,
+        ],
+    },
+    ChainSpec {
+        name: "orphans-exit",
+        entry: Entry::Exit,
+        tail: &[PROCESS_EXIT, TERMINATE, REAP_ORPHANS, REAP, RELEASE],
+    },
+    ChainSpec {
+        name: "orphans-fault",
+        entry: Entry::Irq,
+        tail: &[FAULT_HOOK, TERMINATE, REAP_ORPHANS, REAP, RELEASE],
+    },
+    ChainSpec {
+        name: "orphans-kill",
+        entry: Entry::Syscall,
+        tail: &[SPAWN, TERMINATE, REAP_ORPHANS, REAP, RELEASE],
     },
     ChainSpec {
         name: "mmap",
@@ -434,9 +506,8 @@ fn parse_disassembly(text: &str) -> Result<Tables, String> {
 
     let mut tables = Tables::default();
     let mut current: Option<String> = None;
-    // Per-function prologue state.
-    let mut prologue_pushes = 0usize;
-    let mut prologue_open = true;
+    // Per-function state.
+    let mut pushes = 0usize;
     let mut subs = 0usize;
     let mut callees: BTreeSet<String> = BTreeSet::new();
 
@@ -472,13 +543,12 @@ fn parse_disassembly(text: &str) -> Result<Tables, String> {
             flush(
                 &mut tables,
                 &current,
-                prologue_pushes,
+                pushes,
                 subs,
                 std::mem::take(&mut callees),
             );
             current = Some(canonical_name(name).to_string());
-            prologue_pushes = 0;
-            prologue_open = true;
+            pushes = 0;
             subs = 0;
             continue;
         }
@@ -489,12 +559,10 @@ fn parse_disassembly(text: &str) -> Result<Tables, String> {
             continue;
         }
         let mnemonic = mnemonic.to_ascii_lowercase();
-        if prologue_open {
-            if mnemonic.starts_with("push") {
-                prologue_pushes += 8;
-            } else if mnemonic != "endbr64" {
-                prologue_open = false;
-            }
+        // Every push counts, wherever it is: `isr_common` starts with `cld`,
+        // and a function with an early way out saves its registers after it.
+        if mnemonic.starts_with("push") {
+            pushes += 8;
         }
         if mnemonic.starts_with("sub") {
             // Every reservation is summed: a second `sub` after a stack probe
@@ -514,7 +582,7 @@ fn parse_disassembly(text: &str) -> Result<Tables, String> {
             callees.insert(callee.to_string());
         }
     }
-    flush(&mut tables, &current, prologue_pushes, subs, callees);
+    flush(&mut tables, &current, pushes, subs, callees);
     Ok(tables)
 }
 
@@ -611,6 +679,9 @@ fn declared_entry_hop(from: &str, to: &str) -> bool {
         // the edge would make the teardown measurement fail closed for the
         // wrong reason. Last-thread dispatch uses an ordinary call instead.
         || (from == SYSCALL_HOOK && to == PROCESS_EXIT)
+        // The disk's dispatch is a tail `jmp` too: summing both frames is more
+        // than the stack it uses.
+        || (from == DISK_READ && to == PCI_IDE_READ)
 }
 
 /// Measure every row against a threshold. `cargo xtask check` passes the
@@ -997,6 +1068,22 @@ mod tests {
     }
 
     #[test]
+    fn a_push_after_another_instruction_is_counted() {
+        let text = "\
+0000000000001000 <demo::f>:
+  1000:\tcld
+  1001:\tcmpq\t$2, (%rdi)
+  1005:\tje\t0x1010 <demo::f+0x10>
+  1007:\tpushq\t%rbp
+  1008:\tpushq\t%rbx
+  1009:\tsubq\t$56, %rsp
+  1010:\tretq
+";
+        let tables = parse_disassembly(text).expect("parses");
+        assert_eq!(tables.functions["demo::f"].frame, 16 + 56);
+    }
+
+    #[test]
     fn a_second_reservation_after_a_stack_probe_is_counted() {
         let text = "\
 0000000000001000 <demo::f>:
@@ -1161,8 +1248,8 @@ mod tests {
             .iter()
             .find(|row| row.name == "spawn")
             .expect("spawn row");
-        // 6 names: five 100 B frames around dispatch_inner's 440 B + 5 returns.
-        assert_eq!(spawn.bytes, 184 + 15 + 940 + 5 * 8);
+        // 7 names: six 100 B frames around dispatch_inner's 440 B + 6 returns.
+        assert_eq!(spawn.bytes, 184 + 15 + 1040 + 6 * 8);
     }
 
     /// F2-2's own mutation: a real 512 B growth in `dispatch_inner` must flip
@@ -1204,6 +1291,8 @@ mod tests {
     fn the_shared_process_exit_tail_jump_is_a_declared_edge() {
         assert!(declared_entry_hop(SYSCALL_HOOK, PROCESS_EXIT));
         assert!(!declared_entry_hop(PROCESS_EXIT, SYSCALL_HOOK));
+        assert!(declared_entry_hop(DISK_READ, PCI_IDE_READ));
+        assert!(!declared_entry_hop(DISK_READ, AHCI_COMMAND));
         assert!(!declared_entry_hop(THREAD_DISPATCH, PROCESS_EXIT));
     }
 }

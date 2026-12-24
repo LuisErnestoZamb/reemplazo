@@ -7,8 +7,9 @@
 //! 4 GiB identity map, so the same mechanism works under an arbitrary CR3.
 //!
 //! The anonymous ALLOC_P0 budget is unchanged. A process owns at most two
-//! surfaces and 1024 surface pages; globally four surfaces and 4096
-//! frames bound the registry to at most 16 MiB. Surface VMAs share the existing
+//! surfaces and 1128 surface pages (a full screen and a menu); globally there
+//! are ten surfaces and 7896 frames, at most 30.8 MiB, allocated only while a
+//! surface lives. Surface VMAs share the existing
 //! 16-slot list but charge mmpolicy's separate surface-page counter.
 
 use core::cell::UnsafeCell;
@@ -21,6 +22,7 @@ use mmpolicy::{
 use crate::gfx::Surface as GfxSurface;
 use crate::memory::{self, Frame};
 
+use super::process::MAX_PROCS;
 use super::sched;
 use super::syscall::mm;
 use super::syscall::{EINVAL, ENOENT, ENOMEM, EPERM};
@@ -43,11 +45,17 @@ pub const NR_GFX_FRAMEBUFFER_SIZE: u64 = 79;
 const MAX_WIDTH: u64 = 1280;
 const MAX_HEIGHT: u64 = 800;
 const BYTES_PER_PIXEL: u64 = 4;
-const MAX_SURFACES: usize = 4;
-const MAX_SURFACE_PAGES_GLOBAL: usize = 4096;
+/// The shell's two and one for each program it can open, with some to spare.
+/// An entry costs about 8 KB of static memory. The entries are shared: unlike
+/// the pages below, a process is not sure to find one free.
+const MAX_SURFACES: usize = 10;
+/// Every process but the idle one at its own limit, so that no process can
+/// take from another the pages it may have. This is about pages only.
+const MAX_SURFACE_PAGES_GLOBAL: usize = (MAX_PROCS - 1) * MAX_SURFACE_PAGES_PER_PROCESS;
 
 const _: () = assert!(MAX_WIDTH * MAX_HEIGHT * BYTES_PER_PIXEL == 1000 * PAGE_SIZE);
 const _: () = assert!(MAX_SURFACE_PAGES_PER_MAPPING == 1000);
+const _: () = assert!(MAX_SURFACE_PAGES_GLOBAL == 7896);
 
 /// One registry slot. Zero physical addresses are unused slots; every live
 /// prefix entry was returned by memory::alloc_zeroed and is below 4 GiB.
@@ -199,6 +207,13 @@ fn prune_dead(state: &mut RegistryState) {
             retire(entry);
         }
     }
+}
+
+/// Give back the frames of the surfaces whose owner ended. The other calls do
+/// it on their own; this is for the moment a process is reaped, so that closing
+/// a program returns all of its memory at once.
+pub(super) fn release_dead() {
+    IrqGuard::new().with_state(prune_dead);
 }
 
 /// Resolve a live, owned surface and run `f` under the registry's IF=0 guard.

@@ -355,6 +355,13 @@ fn loader_layout(p: &Process) -> Option<LoaderLayout> {
     })
 }
 
+/// The page-table root of `pid` and the end of its loaded image, which is what
+/// [`crate::memory::free_user_space`] needs once the process is gone.
+pub(super) fn address_space(pid: u32) -> Option<(u64, u64)> {
+    let _guard = IrqGuard::lock();
+    sched_mut().proc(pid).map(|p| (p.cr3_phys, p.brk_end))
+}
+
 /// Publish the destination process's allocator-owned VMA list. PID0 and any
 /// malformed layout clear the validator, so a stale previous list cannot leak
 /// across a context switch.
@@ -1384,9 +1391,8 @@ fn prove_queue_capacity() {
 /// The faulting frame is abandoned on the killed process's own kernel stack
 /// (`idt` passes it in from `CURRENT_FRAME`); it is never resumed and never
 /// re-entered. Frames recorded in the PCB are freed here (the loader's frames
-/// are disjoint from mmap frames). The staged heap ELF's page table is
-/// deliberately **not** freed here: `LoadedProcess` (load.rs) owns the handle,
-/// and PCB-owned address-space teardown is later work.
+/// are disjoint from mmap frames). The page table is **not** freed here: it is
+/// still the loaded one. `spawn::reap` frees a child's address space.
 pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFrame {
     let (killed, resumed) = {
         let _guard = IrqGuard::lock();

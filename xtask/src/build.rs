@@ -24,6 +24,9 @@ const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
     ("net", Some("user-net")),
     ("git", Some("user-git")),
     ("desktop", Some("user-desktop")),
+    ("app", None),
+    ("drivers", Some("user-drivers")),
+    ("testapp", Some("user-testapp")),
     ("tabshell", Some("user-tabshell")),
     ("stdhello", Some("user-stdhello")),
     ("sshd", Some("user-sshd")),
@@ -598,7 +601,7 @@ pub(crate) fn build_user_sshd(root: &Path) -> Option<PathBuf> {
     Some(elf)
 }
 
-/// Build the committed four-tab desktop in its own workspace. Its target dir
+/// Build the desktop in its own workspace. Its target dir
 /// is deliberately crate-local (the demo staging rule), and its ELF is
 /// validated before it can become a boot module.
 fn build_user_desktop(root: &Path) -> Option<PathBuf> {
@@ -878,23 +881,87 @@ pub(crate) fn iso(root: &Path) -> bool {
 /// branch (whose `NETINSTALL_MODE_OK` the lane asserts) never ran.
 pub(crate) fn iso_netinstall(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, false, false, false, false, false, false, false, true,
+        root, false, false, false, false, None, false, false, false, false, true,
     )
 }
 
 /// Dedicated ISO whose one GRUB entry is `reemplazo-desktop` and whose
 /// `hello` module is the actual standalone `user-desktop` ELF.
 pub(crate) fn iso_desktop(root: &Path) -> bool {
+    iso_desktop_with(root, LANE_PROGRAMS)
+}
+
+/// A program of an image: its name in the menu, its crate and its binary.
+type ImageProgram = (&'static str, &'static str, &'static str);
+
+/// What the desktop can open on the image for people, and on the lanes'
+/// (issue #42).
+const USER_PROGRAMS: &[ImageProgram] = &[("DRIVERS", "drivers", "user-drivers")];
+const LANE_PROGRAMS: &[ImageProgram] = &[
+    ("DRIVERS", "drivers", "user-drivers"),
+    ("TESTAPP", "testapp", "user-testapp"),
+];
+
+fn iso_desktop_with(root: &Path, programs: &[ImageProgram]) -> bool {
     iso_inner_ex(
-        root, false, false, false, false, true, false, false, false, false, false,
+        root,
+        false,
+        false,
+        false,
+        false,
+        Some(programs),
+        false,
+        false,
+        false,
+        false,
+        false,
     )
+}
+
+/// Build `programs` and put them into the ISO's tree, before it is packed.
+fn stage_programs(root: &Path, programs: &[ImageProgram]) -> bool {
+    let Some(uroot) = userland_src(root) else {
+        return false;
+    };
+    let mut built = Vec::new();
+    for &(name, dir, binary) in programs {
+        let target = uroot.join("user").join(dir).join("target");
+        let Some(elf) = build_ring3(root, dir, binary, &target) else {
+            return false;
+        };
+        built.push((name, elf));
+    }
+    let staged: Vec<_> = built.iter().map(|(n, elf)| (*n, elf.as_path())).collect();
+    super::apps::stage(root, &staged)
+}
+
+/// Turn the user ISO in `target/iso-root` into the same one with the lanes'
+/// programs. `target/reemplazo.iso` stays as it is.
+pub(crate) fn iso_user_with_lane_programs(root: &Path) -> bool {
+    stage_programs(root, LANE_PROGRAMS) && repack_iso(root)
+}
+
+/// The image for people has its programs, and nothing of the lanes' one.
+fn only_user_programs(iso: &[u8]) -> Result<(), String> {
+    let has = |text: &str| iso.windows(text.len()).any(|w| w == text.as_bytes());
+    for &(name, ..) in USER_PROGRAMS {
+        if !has(&format!("{name}.ELF")) {
+            return Err(format!("{name}.ELF is not in the user ISO"));
+        }
+    }
+    for test in ["TESTAPP.ELF", "testapp: "] {
+        if has(test) {
+            return Err(format!("the user ISO has the lanes' program ({test:?})"));
+        }
+    }
+    Ok(())
 }
 
 /// `cargo xtask iso-user`: the ISO for people, apart from the test ones, as
 /// `target/reemplazo.iso`. Its menu starts the desktop or the install screen,
 /// and a disk installed from it starts the desktop.
 pub(crate) fn iso_user(root: &Path) -> bool {
-    if !iso_desktop(root) {
+    if !iso_desktop_with(root, USER_PROGRAMS) {
         return false;
     }
     let boot = root.join("target/iso-root/boot");
@@ -913,8 +980,16 @@ pub(crate) fn iso_user(root: &Path) -> bool {
     if !repack_iso(root) {
         return false;
     }
+    let iso = root.join("target/iso-root/os.iso");
+    let checked = std::fs::read(&iso)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| only_user_programs(&bytes));
+    if let Err(e) = checked {
+        eprintln!("xtask: {}: {e}", iso.display());
+        return false;
+    }
     let out = root.join("target/reemplazo.iso");
-    if let Err(e) = std::fs::copy(root.join("target/iso-root/os.iso"), &out) {
+    if let Err(e) = std::fs::copy(&iso, &out) {
         eprintln!("xtask: cannot write {}: {e}", out.display());
         return false;
     }
@@ -926,7 +1001,7 @@ pub(crate) fn iso_user(root: &Path) -> bool {
 /// into the WM boot path; the ordinary ISO and all of its assertions stay put.
 pub(crate) fn iso_wm(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, false, false, false, false, true, false, false, false,
+        root, false, false, false, false, None, false, true, false, false, false,
     )
 }
 
@@ -964,7 +1039,7 @@ pub(crate) fn iso_tabshell(root: &Path) -> bool {
         return false;
     }
     if !iso_inner_ex(
-        root, false, false, false, false, false, false, false, false, true, false,
+        root, false, false, false, false, None, false, false, false, true, false,
     ) {
         return false;
     }
@@ -1053,7 +1128,7 @@ fn stage_tabshell_sshd_module(root: &Path) -> bool {
 /// exclusively user-git, not user-desktop.
 pub(crate) fn iso_git(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, false, false, false, true, false, false, false, false,
+        root, false, false, false, false, None, true, false, false, false, false,
     )
 }
 
@@ -1068,7 +1143,7 @@ pub(crate) fn iso_git(root: &Path) -> bool {
 /// image and the desktop's `user-desktop` image.
 pub(crate) fn iso_stdhello(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, true, false, false, false, false, true, false, false,
+        root, false, false, true, false, None, false, false, true, false, false,
     )
 }
 
@@ -1158,7 +1233,7 @@ pub(crate) fn iso_inner(
     shell: bool,
 ) -> bool {
     iso_inner_ex(
-        root, hwtest, user_mode, demo, shell, false, false, false, false, false, false,
+        root, hwtest, user_mode, demo, shell, None, false, false, false, false, false,
     )
 }
 
@@ -1169,7 +1244,7 @@ fn iso_inner_ex(
     user_mode: bool,
     demo: bool,
     shell: bool,
-    desktop: bool,
+    desktop: Option<&[ImageProgram]>,
     git: bool,
     wm: bool,
     stdhello: bool,
@@ -1194,7 +1269,7 @@ fn iso_inner_ex(
     } else {
         None
     };
-    let desktop_elf = if desktop {
+    let desktop_elf = if desktop.is_some() {
         match build_user_desktop(root) {
             Some(elf) => Some(elf),
             None => return false,
@@ -1368,6 +1443,9 @@ fn iso_inner_ex(
         };
         if let Err(e) = std::fs::write(&cfg_path, cfg) {
             eprintln!("xtask desktop: cannot write {}: {e}", cfg_path.display());
+            return false;
+        }
+        if !stage_programs(root, desktop.unwrap_or_default()) {
             return false;
         }
     }
@@ -1583,7 +1661,7 @@ fn iso_inner_ex(
     }
     // I1b: the config embedded in the installed disk's core.img.
     // The desktop needs a graphics mode, which GRUB sets through `vbe`.
-    let (early_cfg, extra_modules) = if desktop {
+    let (early_cfg, extra_modules) = if desktop.is_some() {
         (DESKTOP_EARLY_CFG, "EXTRA_MODULES=vbe")
     } else {
         (GRUB_EARLY_CFG, "EXTRA_MODULES=")
@@ -1740,6 +1818,28 @@ mod tests {
             !stage_body.contains("iso_root.join(INTEROP_KEY_FILE)"),
             "the host private key must never be read from the ISO root"
         );
+    }
+
+    #[test]
+    fn the_lanes_program_is_refused_on_the_user_iso() {
+        assert!(USER_PROGRAMS.iter().all(|(name, ..)| *name != "TESTAPP"));
+        assert!(LANE_PROGRAMS.starts_with(USER_PROGRAMS));
+        assert!(only_user_programs(b"..DRIVERS.ELF..").is_ok());
+        assert!(only_user_programs(b"....").is_err());
+        assert!(only_user_programs(b"DRIVERS.ELF TESTAPP.ELF").is_err());
+        assert!(only_user_programs(b"DRIVERS.ELF testapp: saved").is_err());
+        // The words the check looks for are the ones the program has.
+        let source = std::fs::read_to_string(
+            userland_src(crate::repo_root().as_path())
+                .expect("the userland tree")
+                .join("user/testapp/src/main.rs"),
+        );
+        assert!(source.expect("testapp").contains("\"testapp: "));
+        let body = include_str!("build.rs");
+        let body = &body[body.find("pub(crate) fn iso_user(").expect("iso_user")..];
+        let at = |text: &str| body.find(text).expect(text);
+        assert!(at("USER_PROGRAMS") < at("\n}\n"));
+        assert!(at("only_user_programs(&bytes)") < at("target/reemplazo.iso"));
     }
 
     /// Packet 51 F0 / the 2026-12-08 `smoke-install` lane failure: the

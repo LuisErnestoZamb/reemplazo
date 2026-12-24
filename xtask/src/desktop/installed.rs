@@ -1,10 +1,14 @@
 //! `smoke-desktop-install`: a disk installed from the user ISO starts the
-//! desktop by itself (issue #39). One install with the ISO's install screen
-//! (issue #41) on a disk with the wipe marker and one on a disk without it
-//! (D-62), next to a disk it must not touch, then three boots of the last disk
-//! alone: with a network, with the cable out, and with no network card.
-//! Each boot adds to the editor's file and is then killed; the file must have
-//! it all at the end, also after a save cut in the middle (issue #40).
+//! desktop by itself (issue #39), with its programs in `/APPS` (issue #42).
+//!
+//! First the user ISO itself, which only has the programs for people: tried
+//! without installing, installed with its install screen (issue #41) on a disk
+//! with the wipe marker, next to a disk it must not touch, and started from
+//! that disk. Then the same ISO with the lanes' TESTAPP added, installed on a
+//! disk without the marker (D-62), and three boots of that disk alone: with a
+//! network, with the cable out, and with no network card. In each boot TESTAPP
+//! adds to its file and the machine is then killed; the file must have it all
+//! at the end, also after a save cut in the middle (issue #40).
 //!
 //! The tabs ask for an account first (issue #35). The first boot of the disk
 //! signs in with the service's example account, which needs internet; the next
@@ -13,6 +17,7 @@
 //! QEMU's card does not report its cable to the driver, so "cable out" here is
 //! a network where nobody answers; only the sky2 shows a missing link.
 
+use super::drive::{Bench, Desk};
 use super::video::{TEXT_WINDOW, TOKEN, boot, expect_text, keys, sign_in, tabs};
 use super::*;
 use crate::disk::{FilesPart, old_start, verify_installed_image, write_target_image};
@@ -27,13 +32,13 @@ struct Case {
     cable: bool,
     /// What the kernel says when a program needs the network.
     dhcp: Option<&'static str>,
-    /// Typed at the start of the editor's file.
+    /// Typed at the start of TESTAPP's file.
     types: &'static str,
     /// What the kernel says it loaded.
     files: &'static str,
-    /// Then typed in the terminal.
-    command: &'static str,
-    /// The files left on the disk, besides the editor's: paths and contents.
+    /// Then a key for TESTAPP, and what it says it did.
+    command: Option<(&'static str, &'static str)>,
+    /// The files left on the disk, besides TESTAPP's: paths and contents.
     left: &'static [(&'static str, &'static str)],
 }
 
@@ -47,7 +52,7 @@ const CASES: [Case; 3] = [
         types: "one-",
         files: "files: 0 loaded from ide0, 0 damaged copies",
         // One file takes the name of another.
-        command: "mv /HELLO.TXT /DOC/README.TXT\n",
+        command: Some(("up", "testapp: renamed /HELLO.TXT to /DOC/README.TXT")),
         left: &[
             ("/DOC", ""),
             ("/DOC/README.TXT", "hello from the userland volume\n"),
@@ -61,7 +66,7 @@ const CASES: [Case; 3] = [
         dhcp: Some("dhcp: no answer"),
         types: "two-",
         files: "files: 3 loaded from ide0, 0 damaged copies",
-        command: "rm /DOC/README.TXT\n",
+        command: Some(("down", "testapp: deleted /DOC/README.TXT")),
         left: &[("/DOC", "")],
     },
     Case {
@@ -72,7 +77,7 @@ const CASES: [Case; 3] = [
         dhcp: None,
         types: "three-",
         files: "files: 2 loaded from ide0, 1 damaged copies",
-        command: "echo\n",
+        command: None,
         left: &[("/DOC", "")],
     },
 ];
@@ -85,17 +90,27 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
     let iso_dir = root.join("target/iso-root");
     let other = iso_dir.join("disk.img");
     let target = iso_dir.join("target.img");
-    for (label, marked) in [("marked", true), ("unmarked", false)] {
-        if let Err(e) = install(root, &iso_dir, &other, &target, marked) {
-            eprintln!("smoke-desktop-install: FAIL — install screen, {label} disk: {e}");
-            return false;
-        }
-        println!("smoke-desktop-install: install screen, {label} disk: passed");
+    let user_iso = install(root, &iso_dir, &other, &target, true)
+        .map_err(|e| format!("install screen, marked disk: {e}"))
+        .and_then(|()| run_user(root, &iso_dir, &target));
+    if let Err(e) = user_iso {
+        eprintln!("smoke-desktop-install: FAIL — the user ISO: {e}");
+        return false;
     }
-    let mut notes = String::from("reemplazo user editor\n");
+    println!("smoke-desktop-install: the user ISO, installed on a marked disk: passed");
+    if !build::iso_user_with_lane_programs(root) {
+        return false;
+    }
+    if let Err(e) = install(root, &iso_dir, &other, &target, false) {
+        eprintln!("smoke-desktop-install: FAIL — install screen, unmarked disk: {e}");
+        return false;
+    }
+    println!("smoke-desktop-install: install screen, unmarked disk: passed");
+    let mut notes = format!("{NOTES_LINE}\n");
     for (i, case) in CASES.iter().enumerate() {
+        let before = notes.trim_end().to_string();
         notes.insert_str(0, case.types);
-        let result = run(root, &iso_dir, &target, case).and_then(|()| {
+        let result = run(root, &iso_dir, &target, case, &before).and_then(|()| {
             let image = std::fs::read(&target).map_err(|e| e.to_string())?;
             if image.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()) {
                 return Err("the typed token is on the disk".into());
@@ -126,7 +141,7 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
         println!("smoke-desktop-install: {}: passed", case.label);
     }
     println!(
-        "smoke-desktop-install: PASS — the installed disk starts the tabs and keeps the files"
+        "smoke-desktop-install: PASS — the installed disk starts the desktop, opens its programs and keeps the files"
     );
     true
 }
@@ -156,7 +171,7 @@ fn try_it(root: &Path, iso_dir: &Path, disks: &[&Path; 2]) -> Result<(), String>
             sign_in(root, port, iso_dir, monitor_dir, network, observer)?;
             if network {
                 observer.wait_line("session: not on the disk, only in memory", Instant::now())?;
-                tabs(port, iso_dir, monitor_dir, label, observer)?;
+                tabs(user_bench(port, iso_dir, monitor_dir, label), observer)?;
             }
             Ok(())
         };
@@ -294,61 +309,139 @@ fn install(
     Ok(())
 }
 
-fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case) -> Result<(), String> {
+/// The desktop of the user ISO, which lists only the programs for people.
+fn user_bench<'a>(port: u16, iso_dir: &'a Path, monitor_dir: &'a str, label: &'a str) -> Bench<'a> {
+    Bench {
+        port,
+        iso_dir,
+        monitor_dir,
+        label,
+        programs: &USER_PROGRAMS,
+        tolerance: 0,
+    }
+}
+
+/// Start the disk that the user ISO installed, and open its program.
+fn run_user(root: &Path, iso_dir: &Path, disk: &Path) -> Result<(), String> {
+    let container = vm_container(root, "smoke-desktop-install");
+    let invocation =
+        qemu_invocation_disk(root, iso_dir, &container, disk).ok_or("cannot prepare QEMU")?;
+    let port = monitor_port_n(root, 2);
+    let label = "installed-user";
+    let drive = |observer: &mut Observer, monitor_dir: &str| {
+        sign_in(root, port, iso_dir, monitor_dir, true, observer)?;
+        let desk = tabs(user_bench(port, iso_dir, monitor_dir, label), observer)?;
+        from_the_disk(desk.observer, USER_PROGRAMS.len())
+    };
+    boot(root, iso_dir, label, true, invocation, drive)
+        .map(drop)
+        .map_err(|e| format!("{label}: {e}"))
+}
+
+/// The programs are the ones on the disk: this boot has no module with them.
+fn from_the_disk(observer: &mut Observer, count: usize) -> Result<(), String> {
+    let listed = format!("apps: {count} programs on the disk, 0 ignored");
+    observer.wait_line(&listed, Instant::now())?;
+    let module = |line: &String| line.contains("programs in the boot module");
+    if observer.lines.iter().any(module) {
+        return Err("the installed system has a module with programs".into());
+    }
+    Ok(())
+}
+
+/// Take one connection to 10.0.2.2:80, which is the container's own loopback.
+/// The listener ends with the container.
+fn listen(container: &str) -> Result<(), String> {
+    let nc = ["nc", "-l", "-s", "127.0.0.1", "-p", "80"];
+    let status = std::process::Command::new("docker")
+        .args(["exec", "-d", container])
+        .args(nc)
+        .status()
+        .map_err(|e| format!("cannot start docker: {e}"))?;
+    if !status.success() {
+        return Err("no listener in the container".into());
+    }
+    Ok(())
+}
+
+/// One boot of the installed disk, whose file starts with the line `before`.
+fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> Result<(), String> {
     let container = vm_container(root, "smoke-desktop-install");
     let invocation =
         qemu_invocation_disk(root, iso_dir, &container, disk).ok_or("cannot prepare QEMU")?;
     // The disk boots use the second monitor port.
     let port = monitor_port_n(root, 2);
+    // A QEMU of the host has nobody to listen for it.
+    let server = invocation.2.clone().filter(|_| case.cable);
+    let serves = server.is_some();
     let drive = |observer: &mut Observer, monitor_dir: &str| {
         if case.signs_in {
             sign_in(root, port, iso_dir, monitor_dir, true, observer)?;
             observer.wait_line("session: saved", Instant::now())?;
         }
-        let mut hmp = tabs(port, iso_dir, monitor_dir, case.label, observer)?;
+        let bench = Bench {
+            programs: &LANE_PROGRAMS,
+            ..user_bench(port, iso_dir, monitor_dir, case.label)
+        };
+        let mut desk: Desk<'_> = tabs(bench, observer)?;
+        from_the_disk(desk.observer, LANE_PROGRAMS.len())?;
         if !case.signs_in {
-            observer.wait_line("session: restored", Instant::now())?;
+            desk.observer
+                .wait_line("session: restored", Instant::now())?;
+        }
+        if let Some(container) = &server {
+            listen(container)?;
         }
         if case.card && !case.cable {
-            hmp.command("set_link net0 off")
+            desk.hmp
+                .command("set_link net0 off")
                 .map_err(|e| format!("cannot take the cable out: {e}"))?;
         }
-        // The editor is open, and leaving its tab saves.
-        keys(&mut hmp, case.types)?;
-        // The terminal, where `ping` opens a connection.
-        point_at(
-            &mut hmp,
-            strip_target(&StripState::new(2, None), 1024, Hit::Tab(3)),
-        )?;
-        click(&mut hmp)?;
-        observer.wait_line(
-            "desktop: saved /NOTES.TXT readback=ok",
-            Instant::now() + KEY_STEP_TIMEOUT,
-        )?;
-        observer.wait_line(case.files, Instant::now())?;
-        if observer.lines.iter().any(|line| line.contains(TEMPORARY)) {
-            return Err("the editor calls a file on the disk temporary".into());
+        desk.open_menu("menu-one-open")?;
+        desk.open_row(TESTAPP)?;
+        desk.observer.wait_line(case.files, Instant::now())?;
+        desk.testapp("notes-before", before, Some(""))?;
+        keys(&mut desk.hmp, case.types)?;
+        let typed = format!("{}{before}", case.types);
+        desk.testapp("typed", &typed, Some(""))?;
+        let mark = desk.mark();
+        desk.key("ret")?;
+        desk.line(mark, SAVED)?;
+        desk.testapp("saved", &typed, Some(SAVED))?;
+        if desk.observer.lines.iter().any(|l| l.contains(TEMPORARY)) {
+            return Err("TESTAPP calls a file on the disk temporary".into());
         }
-        keys(&mut hmp, case.command)?;
-        keys(&mut hmp, "ping 10.0.2.2\n")?;
+        if let Some((key, done)) = case.command {
+            let mark = desk.mark();
+            desk.key(key)?;
+            let said = desk.line(mark, done)?;
+            if said != done {
+                return Err(said);
+            }
+        }
+        // It opens a connection, and only then is the network asked for an
+        // address.
+        let quiet = |lines: &[String]| !lines.iter().any(|line| line.starts_with("dhcp: "));
+        if !case.signs_in && !quiet(&desk.observer.lines) {
+            return Err("the network was used before a program needed it".into());
+        }
+        let mark = desk.mark();
+        desk.key("right")?;
         if let Some(line) = case.dhcp {
-            observer.wait_line(line, Instant::now() + KEY_STEP_TIMEOUT)?;
+            desk.observer
+                .wait_line(line, Instant::now() + KEY_STEP_TIMEOUT)?;
         }
         // The desktop goes on after the answer, or without one.
-        keys(&mut hmp, "\t")?;
-        let frame = |hmp: &mut Hmp| {
-            let name = format!("{}.ppm", case.label);
-            capture_window(hmp, &iso_dir.join(&name), &format!("{monitor_dir}/{name}"))
-        };
-        let deadline = Instant::now() + KEY_STEP_TIMEOUT;
-        loop {
-            let first = StripState::new(0, Some(Hit::Tab(3)));
-            let result = frame(&mut hmp).and_then(|frame| assert_strip(&frame, &first));
-            if result.is_ok() || Instant::now() >= deadline {
-                return result;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        let answer = desk.line(mark, "testapp: tcp 10.0.2.2:80 ")?;
+        println!("{}: {answer}", case.label);
+        let connected = answer == "testapp: tcp 10.0.2.2:80 connected";
+        if connected != serves {
+            return Err(format!("a server that listens: {serves}, but {answer:?}"));
         }
+        desk.testapp("after-the-network", &typed, Some(&answer))?;
+        desk.key("tab")?;
+        desk.next_tab();
+        desk.drivers("next-tab")
     };
     boot(root, iso_dir, case.label, case.card, invocation, drive).map(drop)
 }

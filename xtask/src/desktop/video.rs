@@ -3,12 +3,13 @@
 //! machine's firmware could hand over:
 //!
 //! - a 16-bit framebuffer, and a 24-bit one with no network card: the tabs
-//!   are drawn and answer a click;
+//!   are drawn and a program opens in one;
 //! - a framebuffer too small for the desktop, and none at all: the setup console takes the email and the token,
 //!   the token reaches neither the screen nor the serial port, the account
 //!   service answers over HTTPS when there is a network, and Escape
 //!   restarts the machine.
 
+use super::drive::{Bench, Desk};
 use super::*;
 
 /// The service's own example address; nothing real is ever sent.
@@ -154,7 +155,16 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
         invocation,
         |observer, monitor_dir| {
             if case.desktop {
-                tabs(port, iso_dir, monitor_dir, case.label, observer).map(drop)
+                let bench = Bench {
+                    port,
+                    iso_dir,
+                    monitor_dir,
+                    label: case.label,
+                    programs: &LANE_PROGRAMS,
+                    // The step between two neighbouring 5-bit levels.
+                    tolerance: 8,
+                };
+                tabs(bench, observer).map(drop)
             } else {
                 console(root, iso_dir, monitor_dir, case, observer)
             }
@@ -202,6 +212,7 @@ pub(super) fn boot(
         }
     };
     let mut observer = Observer::new(spawn_line_reader(&mut child));
+    observer.serial = child.stdin.take();
     let monitor_dir = if host_qemu() {
         iso_dir.display().to_string()
     } else {
@@ -277,55 +288,16 @@ pub(super) fn sign_in(
     Ok(())
 }
 
-/// The tabs are drawn and answer a click.
-pub(super) fn tabs(
-    port: u16,
-    iso_dir: &Path,
-    monitor_dir: &str,
-    label: &str,
-    observer: &mut Observer,
-) -> Result<Hmp, String> {
-    observer.wait_window_marker(Instant::now() + BOOT_TIMEOUT)?;
-    let mut hmp = Hmp::connect_to(port, Instant::now() + KEY_STEP_TIMEOUT)
-        .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
-    let host = iso_dir.join(format!("{}.ppm", label));
-    let monitor = format!("{monitor_dir}/{}.ppm", label);
-    let wait = |hmp: &mut Hmp, state: StripState| {
-        let deadline = Instant::now() + KEY_STEP_TIMEOUT;
-        loop {
-            let result =
-                capture_window(hmp, &host, &monitor).and_then(|frame| strip_close(&frame, &state));
-            if result.is_ok() || Instant::now() >= deadline {
-                return result;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    };
-    let first = StripState::new(0, None);
-    wait(&mut hmp, first)?;
-    let target = Hit::Tab(2);
-    point_at(&mut hmp, strip_target(&first, 1024, target))?;
-    click(&mut hmp)?;
-    wait(&mut hmp, StripState::new(2, Some(target)))?;
-    Ok(hmp)
-}
-
-/// [`assert_strip`] for a screen with fewer colours: each channel may be off
-/// by the step between two neighbouring 5-bit levels.
-fn strip_close(frame: &wmtest::Ppm, state: &StripState) -> Result<(), String> {
-    require_window_framebuffer(frame)?;
-    for (x, y, want) in strip_probes(state, frame.width as i32) {
-        let got = frame.pixel(x, y).ok_or("a probe is off the screen")?;
-        let near = [16, 8, 0]
-            .iter()
-            .all(|shift| (got >> shift & 0xFF).abs_diff(want >> shift & 0xFF) <= 8);
-        if !near {
-            return Err(format!(
-                "{state:?}: pixel ({x},{y}) expected about #{want:06X}, got #{got:06X}"
-            ));
-        }
-    }
-    Ok(())
+/// The desktop starts empty, its menu lists every program, and one of them
+/// opens in a tab.
+pub(super) fn tabs<'a>(bench: Bench<'a>, observer: &'a mut Observer) -> Result<Desk<'a>, String> {
+    let mut desk = Desk::start(bench, observer)?;
+    desk.home()?;
+    desk.open_menu("menu")?;
+    desk.nothing_started()?;
+    desk.open_row(DRIVERS)?;
+    desk.drivers("drivers")?;
+    Ok(desk)
 }
 
 fn console(

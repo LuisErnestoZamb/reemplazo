@@ -3,6 +3,8 @@
 use super::payload::{PayloadFile, qualify};
 use super::payloads::{GRUB_BOOT_BYTES, GRUB_CORE_CAP, Payloads};
 use super::*;
+use crate::userland::apps;
+use mmpolicy::apps::MAX_PATH;
 
 /// p1 starts at 1 MiB and spans 1 MiB — docs/installer.md §3.2's
 /// `bios_grub` row (1 MiB holds `core.img` ≈172 KB with margin; the
@@ -81,7 +83,7 @@ const DESKTOP_FILE: &str = "DESKTOP.ELF";
 /// second buffer because the network path's *source* bytes live in
 /// [`DOWNLOAD`] and must survive the comparison (the offline path
 /// could use its stack buffers, but one uniform `verify` parameter
-/// keeps the proof identical for both).
+/// keeps the proof identical for both). The largest program fits too.
 static mut VERIFY: [u8; DOWNLOAD_CAP] = [0; DOWNLOAD_CAP];
 
 /// Whole-disk adapter for `gptwire` — sector reads/writes straight
@@ -138,7 +140,7 @@ impl gptwire::Device for GptDev<'_> {
 /// window with `fat::checked_end` before the LBA is computed (and the
 /// drive re-checks against IDENTIFY capacity, `Drive::*_sectors`'
 /// bound).
-struct Part<'a>(
+pub(crate) struct Part<'a>(
     &'a ata::Disk,
     /* first byte */ u64,
     /* bytes */ u64,
@@ -186,6 +188,16 @@ fn p2_window(target: &ata::Disk, first_lba: u64, last_lba: u64) -> Part<'_> {
     Part(target, first_lba * 512, bytes)
 }
 
+/// The partition an installed system starts from (p2) on `disk`.
+pub(crate) fn system_partition(disk: &ata::Disk) -> Option<Part<'_>> {
+    let gpt = gptwire::read(&GptDev(disk)).ok()?;
+    let p2 = gpt
+        .partitions()
+        .iter()
+        .find(|p| p.type_guid == TYPE_BASIC_DATA)?;
+    Some(p2_window(disk, p2.first_lba, p2.last_lba))
+}
+
 /// Capacity check shared by every install path (the boot proofs and the
 /// shell's guided builtins): the layout needs GPT's fixed bookkeeping at
 /// both ends and p2 must reach FAT16's cluster window — see
@@ -212,7 +224,8 @@ fn p2_geometry(target: &ata::Disk) -> Result<fat::Geometry, alloc::string::Strin
         .map_err(|e| alloc::format!("p2 cannot be FAT16: {e:?}"))
 }
 
-/// Refuse, before any write, a disk where `files` and the desktop do not fit.
+/// Refuse, before any write, a disk where `files`, the desktop and the programs
+/// do not fit.
 pub(super) fn check_room(
     target: &ata::Disk,
     files: &[PayloadFile<'_>],
@@ -224,6 +237,8 @@ pub(super) fn check_room(
         .iter()
         .map(|file| file.data.len())
         .chain(payloads.desktop_image().map(<[u8]>::len))
+        .chain(apps::archived().map(|(_, data)| data.len()))
+        .chain(mmpolicy::apps::directory_bytes(apps::archived().count()))
         .map(|len| len.div_ceil(cluster))
         .sum();
     if needed > geometry.clusters as usize {
@@ -406,8 +421,18 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
                 fatal(e);
             }
         }
+        for (name, data) in apps::archived() {
+            let mut path = [0; MAX_PATH];
+            // It also makes the directory, with the first one.
+            if let Err(e) = dst.write_file_all(name.path(&mut path), data, stamp) {
+                fatal(e);
+            }
+        }
     }
-    serial_println!("install: copied {} files", files().count());
+    serial_println!(
+        "install: copied {} files",
+        files().count() + apps::archived().count()
+    );
 
     // --- Step 4: re-mount p2 from scratch, read back byte-exact ---
     // Fresh `Part` + fresh `fat::Fat16`: no state from the writes
@@ -420,13 +445,8 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
         Ok(fs) => fs,
         Err(e) => fatal(e),
     };
-    for file in files() {
-        let mut path = [0u8; 101];
-        let path = match qualify(file.name, &mut path) {
-            Ok(p) => p,
-            Err(e) => fatal(e),
-        };
-        if file.data.len() > VERIFY_LEN {
+    let verify = |path: &str, data: &[u8]| {
+        if data.len() > VERIFY_LEN {
             fatal_msg("verify scratch smaller than a payload file");
         }
         // SAFETY: single-use static (module note); bounded by the
@@ -436,15 +456,25 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
             Ok(n) => n,
             Err(e) => fatal(e),
         };
-        if n != file.data.len() || scratch[..n] != *file.data {
+        if n != data.len() || scratch[..n] != *data {
             serial_println!(
                 "FATAL: install: {} read back {} bytes, expected exactly {}",
                 path,
                 n,
-                file.data.len()
+                data.len()
             );
             crate::halt();
         }
+    };
+    for file in files() {
+        let mut path = [0u8; 101];
+        match qualify(file.name, &mut path) {
+            Ok(path) => verify(path, file.data),
+            Err(e) => fatal(e),
+        }
+    }
+    for (name, data) in apps::archived() {
+        verify(name.path(&mut [0; MAX_PATH]), data);
     }
 
     // --- Step 5: GRUB boot code (I1b) — the commit point, last ---
@@ -609,6 +639,7 @@ fn write_sectors_at(target: &ata::Disk, lba: u64, bytes: &[u8]) -> bool {
 /// file before the read-back (a file bigger than the scratch is a
 /// `FATAL`, never a truncated "pass").
 const VERIFY_LEN: usize = DOWNLOAD_CAP;
+const _: () = assert!(VERIFY_LEN >= mmpolicy::apps::APP_FILE_CAP);
 
 /// Fail-closed: name the refusal and stop the machine, so a broken
 /// install can never look like a passing smoke.

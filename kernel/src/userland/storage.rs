@@ -55,6 +55,11 @@ fn state() -> Option<&'static mut State> {
     unsafe { (*addr_of_mut!(STATE)).as_mut() }
 }
 
+/// The disk that keeps the files, once [`mount`] found it.
+pub(super) fn disk() -> Option<&'static ata::Disk> {
+    state().map(|state| state.part.disk)
+}
+
 /// Make the partition that starts at `first` an empty store.
 pub(crate) fn format(disk: &ata::Disk, first: u32) -> bool {
     Store::format(&Part { disk, first })

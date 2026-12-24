@@ -19,9 +19,9 @@
 //!           foreign-PID socket denial and stale generations
 //!   run     build + iso + boot interactively (serial on stdio; keys
 //!           can also be injected via the printed monitor address)
-//!   desktoptest  boot the real ring-3 desktop; drive all four tabs with
-//!           HMP sendkey and assert VGA cells, saved-file readback and two
-//!           HTTP fixture pages (bounded VM/mock lifetime)
+//!   desktoptest  boot the real ring-3 desktop; open, use, crash and close
+//!           its programs with mouse and keys, and compare the panel's texts,
+//!           the saved files and the free memory
 //!   wmtest  boot the kernel compositor; drive real HMP mouse/keyboard input
 //!           and assert captured PPM pixels through shell return
 //!   stdhello-test  boot the real `user/stdhello` ALLOC_P0 ELF; assert the
@@ -46,6 +46,7 @@ pub(crate) use std::sync::mpsc;
 pub(crate) use std::time::{Duration, Instant};
 
 mod abi;
+mod apps;
 mod ath_pins;
 #[cfg(test)]
 mod bigstack_asm_test;

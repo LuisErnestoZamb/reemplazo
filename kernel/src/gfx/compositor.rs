@@ -10,9 +10,9 @@ use crate::keyboard::Key;
 use crate::mouse::{MouseButtons, MouseEvent};
 
 use mmpolicy::{
-    DamageRect, DamageTracker, client_frame_fits, client_frame_for_title, retire_window_generation,
-    title_fits, title_is_printable_ascii, window_generation_is_usable, window_id_decode,
-    window_id_encode,
+    DamageRect, DamageTracker, client_frame_fits, client_frame_for_title, min_window_frame,
+    retire_window_generation, title_fits, title_is_printable_ascii, window_generation_is_usable,
+    window_id_decode, window_id_encode,
 };
 
 use super::font::{AaFont, BitmapFont, Scale, TextStyle, psf_probe_font};
@@ -476,8 +476,9 @@ impl Compositor {
         {
             return Err(CompositorError::DuplicateWindowId);
         }
-        if window.frame.w < 80
-            || window.frame.h < 60
+        let (min_w, min_h) = min_window_frame(window.title_len);
+        if window.frame.w < min_w
+            || window.frame.h < min_h
             || window.frame.w as usize > self.surface.width()
             || window.frame.h as usize > self.surface.height()
         {

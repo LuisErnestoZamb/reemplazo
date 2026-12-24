@@ -110,7 +110,7 @@ Proven in QEMU (`cargo xtask check` and the smoke lanes):
   against a local mock), ssh client + server with real OpenSSH interop.
 - Installer: ATA PIO + AHCI probes, FAT16 R/W + LFN, GPT, offline and network
   install, bootable installed disk via GRUB I1b, guided shell builtins.
-- Ring-3 userland and a three-tab desktop lane (`smoke-user`, `desktoptest`).
+- Ring-3 userland and a desktop whose programs are separate processes, each in a tab (`smoke-user`, `desktoptest`).
 
 Still open: real-hardware validation of sky2, GMA950, AR5418, and the
 install on the ICH7's disk ([issues #27](https://github.com/LuisErnestoZamb/reemplazo/issues/27),

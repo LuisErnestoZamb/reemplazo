@@ -62,7 +62,7 @@ itself.
 | `cargo xtask smoke-ssh` | the two-VM SSH end-to-end, including the **real OpenSSH interop** client | two QEMUs at once |
 | `cargo xtask stdhello-test` | the ring-3 allocator proof (`ALLOC_P0_OK probes=17 errno=exact`) | run twice |
 | `cargo xtask wmtest` | the window-manager path | |
-| `cargo xtask desktoptest` | the desktop: tab switching, editor save/read-back, terminal echo, **rendered-cell pixel assertions** | |
+| `cargo xtask desktoptest` | the desktop: nothing open at the start, programs opened, switched, saved from, crashed and closed in their tabs, memory given back, **exact text on the panel** | |
 | `cargo xtask smoke-production` | the **production** profile: no GitHub, no mocks, no disks, no slirp | the guest must be left **stopped** |
 
 **Rules for the lanes:**

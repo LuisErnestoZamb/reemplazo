@@ -749,6 +749,39 @@ mod user_space {
         (end > base).then_some((base, end))
     }
 
+    /// Is this the page-table root loaded now?
+    pub fn is_loaded(root_phys: u64) -> bool {
+        current_pml4().is_some_and(|root| root.start_phys() == root_phys)
+    }
+
+    /// Give back the memory of a process that ended ([`mmpolicy::teardown`]):
+    /// the program that ended at `image_end`, its stack and its page tables.
+    /// `None`, with nothing freed, when `root_phys` is no table or is the one
+    /// loaded now.
+    pub fn free_user_space(root_phys: u64, image_end: u64) -> Option<mmpolicy::teardown::Released> {
+        let root = Frame::from_phys(root_phys)?;
+        if current_pml4()? == root {
+            return None;
+        }
+        let loaded = mmpolicy::teardown::Loaded {
+            user_base: USER_BASE,
+            image_end,
+            stack_base: USER_END - USER_STACK_SIZE,
+        };
+        Some(mmpolicy::teardown::release(
+            root_phys,
+            loaded,
+            // Page-table entries only hold frames of this allocator. Another
+            // address reads as an empty table.
+            |table, index| Frame::from_phys(table).map_or(0, |table| read_entry(table, index)),
+            |frame| {
+                if let Some(frame) = Frame::from_phys(frame) {
+                    free(frame);
+                }
+            },
+        ))
+    }
+
     /// Return every frame this table owns (including its root). Never call on
     /// a table still loaded in CR3: switch back to the kernel PML4 first.
     pub fn free_user_page_table(space: &UserPageTable) {

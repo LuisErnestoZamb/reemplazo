@@ -1,0 +1,564 @@
+//! A running desktop in the hands of a lane: every action a person can take,
+//! each followed by a look at the panel for exactly what it must cause.
+
+use super::screen::{self, OpenMenu, Shown, View};
+use super::*;
+
+/// Longest wait for a program to open: the shell's own limit is 5 s, and the
+/// clock of an emulated machine is not the host's.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What the kernel said about the memory of a program that ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Returned {
+    pub(super) pid: u32,
+    pub(super) freed: u32,
+    pub(super) kept: u32,
+    pub(super) free: u32,
+}
+
+impl Returned {
+    /// From `apps: pid 2 gave back 60 frames, 0 kept, 50000 free`.
+    fn parse(line: &str) -> Option<Self> {
+        let rest = line.trim_end().strip_prefix("apps: pid ")?;
+        let (pid, rest) = rest.split_once(" gave back ")?;
+        let (freed, rest) = rest.split_once(" frames, ")?;
+        let (kept, free) = rest.strip_suffix(" free")?.split_once(" kept, ")?;
+        Some(Self {
+            pid: pid.parse().ok()?,
+            freed: freed.parse().ok()?,
+            kept: kept.parse().ok()?,
+            free: free.parse().ok()?,
+        })
+    }
+}
+
+/// Where a lane drives the machine and leaves its captures.
+#[derive(Clone, Copy)]
+pub(super) struct Bench<'a> {
+    pub(super) port: u16,
+    pub(super) iso_dir: &'a Path,
+    /// `iso_dir`, as QEMU knows it.
+    pub(super) monitor_dir: &'a str,
+    pub(super) label: &'a str,
+    /// The names in the menu, in its order.
+    pub(super) programs: &'static [&'static str],
+    /// How far each colour channel may be off.
+    pub(super) tolerance: u32,
+}
+
+pub(super) struct Desk<'a> {
+    pub(super) hmp: Hmp,
+    pub(super) observer: &'a mut Observer,
+    bench: Bench<'a>,
+    size: (i32, i32),
+    pointer: (i32, i32),
+    /// What the panel has to show now.
+    pub(super) shown: Shown,
+}
+
+impl<'a> Desk<'a> {
+    /// Wait for the desktop's window. Touches nothing on the machine.
+    pub(super) fn start(bench: Bench<'a>, observer: &'a mut Observer) -> Result<Self, String> {
+        observer.wait_window_marker(Instant::now() + BOOT_TIMEOUT)?;
+        let hmp = Hmp::connect_to(bench.port, Instant::now() + KEY_STEP_TIMEOUT)
+            .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
+        let mut desk = Self {
+            hmp,
+            observer,
+            bench,
+            size: (0, 0),
+            pointer: (0, 0),
+            shown: Shown::default(),
+        };
+        let view = desk.view()?;
+        require_window_framebuffer(&view.frame)
+            .map_err(|e| format!("the desktop's framebuffer: {e}"))?;
+        desk.size = view.size();
+        Ok(desk)
+    }
+
+    /// The empty home screen: no program is open, and none ever was.
+    pub(super) fn home(&mut self) -> Result<(), String> {
+        // Off the text: the kernel puts the pointer in the middle.
+        self.park()?;
+        self.look("home")?;
+        self.nothing_started()
+    }
+
+    pub(super) fn nothing_started(&mut self) -> Result<(), String> {
+        self.observer.drain();
+        let started = |line: &&String| {
+            ["desktop: ", "apps: pid", "apps: loaded"]
+                .iter()
+                .any(|start| line.starts_with(start))
+        };
+        match self.observer.lines.iter().find(started) {
+            Some(line) => Err(format!("a program ran before anybody opened it: {line}")),
+            None => Ok(()),
+        }
+    }
+
+    fn view(&mut self) -> Result<View, String> {
+        let name = format!("{}.ppm", self.bench.label);
+        let frame = capture_window(
+            &mut self.hmp,
+            &self.bench.iso_dir.join(&name),
+            &format!("{}/{name}", self.bench.monitor_dir),
+        )?;
+        Ok(View {
+            frame,
+            tolerance: self.bench.tolerance,
+        })
+    }
+
+    /// Wait until the panel passes `check`, and keep that frame as
+    /// `<lane>-<step>.ppm`.
+    fn wait<T>(
+        &mut self,
+        step: &str,
+        check: impl Fn(&View) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let deadline = Instant::now() + KEY_STEP_TIMEOUT;
+        loop {
+            self.observer.drain();
+            if self.observer.fatal {
+                return Err(format!("{step}: fatal marker in the serial log"));
+            }
+            let error = match self.view().and_then(|view| check(&view)) {
+                Ok(found) => {
+                    let label = self.bench.label;
+                    let from = self.bench.iso_dir.join(format!("{label}.ppm"));
+                    let to = self.bench.iso_dir.join(format!("{label}-{step}.ppm"));
+                    std::fs::copy(&from, &to)
+                        .map_err(|e| format!("cannot save {}: {e}", to.display()))?;
+                    println!("{label}: {step}: the panel is right");
+                    return Ok(found);
+                }
+                Err(e) => e,
+            };
+            if Instant::now() >= deadline {
+                return Err(format!("{step}: timed out; last: {error}"));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    /// Wait until the desktop's own part of the panel is as expected.
+    pub(super) fn look(&mut self, step: &str) -> Result<(), String> {
+        let shown = self.shown.clone();
+        self.wait(step, |view| shown.check(view))
+    }
+
+    /// TESTAPP is in the active tab with this first line and status.
+    pub(super) fn testapp(
+        &mut self,
+        step: &str,
+        notes: &str,
+        status: Option<&str>,
+    ) -> Result<(), String> {
+        let shown = self.shown.clone();
+        self.wait(step, |view| {
+            shown.check(view)?;
+            screen::testapp(view, notes, status)
+        })
+    }
+
+    /// DRIVERS is in the active tab with every device the kernel found.
+    pub(super) fn drivers(&mut self, step: &str) -> Result<(), String> {
+        let devices = devices(&self.observer.lines)?;
+        let shown = self.shown.clone();
+        let without = self.wait(step, |view| {
+            shown.check(view)?;
+            screen::drivers(view, &devices)
+        })?;
+        println!(
+            "{}: {step}: {} devices, {without} without driver",
+            self.bench.label,
+            devices.len()
+        );
+        Ok(())
+    }
+
+    fn point(&mut self, at: (i32, i32)) -> Result<(), String> {
+        point_at(&mut self.hmp, at)?;
+        self.pointer = at;
+        self.hover();
+        Ok(())
+    }
+
+    /// What of the strip is under the pointer now.
+    fn hover(&mut self) {
+        let (x, y) = self.pointer;
+        self.shown.hover = self.shown.layout(self.size.0).hit(x, y);
+    }
+
+    /// Leave the pointer where no text and no control is.
+    pub(super) fn park(&mut self) -> Result<(), String> {
+        self.point((self.size.0 - 60, self.size.1 - 60))
+    }
+
+    fn button(&mut self, buttons: u8) -> Result<(), String> {
+        self.hmp
+            .command(&format!("mouse_button {buttons}"))
+            .map(drop)
+            .map_err(|e| format!("mouse_button {buttons}: {e}"))
+    }
+
+    pub(super) fn key(&mut self, key: &str) -> Result<(), String> {
+        self.hmp.key(key).map_err(|e| format!("sendkey {key}: {e}"))
+    }
+
+    pub(super) fn mark(&mut self) -> usize {
+        self.observer.drain();
+        self.observer.lines.len()
+    }
+
+    /// Wait for a serial line after `mark` that starts with `wanted`.
+    pub(super) fn line(&mut self, mark: usize, wanted: &str) -> Result<String, String> {
+        self.observer
+            .wait_after(mark, wanted, Instant::now() + OPEN_TIMEOUT)
+    }
+
+    fn name(&self, row: usize) -> (&'static str, String) {
+        let title = self.bench.programs[row];
+        (title, title.to_uppercase())
+    }
+
+    fn opened(&mut self, title: &'static str) {
+        self.shown.menu = None;
+        self.shown.notice = None;
+        self.shown.tabs.push(title);
+        self.shown.active = Some(self.shown.tabs.len() - 1);
+        self.hover();
+    }
+
+    fn removed(&mut self, index: usize) {
+        self.shown.tabs.remove(index);
+        let last = self.shown.tabs.len().checked_sub(1);
+        self.shown.active = match self.shown.active {
+            Some(active) if index < active => Some(active - 1),
+            active => active.min(last),
+        };
+        self.shown.notice = None;
+        self.hover();
+    }
+
+    /// Click the plus; the menu lists every program.
+    pub(super) fn open_menu(&mut self, step: &str) -> Result<(), String> {
+        self.point_plus()?;
+        self.click_plus()?;
+        self.look(step)
+    }
+
+    /// The menu when it opens: the active program's row is marked.
+    fn menu(&self) -> OpenMenu {
+        let active = self.shown.active.map(|index| self.shown.tabs[index]);
+        let rows = self.bench.programs;
+        OpenMenu {
+            rows: rows.to_vec(),
+            selected: rows
+                .iter()
+                .position(|name| Some(*name) == active)
+                .unwrap_or(0),
+        }
+    }
+
+    /// Point at a row, and click it. The answer is how long the program took,
+    /// from the button to its window on the panel.
+    pub(super) fn open_row(&mut self, row: usize) -> Result<Duration, String> {
+        let (title, name) = self.name(row);
+        let place = self
+            .shown
+            .menu_place(self.size.0)
+            .ok_or("the menu is closed")?;
+        let origin = place.rows()[row].origin;
+        self.point((origin.x.0 + 130, origin.y.0 + 16))?;
+        if let Some(menu) = &mut self.shown.menu {
+            menu.selected = row;
+        }
+        self.look(&format!("menu-{}", name.to_lowercase()))?;
+        let mark = self.mark();
+        let start = Instant::now();
+        self.button(1)?;
+        self.line(mark, &format!("desktop: opened {name}"))?;
+        let took = start.elapsed();
+        self.button(0)?;
+        self.opened(title);
+        println!(
+            "{}: {name} opened in {} ms",
+            self.bench.label,
+            took.as_millis()
+        );
+        self.park()?;
+        Ok(took)
+    }
+
+    /// Open a program with its digit, on the home screen.
+    pub(super) fn open_digit(&mut self, row: usize) -> Result<(), String> {
+        let (title, name) = self.name(row);
+        let mark = self.mark();
+        self.observer.type_byte(b'1' + row as u8)?;
+        self.line(mark, &format!("desktop: opened {name}"))?;
+        self.opened(title);
+        Ok(())
+    }
+
+    pub(super) fn click_tab(&mut self, index: usize) -> Result<(), String> {
+        let at = self.shown.target(self.size.0, Hit::Tab(index));
+        self.point(at)?;
+        click(&mut self.hmp)?;
+        self.shown.active = Some(index);
+        self.shown.notice = None;
+        Ok(())
+    }
+
+    /// The Tab key left the active tab for the next one.
+    pub(super) fn next_tab(&mut self) {
+        let count = self.shown.tabs.len();
+        self.shown.active = self.shown.active.map(|index| (index + 1) % count);
+        self.shown.notice = None;
+    }
+
+    /// Click a tab's x. The answer is the memory that came back.
+    pub(super) fn close_tab(&mut self, index: usize) -> Result<Returned, String> {
+        let at = self.shown.target(self.size.0, Hit::Close(index));
+        if self.pointer != at {
+            self.point(at)?;
+        }
+        let name = self.shown.tabs[index].to_uppercase();
+        self.look(&format!("close-{}", name.to_lowercase()))?;
+        let mark = self.mark();
+        click(&mut self.hmp)?;
+        self.line(mark, &format!("desktop: closed {name}"))?;
+        self.removed(index);
+        self.returned(mark)
+    }
+
+    /// The active tab's program ended with an error.
+    pub(super) fn crashed(&mut self, notice: &'static str) {
+        if let Some(index) = self.shown.active {
+            self.removed(index);
+        }
+        self.shown.notice = Some(notice);
+    }
+
+    /// The one program whose memory came back after `mark`.
+    pub(super) fn returned(&mut self, mark: usize) -> Result<Returned, String> {
+        self.observer.drain();
+        let mut all = self.observer.lines[mark..]
+            .iter()
+            .filter_map(|line| Returned::parse(line));
+        match (all.next(), all.next()) {
+            (Some(one), None) if one.kept == 0 => Ok(one),
+            (Some(one), None) => Err(format!("frames were not given back: {one:?}")),
+            (first, second) => Err(format!(
+                "one program ended, and the kernel reports {first:?} {second:?}"
+            )),
+        }
+    }
+
+    /// The program of a tab that did not answer was ended.
+    pub(super) fn silent(&mut self, index: usize, notice: &'static str) {
+        self.removed(index);
+        self.shown.notice = Some(notice);
+    }
+
+    pub(super) fn has_line(&mut self, mark: usize, wanted: &str) -> bool {
+        self.observer.drain();
+        let mut lines = self.observer.lines[mark..].iter();
+        lines.any(|line| line.starts_with(wanted))
+    }
+
+    pub(super) fn point_plus(&mut self) -> Result<(), String> {
+        self.point(self.shown.target(self.size.0, Hit::Plus))
+    }
+
+    /// Click the plus, where the pointer is already.
+    pub(super) fn click_plus(&mut self) -> Result<(), String> {
+        click(&mut self.hmp)?;
+        self.shown.notice = None;
+        self.shown.menu = Some(self.menu());
+        Ok(())
+    }
+
+    /// Click a row of the open menu, going there straight from the plus. The
+    /// new tab is expected at once.
+    pub(super) fn click_row_nearby(&mut self, row: usize) -> Result<(), String> {
+        let place = self.shown.menu_place(self.size.0);
+        let origin = place.ok_or("the menu is closed")?.rows()[row].origin;
+        let (x, y) = self.pointer;
+        self.travel((origin.x.0 + 30 - x, origin.y.0 + 16 - y))?;
+        click(&mut self.hmp)?;
+        self.opened(self.bench.programs[row]);
+        Ok(())
+    }
+
+    /// Move the pointer by this much, without going to the corner first.
+    pub(super) fn travel(&mut self, (mut dx, mut dy): (i32, i32)) -> Result<(), String> {
+        self.pointer = (self.pointer.0 + dx, self.pointer.1 + dy);
+        while (dx, dy) != (0, 0) {
+            let step = (dx.clamp(-80, 80), dy.clamp(-80, 80));
+            self.nudge(step.0, step.1)?;
+            (dx, dy) = (dx - step.0, dy - step.1);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        self.hover();
+        Ok(())
+    }
+
+    /// Like [`Desk::look`], without the texts: the toolbar's one changes while
+    /// a program opens.
+    pub(super) fn shapes(&mut self, step: &str) -> Result<(), String> {
+        let shown = self.shown.clone();
+        self.wait(step, |view| shown.check_shapes(view))
+    }
+
+    /// Move the pointer without waiting for the machine.
+    pub(super) fn nudge(&mut self, dx: i32, dy: i32) -> Result<(), String> {
+        self.hmp
+            .command(&format!("mouse_move {dx} {dy}"))
+            .map(drop)
+            .map_err(|e| format!("mouse_move: {e}"))
+    }
+
+    /// Open and close the menu `times` times over the program in the active
+    /// tab, and see each of them in the panel's memory.
+    pub(super) fn exercise_menu(&mut self, times: usize) -> Result<(), String> {
+        self.point_plus()?;
+        self.look("before-menus")?;
+        let mut open = self.shown.clone();
+        open.menu = Some(self.menu());
+        let row = open.menu_place(self.size.0).ok_or("no menu")?.rows()[0];
+        // The first row's last lines, over the program's window.
+        let (x, y) = (row.origin.x.0 + 120, row.bottom().0 - 3);
+        if y < screen::CHROME_HEIGHT || open.menu.is_some_and(|menu| menu.selected == 0) {
+            return Err("the probe does not tell the menu from the program".into());
+        }
+        let pci = self.hmp.command("info pci").map_err(|e| e.to_string())?;
+        let base = vga_memory(&pci).ok_or("QEMU reports no VGA memory")?;
+        let pitch = pitch(&self.observer.lines).ok_or("the kernel reported no 32-bit panel")?;
+        let at = base + y as u64 * pitch + x as u64 * 4;
+        for turn in 1..=times {
+            for wanted in [screen::MENU_BG, screen::CONTENT_BG] {
+                self.button(1)?;
+                let deadline = Instant::now() + KEY_STEP_TIMEOUT;
+                loop {
+                    let reply = self
+                        .hmp
+                        .command(&format!("xp /1xw {at:#x}"))
+                        .map_err(|e| format!("xp: {e}"))?;
+                    let word = memory_word(&reply).ok_or(format!("xp answered {reply:?}"))?;
+                    if word & 0xFF_FFFF == wanted {
+                        break;
+                    }
+                    self.observer.drain();
+                    if self.observer.fatal || Instant::now() >= deadline {
+                        return Err(format!(
+                            "menu {turn} of {times}: pixel ({x},{y}) is {word:#x}, not {wanted:#x}"
+                        ));
+                    }
+                }
+                self.button(0)?;
+                // The release has to be seen before the next press.
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        println!(
+            "{}: the menu opened and closed {times} times",
+            self.bench.label
+        );
+        self.look("after-menus")
+    }
+}
+
+/// The devices of the kernel's scan, as DRIVERS writes them.
+fn devices(lines: &[String]) -> Result<Vec<(String, String)>, String> {
+    let found: Vec<_> = lines
+        .iter()
+        .filter_map(|line| line.trim_end().strip_prefix("pci: "))
+        .filter_map(|line| line.split_once(" class "))
+        .filter_map(|(device, _)| device.split_once(' '))
+        .map(|(at, ids)| (at.to_uppercase(), ids.to_uppercase()))
+        .collect();
+    let count = format!("pci: {} devices found", found.len());
+    if found.is_empty() || !lines.iter().any(|line| line.trim_end() == count) {
+        return Err(format!(
+            "the serial log does not name every device: {found:?}"
+        ));
+    }
+    Ok(found)
+}
+
+/// Where the VGA card's memory is, from QEMU's `info pci`.
+fn vga_memory(info: &str) -> Option<u64> {
+    const BAR: &str = "prefetchable memory at 0x";
+    let card = &info[info.find("VGA controller")?..];
+    let digits = &card[card.find(BAR)? + BAR.len()..];
+    let digits = digits.split(|c: char| !c.is_ascii_hexdigit()).next()?;
+    u64::from_str_radix(digits, 16).ok()
+}
+
+fn pitch(lines: &[String]) -> Option<u64> {
+    let line = lines
+        .iter()
+        .find(|line| line.starts_with("fb:") && line.contains("x32 "))?;
+    line.split_once("pitch=")?.1.split(' ').next()?.parse().ok()
+}
+
+/// The word in the answer to `xp /1xw`: `00000000fd000000: 0x00111111`.
+fn memory_word(reply: &str) -> Option<u32> {
+    let at = reply.rfind(": 0x")? + 4;
+    u32::from_str_radix(reply.get(at..at + 8)?, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kernels_line_about_returned_memory_is_read_whole() {
+        let line = "apps: pid 258 gave back 61 frames, 0 kept, 51234 free";
+        let returned = Returned {
+            pid: 258,
+            freed: 61,
+            kept: 0,
+            free: 51234,
+        };
+        assert_eq!(Returned::parse(line), Some(returned));
+        assert_eq!(
+            Returned::parse("apps: 2 programs on the disk, 0 ignored"),
+            None
+        );
+        // The kernel still says it with these words.
+        let spawn = include_str!("../../../kernel/src/userland/spawn.rs");
+        assert!(spawn.contains("\"apps: pid {pid} gave back {} frames, {} kept, {} free\""));
+    }
+
+    #[test]
+    fn the_devices_are_all_or_an_error() {
+        let log = |count| {
+            [
+                "pci: 00:01.1 8086:7010 class 0101".to_string(),
+                "pci: 00:1f.2 8086:27c4 class 0101".into(),
+                format!("pci: {count} devices found"),
+            ]
+        };
+        let found = devices(&log(2)).unwrap();
+        assert_eq!(found[1], ("00:1F.2".into(), "8086:27C4".into()));
+        assert!(devices(&log(3)).is_err());
+        assert!(devices(&[]).is_err());
+    }
+
+    #[test]
+    fn qemus_answers_are_read() {
+        let pci = "    IDE controller: PCI device 8086:7010\r\n      BAR4: I/O at 0xc040 [0xc04f].\r\n    VGA controller: PCI device 1234:1111\r\n      BAR0: 32 bit prefetchable memory at 0xfd000000 [0xfdffffff].\r\n";
+        assert_eq!(vga_memory(pci), Some(0xfd00_0000));
+        assert_eq!(vga_memory("no card"), None);
+        let reply = "xp /1xw 0xfd000000\r\n00000000fd000000: 0x00111111\r\n(qemu) ";
+        assert_eq!(memory_word(reply), Some(0x11_1111));
+        assert_eq!(memory_word("(qemu) "), None);
+        let log = ["fb: 1024x768x32 pitch=4096 scale=1".to_string()];
+        assert_eq!(pitch(&log), Some(4096));
+    }
+}

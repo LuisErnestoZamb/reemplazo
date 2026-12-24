@@ -20,10 +20,11 @@
 //! freeing every mmap data frame exactly once. Surface views receive the same
 //! PTE clear/invalidation, but their registry-owned frames are not freed here;
 //! the registry releases them after the owner is visibly dead. The empty parent
-//! page-table frames are deliberately left allocated: they are shared with the
-//! loader's mapping hierarchy. Every parent created here is nevertheless recorded in
-//! a bounded per-PID inventory, retained in the tombstone so a future full
-//! address-space teardown can reclaim it without guessing ownership.
+//! page-table frames stay for now: they are shared with the loader's mapping
+//! hierarchy, and the kernel still runs on it when a process ends itself.
+//! `memory::free_user_space` frees them with the rest of the address space when
+//! the process is reaped. Every parent created here is recorded in a bounded
+//! per-PID inventory, which only limits how many there can be.
 
 use core::cell::UnsafeCell;
 
@@ -139,9 +140,8 @@ impl ProcessMm {
     }
 
     /// Clear live mapping state for a dead, never-reissued PID while keeping
-    /// its parent-frame provenance available to a future address-space
-    /// teardown. No frame is freed here; table ownership is shared with the
-    /// loader hierarchy until that future teardown proves otherwise.
+    /// its parent-frame inventory. No frame is freed here: the tables go with
+    /// the whole address space when the process is reaped.
     fn reset_live(&mut self) {
         let table_frames = self.table_frames;
         let table_count = self.table_count;
@@ -1048,8 +1048,8 @@ pub(in crate::userland) fn unmap_surface(pid: u32, base: u64, frames: &[u64]) ->
 /// whose leaf cannot be walked is left untouched (its frame leaks, bounded
 /// by the policy caps) rather than guessed at. Empty parent page-table
 /// frames are never freed: they are shared with the loader's mapping
-/// hierarchy. They leak with the rest of the address space until a full
-/// teardown exists.
+/// hierarchy, and go with the rest of the address space when the process is
+/// reaped (`memory::free_user_space`).
 pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
     if pid == 0 {
         // PID0 is the ring-0 idle context and can never own mappings
@@ -1239,8 +1239,8 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
         // The process is dead and its pid is never re-issued, so the whole VMA
         // list resets: fixed loader/stack entries are ownership records only
         // and were never drained as anonymous frames. The bounded parent
-        // inventory remains in this tombstone for a future full address-space
-        // teardown; no parent is freed here. On a non-current kill the published
+        // inventory remains in this tombstone; `memory::free_user_space` frees
+        // the parents when the process is reaped, not here. On a non-current kill the published
         // snapshot describes the killer and must stay untouched; on self-death
         // it names this dying root and is cleared fail-closed.
         mm.reset_live();

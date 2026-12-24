@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–80)
+# Userland syscall ABI (live, numbers 0–81)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 75 ratified numbers spanning `0..=80`, all with handlers.
+whole live surface is the 76 ratified numbers spanning `0..=81`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -22,7 +22,7 @@ Number 58 and range `62..=66` remain reserved.
   the version in a manifest line (`name abi-version len`). The kernel refuses the
   whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
   loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
-  `0..=80`.
+  `0..=81`.
 
 ## 1. Mechanism
 
@@ -82,7 +82,7 @@ inline:      0 write · 1 exit · 2 yield · 3 time · 31 mmap · 32 munmap
 chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → pipe::dispatch_pipe       (60, and pipe-tagged 11 … 13 only)
            → fs::dispatch_fs            (10 … 15, 46 … 49)
-          → spawn::dispatch_spawn      (22, 23, 24, 50, 59, 61 — and 25 … 27 delegated to ipc)
+          → spawn::dispatch_spawn      (22, 23, 24, 50, 59, 61, 81 — and 25 … 27 delegated to ipc)
           → net::dispatch_net          (16 … 21)
           → log::dispatch_log          (28, 29)
           → gfx_surface::dispatch_gfx_surface (33 … 36, 79)
@@ -100,7 +100,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 75 ratified numbers. Number 58 and range `62..=66` remain
+The table lists the 76 ratified numbers. Number 58 and range `62..=66` remain
 reserved. "Failure"
 lists the errno values the handler can actually return.
 
@@ -166,7 +166,7 @@ lists the errno values the handler can actually return.
 | 57 | `futex_wake` | `uaddr: *const u32, count: u32` | number of threads woken | `-1` `EINVAL`, `-2` `EFAULT` |
 | 59 | `wait_any` | `out_pid: *mut u8, out_len: u64, opts: u64` | reaped child's exit code, or `0` with `WNOHANG` and no exited child | `-1` `EINVAL`, `-2` `EFAULT`, `-16` `EBUSY` |
 | 60 | `pipe_create` | `out: *mut u8, out_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-7` `E2BIG`, `-8` `ENOEXEC`, `-11` `EAGAIN`, `-12` `ENOMEM`, `-13` `EPERM`, `-14` `ENOENT` |
 | 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 68 | `sock_listen` | `handle: i64, backlog: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
 | 69 | `sock_accept` | `handle: i64` | fd (opaque handle), or `-11` `EAGAIN` if no connection pending | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
@@ -181,6 +181,7 @@ lists the errno values the handler can actually return.
 | 78 | `driver_info` | `out: *mut u8, len: u64, count_out: *mut u64` | bytes written (multiple of 80), or negative errno; `count_out` receives entry count | `-1` `EINVAL`, `-2` `EFAULT` |
 | 79 | `gfx_framebuffer_size` | — | `(width << 32) | height` | `-14` `ENOENT` |
 | 80 | `sshd_exec` | `cmd: *const u8, cmd_len: u64, out: *mut u8, out_len: u64` | `(status << 32) + bytes written` | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 81 | `app_list` | `out: *mut u8, len: u64` | bytes written, `0` when there are no programs | `-1` `EINVAL`, `-2` `EFAULT` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -254,10 +255,12 @@ the table above records.
 - **33–36 `gfx_surface_*`** manage kernel-owned, zero-filled pixel frames. Pixels are
   packed row-major, four bytes per pixel with no row padding, using the native
   `0x00RRGGBB` little-endian representation. Dimensions are nonzero and capped at
-  1280×800 (1000 pages). A process may own two surfaces and at most 1024
-  surface pages (created but unmapped frames included); globally the registry
-  holds at most four surfaces and 4096
-  frames. These caps are independent of ALLOC_P0's 64-page anonymous budget,
+  1280×800 (1000 pages). A process may own two surfaces and at most 1128
+  surface pages (created but unmapped frames included), a full screen and 128
+  pages more; globally the registry holds at most ten surfaces and 7896
+  frames (30.8 MiB, allocated only while a surface lives). The addresses of a
+  process's surfaces are never used again: all it ever maps has to fit in 4096
+  pages, so a surface that comes and goes should be mapped once and kept. These caps are independent of ALLOC_P0's 64-page anonymous budget,
   although every mapped surface consumes one of the same 16 VMA slots.
   Handles are tagged `0xC000_0000 | (generation << 32) | index`. The tag check
   is one-directional: volume and socket handles cannot decode as surfaces, but
@@ -433,6 +436,22 @@ the table above records.
   child owner. Pipe reads use `EAGAIN` while empty with a live writer and `0`
   at EOF; writes may be short, return `EAGAIN` when full, and return `EPERM`
   after every reader closes.
+- **61 `spawn_path`** starts, in this order: a program of the store when the path
+  begins with `/APPS/`, a boot module (`/GIT.ELF`, `/INIT.ELF`), or a file of the
+  user volume. The store is read-only and apart from the user's files, which never
+  stand in for a program: `/APPS/<NAME>.ELF`, with a name of 1 to 8 `A-Z` and
+  `0-9`, comes from the boot module `apps` (a ustar archive), or without that
+  module from the directory `/APPS` on the system partition of the disk that keeps
+  the user's files (`kernel/src/userland/apps.rs`). There a file is read when it is
+  opened, and nothing of it stays in memory but the process. `ENOENT`: no such
+  program or file. `E2BIG`: a program over 2 MiB, or one that needs more than the
+  112 pages (448 KiB) a process has for its image. `ENOEXEC`: not a valid ELF.
+  `EAGAIN`: the process or child table is full. `EIO`: the disk did not give the
+  file. `ENOMEM`: no memory. `EPERM` is only for a path that leaves the volume.
+  Number 22 keeps its own answers (`EPERM` for a full table, `EINVAL` for the rest).
+- **81 `app_list`** writes the names of the store's programs in order, each
+  followed by a line feed and without `.ELF`. There are at most 16, so 144 bytes
+  are always enough; a buffer that is too small is `EINVAL` and stays untouched.
 
 - **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the
   ring-3 face of the kernel-owned 4 KiB selection buffer
@@ -519,11 +538,13 @@ the table above records.
 | --- | --- | --- | --- |
 | `-1` | `EINVAL` | `kernel/src/userland/syscall.rs` | the request itself is malformed |
 | `-2` | `EFAULT` | `kernel/src/userland/syscall.rs` | the request names something that cannot exist in this address space |
-| `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`); it stays in memory and is tried again with the next change |
-| `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired |
+| `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`); it stays in memory and is tried again with the next change — or the disk did not give a program's file (`spawn_path`) |
+| `-7` | `E2BIG` | `kernel/src/userland/syscall.rs` | the program is larger than the limits (`spawn_path`) |
+| `-8` | `ENOEXEC` | `kernel/src/userland/syscall.rs` | the file is not a valid ELF program (`spawn_path`) |
+| `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired, or the process table is full (`spawn_path`) |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
-| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no real framebuffer is active (`gfx_framebuffer_size`) |
+| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`) |
 | `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
 
@@ -604,7 +625,7 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `mem_map_aligned`, `thread_create`, `thread_join`, `thread_exit`, `tls_set`,
 `futex_wait`, `futex_wake`, `wait_any`, `pipe_create`, `spawn`,
 `waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`,
-`clip_set`, `clip_get`, `clip_clear`, `sshd_keys`, `driver_info`. Four decoding
+`clip_set`, `clip_get`, `clip_clear`, `sshd_keys`, `driver_info`, `app_list`. Four decoding
 helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
@@ -626,8 +647,8 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 75 handled numbers spanning `0..=80` (58 and `62..=66` unassigned) | code |
-| errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -11, -12, -13, -16, -38 }` | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 76 handled numbers spanning `0..=81` (58 and `62..=66` unassigned) | code |
+| errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
 | `SYSCALL_OK` gate "to be wired by the integrator" | wired: `kernel/src/userland/syscall.rs::selftest` runs from the first dispatch and prints `SYSCALL_OK` | code |
@@ -651,7 +672,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=80` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=81` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

@@ -114,8 +114,14 @@ pub const MAX_LIVE_SURFACES: usize = 2;
 pub const MAX_SURFACE_PAGES_PER_MAPPING: usize = 1000;
 
 /// Maximum surface pages mapped by one process. Unlike [`MAX_LIVE_PAGES`],
-/// this budget is charged only by [`VmaSet::insert_surface`].
-pub const MAX_SURFACE_PAGES_PER_PROCESS: usize = 1024;
+/// this budget is charged only by [`VmaSet::insert_surface`]. It is a
+/// full-screen surface plus [`MENU_SURFACE_PAGES`], so that the desktop's shell
+/// can show a menu over the program that covers its window.
+pub const MAX_SURFACE_PAGES_PER_PROCESS: usize = MAX_SURFACE_PAGES_PER_MAPPING + MENU_SURFACE_PAGES;
+
+/// What a process may map beside a full-screen surface: 512 KiB, for example
+/// 256 × 512 pixels.
+pub const MENU_SURFACE_PAGES: usize = 128;
 
 /// Maximum mapped bytes in one surface.
 pub const MAX_SURFACE_MAPPING_BYTES: u64 = MAX_SURFACE_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
@@ -139,11 +145,14 @@ pub const MAX_SURFACE_SPAN_BYTES: u64 = 4096 * PAGE_SIZE;
 /// and `docs/syscall-abi.md` by the host `abi` guard.
 pub const ABI_VERSION: u32 = 1;
 
+pub mod apps;
 pub mod installer;
 pub mod rgb;
 pub mod setup;
+pub mod teardown;
 pub mod theme;
 pub mod urepo;
+pub mod ustar;
 
 /// The two-bit shared-surface handle tag in bits 30..=31.
 ///
@@ -227,6 +236,22 @@ pub const MIN_WINDOW_CLIENT_WIDTH: u64 = 76;
 /// Smallest user client area. With the border and title bar this is the
 /// compositor's existing 60-pixel minimum outer-frame height.
 pub const MIN_WINDOW_CLIENT_HEIGHT: u64 = 34;
+
+/// Smallest outer frame, width and height, of a window with a title of
+/// `title_len` bytes: the smallest client and what is drawn around it. 80x60
+/// with a title; without one there is nothing around the client.
+pub const fn min_window_frame(title_len: usize) -> (u32, u32) {
+    let border = 2 * window_border(title_len);
+    let title = if title_len == 0 {
+        0
+    } else {
+        WINDOW_TITLE_HEIGHT
+    };
+    (
+        MIN_WINDOW_CLIENT_WIDTH as u32 + border,
+        MIN_WINDOW_CLIENT_HEIGHT as u32 + border + title,
+    )
+}
 
 /// Last generation that may be published in a window id.
 ///
@@ -5139,6 +5164,24 @@ mod fan_policy_tests {
             Some([0xFF, 0xFC]),
             "the encoder's None branch is unreachable through the clamp"
         );
+    }
+
+    /// The compositor and the geometry have to agree on the smallest window: a
+    /// menu with one program is 240x44 and has no title.
+    #[test]
+    fn the_smallest_frame_is_the_one_of_the_smallest_client() {
+        assert_eq!(min_window_frame(1), (80, 60));
+        assert_eq!(min_window_frame(0), (76, 34));
+        for title_len in [0, 1, WINDOW_TITLE_CAP] {
+            let (w, h) = (MIN_WINDOW_CLIENT_WIDTH, MIN_WINDOW_CLIENT_HEIGHT);
+            let smallest = client_frame_for_title(0, 0, w, h, title_len).unwrap();
+            let frame = (smallest.frame.w, smallest.frame.h);
+            assert_eq!(frame, min_window_frame(title_len));
+            assert!(client_frame_for_title(0, 0, w - 1, h, title_len).is_none());
+            assert!(client_frame_for_title(0, 0, w, h - 1, title_len).is_none());
+        }
+        let menu = client_frame_for_title(18, 42, 240, 44, 0).unwrap();
+        assert!(menu.frame.h >= min_window_frame(0).1);
     }
 
     #[test]

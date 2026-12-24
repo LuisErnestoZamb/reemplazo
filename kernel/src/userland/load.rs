@@ -178,7 +178,7 @@ impl Drop for IrqGuard {
 
 /// Parse + map the captured ELF into the shared load scratch. The caller then
 /// reads the loaded process through [`with_loaded`] and finishes it with
-/// [`release_loaded`] (success — the child's frames stay allocated by design,
+/// [`release_loaded`] (success — the child's frames stay allocated until it is reaped,
 /// exactly like the old by-value handle) or [`destroy_loaded`] (failure —
 /// every page-table and data frame is returned).
 ///

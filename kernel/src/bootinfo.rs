@@ -194,6 +194,8 @@ pub(crate) enum ModuleKind {
     KernelPayload,
     /// The user ELF entered by the userland proof (legacy single-app boot).
     Hello,
+    /// The programs of `/APPS` as a ustar archive (issue #42).
+    Apps,
     /// The init ELF (UAL-9 multi-ELF init): when present it is booted first
     /// and may spawn other captured ELF modules by name.
     Init,
@@ -233,6 +235,7 @@ impl ModuleKind {
             "payload" => Self::KernelPayload,
             "hello" => Self::Hello,
             "init" => Self::Init,
+            "apps" => Self::Apps,
             "sshd3" => Self::SshdRing3,
             "sshd" => Self::Sshd,
             "demo" => Self::Demo,

@@ -2,7 +2,8 @@
 //! (syscalls 22..=27: Spawn, Waitpid, Kill, IpcSend, IpcRecv, IpcClose).
 //!
 //! `Spawn(path, argv)` resolves `path` against the user volume's executable
-//! registry, reuses the hito-1 ELF loader ([`super::load::load`], which parses
+//! registry; `SpawnPath` also takes a program of the store ([`super::apps`]) or
+//! a file of the user volume. Both reuse the hito-1 ELF loader ([`super::load::load`], which parses
 //! through `elf::parse`), writes the caller's `argv` into the child's own
 //! stack page and creates a fresh PCB with `sched::spawn_with_stack`. The
 //! child starts `Ready`, so the caller decides when it runs by yielding —
@@ -27,14 +28,16 @@
 //! compile-time bounded. No heap, no `unwrap`, no panicking arithmetic.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+use super::apps;
+use super::load::LoadError;
 use super::process::MAX_PROCS;
 use super::sched::{self, current_pid};
-use super::syscall::{EFAULT, EINVAL, EPERM};
+use super::syscall::{E2BIG, EAGAIN, EFAULT, EINVAL, ENOENT, ENOEXEC, ENOMEM, EPERM};
 use super::userptr;
 use super::vfs;
-use crate::memory::{self, USER_END, USER_STACK_SIZE};
+use crate::memory::{self, USER_END, USER_STACK_SIZE, UserMapError};
 
 // --- Stable syscall numbers (mirrored in `user/git`'s private ABI) --------
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -105,6 +108,12 @@ struct Child {
     parent: AtomicU32,
     state: AtomicU8,
     code: AtomicI64,
+    /// The process's page-table root and the end of its image. They are kept
+    /// here because its PCB may be in use again before it is reaped.
+    root: AtomicU64,
+    image_end: AtomicU64,
+    /// It is a program of the store.
+    from_store: AtomicBool,
 }
 
 impl Child {
@@ -114,6 +123,9 @@ impl Child {
             parent: AtomicU32::new(u32::MAX),
             state: AtomicU8::new(0),
             code: AtomicI64::new(0),
+            root: AtomicU64::new(0),
+            image_end: AtomicU64::new(0),
+            from_store: AtomicBool::new(false),
         }
     }
 }
@@ -124,16 +136,29 @@ const CHILD_REAPED: u8 = 3;
 
 static CHILDREN: [Child; MAX_PROCS] = [const { Child::new() }; MAX_PROCS];
 
-fn free_slot() -> Option<usize> {
-    // Nobody is left to wait for a child whose parent is gone.
+/// Reap the exited children whose parent is gone: nobody is left to wait for
+/// them. It runs when any process ends, waits or starts another.
+///
+/// One whose address space is still loaded is left for the next time: that is
+/// an orphan inside its own [`terminate`]. The other ones are dead and not
+/// loaded, which is all that [`reap`] needs.
+///
+/// `#[inline(never)]`: a row of the stack budget gate.
+#[inline(never)]
+fn reap_orphans() {
     for child in CHILDREN.iter() {
         if child.pid.load(Ordering::Relaxed) != 0
             && child.state.load(Ordering::Acquire) == CHILD_EXITED
             && !sched::process_is_live(child.parent.load(Ordering::Relaxed))
+            && !memory::is_loaded(child.root.load(Ordering::Relaxed))
         {
             let _ = reap(child);
         }
     }
+}
+
+fn free_slot() -> Option<usize> {
+    reap_orphans();
     CHILDREN
         .iter()
         .position(|c| c.pid.load(Ordering::Relaxed) == 0)
@@ -181,7 +206,16 @@ fn publish_exit(pid: u32, code: i64) {
 
 /// Consume an exited record exactly once. `CHILD_REAPED` also keeps the
 /// wait-any scan from finding a slot again after its pid has been cleared.
-/// After successful reap, recycles the PCB slot for reuse.
+/// After successful reap, recycles the PCB slot for reuse and frees the memory
+/// of the process.
+///
+/// This is where its memory can go: it is dead, so its address space is never
+/// loaded again, and the one loaded now is another: that of the process whose
+/// system call or end this is, or the kernel's on the boot path. Its own end is
+/// too early, because the kernel still runs on that address space.
+///
+/// `#[inline(never)]`: a row of the stack budget gate.
+#[inline(never)]
 fn reap(child: &Child) -> Option<i64> {
     if child.pid.load(Ordering::Relaxed) == 0
         || child
@@ -205,12 +239,28 @@ fn reap(child: &Child) -> Option<i64> {
     if pid != 0 {
         crate::userland::sched::reap_pcb(pid);
     }
+    super::gfx_surface::release_dead();
+    let root = child.root.swap(0, Ordering::Relaxed);
+    let image_end = child.image_end.swap(0, Ordering::Relaxed);
+    if root != 0 {
+        match memory::free_user_space(root, image_end) {
+            // The lane that opens and closes a program compares this count.
+            Some(released) if child.from_store.load(Ordering::Relaxed) => serial_println!(
+                "apps: pid {pid} gave back {} frames, {} kept, {} free",
+                released.freed,
+                released.kept,
+                memory::free_count()
+            ),
+            Some(released) if released.kept == 0 => {}
+            _ => serial_println!("spawn: process {pid} did not give back all its memory"),
+        }
+    }
     Some(code)
 }
 
 /// Terminate a real scheduler process, release everything it owns, and only
-/// then make its child record waitable. PCB and address-space tombstones stay
-/// allocated under the scheduler's existing retention policy.
+/// then make its child record waitable. The PCB and the address space stay
+/// until [`reap`].
 pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     if pid == 0 || !sched::exit(pid) {
         return false;
@@ -225,6 +275,8 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     super::console::release_pid(pid);
     super::socket::release_pid(pid);
     publish_exit(pid, code);
+    // Its own children that ended before it have nobody to wait for them now.
+    reap_orphans();
     true
 }
 
@@ -277,17 +329,31 @@ enum Spawned {
     NoPcb,
 }
 
-/// Load a boot-module ELF image into the shared scratch and spawn it.
-/// Single loader call site for raw-module spawns (spawn + spawn_path boot
-/// branch) so the per-PID chain remains enumerated by the mmpolicy pin.
-fn spawn_from_raw(raw: &'static [u8], argv: &[u8], slot: usize, parent: u32) -> i64 {
+/// What `spawn_path` answers for a program that could not be loaded.
+fn load_errno(error: LoadError) -> i64 {
+    match error {
+        LoadError::NoFrames | LoadError::Map(UserMapError::NoFrames) => ENOMEM,
+        // A valid program with more pages than one process may have.
+        LoadError::Map(UserMapError::PageLimit | UserMapError::TableLimit) => E2BIG,
+        LoadError::ScratchBusy => EAGAIN,
+        LoadError::BadElf(_)
+        | LoadError::Map(_)
+        | LoadError::Overflow
+        | LoadError::MissingMapping(_)
+        | LoadError::StackOverlap => ENOEXEC,
+    }
+}
+
+/// Load an ELF image into the shared scratch and spawn it.
+/// Single loader call site for every spawn (a boot module, a program of the
+/// store, a file) so the per-PID chain remains enumerated by the mmpolicy pin.
+#[inline(never)] // a row of the stack budget gate
+fn start(raw: &[u8], argv: &[u8], slot: usize, parent: u32) -> Result<u32, i64> {
     // The loaded process lives in `load`'s static scratch, not on this
     // per-PID stack (the pre-scratch `NR_SPAWN` chain was the kernel's
     // deepest stack user). Fail-closed: a refused load leaves the scratch
     // untouched, so the outcome below always knows which cleanup to run.
-    if super::load::load(raw).is_err() {
-        return EINVAL; // malformed ELF or scratch invariant violation
-    }
+    super::load::load(raw).map_err(load_errno)?;
     let outcome = super::load::with_loaded(|proc| {
         if write_argv(&proc.space, argv, parent).is_err() {
             return Spawned::Fault;
@@ -301,30 +367,28 @@ fn spawn_from_raw(raw: &'static [u8], argv: &[u8], slot: usize, parent: u32) -> 
         }
     });
     match outcome {
-        // `LoadedProcess`/`UserPageTable` have no `Drop` implementation, so
-        // releasing the scratch handle deliberately leaves the child's frames
-        // allocated: no milestone has a safe teardown point while its CR3 is
-        // live. Console ownership is deliberately not inherited: the
+        // The child's frames now belong to its record, and `reap` frees them.
+        // Console ownership is deliberately not inherited: the
         // foreground parent keeps its token, while a child may only claim a
         // currently unowned one.
         Some(Spawned::Pid(pid)) => {
             super::load::release_loaded();
             commit_child(slot, pid, parent);
-            pid as i64
+            Ok(pid)
         }
         Some(Spawned::Fault) => {
             super::load::destroy_loaded();
-            EFAULT
+            Err(EFAULT)
         }
         Some(Spawned::NoPcb) => {
             super::load::destroy_loaded();
-            EPERM
+            Err(EAGAIN)
         }
         // Unreachable behind the successful `load` above; failing closed
         // costs nothing and keeps the scratch bookkeeping honest.
         None => {
             super::load::destroy_loaded();
-            EINVAL
+            Err(EINVAL)
         }
     }
 }
@@ -362,7 +426,14 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
         Ok(b) => b,
         Err(e) => return e,
     };
-    spawn_from_raw(raw, argv, slot, current_pid())
+    match start(raw, argv, slot, current_pid()) {
+        Ok(pid) => i64::from(pid),
+        // This number keeps the answers it always had: `EPERM` for a full
+        // table and `EINVAL` for an image that cannot be loaded.
+        Err(EAGAIN) => EPERM,
+        Err(ENOEXEC | E2BIG | ENOMEM) => EINVAL,
+        Err(e) => e,
+    }
 }
 
 /// Publish the spawned child's record and hand it the caller's pipe ends
@@ -374,6 +445,10 @@ fn commit_child(slot: usize, pid: u32, parent: u32) {
     child.pid.store(pid, Ordering::Relaxed);
     child.parent.store(parent, Ordering::Relaxed);
     child.code.store(0, Ordering::Relaxed);
+    let (root, image_end) = sched::address_space(pid).unwrap_or((0, 0));
+    child.root.store(root, Ordering::Relaxed);
+    child.image_end.store(image_end, Ordering::Relaxed);
+    child.from_store.store(false, Ordering::Relaxed);
     child.state.store(CHILD_ALIVE, Ordering::Release);
 }
 
@@ -389,6 +464,8 @@ pub(crate) fn adopt(pid: u32) -> bool {
 }
 
 fn sys_waitpid(pid: u32, opts: u64) -> i64 {
+    // The shell asks all the time, so an orphan that ends goes away soon.
+    reap_orphans();
     let parent = current_pid();
     if pid == 0 {
         // Wait for any child of this process (lowest live pid wins).
@@ -494,6 +571,7 @@ impl Drop for IrqGuard {
 /// borrowed: unreachable on this single core (every syscall frame runs IF=0
 /// and no interrupt handler spawns), so the refusal is the fail-closed
 /// answer rather than an aliased `&mut`.
+#[inline(never)] // a row of the stack budget gate
 fn with_elf_buf<R>(f: impl FnOnce(&mut [u8; vfs::FILE_CAP]) -> R) -> Option<R> {
     let guard = IrqGuard::lock();
     if ELF_BUF_BUSY.swap(true, Ordering::Acquire) {
@@ -510,21 +588,34 @@ fn with_elf_buf<R>(f: impl FnOnce(&mut [u8; vfs::FILE_CAP]) -> R) -> Option<R> {
     Some(out)
 }
 
-/// `spawn_path(path, argv) -> pid` — ELF from FS path + argv only (no envp).
+/// `spawn_path(path, argv) -> pid`: a boot module, a program of the store or a
+/// file of the user volume, and argv only (no envp). Each refusal has its own
+/// errno, so that the desktop can say what is wrong; `EPERM` is only for a path
+/// that leaves the volume.
 fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
+    let spawned = spawn_path(path_ptr, path_len, argv_ptr, argv_len);
+    spawned.map_or_else(|errno| errno, i64::from)
+}
+
+fn spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> Result<u32, i64> {
     if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
-        return EINVAL;
+        return Err(EINVAL);
     }
-    let slot = match free_slot() {
-        Some(i) => i,
-        None => return EPERM,
-    };
-    let path = match userptr::validated_slice(path_ptr, path_len as usize) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    if let Err(e) = vfs::validate_path(path) {
-        return e;
+    let slot = free_slot().ok_or(EAGAIN)?;
+    let path = userptr::validated_slice(path_ptr, path_len as usize)?;
+    vfs::validate_path(path)?;
+    let argv = userptr::validated_slice(argv_ptr, argv_len as usize)?;
+    let parent = current_pid();
+
+    // Before the user volume: a file there never stands in for a program.
+    if mmpolicy::apps::in_store(path) {
+        let clock = apps::Stopwatch::start();
+        let program = apps::open(path)?;
+        let read = clock.elapsed();
+        let pid = start(program.bytes(), argv, slot, parent)?;
+        CHILDREN[slot].from_store.store(true, Ordering::Relaxed);
+        apps::report_load(path, program.bytes().len(), read, clock);
+        return Ok(pid);
     }
 
     // Boot-module names are also accepted so spawn_path is a superset of spawn.
@@ -536,75 +627,17 @@ fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) ->
         None
     };
     if let Some(raw) = raw_module {
-        let argv = match userptr::validated_slice(argv_ptr, argv_len as usize) {
-            Ok(b) => b,
-            Err(e) => return e,
-        };
-        return spawn_from_raw(raw, argv, slot, current_pid());
+        return start(raw, argv, slot, parent);
     }
 
-    // Look up the file in the virtual filesystem
-    let file_slot = match super::vfs::lookup(path) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
-
-    let file_size = super::vfs::size(file_slot);
-    if file_size == 0 {
-        return EINVAL; // empty file
-    }
-
-    // Read the ELF out of the static scratch, not off this per-PID stack;
-    // the closure validates the read, then argv, then loads, keeping the
-    // original error precedence. The returned `&'static [u8]` names the
-    // caller's validated user mapping (never the scratch).
-    let argv = match with_elf_buf(|raw| -> Result<&'static [u8], i64> {
-        let bytes_read = super::vfs::read(file_slot, 0, raw);
-        if bytes_read == 0 || bytes_read > raw.len() {
-            return Err(EINVAL);
-        }
-        let argv = userptr::validated_slice(argv_ptr, argv_len as usize)?;
-        super::load::load(&raw[..bytes_read]).map_err(|_| EINVAL)?;
-        Ok(argv)
-    }) {
-        Some(Ok(argv)) => argv,
-        // The scratch was already borrowed: fail closed instead of aliasing.
-        None => return EPERM,
-        Some(Err(e)) => return e,
-    };
-
-    let parent = current_pid();
-    let outcome = super::load::with_loaded(|proc| {
-        if write_argv(&proc.space, argv, parent).is_err() {
-            return Spawned::Fault;
-        }
-        let cr3 = proc.space.root.start_phys();
-        let entry = proc.entry;
-        let stack = proc.user_stack_top;
-        match sched::spawn_with_stack(entry, cr3, stack) {
-            Some(pid) => Spawned::Pid(pid),
-            None => Spawned::NoPcb,
-        }
-    });
-    match outcome {
-        Some(Spawned::Pid(pid)) => {
-            super::load::release_loaded();
-            commit_child(slot, pid, parent);
-            pid as i64
-        }
-        Some(Spawned::Fault) => {
-            super::load::destroy_loaded();
-            EFAULT
-        }
-        Some(Spawned::NoPcb) => {
-            super::load::destroy_loaded();
-            EPERM
-        }
-        None => {
-            super::load::destroy_loaded();
-            EINVAL
-        }
-    }
+    let file_slot = vfs::lookup(path).map_err(|_| ENOENT)?;
+    // The scratch is only busy while another spawn uses it.
+    with_elf_buf(|raw| {
+        let bytes_read = vfs::read(file_slot, 0, raw);
+        let image = raw.get(..bytes_read).ok_or(EINVAL)?;
+        start(image, argv, slot, parent)
+    })
+    .unwrap_or(Err(EAGAIN))
 }
 
 fn sys_proc_args(out: u64, out_len: u64) -> i64 {
@@ -680,6 +713,7 @@ fn sys_wait_any(out: u64, out_len: u64, opts: u64) -> i64 {
     if let Err(e) = userptr::validate_write(out, 4) {
         return e;
     }
+    reap_orphans();
     let parent = current_pid();
     for child in CHILDREN.iter() {
         if child.parent.load(Ordering::Relaxed) != parent {
@@ -703,7 +737,8 @@ fn sys_wait_any(out: u64, out_len: u64, opts: u64) -> i64 {
     EBUSY
 }
 
-/// Dispatch the six hito-6 syscall numbers (22..=27). `None` means "not mine",
+/// Dispatch the six hito-6 syscall numbers (22..=27) and the later process
+/// calls (50, 59, 61, 81). `None` means "not mine",
 /// so the existing `ENOSYS` fallthrough stays byte-identical for every other
 /// number. IPC numbers are delegated to [`super::ipc`] here, and `pipe_create`
 /// (60) lives in [`super::pipe::dispatch_pipe`] — its own arm in `syscall.rs`
@@ -722,6 +757,7 @@ pub fn dispatch_spawn(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_SPAWN => sys_spawn(args[0], args[1], args[2], args[3]),
         NR_SPAWN_PATH => sys_spawn_path(args[0], args[1], args[2], args[3]),
+        apps::NR_APP_LIST => apps::sys_app_list(args[0], args[1]),
         NR_WAITPID => sys_waitpid(args[0] as u32, args[1]),
         NR_KILL => sys_kill(args[0] as u32),
         NR_PROC_ARGS => sys_proc_args(args[0], args[1]),
