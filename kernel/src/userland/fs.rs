@@ -25,9 +25,9 @@ use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 use super::process::{MAX_FDS, decode_pid};
 use super::sched::current_pid;
-use super::syscall::{EINVAL, EPERM};
+use super::syscall::{EINVAL, EIO, EPERM};
 use super::userptr;
-use super::vfs;
+use super::{storage, vfs};
 
 // --- Stable syscall numbers (mirrored in `userlib`) ----------------------
 /// `open(path: *const u8, len: u64, flags: u64) -> fd`
@@ -124,6 +124,20 @@ fn slot_is_open(slot: usize) -> bool {
     })
 }
 
+/// Some program has the slot open for writing.
+pub(super) fn is_being_written(slot: usize) -> bool {
+    FILES.iter().any(|entry| {
+        entry.used.load(Ordering::Relaxed) != 0
+            && entry.vslot.load(Ordering::Relaxed) as usize == slot
+            && writable(entry.flags.load(Ordering::Relaxed))
+    })
+}
+
+/// `EIO` when the change to `slot` did not reach the disk.
+fn stored(slot: usize) -> i64 {
+    if storage::has_failed(slot) { EIO } else { 0 }
+}
+
 fn readable(flags: u16) -> bool {
     let access = u64::from(flags) & ACCESS_MASK;
     access == O_RDONLY || access == O_RDWR
@@ -203,8 +217,20 @@ fn sys_close(fd: u64) -> i64 {
     let Some(index) = find_fd(fd, current_pid()) else {
         return EINVAL;
     };
-    FILES[index].used.store(0, Ordering::Relaxed);
-    0
+    let entry = &FILES[index];
+    entry.used.store(0, Ordering::Relaxed);
+    let slot = entry.vslot.load(Ordering::Relaxed) as usize;
+    if is_being_written(slot) || !vfs::is_dirty(slot) {
+        return 0;
+    }
+    storage::commit(Some(slot));
+    let flags = entry.flags.load(Ordering::Relaxed);
+    // A reader is not to blame for what somebody else could not save.
+    if writable(flags) || u64::from(flags) & O_CREAT != 0 {
+        stored(slot)
+    } else {
+        0
+    }
 }
 
 fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
@@ -288,7 +314,7 @@ fn sys_stat(fd: u64, out: u64, len: u64) -> i64 {
     // inside one registered user VMA; single-core IF=0 dispatch means no
     // aliasing writer. The slice is dropped before this call returns.
     let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u8, len as usize) };
-    if !vfs::encode_stat(slot, dst) {
+    if !vfs::encode_stat(slot, storage::is_temporary(slot), dst) {
         return EINVAL;
     }
     vfs::STAT_LEN as i64
@@ -358,7 +384,10 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> i64 {
         return EPERM;
     }
     match vfs::unlink(path) {
-        Ok(()) => 0,
+        Ok(()) => {
+            storage::commit(Some(slot));
+            stored(slot)
+        }
         Err(errno) => errno,
     }
 }
@@ -404,7 +433,10 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> i64 {
         return EPERM;
     }
     match vfs::rename(old, new) {
-        Ok(()) => 0,
+        Ok(()) => {
+            storage::commit_renamed(source);
+            stored(source)
+        }
         Err(errno) => errno,
     }
 }
@@ -476,12 +508,16 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
 /// during sys_open.
 pub fn release_pid(pid: u32) {
     let (slot_decoded, _generation) = decode_pid(pid);
-    for (i, entry) in FILES.iter().enumerate() {
+    let mut wrote = false;
+    for entry in &FILES {
         if entry.pid.load(Ordering::Relaxed) == slot_decoded
             && entry.used.load(Ordering::Relaxed) != 0
         {
             entry.used.store(0, Ordering::Relaxed);
-            let _ = i;
+            wrote |= vfs::is_dirty(entry.vslot.load(Ordering::Relaxed) as usize);
         }
+    }
+    if wrote {
+        storage::commit(None);
     }
 }

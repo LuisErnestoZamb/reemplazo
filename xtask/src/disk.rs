@@ -1,7 +1,7 @@
 use crate::mocks::{PUSH_OLD_OID, header_content_length};
 use crate::repo_root;
 use std::cell::RefCell;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
 
@@ -955,9 +955,9 @@ pub(crate) fn verify_installed_image(path: &Path) -> bool {
         return fail("target too small for the fixed GPT layout");
     };
     let partitions = gpt.partitions();
-    if partitions.len() != 2 {
+    if partitions.len() != 3 {
         return fail(format_args!(
-            "expected 2 partitions, found {}",
+            "expected 3 partitions, found {}",
             partitions.len()
         ));
     }
@@ -967,14 +967,25 @@ pub(crate) fn verify_installed_image(path: &Path) -> bool {
     let p2 = partitions
         .iter()
         .find(|p| p.type_guid == gptwire::TYPE_BASIC_DATA);
-    let (Some(p1), Some(p2)) = (p1, p2) else {
-        return fail("bios_grub / basic-data partition missing");
+    let p3 = partitions
+        .iter()
+        .find(|p| p.type_guid == filestore::PARTITION_TYPE);
+    let (Some(p1), Some(p2), Some(p3)) = (p1, p2, p3) else {
+        return fail("bios_grub / basic-data / files partition missing");
     };
     if (p1.first_lba, p1.last_lba) != (P1_FIRST_LBA, P1_LAST_LBA) {
         return fail(format_args!("p1 is {}..{}", p1.first_lba, p1.last_lba));
     }
-    if p2.first_lba != P2_FIRST_LBA || p2.last_lba != last_usable {
+    if p2.first_lba != P2_FIRST_LBA {
         return fail(format_args!("p2 is {}..{}", p2.first_lba, p2.last_lba));
+    }
+    let files = u64::from(filestore::PARTITION_SECTORS);
+    // On this small disk p2 takes all it can, up to a whole MiB before p3.
+    if p3.first_lba != (last_usable + 1 - files) / 2048 * 2048
+        || p3.first_lba != p2.last_lba + 1
+        || p3.last_lba - p3.first_lba + 1 != files
+    {
+        return fail(format_args!("p3 is {}..{}", p3.first_lba, p3.last_lba));
     }
 
     // Mount p2 and require the network installer's final state
@@ -1044,6 +1055,96 @@ pub(crate) fn verify_installed_image(path: &Path) -> bool {
         built.len()
     );
     true
+}
+
+/// The files' partition of an installed image, for `filestore`.
+pub(crate) struct FilesPart {
+    path: std::path::PathBuf,
+    first: u64,
+}
+
+impl FilesPart {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        let data =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let gpt = gptwire::read(&MemImage::from_vec(data)).map_err(|e| format!("GPT: {e:?}"))?;
+        let part = gpt
+            .partitions()
+            .iter()
+            .find(|p| p.type_guid == filestore::PARTITION_TYPE)
+            .ok_or("no partition for the files")?;
+        Ok(Self {
+            path: path.into(),
+            first: part.first_lba,
+        })
+    }
+
+    fn at(&self, sector: u32) -> std::io::Result<std::fs::File> {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)?;
+        file.seek(SeekFrom::Start((self.first + u64::from(sector)) * 512))?;
+        Ok(file)
+    }
+
+    /// Every file on it.
+    pub(crate) fn files(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
+        filestore::Store::mount(self, &mut buf, |_, record| {
+            files.insert(
+                String::from_utf8_lossy(record.path).into_owned(),
+                record.data.to_vec(),
+            );
+        });
+        files
+    }
+
+    /// Cut the power in the middle of saving `path`.
+    pub(crate) fn cut_save(&self, path: &str) -> Result<(), String> {
+        struct Cut<'a>(&'a FilesPart);
+        impl filestore::Disk for Cut<'_> {
+            fn read(&self, sector: u32, out: &mut [u8]) -> bool {
+                self.0.read(sector, out)
+            }
+            fn write(&self, sector: u32, data: &[u8]) -> bool {
+                self.0.write(sector, &data[..filestore::SECTOR]);
+                false
+            }
+            fn flush(&self) -> bool {
+                false
+            }
+        }
+        let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
+        let mut slot = None;
+        let mut store = filestore::Store::mount(self, &mut buf, |at, record| {
+            if record.path == path.as_bytes() {
+                slot = Some(at);
+            }
+        });
+        let slot = slot.ok_or_else(|| format!("{path} is not on the disk"))?;
+        buf[filestore::SECTOR..].fill(b'?');
+        let kind = filestore::Kind::File;
+        if store.save(&Cut(self), &mut buf, slot, kind, path.as_bytes(), 900) {
+            return Err("the interrupted save went through".into());
+        }
+        Ok(())
+    }
+}
+
+impl filestore::Disk for FilesPart {
+    fn read(&self, sector: u32, out: &mut [u8]) -> bool {
+        self.at(sector).and_then(|mut f| f.read_exact(out)).is_ok()
+    }
+
+    fn write(&self, sector: u32, data: &[u8]) -> bool {
+        self.at(sector).and_then(|mut f| f.write_all(data)).is_ok()
+    }
+
+    fn flush(&self) -> bool {
+        true
+    }
 }
 
 /// Host-side proof of I1b's **bootability bytes** (docs/installer.md

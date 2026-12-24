@@ -496,6 +496,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
+name = "filestore"
+version = "0.1.0"
+dependencies = [
+ "gptwire",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -826,6 +833,7 @@ dependencies = [
  "embedded-tls",
  "fat",
  "fdtable",
+ "filestore",
  "font8x8",
  "fontkit",
  "git-pack",
@@ -1665,6 +1673,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "fat",
+ "filestore",
  "fontkit",
  "git-pack",
  "git-pktline",

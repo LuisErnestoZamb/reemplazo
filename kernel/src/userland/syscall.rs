@@ -117,6 +117,8 @@ pub const DRIVER_INFO_MAX_ENTRIES: usize = 64;
 // --- Errno values (negative returns, mirrored in `userlib`) --------------
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
+/// The disk did not take what the call wanted to keep.
+pub const EIO: i64 = -5;
 pub const EAGAIN: i64 = -11;
 pub const ENOENT: i64 = -14;
 pub const ENOMEM: i64 = -12;

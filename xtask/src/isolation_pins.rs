@@ -53,11 +53,7 @@ mod tests {
         let check = block_after(&disk, "pub(super) fn check_size(", "disk.rs");
         index_of(check, "fat::geometry_with(p2,", "check_size");
         let last = block_after(&disk, "fn p2_last_lba(", "disk.rs");
-        index_of(
-            last,
-            ".min(P2_FIRST_LBA + P2_MAX_SECTORS - 1)",
-            "p2_last_lba",
-        );
+        index_of(last, ".min(P2_FIRST_LBA + P2_MAX_SECTORS)", "p2_last_lba");
 
         let mock = code("kernel/src/install/mock.rs");
         let run = block_after(&mock, "pub(crate) fn netinstall_run(", "mock.rs");

@@ -5,8 +5,8 @@
 //! process exists). This module is the *user-visible* side of that rule:
 //! a fixed, in-memory FAT-like volume with whole-file slots, so the
 //! `Open/Close/Read/Write/Stat/Readdir` ABI has real bytes to move even
-//! on the diskless `smoke-user` boot. A future milestone can mount the
-//! ATA/AHCI volume behind the same operations without changing the ABI.
+//! on the diskless `smoke-user` boot. `storage` keeps the slots on the disk
+//! of an installed system.
 //!
 //! Everything here is `forbid(unsafe_code)` and uses only atomics:
 //! single-core, `int 0x80` runs with IF=0, and relaxed operations are
@@ -21,15 +21,15 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use super::syscall::{EINVAL, EPERM};
 
 /// Longest accepted path, including the leading `/` (ABI cap).
-pub const MAX_PATH: usize = 256;
+pub const MAX_PATH: usize = filestore::PATH_CAP;
 /// Longest single path component (also the `Readdir` name cap).
 pub const MAX_NAME: usize = 56;
 /// Deepest accepted path (components after the leading `/`).
 pub const MAX_DEPTH: usize = 8;
 /// Number of volume slots (files and directories combined).
-pub const MAX_FILES: usize = 8;
-/// Bytes per slot. A user edit is bounded well below a 64 KiB syscall.
-pub const FILE_CAP: usize = 4096;
+pub const MAX_FILES: usize = filestore::SLOTS;
+/// Bytes per slot, bounded below a 64 KiB syscall.
+pub const FILE_CAP: usize = filestore::DATA_CAP;
 /// Wire size of one `Stat` record: `size:u64 LE`, `kind:u8`, `flags:u8`, pad.
 pub const STAT_LEN: usize = 16;
 /// Wire size of one `Readdir` record: `kind:u8`, `len:u8`, name (62 B).
@@ -63,6 +63,8 @@ struct Slot {
     path_len: AtomicUsize,
     data: [AtomicU8; FILE_CAP],
     len: AtomicUsize,
+    /// Changed since it was last written to the disk; also after it was freed.
+    dirty: AtomicBool,
 }
 
 impl Slot {
@@ -74,6 +76,7 @@ impl Slot {
             path_len: AtomicUsize::new(0),
             data: [const { AtomicU8::new(0) }; FILE_CAP],
             len: AtomicUsize::new(0),
+            dirty: AtomicBool::new(false),
         }
     }
 
@@ -92,6 +95,11 @@ impl Slot {
             self.path[i].store(*b, Ordering::Relaxed);
         }
         self.path_len.store(n, Ordering::Relaxed);
+        self.touch();
+    }
+
+    fn touch(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     fn path_eq(&self, path: &[u8]) -> bool {
@@ -131,11 +139,13 @@ impl Slot {
         if end > old {
             self.len.store(end, Ordering::Relaxed);
         }
+        self.touch();
         n
     }
 
     fn truncate(&self) {
         self.len.store(0, Ordering::Relaxed);
+        self.touch();
     }
 
     /// Set the length, zeroing the delta in **both** directions: a grow reads
@@ -148,6 +158,7 @@ impl Slot {
             self.data[i].store(0, Ordering::Relaxed);
         }
         self.len.store(new, Ordering::Relaxed);
+        self.touch();
     }
 
     /// Remove one unopened regular-file slot. Clearing bytes before `used`
@@ -163,6 +174,7 @@ impl Slot {
         self.path_len.store(0, Ordering::Relaxed);
         self.kind.store(Kind::File as u8, Ordering::Relaxed);
         self.used.store(0, Ordering::Relaxed);
+        self.touch();
     }
 }
 
@@ -267,6 +279,67 @@ pub fn init() {
     );
     seed(b"/NOTES.TXT", Kind::File, b"reemplazo user editor\n");
     seed(b"/DOC/README.TXT", Kind::File, b"nested userland file\n");
+}
+
+/// Put back what the disk had in `slot`. Before any program runs.
+pub fn restore(slot: usize, kind: Kind, path: &[u8], data: &[u8]) -> bool {
+    let Some(entry) = SLOTS.get(slot) else {
+        return false;
+    };
+    if validate_path(path).is_err() || data.len() > FILE_CAP {
+        return false;
+    }
+    entry.store_path(path);
+    entry.kind.store(kind as u8, Ordering::Relaxed);
+    entry.write(0, data);
+    entry.used.store(1, Ordering::Relaxed);
+    set_clean(slot);
+    true
+}
+
+/// Keep `slot` out of use: no path finds it and no new file takes it.
+pub fn reserve(slot: usize) {
+    if let Some(slot) = SLOTS.get(slot) {
+        slot.used.store(1, Ordering::Relaxed);
+    }
+}
+
+/// Everything on the disk is back: a `new` disk gets the first files.
+pub fn finish_restore(new: bool) {
+    if new {
+        init();
+    } else if !INIT.swap(true, Ordering::Relaxed) && find(b"/DOC").is_none() {
+        // Nothing can create a directory, and the editor lists this one.
+        seed(b"/DOC", Kind::Dir, b"");
+    }
+}
+
+pub fn is_used(slot: usize) -> bool {
+    SLOTS
+        .get(slot)
+        .is_some_and(|s| s.used.load(Ordering::Relaxed) != 0)
+}
+
+pub fn is_dirty(slot: usize) -> bool {
+    SLOTS
+        .get(slot)
+        .is_some_and(|s| s.dirty.load(Ordering::Relaxed))
+}
+
+pub fn set_clean(slot: usize) {
+    if let Some(slot) = SLOTS.get(slot) {
+        slot.dirty.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Copy the path of `slot` to `out` and return its length.
+pub fn path(slot: usize, out: &mut [u8; MAX_PATH]) -> usize {
+    let Some(slot) = SLOTS.get(slot) else {
+        return 0;
+    };
+    let (path, len) = slot.load_path();
+    *out = path;
+    len
 }
 
 /// Look up `path`. `Err` uses the ABI's existing errnos; `EPERM` is
@@ -425,7 +498,7 @@ pub fn kind(slot: usize) -> Option<Kind> {
 
 /// Encode a `Stat` record into `out` (little-endian, fixed [`STAT_LEN`]).
 /// Returns `false` when the caller's buffer is too small.
-pub fn encode_stat(slot: usize, out: &mut [u8]) -> bool {
+pub fn encode_stat(slot: usize, temporary: bool, out: &mut [u8]) -> bool {
     if out.len() < STAT_LEN {
         return false;
     }
@@ -437,7 +510,7 @@ pub fn encode_stat(slot: usize, out: &mut [u8]) -> bool {
         Some(Kind::Dir) => Kind::Dir as u8,
         _ => Kind::File as u8,
     };
-    out[9] = 0;
+    out[9] = u8::from(temporary);
     for b in &mut out[10..STAT_LEN] {
         *b = 0;
     }
@@ -456,8 +529,6 @@ pub fn readdir(dir: usize, out: &mut [u8]) -> Result<usize, i64> {
     let prefix = &prefix[..plen];
     let cap = (out.len() / DIRENT_LEN).min(MAX_FILES);
     let mut used = 0usize;
-    let mut emitted = [[0u8; MAX_NAME]; MAX_FILES];
-    let mut emitted_len = [0usize; MAX_FILES];
     for (idx, slot) in SLOTS.iter().enumerate() {
         if idx == dir || slot.used.load(Ordering::Relaxed) == 0 {
             continue;
@@ -474,17 +545,9 @@ pub fn readdir(dir: usize, out: &mut [u8]) -> Result<usize, i64> {
         if rest.is_empty() || rest.len() > MAX_NAME || rest.contains(&b'/') {
             continue;
         }
-        if emitted_len[..used]
-            .iter()
-            .any(|l| *l == rest.len() && emitted[..used].iter().any(|n| &n[..rest.len()] == rest))
-        {
-            continue;
-        }
         if used >= cap {
             break;
         }
-        emitted[used][..rest.len()].copy_from_slice(rest);
-        emitted_len[used] = rest.len();
         let rec = &mut out[used * DIRENT_LEN..(used + 1) * DIRENT_LEN];
         rec[0] = match slot.kind() {
             Some(Kind::Dir) => Kind::Dir as u8,

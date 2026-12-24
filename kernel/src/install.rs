@@ -154,6 +154,7 @@ use smoltcp::socket::tcp;
 use smoltcp::wire::Ipv4Address;
 use url::Url;
 
+pub(crate) use disk::GptDev;
 use disk::{check_size, fatal, fatal_msg, install_payload, prepare, prepare_target};
 use mock::{DOWNLOAD, DOWNLOAD_CAP, NET_SCRATCH};
 pub(crate) use mock::{netinstall_run, netprove};

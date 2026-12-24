@@ -117,10 +117,10 @@ lists the errno values the handler can actually return.
 | 8 | `vga_flush` | — | `0` | `-13` `EPERM` |
 | 9 | `vga_peek` | `x: u64, y: u64` | `glyph \| (attr << 8)` | `-1` `EINVAL`, `-13` `EPERM` |
 | 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 11 | `close` (fs) | `fd: u64` | `0` | `-1` `EINVAL` |
+| 11 | `close` (fs) | `fd: u64` | `0` | `-1` `EINVAL`, `-5` `EIO` |
 | 12 | `fs_read` | `fd: u64, buf: *mut u8, len: u64` | bytes read | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 13 | `fs_write` | `fd: u64, buf: *const u8, len: u64` | bytes written | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 14 | `stat` | `fd: u64, out: *mut u8, len: u64` | `vfs::STAT_LEN` (16) | `-1` `EINVAL`, `-2` `EFAULT` |
+| 14 | `stat` | `fd: u64, out: *mut u8, len: u64` | `vfs::STAT_LEN` (16); bit 0 of byte 9 means that the file is not on a disk | `-1` `EINVAL`, `-2` `EFAULT` |
 | 15 | `readdir` | `fd: u64, out: *mut u8, len: u64` | bytes written, `0` for an empty directory | `-1` `EINVAL`, `-2` `EFAULT` |
 | 16 | `dns_resolve` | `name: *const u8, name_len: u64, out: *mut u8, out_len: u64` | packed IPv4 (`u32` big-endian) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 17 | `sock_connect` | `ip: *const u8, ip_len: u64, port: u64` | opaque socket handle | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
@@ -154,8 +154,8 @@ lists the errno values the handler can actually return.
 | 45 | `random_bytes` | `buf: *mut u8, len: u64` | bytes written (`len`) | `-1` `EINVAL`, `-2` `EFAULT` |
 | 46 | `seek` | `fd: u64, offset: i64, whence: u64` | new offset | `-1` `EINVAL` |
 | 47 | `truncate` | `fd: u64, len: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
-| 48 | `fs_unlink` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 49 | `fs_rename` | `old: *const u8, old_len: u64, new: *const u8, new_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 48 | `fs_unlink` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM` |
+| 49 | `fs_rename` | `old: *const u8, old_len: u64, new: *const u8, new_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM` |
 | 50 | `proc_args` | `out: *mut u8, out_len: u64` | serialized record length | `-1` `EINVAL`, `-2` `EFAULT` |
 | 51 | `mem_map_aligned` | `len: u64, align: u64, flags: u64` | aligned mapping address | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 52 | `thread_create` | `entry: u64, arg: u64, stack_top: u64, tls: u64` | positive process-local tid | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
@@ -341,10 +341,10 @@ the table above records.
   Merom has no RDRAND/RDSEED, so the jitter pool is best-effort entropy, not a
   quantified hardware-entropy claim (`kernel/src/entropy.rs`).
 - **46 `fs_seek`** accepts `whence` 0/1/2 (`SEEK_SET`/`SEEK_CUR`/`SEEK_END`) and
-  checked signed addition. The resulting offset must be in `0..=4096`; an
+  checked signed addition. The resulting offset must be in `0..=32768`; an
   invalid fd/whence, overflow, negative result, or larger result is `EINVAL`.
 - **47 `fs_truncate`** requires a writable regular-file descriptor and a length
-  at most 4096. Growth is zero-filled and a shrink zeroes the discarded tail;
+  at most 32768. Growth is zero-filled and a shrink zeroes the discarded tail;
   the fd offset is unchanged. A read-only fd or non-file slot is `EPERM`.
 - **48 `fs_unlink`** removes regular files only. A directory or a file with
   any open descriptor is `EPERM`: the bounded volume cannot defer slot reuse
@@ -525,6 +525,7 @@ the table above records.
 | --- | --- | --- | --- |
 | `-1` | `EINVAL` | `kernel/src/userland/syscall.rs` | the request itself is malformed |
 | `-2` | `EFAULT` | `kernel/src/userland/syscall.rs` | the request names something that cannot exist in this address space |
+| `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`); it stays in memory and is tried again with the next change |
 | `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |

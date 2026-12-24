@@ -130,6 +130,8 @@ fat = { path = "../fat" }
 # absurd entry counts, backup mismatch, overlap, MBR garbage) live in
 # the crate's docs.
 gptwire = { path = "../gptwire" }
+# The user's files on disk; host-tested with a power cut at every sector.
+filestore = { path = "../filestore" }
 net = { path = "../net" }
 pci = { path = "../pci" }
 rtc = { path = "../rtc" }

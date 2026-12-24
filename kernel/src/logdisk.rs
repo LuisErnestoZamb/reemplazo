@@ -150,6 +150,28 @@ pub fn init(disk: &ata::Disk) -> bool {
     bound
 }
 
+/// Listing the AHCI disks takes their ports over, so the log goes on with the
+/// new handle of its disk.
+pub fn replace_handle(mut disks: impl Iterator<Item = &'static ata::Disk>) {
+    let port = |disk: &ata::Disk| match disk {
+        ata::Disk::Ahci(disk) => Some(disk.port()),
+        _ => None,
+    };
+    // SAFETY: single-core boot; the old handle is still alive, see `DISK`.
+    unsafe {
+        let Some(old) = DISK.as_ref().and_then(port) else {
+            return;
+        };
+        match disks.find(|disk| port(disk) == Some(old)) {
+            Some(disk) => DISK = disk,
+            None => {
+                ENABLED = false;
+                DISK = core::ptr::null();
+            }
+        }
+    }
+}
+
 /// Enable logging only when the region carries the provisioning magic.
 /// A failed read or missing magic leaves the module inert: no sector is
 /// ever written.

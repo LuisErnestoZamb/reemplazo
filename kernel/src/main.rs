@@ -709,6 +709,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     }
 
     if desktop {
+        crate::userland::storage::mount(ata::inventory(scan));
         // The user ISO and the installed system: skip the internet-only boot
         // proofs and hand the network stack to the real user-desktop ELF. Local test
         // fixtures use IP literals, so no DNS/TLS whitelist changes are needed.

@@ -32,6 +32,7 @@ pub mod process;
 pub mod sched;
 pub mod socket;
 pub mod spawn;
+pub mod storage;
 pub mod syscall;
 pub mod thread;
 pub mod userptr;

@@ -308,6 +308,8 @@ const MONITOR_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const TAB_ATTR: u8 = 0x70;
 const INACTIVE_TAB_ATTR: u8 = 0x1f;
 const TAB_STARTS: [usize; 3] = [0, 9, 20];
+/// The editor, when its file will not survive the machine going off.
+const TEMPORARY: &str = "desktop: files are temporary";
 const WINDOW_MARKER: &str = "DESKTOP_WINDOW_OK";
 
 /// Framebuffer geometry (from kernel's compositor requirements).
@@ -1369,6 +1371,13 @@ fn interactions(
         bounded_deadline(session_deadline, KEY_STEP_TIMEOUT),
         None,
     )?;
+    // This lane has no installed disk, and the person has to know.
+    for line in [
+        "files: no disk to keep them on, they are temporary",
+        TEMPORARY,
+    ] {
+        observer.wait_line(line, bounded_deadline(session_deadline, KEY_STEP_TIMEOUT))?;
+    }
     // Type "-desktop42" at cursor position 0 (no End key).
     // Use serial_key for each character (no trailing newline) — sys_key_read maps
     // ASCII to key events, which the desktop event loop consumes.

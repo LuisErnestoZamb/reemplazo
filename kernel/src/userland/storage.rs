@@ -1,0 +1,207 @@
+//! Keeps the programs' files on the disk (issue #40).
+//!
+//! `vfs` holds them in memory; here every changed one goes to the partition
+//! the installer made for them. `filestore` owns the format and what a power
+//! cut may do to it. Without such a partition the files are temporary, and
+//! `stat` says so.
+
+use alloc::{boxed::Box, string::String, vec::Vec};
+use core::ptr::addr_of_mut;
+
+use filestore::{
+    Buffer, Kind, PARTITION_SECTORS, PARTITION_TYPE, Pending, RECORD_BYTES, SECTOR, Store,
+};
+
+use super::{fs, vfs};
+use crate::ata;
+
+struct Part<'a> {
+    disk: &'a ata::Disk,
+    first: u32,
+}
+
+impl filestore::Disk for Part<'_> {
+    fn read(&self, sector: u32, out: &mut [u8]) -> bool {
+        self.disk.read_sectors(self.first + sector, out)
+    }
+
+    fn write(&self, sector: u32, data: &[u8]) -> bool {
+        self.disk.write_sectors(self.first + sector, data)
+    }
+
+    fn flush(&self) -> bool {
+        self.disk.flush()
+    }
+}
+
+struct State {
+    part: Part<'static>,
+    store: Store,
+    buf: Box<Buffer>,
+    /// Renamed files not saved yet, one bit per slot; see [`Pending`].
+    renamed: u32,
+}
+
+const _: () = assert!(vfs::MAX_FILES <= u32::BITS as usize);
+
+static mut STATE: Option<State> = None;
+
+fn state() -> Option<&'static mut State> {
+    // SAFETY: single core. `mount` runs before the first program; afterwards
+    // only system calls get here, with interrupts off, and none of them keeps
+    // the reference or reaches this function again while it holds one.
+    unsafe { (*addr_of_mut!(STATE)).as_mut() }
+}
+
+/// Make the partition that starts at `first` an empty store.
+pub(crate) fn format(disk: &ata::Disk, first: u32) -> bool {
+    Store::format(&Part { disk, first })
+}
+
+/// First sector of the files' partition on `disk`.
+fn find(disk: &ata::Disk) -> Option<u32> {
+    let gpt = gptwire::read(&crate::install::GptDev(disk)).ok()?;
+    let part = gpt
+        .partitions()
+        .iter()
+        .find(|part| part.type_guid == PARTITION_TYPE)?;
+    // The driver takes 32-bit sector numbers, so the end has to fit too.
+    u32::try_from(part.last_lba).ok()?;
+    (part.last_lba - part.first_lba + 1 >= u64::from(PARTITION_SECTORS))
+        .then_some(part.first_lba as u32)
+}
+
+/// Load the files from the disk that has a place for them. The others are only
+/// read.
+pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
+    // The disk is in use until the machine goes off.
+    let disks: &'static [(String, ata::Disk)] = disks.leak();
+    crate::logdisk::replace_handle(disks.iter().map(|(_, disk)| disk));
+    let mut found = disks
+        .iter()
+        .filter_map(|(id, disk)| find(disk).map(|first| (id, Part { disk, first })));
+    let first = found.next();
+    if found.next().is_some() {
+        // Nothing says which one this system started from.
+        serial_println!("files: more than one disk has files, using none");
+        return;
+    }
+    let Some((id, part)) = first else {
+        serial_println!("files: no disk to keep them on, they are temporary");
+        return;
+    };
+    let Ok(mut buf) = Box::<Buffer>::try_from(alloc::vec![0u8; RECORD_BYTES].into_boxed_slice())
+    else {
+        return;
+    };
+    let mut count = 0;
+    let store = Store::mount(&part, &mut buf, |slot, record| {
+        let kind = match record.kind {
+            Kind::Dir => vfs::Kind::Dir,
+            _ => vfs::Kind::File,
+        };
+        count += usize::from(vfs::restore(slot, kind, record.path, record.data));
+    });
+    for slot in (0..vfs::MAX_FILES).filter(|&slot| store.is_unreadable(slot)) {
+        // Perhaps it can be read the next time: nothing may take its place.
+        vfs::reserve(slot);
+    }
+    vfs::finish_restore(store.is_new());
+    serial_println!(
+        "files: {count} loaded from {id}, {} damaged copies",
+        store.damaged()
+    );
+    // SAFETY: as in `state`; no program runs yet.
+    unsafe {
+        *addr_of_mut!(STATE) = Some(State {
+            part,
+            store,
+            buf,
+            renamed: 0,
+        })
+    };
+    commit(None);
+}
+
+/// Whether `slot` would be lost if the machine went off. A file still being
+/// written counts as kept: closing it saves it.
+pub(super) fn is_temporary(slot: usize) -> bool {
+    state().is_none() || (vfs::is_dirty(slot) && !fs::is_being_written(slot))
+}
+
+/// Whether a change to `slot` should have reached the disk and did not.
+pub(super) fn has_failed(slot: usize) -> bool {
+    state().is_some() && vfs::is_dirty(slot)
+}
+
+/// Write what changed in `slot`, then whatever else is waiting. It stops at
+/// the first failure, because a dying disk takes seconds to say no; what is
+/// left is tried again with the next change.
+pub(super) fn commit(slot: Option<usize>) {
+    let Some(state) = state() else {
+        return;
+    };
+    let mut first = slot;
+    while let Some(slot) = state.pending().next(first.take()) {
+        if !state.save(slot) {
+            return;
+        }
+    }
+}
+
+/// [`commit`] for a file with a new name, even if a program is writing it.
+pub(super) fn commit_renamed(slot: usize) {
+    if let Some(state) = state() {
+        state.renamed |= 1 << slot;
+    }
+    commit(Some(slot));
+}
+
+impl State {
+    fn pending(&mut self) -> Pending {
+        let slots = |is: fn(usize) -> bool| {
+            (0..vfs::MAX_FILES).fold(0, |bits, slot| bits | u32::from(is(slot)) << slot)
+        };
+        let used = slots(vfs::is_used);
+        // Every deletion comes through here before its slot is used again, so
+        // the next file there does not inherit the mark.
+        self.renamed &= used;
+        Pending {
+            changed: slots(vfs::is_dirty),
+            used,
+            written: slots(fs::is_being_written),
+            renamed: self.renamed,
+        }
+    }
+
+    #[inline(never)]
+    fn save(&mut self, slot: usize) -> bool {
+        let mut path = [0u8; vfs::MAX_PATH];
+        let (kind, path_len, data_len) = match vfs::kind(slot).filter(|_| vfs::is_used(slot)) {
+            None => (Kind::Free, 0, 0),
+            Some(kind) => (
+                match kind {
+                    vfs::Kind::File => Kind::File,
+                    vfs::Kind::Dir => Kind::Dir,
+                },
+                vfs::path(slot, &mut path),
+                vfs::read(slot, 0, &mut self.buf[SECTOR..]),
+            ),
+        };
+        let saved = self.store.save(
+            &self.part,
+            &mut self.buf,
+            slot,
+            kind,
+            &path[..path_len],
+            data_len,
+        );
+        if saved {
+            vfs::set_clean(slot);
+            self.renamed &= !(1 << slot);
+        } else {
+            serial_println!("files: the disk did not take a file");
+        }
+        saved
+    }
+}

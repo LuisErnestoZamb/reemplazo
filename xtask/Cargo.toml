@@ -27,6 +27,7 @@ ed25519-dalek = { version = "3.0", default-features = false }
 # check of installer I1.
 fat = { path = "../fat" }
 gptwire = { path = "../gptwire" }
+filestore = { path = "../filestore" }
 # G6 push proof: the host validates the pack the guest uploaded with the
 # same in-tree codecs the kernel used — `git-pktline` for the command
 # list, `git-pack` for the pack (decode, independent of the encoder's

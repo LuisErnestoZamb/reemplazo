@@ -629,3 +629,14 @@ the reference machine; its BIOS boot path and its tests stay.
 **Supersedes** the MacBook-only scope of the earlier entries, and the first
 proposal in #44 (a full system image and a reboot). **Still binding:** the
 x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
+
+## D-61 — the user's files on disk (issue #40; awaiting the operator's confirmation, D-37)
+
+- The installer makes a third partition of 3 MiB with its own GPT type. No
+  other partition is ever written by it.
+- `filestore`, from scratch: every file has two copies and a save replaces the
+  older one. FAT, and the `fat` crate, update tables in place, so a power cut
+  can lose the old file with the new one.
+- Limits: 32 files and directories of 32 KiB. They cost 1 MiB of memory.
+- Without that partition the files are temporary and the editor says so.
+- **Not decided:** where the session of #35 is kept. Until then only in memory.

@@ -16,6 +16,7 @@ const P2_FIRST_LBA: u64 = 4096;
 /// FAT16 ends at 65524 clusters of 32 KiB (just under 2 GiB); p2 stops at a
 /// round number below that and the rest of a larger disk stays unallocated.
 const P2_MAX_SECTORS: u64 = 4_000_000;
+const P3_SECTORS: u64 = filestore::PARTITION_SECTORS as u64;
 /// Refuse anything smaller than this: GPT's fixed layout needs 34
 /// sectors of bookkeeping at each end, and p2 must reach FAT16's
 /// 4085-cluster window at 512 B/cluster (≈4218 sectors). 16384
@@ -39,6 +40,7 @@ const VOLUME_ID: u32 = 0x2026_1122;
 const DISK_GUID: Guid = Guid::from_bytes([0xA5; 16]);
 const P1_UNIQUE_GUID: Guid = Guid::from_bytes([0xB1; 16]);
 const P2_UNIQUE_GUID: Guid = Guid::from_bytes([0xB2; 16]);
+const P3_UNIQUE_GUID: Guid = Guid::from_bytes([0xB3; 16]);
 
 /// `boot.img` field offsets — GRUB 2.12's
 /// `include/grub/i386-pc/boot.h`:
@@ -85,7 +87,7 @@ static mut VERIFY: [u8; DOWNLOAD_CAP] = [0; DOWNLOAD_CAP];
 /// whole sectors, range-checked against IDENTIFY capacity on *both*
 /// ends: this adapter checks the request, `Drive::*_sectors` re-checks
 /// it device-side).
-struct GptDev<'a>(&'a ata::Disk);
+pub(crate) struct GptDev<'a>(pub(crate) &'a ata::Disk);
 
 impl gptwire::Device for GptDev<'_> {
     fn size_bytes(&self) -> u64 {
@@ -205,12 +207,17 @@ pub(super) fn check_size(target: &ata::Disk) -> Result<(), alloc::string::String
     Ok(())
 }
 
-/// Last sector of p2 on a disk of `total` sectors: the end of the usable area,
-/// or [`P2_MAX_SECTORS`] on a disk larger than FAT16 can address.
+/// Last sector of p2 on a disk of `total` sectors. p3, the user's files, comes
+/// right after it on a whole MiB: at the end of the usable area, or where p2
+/// reaches [`P2_MAX_SECTORS`] on a larger disk.
 fn p2_last_lba(total: u64) -> Option<u64> {
     let (_, last_usable) = gptwire::usable_range(total * 512)?;
-    let last = last_usable.min(P2_FIRST_LBA + P2_MAX_SECTORS - 1);
-    (last >= P2_FIRST_LBA).then_some(last)
+    let p3 = (last_usable + 1)
+        .checked_sub(P3_SECTORS)?
+        .min(P2_FIRST_LBA + P2_MAX_SECTORS)
+        / 2048
+        * 2048;
+    (p3 > P2_FIRST_LBA).then(|| p3 - 1)
 }
 
 /// [`check_size`] plus the one target report line the boot proofs print
@@ -264,6 +271,17 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
         },
         match Partition::new(TYPE_BASIC_DATA, P2_UNIQUE_GUID, P2_FIRST_LBA, p2_last)
             .with_name(b"REEMPLAZO")
+        {
+            Ok(p) => p,
+            Err(e) => fatal(e),
+        },
+        match Partition::new(
+            filestore::PARTITION_TYPE,
+            P3_UNIQUE_GUID,
+            p2_last + 1,
+            p2_last + P3_SECTORS,
+        )
+        .with_name(b"FILES")
         {
             Ok(p) => p,
             Err(e) => fatal(e),
@@ -324,6 +342,12 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
         geo.clusters,
         geo.sectors_per_cluster * 512
     );
+
+    if !u32::try_from(p2_last + 1)
+        .is_ok_and(|first| crate::userland::storage::format(target, first))
+    {
+        fatal_msg("writing the empty store for the user's files");
+    }
 
     // The desktop goes with whatever kernel is installed, unless the payload
     // brings its own. The ISO's GRUB is built to start it (`DESKTOP_EARLY_CFG`).

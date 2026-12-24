@@ -401,6 +401,8 @@ pub(super) fn keys(hmp: &mut Hmp, text: &str) -> Result<(), String> {
             ' ' => "spc".into(),
             '\n' => "ret".into(),
             '\t' => "tab".into(),
+            '/' => "slash".into(),
+            c if c.is_ascii_uppercase() => format!("shift-{}", c.to_ascii_lowercase()),
             c => c.to_string(),
         };
         hmp.key(&key).map_err(|e| format!("sendkey {key}: {e}"))?;

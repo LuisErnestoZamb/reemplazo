@@ -1,6 +1,8 @@
 //! `smoke-desktop-install`: a disk installed from the user ISO starts the
 //! desktop by itself (issue #39). One install, then three boots of that disk
 //! alone: with a network, with the cable out, and with no network card.
+//! Each boot adds to the editor's file and is then killed; the file must have
+//! it all at the end, also after a save cut in the middle (issue #40).
 //!
 //! QEMU's card does not report its cable to the driver, so "cable out" here is
 //! a network where nobody answers; only the sky2 shows a missing link.
@@ -8,7 +10,7 @@
 
 use super::video::{boot, keys, tabs};
 use super::*;
-use crate::disk::{verify_installed_image, write_target_image};
+use crate::disk::{FilesPart, verify_installed_image, write_target_image};
 use crate::lane_common::monitor_port_n;
 use crate::qemu::qemu_invocation_disk;
 
@@ -18,6 +20,14 @@ struct Case {
     cable: bool,
     /// What the kernel says when a program needs the network.
     dhcp: Option<&'static str>,
+    /// Typed at the start of the editor's file.
+    types: &'static str,
+    /// What the kernel says it loaded.
+    files: &'static str,
+    /// Then typed in the terminal.
+    command: &'static str,
+    /// The files left on the disk, besides the editor's: paths and contents.
+    left: &'static [(&'static str, &'static str)],
 }
 
 const CASES: [Case; 3] = [
@@ -26,20 +36,37 @@ const CASES: [Case; 3] = [
         card: true,
         cable: true,
         dhcp: Some("dhcp: lease 10.0.2.15/24"),
+        types: "one-",
+        files: "files: 4 loaded from ide0, 0 damaged copies",
+        // One file takes the name of another.
+        command: "mv /HELLO.TXT /DOC/README.TXT\n",
+        left: &[
+            ("/DOC", ""),
+            ("/DOC/README.TXT", "hello from the userland volume\n"),
+        ],
     },
     Case {
         label: "installed-no-cable",
         card: true,
         cable: false,
         dhcp: Some("dhcp: no answer"),
+        types: "two-",
+        files: "files: 3 loaded from ide0, 0 damaged copies",
+        command: "rm /DOC/README.TXT\n",
+        left: &[("/DOC", "")],
     },
     Case {
         label: "installed-no-card",
         card: false,
         cable: false,
         dhcp: None,
+        types: "three-",
+        files: "files: 2 loaded from ide0, 1 damaged copies",
+        command: "echo\n",
+        left: &[("/DOC", "")],
     },
 ];
+const NOTES: &str = "/NOTES.TXT";
 const INSTALL_MARKERS: [&str; 2] = ["INST_OK", WINDOW_MARKER];
 
 pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
@@ -72,14 +99,35 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
     {
         return false;
     }
-    for case in &CASES {
-        if let Err(e) = run(root, &iso_dir, &target, case) {
+    let mut notes = String::from("reemplazo user editor\n");
+    for (i, case) in CASES.iter().enumerate() {
+        notes.insert_str(0, case.types);
+        let result = run(root, &iso_dir, &target, case).and_then(|()| {
+            let part = FilesPart::open(&target)?;
+            let files = part.files();
+            let mut want: std::collections::BTreeMap<_, _> = case
+                .left
+                .iter()
+                .map(|(path, data)| (path.to_string(), data.as_bytes().to_vec()))
+                .collect();
+            want.insert(NOTES.into(), notes.clone().into_bytes());
+            if files != want {
+                return Err(format!("the files on the disk are {files:?}"));
+            }
+            if i + 2 == CASES.len() {
+                part.cut_save(NOTES)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
             eprintln!("smoke-desktop-install: FAIL — {}: {e}", case.label);
             return false;
         }
         println!("smoke-desktop-install: {}: passed", case.label);
     }
-    println!("smoke-desktop-install: PASS — the installed disk starts the tabs by itself");
+    println!(
+        "smoke-desktop-install: PASS — the installed disk starts the tabs and keeps the files"
+    );
     true
 }
 
@@ -95,12 +143,23 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case) -> Result<(), Stri
             hmp.command("set_link net0 off")
                 .map_err(|e| format!("cannot take the cable out: {e}"))?;
         }
+        // The editor is open, and leaving its tab saves.
+        keys(&mut hmp, case.types)?;
         // The terminal, where `ping` opens a connection.
         point_at(
             &mut hmp,
             strip_target(&StripState::new(2, None), 1024, Hit::Tab(3)),
         )?;
         click(&mut hmp)?;
+        observer.wait_line(
+            "desktop: saved /NOTES.TXT readback=ok",
+            Instant::now() + KEY_STEP_TIMEOUT,
+        )?;
+        observer.wait_line(case.files, Instant::now())?;
+        if observer.lines.iter().any(|line| line.contains(TEMPORARY)) {
+            return Err("the editor calls a file on the disk temporary".into());
+        }
+        keys(&mut hmp, case.command)?;
         keys(&mut hmp, "ping 10.0.2.2\n")?;
         if let Some(line) = case.dhcp {
             observer.wait_line(line, Instant::now() + KEY_STEP_TIMEOUT)?;
