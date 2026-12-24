@@ -186,6 +186,47 @@ pub fn memory_bars(header_type: u8, raw: [u32; 6]) -> impl Iterator<Item = u64> 
     })
 }
 
+/// I/O ports of one channel of an IDE controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdeChannel {
+    /// First port of the command block: data, then the task file.
+    pub command: u16,
+    /// Alternate status when read, device control when written.
+    pub control: u16,
+}
+
+/// Ports of channel 0 or 1 of an IDE controller (class 01h, subclass 01h).
+///
+/// Bits 0 and 2 of the programming interface say whether each channel is in
+/// native mode, where its two BARs give the ports, or at the fixed ISA ports
+/// (PCI IDE Controller Specification 1.0). `None`: no such channel, or a
+/// native one without I/O ports.
+pub fn ide_channel(prog_if: u8, bars: [u32; 4], channel: usize) -> Option<IdeChannel> {
+    let fixed = *[
+        IdeChannel {
+            command: 0x1F0,
+            control: 0x3F6,
+        },
+        IdeChannel {
+            command: 0x170,
+            control: 0x376,
+        },
+    ]
+    .get(channel)?;
+    if prog_if & (1 << (2 * channel)) == 0 {
+        return Some(fixed);
+    }
+    let port = |bar: u32, size: u32| {
+        let base = u16::try_from(bar & !3).ok()?;
+        (bar & 1 == 1 && base != 0 && u32::from(base) % size == 0).then_some(base)
+    };
+    Some(IdeChannel {
+        command: port(bars[2 * channel], 8)?,
+        // The register is the third byte of the four-byte control block.
+        control: port(bars[2 * channel + 1], 4)? + 2,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +376,35 @@ mod tests {
         assert_eq!(CMD_BUS_MASTER, 0x4);
         assert_eq!(INTEL_VENDOR, 0x8086);
         assert_eq!(E1000_82540EM, 0x100E);
+    }
+
+    #[test]
+    fn ide_ports_follow_the_mode_of_each_channel() {
+        // The MacBook2,1's disk controller, 8086:27c4: both channels native.
+        let bars = [0x20C9, 0x20ED, 0x20C1, 0x20E9];
+        let at = |command, control| Some(IdeChannel { command, control });
+        assert_eq!(ide_channel(0x8F, bars, 0), at(0x20C8, 0x20EE));
+        assert_eq!(ide_channel(0x8F, bars, 1), at(0x20C0, 0x20EA));
+        // Fixed ports: the BARs do not count.
+        assert_eq!(ide_channel(0x80, [0; 4], 0), at(0x1F0, 0x3F6));
+        assert_eq!(ide_channel(0x8A, bars, 1), at(0x170, 0x376));
+        // One channel of each kind.
+        assert_eq!(ide_channel(0x81, bars, 0), at(0x20C8, 0x20EE));
+        assert_eq!(ide_channel(0x81, bars, 1), at(0x170, 0x376));
+        assert_eq!(ide_channel(0x8F, bars, 2), None);
+    }
+
+    #[test]
+    fn a_native_ide_channel_without_io_ports_is_refused() {
+        for bars in [
+            [0, 0x20ED, 0, 0],                // unassigned
+            [0x20C9, 0, 0, 0],                // control block missing
+            [0x20C8, 0x20ED, 0, 0],           // memory BAR
+            [0x1_20C9, 0x20ED, 0, 0],         // beyond the 16-bit port space
+            [0x20CD, 0x20ED, 0, 0],           // misaligned command block
+            [0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0], // absent device
+        ] {
+            assert_eq!(ide_channel(0x85, bars, 0), None, "{bars:x?}");
+        }
     }
 }

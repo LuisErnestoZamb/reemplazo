@@ -908,7 +908,7 @@ physically near the machine, or after sky2+sshd land (then our OS is reachable
 over the network).
 ---
 
-## Section 4 — AHCI (SATA): the MacBook ICH7 disk path (landed)
+## Section 4 — AHCI (SATA) (landed; not the MacBook's disk path)
 
 Milestone `AHCI_OK`. Driver: `kernel/src/ahci.rs` (MMIO + DMA glue) over
 the `ahci-wire` crate (registers, FIS, command/PRDT layouts, geometry,
@@ -946,12 +946,11 @@ cross-checked against QEMU 10.0.13's `hw/ide/ahci.c`
   S64A/NCQ/AHCI bits set), `PI 0x0000003f` (6 implemented ports),
   `VS 0x10000` (AHCI 1.0), disk `QEMU HARDDISK` 131072 sectors
   (64 MiB) at port 1.
-- **The real machine**: the MacBook2,1's 120 GB SATA disk hangs off the
-  ICH7 south bridge in **AHCI** mode, which is exactly why the legacy
-  IDE driver (`ata.rs`, ports 0x1F0/0x3F6) cannot see it. Real-hardware
-  validation of the sequence below (PxSIG/PxSSTS values, COMRESET
-  timing, the ICH7's CAP.NCS/PI) is **pending**; QEMU is the only
-  executed test bed so far.
+- **The real machine** does not use AHCI: its disk log (2026-12-24)
+  shows the controller as `8086:27c4`, class `01h/01h`, prog-if `8Fh` —
+  IDE mode with PCI-assigned ports. `kernel/src/ata_pci.rs` drives it;
+  `ata.rs` (ports 0x1F0/0x3F6) cannot reach it. The AHCI sequence below
+  has only run in QEMU.
 
 ### 4.2 Register summary used (AHCI 1.3.1 §3)
 
@@ -1024,7 +1023,7 @@ source volume is copied to `disk-ahci.img`, attached through
 `IDENTIFY DEVICE` → LBA0 read → the installer magic. The FS/GPT/install
 proofs keep running on the IDE disks, so `BLK_OK → FAT_OK → … →
 NETINST_OK` and the installed disk's boot phase are byte-identical.
-When **no** IDE disk answers (the MacBook), the AHCI disk becomes the
+When **no** IDE disk answers, the AHCI disk becomes the
 block *source* automatically (`ata::Disk::Ahci`) and the same
 filesystem/install code runs on it.
 

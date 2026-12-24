@@ -36,11 +36,6 @@ const LABEL_LEN: usize = 112;
 /// Borrowed disk from `kernel_main`. Its stack slot outlives every call
 /// here (kernel_main never returns), so this is valid for the whole boot.
 static mut DISK: *const ata::Disk = core::ptr::null();
-/// PCI-native IDE channel on the ICH7 SATA controller (the real
-/// MacBook). Owned by value — `PciIde` holds only port numbers and a
-/// capacity, no DMA frames — so no lifetime gymnastics are needed.
-static mut PCI: crate::ata_pci::PciIde = crate::ata_pci::PciIde::ZERO;
-static mut USE_PCI: bool = false;
 static mut ENABLED: bool = false;
 static mut SEQ: u32 = 0;
 /// Records were written since the last [`flush`].
@@ -54,9 +49,7 @@ fn read_at(lba: u32, buf: &mut [u8; 512]) -> bool {
     // SAFETY: single-core boot; the backend is set once by init and no
     // IRQ handler touches these statics.
     unsafe {
-        if USE_PCI {
-            core::ptr::addr_of!(PCI).read().read_sectors(lba, buf)
-        } else if !DISK.is_null() {
+        if !DISK.is_null() {
             (&*DISK).read_sectors(lba, buf)
         } else {
             false
@@ -67,9 +60,7 @@ fn read_at(lba: u32, buf: &mut [u8; 512]) -> bool {
 fn write_at(lba: u32, buf: &[u8; 512]) -> bool {
     // SAFETY: see `read_at`.
     unsafe {
-        if USE_PCI {
-            core::ptr::addr_of!(PCI).read().write_sectors(lba, buf)
-        } else if !DISK.is_null() {
+        if !DISK.is_null() {
             (&*DISK).write_sectors(lba, buf)
         } else {
             false
@@ -150,28 +141,13 @@ pub fn early(code: u8) {
 /// `disk`, which must then stay where it is for the whole boot.
 pub fn init(disk: &ata::Disk) -> bool {
     // SAFETY: single-core boot; no IRQ handler touches these statics.
-    unsafe {
-        DISK = disk;
-        USE_PCI = false;
-    }
+    unsafe { DISK = disk };
     let bound = init_sectors(disk.sectors(), disk.transport());
     if !bound {
         // SAFETY: as above. The caller is free to drop a refused disk.
         unsafe { DISK = core::ptr::null() };
     }
     bound
-}
-
-/// Bind a PCI-native IDE channel (ICH7 SATA-in-IDE mode). Owned by value;
-/// no borrow outlives the call.
-pub fn init_pci(ch: &crate::ata_pci::PciIde) -> bool {
-    // SAFETY: see `init`.
-    unsafe {
-        PCI = *ch;
-        DISK = core::ptr::null();
-        USE_PCI = true;
-    }
-    init_sectors(ch.sectors, "pci-ide")
 }
 
 /// Enable logging only when the region carries the provisioning magic.
@@ -287,9 +263,7 @@ pub fn flush() {
         if !core::mem::take(&mut *core::ptr::addr_of_mut!(UNFLUSHED)) {
             return;
         }
-        if USE_PCI {
-            core::ptr::addr_of!(PCI).read().flush();
-        } else if !DISK.is_null() {
+        if !DISK.is_null() {
             (&*DISK).flush();
         }
     }
@@ -311,9 +285,7 @@ pub fn count() -> u32 {
 fn log_base() -> Option<u32> {
     // SAFETY: single-core boot; backend set once by init.
     unsafe {
-        let sectors = if USE_PCI {
-            core::ptr::addr_of!(PCI).read().sectors
-        } else if !DISK.is_null() {
+        let sectors = if !DISK.is_null() {
             (&*DISK).sectors()
         } else {
             0

@@ -141,11 +141,12 @@ The ISO additionally carries the GRUB-install artifacts the installer writes to 
 | Where | Controller | First implementation |
 |---|---|---|
 | QEMU smoke (`-drive …,if=ide`) | PIIX3 IDE (`ide-hd`) | **PIO-mode ATA** — trivial (port I/O, IDENTIFY, READ/WRITE SECTOR), enough for installer milestones; DMA later if throughput matters |
-| MacBook2,1 (real HW) | Intel ICH7-M SATA **AHCI**, PCI `8086:27c5` (*verified*: [linux-hardware probe](https://linux-hardware.org/?log=hwinfo&probe=61f09eb46a) shows `82801GBM/GHM (ICH7-M Family) SATA Controller [AHCI mode]` prog-if 01, driver `ahci` works) | AHCI driver (port init, FIS-based command slots) — [osdev AHCI](https://wiki.osdev.org/AHCI) is the reference |
+| MacBook2,1 (real HW) | Intel ICH7-M SATA in **IDE mode**, PCI `8086:27c4`, prog-if 8f (read on our machine; [another probe](https://linux-hardware.org/?log=hwinfo&probe=61f09eb46a) shows `8086:27c5` in AHCI mode) | `kernel/src/ata_pci.rs`: the same PIO commands on the ports in its BARs |
+| Other SATA machines | AHCI, class `01h/06h/01h` | `kernel/src/ahci.rs` — [osdev AHCI](https://wiki.osdev.org/AHCI) is the reference |
 
 Sequencing rationale: QEMU's `pc` machine defaults to PIIX IDE, so the *installer*
-milestones run against IDE; the AHCI driver is only required for the final
-real-hardware validation (milestone 10). If desired, `ich9-ahci` (alias `ahci`) is also
+milestones run against IDE; the MacBook's PCI-mode IDE is only reached in the
+final real-hardware validation (milestone 10). If desired, `ich9-ahci` (alias `ahci`) is also
 available as a PCI device in the container's QEMU 10.0.13 *(verified with
 `-device help`)* for an intermediate AHCI-in-QEMU test.
 
@@ -528,8 +529,7 @@ QEMU-verifiable on this Mac.
    `netinstall http://10.0.2.2:8080/payload.tar` (payload from `serve.sh`), reboot
    from disk. *Verify:* `smoke-install` green with the guestfwd netdev; then a manual
    variant against the real `api.github.com` URL.
-10. **`AHCI_OK` + real hardware.** AHCI driver (`8086:27c5`) — first against
-    `-device ahci` in QEMU if the `pc` machine accepts it, then on the MacBook via
+10. **Real hardware.** On the MacBook (`pci-ide<n>`, IDE by PCI) via
     Option/C DVD boot: burn installer ISO, install onto the real 120 GB disk, boot it.
     *Verify:* serial markers over the MacBook's serial/USB-serial or QEMU-parity
     checks; human checklist in the milestone commit message (per AGENTS.md: record
@@ -896,7 +896,7 @@ that makes "install" mean "bootable".
   standalone disk boot is the observable fact.
 - **Not in I1b:** a p2 `/boot/grub/grub.cfg` + menu (`search`-based, timeout UI), GRUB's
   graphical/video modules (text only), an INI/`grubenv` (no writable config yet), AHCI
-  (the disk-boot proof is QEMU's IDE; the MacBook's ICH7 needs the separate AHCI driver),
+  (the disk-boot proof is QEMU's IDE; AHCI machines need the separate driver),
   crash consistency around the GRUB write, and `grub-bios-setup` parity for block-listed
   (fragmented) installs — this implementation requires the contiguous p1 it creates, which
   the §3.2 layout guarantees.
@@ -919,11 +919,12 @@ because everything here runs only when someone types it.
 - **`disks` (read-only).** One line per detected disk:
   `disks: ide0 'QEMU HARDDISK' 131072 sectors (64 MiB) source` — id, IDENTIFY model
   (sanitized), size, and what LBA0 carries: `source` (`reemplazo-disk-v1`), `target`
-  (`reemplazo-target-v1`), `unmarked`, `unreadable`. Inventory = `ata::list()` (both IDE
-  units, new) + `ahci::list(&scan)` (every *linked* AHCI port, new) over a **quiet** PCI
+  (`reemplazo-target-v1`), `unmarked`, `unreadable`. Inventory = `ata::inventory` (the ISA
+  primary channel, every *linked* AHCI port, and every other IDE channel) over a **quiet** PCI
   re-scan (`pci::scan_quiet()` — `scan()`'s per-device lines stay boot-only). Neither
   prints nor writes; a drive that does not answer is simply absent from the listing.
-  Ids are what the other two builtins take: `ide0`/`ide1`, `ahci<port>`.
+  Ids are what the other two builtins take: `ide0`/`ide1`, `ahci<port>`,
+  `pci-ide<n>`.
 - **`ahci::list` does not reset ports** — the one measured performance fix this
   milestone needed. `bring_up` issues COMRESET when `PxSSTS.DET` reports nothing linked
   and then waits its whole 20M-poll `wait_device_present` budget for a device that is

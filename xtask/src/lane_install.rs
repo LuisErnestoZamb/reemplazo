@@ -227,6 +227,71 @@ pub(crate) fn smoke_install(root: &Path) -> bool {
     println!(
         "smoke-install: netinstall flag boot ok — NETINSTALL_MODE_OK + NETINST_OK (default entry unchanged)"
     );
+    pci_ide_install(root)
+}
+
+/// Install on a disk only `kernel/src/ata_pci.rs` reaches, as the MacBook's
+/// is: QEMU puts the third IDE disk on the secondary channel, next to the
+/// CD. Expects the netinstall ISO in place.
+fn pci_ide_install(root: &Path) -> bool {
+    let iso_dir = root.join("target/iso-root");
+    let target = iso_dir.join("target.img");
+    let blanks = [iso_dir.join("blank0.img"), iso_dir.join("blank1.img")];
+    let blank = vec![0u8; 1 << 20];
+    for path in &blanks {
+        if let Err(e) = std::fs::write(path, &blank) {
+            eprintln!("xtask: cannot create {}: {e}", path.display());
+            return false;
+        }
+    }
+    if let Err(e) = write_target_image(&target) {
+        eprintln!("xtask: cannot create {}: {e}", target.display());
+        return false;
+    }
+    let boot = |label: &str, markers: &[&str], forbidden: &[&str]| {
+        boot_assert(
+            root,
+            label,
+            markers,
+            forbidden,
+            &[],
+            INSTALL_TIMEOUT,
+            &[&blanks[0], &blanks[1], &target],
+            &[],
+            false,
+        )
+    };
+    if !boot(
+        "smoke-install-pci-ide",
+        &[
+            "NETINSTALL_MODE_OK",
+            "netinstall: target=pci-ide3",
+            "NETINST_OK",
+        ],
+        &[],
+    ) || !verify_installed_image(&target)
+    {
+        return false;
+    }
+    // The install replaced the wipe marker, so a second one must refuse all
+    // three disks and write to none.
+    let Ok(installed) = std::fs::read(&target) else {
+        eprintln!("xtask: cannot read {}", target.display());
+        return false;
+    };
+    if !boot(
+        "smoke-install-pci-ide-unmarked",
+        &["netinstall: target=none", "NETINSTALL_NO_TARGET"],
+        &["NETINST_OK"],
+    ) {
+        return false;
+    }
+    let same = |path: &Path, want: &[u8]| std::fs::read(path).is_ok_and(|got| got == want);
+    if !same(&target, &installed) || !blanks.iter().all(|path| same(path, &blank)) {
+        eprintln!("xtask: smoke-install: an unmarked disk was written");
+        return false;
+    }
+    println!("smoke-install: pci-ide ok — installed on the marked disk, refused the unmarked ones");
     true
 }
 

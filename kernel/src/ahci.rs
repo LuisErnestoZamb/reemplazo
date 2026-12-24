@@ -1,8 +1,6 @@
-//! AHCI (SATA) disk driver — the MacBook2,1's ICH7 disk path.
+//! AHCI (SATA) disk driver, for machines whose SATA ports run in AHCI mode.
 //!
-//! The 2007 MacBook's ICH7 south bridge runs its SATA ports in **AHCI**
-//! mode, where the legacy IDE ports 0x1F0/0x3F6 that `crate::ata`
-//! polls are not the path at all. This module drives the controller the
+//! The MacBook2,1's do not: its disk is `crate::ata_pci`'s. This module drives the controller the
 //! way the milestone asks: PCI class 01h/06h/01h → BAR5 (ABAR) MMIO →
 //! per-port bring-up (PxSIG / spin-up / PxCMD ST|FRE handshake) →
 //! `IDENTIFY DEVICE` + LBA48 `READ/WRITE DMA EXT` through a command
@@ -52,7 +50,7 @@
 //! chain only when an AHCI-attached copy of the source FAT16 volume is
 //! present; the filesystem/GPT/install proofs keep running on the IDE
 //! disk, and the AHCI disk is used as the *source* only when the legacy
-//! channel found nothing (the MacBook's real situation).
+//! channel found nothing.
 //!
 //! ## Not yet
 //!

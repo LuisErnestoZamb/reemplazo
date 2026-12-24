@@ -1,6 +1,5 @@
 //! Pure wire logic for the AHCI (SATA Advanced Host Controller
-//! Interface) disk driver — the MacBook2,1's ICH7 disk path
-//! (AGENTS.md, docs/hardware.md "AHCI").
+//! Interface) disk driver (docs/hardware.md "AHCI").
 //!
 //! Everything about the controller that can be decided without touching
 //! hardware lives here: the HBA/port register map ([`reg`]), PxIS/PxTFD

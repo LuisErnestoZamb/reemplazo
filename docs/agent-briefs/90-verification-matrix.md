@@ -82,7 +82,8 @@ itself.
 |---|---|---|
 | **Native idle-CPU duty cycle** | the QEMU figure is 19.88 %; the native number is unknown | someone at the MacBook. The native boot is a **one-way trip**: no keyboard (USB/UHCI), no serial, no network. Debian stays the default via `grub-reboot`. |
 | **The `sky2` driver (Marvell 88E8053)** | QEMU's NIC is `e1000`; the MacBook's `sky2` is not in QEMU, so the driver can only be validated on real hardware | the real machine |
-| **AHCI write path / IRQ / NCQ** | the QEMU model is `ich9-ahci`; the MacBook's ICH7 is in AHCI mode | the real machine |
+| **AHCI write path / IRQ / NCQ** | the QEMU model is `ich9-ahci`; the MacBook's ICH7 is not in AHCI mode | a machine with AHCI |
+| **IDE with PCI-assigned ports (`ata_pci.rs`)** | the MacBook's disk path; QEMU has no such controller, so `smoke-install` runs the driver on the secondary ISA channel | the real machine |
 | **The DVD boot (Option/C)** | the primary way to test on real hardware | an ISO and a burned disc |
 | **Physical install over Debian** | **blocked until the human explicitly confirms** | an explicit, separate confirmation |
 

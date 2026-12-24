@@ -332,8 +332,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // AHCI milestone: the same probe on the SATA controller (PCI class
     // 01h/06h/01h). Prints `AHCI_OK` only when an AHCI-attached disk
     // carries the installer magic; silent with no controller (the main
-    // smoke) or no marked disk. On the real MacBook this is the *only*
-    // disk path, so it also serves as the fallback source below.
+    // smoke) or no marked disk. It is also the fallback source below.
     let ahci_drive = if production {
         None
     } else {
@@ -433,12 +432,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
                 }
             }
         }
-        // The MacBook's ICH7 SATA controller is in IDE mode (class
-        // 01/01/8f), so neither the AHCI nor the legacy-ISA probe sees
-        // its disk. Bind the PCI-native IDE channel directly.
+        // The MacBook's disk controller is in IDE mode with its own ports, so
+        // neither the AHCI nor the ISA probe sees its disk.
         if !crate::logdisk::enabled() {
-            for channel in crate::ata_pci::probe_all(scan) {
-                if crate::logdisk::init_pci(&channel) {
+            for disk in crate::ata_pci::probe_all(scan) {
+                if crate::logdisk::init(log_disk_owner.insert(ata::Disk::PciIde(disk))) {
                     crate::logdisk::log(0x18, b"log disk (pci-ide)");
                     break;
                 }
@@ -471,7 +469,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         Some(ata::Disk::Ahci(disk)) => {
             crate::ahci::probe_target(scan, Some(disk.port())).map(ata::Disk::ahci)
         }
-        None => None,
+        // The boot proofs never take their source from there.
+        Some(ata::Disk::PciIde(_)) | None => None,
     };
     // F0 netinstall mode skips the smoke-proof gauntlet (fs/install proofs
     // are not the install path; the install is done explicitly below).

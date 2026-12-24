@@ -83,8 +83,8 @@
 //!   the prompt instead of halting,
 //! - [`netinstall_run`] — the fallible core `NETINST_OK` also runs
 //!   (see there),
-//! - and the read-only inventory the shell builds from `ata::list` +
-//!   `ahci::list`, which is where the wipe-marker rule is enforced:
+//! - and the read-only inventory the shell builds from [`ata::inventory`],
+//!   which is where the wipe-marker rule is enforced:
 //!   **only a disk carrying `reemplazo-target-v1` is ever written**,
 //!   with the device line (id, model, size) printed before anything
 //!   happens and the literal confirmation `yes` required on top. An
@@ -1175,39 +1175,23 @@ pub(crate) fn netinstall_flag_boot(
         sectors: u32,
     }
 
-    let mut entries: Vec<Entry> = Vec::new();
-    for drive in ata::list().into_iter().flatten() {
-        let id = alloc::format!("ide{}", drive.unit());
-        let disk = ata::Disk::Ide(drive);
-        let (marker, is_target) = marker_state(&disk);
-        let mut model = [0u8; 40];
-        let _ = disk.model_name(&mut model);
-        let sectors = disk.sectors();
-        entries.push(Entry {
-            id,
-            disk,
-            marker,
-            is_target,
-            model,
-            sectors,
-        });
-    }
-    for disk in crate::ahci::list(scan) {
-        let id = alloc::format!("ahci{}", disk.port());
-        let disk = ata::Disk::ahci(disk);
-        let (marker, is_target) = marker_state(&disk);
-        let mut model = [0u8; 40];
-        let _ = disk.model_name(&mut model);
-        let sectors = disk.sectors();
-        entries.push(Entry {
-            id,
-            disk,
-            marker,
-            is_target,
-            model,
-            sectors,
-        });
-    }
+    let entries: Vec<Entry> = ata::inventory(scan)
+        .into_iter()
+        .map(|(id, disk)| {
+            let (marker, is_target) = marker_state(&disk);
+            let mut model = [0u8; 40];
+            let _ = disk.model_name(&mut model);
+            let sectors = disk.sectors();
+            Entry {
+                id,
+                disk,
+                marker,
+                is_target,
+                model,
+                sectors,
+            }
+        })
+        .collect();
 
     for e in &entries {
         let model = core::str::from_utf8(&e.model)

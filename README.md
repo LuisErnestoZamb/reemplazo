@@ -113,8 +113,8 @@ Proven in QEMU (`cargo xtask check` and the smoke lanes):
   install, bootable installed disk via GRUB I1b, guided shell builtins.
 - Ring-3 userland and a three-tab desktop lane (`smoke-user`, `desktoptest`).
 
-Still open: real-hardware validation of sky2, GMA950, AR5418, and the ICH7 AHCI
-write/IRQ path ([issues #27](https://github.com/LuisErnestoZamb/reemplazo/issues/27),
+Still open: real-hardware validation of sky2, GMA950, AR5418, and the
+install on the ICH7's disk ([issues #27](https://github.com/LuisErnestoZamb/reemplazo/issues/27),
 [#28](https://github.com/LuisErnestoZamb/reemplazo/issues/28)); physical install
 over Debian, gated on explicit operator confirmation
 ([issue #19](https://github.com/LuisErnestoZamb/reemplazo/issues/19)); real

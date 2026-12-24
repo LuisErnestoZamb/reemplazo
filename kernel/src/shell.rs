@@ -557,38 +557,25 @@ impl Marker {
     }
 }
 
-/// One disk of the inventory: the id the user types (`ide0`/`ide1`/
-/// `ahci<port>`), the block device, and what its LBA0 carries.
+/// One disk of the inventory: the id the user types (see
+/// [`ata::inventory`]), the block device, and what its LBA0 carries.
 struct Entry {
     id: String,
     disk: ata::Disk,
     marker: Marker,
 }
 
-/// Read-only inventory behind `disks` and the guided builtins: every
-/// drive that answers `IDENTIFY` on the legacy primary channel and on
-/// each implemented AHCI port, each with its marker state. Nothing here
-/// writes to a disk, and nothing here can fail loudly — a drive that
-/// does not answer is simply not listed (`ata::list`/`ahci::list` are
-/// the bounded probes the boot proofs already run).
+/// Read-only inventory behind `disks` and the guided builtins: every disk of
+/// [`ata::inventory`] with its marker state. Nothing here writes to a disk.
 fn inventory() -> Vec<Entry> {
-    let mut entries = Vec::new();
-    for drive in ata::list().into_iter().flatten() {
-        let id = alloc::format!("ide{}", drive.unit());
-        let disk = ata::Disk::Ide(drive);
-        let marker = marker_of(&disk);
-        entries.push(Entry { id, disk, marker });
-    }
-    // The AHCI side needs the bus for the controller's ABAR — a quiet
-    // re-scan: the boot already printed the device list once.
-    let scan = crate::pci::scan_quiet();
-    for disk in crate::ahci::list(&scan) {
-        let id = alloc::format!("ahci{}", disk.port());
-        let disk = ata::Disk::ahci(disk);
-        let marker = marker_of(&disk);
-        entries.push(Entry { id, disk, marker });
-    }
-    entries
+    // A quiet re-scan: the boot already printed the device list once.
+    ata::inventory(&crate::pci::scan_quiet())
+        .into_iter()
+        .map(|(id, disk)| {
+            let marker = marker_of(&disk);
+            Entry { id, disk, marker }
+        })
+        .collect()
 }
 
 /// What LBA0 carries — source magic first (a disk can only be one

@@ -24,11 +24,9 @@
 //!   compatibility interface decodes unconditionally (QEMU's PIIX3
 //!   IDE, what `-drive …,if=ide` attaches to, registers them at
 //!   realize time with no guest PCI setup), so this driver needs no
-//!   PCI probe and no BAR mapping. (The MacBook's ICH7 runs its disk
-//!   in **AHCI** mode, where these ports are not the path — the SATA
-//!   driver is `crate::ahci` [milestone `AHCI_OK`], the other variant
-//!   of the [`Disk`] block enum below; this IDE driver stays the
-//!   QEMU/installer path and the byte-identical baseline.)
+//!   PCI probe and no BAR mapping. Disks elsewhere belong to
+//!   `crate::ata_pci` (any other IDE channel: the MacBook's disk) and
+//!   `crate::ahci`, the other variants of the [`Disk`] block enum below.
 //!
 //! Why it is the installer's foundation: GPT, FAT32 and the payload
 //! layout are all sector I/O on the target disk, so every installer
@@ -41,7 +39,9 @@
 use crate::port::{inb, inw, outb, outw};
 
 // --- Primary channel ports (legacy fixed addresses, see module docs) ---
-const DATA: u16 = 0x1F0; // 16-bit PIO data port
+/// First port of the channel; `ata_pci` skips it.
+pub(crate) const PRIMARY_COMMAND: u16 = 0x1F0;
+const DATA: u16 = PRIMARY_COMMAND; // 16-bit PIO data port
 const SECTOR_COUNT: u16 = 0x1F2;
 const LBA_LOW: u16 = 0x1F3; // LBA bits 0..7
 const LBA_MID: u16 = 0x1F4; // LBA bits 8..15
@@ -121,6 +121,19 @@ pub(crate) struct Drive {
     model: [u8; 40],
 }
 
+/// See [`Drive::model_name`].
+pub(crate) fn sanitize_model<'a>(model: &[u8; 40], out: &'a mut [u8; 40]) -> &'a str {
+    let end = model.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+    for (dst, &src) in out.iter_mut().take(end).zip(&model[..end]) {
+        *dst = if src.is_ascii_graphic() || src == b' ' {
+            src
+        } else {
+            b'?'
+        };
+    }
+    core::str::from_utf8(&out[..end]).unwrap_or("?")
+}
+
 impl Drive {
     /// Which unit on the channel this drive answers on (0 = master,
     /// 1 = slave) — `crate::install` uses it to skip the *source*
@@ -140,19 +153,7 @@ impl Drive {
     /// conversion cannot fail (`unwrap_or` keeps that honest without
     /// a panic path).
     pub(crate) fn model_name<'a>(&self, out: &'a mut [u8; 40]) -> &'a str {
-        let end = self
-            .model
-            .iter()
-            .rposition(|&b| b != b' ')
-            .map_or(0, |i| i + 1);
-        for (dst, &src) in out.iter_mut().take(end).zip(&self.model[..end]) {
-            *dst = if src.is_ascii_graphic() || src == b' ' {
-                src
-            } else {
-                b'?'
-            };
-        }
-        core::str::from_utf8(&out[..end]).unwrap_or("?")
+        sanitize_model(&self.model, out)
     }
 
     /// Read `buf.len() / 512` sectors (1..=256) starting at `lba`
@@ -601,11 +602,13 @@ fn target_magic_checksum() -> u8 {
 pub(crate) enum Disk {
     /// Legacy IDE primary-channel drive (QEMU's disk path, unit 0/1).
     Ide(Drive),
-    /// AHCI/SATA disk on one port (the MacBook's ICH7 path). Boxed so
+    /// AHCI/SATA disk on one port. Boxed so
     /// the enum stays pointer-sized: the AHCI struct carries its DMA
     /// frame handles and a 40-byte model string, and the IDE path (the
     /// smoke's hot path) should not pay for that.
     Ahci(alloc::boxed::Box<crate::ahci::AhciDisk>),
+    /// Disk on any other IDE channel (the MacBook2,1's disk).
+    PciIde(crate::ata_pci::PciIde),
 }
 
 impl Disk {
@@ -619,6 +622,7 @@ impl Disk {
         match self {
             Disk::Ide(drive) => drive.sectors,
             Disk::Ahci(disk) => disk.sectors(),
+            Disk::PciIde(disk) => disk.sectors,
         }
     }
 
@@ -628,6 +632,7 @@ impl Disk {
         match self {
             Disk::Ide(drive) => drive.read_sectors(lba, buf),
             Disk::Ahci(disk) => disk.read_sectors(lba, buf),
+            Disk::PciIde(disk) => disk.read_sectors(lba, buf),
         }
     }
 
@@ -636,6 +641,7 @@ impl Disk {
         match self {
             Disk::Ide(drive) => drive.write_sectors(lba, buf),
             Disk::Ahci(disk) => disk.write_sectors(lba, buf),
+            Disk::PciIde(disk) => disk.write_sectors(lba, buf),
         }
     }
 
@@ -645,6 +651,7 @@ impl Disk {
         match self {
             Disk::Ide(drive) => drive.flush(),
             Disk::Ahci(disk) => disk.flush(),
+            Disk::PciIde(disk) => disk.flush(),
         }
     }
 
@@ -654,6 +661,7 @@ impl Disk {
         match self {
             Disk::Ide(drive) => drive.model_name(out),
             Disk::Ahci(disk) => disk.model_name(out),
+            Disk::PciIde(disk) => disk.model_name(out),
         }
     }
 
@@ -662,6 +670,7 @@ impl Disk {
         match self {
             Disk::Ide(_) => "ide",
             Disk::Ahci(_) => "ahci",
+            Disk::PciIde(_) => "pci-ide",
         }
     }
 
@@ -673,7 +682,27 @@ impl Disk {
     pub(crate) fn ide(&self) -> Option<&Drive> {
         match self {
             Disk::Ide(drive) => Some(drive),
-            Disk::Ahci(_) => None,
+            Disk::Ahci(_) | Disk::PciIde(_) => None,
         }
     }
+}
+
+/// Every disk of the machine with the id the user types: `ide0`/`ide1`,
+/// `ahci<port>`, `pci-ide<n>`. Read-only and silent; a drive that does not
+/// answer is not listed.
+pub(crate) fn inventory(scan: &crate::pci::Scan) -> alloc::vec::Vec<(alloc::string::String, Disk)> {
+    let mut disks = alloc::vec::Vec::new();
+    for drive in list().into_iter().flatten() {
+        disks.push((alloc::format!("ide{}", drive.unit()), Disk::Ide(drive)));
+    }
+    for disk in crate::ahci::list(scan) {
+        disks.push((alloc::format!("ahci{}", disk.port()), Disk::ahci(disk)));
+    }
+    for disk in crate::ata_pci::probe_all(scan) {
+        disks.push((
+            alloc::format!("pci-ide{}", disk.index()),
+            Disk::PciIde(disk),
+        ));
+    }
+    disks
 }

@@ -29,7 +29,7 @@ pub fn classify(dev: &Device) -> (&'static str, bool) {
     match (dev.vendor_id, dev.device_id) {
         (0x8086, 0x100E) => return ("e1000", false),
         (0x11AB, 0x4362) => return ("sky2", false),
-        (0x8086, 0x27C4) => return ("pci-ide (log path)", false),
+        (0x8086, 0x27C4) => return ("pci-ide", false),
         (0x8086, 0x27A2) | (0x8086, 0x27A6) => return ("gma950", false),
         (0x8086, 0x27D8) => return ("HDA audio", true),
         (0x8086, 0x27A3) => return ("performance counters", false),
