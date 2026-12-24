@@ -1143,3 +1143,24 @@ de respuesta era **conectividad Ethernet** (sin link), no el kernel.
 Lección: en hardware sin serial, verificar `SSHD_LISTEN_OK` / los
 contadores del budget en la VGA **antes** de deducir un fallo del
 watchdog desde el host.
+
+**2026-12-24, servidor SSH en ring 3:** probado otra vez en el MacBook2,1. Sin
+comandos remotos, volvió solo a Debian a los diez minutos.
+
+## Ventilador en modo remoto (medido el 2026-12-24)
+
+Diez minutos sin comandos. Pasado el arranque, la CPU descansa el 99-100 % del tiempo a
+1000 MHz. El ventilador lo gobierna el SMC, sin intervención del kernel:
+
+| Tiempo desde el arranque | CPU (TC0D) | Ventilador |
+|---|---|---|
+| Arranque | 72 °C | 2607 rpm pedidas |
+| 1 min | 60 °C | 4259 rpm |
+| 3 min | 57 °C | 3030 rpm |
+| 4 min y hasta el final | 57-58 °C | 1800 rpm |
+
+En reposo Debian da 1797 rpm y 58 °C, así que no hay nada que corregir: el SMC
+responde tarde al calor del arranque. Una medida de 6212 rpm del mismo día se tomó
+al minuto y medio de arrancar y entre comandos SSH. Para juzgar el ventilador hay
+que esperar cinco minutos. Las líneas `hw: idle=` y `thermal:` del registro por red
+dan estos datos cada 30 segundos.

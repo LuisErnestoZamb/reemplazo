@@ -419,12 +419,12 @@ pub(crate) fn init() {
     }
 }
 
-/// Print the SMC's own view once at boot, after the mode hygiene (which logs
-/// the word it changed): fan count, raw mode word, target,
+/// Print the SMC's own view, once at boot after the mode hygiene (which logs
+/// the word it changed) and on every heartbeat of the bring-up mode: fan count, raw mode word, target,
 /// safe speed and every known temperature. Read-only; `--` marks a key that
 /// did not answer or did not decode.
 #[inline(never)] // cold, IO-bound: keep its locals out of init's frame
-fn report_smc() {
+pub(crate) fn report_smc() {
     let mut count = [0u8; 1];
     serial_print!("thermal: SMC fnum=");
     if read_key(*b"FNum", &mut count) {

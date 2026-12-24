@@ -160,8 +160,17 @@ pub fn probe(stack: &mut Stack) {
             Err(_) => serial_println!("sky2: tx stats not printable (bug)"),
         }
     }
+    // How much of the time the CPU sleeps, and how fast and hot it is: a loud
+    // fan with a sleeping, slow CPU has another cause than a busy one.
+    let (idle, _, _, _) = crate::idle::window();
+    let mhz = crate::pstate::status().cur_mhz.unwrap_or(0);
+    let celsius = crate::thermal::sample().temp_c.unwrap_or(0);
+    serial_println!("hw: idle={idle}% cpu={mhz}MHz temp={celsius}C");
     match crate::thermal::current_fan_rpm() {
-        Some(rpm) => serial_println!("thermal: fan {rpm} rpm"),
+        Some(rpm) => {
+            serial_println!("thermal: fan {rpm} rpm");
+            crate::thermal::report_smc();
+        }
         None => serial_println!("thermal: fan -- (SMC silent or latched off)"),
     }
 }
