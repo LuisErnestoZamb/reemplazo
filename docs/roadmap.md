@@ -14,7 +14,10 @@ disagrees with it is stale.
 
 ## Scope and priorities
 
-1. **Finish and preserve the MacBook2,1 system.** Its reference target remains a Core2 Duo
+0. **Run on any x86-64 computer** (operator, 2026-12-24, D-60). The image carries generic
+   drivers for screen, keyboard, disk and wired network; the rest arrive through
+   `docs/driver-protocol.md`. Work order: issue #45.
+1. **Preserve the MacBook2,1 as the reference machine.** Its target remains a Core2 Duo
    T7400 built for `x86_64-unknown-none` with the generic x86-64-v1 ISA baseline and the
    GRUB i386-pc/Multiboot2 boot chain.
 2. **Keep every landed milestone reproducible.** A port must not weaken the existing
@@ -36,10 +39,10 @@ separate ABI plan and must not be mixed into the architecture ports.
 
 | Target | Role | State |
 |---|---|---|
-| MacBook2,1, Apple BIOS emulation, GRUB i386-pc | Reference hardware and primary deliverable | Active; existing target |
+| MacBook2,1, Apple BIOS emulation, GRUB i386-pc | Reference hardware | Active; existing target |
 | QEMU `pc`/i440fx, SeaBIOS, 256 MiB, current device fixture | Existing regression environment | Active; existing smoke tests |
 | QEMU `q35`, initially BIOS boot | First additional PC platform; exercises a different chipset and PCIe-era plumbing | Planned |
-| UEFI x86-64, QEMU OVMF first, real hardware later | Second firmware/boot backend on the existing ISA | Planned |
+| UEFI x86-64, QEMU OVMF first, real hardware later | Second firmware/boot backend on the existing ISA | Approved (D-60), not started |
 | AArch64, QEMU `virt` first | Second ISA and architecture port; not application-feature parity initially | Planned |
 | Multiple online CPUs on any target | Optional later capability | Deferred; see PORT-8 |
 

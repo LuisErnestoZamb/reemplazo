@@ -613,3 +613,19 @@ D-20, D-30, D-31, D-32, D-34, D-36, D-39 and D-43 (M1, M2). **Still binding:**
 D-13 (cross-model review), D-31's "a model never reviews its own work", D-20's
 "retried, never silently replaced", D-28, and the rest of D-43. Sonnet reviews
 Opus code. Older entries keep their model names as history.
+
+## D-60 — any x86-64 computer; drivers on demand (operator, 2026-12-24)
+
+**Binding rule.** The OS targets any x86-64 computer. The MacBook2,1 becomes
+the reference machine; its BIOS boot path and its tests stay.
+
+- **Minimum image:** generic drivers for screen, keyboard, disk and wired
+  network, plus UEFI boot (PORT-6 of #22 is approved; AArch64 and SMP are not).
+- **Every other driver** is requested from the operator's service, downloaded
+  compiled and signed, and loaded without a reboot. If it does not exist, the
+  service has Claude write it in the `drivers` repository, whose CI builds it.
+- The contract is `docs/driver-protocol.md`. Nothing is signed without review.
+
+**Supersedes** the MacBook-only scope of the earlier entries, and the first
+proposal in #44 (a full system image and a reboot). **Still binding:** the
+x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
