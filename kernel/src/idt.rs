@@ -427,6 +427,7 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
             // every tick. Inert (one atomic load) unless the tabshell combined
             // mode armed it.
             crate::services::tick_timer();
+            crate::hwtest::watchdog_tick();
             Some(crate::pit::on_tick(frame))
         }
         vector @ 33..=47 => {

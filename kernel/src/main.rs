@@ -238,6 +238,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     let desktop = desktop_mode(&boot);
     let shell = shell_mode(&boot);
     let tabshell = tabshell_mode(&boot);
+    if sshd_len.is_some() && !tabshell {
+        hwtest::start_watchdog();
+    }
     let wm = wm_mode(&boot);
     let production = production_mode(&boot);
     let q35 = q35_mode(&boot);
@@ -856,17 +859,18 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         }
     }
 
-    // D-57 increment 2: a boot carrying the `sshd3` ELF hands the whole
-    // network stack to the ring-3 sshd and never resumes this chain. The
-    // ring-0 sshd is deliberately not armed on such a boot (the stack has one
-    // server socket), so the two services cannot race, and a broken ring-3
-    // path cannot pass by silently falling back to the ring-0 one. Bounded to
-    // this module's presence: every other lane is byte-identical.
+    // A boot carrying the `sshd3` ELF (the SSH lane's server VM) hands the
+    // machine to the ring-3 sshd and never resumes this chain.
     if crate::userland::module::sshd3_bytes().is_some() {
         match stack.as_mut() {
             Some(stack) => {
                 serial_println!("sshd3: ring-3 sshd mode — handing the stack to CPL3");
-                crate::sshd::ring3_boot(stack, sshd_config.as_ref())
+                if stack.dev.kind() == "e1000" {
+                    stack.set_static_ipv4();
+                } else {
+                    stack.set_static_ipv4_at(hwtest::ADDR, hwtest::PREFIX, hwtest::GW);
+                }
+                crate::sshd::run(stack, sshd_config.as_ref())
             }
             None => {
                 serial_println!("FATAL: sshd3: the ring-3 sshd needs a NIC for its stack");
@@ -874,28 +878,17 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             }
         }
     }
+    if sshd_config.is_some() {
+        serial_println!("sshd: the volume has server keys, but this boot has no `sshd3` module");
+    }
 
     if let Some(stack) = stack.as_mut() {
         // Hito 5: expose the live network stack to user processes via
         // the syscall boundary (opaque handles only).
         crate::userland::net::register(stack);
-        // Socket syscalls are registered separately for server-mode.
-        // In combined mode (sshd_config), the ring-0 sshd owns the listen_handle
-        // and ring-3 processes cannot bind to the same port.
         stack.set_static_ipv4();
         stack.prove_ping(); // NET_OK (ARP sniff) + PING_OK
         stack.wait_lease(); // DHCP_OK — slirp values asserted
-        // S5: arm the server before the long DNS/TLS/git chain. The
-        // client dials at the mirror position after its own chain, and
-        // phase alignment alone is not synchronisation: without an early
-        // listener an early SYN is RST'd before `serve_once` can run.
-        // The listener's 300 s idle timeout preserves an accepted but
-        // not-yet-served connection across the chain. No server config
-        // means no listener, no line, and no marker (plain-smoke
-        // neutrality). A failure is retried by `serve_once` below.
-        if sshd_config.is_some() && !crate::sshd::listen(stack) {
-            serial_println!("sshd: early listen failed; the accept window will retry");
-        }
         // git's host, per AGENTS.md.
         let Some(github_ip) = stack.resolve("github.com") else {
             serial_println!(
@@ -939,15 +932,6 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             crate::git_push::push(stack, drive); // GIT_PUSH_OK
         }
         ssh::kex_smoke(stack, github_ip); // SSH_KEXINIT_OK + SSH_KEX_OK
-        // S5: serve at the mirror position of the client's dial, but
-        // preserve the listener (and possibly established connection)
-        // armed above. Window 0 never re-listens; later windows re-arm
-        // only after the preceding session closed. `serve_once` also
-        // remains self-sufficient for hardware bring-up, which calls it
-        // without the early `listen` step.
-        if let Some(cfg) = sshd_config.as_ref() {
-            crate::sshd::serve_once(stack, cfg); // SSHD_KEXINIT_OK … SSHD_INTEROP_OK
-        }
         // S5: the client VM's half of the two-VM proof — connect to the
         // peer sshd through slirp → hostfwd, authenticate, exec.
         if let Some(seed) = probe_seed {
@@ -1308,6 +1292,7 @@ pub(crate) fn halt() -> ! {
     // A fault dump or a final park must never hold a low P-state: put the
     // firmware's multiplier back first (idempotent, fail-soft).
     crate::pstate::restore();
+    crate::hwtest::reboot_instead_of_halt();
     loop {
         // SAFETY: `hlt` with interrupts disabled is the canonical idle; it
         // cannot violate memory safety.

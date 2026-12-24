@@ -452,25 +452,15 @@ the table above records.
 - **67–73 socket syscalls** (`sock_bind`, `sock_listen`, `sock_accept`,
   `sock_send2`, `sock_recv2`, `sock_close2`, `sock_open`) implement the
   server-mode TCP interface. They are dispatched when `socket::register(stack)`
-  is called, which occurs in desktop mode (ring-3 desktop app), in the tabshell
-  combined mode, and — for D-57's ring-3 sshd — in the dedicated `sshd3` boot
-  that hands the stack to the service and never resumes the ring-0 chain. Until
-  `sock_open` (73) landed, a ring-3 service had no way to name a server socket:
-  the per-PID slot was empty and only `bind` could fill it, so `bind` could
-  never validate its own handle. `sock_open` allocates the system's one
-  listener (the stack's server socket) and returns the opaque handle; `bind`
-  then installs the port. **On the ordinary boot path socket syscalls are NOT
-  registered**, and the ring-0 sshd's `sshd::listen` owns `listen_handle` on
-  port 2222; a ring-3 listener and the ring-0 sshd therefore never coexist on
-  one boot — that is why the migration runs as a separate boot (`sshd3`)
-  instead of side-by-side inside the same stack.
+  is called: in desktop mode, and wherever the SSH server (`user/sshd`) runs —
+  as the only process of a boot, or next to the tab shell. The stack has one
+  server socket. **On the ordinary boot path socket syscalls are NOT
+  registered.**
 
   **`sock_open`** (73) allocates the process's single server-mode slot and
   returns its handle; it refuses (`EPERM`) when the netstack was not registered
-  or the slot is already live. The shared `listen_handle` is reused as that
-  socket in the first slice, so a ring-3 listener and the ring-0 sshd cannot
-  both own the port — the migration removes the kernel listener when the
-  service is spawned (the order is D-57 increment 2).
+  or the slot is already live. Once the SSH server has been started, only that
+  process may open the socket, also while it is closed between two connections.
 
   Handles are tagged `0x8002_0000 | (generation << 32) | index`, with the index
   matching the process's PID slot (0–7 for `MAX_PROCS = 8`). Each process gets
@@ -484,7 +474,7 @@ the table above records.
   (currently **ignored** — the local IP is always used). A refused
   `sock.listen` is reported as `EINVAL`; a missing netstack is `EPERM`. The
   earlier revision returned 0 regardless and left a half-armed listener that
-  looked healthy, which the ring-3 sshd cannot tolerate.
+  looked healthy, which the SSH server cannot tolerate.
 
   **`sock_accept`** (69) uses the smoltcp 0.14 semantics where the listening socket
   transitions to `Established` state when a connection is fully accepted. There
@@ -495,11 +485,11 @@ the table above records.
   caller must close the handle and open a new one. On success, the handle now works for `sock_send2`/`sock_recv2`.
 
 - **77 `sshd_keys`** (`kernel/src/sshd/ring3.rs`) is the key-material primitive
-  the ring-3 sshd needs and no earlier syscall provided. The FAT16 key volume is
+  the SSH server needs and no earlier syscall provided. The FAT16 key volume is
   a ring-0 service, so a CPL3 process could never read `/HOST.BIN` itself. The
   boot's staged `ServerConfig` — `host_seed ‖ authorized ed25519 public key`,
   64 bytes — is copied into the caller's buffer **once**, and only for the PID
-  the `sshd3` boot spawned (`SERVICE_PID`); the kernel copy is zeroed by the
+  the kernel started as that server (`SERVICE_PID`); the kernel copy is zeroed by the
   transfer. Every other caller, every boot that staged no keys, and every
   second call get `EPERM`; a `len` other than exactly 64 is `EINVAL`. The
   buffer must be user-writable (`validate_write`), else `EFAULT`. A service that
@@ -507,11 +497,12 @@ the table above records.
   predictable zero host key.
 
 - **80 `sshd_exec`** (`kernel/src/sshd/ring3.rs`) runs one remote command for
-  the ring-3 sshd: the same closed list the ring-0 server offers
+  the SSH server, from a closed list
   (`kernel/src/sshd/exec.rs`: `echo`, `sh` and its allowed builtins, `logstatus`,
   `showcase`, `usbdebug`, `kbdtest`, `screenshot`, `reboot`). Only the PID the
-  `sshd3` boot spawned may call it; everyone else gets `EPERM`, and so does a
-  boot with no network stack or with the services timer pump armed. The kernel cannot
+  kernel started as that server may call it; everyone else gets `EPERM`, and so
+  does a boot with no network stack. While a command runs, the services timer
+  pump keeps off the network stack. The kernel cannot
   see SSH authentication, so the service must call it only after
   `USERAUTH_SUCCESS`. `cmd_len` is 1 to 256 and `out_len` exactly 4096, else
   `EINVAL`; both ranges are validated before anything runs. The command runs on

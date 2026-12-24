@@ -489,6 +489,7 @@ pub(crate) fn boot_proof(mirror: bool) {
             // The PCB owns the child's frames now (cr3 is live); the scratch
             // handle is dead weight, so release it without freeing anything.
             release_loaded();
+            crate::sshd::spawn_beside_shell();
             let kstack = match crate::userland::sched::stack_top_for_pid(pid) {
                 Some(top) => top,
                 None => {

@@ -401,8 +401,8 @@ pub(crate) fn hwtest(root: &Path) -> bool {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        // 2. Let the server's step deadline (OP_DEADLINE_MS = 10 s)
-        //    fire and `remember_fail` before the replay connection.
+        // 2. Let the server's step deadline (STEP_DEADLINE_MS = 10 s)
+        //    fire before the next connection.
         std::thread::sleep(Duration::from_secs(12));
         // 3. Drain the server's serial CONTINUOUSLY while the interop
         //    runs: each failed attempt's reason (step deadline = 10 s)
@@ -693,11 +693,7 @@ pub(crate) fn netlog_concurrent_assert(container: &str) -> Result<usize, String>
     // actually received (everything printed after its connect).
     for line in text
         .lines()
-        .filter(|l| {
-            l.contains("session complete")
-                || l.contains("SSHD_")
-                || l.contains("hw: serve round ended")
-        })
+        .filter(|l| l.contains("session complete") || l.contains("SSHD_"))
         .take(6)
     {
         eprintln!("hwtest: netlog concurrent| {line}");

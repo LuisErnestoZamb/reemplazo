@@ -67,9 +67,7 @@ static SLOT_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// ELF module kinds the kernel knows how to boot/spawn by name. Order is the
 /// capture order when both are present; lookup is by kind, not by position.
 ///
-/// `SshdRing3` is the D-57 increment-2 ring-3 sshd: a dedicated boot hands it
-/// the network stack and never returns to the boot chain, so a lane can prove
-/// the CPL3 service without touching the ring-0 sshd's `:2222` proof.
+/// `SshdRing3` is the SSH server (`crate::sshd`).
 const ELF_KINDS: [ModuleKind; 3] = [ModuleKind::Init, ModuleKind::Hello, ModuleKind::SshdRing3];
 
 fn slot_for(kind: ModuleKind) -> Option<Slot> {
@@ -188,9 +186,8 @@ pub(crate) fn init_bytes() -> Option<&'static [u8]> {
     bytes(ModuleKind::Init)
 }
 
-/// The captured ring-3 sshd ELF (`sshd3`), or `None` when absent. Its
-/// presence IS the boot opt-in: `main.rs` hands the network stack to this
-/// service and never resumes the ring-0 chain.
+/// The captured SSH server (`sshd3`), or `None` when this boot has no remote
+/// access.
 pub(crate) fn sshd3_bytes() -> Option<&'static [u8]> {
     bytes(ModuleKind::SshdRing3)
 }

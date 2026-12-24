@@ -1413,7 +1413,7 @@ pub fn parse_userauth_success(payload: &[u8]) -> Result<(), UserAuthError> {
 }
 
 /// Build an `SSH_MSG_USERAUTH_BANNER` **payload** (RFC4252 §5.4): the
-/// message byte, an empty language string and the message string.
+/// message byte, the message string and an empty language tag, in that order.
 /// `None` when the message does not fit `out`.
 pub fn userauth_banner_payload(message: &[u8], out: &mut [u8]) -> Option<usize> {
     let msg_len = u32::try_from(message.len()).ok()?;
@@ -1423,9 +1423,9 @@ pub fn userauth_banner_payload(message: &[u8], out: &mut [u8]) -> Option<usize> 
         .checked_add(message.len())?;
     let buf = out.get_mut(..total)?;
     buf[0] = SSH_MSG_USERAUTH_BANNER;
-    buf[1..5].copy_from_slice(&0u32.to_be_bytes()); // language tag: ""
-    buf[5..9].copy_from_slice(&msg_len.to_be_bytes());
-    buf[9..].copy_from_slice(message);
+    buf[1..5].copy_from_slice(&msg_len.to_be_bytes());
+    buf[5..5 + message.len()].copy_from_slice(message);
+    buf[5 + message.len()..].copy_from_slice(&0u32.to_be_bytes()); // language tag: ""
     Some(total)
 }
 
@@ -4749,6 +4749,16 @@ mod tests {
                 "pk_ok truncation {cut} accepted"
             );
         }
+    }
+
+    #[test]
+    fn the_banner_we_send_has_its_text_in_the_message_field() {
+        let mut buf = [0u8; 32];
+        let n = userauth_banner_payload(b"hello", &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x35\0\0\0\x05hello\0\0\0\0");
+        let parsed = parse_userauth_banner(&buf[..n]).unwrap();
+        assert_eq!((parsed.message, parsed.language), (&b"hello"[..], &b""[..]));
+        assert_eq!(userauth_banner_payload(b"hello", &mut [0; 13]), None);
     }
 
     #[test]

@@ -2,10 +2,10 @@
 //!
 //! When the same boot carries the `tabshell` flag **and** the 64-byte `sshd`
 //! module, the tab shell becomes the operator's remote console: a
-//! deterministic static address, the existing sshd (`:2222`) and netlog
-//! (`:2224`) listeners, a **lazy** DHCP proof, and the one-shot screenshot
-//! port (`:2226`, armed only by an authenticated exec). A bounded service
-//! pump keeps them alive from the ring-3 **park path** — one stack step at
+//! deterministic static address, the ring-3 sshd (`:2222`, a process of its
+//! own next to the shell, `crate::sshd`), the netlog (`:2224`) listener, a
+//! **lazy** DHCP proof, and the one-shot screenshot port (`:2226`, armed only
+//! by an authenticated exec). A bounded service pump keeps the network alive from the ring-3 **park path** — one stack step at
 //! most once per PIT tick, so the shell never busy-polls the network and no
 //! network work ever runs in an IRQ handler.
 //!
@@ -26,9 +26,9 @@
 //! came up but cannot carry a frame must not take the keyboard-only shell
 //! down. The one exception is structural and lives in `sky2::init` (a
 //! present-but-broken probe still `fatal`s before the branch) — packet §4
-//! rule 1, a named finding for the next slice. Transmit errors during the
-//! pump are **log-and-drop** (`netstack::set_soft_tx`), because the pump's
-//! first frame is the first TX ever on the real chip.
+//! rule 1, a named finding for the next slice. Transmit errors in this mode
+//! are **log-and-drop** (`netstack::set_soft_tx`), whoever sends: the pump or
+//! a process through its socket calls.
 
 use crate::keyfile::ServerConfig;
 use crate::netstack::Stack;
@@ -42,8 +42,7 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 /// Last PIT tick the **yield** pump ran on (`service_due`'s left-hand side).
 static LAST_TICK: AtomicU64 = AtomicU64::new(0);
 /// Last PIT tick the **IRQ0** pump ran on. A separate gate, not a shared one:
-/// the timer path must never consume the slot the yield path needs for the
-/// blocking sshd session.
+/// neither path may starve the other.
 static LAST_TIMER_TICK: AtomicU64 = AtomicU64::new(0);
 /// Bounded network steps taken from the IRQ0 path (the D-54 observable).
 static TIMER_STEPS: AtomicU64 = AtomicU64::new(0);
@@ -52,16 +51,6 @@ static TIMER_MARKER: AtomicBool = AtomicBool::new(false);
 /// Print `TABSHELL_TIMER_PUMP_OK` after this many IRQ0 network steps (~2 s at
 /// 100 Hz): the lane's proof that the parked shell's pump really runs.
 const TIMER_MARKER_AT: u64 = 200;
-
-/// The server configuration, copied out of the captured module at arm time.
-struct ConfigSlot(core::cell::UnsafeCell<Option<ServerConfig>>);
-
-// SAFETY: written once by `arm` before `ARMED` flips (single core,
-// interrupts off inside this boot phase), read only by `tick` on the same
-// core with the `int 0x80` gate's IF=0. No concurrent access exists.
-unsafe impl Sync for ConfigSlot {}
-
-static CONFIG: ConfigSlot = ConfigSlot(core::cell::UnsafeCell::new(None));
 
 /// Arm the combined mode: deterministic addressing, the inherited listeners,
 /// the lazy DHCP attempt and the pump. Called once from `main.rs`'s tabshell
@@ -83,17 +72,14 @@ pub(crate) fn arm(stack: &mut Stack, cfg: ServerConfig) {
     );
     // QEMU's `hostfwd` targets slirp's guest address; harmless on a real LAN.
     stack.add_ipv4(net::SLIRP_GUEST_IP, 24);
-    let sshd_up = crate::sshd::listen(stack);
-    if sshd_up {
+    crate::netstack::set_soft_tx();
+    if crate::sshd::stage_beside_shell(&cfg) {
         serial_println!(
-            "hw: tabshell: sshd listening on :{}",
+            "hw: tabshell: the ring-3 sshd will serve on :{}",
             crate::sshd::LISTEN_PORT
         );
     } else {
-        serial_println!(
-            "hw: tabshell: sshd could not listen on :{}",
-            crate::sshd::LISTEN_PORT
-        );
+        serial_println!("hw: tabshell: no `sshd3` module — no remote access");
     }
     if stack.netlog_listen(crate::netlog::PORT) {
         serial_println!(
@@ -112,16 +98,12 @@ pub(crate) fn arm(stack: &mut Stack, cfg: ServerConfig) {
     stack.enable_lazy_dhcp();
     // D-54: the fixed status bar takes the console's last row out of the
     // scrolling region and reports the fields the timer path keeps fresh.
-    crate::status_bar::note_sshd(sshd_up);
     crate::status_bar::enable();
     STACK_PTR.store(stack as *mut Stack as u64, Ordering::Relaxed);
-    // SAFETY: single-use static; `arm` runs once on the boot core before any
-    // `tick` can see `ARMED` (stored last) and before ring 3 starts.
-    unsafe { *CONFIG.0.get() = Some(cfg) };
     LAST_TICK.store(crate::pit::ticks(), Ordering::Relaxed);
     ARMED.store(true, Ordering::Relaxed);
     serial_println!(
-        "hw: tabshell combined mode — services pump armed (DHCP + sshd + screenshot from the shell's yield)"
+        "hw: tabshell combined mode — services pump armed (DHCP + netlog + screenshot)"
     );
 }
 
@@ -142,21 +124,6 @@ pub fn tick() {
     // the raw pointer (the `userland::net::with_stack` idiom).
     let stack = unsafe { &mut *(ptr) };
     network_step(stack);
-    // The sshd session is the one deliberate block (bounded by the existing
-    // `SESSION_DEADLINE_MS`); `serve_ready` returns at once unless a client
-    // completed the TCP handshake. Deliberately **not** in the IRQ0 slice.
-    // SAFETY: as above; `CONFIG` was written by `arm` before `ARMED`.
-    let cfg = unsafe { (*CONFIG.0.get()).as_ref() };
-    if let Some(cfg) = cfg {
-        // Pump-only soft-TX mode (packet §8 F1): a transmit error is logged
-        // and the frame dropped instead of halting, so a broken sky2 cannot
-        // freeze the shell inside `sys_yield`. The window is closed
-        // immediately after the stack work; every other TX path keeps the
-        // fail-closed halt.
-        crate::netstack::set_soft_tx(true);
-        crate::sshd::serve_ready(stack, cfg);
-        crate::netstack::set_soft_tx(false);
-    }
 }
 
 /// The **IRQ0** slice of the same pump (D-54).
@@ -171,14 +138,15 @@ pub fn tick() {
 ///
 /// IRQ0 is the *only* wakeup a park sees, so the bounded network slice runs
 /// there too: at most one step per tick, ingress + timers + the non-blocking
-/// DHCP step. It never serves an sshd session (that can block for the session
-/// deadline) and never prints except its one-shot marker.
+/// DHCP step. It never prints except its one-shot marker.
 ///
 /// # Reentrancy with the yield hook
 ///
-/// Both paths run with interrupts masked: the `int 0x80` gate returns from the
-/// IRQ handler with IF=0, and the IRQ handler itself runs on an interrupt
-/// gate. Neither can preempt the other, so the single `&mut Stack` has exactly
+/// A system call that lets interrupts in while it holds the stack (a network
+/// wait, a remote command) marks it `netstack::in_use`, and this step stays
+/// out. Otherwise both paths run with interrupts masked: the `int 0x80` gate
+/// returns from the IRQ handler with IF=0, and the IRQ handler itself runs on
+/// an interrupt gate. Neither can preempt the other, so the single `&mut Stack` has exactly
 /// one consumer at a time. Each path has its **own** `service_due` gate, so
 /// neither starves the other.
 pub fn tick_timer() {
@@ -196,16 +164,6 @@ pub fn tick_timer() {
     // both call sites, no reference escapes this call.
     let stack = unsafe { &mut *(ptr) };
     network_step(stack);
-    // Non-blocking sshd step (wedge fix): safe from the timer path because
-    // serve_ready never spins on a clock deadline — it stores progress and
-    // returns. Both pump paths advance the session.
-    // SAFETY: as above; `CONFIG` was written by `arm` before `ARMED`.
-    let cfg = unsafe { (*CONFIG.0.get()).as_ref() };
-    if let Some(cfg) = cfg {
-        crate::netstack::set_soft_tx(true);
-        crate::sshd::serve_ready(stack, cfg);
-        crate::netstack::set_soft_tx(false);
-    }
     // D-54 amendment: the bar's draw lives on the timer path, right after the
     // step that refreshed the DHCP state. A parked shell still reports.
     crate::status_bar::tick(stack);
@@ -254,13 +212,8 @@ fn stack_ptr() -> Option<*mut Stack> {
 /// the armed screenshot pump are inside `poll`), then one DHCP step. Safe from
 /// the IRQ0 handler because nothing here waits on a peer.
 fn network_step(stack: &mut Stack) {
-    // Pump-only soft-TX mode (packet §8 F1): a transmit error is logged and
-    // the frame dropped instead of halting, so a broken sky2 cannot freeze the
-    // shell (nor the IRQ). The step is additive: a lease appends its address
-    // beside the static one and prints `TABSHELL_DHCP_OK` once; a timeout is
-    // silent.
-    crate::netstack::set_soft_tx(true);
+    // The step is additive: a lease appends its address beside the static one
+    // and prints `TABSHELL_DHCP_OK` once; a timeout is silent.
     stack.poll();
     stack.lazy_dhcp_step();
-    crate::netstack::set_soft_tx(false);
 }

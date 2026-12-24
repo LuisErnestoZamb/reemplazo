@@ -1,38 +1,27 @@
-//! D-57 increment 2 — bring the **ring-3** sshd (`user/sshd`) up at boot.
+//! The kernel's side of the SSH server, which runs in ring 3 (`user/sshd`,
+//! D-57).
 //!
-//! Increment 1 landed the missing `sock_open` primitive (ABI 73) and the CPL3
-//! engine, but nothing spawned it: the kernel kept serving `:2222` from ring 0.
-//! This module is the spawn path, and the cutover decision it encodes is
-//! deliberately **conservative**:
+//! The kernel captures the service's ELF as the boot module `sshd3`, starts
+//! it, hands it the key material once (ABI 77) and runs the remote commands
+//! for it (ABI 80). The SSH protocol, its cryptography and every byte a peer
+//! sends are handled at CPL3.
 //!
-//! - The ring-0 sshd keeps `:2222` on every boot that carries a key volume and
-//!   no `sshd3` module. `cargo xtask smoke-ssh`'s proven chain
-//!   (`SSHD_LISTEN_OK → KEXINIT → SESSION → INTEROP`) is untouched.
-//! - A boot that **does** carry the `sshd3` ELF (a dedicated lane VM) never
-//!   arms the ring-0 listener: this module takes the whole network stack,
-//!   spawns the service, and the boot chain never resumes. Two listeners can
-//!   therefore never race for the stack's one server socket, and a regression
-//!   in the new path cannot pass by silently falling back to the old one.
-//!
-//! Full cutover (ring 0 retires `sshd::serve_*`, `:2222` served from CPL3 only)
-//! is increment 3, once this spawn path has a green lane and a D-13 review.
+//! - [`run`]: the service is the only process (the bring-up mode and a boot
+//!   with a key volume). It never returns: when the service ends, for any
+//!   reason, the machine reboots.
+//! - [`stage_beside_shell`] and [`spawn_beside_shell`]: the service runs next
+//!   to the tab shell, which outlives it.
 //!
 //! ## Key material
 //!
-//! The host key never crossed the syscall boundary before this increment. A
-//! ring-3 process cannot read the FAT16 key volume (that parser and the disk
-//! driver are ring-0 services), so ABI **77** (`sshd_keys`) is the missing
-//! primitive: it copies the boot's staged `host_seed ‖ authorized_client_key`
-//! into the calling buffer **once** and only for the PID this module spawned.
-//! The kernel copy is zeroed by the transfer, so a second call can never mint
-//! a second usable copy; a boot with no `/HOST.BIN` stages nothing and the
-//! call is `EPERM` — the service then refuses every session instead of serving
-//! with a predictable zero key.
+//! ABI **77** (`sshd_keys`) copies the boot's `host_seed ‖
+//! authorized_client_key` into the calling buffer **once** and only for the
+//! PID this module spawned. The transfer zeroes the kernel copy. A boot
+//! without keys stages nothing and the call is `EPERM`: the service then
+//! refuses every session instead of serving with a predictable zero key.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-use smoltcp::socket::tcp;
 
 use crate::keyfile::ServerConfig;
 use crate::netstack::Stack;
@@ -52,10 +41,10 @@ pub(crate) use crate::userland::syscall::NR_SSHD_KEYS;
 /// Length of the staged key block (`ServerConfig`'s two 32-byte halves).
 pub(crate) const KEY_BLOCK_LEN: usize = 64;
 
-/// The staged key bytes, written once by [`boot`] before the service runs.
+/// The staged key bytes, written once before the service runs.
 struct KeyStage(UnsafeCell<[u8; KEY_BLOCK_LEN]>);
 
-// SAFETY: written once on the single boot core before `enter_user`, read and
+// SAFETY: written once on the single boot core before ring 3 starts, read and
 // then zeroed by `sys_sshd_keys`, whose `KEYS_TAKEN` latch makes the transfer
 // one-shot. The `int 0x80` gate runs with IF=0 and the kernel is single-core,
 // so no writer and reader can overlap.
@@ -70,6 +59,29 @@ static KEYS_TAKEN: AtomicBool = AtomicBool::new(false);
 /// other caller (and to every boot that never spawned a service).
 const NO_PID: u32 = u32::MAX;
 static SERVICE_PID: AtomicU32 = AtomicU32::new(NO_PID);
+/// The service must be spawned next to the tab shell.
+static BESIDE_SHELL: AtomicBool = AtomicBool::new(false);
+/// The service got its listener at least once.
+static LISTENED: AtomicBool = AtomicBool::new(false);
+
+/// May `pid` take the stack's one server socket? Once the service exists,
+/// nobody else may: it closes and opens that socket between two connections.
+pub(crate) fn may_listen(pid: u32) -> bool {
+    let service = SERVICE_PID.load(Ordering::Acquire);
+    service == NO_PID || service == pid
+}
+
+/// Record that `pid` has its listener, for the status bar.
+pub(crate) fn note_listening(pid: u32) {
+    if SERVICE_PID.load(Ordering::Acquire) == pid {
+        LISTENED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Is the service alive, and has it listened?
+pub(crate) fn service_up() -> bool {
+    LISTENED.load(Ordering::Relaxed) && sched::process_is_live(SERVICE_PID.load(Ordering::Acquire))
+}
 
 /// Stage the boot's key material for the service's one ABI-77 read.
 fn stage_keys(cfg: &ServerConfig) {
@@ -156,16 +168,18 @@ fn exec_worker() {
     let ran = crate::userland::socket::with_stack(|stack| {
         // `ping`, `resolve`, `showcase` and `reboot` wait on the PIT clock,
         // which is frozen while IF=0.
+        crate::netstack::hold(true);
         // SAFETY: the IDT, PIC and PIT are armed and only IRQ0 is unmasked. Its
         // handler counts the tick and returns this ring-0 frame unswitched; the
-        // service pump, the only other user of `Stack`, is not armed (checked
-        // by the caller). No scheduler borrow is live. IF=0 is restored below,
+        // services pump, the only other user of `Stack`, stays out while the
+        // stack is held. No scheduler borrow is live. IF=0 is restored below,
         // before returning to the syscall path.
         unsafe { core::arch::asm!("sti", options(nostack)) };
         let (len, status) =
             super::exec::run_command(stack, &slot.cmd[..slot.cmd_len], &mut slot.out);
         // SAFETY: restores the `int 0x80` gate's IF=0.
         unsafe { core::arch::asm!("cli", options(nostack)) };
+        crate::netstack::hold(false);
         slot.out_len = len;
         slot.status = status;
     });
@@ -183,17 +197,14 @@ fn exec_worker() {
 ///
 /// Returns `(status << 32) | bytes written`, or a negative errno:
 ///
-/// - `-13` `EPERM`: not the spawned service, no network stack, or a boot whose
-///   timer pump also drives the stack
+/// - `-13` `EPERM`: not the spawned service, or no network stack
 /// - `-1` `EINVAL`: `cmd_len` is not `1..=256`, or `out_len` is not
 ///   [`EXEC_OUT_CAP`]
 /// - `-2` `EFAULT`: a bad user range; nothing was run
 /// - `-11` `EAGAIN`: the deep-work stack is in use
 #[inline(never)]
 pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64) -> i64 {
-    if SERVICE_PID.load(Ordering::Acquire) != sched::current_pid()
-        || crate::services::timer_pump_armed()
-    {
+    if SERVICE_PID.load(Ordering::Acquire) != sched::current_pid() {
         return EPERM;
     }
     if cmd_len == 0 || cmd_len > ssh_wire::EXEC_COMMAND_MAX as u64 || out_len != EXEC_OUT_CAP as u64
@@ -219,6 +230,7 @@ pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64) -> i
         slot.out_len = 0;
         slot.status = 0;
     }
+    crate::hwtest::extend_watchdog();
     // SAFETY: `exec_worker` is a plain `fn()` that reads only statics.
     unsafe { crate::bigstack::set_worker(exec_worker) };
     if crate::bigstack::on_big_stack() != Some(1) {
@@ -244,40 +256,17 @@ pub(crate) fn dispatch_sshd3(nr: u64, args: [u64; 6]) -> Option<i64> {
     }
 }
 
-/// Hand the network stack to the ring-3 sshd and enter it. Never returns (the
-/// service owns the machine until it exits; its `Exit` resumes PID0's
-/// `idle_resume`, which is the ordinary one-shot reset path).
+/// Run the service as the only process. Never returns: its end, by `exit` or
+/// by a fault, reboots the machine, so a remote-only machine goes back to the
+/// system its loader starts by default.
 ///
-/// The caller must be the boot path with no other user process alive: the
-/// loader has one scratch slot and the console has one owner.
-pub(crate) fn boot(stack: &mut Stack, cfg: Option<&ServerConfig>) -> ! {
-    // The same two lines the desktop/tab-shell lanes use: the service speaks
-    // only through opaque socket handles, never through a kernel object.
+/// The caller must be the boot path with no other user process alive, and must
+/// have set the stack's address.
+pub(crate) fn run(stack: &mut Stack, cfg: Option<&ServerConfig>) -> ! {
+    // The service speaks only through opaque socket handles, never through a
+    // kernel object.
     crate::userland::net::register(stack);
     crate::userland::socket::register(stack);
-    if stack.dev.kind() == "e1000" {
-        stack.set_static_ipv4();
-    } else {
-        // The same wired-LAN bring-up address the hardware lanes use; the
-        // queue is up either way, which is all a listener needs.
-        stack.set_static_ipv4_at(
-            crate::hwtest::ADDR,
-            crate::hwtest::PREFIX,
-            crate::hwtest::GW,
-        );
-    }
-    // One server socket is all the ring-3 path reuses (`sock_open`, 73). The
-    // ring-0 sshd is never armed on this boot, so no second listener can
-    // exist; prove that instead of assuming it.
-    let state = stack
-        .sockets
-        .get::<tcp::Socket>(stack.listen_handle)
-        .state();
-    if !matches!(state, tcp::State::Closed) {
-        serial_println!("FATAL: sshd3: server socket is {state:?}, not Closed at spawn");
-        crate::halt();
-    }
-
     match cfg {
         Some(cfg) => {
             stage_keys(cfg);
@@ -287,27 +276,58 @@ pub(crate) fn boot(stack: &mut Stack, cfg: Option<&ServerConfig>) -> ! {
             "sshd3: no /HOST.BIN on the volume — the ring-3 listener will refuse every session"
         ),
     }
-
-    let Some(raw) = module::sshd3_bytes() else {
-        serial_println!("FATAL: sshd3: boot reached the spawn path with no captured ELF");
-        crate::halt();
+    sched::reboot_on_exit();
+    let Some(pid) = spawn() else {
+        serial_println!("sshd3: the service could not start — rebooting");
+        crate::logdisk::log(0xAD, b"sshd3: the service could not start");
+        crate::power::wait_ms(5_000);
+        crate::power::reboot();
     };
-    spawn_elf(raw)
+    enter(pid)
 }
 
-/// Load, spawn and enter the ring-3 service. Mirrors `load::boot_proof`'s
-/// spawn sequence (the loader and the scheduler own this contract), without
-/// the `ELF_OK` marker: that marker belongs to the U1 `hello` proof and this
-/// boot is a service boot, not the userland proof.
-fn spawn_elf(raw: &[u8]) -> ! {
-    match crate::userland::load::load(raw) {
-        Ok(()) => {}
-        Err(error) => {
-            serial_println!("FATAL: sshd3: ELF load failed: {error:?}");
-            crate::halt();
-        }
+/// Keep the keys for the service that [`spawn_beside_shell`] starts. `false`
+/// when this boot does not carry it.
+pub(crate) fn stage_beside_shell(cfg: &ServerConfig) -> bool {
+    if module::sshd3_bytes().is_none() {
+        return false;
     }
-    let Some(spawned) = crate::userland::load::with_loaded(|process| {
+    stage_keys(cfg);
+    BESIDE_SHELL.store(true, Ordering::Release);
+    true
+}
+
+/// Start the staged service next to the tab shell, once the shell has its own
+/// process. Every failure is one line: the shell runs without remote access.
+/// PID0 counts as the parent, so the end of the service never ends the shell.
+pub(crate) fn spawn_beside_shell() {
+    if !BESIDE_SHELL.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Some(pid) = spawn() else {
+        serial_println!("sshd3: the service could not start — no remote access");
+        return;
+    };
+    if !crate::userland::spawn::adopt(pid) {
+        // Nothing has run it yet, so it can be ended here.
+        SERVICE_PID.store(NO_PID, Ordering::Release);
+        let _ = crate::userland::spawn::terminate(pid, 1);
+        serial_println!("sshd3: no child record for the service — no remote access");
+    }
+}
+
+/// Load the service and give it a process. `None` after one line with the
+/// reason.
+fn spawn() -> Option<u32> {
+    let Some(raw) = module::sshd3_bytes() else {
+        serial_println!("sshd3: this boot carries no `sshd3` module");
+        return None;
+    };
+    if let Err(error) = crate::userland::load::load(raw) {
+        serial_println!("sshd3: ELF load failed: {error:?}");
+        return None;
+    }
+    let spawned = crate::userland::load::with_loaded(|process| {
         let cr3 = process.space.root.start_phys();
         let entry = process.entry;
         let ustack = process.user_stack_top;
@@ -315,47 +335,43 @@ fn spawn_elf(raw: &[u8]) -> ! {
             "sshd3: entry={entry:#x} user_stack={ustack:#x} bytes={}",
             raw.len()
         );
-        sched::spawn_with_stack(entry, cr3, ustack).map(|pid| (pid, cr3, entry))
-    }) else {
-        serial_println!("FATAL: sshd3: load scratch empty at spawn");
-        crate::halt();
+        sched::spawn_with_stack(entry, cr3, ustack)
+    })
+    .flatten();
+    let Some(pid) = spawned else {
+        crate::userland::load::destroy_loaded();
+        serial_println!("sshd3: no process slot for the service");
+        return None;
     };
-    let Some((pid, cr3, entry)) = spawned else {
-        serial_println!("FATAL: sshd3: no PCB for the ring-3 service");
-        crate::halt();
-    };
-    // The PCB owns the child's frames now; the scratch handle is dead weight.
+    // The process owns its frames now; the scratch handle is dead weight.
     crate::userland::load::release_loaded();
     // Publish the caller identity **before** the service can call ABI 77.
     SERVICE_PID.store(pid, Ordering::Release);
-    let kstack = match sched::stack_top_for_pid(pid) {
-        Some(top) => top,
-        None => {
-            serial_println!("FATAL: sshd3: no kernel stack for pid {pid}");
-            crate::halt();
-        }
-    };
-    // `sshd3: spawned pid=…` — the lane keys SSHD_RING3_LISTEN_OK on the
-    // service's own line, printed after its bind+listen succeeded.
-    serial_println!("sshd3: spawned pid={pid} entry={entry:#x}");
-    let current_owner = crate::userland::console::owner();
-    match current_owner {
+    serial_println!("sshd3: spawned pid={pid}");
+    Some(pid)
+}
+
+/// Enter the service from the boot path.
+fn enter(pid: u32) -> ! {
+    match crate::userland::console::owner() {
         Some(0) | None => crate::userland::console::set_owner(pid),
         Some(_) => {
             serial_println!("FATAL: sshd3: console already owned by another process");
             crate::halt();
         }
     }
-    let frame = match sched::first_frame(pid) {
-        Some(frame) => frame,
-        None => {
-            serial_println!("FATAL: sshd3: no first frame for pid {pid}");
-            crate::halt();
-        }
+    let (Some(kstack), Some(cr3), Some(frame)) = (
+        sched::stack_top_for_pid(pid),
+        sched::cr3_for_pid(pid),
+        sched::first_frame(pid),
+    ) else {
+        serial_println!("FATAL: sshd3: pid {pid} has no context to enter");
+        crate::halt();
     };
     let resume = crate::userland::load::resume_address();
     // SAFETY: the frame was synthesized by `spawn_with_stack` on the process's
     // own kernel stack, `cr3` is the page table `load` just built, and `kstack`
-    // is that PCB's stack top; interrupts are masked on the boot path.
+    // is that PCB's stack top. A tick here sees a ring-0 frame and never
+    // switches, and `enter_user` masks interrupts before it loads CR3 and RSP.
     unsafe { sched::enter_user(frame, cr3, kstack, resume) }
 }

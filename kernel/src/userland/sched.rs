@@ -301,6 +301,12 @@ pub fn stack_top_for_pid(pid: u32) -> Option<u64> {
     (slot < MAX_PROCS).then(|| kernel_stack_top(slot))
 }
 
+/// The page table of a live process.
+pub(crate) fn cr3_for_pid(pid: u32) -> Option<u64> {
+    let _guard = IrqGuard::lock();
+    sched_mut().proc(pid).map(|process| process.cr3_phys)
+}
+
 /// Every stack's low-water canary must survive each interrupt. This is a
 /// software guard, not a substitute for adequate sizing: the boot page tables
 /// use 2 MiB identity mappings, so a per-4-KiB unmapped guard page is not yet
@@ -1266,7 +1272,7 @@ pub fn record_errno(errno: i64) {
 /// Does `pid` still name a live process? Every termination path that can own
 /// mappings drains them before publishing `Exited`, so the surface registry can
 /// use this predicate for its lazy dead-owner prune without racing that drain.
-pub(in crate::userland) fn process_is_live(pid: u32) -> bool {
+pub(crate) fn process_is_live(pid: u32) -> bool {
     let _guard = IrqGuard::lock();
     sched_mut()
         .proc(pid)
@@ -1503,7 +1509,8 @@ pub fn save_idle_frame(rip: u64) {
 /// `frame` must be a valid `InterruptFrame` synthesized by
 /// `build_user_frame`, on a kernel stack that stays mapped in the new
 /// CR3's identity half. `rsp0` must be that stack's top. Called once,
-/// from the boot path with interrupts masked.
+/// from the boot path. A tick before the `cli` below sees a ring-0 frame and
+/// does not switch.
 pub unsafe fn enter_user(
     frame: *mut InterruptFrame,
     cr3_phys: u64,
@@ -1518,7 +1525,7 @@ pub unsafe fn enter_user(
     let fs_base = with_current_process(|process| super::thread::incoming_fs(process)).unwrap_or(0);
     crate::idt::set_fs_base(fs_base);
     crate::idt::clear_gs();
-    // SAFETY: single-core boot, IF masked by the caller; the frame and
+    // SAFETY: single-core boot, IF masked by the first instruction; the frame and
     // the identity map are owned by this process and stay valid across
     // the switch. `iretq` consumes the frame exactly once.
     unsafe {

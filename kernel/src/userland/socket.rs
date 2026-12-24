@@ -65,7 +65,9 @@ pub(crate) fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
     }
     // SAFETY: single core, and the int 0x80 gate runs with IF=0. A network
     // wait does let the timer in, but `services::tick_timer` leaves the stack
-    // alone while `netstack::in_use`. So this is the only mutable reference.
+    // alone while `netstack::in_use`. So nothing else uses the stack during
+    // `f`. An open TLS session (`net.rs`) stores a borrow of its parts, used
+    // only inside that module's own system calls.
     unsafe { Some(f(&mut *(ptr as *mut Stack))) }
 }
 
@@ -204,8 +206,8 @@ fn release_socket(index: usize) {
 /// Returns the opaque handle on success, or a negative errno:
 ///
 /// - `-1` EINVAL: the PID slot is out of range
-/// - `-13` EPERM: the netstack is not registered, or a process (this one or
-///   another) already owns the listener
+/// - `-13` EPERM: the netstack is not registered, a process (this one or
+///   another) already owns the listener, or it is reserved for the SSH service
 pub fn sys_open() -> i64 {
     let pid = current_pid();
     let slot = (pid & 0xFF) as usize;
@@ -220,8 +222,9 @@ pub fn sys_open() -> i64 {
     {
         return EPERM;
     }
-    // In the combined mode that socket belongs to the ring-0 sshd.
-    if crate::services::timer_pump_armed() {
+    // Where the SSH service runs, that socket is its own, also between two
+    // connections.
+    if !crate::sshd::may_listen(pid) {
         return EPERM;
     }
     // The first slice reuses the stack's one server socket. A missing stack
@@ -302,7 +305,10 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
         true
     });
     match bound {
-        Some(true) => 0,
+        Some(true) => {
+            crate::sshd::note_listening(current_pid());
+            0
+        }
         Some(false) => EINVAL,
         None => EPERM, // no registered netstack (the neutral boot)
     }
@@ -367,6 +373,7 @@ pub fn sys_accept(handle: i64) -> i64 {
     // socket transitions to Established when a SYN is fully accepted.
     with_stack(|stack| {
         stack.poll();
+        crate::hwtest::probe(stack);
     });
 
     let state = with_stack(|stack| stack.sockets.get::<tcp::Socket>(listener_handle).state());

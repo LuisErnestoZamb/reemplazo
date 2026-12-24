@@ -1,8 +1,8 @@
-//! The SSH lane: `smoke-ssh` runs **two** co-resident VMs in one container —
-//! our client against the kernel's sshd, then the container's **real**
-//! OpenSSH client as the second connection — plus the key material both VMs
-//! are built from and the serial predicate that keeps installer/push output
-//! out of the lane.
+//! The SSH lane: `smoke-ssh` runs **two** co-resident VMs in one container.
+//! The server VM runs the sshd (`user/sshd`); its clients are the
+//! kernel's own SSH client in the other VM and the container's **real**
+//! OpenSSH. Here are also the key material both VMs are built from and the
+//! serial predicate that keeps installer/push output out of the lane.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,26 +23,22 @@ use crate::{TOOLS_IMAGE, sh};
 ///
 /// One container, two QEMUs started together:
 ///
-/// - **VM1 (server)** boots with a FAT16 disk carrying `/HOST.BIN` (a
-///   generated ed25519 host-key seed) and `/AUTH.KEY` (the *client*
-///   key's `ssh-ed25519 <blob>` line). Its kernel starts the sshd on
-///   guest :2222 and waits for connections — first VM2's own client,
-///   then the interop phase below.
-/// - **VM2 (client)** boots with a disk carrying `/CLIENT.BIN` (the
-///   matching seed). After its normal boot chain it connects to
-///   `10.0.2.2:2222` — slirp's gateway is the container's loopback,
-///   where VM1's `-netdev user,...,hostfwd=tcp:0.0.0.0:2222-:2222`
-///   listens — authenticates with `publickey`, execs
-///   `echo SSHD_EXEC_OK` and prints `SSHD_OK` / `SSHD_EXEC_OK`.
-/// - **Interop**: once VM2's chain passed, xtask `docker exec`s a
-///   **real OpenSSH client** inside the same container (its loopback
-///   is where :2222 is published) against the same sshd, as the
-///   second connection of the same boot, and requires the exec output
-///   `INTEROP_OK` — plus the kernel's `SSHD_INTEROP_OK` on VM1's
-///   serial. This is the regression net for the live-hardware finding
-///   (Debian's OpenSSH got `Permission denied (publickey)` against the
-///   real MacBook while our own client passed; see
-///   docs/git-ssh-deps.md §B).
+/// - **VM1 (server)** boots the `sshd3` ISO with a FAT16 disk carrying
+///   `/HOST.BIN` (a generated ed25519 host-key seed) and `/AUTH.KEY` (the
+///   *client* key's `ssh-ed25519 <blob>` line). Its kernel hands the machine to
+///   the sshd, which listens on guest :2222.
+/// - **VM2 (client)** boots the ordinary ISO with a disk carrying
+///   `/CLIENT.BIN` (the matching seed). After its normal boot chain it connects
+///   to `10.0.2.2:2222` — slirp's gateway is the container's loopback, where
+///   VM1's `hostfwd=tcp:0.0.0.0:2222-:2222` listens — authenticates with
+///   `publickey`, execs `echo SSHD_EXEC_OK` and prints `SSHD_OK` /
+///   `SSHD_EXEC_OK`.
+/// - Then xtask `docker exec`s a **real OpenSSH client** against the same
+///   server: sessions, an unauthorized key, dropped connections, every remote
+///   command, the screenshot and, last, the reboot. Only a third-party client
+///   can expose a bug both of our ends share (the 2026-11-22 finding: Debian's
+///   OpenSSH got `Permission denied (publickey)` from the real MacBook while
+///   our own client passed).
 ///
 /// VM1's serial goes to `target/iso-root/sshd-server-serial.log` (the
 /// bind mount at `/iso`, so the host can read it); after a successful run it
@@ -65,7 +61,6 @@ pub(crate) fn smoke_ssh(root: &Path) -> bool {
     let iso_dir = root.join("target/iso-root");
     let server_disk = iso_dir.join("sshd-server.img");
     let client_disk = iso_dir.join("sshd-client.img");
-    let sshd3_disk = iso_dir.join("sshd3.img");
 
     let mut client_seed = [0u8; 32];
     let mut server_seed = [0u8; 32];
@@ -83,12 +78,11 @@ pub(crate) fn smoke_ssh(root: &Path) -> bool {
     let written = write_ssh_smoke_volumes(
         &server_disk,
         &client_disk,
-        &sshd3_disk,
         &server_seed,
         &client_seed,
         &authorized,
     );
-    // The seeds only ever needed to exist in those three images.
+    // The seeds only ever needed to exist in those two images.
     client_seed.fill(0);
     server_seed.fill(0);
     if let Err(e) = written {
@@ -96,15 +90,15 @@ pub(crate) fn smoke_ssh(root: &Path) -> bool {
         return false;
     }
 
-    // D-57 increment 2: the ring-3 service's own ISO (base tree + the `sshd3`
-    // module + the service ELF). Built before any VM starts, so a staging
+    // The server's own ISO (base tree + the service ELF as the `sshd3`
+    // module). Built before any VM starts, so a staging
     // failure is a loud harness error rather than a missing marker.
     if build_sshd3_iso(root).is_none() {
-        eprintln!("xtask: smoke-ssh: cannot build the ring-3 sshd ISO");
+        eprintln!("xtask: smoke-ssh: cannot build the sshd ISO");
         return false;
     }
 
-    run_two_vm_ssh(root, &iso_dir, &server_disk, &client_disk, &sshd3_disk)
+    run_two_vm_ssh(root, &iso_dir, &server_disk, &client_disk)
 }
 
 /// Build the SSH lane's two ordinary FAT16 key volumes. Keeping both actual
@@ -114,7 +108,6 @@ pub(crate) fn smoke_ssh(root: &Path) -> bool {
 pub(crate) fn write_ssh_smoke_volumes(
     server_disk: &Path,
     client_disk: &Path,
-    sshd3_disk: &Path,
     server_seed: &[u8; 32],
     client_seed: &[u8; 32],
     authorized: &[u8],
@@ -138,30 +131,11 @@ pub(crate) fn write_ssh_smoke_volumes(
             false,
         )
     })
-    // D-57 increment 2: the ring-3 VM's own copy of the same key set. Its own
-    // image (not the server's) keeps the two VMs from sharing a mutable
-    // volume; the same host key and authorized key mean the same OpenSSH
-    // client can talk to either service.
-    .and_then(|()| {
-        write_fat16_image(
-            sshd3_disk,
-            &[
-                ("README.TXT", README_CONTENT),
-                ("HOST.BIN", &server_seed[..]),
-                ("AUTH.KEY", authorized),
-            ],
-            false,
-        )
-    })
 }
 
-/// D-57 increment 2: the dedicated ring-3 `sshd3` ISO. The base lane image is
-/// the ordinary `iso()` build (same kernel, same grubpayload), so this only
-/// copies that tree, adds the service ELF as the multiboot2 module `sshd3`,
-/// patches the **default** menuentry, and re-runs `grub-mkrescue`.
-///
-/// The patch is a pure string transform so the host suite can prove it targets
-/// the first `boot` line (the default entry) and never the netinstall one.
+/// Add the SSH server's ELF to the **default** menuentry of a boot menu, as the
+/// multiboot2 module `sshd3`. A pure string transform, so the host suite can
+/// prove it targets the first `boot` line and never the netinstall entry.
 pub(crate) fn sshd3_grub_config(base: &str) -> Option<String> {
     let patched = base.replacen(
         "    boot\n",
@@ -195,10 +169,38 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Build the SSH server and add it to the ISO tree `tree`, before
+/// `grub-mkrescue` packs it.
+pub(crate) fn stage_sshd3(root: &Path, tree: &Path) -> bool {
+    let Some(elf) = crate::build::build_user_sshd(root) else {
+        return false;
+    };
+    if let Err(e) = std::fs::copy(&elf, tree.join("boot/sshd3.elf")) {
+        eprintln!("xtask sshd3: cannot stage {}: {e}", elf.display());
+        return false;
+    }
+    let cfg_path = tree.join("boot/grub/grub.cfg");
+    let cfg = match std::fs::read_to_string(&cfg_path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("xtask sshd3: cannot read {}: {e}", cfg_path.display());
+            return false;
+        }
+    };
+    let Some(patched) = sshd3_grub_config(&cfg) else {
+        eprintln!("xtask sshd3: the base grub.cfg has no default boot insertion point");
+        return false;
+    };
+    if let Err(e) = std::fs::write(&cfg_path, patched) {
+        eprintln!("xtask sshd3: cannot write {}: {e}", cfg_path.display());
+        return false;
+    }
+    true
+}
+
 /// Build the ring-3 service ISO beside the lane's ordinary one. Returns the ISO
 /// **inside** `target/iso-root` (the container's `/iso` bind mount).
 pub(crate) fn build_sshd3_iso(root: &Path) -> Option<PathBuf> {
-    let elf = crate::build::build_user_sshd(root)?;
     let base = root.join("target/iso-root");
     let tree = root.join("target/iso-root-sshd3");
     let _ = std::fs::remove_dir_all(&tree);
@@ -211,6 +213,8 @@ pub(crate) fn build_sshd3_iso(root: &Path) -> Option<PathBuf> {
     // Exclude disk images and security-sensitive files that should not be in the ISO.
     // These are the same exclusions as the regular os.iso build.
     for excluded in [
+        "sshd-server.img",
+        "sshd-client.img",
         "disk.img",
         "target.img",
         "disk-ahci.img",
@@ -219,21 +223,9 @@ pub(crate) fn build_sshd3_iso(root: &Path) -> Option<PathBuf> {
     ] {
         let _ = std::fs::remove_file(tree.join(excluded));
     }
-    let dest_elf = tree.join("boot/sshd3.elf");
-    std::fs::copy(&elf, &dest_elf)
-        .map_err(|e| eprintln!("xtask sshd3: cannot stage {}: {e}", elf.display()))
-        .ok()?;
-    let cfg_path = tree.join("boot/grub/grub.cfg");
-    let cfg = std::fs::read_to_string(&cfg_path)
-        .map_err(|e| eprintln!("xtask sshd3: cannot read {}: {e}", cfg_path.display()))
-        .ok()?;
-    let Some(patched) = sshd3_grub_config(&cfg) else {
-        eprintln!("xtask sshd3: the base grub.cfg has no default boot insertion point");
+    if !stage_sshd3(root, &tree) {
         return None;
-    };
-    std::fs::write(&cfg_path, patched)
-        .map_err(|e| eprintln!("xtask sshd3: cannot write {}: {e}", cfg_path.display()))
-        .ok()?;
+    }
     if !crate::sh(
         root,
         "docker",
@@ -257,37 +249,34 @@ pub(crate) fn build_sshd3_iso(root: &Path) -> Option<PathBuf> {
         .map_err(|e| eprintln!("xtask sshd3: cannot publish {}: {e}", dest.display()))
         .ok()?;
     println!(
-        "xtask sshd3: {} → {} ({} B)",
-        elf.display(),
+        "xtask sshd3: {} ({} B)",
         dest.display(),
         dest.metadata().map(|m| m.len()).unwrap_or(0)
     );
     Some(dest)
 }
 
-/// Connect to the ring-3 service through the container loopback, read its
-/// banner and require [`SSHD3_BANNER`]. The connect is what mints
-/// `SSHD_RING3_ACCEPT_OK`; the banner proves the accepted socket reached the
-/// CPL3 SSH engine rather than a bare listener. Retries until the VM's serial
-/// shows `SSHD_RING3_LISTEN_OK` (bounded by [`SSHD3_TIMEOUT`]).
-pub(crate) fn run_ring3_probe(container: &str, serial: &Path) -> bool {
+/// Connect to the server through the container loopback, read its banner and
+/// require [`SSHD_BANNER`]: a bare listener would not answer. Waits until the VM's serial
+/// shows `SSHD_LISTEN_OK` (bounded by [`SSHD_BOOT_TIMEOUT`]).
+pub(crate) fn run_banner_probe(container: &str, serial: &Path) -> bool {
     if !wait_for_file_markers(
         serial,
-        &["SSHD_RING3_LISTEN_OK"],
-        Instant::now() + SSHD3_TIMEOUT,
+        &["SSHD_LISTEN_OK"],
+        Instant::now() + SSHD_BOOT_TIMEOUT,
     ) {
         eprintln!(
-            "smoke-ssh: FAIL — the ring-3 service never printed SSHD_RING3_LISTEN_OK \
-             within {SSHD3_TIMEOUT:?}"
+            "smoke-ssh: FAIL — the sshd never printed SSHD_LISTEN_OK \
+             within {SSHD_BOOT_TIMEOUT:?}"
         );
         return false;
     }
     // 23 bytes = the whole banner; `head -c` loops until it has them, so a
     // banner split across TCP segments still yields the full line.
     let script = format!(
-        "timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{SSHD3_HOST_PORT}; \
+        "timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{SSHD_HOST_PORT}; \
          head -c {} <&3'",
-        SSHD3_BANNER.len()
+        SSHD_BANNER.len()
     );
     let out = Command::new("docker")
         .args(["exec", container, "sh", "-c", &script])
@@ -295,53 +284,52 @@ pub(crate) fn run_ring3_probe(container: &str, serial: &Path) -> bool {
     match out {
         Ok(output) => {
             for line in String::from_utf8_lossy(&output.stderr).lines() {
-                eprintln!("smoke-ssh|ring3| {line}");
+                eprintln!("smoke-ssh|banner| {line}");
             }
-            if output.stdout.as_slice() == SSHD3_BANNER {
+            if output.stdout.as_slice() == SSHD_BANNER {
                 println!(
-                    "smoke-ssh: ring-3 PASS — CPL3 listener on :{SSHD3_HOST_PORT} answered \
+                    "smoke-ssh: banner PASS — the listener on :{SSHD_HOST_PORT} answered \
                      with its SSH banner"
                 );
                 true
             } else {
                 eprintln!(
-                    "smoke-ssh: FAIL — the ring-3 listener's banner was {:?}, expected {:?}",
+                    "smoke-ssh: FAIL — the listener's banner was {:?}, expected {:?}",
                     String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(SSHD3_BANNER)
+                    String::from_utf8_lossy(SSHD_BANNER)
                 );
                 false
             }
         }
         Err(e) => {
-            eprintln!("smoke-ssh: FAIL — cannot run the ring-3 probe: {e}");
+            eprintln!("smoke-ssh: FAIL — cannot run the banner probe: {e}");
             false
         }
     }
 }
 
-/// D-57 increment 3: whole sessions against the CPL3 service with the real
-/// OpenSSH client. An authorized `exec` must round-trip, a key that is not in
+/// Whole sessions with the real OpenSSH client. An authorized `exec` must round-trip, a key that is not in
 /// `/AUTH.KEY` must be refused, and a second authorized session must still
 /// work afterwards (the service re-opens its listener per connection).
-pub(crate) fn run_ring3_sessions(container: &str, serial: &Path) -> bool {
-    let port = SSHD3_HOST_PORT.to_string();
+pub(crate) fn run_sessions(container: &str, serial: &Path) -> bool {
+    let port = SSHD_HOST_PORT.to_string();
     if !run_openssh_interop(container, &port) {
-        eprintln!("smoke-ssh: FAIL — first OpenSSH session against the ring-3 sshd");
+        eprintln!("smoke-ssh: FAIL — first OpenSSH session failed");
         return false;
     }
-    if !run_ring3_wrong_key(container, &port) {
+    if !run_wrong_key(container, &port) {
         return false;
     }
     if !run_openssh_interop(container, &port) {
-        eprintln!("smoke-ssh: FAIL — the ring-3 sshd did not serve after a refused key");
+        eprintln!("smoke-ssh: FAIL — the sshd did not serve after a refused key");
         return false;
     }
     // Connect and hang up at once, repeatedly: each one can end before the
     // service accepts it, and none may leave it without a listener. Spaced out
     // so the service is listening again for most of them.
-    let before = ring3_drops_seen(serial);
+    let before = drops_seen(serial);
     let drops = format!(
-        "timeout 30 bash -c 'for i in $(seq {RING3_DROPS}); do \
+        "timeout 30 bash -c 'for i in $(seq {DROPS}); do \
          (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; sleep 0.3; done; true'"
     );
     let dropped = Command::new("docker")
@@ -351,28 +339,53 @@ pub(crate) fn run_ring3_sessions(container: &str, serial: &Path) -> bool {
         eprintln!("smoke-ssh: FAIL — the connect-and-drop burst did not run");
         return false;
     }
-    let seen = ring3_drops_seen(serial).saturating_sub(before);
-    if seen < RING3_DROPS_SEEN_MIN {
+    let seen = drops_seen(serial).saturating_sub(before);
+    if seen < DROPS_SEEN_MIN {
         eprintln!(
-            "smoke-ssh: FAIL — only {seen} of {RING3_DROPS} dropped connections reached the \
-             ring-3 sshd (need {RING3_DROPS_SEEN_MIN})"
+            "smoke-ssh: FAIL — only {seen} of {DROPS} dropped connections reached the \
+             ring-3 sshd (need {DROPS_SEEN_MIN})"
         );
         return false;
     }
     if !run_openssh_interop(container, &port) {
-        eprintln!("smoke-ssh: FAIL — the ring-3 sshd went deaf after dropped connections");
+        eprintln!("smoke-ssh: FAIL — the sshd went deaf after dropped connections");
+        return false;
+    }
+    if !run_failure_banner(container, &port) {
         return false;
     }
     println!(
-        "smoke-ssh: ring-3 PASS — three OpenSSH sessions, unauthorized key refused, \
+        "smoke-ssh: sessions PASS — three OpenSSH sessions, unauthorized key refused, \
          {seen} dropped connections survived"
     );
     true
 }
 
-/// The remote commands the ring-3 sshd must run, besides `screenshot` and
+/// Hang up in the middle of a handshake, then require that the next client is
+/// told: on a machine without a serial port that is how a failure is seen.
+fn run_failure_banner(container: &str, port: &str) -> bool {
+    let hang_up = format!("timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}; sleep 1'");
+    for _ in 0..3 {
+        let dropped = Command::new("docker")
+            .args(["exec", container, "sh", "-c", &hang_up])
+            .status();
+        std::thread::sleep(Duration::from_secs(1));
+        let out = docker_ssh_command(container, port, INTEROP_COMMAND).output();
+        if let (Ok(status), Ok(out)) = (dropped, out)
+            && status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("previous session: protocol error")
+        {
+            println!("smoke-ssh: failure banner PASS — the next client was told");
+            return true;
+        }
+    }
+    eprintln!("smoke-ssh: FAIL — no client was told why the previous session ended");
+    false
+}
+
+/// The remote commands the sshd must run, besides `screenshot` and
 /// `reboot` (their own probes): command, text its output must hold, exit status.
-const RING3_COMMANDS: [(&str, &str, i32); 19] = [
+const REMOTE_COMMANDS: [(&str, &str, i32); 19] = [
     ("echo ring3", "ring3", 0),
     // The last line of the list: the whole text arrived, not 256 bytes of it.
     ("sh help", "run a builtin over ssh", 0),
@@ -397,16 +410,16 @@ const RING3_COMMANDS: [(&str, &str, i32); 19] = [
     ("nonsense", "sshd: unknown command", 127),
 ];
 
-/// Run every command of [`RING3_COMMANDS`] through the real OpenSSH client.
-fn run_ring3_commands(container: &str, serial: &Path) -> bool {
-    let port = SSHD3_HOST_PORT.to_string();
+/// Run every command of [`REMOTE_COMMANDS`] through the real OpenSSH client.
+fn run_remote_commands(container: &str, serial: &Path) -> bool {
+    let port = SSHD_HOST_PORT.to_string();
     let requests = || {
         std::fs::read_to_string(serial)
             .unwrap_or_default()
             .matches("sshd: exec request:")
             .count()
     };
-    for (command, expect, status) in RING3_COMMANDS {
+    for (command, expect, status) in REMOTE_COMMANDS {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -414,13 +427,13 @@ fn run_ring3_commands(container: &str, serial: &Path) -> bool {
             let out = match docker_ssh_command(container, &port, command).output() {
                 Ok(out) => out,
                 Err(e) => {
-                    eprintln!("smoke-ssh: cannot run the ring-3 ssh: {e}");
+                    eprintln!("smoke-ssh: cannot run ssh: {e}");
                     return false;
                 }
             };
             let text = String::from_utf8_lossy(&out.stdout);
             if out.status.code() == Some(status) && text.contains(expect) {
-                println!("smoke-ssh: ring-3 `{command}` PASS (exit {status}, attempt {attempt})");
+                println!("smoke-ssh: `{command}` PASS (exit {status}, attempt {attempt})");
                 break;
             }
             // 255 is ssh's own failure. Retry it only if the command never
@@ -433,7 +446,7 @@ fn run_ring3_commands(container: &str, serial: &Path) -> bool {
                 }
             }
             eprintln!(
-                "smoke-ssh: FAIL — ring-3 `{command}` exited {:?}, wanted {status} and \
+                "smoke-ssh: FAIL — `{command}` exited {:?}, wanted {status} and \
                  {expect:?}: {text}{}",
                 out.status.code(),
                 String::from_utf8_lossy(&out.stderr)
@@ -446,7 +459,7 @@ fn run_ring3_commands(container: &str, serial: &Path) -> bool {
 
 /// Dropped connections the ring-3 service has reported: ended before the
 /// accept, or accepted and closed before a banner.
-fn ring3_drops_seen(serial: &Path) -> usize {
+fn drops_seen(serial: &Path) -> usize {
     let text = std::fs::read_to_string(serial).unwrap_or_default();
     text.matches("sshd: peer gone before accept").count()
         + text
@@ -457,7 +470,7 @@ fn ring3_drops_seen(serial: &Path) -> usize {
 /// Offer a freshly generated key the volume does not authorize. Only an
 /// explicit `Permission denied` counts: a dropped or refused connection is not
 /// an authentication verdict, so it is retried until the deadline and fails.
-fn run_ring3_wrong_key(container: &str, port: &str) -> bool {
+fn run_wrong_key(container: &str, port: &str) -> bool {
     let keygen = Command::new("docker")
         .args(["exec", container, "sh", "-c"])
         .arg(format!(
@@ -491,7 +504,7 @@ fn run_ring3_wrong_key(container: &str, port: &str) -> bool {
             println!("smoke-ssh|wrong-key| {line}");
         }
         if out.status.success() || stdout.contains(INTEROP_TOKEN) {
-            eprintln!("smoke-ssh: FAIL — the ring-3 sshd ACCEPTED an unauthorized key");
+            eprintln!("smoke-ssh: FAIL — the sshd ACCEPTED an unauthorized key");
             return false;
         }
         if stderr.contains("Permission denied (publickey") {
@@ -510,43 +523,23 @@ fn run_ring3_wrong_key(container: &str, port: &str) -> bool {
 /// SSHD_EXEC_OK after the exec output came back.
 pub(crate) const SSH_CLIENT_MARKERS: [&str; 4] =
     ["DNS_OK", "SSH_KEX_OK", "SSHD_OK", "SSHD_EXEC_OK"];
-/// The server VM's chain, asserted from its serial file: listen →
-/// VM2's session → the **OpenSSH interop** session (`SSHD_INTEROP_OK`
-/// is printed by the kernel after the second connection authenticated
-/// and ran its exec — the interop client's own `INTEROP_OK` output is
-/// asserted separately by [`run_openssh_interop`]).
-pub(crate) const SSH_SERVER_MARKERS: [&str; 4] = [
+/// The server VM's chain, printed by the ring-3 service itself and asserted
+/// from its serial file: listen → a TCP handshake → negotiation → VM2's
+/// session → a session of the **real OpenSSH** (`SSHD_INTEROP_OK` is keyed by
+/// the authenticated user, so the kernel's own client cannot mint it).
+pub(crate) const SSH_SERVER_MARKERS: [&str; 5] = [
     "SSHD_LISTEN_OK",
+    "SSHD_ACCEPT_OK",
     "SSHD_KEXINIT_OK",
     "SSHD_SESSION_OK",
     "SSHD_INTEROP_OK",
 ];
 
-/// D-57 increment 2 — the **ring-3** service's markers, asserted from the
-/// third VM's serial file. `SSHD_RING3_LISTEN_OK` is printed by `user/sshd`
-/// itself after `sock_open`+`sock_bind`+`sock_listen` returned 0 at CPL3;
-/// `SSHD_RING3_ACCEPT_OK` after `sock_accept` completed a TCP handshake. Both
-/// come from the spawned process, never from ring 0.
-/// Increment 3 adds a whole OpenSSH session: `SSHD_RING3_KEXINIT_OK` after
-/// negotiation, `SSHD_RING3_INTEROP_OK` after the authenticated `exec` closed.
-pub(crate) const SSHD3_SERIAL_MARKERS: [&str; 4] = [
-    "SSHD_RING3_LISTEN_OK",
-    "SSHD_RING3_ACCEPT_OK",
-    "SSHD_RING3_KEXINIT_OK",
-    "SSHD_RING3_INTEROP_OK",
-];
+/// The server's port, the same in the guest and on the container's loopback.
+pub(crate) const SSHD_HOST_PORT: u16 = 2222;
 
-/// The ring-3 service's guest port (its `LISTEN_PORT`) published on a
-/// **different** container port than the ring-0 sshd's `:2222` — the two
-/// proofs run in separate VMs and can never be confused.
-pub(crate) const SSHD3_HOST_PORT: u16 = 2223;
-/// Container port that reaches the ring-3 VM's screenshot port.
-pub(crate) const SSHD3_SHOT_PORT: u16 = 2227;
-
-/// The ring-3 sshd's banner, sent before its KEXINIT. The probe reads exactly
-/// these bytes back from the CPL3 service, so a bare TCP accept cannot pass as
-/// an SSH listener.
-pub(crate) const SSHD3_BANNER: &[u8] = b"SSH-2.0-reemplazo_0.1\r\n";
+/// The server's banner, sent before its KEXINIT.
+pub(crate) const SSHD_BANNER: &[u8] = b"SSH-2.0-reemplazo_0.1\r\n";
 
 /// Output that proves an SSH-lane VM ran installer or push work. The lane's
 /// volumes are ordinary key volumes, so none of these strings is legitimate in
@@ -586,10 +579,9 @@ pub(crate) const SSH_SMOKE_TIMEOUT: Duration = Duration::from_secs(90);
 /// chain finished, and retries `ssh` while the server is still closing
 /// session 1 / opening its second accept window.
 pub(crate) const SSH_INTEROP_TIMEOUT: Duration = Duration::from_secs(60);
-/// D-57 increment 2: budget for the ring-3 VM to boot, spawn the service and
-/// print `SSHD_RING3_LISTEN_OK` (its boot branch precedes the internet chain,
-/// so this is seconds; the budget covers a cold tools image).
-pub(crate) const SSHD3_TIMEOUT: Duration = Duration::from_secs(60);
+/// Budget for the server VM to boot and print `SSHD_LISTEN_OK` (seconds; it
+/// also covers a cold tools image).
+pub(crate) const SSHD_BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The per-run interop key file: host path `<iso>/interop_key`,
 /// container path [`INTEROP_KEY_CONTAINER`] — one `ssh-keygen` keypair
 /// shared by `/CLIENT.BIN`, `/AUTH.KEY` and this file.
@@ -598,16 +590,16 @@ pub(crate) const INTEROP_KEY_FILE: &str = "interop_key";
 /// at `/iso`).
 pub(crate) const INTEROP_KEY_CONTAINER: &str = "/iso/interop_key";
 /// Connections opened and dropped at once against the ring-3 service.
-const RING3_DROPS: usize = 20;
+const DROPS: usize = 20;
 /// How many of them must show up in the service's own log.
-const RING3_DROPS_SEEN_MIN: usize = 5;
+const DROPS_SEEN_MIN: usize = 5;
 /// Hard limit on one `ssh` run (seconds). `ConnectTimeout` stops at the key
 /// exchange, so a server that goes silent later would hang the lane. The
 /// longest command, `showcase`, takes about 24 s.
 const SSH_RUN_TIMEOUT_SECS: &str = "60";
 /// A key generated inside the container for the refusal proof; it never
 /// touches the bind mount.
-const WRONG_KEY_CONTAINER: &str = "/tmp/ring3_wrong_key";
+const WRONG_KEY_CONTAINER: &str = "/tmp/wrong_key";
 /// The exec command the interop client runs — its echoed output is the
 /// assertion token.
 pub(crate) const INTEROP_COMMAND: &str = "echo INTEROP_OK";
@@ -1035,16 +1027,14 @@ pub(crate) fn run_reboot_probe(
     }
 }
 
-/// Build and run the QEMUs in one container; assert the client's markers on
-/// stdout, the ring-0 server's on its serial file, and — D-57 increment 2 —
-/// the **ring-3** service's on the third VM's serial file. Every exit path
-/// kills the container (the orphan discipline).
+/// Build and run the two QEMUs in one container; assert the client's markers
+/// on stdout and the server's on its serial file. Every exit path kills the
+/// container (the orphan discipline).
 pub(crate) fn run_two_vm_ssh(
     root: &Path,
     iso_dir: &Path,
     server_disk: &Path,
     client_disk: &Path,
-    sshd3_disk: &Path,
 ) -> bool {
     if host_qemu() {
         // Two VMs need a shared `hostfwd` on :2222; the documented
@@ -1070,8 +1060,6 @@ pub(crate) fn run_two_vm_ssh(
 
     let server_log = iso_dir.join("sshd-server-serial.log");
     let _ = std::fs::remove_file(&server_log);
-    let sshd3_log = iso_dir.join("sshd3-serial.log");
-    let _ = std::fs::remove_file(&sshd3_log);
 
     let server_name = match server_disk.file_name().and_then(|n| n.to_str()) {
         Some(name) => name,
@@ -1081,19 +1069,18 @@ pub(crate) fn run_two_vm_ssh(
         Some(name) => name,
         None => return false,
     };
-    let sshd3_name = match sshd3_disk.file_name().and_then(|n| n.to_str()) {
-        Some(name) => name,
-        None => return false,
-    };
 
     // VM1: serial to the bind-mounted iso dir, guest :2222 published on
     // the container's loopback (VM2's slirp gateway), plus packet 46's
-    // one-shot screenshot port :2226 for the third phase.
+    // one-shot screenshot port :2226.
     let mut server_args = qemu_std_args_fw(
-        "/iso/os.iso",
+        "/iso/sshd3.iso",
         &format!("tcp:0.0.0.0:{},server,nowait", monitor_port_n(root, 1)),
         "file:/iso/sshd-server-serial.log",
-        &[("0.0.0.0", 2222, 2222), ("0.0.0.0", SHOT_PORT, SHOT_PORT)],
+        &[
+            ("0.0.0.0", SSHD_HOST_PORT, 2222),
+            ("0.0.0.0", SHOT_PORT, SHOT_PORT),
+        ],
     );
     server_args.push("-drive".into());
     server_args.push(format!("file=/iso/{server_name},if=ide,format=raw"));
@@ -1108,29 +1095,11 @@ pub(crate) fn run_two_vm_ssh(
     client_args.push("-drive".into());
     client_args.push(format!("file=/iso/{client_name},if=ide,format=raw"));
 
-    // VM3 (D-57 increment 2): the **ring-3** sshd boot — the `sshd3` ISO with
-    // the service ELF and the same key volume. Its guest :2222 is published on
-    // container :2223, so the ring-0 proof on :2222 is never touched and the
-    // two listeners can never be mistaken for each other.
-    let mut sshd3_args = qemu_std_args_fw(
-        "/iso/sshd3.iso",
-        &format!("tcp:0.0.0.0:{},server,nowait", monitor_port_n(root, 2)),
-        "file:/iso/sshd3-serial.log",
-        &[
-            ("0.0.0.0", SSHD3_HOST_PORT, 2222),
-            ("0.0.0.0", SSHD3_SHOT_PORT, SHOT_PORT),
-        ],
-    );
-    sshd3_args.push("-drive".into());
-    sshd3_args.push(format!("file=/iso/{sshd3_name},if=ide,format=raw"));
-
     let server_cmd = format!("qemu-system-x86_64 {}", join_shell_args(&server_args));
-    let sshd3_cmd = format!("qemu-system-x86_64 {}", join_shell_args(&sshd3_args));
     let script = format!(
-        "{} {} >/dev/null 2>&1 & {} >/dev/null 2>&1 & exec qemu-system-x86_64 \"$@\"",
+        "{} {} >/dev/null 2>&1 & exec qemu-system-x86_64 \"$@\"",
         mock_loop_prefix(),
-        server_cmd,
-        sshd3_cmd
+        server_cmd
     );
 
     let mut docker_args: Vec<String> = vec![
@@ -1181,71 +1150,20 @@ pub(crate) fn run_two_vm_ssh(
         Err(line) => (false, Some(line)),
     };
 
-    // D-57 increment 2: the ring-3 service. Deliberately judged **last** (see
-    // the call below): its VM boots a branch that precedes the internet chain,
-    // but a slow or broken ring-3 boot must never spend the ring-0 sshd's
-    // bounded accept windows, so the proven :2222 phases keep their exact
-    // timing and this probe runs after them. The connect mints
-    // `SSHD_RING3_ACCEPT_OK`; the banner is read back.
-
-    // OpenSSH interop phase — while the container (and VM1's sshd,
-    // now opening its second accept window) is still alive. The real
-    // `ssh` runs *inside* the container: guest :2222 is published on
-    // that network namespace's loopback, which the host cannot reach,
-    // so `docker exec` is the clean way in (no sidecar needed).
-    let interop_ok = if client_ok {
-        run_openssh_interop(&container, "2222")
+    // Every later phase is another connection of the same boot. The real `ssh`
+    // runs *inside* the container, whose loopback the host cannot reach. The
+    // reboot is last: it ends the server VM.
+    let port = SSHD_HOST_PORT.to_string();
+    let phases_ok = if client_ok {
+        run_banner_probe(&container, &server_log)
+            && run_sessions(&container, &server_log)
+            && run_remote_commands(&container, &server_log)
+            && run_screenshot_probe(&container, iso_dir, &port, SHOT_PORT)
+            && run_reboot_probe(&container, &server_log, &port, server_name)
     } else {
-        eprintln!("smoke-ssh: interop skipped (the client VM's chain failed first)");
+        eprintln!("smoke-ssh: OpenSSH phases skipped (the client VM's chain failed first)");
         false
     };
-    // Packet 46 increment 5: the third/fourth connections of the same boot.
-    // The screenshot exec arms :2226 (authenticated, peer-bound) and the PPM
-    // is fetched off the raw port; then `reboot` must reach the 8042 reset
-    // and exit the server VM (`-no-reboot`).
-    let screenshot_ok = if interop_ok {
-        run_screenshot_probe(&container, iso_dir, "2222", SHOT_PORT)
-    } else {
-        eprintln!("smoke-ssh: screenshot skipped (no authenticated interop session)");
-        false
-    };
-    let reboot_ok = if screenshot_ok {
-        run_reboot_probe(&container, &server_log, "2222", server_name)
-    } else {
-        eprintln!("smoke-ssh: reboot skipped (the screenshot phase failed first)");
-        false
-    };
-    if interop_ok {
-        // The kernel prints SSHD_INTEROP_OK only after the interop
-        // session completed; get it into the bind-mounted serial file
-        // before the container is killed.
-        let _ = wait_for_file_markers(
-            &server_log,
-            &["SSHD_INTEROP_OK"],
-            Instant::now() + Duration::from_secs(5),
-        );
-    }
-
-    // D-57 increment 2: the ring-3 service is probed **last**, after every
-    // ring-0 :2222 phase. A slow or broken ring-3 boot therefore cannot spend
-    // the ring-0 sshd's bounded accept windows, so the proven chain keeps its
-    // exact timing. The connect through the container loopback (:2223 → guest
-    // :2222) mints `SSHD_RING3_ACCEPT_OK`; the banner is read back from CPL3.
-    let ring3_ok = run_ring3_probe(&container, &sshd3_log)
-        && run_ring3_sessions(&container, &sshd3_log)
-        && run_ring3_commands(&container, &sshd3_log)
-        && run_screenshot_probe(
-            &container,
-            iso_dir,
-            &SSHD3_HOST_PORT.to_string(),
-            SSHD3_SHOT_PORT,
-        )
-        && run_reboot_probe(
-            &container,
-            &sshd3_log,
-            &SSHD3_HOST_PORT.to_string(),
-            sshd3_name,
-        );
 
     let mut no_mock = None;
     stop_vm(&mut child, Some(&container), &mut no_mock);
@@ -1273,30 +1191,12 @@ pub(crate) fn run_two_vm_ssh(
         &SSH_SERVER_MARKERS,
         Instant::now() + Duration::from_secs(5),
     );
-    // D-57 increment 2: the ring-3 VM's serial, asserted on its own file. The
-    // probe already waited for LISTEN_OK; ACCEPT_OK is printed by the service
-    // right after the handshake, so give it the same brief tail window.
-    let sshd3_ok = wait_for_file_markers(
-        &sshd3_log,
-        &SSHD3_SERIAL_MARKERS,
-        Instant::now() + Duration::from_secs(5),
-    );
     let client_serial = collected.join("\n");
     let server_serial = std::fs::read_to_string(&server_log).unwrap_or_default();
-    let sshd3_serial = std::fs::read_to_string(&sshd3_log).unwrap_or_default();
     let client_forbidden = forbidden_ssh_serial_marker(&client_serial);
     let server_forbidden = forbidden_ssh_serial_marker(&server_serial);
-    let sshd3_forbidden = forbidden_ssh_serial_marker(&sshd3_serial);
-    let serials_ok =
-        client_forbidden.is_none() && server_forbidden.is_none() && sshd3_forbidden.is_none();
-    let positive_ok = client_ok
-        && interop_ok
-        && screenshot_ok
-        && reboot_ok
-        && server_ok
-        && ring3_ok
-        && sshd3_ok
-        && serials_ok;
+    let serials_ok = client_forbidden.is_none() && server_forbidden.is_none();
+    let positive_ok = client_ok && phases_ok && server_ok && serials_ok;
 
     // A successful run must leave its server stream available for independent
     // review. Do not call the lane green if that evidence cannot be retained.
@@ -1313,12 +1213,11 @@ pub(crate) fn run_two_vm_ssh(
 
     if let Some(retained) = retained_server_log {
         println!(
-            "smoke-ssh: PASS — client {}; server {}; interop OpenSSH echoed {INTEROP_TOKEN}; \
-             screenshot PPM over :{SHOT_PORT}; remote reboot reset the VM; ring-3 service {} \
-             on :{SSHD3_HOST_PORT}",
+            "smoke-ssh: PASS — client {}; ring-3 server {}; OpenSSH echoed {INTEROP_TOKEN}; \
+             {} remote commands; screenshot PPM over :{SHOT_PORT}; remote reboot reset the VM",
             SSH_CLIENT_MARKERS.join(" + "),
             SSH_SERVER_MARKERS.join(" + "),
-            SSHD3_SERIAL_MARKERS.join(" + ")
+            REMOTE_COMMANDS.len()
         );
         println!(
             "smoke-ssh: server serial retained at {}",
@@ -1336,28 +1235,13 @@ pub(crate) fn run_two_vm_ssh(
         let missing = SSH_CLIENT_MARKERS[next_marker..].join(" + ");
         eprintln!("smoke-ssh: FAIL — client missing {missing} within {SSH_SMOKE_TIMEOUT:?}");
     }
-    if client_ok && !interop_ok {
-        eprintln!(
-            "smoke-ssh: FAIL — OpenSSH interop phase failed within {SSH_INTEROP_TIMEOUT:?} \
-             (server verdicts are in the serial dump below)"
-        );
-    }
-    if interop_ok && !screenshot_ok {
-        eprintln!("smoke-ssh: FAIL — the screenshot exec/fetch phase failed");
-    }
-    if screenshot_ok && !reboot_ok {
-        eprintln!("smoke-ssh: FAIL — the remote reboot did not reset the server VM");
+    if client_ok && !phases_ok {
+        eprintln!("smoke-ssh: FAIL — an OpenSSH phase failed (its own line is above)");
     }
     if !server_ok {
         eprintln!(
             "smoke-ssh: FAIL — server did not print {} in order",
             SSH_SERVER_MARKERS.join(" + ")
-        );
-    }
-    if !ring3_ok || !sshd3_ok {
-        eprintln!(
-            "smoke-ssh: FAIL — the ring-3 sshd did not print {} (serial dump below)",
-            SSHD3_SERIAL_MARKERS.join(" + ")
         );
     }
     if let Some(marker) = client_forbidden {
@@ -1370,19 +1254,11 @@ pub(crate) fn run_two_vm_ssh(
             "smoke-ssh: FAIL — server serial contains forbidden installer/push output {marker:?}"
         );
     }
-    if let Some(marker) = sshd3_forbidden {
-        eprintln!(
-            "smoke-ssh: FAIL — ring-3 serial contains forbidden installer/push output {marker:?}"
-        );
-    }
     for line in &collected {
         eprintln!("smoke-ssh| {line}");
     }
     for line in server_serial.lines() {
         eprintln!("smoke-ssh|srv| {line}");
-    }
-    for line in sshd3_serial.lines() {
-        eprintln!("smoke-ssh|ring3| {line}");
     }
     false
 }
@@ -1637,18 +1513,16 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temporary SSH volume directory");
         let server = dir.join("server.img");
         let client = dir.join("client.img");
-        let sshd3 = dir.join("sshd3.img");
         write_ssh_smoke_volumes(
             &server,
             &client,
-            &sshd3,
             &[0x11; 32],
             &[0x22; 32],
             b"ssh-ed25519 AAAA reemplazo-test\n",
         )
         .expect("the SSH lane's actual volume builder succeeds");
 
-        for (label, path) in [("server", &server), ("client", &client), ("ring3", &sshd3)] {
+        for (label, path) in [("server", &server), ("client", &client)] {
             let mut boot = [0u8; 512];
             std::fs::File::open(path)
                 .and_then(|mut file| file.read_exact(&mut boot))
@@ -1729,13 +1603,9 @@ mod tests {
             "SSH_KEXINIT_OK",
             "SSH_KEX_OK",
             "SSHD_LISTEN_OK",
+            "SSHD_ACCEPT_OK",
             "SSHD_KEXINIT_OK",
-            "SSHD_SESSION_OK",
             "SSHD_INTEROP_OK",
-            "SSHD_RING3_LISTEN_OK",
-            "SSHD_RING3_ACCEPT_OK",
-            "SSHD_RING3_KEXINIT_OK",
-            "SSHD_RING3_INTEROP_OK",
             "SSHD_OK",
             "SSHD_EXEC_OK",
             "INTEROP_OK",
@@ -1773,7 +1643,7 @@ mod tests {
     }
 
     /// Packet 46: the reboot verdict strings are the kernel's own, pinned so
-    /// a reworded `channel.rs`/`power.rs` cannot silently turn the phase into
+    /// a reworded `exec.rs`/`power.rs` cannot silently turn the phase into
     /// a no-op assertion.
     #[test]
     fn reboot_serial_vector_is_pinned() {
@@ -1787,7 +1657,7 @@ mod tests {
         assert_eq!(SHOT_PORT, 2226);
     }
 
-    /// D-57 increment 2: the ring-3 module must be injected into the
+    /// The `sshd3` module must be injected into the
     /// **default** GRUB entry, before its `boot`, and never into the
     /// netinstall entry. A module appended after `boot` is silently ignored by
     /// GRUB (the packet-46 tabshell lesson), and one landing in the second
@@ -1821,7 +1691,7 @@ mod tests {
     /// in the service source: a bad signature is refused, and every channel
     /// reply names the client's channel.
     #[test]
-    fn ring3_sshd_refuses_bad_signatures_and_answers_the_clients_channel() {
+    fn sshd_refuses_bad_signatures_and_answers_the_clients_channel() {
         use crate::f15_pins::tests::{block_after, code, index_of};
         let sshd = code("user/sshd/src/main.rs");
         let auth = block_after(&sshd, "fn auth_request(", "user/sshd");
@@ -1884,21 +1754,33 @@ mod tests {
         );
     }
 
-    /// The ring-3 marker list is exactly the lines the CPL3 service mints;
-    /// a ring-0 marker sneaking in would let the lane pass without a spawn.
+    /// The server's markers are the service's own lines: a kernel that printed
+    /// one would let the lane pass without a process behind it.
     #[test]
-    fn ring3_markers_are_the_service_own_lines() {
-        assert_eq!(
-            SSHD3_SERIAL_MARKERS,
-            [
-                "SSHD_RING3_LISTEN_OK",
-                "SSHD_RING3_ACCEPT_OK",
-                "SSHD_RING3_KEXINIT_OK",
-                "SSHD_RING3_INTEROP_OK",
-            ]
-        );
-        assert_eq!(SSHD3_BANNER, b"SSH-2.0-reemplazo_0.1\r\n");
-        assert_eq!(SSHD3_BANNER.len(), 23);
-        assert_eq!(SSHD3_HOST_PORT, 2223);
+    fn server_markers_are_the_service_own_lines() {
+        let service = std::fs::read_to_string(
+            crate::lane_common::userland_root(&repo_root())
+                .expect("the userland tree")
+                .join("user/sshd/src/main.rs"),
+        )
+        .expect("the service source");
+        for marker in SSH_SERVER_MARKERS {
+            let print = format!("say(b\"{marker}\\n\")");
+            assert!(service.contains(&print), "{marker}");
+        }
+        for file in [
+            "sshd.rs",
+            "sshd/ring3.rs",
+            "sshd/exec.rs",
+            "hwtest.rs",
+            "services.rs",
+        ] {
+            let source = std::fs::read_to_string(repo_root().join("kernel/src").join(file))
+                .expect("a kernel source");
+            assert!(!source.contains("\"SSHD_"), "{file}");
+        }
+        assert_eq!(SSHD_BANNER, b"SSH-2.0-reemplazo_0.1\r\n");
+        assert_eq!(SSHD_BANNER.len(), 23);
+        assert_eq!(SSHD_HOST_PORT, 2222);
     }
 }

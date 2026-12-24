@@ -228,24 +228,6 @@ pub(super) fn kdf_or_fatal(letter: u8, k: &[u8], h: &[u8], out: &mut [u8]) {
     }
 }
 
-/// The same derivation without the client's halt policy, so the
-/// server (which drops a connection instead of dying) can share it.
-/// A refusal here can only be a bug on our side — every input comes
-/// from our own KDF call sites.
-pub(crate) fn kdf_checked(
-    letter: u8,
-    k: &[u8],
-    h: &[u8],
-    out: &mut [u8],
-) -> Result<(), ssh_wire::KdfError> {
-    let hash = |data: &[u8]| -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(data);
-        hasher.finalize().into()
-    };
-    ssh_wire::kdf(hash, k, h, letter, h, out)
-}
-
 /// Wait for the next **plaintext** (pre-`NEWKEYS`) packet; returns the
 /// payload's range in `rx` and the packet's total wire length. The
 /// caller parses inside the borrow, then calls [`consume_plain`].

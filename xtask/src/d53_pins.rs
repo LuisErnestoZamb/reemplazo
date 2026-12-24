@@ -263,9 +263,10 @@ pub(crate) mod tests {
             irq_step.contains("network_step("),
             "the timer slice must do the bounded network step"
         );
+        let held = index_of(irq_step, "crate::netstack::in_use()", "services.rs");
         assert!(
-            irq_step.contains("serve_ready"),
-            "the timer slice pumps the non-blocking sshd step (wedge fix: serve_ready never blocks)"
+            held < index_of(irq_step, "network_step(", "services.rs"),
+            "the timer keeps off a stack that a system call is using"
         );
         assert!(
             irq_step.contains("due(&LAST_TIMER_TICK)"),
@@ -285,9 +286,8 @@ pub(crate) mod tests {
         );
         let yield_step = block_after(&services, "pub fn tick()", "services.rs");
         assert!(
-            yield_step.contains("due(&LAST_TICK)")
-                && yield_step.contains("crate::sshd::serve_ready"),
-            "the yield slice keeps the sshd session and its own gate"
+            yield_step.contains("due(&LAST_TICK)") && yield_step.contains("network_step("),
+            "the yield slice keeps its own gate"
         );
     }
 
@@ -325,9 +325,8 @@ pub(crate) mod tests {
         );
         let arm = block_after(&services, "pub(crate) fn arm(", "services.rs");
         assert!(
-            arm.contains("crate::status_bar::enable()")
-                && arm.contains("crate::status_bar::note_sshd(sshd_up)"),
-            "the combined mode arms the bar with the sshd state"
+            arm.contains("crate::status_bar::enable()"),
+            "the combined mode arms the bar"
         );
 
         let bar = code("kernel/src/status_bar.rs");
@@ -340,6 +339,10 @@ pub(crate) mod tests {
         assert!(
             draw.contains("crate::vga::status_row(text)"),
             "the draw paints the reserved row"
+        );
+        assert!(
+            bar.contains("crate::sshd::service_up()"),
+            "the bar reports the live service, not what the boot intended"
         );
         assert!(
             draw.contains("SerialPort::COM1") && !draw.contains("serial_println!"),
@@ -402,10 +405,10 @@ pub(crate) mod tests {
     /// so the accept and every row batch are the timer path's work; the exec
     /// runs inside an sshd session step and never accepts a connection.
     ///
-    /// The listener still arms directly in `serve_once`'s boot (the disk-key
-    /// chain / `hwtest`), which has no services pump: there the boot serve
-    /// loop is the only poller. Both call sites live in the screenshot
-    /// module, which owns the whole lifecycle.
+    /// The listener still arms directly in a boot without the services pump (a
+    /// key volume, `hwtest`): there the service's own socket calls poll the
+    /// stack. Both call sites live in the screenshot module, which owns the
+    /// whole lifecycle.
     #[test]
     fn the_screenshot_listener_is_armed_by_the_pump_in_combined_mode() {
         let shot = code("kernel/src/screenshot.rs");
@@ -440,14 +443,6 @@ pub(crate) mod tests {
         assert!(
             disarm.contains("LISTENED.store(false"),
             "a disarm must clear the deferred-listen latch"
-        );
-
-        // The serve loop's drive is for boots **without** the services pump.
-        let accept = code("kernel/src/sshd/accept.rs");
-        let served = block_after(accept.as_str(), "pub(crate) fn serve_once(", "serve_once");
-        assert!(
-            served.contains("!crate::services::timer_pump_armed()"),
-            "serve_once's dump drive must not take over the combined-mode port"
         );
     }
 

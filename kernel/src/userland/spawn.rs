@@ -377,6 +377,17 @@ fn commit_child(slot: usize, pid: u32, parent: u32) {
     child.state.store(CHILD_ALIVE, Ordering::Release);
 }
 
+/// Record a process the kernel itself started, with PID0 as its parent: its
+/// end then resumes the other processes instead of ending the boot process's
+/// chain. `false` when the table is full.
+pub(crate) fn adopt(pid: u32) -> bool {
+    let Some(slot) = free_slot() else {
+        return false;
+    };
+    commit_child(slot, pid, 0);
+    true
+}
+
 fn sys_waitpid(pid: u32, opts: u64) -> i64 {
     let parent = current_pid();
     if pid == 0 {

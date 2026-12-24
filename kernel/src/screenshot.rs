@@ -131,8 +131,8 @@ fn peer_matches(addr: IpAddress) -> bool {
 /// connection or streams a byte. In the combined mode the services pump owns
 /// the listener lifecycle too: the socket goes into `Listen` on the next
 /// timer slice (one smoltcp state write, no I/O in the session step). Boots
-/// without that pump (the disk-key chain and `hwtest`) arm it here, because
-/// `serve_once` is their only poller.
+/// without that pump (a key volume and `hwtest`) arm it here; the service's
+/// own socket calls poll the stack there.
 pub fn arm(stack: &mut Stack, peer: IpAddress) -> bool {
     // The kernel enables smoltcp's `proto-ipv4` only, so this is the sole
     // `IpAddress` variant; the arm comes from an IPv4 ssh session.

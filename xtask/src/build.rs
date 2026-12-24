@@ -575,10 +575,9 @@ fn build_user_net(root: &Path) -> Option<PathBuf> {
     build_ring3(root, "net", "user-net", &uroot.join("user/net/target"))
 }
 
-/// D-57 increment 2: cross-compile the **ring-3 sshd** in its own workspace.
-/// The dedicated `sshd3` lane boots this ELF as the multiboot2 module `sshd3`
-/// (the kernel matches the module command line, not the file name) and never
-/// resumes the ring-0 chain, so this is the only caller of the helper.
+/// Cross-compile the SSH server in its own workspace. Every image with remote
+/// access carries this ELF as the multiboot2 module `sshd3` (the kernel matches
+/// the module command line, not the file name).
 ///
 /// The loader (`kernel/src/userland/elf.rs`) is the fail-closed validator:
 /// multi-`PT_LOAD`, `.bss`-carrying images are accepted, `W|X` is refused.
@@ -1294,6 +1293,9 @@ fn iso_inner_ex(
             eprintln!("xtask hwtest: cannot write {}: {e}", cfg_path.display());
             return false;
         }
+        if !crate::lane_ssh::stage_sshd3(root, &iso_root) {
+            return false;
+        }
     }
     // U1: stage the first userland ELF as multiboot2 module `hello`.
     // `m-userland-elf` owns `user/hello/`; until that binary lands this is
@@ -1406,7 +1408,7 @@ fn iso_inner_ex(
         // staged after the build until 2026-12-06, so the lane booted a
         // shell whose `sshd_len` was `None`: `services::arm` never ran and
         // `TABSHELL_DHCP_OK` could never appear.)
-        if !stage_tabshell_sshd_module(root) {
+        if !stage_tabshell_sshd_module(root) || !crate::lane_ssh::stage_sshd3(root, &iso_root) {
             return false;
         }
     }

@@ -1118,6 +1118,9 @@ Estado verificado en vivo (`ssh -i ~/.ssh/mac_legacy_rescue luis@192.168.1.71`):
 - GRUB tiene la entrada `menuentry "reemplazo"` (kernel en
   `/boot/reemplazo/kernel.elf` + módulo `sshd.bin`); `GRUB_DEFAULT=0` (Debian),
   sin `next_entry` pendiente. El ciclo usa `sudo grub-reboot reemplazo && sudo reboot`.
+  Desde el #13 (2026-12-24) el servidor SSH es un proceso aparte: un kernel nuevo
+  necesita también `module2 …/sshd3.elf sshd3`. Sin él no hay acceso remoto y la
+  máquina se reinicia sola a los 5 s.
 - **LBA0 de `/dev/sda` NO lleva el wipe-marker `reemplazo-target-v1`** (verificado
   con `dd if=/dev/sda bs=512 count=1 | strings`). El installer lo rechazará —
   es la salvaguarda que impide formatear el disco sin confirmación.

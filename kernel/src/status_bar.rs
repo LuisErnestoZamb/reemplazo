@@ -31,8 +31,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The bar is live (the tab-shell services were armed with a NIC).
 static ENABLED: AtomicBool = AtomicBool::new(false);
-/// The sshd listener was armed (mirrors `sshd::listen`'s outcome).
-static SSHD_UP: AtomicBool = AtomicBool::new(false);
 /// PIT tick of the previous redraw.
 static LAST_DRAW_TICK: AtomicU64 = AtomicU64::new(0);
 /// Packed state of the previous redraw (DHCP state + address + sshd), so a
@@ -53,11 +51,6 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Record whether the sshd listener was armed (the `sshd:` field).
-pub fn note_sshd(up: bool) {
-    SSHD_UP.store(up, Ordering::Relaxed);
-}
-
 /// Pack the DHCP outcome, its address and the sshd flag into one word.
 fn pack(dhcp_state: u8, dhcp_address: [u8; 4], sshd_up: bool) -> u64 {
     let address = u64::from(u32::from_be_bytes(dhcp_address));
@@ -73,7 +66,7 @@ pub fn tick(stack: &Stack) {
         return;
     }
     let (dhcp_state, dhcp_address) = stack.lazy_dhcp_status();
-    let sshd_up = SSHD_UP.load(Ordering::Relaxed);
+    let sshd_up = crate::sshd::service_up();
     let state = pack(dhcp_state, dhcp_address, sshd_up);
     let now = crate::pit::ticks();
     let last = LAST_DRAW_TICK.load(Ordering::Relaxed);

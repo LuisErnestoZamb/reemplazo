@@ -80,8 +80,7 @@ pub(crate) use auth::{AuthWire, Channel, Event, Stream, print_public_key};
 #[allow(unused_imports)] // Compatibility re-export; Direction owns the live use.
 pub(crate) use transport::AesCtr;
 pub(crate) use transport::{
-    Chunk, Derived, Direction, direction, fill_random, hash_string, kdf_checked, recv_ready,
-    sanitize,
+    Chunk, Derived, Direction, direction, hash_string, recv_ready, sanitize,
 };
 use transport::{
     choice_bytes, consume_plain, fatal, handle_ext_info, kdf_or_fatal, recv_enc, recv_plain,

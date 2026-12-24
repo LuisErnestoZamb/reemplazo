@@ -90,9 +90,8 @@ timings, mock services, and `KEYBOARD_OK`'s HMP `sendkey` proof are in `AGENTS.m
 `cargo xtask smoke-install` attaches FAT16 source, marked target, and AHCI images
 to prove block/FAT/GPT I/O, offline and network install, and that the installed
 disk boots on its own via GRUB I1b. `cargo xtask smoke-ssh` runs two QEMUs plus
-the tools image's real OpenSSH client against our sshd. Marker-level details are
-in `AGENTS.md` and [`docs/installer.md`](docs/installer.md); sshd migration is
-tracked in [issue #13](https://github.com/LuisErnestoZamb/reemplazo/issues/13).
+the tools image's real OpenSSH client against our ring-3 sshd. Marker-level details
+are in `AGENTS.md` and [`docs/installer.md`](docs/installer.md).
 
 ## Roadmap
 
@@ -119,8 +118,7 @@ install on the ICH7's disk ([issues #27](https://github.com/LuisErnestoZamb/reem
 over Debian, gated on explicit operator confirmation
 ([issue #19](https://github.com/LuisErnestoZamb/reemplazo/issues/19)); real
 GitHub/AI credentials, published netinstall payload, and full push protocol
-([issue #20](https://github.com/LuisErnestoZamb/reemplazo/issues/20)); sshd
-migration to ring 3 ([issue #13](https://github.com/LuisErnestoZamb/reemplazo/issues/13));
+([issue #20](https://github.com/LuisErnestoZamb/reemplazo/issues/20));
 and the portability milestones in `docs/roadmap.md`.
 
 ## License

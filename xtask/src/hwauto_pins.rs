@@ -323,20 +323,78 @@ mod tests {
         );
     }
 
-    /// The pump is the only caller of `sshd::serve_ready`; no boot branch
-    /// calls it directly.
+    /// No SSH protocol code runs in ring 0 (D-57): the kernel only starts the
+    /// service, next to the shell once the shell has its own process, and the
+    /// service is a recorded child so its end does not end the shell.
     #[test]
-    fn serve_ready_is_reached_only_through_the_pump() {
+    fn the_ssh_server_is_a_process() {
+        for gone in ["accept.rs", "auth.rs", "channel.rs"] {
+            assert!(!repo_root().join("kernel/src/sshd").join(gone).exists());
+        }
+        for path in ["sshd.rs", "sshd/ring3.rs", "sshd/exec.rs"] {
+            let source = code(&format!("kernel/src/{path}"));
+            // Only a length limit is shared with the protocol crate.
+            assert_eq!(
+                source.matches("ssh_wire").count(),
+                source.matches("ssh_wire::EXEC_COMMAND_MAX").count(),
+                "{path}"
+            );
+        }
         let services = code("kernel/src/services.rs");
-        let tick = block_after(&services, "pub fn tick()", "services::tick");
-        assert!(tick.contains("crate::sshd::serve_ready("));
+        let arm = block_after(&services, "pub(crate) fn arm(", "services::arm");
+        assert!(arm.contains("crate::sshd::stage_beside_shell(&cfg)"));
+
+        let load = code("kernel/src/userland/load.rs");
+        let proof = block_after(&load, "fn boot_proof(", "boot_proof");
+        let shell = index_of(proof, "spawn_with_stack(", "boot_proof");
+        let service = index_of(proof, "crate::sshd::spawn_beside_shell()", "boot_proof");
+        let enter = index_of(proof, "enter_user(", "boot_proof");
+        assert!(shell < service && service < enter);
+
+        let ring3 = code("kernel/src/sshd/ring3.rs");
+        let beside = block_after(&ring3, "fn spawn_beside_shell()", "ring3.rs");
+        assert!(beside.contains("spawn::adopt(pid)"));
+        let owner = block_after(&ring3, "fn may_listen(", "ring3.rs");
+        assert!(owner.contains("service == NO_PID || service == pid"));
+        let up = block_after(&ring3, "fn service_up(", "ring3.rs");
+        assert!(up.contains("LISTENED.load(") && up.contains("process_is_live("));
+        let run = block_after(&ring3, "pub(crate) fn run(", "ring3.rs");
+        let reboot = index_of(run, "sched::reboot_on_exit()", "run");
+        assert!(reboot < index_of(run, "spawn()", "run"));
+    }
+
+    /// The bring-up mode comes back to the loader's default system without any
+    /// help from the service: the deadline is set before ring 3 starts and
+    /// checked on every timer interrupt.
+    #[test]
+    fn the_bring_up_watchdog_does_not_depend_on_the_service() {
+        let hwtest = code("kernel/src/hwtest.rs");
+        let run = block_after(&hwtest, "pub fn run(", "hwtest::run");
+        let set = index_of(run, "start_watchdog()", "hwtest::run");
+        assert!(set < index_of(run, "crate::sshd::run(", "hwtest::run"));
+        let tick = block_after(&hwtest, "pub fn watchdog_tick()", "watchdog_tick");
+        assert!(tick.contains("crate::power::reboot()"));
+        // An operator at work is not cut off: each command restarts the time.
+        let ring3 = code("kernel/src/sshd/ring3.rs");
+        let exec = block_after(&ring3, "fn sys_sshd_exec(", "ring3.rs");
+        let extend = index_of(exec, "crate::hwtest::extend_watchdog()", "ring3.rs");
+        assert!(extend < index_of(exec, "on_big_stack()", "ring3.rs"));
+        // The machine's only status report is sent while it waits.
+        let socket = code("kernel/src/userland/socket.rs");
+        let accept = block_after(&socket, "pub fn sys_accept(", "socket.rs");
+        assert!(accept.contains("crate::hwtest::probe(stack)"));
+
+        // A parked kernel gets no timer, so it reboots before parking.
         let main = code("kernel/src/main.rs");
-        assert!(
-            !main.contains("serve_ready("),
-            "no boot branch may bypass the pump and block on a session"
-        );
-        let accept = code("kernel/src/sshd/accept.rs");
-        assert!(accept.contains("pub(crate) fn serve_ready("));
+        let early = index_of(&main, "hwtest::start_watchdog()", "main.rs");
+        assert!(early < index_of(&main, "memory::init(", "main.rs"));
+        let halt = block_after(&main, "pub(crate) fn halt()", "halt");
+        let rescue = index_of(halt, "hwtest::reboot_instead_of_halt()", "halt");
+        assert!(rescue < index_of(halt, "loop {", "halt"));
+        let idt = code("kernel/src/idt.rs");
+        let timer = block_after(&idt, "32 => {", "idt.rs");
+        let watch = index_of(timer, "crate::hwtest::watchdog_tick()", "idt.rs");
+        assert!(watch < index_of(timer, "crate::pit::on_tick(frame)", "idt.rs"));
     }
 
     // --- increment 3: lazy DHCP ---------------------------------------------
@@ -408,7 +466,6 @@ mod tests {
             "the listener is armed only from the screenshot module: {listen_sites:?}"
         );
 
-        let channel = code("kernel/src/sshd/channel.rs");
         let exec = code("kernel/src/sshd/exec.rs");
         let run = block_after(&exec, "fn run_command(", "run_command");
         assert!(
@@ -421,19 +478,7 @@ mod tests {
             .filter(|(_, source)| source.contains("run_command("))
             .map(|(name, _)| name)
             .collect();
-        assert_eq!(callers.len(), 4, "exec.rs and its callers: {callers:?}");
-        assert_eq!(
-            channel.matches("run_command(stack,").count(),
-            1,
-            "channel.rs calls run_command only from channel_phase"
-        );
-        let phase = block_after(&channel, "pub(super) fn channel_phase(", "channel_phase");
-        assert!(phase.contains("run_command(stack,"));
-        // The other two callers: the ring-0 pump's exec step, and ABI 80.
-        let accept = code("kernel/src/sshd/accept.rs");
-        assert_eq!(accept.matches("run_command(").count(), 1);
-        let step = block_after(&accept, "fn step_enc_channel_exec(", "exec step");
-        assert!(step.contains("exec::run_command("));
+        assert_eq!(callers.len(), 2, "exec.rs and ABI 80: {callers:?}");
         let ring3 = code("kernel/src/sshd/ring3.rs");
         assert_eq!(ring3.matches("run_command(").count(), 1);
         let worker = block_after(&ring3, "fn exec_worker()", "exec_worker");
@@ -495,7 +540,7 @@ mod tests {
         let call = &call.split_whitespace().collect::<Vec<_>>().join(" ");
         let run = index_of(call, "on_big_stack()", "sys_sshd_exec");
         for gate in [
-            "SERVICE_PID.load(Ordering::Acquire) != sched::current_pid() || crate::services::timer_pump_armed()",
+            "SERVICE_PID.load(Ordering::Acquire) != sched::current_pid()",
             "out_len != EXEC_OUT_CAP as u64",
             "userptr::validate_write(out, EXEC_OUT_CAP)",
             "userptr::validated_slice(cmd, cmd_len as usize)",
@@ -513,6 +558,13 @@ mod tests {
         assert!(
             on < ran && ran < off,
             "interrupts are enabled for the command only, and masked again"
+        );
+        let hold = index_of(worker, "crate::netstack::hold(true)", "exec_worker");
+        let release = index_of(worker, "crate::netstack::hold(false)", "exec_worker");
+        assert!(
+            hold < index_of(worker, "asm!(", "exec_worker")
+                && index_of(worker, "exec::run_command(", "exec_worker") < release,
+            "the timer keeps off the stack while the command uses it"
         );
 
         let sshd = crate::f15_pins::tests::code("user/sshd/src/main.rs");
@@ -544,11 +596,10 @@ mod tests {
 
     // --- the soft-TX window -------------------------------------------------
 
-    /// The pump-only soft-TX mode: `TxToken::consume` still halts outside the
-    /// flag, and the bounded network step opens the window around its stack
-    /// work only (D-54: both pump paths share this one step).
+    /// The soft-TX mode belongs to the tab shell: `TxToken::consume` still
+    /// halts everywhere else, and only `services::arm` turns the mode on.
     #[test]
-    fn soft_tx_mode_is_pump_only() {
+    fn soft_tx_mode_is_the_tab_shells_only() {
         let netstack = code("kernel/src/netstack.rs");
         let tx = block_after(&netstack, "impl TxToken for Tx<'_> {", "TxToken");
         assert!(tx.contains("SOFT_TX.load"));
@@ -557,14 +608,13 @@ mod tests {
             "the fail-closed halt must remain the default path"
         );
         let services = code("kernel/src/services.rs");
-        let step = block_after(&services, "fn network_step(", "network_step");
-        let on = index_of(step, "set_soft_tx(true)", "network_step");
-        let poll = index_of(step, "stack.poll()", "network_step");
-        let off = index_of(step, "set_soft_tx(false)", "network_step");
-        assert!(
-            on < poll && poll < off,
-            "the soft window must wrap the bounded stack step"
-        );
+        let arm = block_after(&services, "pub(crate) fn arm(", "services::arm");
+        assert!(arm.contains("crate::netstack::set_soft_tx()"));
+        let sites: usize = kernel_sources()
+            .iter()
+            .map(|(_, source)| source.matches("netstack::set_soft_tx(").count())
+            .sum();
+        assert_eq!(sites, 1);
     }
 
     // --- IRQ-context rule ---------------------------------------------------
@@ -582,7 +632,7 @@ mod tests {
     ///   `lazy_dhcp_step` or `screenshot::pump` directly;
     /// - the **only** IRQ-visible entry point is `services::tick_timer()`;
     /// - that slice does the non-blocking `network_step` and never the
-    ///   blocking `serve_ready` (pinned in `d53_pins`);
+    ///   work of a session;
     /// - the yield pump keeps exactly one caller (`sys_yield`).
     #[test]
     fn no_network_poll_in_an_irq_handler() {
@@ -593,7 +643,6 @@ mod tests {
                 "stack.poll",
                 "lazy_dhcp_step",
                 "screenshot::pump",
-                "serve_ready",
             ] {
                 assert!(
                     !source.contains(needle),
@@ -676,35 +725,15 @@ mod tests {
         assert!(raw("xtask/src/lane_tabshell.rs").contains("TABSHELL_DHCP_OK"));
     }
 
-    /// The operator-measured 3 MB stall: the dump must be **driven** on the
-    /// boot-chain serve path (no periodic pump there), and every layer —
-    /// kernel transfer, kernel progress, lane fetch — must be bounded.
+    /// The operator-measured 3 MB stall: every layer — kernel transfer, kernel
+    /// progress, lane fetch — must be bounded.
     #[test]
     fn screenshot_transfer_and_fetch_are_bounded() {
-        let accept = code("kernel/src/sshd/accept.rs");
-        let served = block_after(accept.as_str(), "pub(crate) fn serve_once(", "serve_once");
-        assert!(
-            served.contains("crate::screenshot::armed()"),
-            "serve_once must drive an armed dump (the boot chain has no pump)"
-        );
-        assert!(
-            served.contains("crate::screenshot::abort("),
-            "the drive loop must abort at its deadline"
-        );
-        assert!(
-            !block_after(accept.as_str(), "pub(crate) fn serve_ready(", "serve_ready")
-                .contains("screenshot::pump"),
-            "serve_ready is driven by the services pump, not a second loop"
-        );
-
         let shot = code("kernel/src/screenshot.rs");
         assert!(shot.contains("TRANSFER_DEADLINE_MS"));
         assert!(shot.contains("STALL_DEADLINE_MS"));
         assert!(shot.contains("pub(crate) fn abort("));
         assert!(shot.contains("LAST_PROGRESS_MS"));
-
-        // Four sequential connections: VM2, interop, screenshot, reboot.
-        assert!(code("kernel/src/sshd.rs").contains("const SESSIONS_PER_CALL: u32 = 4;"));
 
         let ssh = code("xtask/src/lane_ssh.rs");
         assert!(ssh.contains("SSH_FETCH_TIMEOUT_SECS"));

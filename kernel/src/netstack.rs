@@ -245,13 +245,11 @@ pub struct Tx<'a> {
     nic: &'a mut Nic,
 }
 
-/// Pump-only **soft-TX** mode (packet 46 §8 F1). The tab-shell service
-/// pump is the first TX ever on the real sky2; a broken transmit ring
-/// there would freeze the shell inside `sys_yield` with no serial. While
-/// this flag is on, a transmit error is logged (bounded) and the frame
-/// dropped; every path outside the pump keeps the fail-closed halt. Set
-/// only around the pump's stack work — the boot chain, sshd in bring-up
-/// mode and every smoke lane never set it.
+/// The tab shell's **soft-TX** mode (packet 46 §8 F1). There, a broken
+/// transmit ring would freeze a machine somebody is using, with no serial. So
+/// a transmit error is logged (bounded) and the frame dropped, whether the
+/// services pump or a process sent it. Every other boot keeps the fail-closed
+/// halt: only `services::arm` turns this on, and nothing turns it off.
 static SOFT_TX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Frames dropped in soft-TX mode, and how many of them were logged. A
 /// dead sky2 would otherwise print once per retransmit and crawl.
@@ -277,10 +275,9 @@ pub fn frame_counters() -> (u64, u64, u64) {
     )
 }
 
-/// Enter/leave the pump's soft-TX window. Single core, one window at a
-/// time (the pump runs in a syscall with IF=0 and never nests).
-pub(crate) fn set_soft_tx(on: bool) {
-    SOFT_TX.store(on, core::sync::atomic::Ordering::Relaxed);
+/// Turn the soft-TX mode on for the rest of this boot.
+pub(crate) fn set_soft_tx() {
+    SOFT_TX.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 impl TxToken for Tx<'_> {
@@ -385,9 +382,19 @@ pub(crate) fn wait_for_network(idle: &mut u32) {
     WAITING.store(false, Ordering::Relaxed);
 }
 
-/// Is a sleeping system call holding the stack? The timer must not touch it.
+/// Set while a remote command runs with interrupts enabled.
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Keep the timer off the stack while a system call uses it with interrupts
+/// enabled.
+pub(crate) fn hold(on: bool) {
+    HELD.store(on, Ordering::Relaxed);
+}
+
+/// Is a system call holding the stack with interrupts enabled? The timer must
+/// not touch it.
 pub(crate) fn in_use() -> bool {
-    WAITING.load(Ordering::Relaxed)
+    WAITING.load(Ordering::Relaxed) || HELD.load(Ordering::Relaxed)
 }
 
 /// One TCP receive buffer. It caps a download at one buffer per round trip,
@@ -557,8 +564,8 @@ pub struct Stack {
     pub tcp8_handle: SocketHandle,
     /// S5 sshd harness probe client (local port 49167).
     pub tcp9_handle: SocketHandle,
-    /// S5 sshd listener: a socket that stays `Closed` until
-    /// [`Stack::listen_ssh`] puts it in `Listen`.
+    /// The one server socket of the socket system calls: `Closed` until
+    /// `sock_bind` puts it in `Listen`.
     pub listen_handle: SocketHandle,
     /// netlog listener (serial over TCP, :2224): a socket that stays
     /// `Closed` until [`Stack::netlog_listen`] puts it in `Listen` —
@@ -800,30 +807,6 @@ impl Stack {
             lazy_dhcp_address: Ipv4Address::UNSPECIFIED,
             lease: None,
         }
-    }
-
-    /// Put the pre-created listener socket into `Listen` on `port`
-    /// (S5), with the caller-selected idle timeout. Called only when
-    /// the attached disk carries a server key; until then the socket is
-    /// `Closed` and the stack never answers a SYN — the diskless
-    /// `smoke` neutrality requirement.
-    ///
-    /// smoltcp gives a listening socket to exactly one connection at a
-    /// time: after the sshd closes it, the socket is `Closed`/`TimeWait`
-    /// and a later `listen_ssh` would need it reset first — which this
-    /// method does (abort anything open, then listen), so
-    /// `serve_once` can accept its next window's client (the
-    /// sequencing is documented in `kernel/src/sshd.rs`). The boot-chain
-    /// listener uses a long timeout because a connection may be accepted
-    /// long before the serve loop starts; later accept windows use the
-    /// shorter session timeout.
-    pub fn listen_ssh(&mut self, port: u16, timeout_secs: u64) -> bool {
-        let sock = self.sockets.get_mut::<tcp::Socket>(self.listen_handle);
-        if sock.is_open() {
-            sock.abort();
-        }
-        sock.set_timeout(Some(Duration::from_secs(timeout_secs)));
-        sock.listen(port).is_ok()
     }
 
     /// Put the netlog socket into `Listen` on `port` (milestone

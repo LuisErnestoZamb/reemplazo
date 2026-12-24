@@ -232,7 +232,7 @@ static mut RE_LISTENS: u32 = 0;
 ///
 /// `Listen` is the steady state. Everything else (CloseWait, Closed,
 /// TimeWait, FinWait*, LastAck, Closing — an RST, a FIN with or without a
-/// session) re-arms the listener, the `listen_ssh` pattern: abort
+/// session) re-arms the listener: abort
 /// whatever is open first (`listen` refuses an open socket),
 /// TimeWait and Closed listen directly.
 pub fn pump(stack: &mut Stack) {
