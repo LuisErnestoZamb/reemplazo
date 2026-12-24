@@ -532,7 +532,7 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
 
 /// What a disk's LBA0 says about the installer's two magics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Marker {
+pub(crate) enum Marker {
     /// The installer's *source* volume (`reemplazo-disk-v1`) — listed,
     /// read from, never written by these builtins.
     Source,
@@ -559,15 +559,15 @@ impl Marker {
 
 /// One disk of the inventory: the id the user types (see
 /// [`ata::inventory`]), the block device, and what its LBA0 carries.
-struct Entry {
-    id: String,
-    disk: ata::Disk,
-    marker: Marker,
+pub(crate) struct Entry {
+    pub(crate) id: String,
+    pub(crate) disk: ata::Disk,
+    pub(crate) marker: Marker,
 }
 
 /// Read-only inventory behind `disks` and the guided builtins: every disk of
 /// [`ata::inventory`] with its marker state. Nothing here writes to a disk.
-fn inventory() -> Vec<Entry> {
+pub(crate) fn inventory() -> Vec<Entry> {
     // A quiet re-scan: the boot already printed the device list once.
     ata::inventory(&crate::pci::scan_quiet())
         .into_iter()

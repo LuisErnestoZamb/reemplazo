@@ -45,6 +45,7 @@ mod hwtest;
 mod idle;
 mod idt;
 mod install;
+mod install_console;
 mod keyboard;
 mod keyfile;
 mod logdisk;
@@ -473,8 +474,12 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         Some(ata::Disk::PciIde(_)) | None => None,
     };
     // F0 netinstall mode skips the smoke-proof gauntlet (fs/install proofs
-    // are not the install path; the install is done explicitly below).
-    if !install && let Some(disk) = source_disk.as_ref() {
+    // are not the install path; the install is done explicitly below). So does
+    // the desktop, whose ISO is for people: the proofs write without asking.
+    if !install
+        && !desktop
+        && let Some(disk) = source_disk.as_ref()
+    {
         crate::fs::prove(disk); // FAT_OK + FS_WRITE_OK — or `FATAL: fs:` + halt
         // Installer I1 (docs/installer.md §8.3): GPT + format p2 +
         // payload copy + byte-exact re-read → INST_OK. Silent when no
@@ -706,6 +711,12 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
                 crate::power::reboot();
             }
         }
+    }
+
+    if boot.modules.contains(ModuleKind::Setup) {
+        // Before the desktop, so that no program has a disk in use.
+        keyboard::init();
+        install_console::run(&payloads);
     }
 
     if desktop {

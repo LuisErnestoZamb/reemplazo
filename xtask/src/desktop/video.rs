@@ -14,7 +14,7 @@ use super::*;
 /// The service's own example address; nothing real is ever sent.
 const EMAIL: &str = "ana@example.com";
 const TOKEN: &str = "tok-7f3q";
-const TEXT_WINDOW: u64 = 0xb8000;
+pub(super) const TEXT_WINDOW: u64 = 0xb8000;
 /// DHCP, DNS, the TLS handshake under emulation and the reply.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(45);
 const TEXT_BYTES: usize = 80 * 25 * 2;
@@ -299,28 +299,10 @@ fn console(
     } else {
         TEXT_WINDOW
     };
-    let expect = |hmp: &mut Hmp, label: &str, wanted: &[&str]| -> Result<(), String> {
-        let deadline = Instant::now() + KEY_STEP_TIMEOUT;
-        let name = format!("{}.bin", case.label);
-        loop {
-            let _ = std::fs::remove_file(iso_dir.join(&name));
-            hmp.command(&format!(
-                "pmemsave {cells_at:#x} {TEXT_BYTES} \"{monitor_dir}/{name}\""
-            ))
-            .map_err(|e| format!("{label}: {e}"))?;
-            let cells = std::fs::read(iso_dir.join(&name)).map_err(|e| format!("{label}: {e}"))?;
-            let text: String = cells.iter().step_by(2).map(|&b| char::from(b)).collect();
-            if text.contains(TOKEN) {
-                return Err(format!("{label}: the token is readable on the screen"));
-            }
-            match wanted.iter().find(|want| !text.contains(**want)) {
-                None => return Ok(()),
-                Some(want) if Instant::now() >= deadline => {
-                    return Err(format!("{label}: {want:?} is not on the screen:\n{text}"));
-                }
-                Some(_) => std::thread::sleep(Duration::from_millis(200)),
-            }
-        }
+    let name = format!("{}.bin", case.label);
+    let expect = |hmp: &mut Hmp, label: &str, wanted: &[&str]| {
+        expect_text(hmp, cells_at, iso_dir, monitor_dir, &name, wanted)
+            .map_err(|e| format!("{label}: {e}"))
     };
     expect(
         &mut hmp,
@@ -390,6 +372,37 @@ fn console(
         "power: reboot via the 8042 reset line",
         Instant::now() + KEY_STEP_TIMEOUT,
     )
+}
+
+/// Wait until the text cells at `cells_at` hold all of `wanted`.
+pub(super) fn expect_text(
+    hmp: &mut Hmp,
+    cells_at: u64,
+    iso_dir: &Path,
+    monitor_dir: &str,
+    name: &str,
+    wanted: &[&str],
+) -> Result<(), String> {
+    let deadline = Instant::now() + KEY_STEP_TIMEOUT;
+    loop {
+        let _ = std::fs::remove_file(iso_dir.join(name));
+        hmp.command(&format!(
+            "pmemsave {cells_at:#x} {TEXT_BYTES} \"{monitor_dir}/{name}\""
+        ))
+        .map_err(|e| e.to_string())?;
+        let cells = std::fs::read(iso_dir.join(name)).map_err(|e| e.to_string())?;
+        let text: String = cells.iter().step_by(2).map(|&b| char::from(b)).collect();
+        if text.contains(TOKEN) {
+            return Err("the token is readable on the screen".into());
+        }
+        match wanted.iter().find(|want| !text.contains(**want)) {
+            None => return Ok(()),
+            Some(want) if Instant::now() >= deadline => {
+                return Err(format!("{want:?} is not on the screen:\n{text}"));
+            }
+            Some(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
 }
 
 pub(super) fn keys(hmp: &mut Hmp, text: &str) -> Result<(), String> {

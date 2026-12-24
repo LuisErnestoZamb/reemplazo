@@ -161,7 +161,7 @@ pub(crate) fn smoke_install(root: &Path) -> bool {
     if !verify_pushed_pack(root, &disk) {
         return false;
     }
-    if !verify_installed_image(&target) {
+    if !verify_installed_image(&target, true) {
         return false;
     }
     // I1b: the decisive proof — boot the installed disk **alone**, with
@@ -221,7 +221,7 @@ pub(crate) fn smoke_install(root: &Path) -> bool {
         return false;
     }
     // The flag-boot install must leave a host-verifiable image too.
-    if !verify_installed_image(&target) {
+    if !verify_installed_image(&target, true) {
         return false;
     }
     println!(
@@ -269,7 +269,7 @@ fn pci_ide_install(root: &Path) -> bool {
             "NETINST_OK",
         ],
         &[],
-    ) || !verify_installed_image(&target)
+    ) || !verify_installed_image(&target, true)
     {
         return false;
     }

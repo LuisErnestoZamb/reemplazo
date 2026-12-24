@@ -890,10 +890,26 @@ pub(crate) fn iso_desktop(root: &Path) -> bool {
 }
 
 /// `cargo xtask iso-user`: the ISO for people, apart from the test ones, as
-/// `target/reemplazo.iso`. It starts the desktop, and so does a disk
-/// installed from it.
+/// `target/reemplazo.iso`. Its menu starts the desktop or the install screen,
+/// and a disk installed from it starts the desktop.
 pub(crate) fn iso_user(root: &Path) -> bool {
     if !iso_desktop(root) {
+        return false;
+    }
+    let boot = root.join("target/iso-root/boot");
+    let cfg_path = boot.join("grub/grub.cfg");
+    let written = std::fs::read_to_string(&cfg_path)
+        .map_err(|e| e.to_string())
+        .and_then(|cfg| super::desktop::user_grub_config(&cfg))
+        .and_then(|cfg| std::fs::write(&cfg_path, cfg).map_err(|e| e.to_string()))
+        .and_then(|()| {
+            std::fs::write(boot.join("setup.flag"), b"setup").map_err(|e| e.to_string())
+        });
+    if let Err(e) = written {
+        eprintln!("xtask: the user ISO's boot menu: {e}");
+        return false;
+    }
+    if !repack_iso(root) {
         return false;
     }
     let out = root.join("target/reemplazo.iso");

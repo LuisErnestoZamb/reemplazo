@@ -282,6 +282,26 @@ pub(crate) fn desktop_grub_config(base: &str) -> Result<String, String> {
     Ok(cfg)
 }
 
+/// The menu of the ISO for people: try the system, or install it.
+pub(crate) fn user_grub_config(desktop: &str) -> Result<String, String> {
+    let title = "menuentry \"reemplazo-desktop\" {";
+    let at = desktop.find(title).ok_or("no desktop entry")?;
+    let entry = desktop[at..].trim_end();
+    if !entry.ends_with("    boot\n}") || !desktop[..at].contains("set timeout=0") {
+        return Err("grub.cfg no longer has the expected shape".into());
+    }
+    let install = entry
+        .replacen(title, "menuentry \"Instalar reemplazo en el disco\" {", 1)
+        .replacen(
+            "    boot\n",
+            "    module2 /boot/setup.flag setup\n    boot\n",
+            1,
+        );
+    let entry = entry.replacen(title, "menuentry \"Probar reemplazo sin instalar\" {", 1);
+    let head = desktop[..at].replacen("set timeout=0", "set timeout=10", 1);
+    Ok(format!("{head}{entry}\n\n{install}\n"))
+}
+
 fn vga_text_address(root: &Path) -> Result<u64, String> {
     let path = root.join("target/x86_64-unknown-none/release/kernel");
     let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -2502,6 +2522,17 @@ mod tests {
             !cfg.contains("install.flag"),
             "a test entry on the user ISO"
         );
+
+        let user = user_grub_config(&cfg).unwrap_err();
+        assert!(user.contains("shape"), "{user}");
+        let user = user_grub_config(&format!("set timeout=0\nset default=0\n\n{cfg}")).unwrap();
+        let (try_it, install) = user
+            .split_once("menuentry \"Instalar")
+            .expect("two entries");
+        assert!(try_it.contains("set timeout=10") && try_it.contains("Probar"));
+        assert!(!try_it.contains("setup.flag"), "trying must not install");
+        assert!(install.contains("setup.flag setup\n    boot\n}"));
+        assert!(install.contains("module2 /boot/kernel.elf payload"));
     }
 
     #[test]

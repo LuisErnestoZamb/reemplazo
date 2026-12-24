@@ -1,18 +1,18 @@
 //! `smoke-desktop-install`: a disk installed from the user ISO starts the
-//! desktop by itself (issue #39). One install, then three boots of that disk
+//! desktop by itself (issue #39). One install with the ISO's install screen
+//! (issue #41), next to a disk it must not touch, then three boots of the disk
 //! alone: with a network, with the cable out, and with no network card.
 //! Each boot adds to the editor's file and is then killed; the file must have
 //! it all at the end, also after a save cut in the middle (issue #40).
 //!
 //! QEMU's card does not report its cable to the driver, so "cable out" here is
 //! a network where nobody answers; only the sky2 shows a missing link.
-//! The install is the boot proof's, on fixture disks.
 
-use super::video::{boot, keys, tabs};
+use super::video::{TEXT_WINDOW, boot, expect_text, keys, tabs};
 use super::*;
-use crate::disk::{FilesPart, verify_installed_image, write_target_image};
-use crate::lane_common::monitor_port_n;
-use crate::qemu::qemu_invocation_disk;
+use crate::disk::{FilesPart, old_start, verify_installed_image, write_target_image};
+use crate::lane_common::{monitor_port, monitor_port_n};
+use crate::qemu::{qemu_invocation, qemu_invocation_disk};
 
 struct Case {
     label: &'static str,
@@ -37,7 +37,7 @@ const CASES: [Case; 3] = [
         cable: true,
         dhcp: Some("dhcp: lease 10.0.2.15/24"),
         types: "one-",
-        files: "files: 4 loaded from ide0, 0 damaged copies",
+        files: "files: 0 loaded from ide0, 0 damaged copies",
         // One file takes the name of another.
         command: "mv /HELLO.TXT /DOC/README.TXT\n",
         left: &[
@@ -67,38 +67,19 @@ const CASES: [Case; 3] = [
     },
 ];
 const NOTES: &str = "/NOTES.TXT";
-const INSTALL_MARKERS: [&str; 2] = ["INST_OK", WINDOW_MARKER];
 
 pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
     if !build::iso_user(root) {
         return false;
     }
     let iso_dir = root.join("target/iso-root");
-    let source = iso_dir.join("disk.img");
+    let other = iso_dir.join("disk.img");
     let target = iso_dir.join("target.img");
-    for (path, written) in [
-        (&source, write_disk_image(&source)),
-        (&target, write_target_image(&target)),
-    ] {
-        if let Err(e) = written {
-            eprintln!("xtask: cannot create {}: {e}", path.display());
-            return false;
-        }
-    }
-    if !boot_assert(
-        root,
-        "smoke-desktop-install",
-        &INSTALL_MARKERS,
-        &[],
-        &[],
-        INSTALL_TIMEOUT,
-        &[&source, &target],
-        &[],
-        false,
-    ) || !verify_installed_image(&target)
-    {
+    if let Err(e) = install(root, &iso_dir, &other, &target) {
+        eprintln!("smoke-desktop-install: FAIL — install screen: {e}");
         return false;
     }
+    println!("smoke-desktop-install: install screen: passed");
     let mut notes = String::from("reemplazo user editor\n");
     for (i, case) in CASES.iter().enumerate() {
         notes.insert_str(0, case.types);
@@ -129,6 +110,137 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
         "smoke-desktop-install: PASS — the installed disk starts the tabs and keeps the files"
     );
     true
+}
+
+/// A Linux partition of 60 MiB on a disk nobody marked for erasing.
+fn other_disk() -> Vec<u8> {
+    let mut disk = vec![0x5A; 64 << 20];
+    disk[..512].fill(0);
+    disk[450] = 0x83;
+    disk[454..458].copy_from_slice(&2048u32.to_le_bytes());
+    disk[458..462].copy_from_slice(&122_880u32.to_le_bytes());
+    disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+    disk
+}
+
+/// Leave the menu alone: it has to start the tabs, and write on no disk.
+fn try_it(root: &Path, iso_dir: &Path, disks: &[&Path; 2]) -> Result<(), String> {
+    let read = || disks.map(|disk| std::fs::read(disk).map_err(|e| e.to_string()));
+    let before = read();
+    let container = vm_container(root, "smoke-desktop-install");
+    let invocation = qemu_invocation(root, &iso_dir.join("os.iso"), &container, disks, &[])
+        .ok_or("cannot prepare QEMU")?;
+    let port = monitor_port(root);
+    boot(
+        root,
+        iso_dir,
+        "try",
+        true,
+        invocation,
+        |observer, monitor_dir| tabs(port, iso_dir, monitor_dir, "try", observer).map(drop),
+    )?;
+    if read() != before {
+        return Err("trying the system wrote on a disk".into());
+    }
+    Ok(())
+}
+
+/// Install through the screen, as a person does.
+fn install(root: &Path, iso_dir: &Path, other: &Path, target: &Path) -> Result<(), String> {
+    let untouched = other_disk();
+    std::fs::write(other, &untouched).map_err(|e| format!("cannot write a disk: {e}"))?;
+    write_target_image(target).map_err(|e| format!("cannot write a disk: {e}"))?;
+    let before = std::fs::read(target).map_err(|e| e.to_string())?;
+    try_it(root, iso_dir, &[other, target])?;
+    let iso = iso_dir.join("os.iso");
+    let container = vm_container(root, "smoke-desktop-install");
+    let invocation = qemu_invocation(root, &iso, &container, &[other, target], &[])
+        .ok_or("cannot prepare QEMU")?;
+    let cells = vga_text_address(root)?;
+    boot(
+        root,
+        iso_dir,
+        "install-screen",
+        true,
+        invocation,
+        |observer, monitor_dir| {
+            let port = monitor_port(root);
+            let mut hmp = Hmp::connect_to(port, Instant::now() + KEY_STEP_TIMEOUT)
+                .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
+            // GRUB draws its menu in the text window.
+            let menu = ["Probar reemplazo", "Instalar reemplazo"];
+            expect_text(
+                &mut hmp,
+                TEXT_WINDOW,
+                iso_dir,
+                monitor_dir,
+                "install.bin",
+                &menu,
+            )?;
+            for key in ["down", "ret"] {
+                hmp.key(key).map_err(|e| format!("sendkey {key}: {e}"))?;
+            }
+            let deadline = Instant::now() + BOOT_TIMEOUT;
+            observer.wait_line("INSTALL_CONSOLE_OK", deadline)?;
+            let screen = |hmp: &mut Hmp, wanted: &[&str]| {
+                expect_text(hmp, cells, iso_dir, monitor_dir, "install.bin", wanted)
+            };
+            let steps: [(&str, &[&str]); 5] = [
+                ("", &["> ide0", "Linux 62 MB", "ide1", "Sin particiones"]),
+                ("\n", &["no esta autorizado"]),
+                ("DOWN", &["> ide1"]),
+                (
+                    "\n",
+                    &["Se borrara todo lo que hay en ide1", "Escribe BORRAR"],
+                ),
+                ("no\n", &["La palabra no coincide"]),
+            ];
+            for (typed, wanted) in steps {
+                if typed == "DOWN" {
+                    hmp.key("down").map_err(|e| format!("sendkey down: {e}"))?;
+                } else {
+                    keys(&mut hmp, typed)?;
+                }
+                screen(&mut hmp, wanted)?;
+            }
+            // The same on the panel: the warnings in bright red.
+            let deadline = Instant::now() + KEY_STEP_TIMEOUT;
+            loop {
+                let frame = capture_window(
+                    &mut hmp,
+                    &iso_dir.join("install-screen.ppm"),
+                    &format!("{monitor_dir}/install-screen.ppm"),
+                )?;
+                let red = (0..frame.height as i32)
+                    .flat_map(|y| (0..frame.width as i32).map(move |x| (x, y)))
+                    .filter(|&(x, y)| frame.pixel(x, y) == Some(0xFF_5555))
+                    .count();
+                if red >= 500 {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "the warning is not on the panel ({red} red pixels)"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            keys(&mut hmp, "BORRAR\n")?;
+            observer.wait_line("INSTALL_CONSOLE_DONE", Instant::now() + INSTALL_TIMEOUT)?;
+            screen(&mut hmp, &["Instalado."])
+        },
+    )?;
+    if std::fs::read(other).map_err(|e| e.to_string())? != untouched {
+        return Err("it wrote on the disk that was not chosen".into());
+    }
+    if !verify_installed_image(target, false) {
+        return Err("the installed disk is not right".into());
+    }
+    let kept = old_start(target)?;
+    if kept.len() != 2 << 20 || kept[..] != before[..kept.len()] {
+        return Err("the old start of the disk was not kept".into());
+    }
+    Ok(())
 }
 
 fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case) -> Result<(), String> {

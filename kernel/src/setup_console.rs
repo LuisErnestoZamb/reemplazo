@@ -21,10 +21,10 @@ use crate::keyboard::Key;
 use crate::netstack::Stack;
 use crate::{account, drivers, keyboard, pci, vga};
 
-const NORMAL: u8 = 0x07;
-const BRIGHT: u8 = 0x0F;
-const GOOD: u8 = 0x0A;
-const BAD: u8 = 0x0C;
+pub(crate) const NORMAL: u8 = 0x07;
+pub(crate) const BRIGHT: u8 = 0x0F;
+pub(crate) const GOOD: u8 = 0x0A;
+pub(crate) const BAD: u8 = 0x0C;
 
 /// First row of the device list.
 const LIST_ROW: usize = 13;
@@ -32,25 +32,25 @@ const LIST_ROW: usize = 13;
 const FIELD_X: usize = 10;
 
 /// One screen row being written, left to right.
-struct Row {
-    x: usize,
+pub(crate) struct Row {
+    pub(crate) x: usize,
     y: usize,
     attr: u8,
 }
 
 impl Row {
-    fn at(x: usize, y: usize, attr: u8) -> Self {
+    pub(crate) fn at(x: usize, y: usize, attr: u8) -> Self {
         Row { x, y, attr }
     }
 
-    fn put(&mut self, glyph: u8) {
+    pub(crate) fn put(&mut self, glyph: u8) {
         // Off the right edge `put_cell` writes nothing.
         vga::put_cell(self.x, self.y, glyph, self.attr);
         self.x += 1;
     }
 
     /// Blank what is left of the row.
-    fn finish(mut self, cols: usize) {
+    pub(crate) fn finish(mut self, cols: usize) {
         self.attr = NORMAL;
         while self.x < cols {
             self.put(b' ');

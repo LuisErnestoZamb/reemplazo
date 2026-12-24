@@ -934,9 +934,10 @@ fn host_git_accepts_pack(
 /// it — a different process, and the kernel's own write already had
 /// to survive `gptwire::read` *inside the guest* first), checks the
 /// p1/p2 layout the installer promised, mounts p2 through `fat` and
-/// requires both payload files byte-exact. Returns `false` (with a
+/// requires both payload files byte-exact. `fixtures`: the source volume's
+/// README has to be there too. Returns `false` (with a
 /// reason) on any mismatch.
-pub(crate) fn verify_installed_image(path: &Path) -> bool {
+pub(crate) fn verify_installed_image(path: &Path, fixtures: bool) -> bool {
     fn fail(msg: impl core::fmt::Display) -> bool {
         eprintln!("smoke-install: host verify failed: {msg}");
         false
@@ -1001,7 +1002,7 @@ pub(crate) fn verify_installed_image(path: &Path) -> bool {
         Ok(fs) => fs,
         Err(e) => return fail(format_args!("p2 does not mount as FAT16: {e:?}")),
     };
-    {
+    if fixtures {
         let mut buf = [0u8; 64];
         let n = match fs.read_file("/README.TXT", &mut buf) {
             Ok(n) => n,
@@ -1055,6 +1056,30 @@ pub(crate) fn verify_installed_image(path: &Path) -> bool {
         built.len()
     );
     true
+}
+
+/// The start of the disk as it was before the install, kept on the new system.
+pub(crate) fn old_start(path: &Path) -> Result<Vec<u8>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let img = MemImage::from_vec(data);
+    let gpt = gptwire::read(&img).map_err(|e| format!("GPT: {e:?}"))?;
+    let p2 = gpt
+        .partitions()
+        .iter()
+        .find(|p| p.type_guid == gptwire::TYPE_BASIC_DATA)
+        .ok_or("no system partition")?;
+    let part = PartSlice(
+        &img,
+        p2.first_lba * 512,
+        (p2.last_lba - p2.first_lba + 1) * 512,
+    );
+    let fs = fat::Fat16::mount(&part).map_err(|e| format!("p2: {e:?}"))?;
+    let mut out = vec![0u8; P2_FIRST_LBA as usize * 512];
+    let n = fs
+        .read_file("/OLDSTART.BIN", &mut out)
+        .map_err(|e| format!("/OLDSTART.BIN: {e:?}"))?;
+    out.truncate(n);
+    Ok(out)
 }
 
 /// The files' partition of an installed image, for `filestore`.

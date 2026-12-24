@@ -7,6 +7,7 @@ use super::*;
 /// never truncated, so a lying directory entry can't overrun anything.
 /// (The network path has its own bound: [`DOWNLOAD_CAP`].)
 const PAYLOAD_CAP: usize = 4096;
+const OLD_START_BYTES: usize = disk::P2_FIRST_LBA as usize * 512;
 /// The offline payload: read from the source volume (FS1 proven these
 /// exact bytes), written to p2, read back byte-exact. Names carry no
 /// leading `/` — [`qualify`] adds it (and validates) at use.
@@ -130,17 +131,28 @@ pub(crate) fn guided_install(
         ));
     }
 
+    let before = old_start(target)?;
+    // Read again: the disk may have been changed for another since it was
+    // listed, and only a marked one may be erased.
+    if !before.first_chunk().is_some_and(ata::has_target_magic) {
+        return Err("the disk no longer has the wipe marker".into());
+    }
     let mut first = [0u8; PAYLOAD_CAP];
     let mut second = [0u8; PAYLOAD_CAP];
     let mut files = [PayloadFile {
         name: "",
         data: &[],
-    }; 3];
+    }; 4];
+    // The first one written, because by then the disk no longer has it.
+    files[0] = PayloadFile {
+        name: "OLDSTART.BIN",
+        data: &before,
+    };
     let count = match source {
         Some(source) => match offline_files(source, payloads, &mut first, &mut second) {
             Ok(list) => {
-                files = list;
-                list.len()
+                files[1..].copy_from_slice(&list);
+                files.len()
             }
             Err(OfflineError::NoKernel) => {
                 return Err(alloc::string::String::from(
@@ -157,16 +169,35 @@ pub(crate) fn guided_install(
                     "payload module missing (boot the installer ISO, not the installed system)",
                 ));
             };
-            files[0] = PayloadFile {
+            files[1] = PayloadFile {
                 name: "KERNEL.ELF",
                 data: kernel,
             };
-            1
+            2
         }
     };
 
-    install_payload(target, &files[..count], payloads);
+    let files = &files[..count];
+    check_room(target, files, payloads)?;
+    install_payload(target, files, payloads);
     Ok(())
+}
+
+/// The disk's start, up to where the new system's files go: the old boot
+/// sector, partition table and boot loader. It stays on the installed disk, so
+/// that partitions the installer did not reach can be found again.
+fn old_start(target: &ata::Disk) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+    let mut bytes = alloc::vec::Vec::new();
+    bytes
+        .try_reserve_exact(OLD_START_BYTES)
+        .map_err(|_| "not enough memory to keep the old partition table")?;
+    bytes.resize(OLD_START_BYTES, 0);
+    for (i, chunk) in bytes.chunks_mut(64 * 1024).enumerate() {
+        if !target.read_sectors((i * 128) as u32, chunk) {
+            return Err("cannot read the old partition table".into());
+        }
+    }
+    Ok(bytes)
 }
 
 /// A source-volume refusal as the shell prints it — the two cases a

@@ -51,9 +51,22 @@ mod tests {
     fn the_installer_decides_before_it_writes() {
         let disk = code("kernel/src/install/disk.rs");
         let check = block_after(&disk, "pub(super) fn check_size(", "disk.rs");
-        index_of(check, "fat::geometry_with(p2,", "check_size");
+        index_of(check, "p2_geometry(target)", "check_size");
+        let paper = block_after(&disk, "fn p2_geometry(", "disk.rs");
+        index_of(paper, "fat::geometry_with(p2,", "p2_geometry");
         let last = block_after(&disk, "fn p2_last_lba(", "disk.rs");
         index_of(last, ".min(P2_FIRST_LBA + P2_MAX_SECTORS)", "p2_last_lba");
+
+        let offline = code("kernel/src/install/offline.rs");
+        let guided = block_after(&offline, "pub(crate) fn guided_install(", "offline.rs");
+        let write = index_of(guided, "install_payload(", "guided_install");
+        for check in [
+            "check_size(target)?",
+            "ata::has_target_magic)",
+            "check_room(",
+        ] {
+            assert!(index_of(guided, check, "guided_install") < write, "{check}");
+        }
 
         let mock = code("kernel/src/install/mock.rs");
         let run = block_after(&mock, "pub(crate) fn netinstall_run(", "mock.rs");

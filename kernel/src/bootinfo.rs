@@ -212,6 +212,8 @@ pub(crate) enum ModuleKind {
     Production,
     /// Netinstall mode (F0): boot the installer path directly.
     Install,
+    /// The install screen of the user ISO (issue #41).
+    Setup,
     /// q35 chipset test lane: flag module whose cmdline selects the q35
     /// boot branch — `bootinfo` classifies by name and never reads the
     /// payload bytes.
@@ -238,6 +240,7 @@ impl ModuleKind {
             "wm" => Self::Wm,
             "production" => Self::Production,
             "install" => Self::Install,
+            "setup" => Self::Setup,
             "q35" => Self::Q35,
             _ => Self::Other,
         }

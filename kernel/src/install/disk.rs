@@ -12,7 +12,7 @@ const P1_LAST_LBA: u64 = 4095;
 /// p2 starts at 2 MiB; its last LBA is *not* a constant here — it
 /// comes from [`gptwire::usable_range`], the same function the writer
 /// uses, so writer and installer cannot disagree.
-const P2_FIRST_LBA: u64 = 4096;
+pub(super) const P2_FIRST_LBA: u64 = 4096;
 /// FAT16 ends at 65524 clusters of 32 KiB (just under 2 GiB); p2 stops at a
 /// round number below that and the rest of a larger disk stays unallocated.
 const P2_MAX_SECTORS: u64 = 4_000_000;
@@ -197,13 +197,36 @@ pub(super) fn check_size(target: &ata::Disk) -> Result<(), alloc::string::String
             "target too small ({total} sectors, need {MIN_TARGET_SECTORS})"
         ));
     }
-    // Format on paper first: a refusal after the GPT write would leave the
-    // disk with neither its old table nor a system.
-    let p2 = p2_last_lba(total)
+    p2_geometry(target).map(drop)
+}
+
+/// The layout p2 will have, worked out on paper: a refusal after the GPT write
+/// would leave the disk with neither its old table nor a system.
+fn p2_geometry(target: &ata::Disk) -> Result<fat::Geometry, alloc::string::String> {
+    let p2 = p2_last_lba(u64::from(target.sectors()))
         .and_then(|last| u32::try_from(last + 1 - P2_FIRST_LBA).ok())
         .ok_or_else(|| alloc::string::String::from("target cannot hold the p1+p2 layout"))?;
     fat::geometry_with(p2, MIN_SECTORS_PER_CLUSTER)
-        .map_err(|e| alloc::format!("p2 cannot be FAT16: {e:?}"))?;
+        .map_err(|e| alloc::format!("p2 cannot be FAT16: {e:?}"))
+}
+
+/// Refuse, before any write, a disk where `files` and the desktop do not fit.
+pub(super) fn check_room(
+    target: &ata::Disk,
+    files: &[PayloadFile<'_>],
+    payloads: &Payloads,
+) -> Result<(), alloc::string::String> {
+    let geometry = p2_geometry(target)?;
+    let cluster = geometry.sectors_per_cluster as usize * 512;
+    let needed: usize = files
+        .iter()
+        .map(|file| file.data.len())
+        .chain(payloads.desktop_image().map(<[u8]>::len))
+        .map(|len| len.div_ceil(cluster))
+        .sum();
+    if needed > geometry.clusters as usize {
+        return Err("the system does not fit on this disk".into());
+    }
     Ok(())
 }
 
