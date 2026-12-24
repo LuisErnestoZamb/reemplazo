@@ -1,6 +1,6 @@
 ---
 name: model-fleet
-description: Which Claude model does which task in this project (Opus codes; Sonnet reviews, researches and documents; Haiku triages logs and runs the safety scan). Use when asked which model should do a task or when dispatching agents.
+description: Which Claude model does which task in this project (Opus codes; Sonnet reviews the costly slices, researches and documents). Use when asked which model should do a task or when dispatching agents.
 ---
 
 # Model fleet

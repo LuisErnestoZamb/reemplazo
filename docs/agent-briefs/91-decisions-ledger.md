@@ -665,3 +665,28 @@ x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
 - A saved session opens the tabs without a network, and also after it expired:
   the service grants one hour, and asking at every boot is what saving avoids.
   (The agent's reading of the decision, not yet confirmed by the operator.)
+
+## D-64 — few tokens: a model review only where a mistake is costly (operator, 2026-12-24)
+
+- The operator asked to spend fewer tokens and to drop validations by Sonnet or
+  Haiku that are not needed. Tests, `cargo xtask check` and the lanes verify a slice.
+- **One Sonnet review, once,** only for: `unsafe`, memory ownership, context
+  switching; the syscall ABI; disk writes, installer, boot chain; credentials,
+  crypto, parsing network data.
+- **Dropped:** every other model review, second rounds, parallel reviews, and
+  Haiku altogether. `tools/secret-scan.sh` replaces its scan before each commit.
+- **Accepted cost:** in issue #42 Sonnet also found defects in the tab shell that its
+  tests had passed. Such defects now have to be caught by better tests or in use.
+
+**Amends** D-13, D-43 and D-59. Still binding: a model never reviews its own work.
+
+## D-65 — one tab system; a tab is an ordinary program (issue #42; operator, 2026-12-24)
+
+- `user/desktop` is the only tab system, with its look and one process per program.
+  Drivers is a program of its own; `user/testapp` exists only for the lanes.
+- A tab only replaces a window: a program starts when the user opens it and ends,
+  giving its memory back, when its tab closes. At boot none is open, loaded or
+  preloaded. The ISO is the exception: the kernel cannot read a DVD, so GRUB leaves
+  the programs' files in memory there.
+- Chat, Editor, Terminal and `tabshell` go away; the tab system stays.
+- Nothing may freeze the system, in any component (issue #65).

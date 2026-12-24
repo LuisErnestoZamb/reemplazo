@@ -10,7 +10,7 @@ execution packets derived from it. When the two disagree, the roadmap wins.
 ## Brief lifecycle policy (2026-12-04 — the docs are trimmed, keep them trimmed)
 
 - A brief is a **transient working packet**, not an archive. When the slice it
-  describes **lands and is cross-reviewed**, the brief is **deleted in the
+  describes **lands and is verified**, the brief is **deleted in the
   next commit** — `git log` is the archive, so nothing is lost.
 - One-off evaluations, audits and research reports **do not enter the tree**;
   their conclusions go into the ledger decision or the commit message, the
