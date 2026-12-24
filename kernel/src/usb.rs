@@ -331,6 +331,9 @@ const NAK_TICKS: u64 = 4;
 const NAK_FRAMES: u16 = 40;
 /// Frame-counter wait bound: one frame is 1 ms; 5 ticks = 50 ms.
 const FRAME_TICKS: u64 = 5;
+
+/// Failed transfers in a row before a device is given up.
+const MAX_FAILURES: u8 = 3;
 // The liveness bound is `mmpolicy::STALLED_FRAME_LIMIT` distinct controller
 // frames (each ≈1 ms), applied by `mmpolicy::stalled_frame_step` — one step
 // per observed frame value, so a burst of polls inside one frame adds one
@@ -664,6 +667,8 @@ struct UsbKbd {
     /// The geyser 3/4 raw-sensor decoder (packet 47). Only the trackpad role
     /// reads it; every other pipe carries an unused, zeroed state.
     geyser: usbwire::geyser::Geyser,
+    /// Failed pump steps since the last one that worked.
+    failures: u8,
     /// Runtime failure latch: one message, then USB input stops.
     dead: bool,
 }
@@ -747,6 +752,7 @@ fn new_pipe(
         pending_pos: 0,
         pending_len: 0,
         geyser: usbwire::geyser::Geyser::new(),
+        failures: 0,
         dead: false,
     }
 }
@@ -2108,12 +2114,19 @@ impl UsbKbd {
         Ok(())
     }
 
+    /// Count a failed [`Self::pump`]. The next one starts a new transfer, so a
+    /// glitch costs one report; only a device that keeps failing is given up.
+    fn note_failure(&mut self) {
+        self.failures += 1;
+        self.dead = self.failures >= MAX_FAILURES;
+    }
+
     /// One pump step: while keyboard bytes are pending, drain those first;
     /// otherwise poll one interrupt-IN transfer and dispatch by role —
     /// keyboard reports translate into set-1 scancodes, pointer reports
     /// decode into the shared mouse queue (F1.5b; the geyser trackpad's
     /// raw-sensor decode lands with the parser wiring, packet 47 increment 3).
-    /// Errors propagate (the caller latches `dead` for this pipe only).
+    /// Errors propagate (the caller counts them for this pipe only).
     fn pump(&mut self) -> Result<(), &'static str> {
         if self.role == Role::Keyboard && self.pending_pos < self.pending_len {
             return Ok(());
@@ -2123,8 +2136,18 @@ impl UsbKbd {
             self.pending_len = 0;
         }
         let Some(report) = self.poll_interrupt()? else {
+            if self.int_nak_seen {
+                self.failures = 0;
+            }
             return Ok(()); // NAK: idle device
         };
+        self.handle(report)?;
+        self.failures = 0;
+        Ok(())
+    }
+
+    /// Dispatch one report by role; see [`Self::pump`].
+    fn handle(&mut self, report: Report) -> Result<(), &'static str> {
         match report {
             Report::Keyboard(raw) => self.enqueue(&raw),
             Report::Pointer(raw) => {
@@ -2409,8 +2432,8 @@ pub fn init(scan: &Scan) {
 
 /// Poll one step of the USB HID pointer (F1.5b). Called from the ring-3
 /// event pump *before* consuming the shared mouse queue, so a USB report
-/// is queued before the pump drains it. Runtime failures latch this pipe
-/// dead with one line and leave the keyboard untouched.
+/// is queued before the pump drains it. A pipe that keeps failing is latched
+/// dead with one line and leaves the keyboard untouched.
 pub fn poll_pointer() {
     if !POINTER_AVAILABLE.load(Ordering::Relaxed) {
         return;
@@ -2426,9 +2449,11 @@ pub fn poll_pointer() {
         return;
     }
     if let Err(why) = pointer.pump() {
-        serial_println!("usb: pointer disabled ({why})");
-        crate::logdisk::log(0xF6, format!("usb: ptr dead: {why}").as_bytes());
-        pointer.dead = true;
+        pointer.note_failure();
+        if pointer.dead {
+            serial_println!("usb: pointer disabled ({why})");
+            crate::logdisk::log(0xF6, format!("usb: ptr dead: {why}").as_bytes());
+        }
     }
 }
 
@@ -2442,7 +2467,7 @@ pub fn pointer_available() -> bool {
 /// when the queue is empty). Called from `keyboard::poll_decoded`
 /// *alongside* the i8042 path (module header: QEMU's dispatch is
 /// unicast, so a keystroke arrives via exactly one of the two wires).
-/// Runtime failures print one line and latch the keyboard off —
+/// Repeated failures print one line and latch the keyboard off —
 /// the boot already proved the path; a hot glitch must not `halt()`
 /// the shell.
 pub fn poll() {
@@ -2461,9 +2486,11 @@ pub fn poll() {
         return;
     }
     if let Err(why) = kbd.pump() {
-        serial_println!("usb: keyboard disabled ({why})");
-        crate::logdisk::log(0xF4, format!("usb: kbd dead: {why}").as_bytes());
-        kbd.dead = true;
+        kbd.note_failure();
+        if kbd.dead {
+            serial_println!("usb: keyboard disabled ({why})");
+            crate::logdisk::log(0xF4, format!("usb: kbd dead: {why}").as_bytes());
+        }
     }
 }
 

@@ -102,6 +102,8 @@ const PDE_PWT: u64 = 1 << 3;
 const PDE_PCD: u64 = 1 << 4;
 /// The UC combination under the default PAT (PAT=0,PCD=1,PWT=1 -> index 3 = UC).
 const PDE_UC: u64 = PDE_PCD | PDE_PWT;
+/// Write-combining, as a PAT entry.
+const PAT_WC: u64 = 0x01;
 /// Mask of the physical address field in a 2 MiB PDE (bits 51:21).
 const PDE_ADDR_MASK_2M: u64 = 0x000f_ffff_ffe0_0000;
 
@@ -1524,25 +1526,30 @@ fn flush_tlb() {
 }
 
 /// Remap the physical range [base, base+size) as UC in the kernel's identity
-/// map by setting PCD|PWT on the covering 2 MiB PDEs. Returns the number of
-/// PDEs updated. No-op (and logged) for ranges outside the identity-mapped
+/// map by setting PCD|PWT on the covering 2 MiB PDEs. No-op (and logged) for ranges outside the identity-mapped
 /// 4 GiB or when a PDE is not a present 2 MiB leaf.
 ///
 /// This is the fix for the GMA950 black-screen symptom: the aperture must not
 /// be WB-cached, or the display engine reads stale DRAM.
 pub fn remap_range_uc(base: PhysAddr, size_bytes: u64) -> usize {
+    remap_range(base, size_bytes, PDE_UC, "UC")
+}
+
+/// Give the 2 MiB pages covering the range the memory type `kind`, a
+/// combination of PWT and PCD. Returns the number of PDEs updated.
+fn remap_range(base: PhysAddr, size_bytes: u64, kind: u64, name: &str) -> usize {
     let start = base.get();
     if size_bytes == 0 {
-        serial_println!("display: remap_uc: empty range — skipped");
+        serial_println!("display: remap: empty range — skipped");
         return 0;
     }
     let Some(end) = start.checked_add(size_bytes.saturating_sub(1)) else {
-        serial_println!("display: remap_uc: range overflow — skipped");
+        serial_println!("display: remap: range overflow — skipped");
         return 0;
     };
     if end >= (1u64 << 32) {
         serial_println!(
-            "display: remap_uc: range {:#x}..{:#x} outside 4 GiB identity map — skipped",
+            "display: remap: range {:#x}..{:#x} outside 4 GiB identity map — skipped",
             start,
             start.saturating_add(size_bytes)
         );
@@ -1558,7 +1565,7 @@ pub fn remap_range_uc(base: PhysAddr, size_bytes: u64) -> usize {
         // SAFETY: single core, paging active, identity-map PDs are the
         // entry.S statics; we take one PD at a time and touch one entry.
         let Some(pd) = (unsafe { pd_for_addr(page) }) else {
-            serial_println!("display: remap_uc: no PD for {:#x} — skipped", page);
+            serial_println!("display: remap: no PD for {:#x} — skipped", page);
             break;
         };
         let entry = pd[idx];
@@ -1568,26 +1575,27 @@ pub fn remap_range_uc(base: PhysAddr, size_bytes: u64) -> usize {
         let old_flags = entry & !PDE_ADDR_MASK_2M;
         if !present || !ps {
             serial_println!(
-                "display: remap_uc: PD{}[{}] not a present 2M leaf (entry={:#018x}) — skipped",
+                "display: remap: PD{}[{}] not a present 2M leaf (entry={:#018x}) — skipped",
                 gib,
                 idx,
                 entry
             );
         } else if addr != page {
             serial_println!(
-                "display: remap_uc: PD{}[{}] maps {:#x} not identity {:#x} — skipped",
+                "display: remap: PD{}[{}] maps {:#x} not identity {:#x} — skipped",
                 gib,
                 idx,
                 addr,
                 page
             );
         } else {
-            let new_entry = (entry | PDE_UC) & !(1u64 << 12); // ensure PAT bit (bit 12 for 2M) is 0
+            // The PAT bit (bit 12 for 2M) stays 0: entries 0 to 3 are used.
+            let new_entry = (entry & !(PDE_UC | (1 << 12))) | kind;
             if new_entry != entry {
                 pd[idx] = new_entry;
                 changed += 1;
                 serial_println!(
-                    "display: remap_uc: PD{}[{}] {:#x} flags {:#06x}->{:#06x} (UC)",
+                    "display: remap: PD{}[{}] {:#x} flags {:#06x}->{:#06x} ({name})",
                     gib,
                     idx,
                     page,
@@ -1596,7 +1604,7 @@ pub fn remap_range_uc(base: PhysAddr, size_bytes: u64) -> usize {
                 );
             } else {
                 serial_println!(
-                    "display: remap_uc: PD{}[{}] {:#x} already UC (flags {:#06x})",
+                    "display: remap: PD{}[{}] {:#x} already {name} (flags {:#06x})",
                     gib,
                     idx,
                     page,
@@ -1614,11 +1622,91 @@ pub fn remap_range_uc(base: PhysAddr, size_bytes: u64) -> usize {
     }
     if changed > 0 {
         flush_tlb();
-        serial_println!("display: remap_uc: {} PDE(s) updated, TLB flushed", changed);
+        serial_println!("display: remap: {} PDE(s) updated, TLB flushed", changed);
     } else {
-        serial_println!("display: remap_uc: no PDE changes needed");
+        serial_println!("display: remap: no PDE changes needed");
     }
     changed
+}
+
+/// Let the CPU gather writes to video memory (write-combining) instead of
+/// sending every pixel on its own. Call it once the final framebuffer is
+/// bound; without it the pages stay uncached, which is correct but slow.
+///
+/// The gathered writes leave the CPU at the latest with the next interrupt or
+/// port access, so the panel is never more than a timer tick behind.
+pub fn combine_framebuffer_writes(scan: &crate::pci::Scan) {
+    let Some((base, bytes)) = crate::fb::physical_range() else {
+        return;
+    };
+    let first = base & !PAGE_2M_MASK;
+    let last = (base + bytes - 1) | PAGE_2M_MASK;
+    if other_device_in(scan, base, first, last) {
+        serial_println!("display: another device shares the framebuffer's pages - left uncached");
+        return;
+    }
+    if !crate::cpu::has_pat() {
+        return;
+    }
+    let Some(pat) = rd(IA32_PAT) else {
+        return;
+    };
+    let before = time_writes();
+    // Entry 1 (PWT alone) is write-through by default and no mapping uses it.
+    let pat = (pat & !0xFF00) | (PAT_WC << 8);
+    // SAFETY: ring 0, single core; the CPU has the PAT, and the value only
+    // changes entry 1, to a type that is valid there.
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") IA32_PAT,
+            in("eax") pat as u32,
+            in("edx") (pat >> 32) as u32,
+            options(nostack, preserves_flags)
+        );
+    }
+    remap_range(PhysAddr::new(base), bytes, PDE_PWT, "WC");
+    let text = alloc::format!("video writes: {before} -> {} cycles/row", time_writes());
+    serial_println!("display: {text}");
+    crate::logdisk::log(0xE8, text.as_bytes());
+}
+
+/// Cycles to write one row of pixels to video memory. It rewrites what the
+/// first row already shows.
+fn time_writes() -> u64 {
+    const TIMES: u64 = 64;
+    let mut row = [0u32; 1280];
+    let Some(mut screen) = crate::fb::framebuffer() else {
+        return 0;
+    };
+    let len = screen.read_row(0, 0, &mut row);
+    // SAFETY: `rdtsc` only reads the time-stamp counter.
+    let start = unsafe { core::arch::x86_64::_rdtsc() };
+    for _ in 0..TIMES {
+        screen.write_row(0, 0, &row[..len]);
+    }
+    // SAFETY: as above.
+    (unsafe { core::arch::x86_64::_rdtsc() } - start) / TIMES
+}
+
+/// Does a device other than the display have registers in `first..=last`?
+/// Combining writes to registers would break them.
+fn other_device_in(scan: &crate::pci::Scan, base: u64, first: u64, last: u64) -> bool {
+    let bars = || {
+        scan.devices.iter().flatten().flat_map(|device| {
+            // A bridge (header type 1) has two BARs, a device six.
+            let header = crate::pci::read32(device.location, 0x0C) >> 16 & 0x7F;
+            let count = if header == 0 { 6 } else { 2 };
+            (0..count)
+                .map(|i| crate::pci::read32(device.location, 0x10 + 4 * i))
+                .filter(|bar| bar & 1 == 0)
+                .map(|bar| u64::from(bar & !0xF))
+                .filter(|&bar| bar != 0)
+        })
+    };
+    // The framebuffer lies in the closest BAR at or below it.
+    let own = bars().filter(|&bar| bar <= base).max();
+    bars().any(|bar| (first..=last).contains(&bar) && Some(bar) != own)
 }
 
 /// Full diagnostic dump for the next hardware cycle. Safe to call multiple

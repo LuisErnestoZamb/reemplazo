@@ -22,6 +22,7 @@ use crate::clock;
 use crate::e1000::E1000;
 use crate::sky2::Sky2;
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, Ordering};
 use net::http;
 use net::{SLIRP_GATEWAY, SLIRP_GUEST_IP};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
@@ -183,6 +184,14 @@ impl Nic {
         match self {
             Nic::E1000 { .. } => LinkState::Unknown,
             Nic::Sky2 { dev, .. } => dev.link(),
+        }
+    }
+
+    /// Can frames leave the machine? Costs no hardware access.
+    pub fn has_link(&self) -> bool {
+        match self {
+            Nic::E1000 { .. } => true,
+            Nic::Sky2 { dev, .. } => dev.has_link(),
         }
     }
 
@@ -348,66 +357,98 @@ pub struct LeaseInfo {
     pub dns_count: usize,
 }
 
+/// Fruitless polls before [`wait_for_network`] sleeps: a reply from the local
+/// network arrives well within them.
+const BUSY_POLLS: u32 = 1024;
+/// A system call is sleeping in the middle of using the stack.
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+/// One step of a loop that polls the stack until something arrives. `idle`
+/// counts the polls since there was progress.
+///
+/// In a system call interrupts are off, so without the sleep the clock would
+/// stand still: no deadline would pass, smoltcp would never retransmit, and
+/// the CPU would spin at full speed.
+pub(crate) fn wait_for_network(idle: &mut u32) {
+    *idle += 1;
+    if *idle < BUSY_POLLS || crate::power::interrupts_enabled() {
+        core::hint::spin_loop();
+        return;
+    }
+    WAITING.store(true, Ordering::Relaxed);
+    // SAFETY: interrupts are only off here inside a system call, long after
+    // the timer was armed. No scheduler borrow is live in a network wait, and
+    // the timer's own use of the stack is held off by `WAITING`.
+    unsafe { crate::power::idle_syscall() };
+    WAITING.store(false, Ordering::Relaxed);
+}
+
+/// Is a sleeping system call holding the stack? The timer must not touch it.
+pub(crate) fn in_use() -> bool {
+    WAITING.load(Ordering::Relaxed)
+}
+
+/// One TCP receive buffer. It caps a download at one buffer per round trip,
+/// and stays below what the NIC rings hold between two polls.
+const RX_BUFFER: usize = 16 * 1024;
+
 /// Everything the stack lives in, `const`-constructible for a
-/// `static mut` (the same idiom as the TLS record buffers; measured
-/// sizes in docs/smoltcp-eval.md §1.6 — ~11 KiB, plus the seven extra
-/// TCP pairs the sequential smoke connections need ≈ +56 KiB).
+/// `static mut` (the same idiom as the TLS record buffers).
 pub struct Storage {
     pub slots: [SocketStorage<'static>; 15],
     /// First connection (the plain-HTTP proof).
-    pub tcp_rx: [u8; 4096],
+    pub tcp_rx: [u8; RX_BUFFER],
     pub tcp_tx: [u8; 4096],
     /// Second connection (TLS): a socket in TIME-WAIT cannot be
     /// reused for ten seconds — the smoke has no budget for that.
-    pub tcp2_rx: [u8; 4096],
+    pub tcp2_rx: [u8; RX_BUFFER],
     pub tcp2_tx: [u8; 4096],
     /// Third connection (`git ls-remote` over TLS): same TIME-WAIT
     /// reason — each sequential connection needs its own socket.
-    pub tcp3_rx: [u8; 4096],
+    pub tcp3_rx: [u8; RX_BUFFER],
     pub tcp3_tx: [u8; 4096],
     /// Fourth connection (SSH banner + KEXINIT, milestone S1): same
     /// TIME-WAIT reason — each sequential connection needs its own.
-    pub tcp4_rx: [u8; 4096],
+    pub tcp4_rx: [u8; RX_BUFFER],
     pub tcp4_tx: [u8; 4096],
     /// Fifth connection (AI chat POST against the mock, milestone A3):
     /// same TIME-WAIT reason — each sequential connection needs its own.
-    pub tcp5_rx: [u8; 4096],
+    pub tcp5_rx: [u8; RX_BUFFER],
     pub tcp5_tx: [u8; 4096],
     /// Sixth connection (plain HTTP, local port 49164): intermediate
     /// redirects abort (RST, no TIME-WAIT) so this socket recycles.
-    pub tcp6_rx: [u8; 4096],
+    pub tcp6_rx: [u8; RX_BUFFER],
     pub tcp6_tx: [u8; 4096],
     /// Seventh connection (TLS, local port 49165), recycled the same way
     /// between sequential exchanges.
-    pub tcp7_rx: [u8; 4096],
+    pub tcp7_rx: [u8; RX_BUFFER],
     pub tcp7_tx: [u8; 4096],
     /// Eighth connection (git fetch, milestone G3): the smart-HTTP
     /// POST carrying the want/deepen/done request and the pack reply
     /// (local port 49166). The pack is far larger than this buffer —
-    /// smoltcp refills it as [`tls::tls_post`] drains, so 4 KiB is
-    /// throughput, not a size limit.
-    pub tcp8_rx: [u8; 4096],
+    /// smoltcp refills it as [`tls::tls_post`] drains, so its size is
+    /// throughput, not a limit.
+    pub tcp8_rx: [u8; RX_BUFFER],
     pub tcp8_tx: [u8; 4096],
     /// Ninth connection (S5 sshd harness probe client, local port
     /// 49167): the client VM dials the peer VM's sshd.
-    pub tcp9_rx: [u8; 4096],
+    pub tcp9_rx: [u8; RX_BUFFER],
     pub tcp9_tx: [u8; 4096],
     /// The sshd listener (S5): created closed, `listen(2222)` is called
     /// only when a disk carries a server key — a diskless boot never
     /// touches a port, so the 27-marker `smoke` chain is neutral.
-    pub tcp10_rx: [u8; 4096],
+    pub tcp10_rx: [u8; RX_BUFFER],
     pub tcp10_tx: [u8; 4096],
     /// The netlog listener (serial over TCP, port 2224): created
     /// closed; `netlog_listen` is called **only** by the hardware
     /// bring-up mode (`kernel/src/hwtest.rs`), so a normal boot never
     /// opens the port and never answers a SYN on it.
-    pub tcp11_rx: [u8; 4096],
+    pub tcp11_rx: [u8; RX_BUFFER],
     pub tcp11_tx: [u8; 4096],
     /// The one-shot screenshot listener (packet 46, :2226): created
     /// closed, armed **only** by an authenticated ssh `copy` exec, and
-    /// disarmed after one transfer. +8 KiB of static buffers (D-37 cost
-    /// named in the packet); normal boots never listen on it.
-    pub tcp12_rx: [u8; 4096],
+    /// disarmed after one transfer. Normal boots never listen on it.
+    pub tcp12_rx: [u8; RX_BUFFER],
     pub tcp12_tx: [u8; 4096],
     pub icmp_rx_pkts: [icmp::PacketMetadata; 1],
     pub icmp_rx: [u8; 256],
@@ -453,29 +494,29 @@ impl Storage {
     pub const fn new() -> Self {
         Storage {
             slots: [SocketStorage::EMPTY; 15],
-            tcp_rx: [0; 4096],
+            tcp_rx: [0; RX_BUFFER],
             tcp_tx: [0; 4096],
-            tcp2_rx: [0; 4096],
+            tcp2_rx: [0; RX_BUFFER],
             tcp2_tx: [0; 4096],
-            tcp3_rx: [0; 4096],
+            tcp3_rx: [0; RX_BUFFER],
             tcp3_tx: [0; 4096],
-            tcp4_rx: [0; 4096],
+            tcp4_rx: [0; RX_BUFFER],
             tcp4_tx: [0; 4096],
-            tcp5_rx: [0; 4096],
+            tcp5_rx: [0; RX_BUFFER],
             tcp5_tx: [0; 4096],
-            tcp6_rx: [0; 4096],
+            tcp6_rx: [0; RX_BUFFER],
             tcp6_tx: [0; 4096],
-            tcp7_rx: [0; 4096],
+            tcp7_rx: [0; RX_BUFFER],
             tcp7_tx: [0; 4096],
-            tcp8_rx: [0; 4096],
+            tcp8_rx: [0; RX_BUFFER],
             tcp8_tx: [0; 4096],
-            tcp9_rx: [0; 4096],
+            tcp9_rx: [0; RX_BUFFER],
             tcp9_tx: [0; 4096],
-            tcp10_rx: [0; 4096],
+            tcp10_rx: [0; RX_BUFFER],
             tcp10_tx: [0; 4096],
-            tcp11_rx: [0; 4096],
+            tcp11_rx: [0; RX_BUFFER],
             tcp11_tx: [0; 4096],
-            tcp12_rx: [0; 4096],
+            tcp12_rx: [0; RX_BUFFER],
             tcp12_tx: [0; 4096],
             icmp_rx_pkts: [icmp::PacketMetadata::EMPTY; 1],
             icmp_rx: [0; 256],
@@ -877,7 +918,7 @@ impl Stack {
         self.lazy_dhcp_active = true;
         self.lazy_dhcp_state = mmpolicy::DHCP_PENDING;
         self.lazy_dhcp_address = Ipv4Address::UNSPECIFIED;
-        self.lazy_dhcp_deadline = clock::now_ms().saturating_add(OP_DEADLINE_MS);
+        self.lazy_dhcp_deadline = 0; // set by the first step with a link
     }
 
     /// One non-blocking DHCP step (one socket `poll`, no loop). On
@@ -904,6 +945,16 @@ impl Stack {
             self.lazy_dhcp_active = false;
             return;
         };
+        // Without a cable nobody hears the request, so the attempt starts, with
+        // a new request, when there is one.
+        if !self.dev.has_link() {
+            self.lazy_dhcp_deadline = 0;
+            return;
+        }
+        if self.lazy_dhcp_deadline == 0 {
+            self.lazy_dhcp_deadline = clock::now_ms().saturating_add(OP_DEADLINE_MS);
+            self.sockets.get_mut::<dhcpv4::Socket>(handle).reset();
+        }
         // Extract owned copies first: the event borrows the socket, and
         // applying the lease borrows it again (the `wait_lease` idiom).
         let configured = match self.sockets.get_mut::<dhcpv4::Socket>(handle).poll() {
@@ -1201,6 +1252,7 @@ impl Stack {
                 .start_query(self.iface.context(), name, DnsQueryType::A)
                 .ok()?
         };
+        let mut idle = 0;
         loop {
             self.poll();
             let dns_sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
@@ -1220,6 +1272,7 @@ impl Stack {
                         dns_sock.cancel_query(query);
                         return None;
                     }
+                    wait_for_network(&mut idle);
                 }
                 // smoltcp already freed the query; cancelling it would panic.
                 Err(GetQueryResultError::Failed) => return None,

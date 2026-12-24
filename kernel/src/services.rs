@@ -182,6 +182,10 @@ pub fn tick() {
 /// one consumer at a time. Each path has its **own** `service_due` gate, so
 /// neither starves the other.
 pub fn tick_timer() {
+    // Checked first, so that the tick is not spent.
+    if crate::netstack::in_use() {
+        return;
+    }
     if !due(&LAST_TIMER_TICK) {
         return;
     }

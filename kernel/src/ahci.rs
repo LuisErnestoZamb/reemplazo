@@ -353,6 +353,11 @@ impl AhciDisk {
         off == buf.len()
     }
 
+    /// `true` once the drive's write cache is on the platters.
+    pub(crate) fn flush(&self) -> bool {
+        H2dFis::flush_cache_ext().is_some_and(|fis| self.program(fis, 0, 0, false))
+    }
+
     /// Validate a request and split it into per-command chunks: whole
     /// sectors only, inside this disk's IDENTIFY-reported capacity, at
     /// most [`geometry::MAX_TRANSFER_SECTORS`] — the same contract the
@@ -474,9 +479,11 @@ impl AhciDisk {
         // sees PxCI (the same ordering `e1000::transmit` uses for TDT).
         fence(Ordering::SeqCst);
 
-        // A stopped port ignores PxCI, which then reads as "completed": a disk
-        // whose port another handle re-attached and dropped would lose writes.
-        if port_read(self.mmio, self.port, reg::PORT_CMD).is_none_or(|cmd| cmd & reg::CMD_ST == 0) {
+        // A stopped port ignores PxCI, which then reads as "completed", and a
+        // port another handle re-attached would run that handle's command.
+        if port_read(self.mmio, self.port, reg::PORT_CMD).is_none_or(|cmd| cmd & reg::CMD_ST == 0)
+            || port_read(self.mmio, self.port, reg::PORT_CLB) != Some(self.dma.clb as u32)
+        {
             return false;
         }
         // Clear stale port status, then issue slot 0.
@@ -501,6 +508,7 @@ impl AhciDisk {
                     status::taskfile_error_name(tf.error)
                 );
                 let _ = port_write(self.mmio, self.port, reg::PORT_IS, 0xFFFF_FFFF);
+                self.abandon();
                 return false;
             }
             let Some(ci) = port_read(self.mmio, self.port, reg::PORT_CI) else {
@@ -517,7 +525,17 @@ impl AhciDisk {
             core::hint::spin_loop();
         }
         let _ = port_write(self.mmio, self.port, reg::PORT_IS, 0xFFFF_FFFF);
+        self.abandon();
         false // PxCI never cleared: wedged port, fail closed
+    }
+
+    /// Give up on this disk after a command that did not complete. The HBA may
+    /// still own the frames, so the next command would rewrite them under it
+    /// and take the old completion for its own. Stopping the port withdraws
+    /// the command, and a stopped port refuses every later one.
+    fn abandon(&self) {
+        let _ = self.stop_engines();
+        serial_println!("ahci: port {} disabled after a failed command", self.port);
     }
 
     /// Stop the port's engines (AHCI 1.3.1 §10.6.1): clear ST, wait CR;

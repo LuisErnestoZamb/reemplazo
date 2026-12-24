@@ -43,6 +43,8 @@ static mut PCI: crate::ata_pci::PciIde = crate::ata_pci::PciIde::ZERO;
 static mut USE_PCI: bool = false;
 static mut ENABLED: bool = false;
 static mut SEQ: u32 = 0;
+/// Records were written since the last [`flush`].
+static mut UNFLUSHED: bool = false;
 /// Random per-boot tag; lets the host reader stop at the last record
 /// of the current boot instead of showing stale sectors from an older
 /// one (their sequence numbers restart at 0 too).
@@ -144,15 +146,20 @@ pub fn early(code: u8) {
     unsafe { push_early(code, b"early phase") };
 }
 
-/// Bind the boot's already-probed disk (installer source). The borrow
-/// lives in `kernel_main` for the whole boot.
+/// Bind a probed disk. When this returns `true` the log keeps a pointer to
+/// `disk`, which must then stay where it is for the whole boot.
 pub fn init(disk: &ata::Disk) -> bool {
     // SAFETY: single-core boot; no IRQ handler touches these statics.
     unsafe {
         DISK = disk;
         USE_PCI = false;
     }
-    init_sectors(disk.sectors(), disk.transport())
+    let bound = init_sectors(disk.sectors(), disk.transport());
+    if !bound {
+        // SAFETY: as above. The caller is free to drop a refused disk.
+        unsafe { DISK = core::ptr::null() };
+    }
+    bound
 }
 
 /// Bind a PCI-native IDE channel (ICH7 SATA-in-IDE mode). Owned by value;
@@ -272,6 +279,22 @@ fn region_is_unpartitioned(sectors: u32, base: u32) -> bool {
     })
 }
 
+/// Push the last records out of the drive's cache. The reset at 0xCF9 cuts
+/// the power, which would lose them.
+pub fn flush() {
+    // SAFETY: single-core; see `read_at`.
+    unsafe {
+        if !core::mem::take(&mut *core::ptr::addr_of_mut!(UNFLUSHED)) {
+            return;
+        }
+        if USE_PCI {
+            core::ptr::addr_of!(PCI).read().flush();
+        } else if !DISK.is_null() {
+            (&*DISK).flush();
+        }
+    }
+}
+
 pub fn enabled() -> bool {
     unsafe { ENABLED }
 }
@@ -326,7 +349,11 @@ pub fn log(code: u8, label: &[u8]) {
     let n = label.len().min(LABEL_LEN);
     buf[24..24 + n].copy_from_slice(&label[..n]);
     if write_at(base + 1 + seq, &buf) {
-        unsafe { SEQ += 1 };
+        // SAFETY: single-core boot, no other user of these statics.
+        unsafe {
+            SEQ += 1;
+            UNFLUSHED = true;
+        }
     }
 }
 

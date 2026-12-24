@@ -168,6 +168,7 @@ fn send_byte(byte: u8) -> bool {
 /// Read one SMC key into `out` (1..=32 bytes). False on any timeout; the
 /// caller latches the SMC off instead of retrying forever.
 fn read_key(key: [u8; 4], out: &mut [u8]) -> bool {
+    let _busy = SmcBusy::new();
     if out.is_empty() || out.len() > 32 {
         return false;
     }
@@ -214,6 +215,7 @@ fn read_key(key: [u8; 4], out: &mut [u8]) -> bool {
 /// The key is 4 bytes, the value is 1..=32 bytes. Fail-safe: errors are reported
 /// but never panic; callers must check the result and revert.
 fn write_key(key: [u8; 4], value: &[u8]) -> bool {
+    let _busy = SmcBusy::new();
     if value.is_empty() || value.len() > 32 {
         return false;
     }
@@ -487,6 +489,45 @@ static SMC_WRITABLE: AtomicBool = AtomicBool::new(false);
 /// This boot put fan 0 in manual mode and has not handed it back.
 static FAN_MANUAL: AtomicBool = AtomicBool::new(false);
 
+/// The hottest the CPU may get with the fan in manual mode.
+const MANUAL_MAX_C: u8 = 80;
+/// How often [`on_tick`] looks: every two seconds.
+const WATCH_TICKS: u64 = 2 * crate::pit::HZ;
+
+/// An SMC transaction, or a sequence of them, is under way, so the timer must not start another.
+static SMC_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct SmcBusy(bool);
+
+impl SmcBusy {
+    fn new() -> Self {
+        SmcBusy(SMC_BUSY.swap(true, Ordering::Relaxed))
+    }
+}
+
+impl Drop for SmcBusy {
+    fn drop(&mut self) {
+        SMC_BUSY.store(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Timer step. In manual mode the SMC no longer follows the temperature, so
+/// somebody has to: when the CPU runs hot, or its temperature cannot be read,
+/// the fan goes back to the SMC.
+pub(crate) fn on_tick(tick: u64) {
+    if !FAN_MANUAL.load(Ordering::Relaxed)
+        || !tick.is_multiple_of(WATCH_TICKS)
+        || SMC_BUSY.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let temperature = celsius();
+    if temperature.is_none_or(|c| c >= MANUAL_MAX_C) {
+        serial_println!("thermal: manual fan at {temperature:?} C - back to automatic");
+        restore_auto();
+    }
+}
+
 /// The SMC's reported `[F0Mn, F0Mx]` clamp range in RPM; 0/0 = unknown (the
 /// 14-bit bound alone applies, Linux-style).
 static FAN_MIN_RPM: AtomicU16 = AtomicU16::new(0);
@@ -654,6 +695,7 @@ fn restore_auto() {
 /// one loud line, `false`. The fan is never left at an unknown speed.
 #[inline(never)] // cold, IO-bound (bounded SMC port loops): keep out of callers' inlining
 pub fn set_fan_target_rpm(target_rpm: u16) -> bool {
+    let _busy = SmcBusy::new(); // the whole sequence, or the timer could undo half
     if !SMC_PRESENT.load(Ordering::Relaxed) {
         serial_println!("thermal: fan control refused - SMC not present");
         return false;
@@ -752,6 +794,7 @@ pub fn set_fan_target_rpm(target_rpm: u16) -> bool {
 /// `FS! ` clear failed (which latches off — fail closed).
 #[inline(never)] // cold, IO-bound (bounded SMC port loops): keep out of callers' inlining
 pub fn fan_set_auto() -> bool {
+    let _busy = SmcBusy::new();
     if !SMC_PRESENT.load(Ordering::Relaxed) || !SMC_WRITABLE.load(Ordering::Relaxed) {
         serial_println!("thermal: fan auto refused - SMC latched off");
         return false;

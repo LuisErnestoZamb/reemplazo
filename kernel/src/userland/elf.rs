@@ -139,6 +139,7 @@ fn subslice(buf: &[u8], off: u64, len: u64) -> Option<&[u8]> {
 
 /// Validate the ELF header and every `PT_LOAD` program header. Returns
 /// `Err` for *any* deviation — there is no partial-acceptance path.
+#[inline(never)] // keeps its frame visible to xtask's stack budget gate
 pub fn parse(raw: &[u8]) -> Result<ElfImage<'_>, ElfError> {
     if (raw.len() as u64) < EHDR_SIZE {
         return Err(ElfError::TooShort);

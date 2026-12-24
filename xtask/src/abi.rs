@@ -1501,29 +1501,19 @@ mod tests {
         );
     }
 
-    /// The MM layer rebuilds a process's VMA list by re-parsing the image the
-    /// boot path entered. It hardcoded `hello_bytes()`, so the D-57 ring-3
-    /// sshd boot published **no** VMAs: every user-pointer syscall answered
-    /// `EFAULT`, and the service exited 5 without printing a byte. The image
-    /// must be resolved by the loader's own rule (`init` → `hello` → `sshd3`).
+    /// The VMA list of a process must describe that process. It was rebuilt
+    /// from the boot image (once even from a hardcoded module), so any other
+    /// program got wrong VMAs or none, and its user pointers were refused.
     #[test]
-    fn mm_resolves_the_entered_image_not_a_hardcoded_module() {
+    fn mm_reads_the_segments_from_the_process_page_table() {
         use crate::f15_pins::tests::{block_after, code};
 
-        let module = code("kernel/src/userland/module.rs");
-        let boot = block_after(&module, "pub(crate) fn boot_image_bytes(", "module.rs");
-        assert!(
-            boot.contains("init_bytes().or(hello_bytes()).or(sshd3_bytes())"),
-            "boot_image_bytes must mirror the boot path's init → hello → sshd3 order"
-        );
         let mm = code("kernel/src/userland/mm.rs");
+        let body = block_after(&mm, "fn initialize(", "mm.rs");
+        assert!(body.contains("walk_current_leaf(root, page, false).is_some()"));
         assert!(
-            mm.contains("module::boot_image_bytes().ok_or(EFAULT)"),
-            "mm::initialize must re-parse the entered image"
-        );
-        assert!(
-            !mm.contains("module::hello_bytes()"),
-            "mm::initialize must not hardcode the hello module: every other image fails EFAULT"
+            !mm.contains("module::") && !mm.contains("elf::parse"),
+            "no image can stand in for the process's own page table"
         );
     }
 

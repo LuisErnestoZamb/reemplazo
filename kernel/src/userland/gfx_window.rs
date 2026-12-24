@@ -57,21 +57,25 @@ fn surface_info(handle: i64, pid: u32) -> Result<SurfaceInfo, i64> {
     gfx_surface::with_surface(handle, pid, inspect_surface)?
 }
 
-/// Remove unreachable windows before validating the caller's request.
+/// Remove windows whose owner is dead or released their surface, before
+/// validating the caller's request. Every present draws all the windows, so
+/// one without pixels would block the other programs too. `keep` is the window
+/// a destroy is about to remove itself.
 ///
 /// Collection is deliberately not a present: create never pushes pixels and a
 /// refused syscall never touches the hardware framebuffer. A later successful
 /// present/destroy redraws the scene. Generation advances here are the GC of
 /// unreachable state specified by UAL-5, not allocation for the new request.
-fn prune_dead_windows(compositor: &mut Compositor) -> Result<(), i64> {
+fn prune_dead_windows(compositor: &mut Compositor, keep: Option<u64>) -> Result<(), i64> {
     let mut dead = [0u64; MAX_WINDOWS];
     let mut dead_len = 0usize;
     for slot in 0..MAX_WINDOWS {
         let Some(window) = compositor.window(slot) else {
             continue;
         };
-        if let Client::User(user) = window.client
-            && !sched::process_is_live(user.owner)
+        if keep != Some(window.id)
+            && let Client::User(user) = window.client
+            && (!sched::process_is_live(user.owner) || validate_window_surface(user).is_err())
         {
             let destination = dead.get_mut(dead_len).ok_or(EINVAL)?;
             *destination = window.id;
@@ -165,7 +169,7 @@ fn sys_create(surface: i64, x: u64, y: u64, title: u64, title_len: u64) -> Resul
     // The int 0x80 gate has IF=0. This single scoped borrow covers validation
     // and the commit; no user process or IRQ can mutate either registry.
     crate::gfx::with_compositor(|compositor| -> Result<u64, i64> {
-        prune_dead_windows(compositor)?;
+        prune_dead_windows(compositor, None)?;
 
         let info = surface_info(surface, pid)?;
         let x = decode_i32(x).map_err(|error| error.code())?;
@@ -247,7 +251,7 @@ fn sys_present(id: u64) -> Result<(), i64> {
         return Err(EPERM);
     }
     crate::gfx::with_compositor(|compositor| -> Result<(), i64> {
-        prune_dead_windows(compositor)?;
+        prune_dead_windows(compositor, None)?;
         find_user_window(compositor, id, pid)?;
         // The compositor renders every user client, not only the named one. Prove
         // the whole scene before entering it so any refusal leaves hardware alone.
@@ -263,7 +267,7 @@ fn sys_destroy(id: u64) -> Result<(), i64> {
         return Err(EPERM);
     }
     crate::gfx::with_compositor(|compositor| -> Result<(), i64> {
-        prune_dead_windows(compositor)?;
+        prune_dead_windows(compositor, Some(id))?;
         find_user_window(compositor, id, pid)?;
         // Destroy may collect a stale target, but every remaining user client must
         // be drawable before removal bumps the slot generation.

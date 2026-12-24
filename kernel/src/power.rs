@@ -467,6 +467,7 @@ pub fn reboot() -> ! {
     // (The 8042 line is no longer the FIRST attempt — see the walk below.)
     serial_println!("power: reboot via the 8042 reset line");
     serial_println!("power: reboot: walking ACPI -> 0xCF9 -> 8042 -> triple-fault");
+    crate::logdisk::flush();
 
     // (a) ACPI FADT RESET_REG (ACPI >= 2.0), if the tables expose it.
     let acpi_attempted = try_acpi_reset();

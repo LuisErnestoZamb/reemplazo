@@ -24,6 +24,11 @@ impl Cpu {
     }
 }
 
+/// Can page attributes be redefined through IA32_PAT?
+pub fn has_pat() -> bool {
+    cpuid(1, 0).3 & (1 << 16) != 0
+}
+
 /// Execute one `cpuid` leaf/subleaf.
 ///
 /// `cpuid` always exists in 64-bit mode and is unprivileged. EBX is

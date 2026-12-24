@@ -655,7 +655,7 @@ impl Compositor {
             return self.present();
         }
         self.draw_cursor();
-        let _ = self.damage.add(
+        let remembered = self.damage.add(
             DamageRect::new(
                 self.cursor_bg.x,
                 self.cursor_bg.y,
@@ -665,6 +665,9 @@ impl Compositor {
             fb_w,
             fb_h,
         );
+        if !remembered {
+            self.full_damage = true;
+        }
         self.cursor_moved = false;
         self.flush()
     }
@@ -920,8 +923,9 @@ impl Compositor {
 
         if w > 0 && h > 0 {
             let damage = DamageRect::new(x, y, w, h);
-            // Ignore failure if tracker is full - fall back to full flush
-            let _ = self.damage.add(damage, fb_w, fb_h);
+            if !self.damage.add(damage, fb_w, fb_h) {
+                self.full_damage = true; // no room to remember it
+            }
         }
     }
 
@@ -958,48 +962,26 @@ impl Compositor {
         Ok(())
     }
 
-    /// Flush only the dirty rows tracked by the damage tracker.
-    /// Uses row-level dirty tracking for efficiency.
+    /// Flush only the damaged rectangles. Video memory is slow to write, so a
+    /// pointer move must not cost whole rows.
     fn flush_dirty(&mut self) -> Result<(), CompositorError> {
-        // Track which rows we've already flushed (to avoid duplicates)
-        let mut flushed_rows = [false; 800]; // 1280x800 max height
-
-        // Process each tracked damage rect
+        // The mirrored text console owns the rows above the band.
+        let band_rows = crate::fb::console_band_rows().unwrap_or(0);
         for rect in self.damage.iter() {
-            if rect.is_empty() {
-                continue;
-            }
-
-            // Skip regions entirely outside the band (they're painted by mirror)
-            let band_rows = crate::fb::console_band_rows().unwrap_or(0);
-            let band_rows_u32 = band_rows as u32;
-
-            // Calculate the actual Y range to flush, respecting band boundaries
-            let y_start = rect.y.max(band_rows_u32);
-            let y_end = (rect.y + rect.h).min(self.surface.height() as u32);
-
-            // Iterate over each row in the damaged region
-            for y in y_start..y_end {
-                let y_idx = y as usize;
-                // Skip if we already flushed this row (rects can overlap)
-                if y_idx < flushed_rows.len() && flushed_rows[y_idx] {
-                    continue;
-                }
-                flushed_rows[y_idx] = true;
-
-                let row = self
+            let left = rect.x as usize;
+            let right = (left + rect.w as usize).min(self.surface.width());
+            let bottom = ((rect.y + rect.h) as usize).min(self.surface.height());
+            for y in band_rows.max(rect.y as usize)..bottom {
+                let pixels = self
                     .surface
-                    .row(y_idx)
+                    .row(y)
+                    .and_then(|row| row.get(left..right))
                     .ok_or(CompositorError::FlushShortWrite)?;
-                if row.len() != self.surface.width()
-                    || row.len() > self.surface.stride()
-                    || self.framebuffer.write_row(0, y_idx, row) != row.len()
-                {
+                if self.framebuffer.write_row(left, y, pixels) != pixels.len() {
                     return Err(CompositorError::FlushShortWrite);
                 }
             }
         }
-
         Ok(())
     }
 

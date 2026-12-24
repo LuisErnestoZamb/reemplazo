@@ -382,6 +382,11 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
 
     // --- Step 5: GRUB boot code (I1b) — the commit point, last ---
     install_grub(target, payloads);
+    // The user may switch the machine off as soon as it says it is done.
+    if !target.flush() {
+        serial_println!("FATAL: install: the disk did not confirm its last writes");
+        crate::halt();
+    }
 }
 
 /// Write GRUB's `boot.img` + `core.img` onto the freshly installed

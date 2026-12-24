@@ -59,6 +59,8 @@ const ST_BSY: u8 = 0x80; // command in progress
 // --- Commands ------------------------------------------------------------
 const CMD_IDENTIFY: u8 = 0xEC;
 const CMD_READ_SECTORS: u8 = 0x20;
+/// Also used by `ata_pci`.
+pub(crate) const CMD_FLUSH_CACHE: u8 = 0xE7;
 const CMD_WRITE_SECTORS: u8 = 0x30;
 
 /// Bounded poll budget (spins), mirroring `e1000`'s `TX_POLLS`: TCG
@@ -303,6 +305,11 @@ impl Drive {
                     let word = u16::from_le_bytes([pair[0], pair[1]]);
                     outw(DATA, word);
                 }
+                // The drive needs 400 ns to raise BSY; until then the status
+                // still describes the moment before.
+                for _ in 0..4 {
+                    let _ = inb(ALT_STATUS);
+                }
                 // The drive clears DRQ once it has consumed the 256
                 // words; with no further sectors in this command that
                 // is the bounded command-completion check (BSY drop,
@@ -313,6 +320,29 @@ impl Drive {
             }
         }
         true
+    }
+}
+
+impl Drive {
+    /// `FLUSH CACHE`: `true` once the drive's write cache is on the platters.
+    fn flush(&self) -> bool {
+        // SAFETY: fixed primary-channel ports (module docs); single-core,
+        // polling only. The alternate-status reads give the drive the 400 ns
+        // it needs to answer the selection and the command.
+        unsafe {
+            outb(DRIVE_HEAD, 0xE0 | (self.unit << 4));
+            for _ in 0..4 {
+                let _ = inb(ALT_STATUS);
+            }
+            if !wait_bsy_clear() {
+                return false;
+            }
+            outb(COMMAND, CMD_FLUSH_CACHE);
+            for _ in 0..4 {
+                let _ = inb(ALT_STATUS);
+            }
+        }
+        wait_drq_clear()
     }
 }
 
@@ -606,6 +636,15 @@ impl Disk {
         match self {
             Disk::Ide(drive) => drive.write_sectors(lba, buf),
             Disk::Ahci(disk) => disk.write_sectors(lba, buf),
+        }
+    }
+
+    /// Move what was written from the drive's own cache to the platters.
+    /// `false` when the drive did not confirm it.
+    pub(crate) fn flush(&self) -> bool {
+        match self {
+            Disk::Ide(drive) => drive.flush(),
+            Disk::Ahci(disk) => disk.flush(),
         }
     }
 

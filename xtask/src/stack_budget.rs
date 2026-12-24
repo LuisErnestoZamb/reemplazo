@@ -56,6 +56,7 @@ const SYSCALL_HOOK: &str = "kernel::userland::syscall_hook";
 const DISPATCH_INNER: &str = "kernel::userland::syscall::dispatch_inner";
 const ELF_PARSE: &str = "kernel::userland::elf::parse";
 const INITIALIZE: &str = "<kernel::userland::syscall::mm::ProcessMm>::initialize";
+const INSERT_FIXED: &str = "<mmpolicy::VmaSet>::insert_fixed";
 const PUBLISH: &str = "kernel::userland::syscall::mm::publish_process";
 const SYS_MMAP: &str = "kernel::userland::syscall::mm::sys_mmap";
 const SYS_MUNMAP: &str = "kernel::userland::syscall::mm::sys_munmap";
@@ -162,12 +163,12 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "mmap",
         entry: Entry::Syscall,
-        tail: &[SYS_MMAP, INITIALIZE, ELF_PARSE],
+        tail: &[SYS_MMAP, INITIALIZE, INSERT_FIXED],
     },
     ChainSpec {
         name: "surface",
         entry: Entry::Syscall,
-        tail: &[GFX_SURFACE, INITIALIZE, ELF_PARSE],
+        tail: &[GFX_SURFACE, INITIALIZE, INSERT_FIXED],
     },
     ChainSpec {
         name: "munmap",
@@ -192,27 +193,33 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "schedule",
         entry: Entry::Syscall,
-        tail: &[SCHEDULE, RESUME_CONTEXT, PUBLISH, INITIALIZE, ELF_PARSE],
+        tail: &[SCHEDULE, RESUME_CONTEXT, PUBLISH, INITIALIZE, INSERT_FIXED],
     },
     ChainSpec {
         name: "exit-init",
         entry: Entry::Exit,
-        tail: &[PROCESS_EXIT, EXIT_CURRENT, PUBLISH, INITIALIZE, ELF_PARSE],
+        tail: &[
+            PROCESS_EXIT,
+            EXIT_CURRENT,
+            PUBLISH,
+            INITIALIZE,
+            INSERT_FIXED,
+        ],
     },
     ChainSpec {
         name: "fault-resume",
         entry: Entry::Irq,
-        tail: &[FAULT_RESUME, PUBLISH, INITIALIZE, ELF_PARSE],
+        tail: &[FAULT_RESUME, PUBLISH, INITIALIZE, INSERT_FIXED],
     },
     ChainSpec {
         name: "first-frame",
         entry: Entry::Irq,
-        tail: &[FIRST_FRAME, PUBLISH, INITIALIZE, ELF_PARSE],
+        tail: &[FIRST_FRAME, PUBLISH, INITIALIZE, INSERT_FIXED],
     },
     ChainSpec {
         name: "reset",
         entry: Entry::Irq,
-        tail: &[RESET, PUBLISH, INITIALIZE, ELF_PARSE],
+        tail: &[RESET, PUBLISH, INITIALIZE, INSERT_FIXED],
     },
     ChainSpec {
         name: "thread-create",

@@ -63,7 +63,9 @@ pub(crate) fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
     if ptr == 0 {
         return None;
     }
-    // SAFETY: single-core, IF=0 in int 0x80 gate, only one mutable reference
+    // SAFETY: single core, and the int 0x80 gate runs with IF=0. A network
+    // wait does let the timer in, but `services::tick_timer` leaves the stack
+    // alone while `netstack::in_use`. So this is the only mutable reference.
     unsafe { Some(f(&mut *(ptr as *mut Stack))) }
 }
 
@@ -216,6 +218,10 @@ pub fn sys_open() -> i64 {
         .iter()
         .any(|entry| entry.used.load(Ordering::Relaxed) == 1)
     {
+        return EPERM;
+    }
+    // In the combined mode that socket belongs to the ring-0 sshd.
+    if crate::services::timer_pump_armed() {
         return EPERM;
     }
     // The first slice reuses the stack's one server socket. A missing stack
@@ -437,17 +443,17 @@ pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
     };
 
     // Use internal staging buffer to avoid holding mutable ref across poll
-    const STAGING_CAP: usize = 512;
+    const STAGING_CAP: usize = 2048;
     static mut STAGING: [u8; STAGING_CAP] = [0; STAGING_CAP];
 
-    // Iteration budget: PIT deadline is inert at IF=0, so use bounded iterations
-    // Like net.rs's MAX_NET_ITERS pattern
+    // Bounds the wait if the timer ever stops, like net.rs.
     const MAX_NET_ITERS: u32 = 2_000_000;
 
     let sent = with_stack(|stack| {
         let deadline = clock::now_ms().saturating_add(5000);
         let mut total_sent = 0usize;
         let mut iters = 0u32;
+        let mut idle = 0;
 
         while total_sent < bytes.len() {
             stack.poll();
@@ -468,7 +474,10 @@ pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
                 .get_mut::<tcp::Socket>(sock_handle)
                 .send_slice(staging)
             {
-                Ok(n) if n > 0 => total_sent += n,
+                Ok(n) if n > 0 => {
+                    total_sent += n;
+                    idle = 0;
+                }
                 _ => {
                     // Check if connection is closed
                     if stack.sockets.get::<tcp::Socket>(sock_handle).state() == tcp::State::Closed {
@@ -479,7 +488,7 @@ pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
                     if iters > MAX_NET_ITERS || clock::now_ms() > deadline {
                         break;
                     }
-                    core::hint::spin_loop();
+                    crate::netstack::wait_for_network(&mut idle);
                 }
             }
         }
@@ -527,7 +536,7 @@ pub fn sys_recv(fd: i64, buf: u64, len: u64) -> i64 {
     // stay non-blocking from the process's point of view, long enough that
     // a just-received reply normally arrives in the same syscall.
     // Use internal staging buffer to avoid holding mutable ref across poll.
-    const STAGING_CAP: usize = 512;
+    const STAGING_CAP: usize = 2048;
     static mut STAGING: [u8; STAGING_CAP] = [0; STAGING_CAP];
 
     let (received, finished) = with_stack(|stack| {

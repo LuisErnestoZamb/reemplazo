@@ -183,45 +183,26 @@ impl ProcessMm {
         .map_err(|errno| errno.code())?;
         let mut vmas = VmaSet::new(window.start(), window.limit());
 
-        // The current loader ABI stages one immutable executable. Re-parse its
-        // already validated program headers to recover every real PT_LOAD page
-        // extent, then prove each named page exists in this process's own root.
-        // A mismatch or malformed image creates no partial ProcessMm state.
-        //
-        // The image is resolved by `boot_image_bytes()` — the same rule the
-        // boot path used to pick what it entered (`init` → `hello` → the D-57
-        // ring-3 `sshd3`). Hardcoding `hello` here silently left every other
-        // image without VMAs, so its first user-pointer syscall was `EFAULT`.
-        let raw = crate::userland::module::boot_image_bytes().ok_or(EFAULT)?;
-        let image = crate::userland::elf::parse(raw).map_err(|_| EFAULT)?;
-        let mut lowest = u64::MAX;
-        let mut highest = 0u64;
-        for segment in image.segments() {
-            let segment_end = segment.vaddr.checked_add(segment.memsz).ok_or(EFAULT)?;
-            let first = segment.vaddr - (segment.vaddr % FRAME_SIZE);
-            let last = segment_end
-                .div_ceil(FRAME_SIZE)
-                .checked_mul(FRAME_SIZE)
-                .ok_or(EFAULT)?;
-            let mapped_len = last.checked_sub(first).ok_or(EFAULT)?;
-            let mut page = first;
-            while page < last {
-                if walk_current_leaf(root, page, false).is_none() {
-                    return Err(EFAULT);
-                }
-                page = page.checked_add(FRAME_SIZE).ok_or(EFAULT)?;
+        // Every program has its own segments, so read them back from its page
+        // table: the loader is the only one that has mapped anything between
+        // these bounds yet. Each run of present pages is one extent, and the
+        // holes between segments stay invalid.
+        let mut run = None;
+        let mut page = layout.brk_base;
+        while page < layout.brk_end {
+            let next = page.checked_add(FRAME_SIZE).ok_or(EFAULT)?;
+            if walk_current_leaf(root, page, false).is_some() {
+                run.get_or_insert(page);
+            } else if let Some(first) = run.take() {
+                vmas.insert_fixed(first, page - first, RegionKind::Loader)
+                    .map_err(|errno| errno.code())?;
             }
-            vmas.insert_fixed(first, mapped_len, RegionKind::Loader)
-                .map_err(|errno| errno.code())?;
-            lowest = lowest.min(first);
-            highest = highest.max(last);
+            page = next;
         }
-        // `user_load_bounds` derived these PCB values from the same root. An
-        // exact match proves the parsed image and the PCB describe one layout,
-        // including the real holes between PT_LOAD extents.
-        if lowest != layout.brk_base || highest != layout.brk_end {
-            return Err(EFAULT);
-        }
+        // The PCB's end is the end of its last segment.
+        let first = run.ok_or(EFAULT)?;
+        vmas.insert_fixed(first, layout.brk_end - first, RegionKind::Loader)
+            .map_err(|errno| errno.code())?;
 
         let mut stack_page = layout.stack_base;
         while stack_page < layout.stack_end {

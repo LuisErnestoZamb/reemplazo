@@ -38,6 +38,8 @@ pub const CMD_IDENTIFY_DEVICE: u8 = 0xEC;
 pub const CMD_READ_DMA_EXT: u8 = 0x25;
 /// `WRITE DMA EXT` — LBA48 DMA write (ATA8-ACS2 §7.62).
 pub const CMD_WRITE_DMA_EXT: u8 = 0x35;
+/// `FLUSH CACHE EXT`.
+pub const CMD_FLUSH_CACHE_EXT: u8 = 0xEA;
 /// `READ FPDMA QUEUED` — NCQ read (ATA8-ACS2 §7.30). Not issued yet.
 pub const CMD_READ_FPDMA_QUEUED: u8 = 0x60;
 /// `WRITE FPDMA QUEUED` — NCQ write (ATA8-ACS2 §7.31). Not issued yet.
@@ -105,6 +107,12 @@ impl H2dFis {
     /// `WRITE DMA EXT` of `sectors` (1..=65535) at LBA48 `lba`.
     pub fn write_dma_ext(lba: u64, sectors: u16) -> Option<Self> {
         H2dFis::new(CMD_WRITE_DMA_EXT, lba, sectors, DEVICE_LBA, 0)
+    }
+
+    /// `FLUSH CACHE EXT`: no address, no data.
+    pub fn flush_cache_ext() -> Option<Self> {
+        // The device ignores the count; `new` refuses 0.
+        H2dFis::new(CMD_FLUSH_CACHE_EXT, 0, 1, DEVICE_LBA, 0)
     }
 
     /// The 20 payload bytes, ready to be copied to the command table's

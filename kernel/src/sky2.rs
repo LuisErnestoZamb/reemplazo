@@ -171,6 +171,8 @@ const PHY_POLLS: u32 = 100_000;
 /// Link-auto-negotiation deadline in milliseconds: gigabit AN takes
 /// ~1-3 s; 10 s matches the stack's `OP_DEADLINE_MS` scale.
 const LINK_DEADLINE_MS: u64 = 10_000;
+/// How often a NIC without a link looks for one.
+const LINK_RETRY_MS: u64 = 500;
 
 // ---------------------------------------------------------------------------
 // Register offsets — every one cited (sky2.h line numbers of the
@@ -565,6 +567,11 @@ pub struct Sky2 {
     /// `B2_E_0 != 0`: the chip has an internal RAM buffer to
     /// partition (sky2.c:3222, 1673-1694).
     ram_buffer: bool,
+    /// The MAC is set up for a link that was up when last checked. Without one
+    /// the chip never reports a frame as sent.
+    link_up: bool,
+    /// When to look for a link again.
+    link_check_ms: u64,
     /// Status ring (one frame), written by the chip's status BMU.
     st_le: *mut u8,
     /// Next status slot to consume (mod `STATUS_SIZE`).
@@ -762,6 +769,8 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
         rx_status_next: 0,
         rx_dropped: 0,
         ram_buffer: ram_blocks != 0,
+        link_up: false,
+        link_check_ms: 0,
         st_le,
         st_idx: 0,
         // TX instrumentation counters start at 0
@@ -796,35 +805,16 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
 
     // --- Link: wait for auto-negotiation, then sky2_link_up -------------
     let deadline = crate::clock::now_ms() + LINK_DEADLINE_MS;
-    let link = loop {
-        let st = or_fatal(sky2.smi_read(PHY_MARV_PHY_STAT));
-        if let Some(resolved) = wire::resolve_link(st) {
-            break resolved;
-        }
+    while !or_fatal(sky2.try_link()) {
         if crate::clock::now_ms() > deadline {
-            fatal("no link after 10000 ms (cable connected?)");
+            // Not a fault: the machine works without a network, and
+            // `watch_link` picks the cable up when it is plugged in.
+            serial_println!("sky2: no link - continuing without a network");
+            crate::logdisk::log(0xDF, b"no link");
+            break;
         }
         core::hint::spin_loop();
-    };
-    // sky2_autoneg_done's flow-control negotiation (sky2.c:2247-2284).
-    let advert = or_fatal(sky2.smi_read(PHY_MARV_AUNE_ADV));
-    let lpa = or_fatal(sky2.smi_read(PHY_MARV_AUNE_LP));
-    if lpa & PHY_M_AN_RF != 0 {
-        fatal("link partner reported remote fault");
     }
-    let flow = wire::flow_control(advert, lpa, link);
-    let flow_name = match flow {
-        wire::FlowControl::None => "none",
-        wire::FlowControl::Tx => "tx",
-        wire::FlowControl::Rx => "rx",
-        wire::FlowControl::Both => "both",
-    };
-    sky2.link_up(link, flow);
-    serial_println!(
-        "sky2: link up, {} Mbps, {} duplex, flow control {flow_name}",
-        link.speed_mbps,
-        if link.full_duplex { "full" } else { "half" }
-    );
 
     // Polled mode: mask every card-side interrupt source at the device
     // too (sky2_close writes 0 — sky2.c:2123); only IRQ0 is unmasked
@@ -1234,7 +1224,11 @@ impl Sky2 {
     /// speed, enable RX/TX at the MAC, arm the PHY status mask, turn
     /// the link LED on, and enable pause if the partner negotiated it
     /// (`sky2_autoneg_done`, sky2.c:2280-2283).
-    fn link_up(&self, link: wire::ResolvedLink, flow: wire::FlowControl) {
+    fn enable_link(
+        &self,
+        link: wire::ResolvedLink,
+        flow: wire::FlowControl,
+    ) -> Result<(), &'static str> {
         let mmio = self.mmio;
         // sky2_set_ipg (sky2.c:773-785).
         let mode = mmio_read16(mmio, gma(GM_SERIAL_MODE));
@@ -1247,7 +1241,7 @@ impl Sky2 {
         let gp = mmio_read16(mmio, gma(GM_GP_CTRL));
         mmio_write16(mmio, gma(GM_GP_CTRL), gp | GM_GPCR_RX_ENA | GM_GPCR_TX_ENA);
         // PHY status mask + link LED (sky2.c:2191, 2196-2197).
-        or_fatal(self.smi_write(PHY_MARV_INT_MASK, PHY_M_DEF_MSK));
+        self.smi_write(PHY_MARV_INT_MASK, PHY_M_DEF_MSK)?;
         mmio_write8(mmio, SK_LNK_LED_REG, LINK_LED_ON);
         // Flow control at the MAC (sky2.c:2280-2283).
         let pause = if matches!(flow, wire::FlowControl::Tx | wire::FlowControl::Both) {
@@ -1256,6 +1250,53 @@ impl Sky2 {
             GMC_PAUSE_OFF
         };
         mmio_write8(mmio, SK_GMAC_CTRL, pause);
+        Ok(())
+    }
+
+    /// Set the MAC up if auto-negotiation has finished. `Ok(false)`: no cable,
+    /// still negotiating, or the other end reports a fault.
+    fn try_link(&mut self) -> Result<bool, &'static str> {
+        let status = self.smi_read(PHY_MARV_PHY_STAT)?;
+        let Some(link) = wire::resolve_link(status) else {
+            return Ok(false);
+        };
+        // sky2_autoneg_done's flow-control negotiation (sky2.c:2247-2284).
+        let advert = self.smi_read(PHY_MARV_AUNE_ADV)?;
+        let lpa = self.smi_read(PHY_MARV_AUNE_LP)?;
+        if lpa & PHY_M_AN_RF != 0 {
+            return Ok(false);
+        }
+        let flow = wire::flow_control(advert, lpa, link);
+        let flow_name = match flow {
+            wire::FlowControl::None => "none",
+            wire::FlowControl::Tx => "tx",
+            wire::FlowControl::Rx => "rx",
+            wire::FlowControl::Both => "both",
+        };
+        self.enable_link(link, flow)?;
+        self.link_up = true;
+        serial_println!(
+            "sky2: link up, {} Mbps, {} duplex, flow control {flow_name}",
+            link.speed_mbps,
+            if link.full_duplex { "full" } else { "half" }
+        );
+        Ok(true)
+    }
+
+    /// Was the link up when last checked?
+    pub fn has_link(&self) -> bool {
+        self.link_up
+    }
+
+    /// While there is no link, look for one now and then: the cable may be
+    /// plugged in after boot.
+    fn watch_link(&mut self) {
+        let now = crate::clock::now_ms();
+        if self.link_up || now < self.link_check_ms {
+            return;
+        }
+        self.link_check_ms = now + LINK_RETRY_MS;
+        let _ = self.try_link(); // a silent PHY is asked again next time
     }
 
     // --- Status ring (the polled completion path) ------------------------
@@ -1391,6 +1432,9 @@ impl Sky2 {
             self.tx_errors.fetch_add(1, Ordering::Relaxed);
             return Err("frame larger than the TX buffer");
         }
+        if !self.link_up {
+            return Ok(()); // no cable: lost, like any frame on a dead wire
+        }
         // SAFETY: `tx_buf` is our private frame and `frame.len()`
         // was checked above, so the copy cannot leave the 4 KiB frame.
         unsafe {
@@ -1438,6 +1482,11 @@ impl Sky2 {
             core::hint::spin_loop();
         }
         self.tx_errors.fetch_add(1, Ordering::Relaxed);
+        if self.link() == LinkState::Down {
+            serial_println!("sky2: link lost");
+            self.link_up = false;
+            return Ok(());
+        }
         Err("TX descriptor never reported done")
     }
 
@@ -1446,6 +1495,7 @@ impl Sky2 {
     /// still holds), then the status ring. Copies into `buf` and
     /// returns the length, or `None` when nothing has arrived.
     pub fn receive(&mut self, buf: &mut [u8]) -> Option<usize> {
+        self.watch_link();
         if self.rx_saved_len > 0 {
             let n = core::cmp::min(self.rx_saved_len, buf.len());
             // SAFETY: rx_saved is our private frame; rx_saved_len ≤

@@ -27,7 +27,7 @@
 //! the smoke (the framer itself trusts the declared `Content-Length`).
 
 use crate::clock;
-use crate::netstack::{E1000Phy, OP_DEADLINE_MS, Stack};
+use crate::netstack::{E1000Phy, OP_DEADLINE_MS, Stack, wait_for_network};
 use core::cmp::min;
 use core::ptr::addr_of_mut;
 use embedded_io::{ErrorKind, Read, Write};
@@ -153,6 +153,7 @@ impl Read for Stream<'_> {
         }
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         let mut iters = 0u32;
+        let mut idle = 0;
         loop {
             self.pump();
             iters += 1;
@@ -168,6 +169,7 @@ impl Read for Stream<'_> {
             if iters >= MAX_TLS_ITERS || clock::now_ms() > deadline {
                 return Err(TlsError::Io(ErrorKind::TimedOut));
             }
+            wait_for_network(&mut idle);
         }
     }
 }
@@ -177,6 +179,7 @@ impl Write for Stream<'_> {
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         let mut sent = 0;
         let mut iters = 0u32;
+        let mut idle = 0;
         while sent < data.len() {
             self.pump();
             iters += 1;
@@ -184,12 +187,18 @@ impl Write for Stream<'_> {
             // (only `InvalidState` is an error), so polling continues
             // until the deadline or the hardware-independent poll budget.
             match self.tcp().send_slice(&data[sent..]) {
-                Ok(n) => sent += n,
+                Ok(0) => {}
+                Ok(n) => {
+                    sent += n;
+                    idle = 0;
+                    continue;
+                }
                 Err(_) => return Err(TlsError::Io(ErrorKind::Other)), // not connected/finished
             }
             if iters >= MAX_TLS_ITERS || clock::now_ms() > deadline {
                 return Err(TlsError::Io(ErrorKind::TimedOut));
             }
+            wait_for_network(&mut idle);
         }
         Ok(sent)
     }
@@ -197,12 +206,14 @@ impl Write for Stream<'_> {
     fn flush(&mut self) -> Result<(), TlsError> {
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         let mut iters = 0u32;
+        let mut idle = 0;
         while self.tcp().send_queue() > 0 {
             self.pump();
             iters += 1;
             if iters >= MAX_TLS_ITERS || clock::now_ms() > deadline {
                 return Err(TlsError::Io(ErrorKind::TimedOut));
             }
+            wait_for_network(&mut idle);
         }
         Ok(())
     }
@@ -446,6 +457,7 @@ pub(crate) fn tls_open_soft<'a>(
     }
     let deadline = clock::now_ms() + OP_DEADLINE_MS;
     let mut iters = 0u32;
+    let mut idle = 0;
     loop {
         stack.poll();
         iters += 1;
@@ -459,6 +471,7 @@ pub(crate) fn tls_open_soft<'a>(
             stack.poll();
             return Err("tcp connect timeout");
         }
+        wait_for_network(&mut idle);
     }
 
     let Stack {

@@ -1142,8 +1142,9 @@ impl VmaSet {
     /// Insert one loader- or stack-owned VMA into the unified list.
     ///
     /// Fixed mappings share the same [`MAX_LIVE_VMAS`]/[`MAX_LIVE_PAGES`]
-    /// process budget and the same [`MAX_PAGES_PER_MAPPING`] per-extent bound.
-    /// They must be page
+    /// process budget. [`MAX_PAGES_PER_MAPPING`] does not apply: it bounds the
+    /// per-page arrays of `mmap`/`munmap`, which never see a fixed mapping, and
+    /// a program's adjacent segments form one extent. They must be page
     /// extents, may not overlap any live VMA or the future anonymous allocation
     /// window, and never advance the no-address-reuse high-water mark. Failure
     /// is atomic: no slot or counter changes unless every check has passed.
@@ -1155,7 +1156,6 @@ impl VmaSet {
     ) -> Result<Region, Errno> {
         if matches!(kind, RegionKind::Anonymous | RegionKind::Surface)
             || mapped_len == 0
-            || mapped_len > MAX_MAPPING_BYTES
             || !base.is_multiple_of(PAGE_SIZE)
             || !mapped_len.is_multiple_of(PAGE_SIZE)
         {

@@ -535,11 +535,10 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
             return false;
         }
         let deadline = clock::now_ms() + OP_MS;
-        // A PIT-based deadline never expires with IF masked (the int 0x80
-        // gate and the new frames' rflags keep IF clear): an unreachable
-        // peer would hang ring 0 forever. Add a hardware-independent
-        // iteration budget as the actual stop condition.
+        // `wait_for_network` keeps the clock running; the iteration budget
+        // still bounds the wait if the timer ever stops.
         let mut iters = 0u32;
+        let mut idle = 0;
         loop {
             stack.poll();
             if stack.sockets.get::<tcp::Socket>(handle).state() == tcp::State::Established {
@@ -549,6 +548,7 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
             if iters > MAX_NET_ITERS || clock::now_ms() > deadline {
                 return false;
             }
+            crate::netstack::wait_for_network(&mut idle);
         }
     })
     .unwrap_or(false);
@@ -609,6 +609,7 @@ fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
         let deadline = clock::now_ms() + OP_MS;
         let mut sent = 0usize;
         let mut iters = 0u32;
+        let mut idle = 0;
         while sent < bytes.len() {
             stack.poll();
             match stack
@@ -616,7 +617,10 @@ fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
                 .get_mut::<tcp::Socket>(socket_handle)
                 .send_slice(&bytes[sent..])
             {
-                Ok(n) if n > 0 => sent += n,
+                Ok(n) if n > 0 => {
+                    sent += n;
+                    idle = 0;
+                }
                 _ => {
                     if stack.sockets.get::<tcp::Socket>(socket_handle).state() == tcp::State::Closed
                     {
@@ -626,6 +630,7 @@ fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
                     if iters > MAX_NET_ITERS || clock::now_ms() > deadline {
                         return if sent == 0 { EAGAIN } else { sent as i64 };
                     }
+                    crate::netstack::wait_for_network(&mut idle);
                 }
             }
         }

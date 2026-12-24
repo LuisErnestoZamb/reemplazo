@@ -21,7 +21,7 @@
 //! `EFAULT` for a refused user buffer, `EPERM` for a path escape or a
 //! permission violation, `ENOSYS` for an unowned number.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 use super::process::{MAX_FDS, decode_pid};
 use super::sched::current_pid;
@@ -77,7 +77,8 @@ struct OpenFile {
     used: AtomicU8,
     pid: AtomicU32,
     vslot: AtomicU8,
-    flags: AtomicU8,
+    /// Wide enough for every bit of `FLAG_MASK`, `O_APPEND` included.
+    flags: AtomicU16,
     off: AtomicUsize,
 }
 
@@ -87,7 +88,7 @@ impl OpenFile {
             used: AtomicU8::new(0),
             pid: AtomicU32::new(u32::MAX),
             vslot: AtomicU8::new(0),
-            flags: AtomicU8::new(0),
+            flags: AtomicU16::new(0),
             off: AtomicUsize::new(0),
         }
     }
@@ -123,12 +124,14 @@ fn slot_is_open(slot: usize) -> bool {
     })
 }
 
-fn readable(flags: u8) -> bool {
-    flags & 3 == O_RDONLY as u8 || flags & 3 == O_RDWR as u8
+fn readable(flags: u16) -> bool {
+    let access = u64::from(flags) & ACCESS_MASK;
+    access == O_RDONLY || access == O_RDWR
 }
 
-fn writable(flags: u8) -> bool {
-    flags & 3 == O_WRONLY as u8 || flags & 3 == O_RDWR as u8
+fn writable(flags: u16) -> bool {
+    let access = u64::from(flags) & ACCESS_MASK;
+    access == O_WRONLY || access == O_RDWR
 }
 
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
@@ -156,7 +159,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     if vfs::kind(slot) == Some(vfs::Kind::Dir) && flags & ACCESS_MASK != O_RDONLY {
         return EPERM;
     }
-    if flags & O_TRUNC != 0 && !writable(flags as u8) {
+    if flags & O_TRUNC != 0 && !writable(flags as u16) {
         return EPERM;
     }
     let (slot_decoded, _generation) = decode_pid(current_pid());
@@ -187,7 +190,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
         };
         // Store the slot (not the full encoded pid) for future release_pid comparison
         entry.vslot.store(slot as u8, Ordering::Relaxed);
-        entry.flags.store(flags as u8, Ordering::Relaxed);
+        entry.flags.store(flags as u16, Ordering::Relaxed);
         entry.off.store(off, Ordering::Relaxed);
         entry.pid.store(slot_decoded, Ordering::Relaxed);
         entry.used.store(1, Ordering::Relaxed);
@@ -244,7 +247,7 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
     if !writable(flags) {
         return EPERM;
     }
-    let off = if flags & O_APPEND as u8 != 0 {
+    let off = if u64::from(flags) & O_APPEND != 0 {
         let slot = entry.vslot.load(Ordering::Relaxed) as usize;
         vfs::size(slot)
     } else {

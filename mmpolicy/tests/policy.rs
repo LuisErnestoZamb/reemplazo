@@ -1929,3 +1929,22 @@ fn the_status_bar_redraw_cadence_fails_closed() {
         "a late draw still fires"
     );
 }
+
+/// A program's adjacent segments are one extent, which may be longer than the
+/// largest `mmap`. Only the process's page budget bounds it.
+#[test]
+fn a_loader_extent_is_bounded_by_the_page_budget_alone() {
+    let base = USER_BASE - (MAX_LIVE_PAGES as u64 + 1) * PAGE_SIZE;
+    let bytes = MAX_LIVE_PAGES as u64 * PAGE_SIZE;
+    assert!(bytes > MAX_MAPPING_BYTES);
+
+    let mut vmas = VmaSet::new(USER_BASE, USER_END);
+    vmas.insert_fixed(base, bytes, RegionKind::Loader)
+        .expect("the whole budget in one extent");
+
+    let mut over = VmaSet::new(USER_BASE, USER_END);
+    assert_eq!(
+        over.insert_fixed(base, bytes + PAGE_SIZE, RegionKind::Loader),
+        Err(Errno::NoMemory)
+    );
+}

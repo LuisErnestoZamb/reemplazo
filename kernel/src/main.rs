@@ -301,6 +301,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // stay byte-identical.
     crate::display::probe_gma950(scan, &boot);
     crate::display::init_backlight(scan);
+    crate::display::combine_framebuffer_writes(scan);
     // USB HID keyboard milestone (USB_KBD_OK, between PCI_OK and
     // E1000_OK): probe the UHCI companion(s), enumerate and configure
     // the boot keyboard, prove one live interrupt-IN poll. Prints
@@ -418,18 +419,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             ide_disks.iter().filter(|d| d.is_some()).count() as u32,
         );
         for disk in ahci_disks {
-            let disk = ata::Disk::ahci(disk);
-            if crate::logdisk::init(&disk) {
-                log_disk_owner = Some(disk);
+            // In its final place first: the log keeps a pointer to it.
+            if crate::logdisk::init(log_disk_owner.insert(ata::Disk::ahci(disk))) {
                 crate::logdisk::log(0x16, b"log disk (ahci)");
                 break;
             }
         }
         if !crate::logdisk::enabled() {
             for drive in ide_disks.into_iter().flatten() {
-                let disk = ata::Disk::Ide(drive);
-                if crate::logdisk::init(&disk) {
-                    log_disk_owner = Some(disk);
+                if crate::logdisk::init(log_disk_owner.insert(ata::Disk::Ide(drive))) {
                     crate::logdisk::log(0x17, b"log disk (ide)");
                     break;
                 }

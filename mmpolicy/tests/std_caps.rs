@@ -277,8 +277,8 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // (9,096 B = 55.52 % once the entry term regrew at 8d9ba23). Design A
     // moved the `UserPageTable` and `LoadedProcess` into `load`'s static
     // scratch (`LOADED`); the parsed `ElfImage` remains a local in `load`.
-    // The chain now measures 3,176 B and the worst enumerated chain is the
-    // mmap/reset one at 4,632 B measured.
+    // The chain now measures 3,176 B. `initialize` no longer parses the ELF, so
+    // the worst enumerated chain is the exit of a process's last thread.
     //
     // Method: the release binary's disassembly, frame = prologue pushes +
     // `subq $N, %rsp`. Reproduce with:
@@ -297,7 +297,8 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
 
     // --- measured release frames -------------------------------------------
     const ELF_PARSE_BYTES: usize = 792;
-    const INITIALIZE_BYTES: usize = 2_744;
+    const INITIALIZE_BYTES: usize = 1_416;
+    const INSERT_FIXED_BYTES: usize = 8;
     const DISPATCH_INNER_BYTES: usize = 440;
     const SYSCALL_HOOK_BYTES: usize = 40;
     const INTERRUPT_DISPATCH_BYTES: usize = 168;
@@ -343,9 +344,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
 
     // Each row: frame sum + 8 B per call level beyond the one already inside
     // the entry term + the alignment slack. Every row therefore upper-bounds
-    // the measured chain it names (the old model under-counted the mmap row by
-    // 480 B because it charged a source-level VmaSet for initialize instead of
-    // the measured 2,744 B frame).
+    // the measured chain it names.
     const SYSCALL_ENTRY_EXTRA_RAS: usize = 2;
     const IRQ_ENTRY_EXTRA_RAS: usize = 1;
     const EXIT_ENTRY_EXTRA_RAS: usize = 1;
@@ -357,14 +356,14 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     const SPAWN_CHAIN_FRAMES: usize =
         SYSCALL_ENTRY_BYTES + DISPATCH_SPAWN_BYTES + LOAD_BYTES + ELF_PARSE_BYTES;
     const SPAWN_CHAIN_BYTES: usize = row(SPAWN_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
-    // 2. NR_MMAP: dispatch_inner → sys_mmap → initialize → elf::parse.
+    // 2. NR_MMAP: dispatch_inner → sys_mmap → initialize → insert_fixed.
     const MMAP_CHAIN_FRAMES: usize =
-        SYSCALL_ENTRY_BYTES + SYS_MMAP_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+        SYSCALL_ENTRY_BYTES + SYS_MMAP_BYTES + INITIALIZE_BYTES + INSERT_FIXED_BYTES;
     const MMAP_CHAIN_BYTES: usize = row(MMAP_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
     // 3. gfx_surface map: dispatch_gfx_surface → map_surface (inlined) →
-    //    initialize → elf::parse.
+    //    initialize → insert_fixed.
     const SURFACE_CHAIN_FRAMES: usize =
-        SYSCALL_ENTRY_BYTES + DISPATCH_GFX_SURFACE_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+        SYSCALL_ENTRY_BYTES + DISPATCH_GFX_SURFACE_BYTES + INITIALIZE_BYTES + INSERT_FIXED_BYTES;
     const SURFACE_CHAIN_BYTES: usize = row(SURFACE_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
     // 4. NR_MUNMAP: sys_munmap alone (its releases array is still on-stack).
     const MUNMAP_CHAIN_FRAMES: usize = SYSCALL_ENTRY_BYTES + SYS_MUNMAP_BYTES;
@@ -397,27 +396,27 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         TEARDOWN_KILL_CHAIN_BYTES
     };
     // 6. The scheduler paths that re-initialize a process's mm through
-    //    publish_process (initialize + elf::parse live at the leaf).
+    //    publish_process (initialize + insert_fixed live at the leaf).
     const SCHEDULE_CHAIN_FRAMES: usize =
-        SYSCALL_ENTRY_BYTES + SCHED_SCHEDULE_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+        SYSCALL_ENTRY_BYTES + SCHED_SCHEDULE_BYTES + INITIALIZE_BYTES + INSERT_FIXED_BYTES;
     const SCHEDULE_CHAIN_BYTES: usize = row(SCHEDULE_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
     const EXIT_INIT_FRAMES: usize = EXIT_ENTRY_BYTES
         + PROCESS_EXIT_BYTES
         + SCHED_EXIT_CURRENT_BYTES
         + INITIALIZE_BYTES
-        + ELF_PARSE_BYTES;
+        + INSERT_FIXED_BYTES;
     const EXIT_INIT_CHAIN_BYTES: usize = row(EXIT_INIT_FRAMES, EXIT_ENTRY_EXTRA_RAS + 3);
     const FAULT_RESUME_CHAIN_FRAMES: usize =
-        IRQ_ENTRY_BYTES + SCHED_FAULT_PROOF_RESUME_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+        IRQ_ENTRY_BYTES + SCHED_FAULT_PROOF_RESUME_BYTES + INITIALIZE_BYTES + INSERT_FIXED_BYTES;
     const FAULT_RESUME_CHAIN_BYTES: usize = row(FAULT_RESUME_CHAIN_FRAMES, IRQ_ENTRY_EXTRA_RAS + 2);
     // first_frame's fault-proof entries; its boot entry runs on the 128 KiB
     // boot stack, not a per-PID stack.
     const FIRST_FRAME_CHAIN_FRAMES: usize =
-        IRQ_ENTRY_BYTES + SCHED_FIRST_FRAME_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+        IRQ_ENTRY_BYTES + SCHED_FIRST_FRAME_BYTES + INITIALIZE_BYTES + INSERT_FIXED_BYTES;
     const FIRST_FRAME_CHAIN_BYTES: usize = row(FIRST_FRAME_CHAIN_FRAMES, IRQ_ENTRY_EXTRA_RAS + 2);
     // reset's callers are boot-time; the IRQ entry is the conservative stand-in.
     const RESET_CHAIN_FRAMES: usize =
-        IRQ_ENTRY_BYTES + SCHED_RESET_BYTES + INITIALIZE_BYTES + ELF_PARSE_BYTES;
+        IRQ_ENTRY_BYTES + SCHED_RESET_BYTES + INITIALIZE_BYTES + INSERT_FIXED_BYTES;
     const RESET_CHAIN_BYTES: usize = row(RESET_CHAIN_FRAMES, IRQ_ENTRY_EXTRA_RAS + 2);
     // 7. D6's deepest new chain: the last thread takes the shared process-exit
     // path through dispatch_thread + process_exit before the ordinary drain.
@@ -563,8 +562,8 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     );
     assert_eq!(
         count(kernel_mm, "elf::parse("),
-        1,
-        "a new elf::parse call site in mm.rs is an unenumerated per-PID chain"
+        0,
+        "an elf::parse call site in mm.rs is an unenumerated per-PID chain"
     );
     assert_eq!(
         count(kernel_mm, ".initialize("),
@@ -743,7 +742,8 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     assert_eq!(IRQ_ENTRY_BYTES, 352);
     assert_eq!(EXIT_ENTRY_BYTES, 392);
     assert_eq!(ELF_PARSE_BYTES, 792);
-    assert_eq!(INITIALIZE_BYTES, 2_744);
+    assert_eq!(INITIALIZE_BYTES, 1_416);
+    assert_eq!(INSERT_FIXED_BYTES, 8);
     assert_eq!(DISPATCH_SPAWN_BYTES, 72);
     assert_eq!(LOAD_BYTES, 1_480);
 
@@ -754,27 +754,26 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     assert_eq!(SPAWN_CHAIN_BYTES, 3_231);
     const { assert!(SPAWN_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
 
-    // The worst enumerated chain: mmap (28.61 % with the slack terms; 4,632 B
-    // = 28.27 % from the bare frames) — the reset row ties it at 4,671 B.
-    assert_eq!(MMAP_CHAIN_BYTES, 4_687);
-    assert_eq!(RESET_CHAIN_BYTES, 4_671);
-    assert_eq!(SURFACE_CHAIN_BYTES, 4_591);
+    // The worst enumerated chain is the last thread's exit, 27.14 %.
+    assert_eq!(MMAP_CHAIN_BYTES, 2_575);
+    assert_eq!(RESET_CHAIN_BYTES, 2_559);
+    assert_eq!(SURFACE_CHAIN_BYTES, 2_479);
     assert_eq!(MUNMAP_CHAIN_BYTES, 4_111);
     assert_eq!(TEARDOWN_EXIT_CHAIN_BYTES, 3_855);
     assert_eq!(TEARDOWN_KILL_CHAIN_BYTES, 4_239);
     assert_eq!(TEARDOWN_FAULT_CHAIN_BYTES, 3_759);
-    assert_eq!(SCHEDULE_CHAIN_BYTES, 4_511);
-    assert_eq!(EXIT_INIT_CHAIN_BYTES, 4_215);
-    assert_eq!(FAULT_RESUME_CHAIN_BYTES, 3_999);
-    assert_eq!(FIRST_FRAME_CHAIN_BYTES, 4_015);
+    assert_eq!(SCHEDULE_CHAIN_BYTES, 2_399);
+    assert_eq!(EXIT_INIT_CHAIN_BYTES, 2_103);
+    assert_eq!(FAULT_RESUME_CHAIN_BYTES, 1_887);
+    assert_eq!(FIRST_FRAME_CHAIN_BYTES, 1_903);
     assert_eq!(THREAD_LAST_EXIT_CHAIN_BYTES, 4_447);
     const { assert!(THREAD_LAST_EXIT_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
 
-    assert_eq!(WORST_PATH_BYTES, MMAP_CHAIN_BYTES);
-    assert_eq!(WORST_PATH_BYTES, 4_687);
+    assert_eq!(WORST_PATH_BYTES, THREAD_LAST_EXIT_CHAIN_BYTES);
+    assert_eq!(WORST_PATH_BYTES, 4_447);
     assert_eq!(
         WORST_PATH_BYTES * 100 / KERNEL_STACK_BYTES,
-        28,
+        27,
         "the worst enumerated per-PID chain must stay at or below 30 % (STOP 6)"
     );
     assert_eq!(STOP_THRESHOLD_BYTES, 4_915);
@@ -782,13 +781,13 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // guard covered only two of the four rows).
     const { assert!(WORST_PATH_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
     const { assert!(WORST_PATH_BYTES <= KERNEL_STACK_BYTES) };
-    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 11_697);
+    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 11_937);
 
     // --- flagged, not asserted ----------------------------------------------
     // The remaining dispatch arms (console, fs, ipc, net, gfx_window,
     // gfx_event) keep their heavy callees in verified frames or static
     // scratch; a linear-rsp walk over the binary estimates their full chains
-    // below the mmap row (console ≈ 3.5 KiB, gfx_window ≈ 3.2 KiB, fs ≈
+    // below the worst row (console ≈ 3.5 KiB, gfx_window ≈ 3.2 KiB, fs ≈
     // 3.2 KiB, gfx_event ≈ 2.7 KiB, ipc ≈ 1.4 KiB) but that method
     // over-approximates multi-block functions, so they are not rows here.
     // Ring-3 `sys_tls_upgrade` reaches `tls_open_soft` through its worker and

@@ -452,6 +452,11 @@ fn fill_rect(x: usize, y: usize, w: usize, h: usize, rgb: u32) {
     }
 }
 
+/// Where the bound framebuffer lives: physical base and length in bytes.
+pub fn physical_range() -> Option<(u64, u64)> {
+    fb().map(|f| (f.base as u64, (f.pitch * f.height) as u64))
+}
+
 /// Pixel rows at the top of the panel owned by the mirrored text console.
 ///
 /// `None` means the console owns no pixel rows: there is no graphics

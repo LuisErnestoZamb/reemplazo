@@ -687,8 +687,8 @@ pub(crate) mod tests {
         assert!(usb.contains("pub fn pointer_available("));
     }
 
-    /// The USB pointer is fail-soft: the driver's runtime failure latches the
-    /// pipe dead and must not halt, and a pointer probe failure is logged.
+    /// The USB pointer is fail-soft: the driver's repeated runtime failures latch
+    /// the pipe dead and must not halt, and a pointer probe failure is logged.
     #[test]
     fn the_usb_pointer_degrades_instead_of_halting() {
         let usb = code("kernel/src/usb.rs");
@@ -697,7 +697,99 @@ pub(crate) mod tests {
             !body.contains("halt()") && !body.contains("fatal("),
             "a pointer runtime failure must latch the pipe dead, never halt"
         );
-        assert!(body.contains("dead = true"));
+        assert!(body.contains("note_failure()"));
+        let note = live_block_after(&usb, "fn note_failure(", "usb.rs");
+        assert!(
+            note.contains("self.failures += 1;")
+                && note.contains("self.dead = self.failures >= MAX_FAILURES;"),
+            "a device that keeps failing must be given up"
+        );
+    }
+
+    /// A system call that waits for the network sleeps with the timer on, so
+    /// its deadline passes; and the timer keeps off the stack meanwhile.
+    #[test]
+    fn network_waits_in_system_calls_keep_the_clock_running() {
+        let netstack = code("kernel/src/netstack.rs");
+        let wait = live_block_after(&netstack, "fn wait_for_network(", "netstack.rs");
+        let hold = index_of(&wait, "WAITING.store(true", "wait_for_network");
+        let sleep = index_of(&wait, "idle_syscall()", "wait_for_network");
+        let release = index_of(&wait, "WAITING.store(false", "wait_for_network");
+        assert!(hold < sleep && sleep < release);
+
+        let resolve = live_block_after(&netstack, "pub fn resolve(", "netstack.rs");
+        assert!(resolve.contains("wait_for_network("));
+        for (path, waits) in [
+            ("kernel/src/tls.rs", 4),
+            ("kernel/src/userland/net.rs", 2),
+            ("kernel/src/userland/socket.rs", 1),
+        ] {
+            assert!(
+                code(path).matches("wait_for_network(&mut idle)").count() >= waits,
+                "{path}: a network wait lost its sleep"
+            );
+        }
+
+        let services = code("kernel/src/services.rs");
+        let tick = live_block_after(&services, "pub fn tick_timer(", "services.rs");
+        let guard = block_after(&tick, "netstack::in_use()", "tick_timer");
+        assert!(guard.contains("return;"));
+    }
+
+    /// The DHCP attempt of a machine started without a cable begins, with a
+    /// new request, when the cable is plugged in.
+    #[test]
+    fn a_late_cable_still_gets_an_address() {
+        let netstack = code("kernel/src/netstack.rs");
+        let step = live_block_after(&netstack, "pub fn lazy_dhcp_step(", "netstack.rs");
+        let link = index_of(&step, "if !self.dev.has_link()", "lazy_dhcp_step");
+        let reset = index_of(&step, ".reset();", "lazy_dhcp_step");
+        let give_up = index_of(&step, "self.sockets.remove(handle)", "lazy_dhcp_step");
+        assert!(link < reset && reset < give_up);
+        let no_link = block_after(&step, "if !self.dev.has_link()", "lazy_dhcp_step");
+        assert!(no_link.contains("return;"));
+    }
+
+    /// The timer may hand the fan back, but never in the middle of a change.
+    #[test]
+    fn a_manual_fan_is_watched_and_never_half_set() {
+        let thermal = code("kernel/src/thermal.rs");
+        for change in ["pub fn set_fan_target_rpm(", "pub fn fan_set_auto("] {
+            assert!(
+                live_block_after(&thermal, change, "thermal.rs")
+                    .contains("let _busy = SmcBusy::new();")
+            );
+        }
+        let tick = live_block_after(&thermal, "fn on_tick(", "thermal.rs");
+        assert!(tick.contains("SMC_BUSY.load(") && tick.contains("restore_auto();"));
+        let pit = code("kernel/src/pit.rs");
+        assert!(pit.contains("thermal::on_tick("), "nobody watches the fan");
+    }
+
+    /// Findings of the 2026-12-24 kernel audit that no host test can run.
+    #[test]
+    fn audit_fixes_stay_in_place() {
+        let fs = code("kernel/src/userland/fs.rs");
+        assert!(
+            fs.contains("flags: AtomicU16"),
+            "eight bits cannot hold O_APPEND"
+        );
+
+        let socket = code("kernel/src/userland/socket.rs");
+        let open = live_block_after(&socket, "fn sys_open(", "socket.rs");
+        let owned = index_of(&open, "timer_pump_armed()", "sys_open");
+        let take = index_of(&open, "listen_handle", "sys_open");
+        assert!(
+            owned < take && open[owned..take].contains("return EPERM"),
+            "a program must not take the ring-0 sshd's listener"
+        );
+
+        let windows = code("kernel/src/userland/gfx_window.rs");
+        let prune = live_block_after(&windows, "fn prune_dead_windows(", "gfx_window.rs");
+        assert!(
+            prune.contains("validate_window_surface(user).is_err()"),
+            "a window without pixels must not block every other present"
+        );
     }
 
     /// D-44 / layer-B F3: `pointer_move` is **motion-only**. The ring-3 pump
@@ -872,9 +964,9 @@ mod appletouch_pins {
     #[test]
     fn the_keyboard_route_is_isolated_from_the_trackpad_decoder() {
         let usb = code("kernel/src/usb.rs");
-        let pump = live_block_after(&usb, "fn pump(", "usb.rs");
-        let keyboard = index_of(&pump, "Report::Keyboard(raw) =>", "pump");
-        let trackpad = index_of(&pump, "Report::Trackpad(raw) =>", "pump");
+        let pump = live_block_after(&usb, "fn handle(", "usb.rs");
+        let keyboard = index_of(&pump, "Report::Keyboard(raw) =>", "handle");
+        let trackpad = index_of(&pump, "Report::Trackpad(raw) =>", "handle");
         assert!(
             keyboard < trackpad,
             "the keyboard arm must be the first dispatch arm"

@@ -239,6 +239,23 @@ impl PciIde {
         true
     }
 
+    /// `FLUSH CACHE`: `true` once the drive's write cache is on the platters.
+    pub(crate) fn flush(&self) -> bool {
+        self.select(0);
+        if self.sectors == 0 || !self.wait_bsy_clear() {
+            return false;
+        }
+        // SAFETY: PCI BAR I/O ports, as in `select`; the alternate-status
+        // reads give the drive 400 ns to raise BSY.
+        unsafe {
+            outb(self.command(), crate::ata::CMD_FLUSH_CACHE);
+            for _ in 0..4 {
+                let _ = inb(self.alt_status());
+            }
+        }
+        self.wait_drq_clear()
+    }
+
     /// Write one or more sectors, with the same one-command-per-sector
     /// and bounded-poll discipline as the legacy driver.
     pub(crate) fn write_sectors(&self, lba: u32, buf: &[u8]) -> bool {
@@ -272,6 +289,11 @@ impl PciIde {
                 let (pairs, _) = sector.as_chunks::<2>();
                 for pair in pairs {
                     outw(self.data(), u16::from_le_bytes([pair[0], pair[1]]));
+                }
+                // The drive needs 400 ns to raise BSY; until then the status
+                // still describes the moment before.
+                for _ in 0..4 {
+                    let _ = inb(self.alt_status());
                 }
                 if !self.wait_drq_clear() {
                     return false;
