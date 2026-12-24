@@ -70,6 +70,9 @@ const GRUB_BLOCKLIST: usize = 500;
 const GRUB_BLOCKLIST_TERM: usize = 488;
 const GRUB_BLOCKLIST_SEGMENT: u16 = 0x0820;
 
+/// The desktop on the installed disk, where its GRUB looks for it.
+const DESKTOP_FILE: &str = "DESKTOP.ELF";
+
 /// Read-back scratch for [`install_payload`]'s byte-exact verify — a
 /// second buffer because the network path's *source* bytes live in
 /// [`DOWNLOAD`] and must survive the comparison (the offline path
@@ -322,6 +325,21 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
         geo.sectors_per_cluster * 512
     );
 
+    // The desktop goes with whatever kernel is installed, unless the payload
+    // brings its own. The ISO's GRUB is built to start it (`DESKTOP_EARLY_CFG`).
+    let desktop = payloads
+        .desktop_image()
+        .filter(|_| {
+            !files
+                .iter()
+                .any(|file| file.name.eq_ignore_ascii_case(DESKTOP_FILE))
+        })
+        .map(|data| PayloadFile {
+            name: DESKTOP_FILE,
+            data,
+        });
+    let files = || files.iter().chain(&desktop);
+
     // --- Step 3: copy the payload (one fresh mount, write-through) ---
     {
         let dst = match fat::Fat16::mount(&part) {
@@ -329,7 +347,7 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
             Err(e) => fatal(e),
         };
         let stamp = stamp();
-        for file in files {
+        for file in files() {
             let mut path = [0u8; 101];
             let path = match qualify(file.name, &mut path) {
                 Ok(p) => p,
@@ -340,7 +358,7 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
             }
         }
     }
-    serial_println!("install: copied {} files", files.len());
+    serial_println!("install: copied {} files", files().count());
 
     // --- Step 4: re-mount p2 from scratch, read back byte-exact ---
     // Fresh `Part` + fresh `fat::Fat16`: no state from the writes
@@ -353,7 +371,7 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
         Ok(fs) => fs,
         Err(e) => fatal(e),
     };
-    for file in files {
+    for file in files() {
         let mut path = [0u8; 101];
         let path = match qualify(file.name, &mut path) {
             Ok(p) => p,

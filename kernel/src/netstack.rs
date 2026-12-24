@@ -44,6 +44,8 @@ pub use crate::sky2::LinkState;
 /// TCP10 s (smoltcp retransmits inside the window — spin counts are
 /// gone, see docs/smoltcp-eval.md §6).
 pub const OP_DEADLINE_MS: u64 = 10_000;
+/// Time between two DHCP attempts after nobody answered one.
+const DHCP_RETRY_MS: u64 = 30_000;
 /// Echo identity used everywhere (boot proof and shell `ping`): the
 /// ICMP socket is bound to it once, so replies with other ids are
 /// filtered by smoltcp itself.
@@ -600,6 +602,12 @@ pub struct Stack {
     /// stops and prints `TABSHELL_DHCP_TIMEOUT` once — the static address
     /// keeps working.
     lazy_dhcp_deadline: u64,
+    /// See [`Self::use_dhcp`].
+    dhcp_on_demand: bool,
+    /// No new DHCP attempt before this time.
+    dhcp_retry_ms: u64,
+    /// The network may have changed since the lease.
+    lease_doubtful: bool,
     /// The lazy attempt's outcome for the fixed status bar (D-54):
     /// `mmpolicy::DHCP_PENDING` until a lease or the deadline, then
     /// `DHCP_OK` or `DHCP_TIMEOUT`. Read and written only with interrupts
@@ -785,6 +793,9 @@ impl Stack {
             dhcp_handle: None,
             lazy_dhcp_active: false,
             lazy_dhcp_deadline: 0,
+            dhcp_on_demand: false,
+            dhcp_retry_ms: 0,
+            lease_doubtful: false,
             lazy_dhcp_state: mmpolicy::DHCP_PENDING,
             lazy_dhcp_address: Ipv4Address::UNSPECIFIED,
             lease: None,
@@ -1190,14 +1201,57 @@ impl Stack {
         self.lease.is_some()
     }
 
+    /// Take the address from the network's DHCP server, when a program first
+    /// needs one: starting the machine never waits for a network.
+    pub fn use_dhcp(&mut self) {
+        self.dhcp_on_demand = true;
+    }
+
+    /// Does this machine have an address to talk from? After
+    /// [`Self::use_dhcp`], this is what asks for it.
+    pub fn online(&mut self) -> bool {
+        if !self.dhcp_on_demand || (self.has_lease() && !self.lease_doubtful) {
+            return true;
+        }
+        self.poll(); // notices a cable plugged in since
+        if !self.dev.has_link() {
+            return false;
+        }
+        if clock::now_ms() >= self.dhcp_retry_ms {
+            // Each attempt holds up the program that needed it.
+            let _ = self.acquire_lease();
+            self.dhcp_retry_ms = clock::now_ms() + DHCP_RETRY_MS;
+        }
+        // An address in doubt is better than none.
+        self.has_lease()
+    }
+
+    /// [`Self::resolve`] for a program. No answer may mean that the address
+    /// belongs to another network by now, so the next use asks for a new one.
+    pub fn lookup(&mut self, name: &str) -> Option<Ipv4Address> {
+        if !self.online() {
+            return None;
+        }
+        let ip = self.resolve(name);
+        self.lease_doubtful = ip.is_none();
+        ip
+    }
+
     /// Ask the network for an address and use it instead of the static one.
     /// `false`, with the static address kept, when no server answers in time.
     pub fn acquire_lease(&mut self) -> bool {
-        let handle = self.sockets.add(dhcpv4::Socket::new());
+        let mut socket = dhcpv4::Socket::new();
+        // The default repeats a lost request only when the deadline is over.
+        let mut retry = socket.get_retry_config();
+        retry.discover_timeout = smoltcp::time::Duration::from_millis(OP_DEADLINE_MS / 4);
+        socket.set_retry_config(retry);
+        let handle = self.sockets.add(socket);
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         let mut lease = None;
+        let mut idle = 0;
         while lease.is_none() && clock::now_ms() <= deadline {
             self.poll();
+            wait_for_network(&mut idle);
             if let Some(DhcpEvent::Configured(config)) =
                 self.sockets.get_mut::<dhcpv4::Socket>(handle).poll()
             {
@@ -1238,6 +1292,7 @@ impl Stack {
         }
         serial_println!("dhcp: lease {}", lease.address);
         self.lease = Some(lease);
+        self.lease_doubtful = false;
         true
     }
 

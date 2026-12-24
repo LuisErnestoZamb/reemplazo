@@ -72,6 +72,8 @@ pub(crate) fn verify_kernel_copy() {
 pub(crate) struct Payloads {
     grub_len: usize,
     kernel_len: usize,
+    /// This boot runs the desktop, so its `hello` module is the desktop.
+    desktop: bool,
 }
 
 impl Payloads {
@@ -81,6 +83,7 @@ impl Payloads {
     pub(crate) const EMPTY: Payloads = Payloads {
         grub_len: 0,
         kernel_len: 0,
+        desktop: false,
     };
 
     /// `(boot.img, core.img)` slices of the captured GRUB module —
@@ -97,6 +100,14 @@ impl Payloads {
             unsafe { core::slice::from_raw_parts(addr_of!(GRUB_COPY) as *const u8, self.grub_len) };
         let (boot, core) = all.split_at(GRUB_BOOT_BYTES);
         Some((boot, core))
+    }
+
+    /// The desktop this boot runs, which the installed disk starts as well.
+    /// `None` on an ISO without one.
+    pub(super) fn desktop_image(&self) -> Option<&'static [u8]> {
+        self.desktop
+            .then(crate::userland::module::hello_bytes)
+            .flatten()
     }
 
     /// The kernel image bytes from the `payload` module, or `None` when
@@ -134,8 +145,8 @@ impl Payloads {
 /// installer can never pick one of two.
 pub(crate) fn capture_modules(info: &BootInfo) -> Payloads {
     let mut payloads = Payloads {
-        grub_len: 0,
-        kernel_len: 0,
+        desktop: info.modules.contains(ModuleKind::Desktop),
+        ..Payloads::EMPTY
     };
     for module in info.modules.iter() {
         let cap = match module.kind {

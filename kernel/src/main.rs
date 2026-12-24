@@ -709,8 +709,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     }
 
     if desktop {
-        // Dedicated desktop ISO: skip the internet-only boot proofs and hand
-        // the live slirp stack to the real user-desktop ELF. Local test
+        // The user ISO and the installed system: skip the internet-only boot
+        // proofs and hand the network stack to the real user-desktop ELF. Local test
         // fixtures use IP literals, so no DNS/TLS whitelist changes are needed.
         serial_println!("hw: desktop mode — entering ring-3 user-desktop");
         // Without a supported NIC nothing is registered, and every network
@@ -718,13 +718,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         if let Some(stack) = stack.as_mut() {
             crate::userland::net::register(stack);
             crate::userland::socket::register(stack);
-            if stack.dev.kind() == "e1000" {
-                stack.set_static_ipv4();
-            } else {
-                // The same desktop ISO also boots on the MacBook: use the existing
-                // wired-LAN bring-up address there rather than slirp's QEMU subnet.
-                stack.set_static_ipv4_at(hwtest::ADDR, hwtest::PREFIX, hwtest::GW);
-            }
+            stack.use_dhcp();
         } else {
             serial_println!("hw: desktop: no supported NIC — running without a network");
         }

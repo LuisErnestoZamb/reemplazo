@@ -137,7 +137,7 @@ fn without_network(args: Vec<String>) -> Vec<String> {
 }
 
 fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
-    let (prog, mut args, container, mut mock) = qemu_invocation(
+    let invocation = qemu_invocation(
         root,
         &iso_dir.join("os.iso"),
         &vm_container(root, "videotest"),
@@ -145,7 +145,47 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
         &[],
     )
     .ok_or("cannot prepare QEMU")?;
-    if !case.network {
+    let port = monitor_port(root);
+    let observer = boot(
+        root,
+        iso_dir,
+        case.label,
+        case.network,
+        invocation,
+        |observer, monitor_dir| {
+            if case.desktop {
+                tabs(port, iso_dir, monitor_dir, case.label, observer).map(drop)
+            } else {
+                console(root, iso_dir, monitor_dir, case, observer)
+            }
+        },
+    )?;
+    if let Some(mode) = case.mode
+        && !observer.lines.iter().any(|line| line.starts_with(mode))
+    {
+        return Err(format!("the kernel did not report {mode:?}"));
+    }
+    if observer.lines.iter().any(|line| line.contains(TOKEN)) {
+        return Err("the token reached the serial port".into());
+    }
+    // How the header of every JSON web token starts.
+    if observer.lines.iter().any(|line| line.contains("eyJ")) {
+        return Err("the access token reached the serial port".into());
+    }
+    Ok(())
+}
+
+/// Run one machine through `drive`, which gets the directory QEMU knows
+/// `iso_dir` by. Returns everything it said, once nothing in it was fatal.
+pub(super) fn boot(
+    root: &Path,
+    iso_dir: &Path,
+    label: &str,
+    network: bool,
+    (prog, mut args, container, mut mock): Invocation,
+    drive: impl FnOnce(&mut Observer, &str) -> Result<(), String>,
+) -> Result<Observer, String> {
+    if !network {
         args = without_network(args);
     }
     if let Some(name) = &container {
@@ -174,52 +214,37 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
     } else {
         "/iso".into()
     };
-    let verdict = if case.desktop {
-        tabs(root, iso_dir, &monitor_dir, case, &mut observer)
-    } else {
-        console(root, iso_dir, &monitor_dir, case, &mut observer)
-    };
+    let verdict = drive(&mut observer, &monitor_dir);
     stop_vm(&mut child, container.as_deref(), &mut mock);
     observer.drain();
-    let log = iso_dir.join(format!("{}-serial.log", case.label));
+    let log = iso_dir.join(format!("{label}-serial.log"));
     if let Err(e) = std::fs::write(&log, observer.lines.join("\n")) {
-        eprintln!("videotest: cannot save {}: {e}", log.display());
+        eprintln!("xtask: cannot save {}: {e}", log.display());
     }
     verdict?;
-    if let Some(mode) = case.mode
-        && !observer.lines.iter().any(|line| line.starts_with(mode))
-    {
-        return Err(format!("the kernel did not report {mode:?}"));
-    }
-    let offline = "hw: desktop: no supported NIC — running without a network";
-    if case.network == observer.lines.iter().any(|line| line.contains(offline)) {
-        return Err("the network card's presence was misreported".into());
-    }
     if observer.fatal {
         return Err("fatal marker in the serial log".into());
     }
-    if observer.lines.iter().any(|line| line.contains(TOKEN)) {
-        return Err("the token reached the serial port".into());
+    let offline = "hw: desktop: no supported NIC — running without a network";
+    if network == observer.lines.iter().any(|line| line.contains(offline)) {
+        return Err("the network card's presence was misreported".into());
     }
-    // How the header of every JSON web token starts.
-    if observer.lines.iter().any(|line| line.contains("eyJ")) {
-        return Err("the access token reached the serial port".into());
-    }
-    Ok(())
+    Ok(observer)
 }
 
-fn tabs(
-    root: &Path,
+/// The tabs are drawn and answer a click.
+pub(super) fn tabs(
+    port: u16,
     iso_dir: &Path,
     monitor_dir: &str,
-    case: &Case,
+    label: &str,
     observer: &mut Observer,
-) -> Result<(), String> {
+) -> Result<Hmp, String> {
     observer.wait_window_marker(Instant::now() + BOOT_TIMEOUT)?;
-    let mut hmp = Hmp::connect(root, Instant::now() + KEY_STEP_TIMEOUT)
+    let mut hmp = Hmp::connect_to(port, Instant::now() + KEY_STEP_TIMEOUT)
         .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
-    let host = iso_dir.join(format!("{}.ppm", case.label));
-    let monitor = format!("{monitor_dir}/{}.ppm", case.label);
+    let host = iso_dir.join(format!("{}.ppm", label));
+    let monitor = format!("{monitor_dir}/{}.ppm", label);
     let wait = |hmp: &mut Hmp, state: StripState| {
         let deadline = Instant::now() + KEY_STEP_TIMEOUT;
         loop {
@@ -236,7 +261,8 @@ fn tabs(
     let target = Hit::Tab(2);
     point_at(&mut hmp, strip_target(&first, 1024, target))?;
     click(&mut hmp)?;
-    wait(&mut hmp, StripState::new(2, Some(target)))
+    wait(&mut hmp, StripState::new(2, Some(target)))?;
+    Ok(hmp)
 }
 
 /// [`assert_strip`] for a screen with fewer colours: each channel may be off
@@ -366,13 +392,15 @@ fn console(
     )
 }
 
-fn keys(hmp: &mut Hmp, text: &str) -> Result<(), String> {
+pub(super) fn keys(hmp: &mut Hmp, text: &str) -> Result<(), String> {
     for c in text.chars() {
         let key = match c {
             '@' => "shift-2".into(),
             '.' => "dot".into(),
             '-' => "minus".into(),
+            ' ' => "spc".into(),
             '\n' => "ret".into(),
+            '\t' => "tab".into(),
             c => c.to_string(),
         };
         hmp.key(&key).map_err(|e| format!("sendkey {key}: {e}"))?;

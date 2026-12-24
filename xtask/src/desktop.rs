@@ -2,6 +2,7 @@
 
 use super::*;
 
+pub(crate) mod installed;
 pub(crate) mod video;
 use std::process::ChildStdin;
 use user_gpui::tab_strip::{Hit, Layout, Menu};
@@ -264,6 +265,10 @@ pub(crate) fn desktop_grub_config(base: &str) -> Result<String, String> {
     if !base.contains("menuentry \"reemplazo\" {") || !base.contains("    boot\n") {
         return Err("base grub.cfg no longer has the expected reemplazo entry".into());
     }
+    // The netinstall entry fetches from the test lanes' mock server.
+    let base = base
+        .split_once("menuentry \"reemplazo (netinstall)\"")
+        .map_or(base, |(before, _)| before);
     let cfg = base.replacen(
         "menuentry \"reemplazo\" {",
         "menuentry \"reemplazo-desktop\" {",
@@ -406,7 +411,11 @@ pub(crate) struct Hmp {
 
 impl Hmp {
     pub(crate) fn connect(root: &Path, deadline: Instant) -> std::io::Result<Self> {
-        let addr = ("127.0.0.1", monitor_port(root));
+        Self::connect_to(monitor_port(root), deadline)
+    }
+
+    fn connect_to(port: u16, deadline: Instant) -> std::io::Result<Self> {
+        let addr = ("127.0.0.1", port);
         loop {
             match TcpStream::connect(addr) {
                 Ok(stream) => {
@@ -2472,7 +2481,7 @@ mod tests {
 
     #[test]
     fn grub_config_loads_the_real_desktop_and_mode_flag() {
-        let base = "menuentry \"reemplazo\" {\n    multiboot2 /boot/kernel.elf\n    module2 /boot/grubpayload.bin grubpayload\n    module2 /boot/kernel.elf payload\n    boot\n}\n";
+        let base = "menuentry \"reemplazo\" {\n    multiboot2 /boot/kernel.elf\n    module2 /boot/grubpayload.bin grubpayload\n    module2 /boot/kernel.elf payload\n    boot\n}\n\nmenuentry \"reemplazo (netinstall)\" {\n    module2 /boot/install.flag install\n    boot\n}\n";
         let cfg = desktop_grub_config(base).expect("desktop GRUB config");
         assert!(cfg.contains("menuentry \"reemplazo-desktop\" {"));
         assert!(cfg.contains(
@@ -2480,6 +2489,10 @@ mod tests {
         ));
         assert!(cfg.contains("module2 /boot/kernel.elf payload"));
         assert!(!cfg.contains("module2 /boot/desktop.elf desktop"));
+        assert!(
+            !cfg.contains("install.flag"),
+            "a test entry on the user ISO"
+        );
     }
 
     #[test]

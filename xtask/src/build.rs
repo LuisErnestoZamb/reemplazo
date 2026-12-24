@@ -815,6 +815,17 @@ multiboot2 /KERNEL.ELF
 boot
 ";
 
+/// The same for a disk installed from the user ISO, which starts the desktop.
+/// The kernel takes the `desktop` flag from a module's name and never reads
+/// that module, so the one file serves for both.
+const DESKTOP_EARLY_CFG: &str = "\
+search --no-floppy --file /KERNEL.ELF --set=root
+multiboot2 /KERNEL.ELF
+module2 /DESKTOP.ELF hello
+module2 /DESKTOP.ELF desktop
+boot
+";
+
 /// Build the I1b artifacts in the tools image, the exact commands
 /// `grub-install` would use to obtain them (docs/installer.md §8.6):
 ///
@@ -837,7 +848,7 @@ const GRUB_ARTIFACTS_SH: &str = "\
 set -e
 grub-mkimage -O i386-pc -o /work/boot/core.img \
     -p '(hd0,gpt2)/boot/grub' -c /work/boot/early.cfg \
-    biosdisk part_gpt fat multiboot2 normal search search_fs_file
+    biosdisk part_gpt fat multiboot2 normal search search_fs_file $EXTRA_MODULES
 cp /usr/lib/grub/i386-pc/boot.img /work/boot/boot.img
 core=$(wc -c < /work/boot/core.img)
 [ \"$core\" -le 1048576 ]
@@ -872,6 +883,22 @@ pub(crate) fn iso_desktop(root: &Path) -> bool {
     iso_inner_ex(
         root, false, false, false, false, true, false, false, false, false, false,
     )
+}
+
+/// `cargo xtask iso-user`: the ISO for people, apart from the test ones, as
+/// `target/reemplazo.iso`. It starts the desktop, and so does a disk
+/// installed from it.
+pub(crate) fn iso_user(root: &Path) -> bool {
+    if !iso_desktop(root) {
+        return false;
+    }
+    let out = root.join("target/reemplazo.iso");
+    if let Err(e) = std::fs::copy(root.join("target/iso-root/os.iso"), &out) {
+        eprintln!("xtask: cannot write {}: {e}", out.display());
+        return false;
+    }
+    println!("iso-user: {}", out.display());
+    true
 }
 
 /// Dedicated kernel-compositor ISO. Only the exact `wm` module argument opts
@@ -1531,7 +1558,13 @@ fn iso_inner_ex(
         }
     }
     // I1b: the config embedded in the installed disk's core.img.
-    if let Err(e) = std::fs::write(iso_root.join("boot/early.cfg"), GRUB_EARLY_CFG) {
+    // The desktop needs a graphics mode, which GRUB sets through `vbe`.
+    let (early_cfg, extra_modules) = if desktop {
+        (DESKTOP_EARLY_CFG, "EXTRA_MODULES=vbe")
+    } else {
+        (GRUB_EARLY_CFG, "EXTRA_MODULES=")
+    };
+    if let Err(e) = std::fs::write(iso_root.join("boot/early.cfg"), early_cfg) {
         eprintln!("xtask: cannot write early.cfg: {e}");
         return false;
     }
@@ -1548,6 +1581,8 @@ fn iso_inner_ex(
         &[
             "run",
             "--rm",
+            "-e",
+            extra_modules,
             "-v",
             &format!("{}:/work", iso_root.display()),
             TOOLS_IMAGE,

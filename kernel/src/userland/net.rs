@@ -476,7 +476,7 @@ fn sys_dns(name_ptr: u64, name_len: u64, out_ptr: u64, out_len: u64) -> i64 {
             if tls_busy() {
                 return EPERM;
             }
-            let Some(ip) = with_stack(|s| s.resolve(name)).flatten() else {
+            let Some(ip) = with_stack(|s| s.lookup(name)).flatten() else {
                 return EAGAIN;
             };
             ip.octets()
@@ -517,6 +517,9 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     let generation = entry.generation.load(Ordering::Relaxed);
     let local_port = connection_port(LOCAL_PORT_BASE, index, generation);
     let connected = with_stack(|stack| {
+        if !stack.online() {
+            return false;
+        }
         {
             let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
             if sock.is_open() {

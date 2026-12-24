@@ -281,6 +281,9 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     // reported, not swallowed: the ring-3 sshd (D-57) treats a zero return as
     // "the listener is up", so a half-armed listener must never look healthy.
     let bound = with_stack(|stack| {
+        // Nobody can reach a machine without an address. Without one this
+        // still listens: it works once another call gets the address.
+        stack.online();
         let listen_handle: SocketHandle = stack.listen_handle;
         let sock = stack.sockets.get_mut::<tcp::Socket>(listen_handle);
         if sock.is_open() {

@@ -1018,6 +1018,19 @@ pub(crate) fn verify_installed_image(path: &Path) -> bool {
             built.len()
         ));
     }
+    // An ISO with the desktop installs it as well.
+    let desktop = repo_root().join("target/iso-root/boot/desktop.elf");
+    if desktop.exists() {
+        let Ok(want) = std::fs::read(&desktop) else {
+            return fail(format_args!("cannot read {}", desktop.display()));
+        };
+        let mut got = vec![0u8; want.len()];
+        match fs.read_file("/DESKTOP.ELF", &mut got) {
+            Ok(n) if n == want.len() && got == want => {}
+            Ok(n) => return fail(format_args!("/DESKTOP.ELF differs ({n} bytes read)")),
+            Err(e) => return fail(format_args!("/DESKTOP.ELF: {e:?}")),
+        }
+    }
     // I1b: the disk is *bootable*, not merely populated — LBA0 must be
     // the patched GRUB boot.img and p1 must hold core.img (compared
     // against the ISO-build artifact byte-for-byte, with the same block

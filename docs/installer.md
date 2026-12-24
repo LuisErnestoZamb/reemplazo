@@ -840,7 +840,9 @@ that makes "install" mean "bootable".
   `search` makes the disk independent of the BIOS drive number; the `-p` prefix sets
   `(hd0,gpt2)` as the fallback root, so a failed search still boots a single-disk machine.
   **No `/boot/grub/grub.cfg` is written to p2** — the installed disk carries only
-  `/KERNEL.ELF` (plus README/RESULT). A menu, a p2 config and `timeout` UI are later work.
+  `/KERNEL.ELF` (plus README/RESULT). A disk installed from the user ISO
+  (`cargo xtask iso-user`) also carries `/DESKTOP.ELF`, and its early config loads it.
+  A menu, a p2 config and `timeout` UI are later work.
 - **Delivery: two multiboot2 modules.** The ISO's GRUB config gained
   `module2 /boot/grubpayload.bin grubpayload` and `module2 /boot/kernel.elf payload`; the
   kernel's `install::capture_modules` copies each recognized module into a kernel-owned
