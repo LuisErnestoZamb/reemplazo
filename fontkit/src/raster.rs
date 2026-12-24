@@ -19,6 +19,10 @@
 use crate::{FontError, GlyphBitmap, MAX_GLYPH_HEIGHT, MAX_GLYPH_PIXELS, MAX_GLYPH_WIDTH};
 
 /// Most points one glyph (composite components included) may contribute.
+///
+/// `parse::validate_simple` applies this cap and [`MAX_CONTOUR_POINTS`] to the
+/// points the `glyf` table stores. [`OutlineAdapter`] applies them to the points
+/// it keeps, which are never more, so it can accept a glyph slightly over them.
 pub(crate) const MAX_POINTS: usize = 192;
 /// Most contours one glyph may have.
 pub(crate) const MAX_CONTOURS: usize = 32;
@@ -28,6 +32,10 @@ pub(crate) const MAX_CONTOUR_POINTS: usize = 96;
 pub(crate) const MAX_SEGMENTS: usize = 192;
 /// Most edge crossings accepted on one sub-scanline.
 const MAX_CROSSINGS: usize = 48;
+/// Points [`OutlineAdapter`] can hold beyond [`MAX_CONTOUR_POINTS`] while a
+/// contour is open: the implied start and the closing point, both removed
+/// when the contour ends.
+const OPEN_CONTOUR_SLACK: usize = 2;
 /// Vertical subsamples per pixel row. Horizontal coverage is exact.
 pub(crate) const SUBSAMPLES: i32 = 8;
 
@@ -109,21 +117,28 @@ impl Outline {
 /// * at most [`MAX_CONTOURS`] contours and [`MAX_CONTOUR_POINTS`] points in
 ///   one contour (each violation is a `TooManyContours`/`TooManyPoints`
 ///   refusal, never a truncated outline),
-/// * at most [`MAX_POINTS`] points overall,
+/// * at most [`MAX_POINTS`] points overall, all composite components together,
 /// * every coordinate must stay inside the `i16` range the `glyf` deltas use
 ///   (`BadOutline` — a composite offset that overflows is refused, not
 ///   saturated).
+///
+/// The stream holds more points than the `glyf` table: `ttf-parser` 0.25.1
+/// ends every contour with a segment back to its start, and spells out the
+/// on-curve midpoint implied between two consecutive off-curve points. A
+/// contour of `n` stored points arrives as up to `2n + 1`. [`flatten`]
+/// rebuilds both kinds, so the adapter drops them and never keeps more points
+/// than the table stores. A stored on-curve point that equals the implied
+/// midpoint is dropped too; the curve is the same without it.
 ///
 /// The first refusal sticks: later commands are dropped, and [`Self::finish`]
 /// surfaces it so a caller can never rasterize a half-recorded outline.
 pub(crate) struct OutlineAdapter<'a> {
     outline: &'a mut Outline,
-    points: [Pt; MAX_CONTOUR_POINTS],
-    on_curve: [bool; MAX_CONTOUR_POINTS],
+    points: [Pt; MAX_CONTOUR_POINTS + OPEN_CONTOUR_SLACK],
+    on_curve: [bool; MAX_CONTOUR_POINTS + OPEN_CONTOUR_SLACK],
     len: usize,
     open: bool,
     contours: usize,
-    total: usize,
     error: Option<FontError>,
 }
 
@@ -131,12 +146,11 @@ impl<'a> OutlineAdapter<'a> {
     pub(crate) const fn new(outline: &'a mut Outline) -> Self {
         Self {
             outline,
-            points: [Pt { x: 0, y: 0 }; MAX_CONTOUR_POINTS],
-            on_curve: [false; MAX_CONTOUR_POINTS],
+            points: [Pt { x: 0, y: 0 }; MAX_CONTOUR_POINTS + OPEN_CONTOUR_SLACK],
+            on_curve: [false; MAX_CONTOUR_POINTS + OPEN_CONTOUR_SLACK],
             len: 0,
             open: false,
             contours: 0,
-            total: 0,
             error: None,
         }
     }
@@ -156,13 +170,38 @@ impl<'a> OutlineAdapter<'a> {
     }
 
     fn flush(&mut self) -> Result<(), FontError> {
-        if self.len > 0 {
-            self.outline
-                .push_contour(&self.points[..self.len], &self.on_curve[..self.len])?;
+        let stored = self.stored_range();
+        if stored.len() > MAX_CONTOUR_POINTS {
+            return Err(FontError::TooManyPoints);
         }
+        self.outline
+            .push_contour(&self.points[stored.clone()], &self.on_curve[stored])?;
         self.len = 0;
         self.open = false;
         Ok(())
+    }
+
+    /// The pending contour without its closing point and without a start that
+    /// is only the midpoint implied between its last and first off-curve points.
+    fn stored_range(&self) -> core::ops::Range<usize> {
+        let mut end = self.len;
+        if end > 1 && self.on_curve[end - 1] && self.points[end - 1] == self.points[0] {
+            end -= 1;
+        }
+        let implied_start = end > 2
+            && !self.on_curve[1]
+            && !self.on_curve[end - 1]
+            && midpoint(self.points[end - 1], self.points[1]) == self.points[0];
+        usize::from(implied_start)..end
+    }
+
+    /// Whether the last pending point is the on-curve midpoint implied between
+    /// the off-curve point before it and `next`, also off-curve.
+    fn ends_in_midpoint_before(&self, next: Pt) -> bool {
+        self.len > 1
+            && self.on_curve[self.len - 1]
+            && !self.on_curve[self.len - 2]
+            && midpoint(self.points[self.len - 2], next) == self.points[self.len - 1]
     }
 
     fn push(&mut self, x: f32, y: f32, on_curve: bool) {
@@ -182,17 +221,17 @@ impl<'a> OutlineAdapter<'a> {
         if !(-32768.0f32..=32767.0).contains(&x) || !(-32768.0f32..=32767.0).contains(&y) {
             return Err(FontError::BadOutline);
         }
-        if self.len == MAX_CONTOUR_POINTS {
-            return Err(FontError::TooManyPoints);
-        }
-        self.total = self.total.saturating_add(1);
-        if self.total > MAX_POINTS {
-            return Err(FontError::TooManyPoints);
-        }
-        self.points[self.len] = Pt {
+        let point = Pt {
             x: x as i16,
             y: y as i16,
         };
+        if !on_curve && self.ends_in_midpoint_before(point) {
+            self.len -= 1;
+        }
+        if self.len == self.points.len() {
+            return Err(FontError::TooManyPoints);
+        }
+        self.points[self.len] = point;
         self.on_curve[self.len] = on_curve;
         self.len += 1;
         Ok(())
@@ -586,7 +625,11 @@ pub(crate) fn rasterize(
     if segs.len == 0 {
         return Ok(());
     }
-    out.set_geometry(width as u8, height as u8, left_px as i16, top_px as i16);
+    // With a tiny legal `upem` (16) one unit is two pixels, so a small box far
+    // from the origin can sit outside the `i16` pixel range.
+    let left = i16::try_from(left_px).map_err(|_| FontError::BadOutline)?;
+    let top = i16::try_from(top_px).map_err(|_| FontError::BadOutline)?;
+    out.set_geometry(width as u8, height as u8, left, top);
     scan(
         segs.as_slice(),
         width as usize,

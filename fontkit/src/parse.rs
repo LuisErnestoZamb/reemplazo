@@ -75,7 +75,8 @@ pub enum FontError {
     GlyphOutOfRange,
     /// A `glyf` entry is too short or internally inconsistent.
     BadGlyph,
-    /// An outline point, delta or composite offset leaves the `i16` range.
+    /// An outline point, delta, composite offset or bitmap position leaves the
+    /// `i16` range.
     BadOutline,
     /// The glyph exceeds the rasterizer's fixed point or contour budget.
     TooManyPoints,
@@ -113,10 +114,9 @@ fn u32_at(data: &[u8], at: usize) -> Result<u32, FontError> {
     Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-/// Validate the `cmap` table's structure: a Unicode format 4 subtable must be
-/// present and internally consistent. Which subtable the *lookup* uses is
-/// `ttf-parser`'s decision; this gate only enforces the subset contract
-/// (format 4 is the only accepted `cmap` format).
+/// Validate the `cmap` table's structure: every format 4 subtable must be
+/// internally consistent, whatever its platform. [`has_unicode_format4`] then
+/// decides whether one of them serves the lookups.
 fn validate_cmap(table: &[u8]) -> Result<(), FontError> {
     if u16_at(table, 0)? != 0 {
         return Err(FontError::BadCmap);
@@ -125,18 +125,13 @@ fn validate_cmap(table: &[u8]) -> Result<(), FontError> {
     if records == 0 || records > MAX_CMAP_RECORDS {
         return Err(FontError::BadCmap);
     }
-    let mut found = false;
     for index in 0..records {
         let record = 4 + index * 8;
-        let _platform = u16_at(table, record)?;
-        let _encoding = u16_at(table, record + 2)?;
         let offset = u32_at(table, record + 4)? as usize;
         let sub = table.get(offset..).ok_or(FontError::BadCmap)?;
         if u16_at(sub, 0)? != 4 {
             continue;
         }
-        // Windows Unicode BMP (3/1) and Unicode (0/x) are the accepted
-        // records; the structure itself must hold before any lookup runs.
         let length = usize::from(u16_at(sub, 2)?);
         let segments_x2 = u16_at(sub, 6)?;
         if segments_x2 == 0 || !segments_x2.is_multiple_of(2) {
@@ -147,12 +142,27 @@ fn validate_cmap(table: &[u8]) -> Result<(), FontError> {
         if length < needed || length > sub.len() {
             return Err(FontError::BadCmap);
         }
-        found = true;
-    }
-    if !found {
-        return Err(FontError::UnsupportedCmap);
     }
     Ok(())
+}
+
+/// Whether the lookups can reach a format 4 subtable in a Unicode record:
+/// platform 0, or Windows Unicode BMP (3/1).
+///
+/// `ttf-parser` answers, because its lookup skips every other record and stops
+/// at the first subtable it cannot parse. A format 4 subtable it never reads
+/// would leave a font that parses and maps nothing.
+///
+/// It reads the table and not a `Face`: keeping a `Face` alive in
+/// [`Font::parse`] would add 1 KiB to that function's stack frame.
+fn has_unicode_format4(table: &[u8]) -> bool {
+    use ttf_parser::cmap::{Format, Table};
+    Table::parse(table).is_some_and(|cmap| {
+        cmap.subtables.into_iter().any(|subtable| {
+            subtable.is_unicode()
+                && matches!(subtable.format, Format::SegmentMappingToDeltaValues(_))
+        })
+    })
 }
 
 /// A `ttf-parser` failure mapped onto this crate's refusal taxonomy. After the
@@ -284,6 +294,9 @@ impl<'a> Font<'a> {
         }
 
         validate_cmap(cmap)?;
+        if !has_unicode_format4(cmap) {
+            return Err(FontError::UnsupportedCmap);
+        }
 
         // Second opinion: `ttf-parser` must agree that the bytes are a face.
         // Its verdict is mapped, never surfaced raw.
@@ -445,7 +458,8 @@ impl<'a> Font<'a> {
     }
 
     /// The `glyf` structural walk for a simple glyph: bounds, monotonic
-    /// `endPts`, the fixed point/contour budgets, the flag walk and both
+    /// `endPts`, the fixed point/contour budgets (on the stored points, never
+    /// looser than [`raster::OutlineAdapter`]), the flag walk and both
     /// coordinate-delta walks. Nothing is clamped — a value that leaves its
     /// type is a refusal.
     fn validate_simple(&self, start: usize, end: usize, contours: usize) -> Result<(), FontError> {
