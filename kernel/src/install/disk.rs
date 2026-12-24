@@ -16,6 +16,8 @@ pub(super) const P2_FIRST_LBA: u64 = 4096;
 /// FAT16 ends at 65524 clusters of 32 KiB (just under 2 GiB); p2 stops at a
 /// round number below that and the rest of a larger disk stays unallocated.
 const P2_MAX_SECTORS: u64 = 4_000_000;
+/// p2 in the hybrid MBR: FAT16, found by sector number.
+const P2_MBR_TYPE: u8 = 0x0E;
 const P3_SECTORS: u64 = filestore::PARTITION_SECTORS as u64;
 /// Refuse anything smaller than this: GPT's fixed layout needs 34
 /// sectors of bookkeeping at each end, and p2 must reach FAT16's
@@ -467,15 +469,15 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
 ///    position `grub-setup` patches (`core_img + 512 - 12`).
 /// 2. **`boot.img` → LBA0.** Preserve what `grub-setup` preserves — the
 ///    DOS BPB area (`0x03..0x5a`) and the Windows-NT magic + disk
-///    signature + partition table (`0x1b8..0x1fe`, which is where the
-///    GPT protective MBR entry lives) — then patch
+///    signature (`0x1b8..0x1be`) — then make the partition table a hybrid
+///    one ([`gptwire::hybrid_records`]) with p2 active, patch
 ///    `GRUB_BOOT_MACHINE_KERNEL_SECTOR` (unaligned u64 LE) with p1's
 ///    first LBA, force `boot_drive = 0xFF`, and apply the hard-disk
 ///    drive-check workaround (`0x66..0x68` = `nop; nop`) exactly as
 ///    `grub-setup` does for a non-floppy destination.
 /// 3. **Read both back** and compare byte-exact, then require the
-///    protective MBR's `0xEE` record and `55 AA` signature still parse
-///    — the marker asserts the device, not our intent.
+///    GPT, found through the `0xEE` record, to parse — the marker
+///    asserts the device, not our intent.
 ///
 /// The installed `core.img` embeds an early config that searches for
 /// `/KERNEL.ELF` and boots it with `multiboot2` (§8.6 documents the
@@ -501,6 +503,11 @@ fn install_grub(target: &ata::Disk, payloads: &Payloads) {
     if core[510..512] != GRUB_BLOCKLIST_SEGMENT.to_le_bytes() {
         fatal_msg("grubpayload: core.img is not a diskboot image");
     }
+    let Some(records) = p2_last_lba(u64::from(target.sectors()))
+        .and_then(|last| gptwire::hybrid_records(P2_FIRST_LBA, last, P2_MBR_TYPE))
+    else {
+        fatal_msg("p2 does not fit the boot sector's table");
+    };
     let core_sectors = core.len().div_ceil(512);
     let p1_sectors = P1_LAST_LBA - P1_FIRST_LBA + 1;
     if core_sectors as u64 > p1_sectors || core_sectors < 2 {
@@ -546,7 +553,8 @@ fn install_grub(target: &ata::Disk, payloads: &Payloads) {
     let mut out = [0u8; 512];
     out.copy_from_slice(boot);
     out[GRUB_BPB_START..GRUB_BPB_END].copy_from_slice(&mbr[GRUB_BPB_START..GRUB_BPB_END]);
-    out[GRUB_NT_MAGIC..GRUB_PART_END].copy_from_slice(&mbr[GRUB_NT_MAGIC..GRUB_PART_END]);
+    out[GRUB_NT_MAGIC..GRUB_PART_START].copy_from_slice(&mbr[GRUB_NT_MAGIC..GRUB_PART_START]);
+    out[GRUB_PART_START..GRUB_PART_END].copy_from_slice(&records);
     out[GRUB_KERNEL_SECTOR..GRUB_KERNEL_SECTOR + 8].copy_from_slice(&P1_FIRST_LBA.to_le_bytes());
     out[GRUB_BOOT_DRIVE] = 0xFF;
     out[GRUB_DRIVE_CHECK] = 0x90; // nop out the jmp → run the hard-disk
@@ -556,13 +564,13 @@ fn install_grub(target: &ata::Disk, payloads: &Payloads) {
     }
 
     // (3) Read back: LBA0 byte-exact, p1's first sector byte-exact, and
-    // the protective MBR still valid (0xEE type + 55 AA signature).
+    // the GPT still found behind the new table.
     let mut check = [0u8; 512];
     if !target.read_sectors(0, &mut check) || check != out {
         fatal_msg("boot.img read back from LBA0 differs");
     }
-    if check[GRUB_PART_START + 4] != 0xEE || check[510..512] != [0x55, 0xAA] {
-        fatal_msg("protective MBR is no longer valid after boot.img");
+    if gptwire::read(&GptDev(target)).is_err() {
+        fatal_msg("the GPT is no longer found after boot.img");
     }
     let mut check_core = [0u8; 512];
     if !target.read_sectors(P1_FIRST_LBA as u32, &mut check_core) || check_core != first {

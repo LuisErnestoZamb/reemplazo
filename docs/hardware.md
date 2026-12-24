@@ -1108,6 +1108,12 @@ Estado verificado en vivo (`ssh -i ~/.ssh/mac_legacy_rescue luis@192.168.1.71`):
 
 - Disco: `sda` (FUJITSU MHW2120BH, 111.8 G), GPT con `sda1`=1 M (bios_grub),
   `sda2`=102.4 G (Debian), `sda3`=9.3 G. DVD `sr0` MATSHITADVD-R UJ-857E.
+- **LBA0 lleva un MBR híbrido** (leído el 2026-12-24): `0xEE` de 1 a 4095, luego
+  `sda2` activa (`0x80`, tipo `0x83`) y `sda3` (`0x82`). El instalador escribe la
+  misma forma desde esa fecha, con p2 activa y tipo `0x0E` (FAT16). Antes escribía
+  solo el `0xEE`, y según la documentación (wiki.debian.org/MacBook,
+  rodsbooks.com/gdisk/hybrid.html) la emulación de BIOS de Apple usa el híbrido.
+  **Sin probar en el MacBook:** ni si arranca así, ni si el tipo `0x0E` le vale.
 - firmware `MB21.88Z.00A5.B07.0706270922` (32-bit Apple EFI + BIOS emulation).
 - GRUB tiene la entrada `menuentry "reemplazo"` (kernel en
   `/boot/reemplazo/kernel.elf` + módulo `sshd.bin`); `GRUB_DEFAULT=0` (Debian),

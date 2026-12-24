@@ -228,6 +228,40 @@ fn protective_mbr_is_the_expected_shape() {
 
 // --- Protective MBR ----------------------------------------------------
 
+/// Same shape as the table that starts the MacBook2,1, with its numbers.
+#[test]
+fn hybrid_records_match_the_macbook_disk() {
+    let records = gptwire::hybrid_records(4096, 4096 + 214_843_392 - 1, 0x83).expect("fits");
+    let mut want = [0u8; 64];
+    want[..16].copy_from_slice(&[
+        0, 0, 1, 0, 0xEE, 0xFE, 0xFF, 0xFF, 1, 0, 0, 0, 0xFF, 0x0F, 0, 0,
+    ]);
+    want[16..32].copy_from_slice(&[
+        0x80, 0xFE, 0xFF, 0xFF, 0x83, 0xFE, 0xFF, 0xFF, 0, 0x10, 0, 0, 0, 0x40, 0xCE, 0x0C,
+    ]);
+    assert_eq!(records, want);
+}
+
+#[test]
+fn read_accepts_a_hybrid_table() {
+    let mut img = valid_image();
+    let records = gptwire::hybrid_records(101, 222, 0x0E).expect("fits");
+    img.corrupt(446, &records);
+    let gpt = gptwire::read(&img).expect("the GPT is still found");
+    assert_eq!(gpt.partitions().len(), 2);
+}
+
+#[test]
+fn hybrid_records_refuse_what_an_mbr_cannot_hold() {
+    let max = u64::from(u32::MAX);
+    assert!(gptwire::hybrid_records(1, 10, 0x0E).is_none());
+    assert!(gptwire::hybrid_records(10, 9, 0x0E).is_none());
+    assert!(gptwire::hybrid_records(max + 1, max + 2, 0x0E).is_none());
+    assert!(gptwire::hybrid_records(2, max + 1, 0x0E).is_none());
+    assert!(gptwire::hybrid_records(2, max, 0x0E).is_some());
+    assert!(gptwire::hybrid_records(0, u64::MAX, 0x0E).is_none());
+}
+
 #[test]
 fn read_rejects_blank_disk() {
     let img = Mem::new(IMG_BYTES);

@@ -28,9 +28,9 @@
 //!    `boot.img` (512 B) + `core.img` (built by `grub-mkimage` during
 //!    `xtask iso`); `install_grub` writes `core.img` to p1 with the
 //!    block list patched to p1's first LBA, then `boot.img` to LBA0
-//!    with the partition table preserved and the same LBA patched in
-//!    (exactly `grub-bios-setup`'s write sequence, §4/§8.6), and reads
-//!    both back. GRUB boot code is the **commit point** and goes last.
+//!    with a hybrid partition table and the same LBA patched in
+//!    (`grub-bios-setup`'s write sequence except for that table,
+//!    §4/§8.6), and reads both back. GRUB boot code is the **commit point** and goes last.
 //!
 //! ## I2: the network installer (`NETINST_OK`)
 //!

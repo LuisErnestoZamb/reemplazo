@@ -168,7 +168,7 @@ available as a PCI device in the container's QEMU 10.0.13 *(verified with
 
   | # | Type | Size | Contents |
   |---|---|---|---|
-  | — | GPT header/entries + backup | LBA0 protective MBR, LBA1 header, LBA2.. entries, backup at end | CRC32-protected |
+  | — | GPT header/entries + backup | LBA0 hybrid MBR (§8.6), LBA1 header, LBA2.. entries, backup at end | CRC32-protected |
   | p1 | `bios_grub` (EF02, GUID `21686148-6449-6e6f-744e-656564454649`) | 1 MiB @ 1 MiB | `core.img` (≈172 KB, §4.2) |
   | p2 | Microsoft Basic Data (or EFI System — GRUB doesn't care, but Basic Data is honest here) | rest of disk, 1 MiB-aligned, at most 4,000,000 sectors (FAT16's limit) | FAT32 volume (§4.3) |
 
@@ -211,8 +211,8 @@ Two artifacts, both produced **at ISO-build time**, shipped *on* the ISO:
 2. patch `boot.img`'s blocklist field with p1's first sector (field defined in
    `boot.S` — read the byte offset from the pinned GRUB source when implementing,
    do not guess);
-3. write `boot.img`'s boot-code area to LBA0 **preserving** bytes 446..510
-   (the partition table) and 510..512 (`0x55AA`).
+3. write `boot.img`'s boot-code area to LBA0 with a hybrid partition table in
+   bytes 446..510 (§8.6) and `0x55AA` in 510..512.
 
 **Ordering = commit point:** files on p2 first, GRUB boot code *last*. A power cut
 mid-install then leaves a disk that still contains whatever it had before (or nothing),
@@ -855,7 +855,8 @@ that makes "install" mean "bootable".
   `grubpayload.bin = boot.img (first 512 B) ‖ core.img`; the kernel splits at that fixed
   boundary and validates the artifacts (boot `0xEB`/`55 AA`, core ≥ 2 sectors,
   block-list terminator at 488..500, default segment `0x820` at 510).
-- **The write sequence (`install::install_grub`) = `grub-setup`'s, from its source.**
+- **The write sequence (`install::install_grub`) = `grub-setup`'s, from its source, except
+  for the partition table.**
   `grub-bios-setup` is present in the image but unusable here (it failed with
   `failed to get canonical path of '/run/host_mark/private'` on Docker Desktop macOS — it
   probes host block devices), so the kernel implements the documented patch set:
@@ -866,14 +867,15 @@ that makes "install" mean "bootable".
      `util/setup.c`'s `save_blocklists` result for contiguous sectors and its
      `GRUB_BOOT_I386_PC_KERNEL_SEG + 0x20` initial segment.
   2. **`boot.img` → LBA0** (`util/setup.c`): copy the existing sector's BPB
-     (`0x03..0x5a`) and NT-magic + disk-signature + partition table (`0x1b8..0x1fe`, which
-     holds the GPT protective MBR entry) into the artifact; patch
+     (`0x03..0x5a`) and NT-magic + disk-signature (`0x1b8..0x1be`) into the artifact; make
+     the partition table a **hybrid** one, `0xEE` up to p2 and p2 active as FAT16 (`0x0E`),
+     the shape that starts Debian on the MacBook2,1 (ours is untried there); patch
      `GRUB_BOOT_MACHINE_KERNEL_SECTOR` at **0x5c** with an *unaligned 64-bit LE* p1 LBA
      (`write_rootdev`), set `boot_drive = 0xFF` at 0x64, and replace the drive-check `jmp`
-     at **0x66** with `nop; nop` (the hard-disk workaround). The `0xEE` record and `55 AA`
-     signature survive; `gptwire::read` still parses the disk.
-  3. **Read both back** byte-exact (LBA0 whole sector, p1's first sector) and re-check the
-     protective MBR — the marker asserts the device.
+     at **0x66** with `nop; nop` (the hard-disk workaround). `gptwire::read` still parses the
+     disk through the `0xEE` record.
+  3. **Read both back** byte-exact (LBA0 whole sector, p1's first sector) and read
+     the GPT again — the marker asserts the device.
 - **Ordering = commit point.** `install_payload` already does GPT → format → files →
   fresh-mount read-back; GRUB is the final step, after every p2 byte proved. Both the
   offline and the network install end with the same `install_grub`, so `INST_OK` and

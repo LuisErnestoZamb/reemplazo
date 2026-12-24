@@ -63,8 +63,8 @@
 //! - no kernel GUID generation (the caller passes fixed GUIDs — v1
 //!   installs are byte-reproducible; per-install randomness is future
 //!   work),
-//! - MBR-style extended partitions, RAID and hybrid MBRs are out of
-//!   scope (refused, never guessed).
+//! - MBR-style extended partitions and RAID are out of scope (refused,
+//!   never guessed). In a hybrid MBR only the `0xEE` record is looked at.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -736,6 +736,27 @@ fn build_header(buf: &mut [u8; SECTOR as usize], spec: HeaderSpec) {
     buf[88..92].copy_from_slice(&spec.entries_crc.to_le_bytes());
     let crc = crc32::crc32(&buf[..HEADER_BYTES]);
     buf[16..20].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// The four partition records of a hybrid MBR: `0xEE` up to `first_lba`, then
+/// the partition the computer starts from, marked active.
+///
+/// The MacBook2,1 starts Debian from a table of this shape; whether it starts
+/// this system from ours is untried (docs/hardware.md, Fase C). GPT readers
+/// still see the `0xEE` record. `None` when the numbers do not fit an MBR.
+pub fn hybrid_records(first_lba: u64, last_lba: u64, mbr_type: u8) -> Option<[u8; 64]> {
+    let first = u32::try_from(first_lba).ok().filter(|first| *first >= 2)?;
+    let last = u32::try_from(last_lba).ok()?;
+    let count = last.checked_sub(first)? + 1;
+    let mut records = [0u8; 64];
+    // The old cylinder fields are the ones on that disk; the LBA ones count.
+    records[..8].copy_from_slice(&[0, 0, 1, 0, 0xEE, 0xFE, 0xFF, 0xFF]);
+    records[8..12].copy_from_slice(&1u32.to_le_bytes());
+    records[12..16].copy_from_slice(&(first - 1).to_le_bytes());
+    records[16..24].copy_from_slice(&[0x80, 0xFE, 0xFF, 0xFF, mbr_type, 0xFE, 0xFF, 0xFF]);
+    records[24..28].copy_from_slice(&first.to_le_bytes());
+    records[28..32].copy_from_slice(&count.to_le_bytes());
+    Some(records)
 }
 
 /// Write a complete GPT describing `partitions` to `dev` (fixed

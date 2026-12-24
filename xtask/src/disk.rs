@@ -1047,7 +1047,7 @@ pub(crate) fn verify_installed_image(path: &Path, fixtures: bool) -> bool {
     // the patched GRUB boot.img and p1 must hold core.img (compared
     // against the ISO-build artifact byte-for-byte, with the same block
     // list the kernel computes; see `verify_grub_image`).
-    if let Err(e) = verify_grub_image(&img, p1.first_lba) {
+    if let Err(e) = verify_grub_image(&img, p1.first_lba, p2) {
         return fail(e);
     }
     println!(
@@ -1182,13 +1182,14 @@ impl filestore::Disk for FilesPart {
 ///   area preserved from the image itself, `kernel_sector` =
 ///   p1's first LBA (unaligned u64 LE at 0x5c), `boot_drive = 0xFF`,
 ///   and the hard-disk drive-check workaround (`0x66..0x68` = `nop;
-///   nop`) — `grub-setup`'s exact patch set; the protective MBR's
-///   `0xEE` record and `55 AA` must survive.
+///   nop`) — `grub-setup`'s exact patch set.
 /// - p1: `core.img` padded to whole sectors with the block list at
 ///   488..512 patched (`term`, `start = p1_first + 1`, `len =
 ///   sectors - 1`, `segment = 0x820`) — the contiguous-embedding block
 ///   list `grub-setup` emits for a `bios_grub` partition.
-fn verify_grub_image(img: &MemImage, p1_first: u64) -> Result<(), String> {
+/// - The partition table is a hybrid one, written out here byte by byte: `0xEE`
+///   up to p2, then p2 active.
+fn verify_grub_image(img: &MemImage, p1_first: u64, p2: &gptwire::Partition) -> Result<(), String> {
     const BOOT_BYTES: usize = 512;
     const CORE_CAP: usize = 1 << 20;
     let path = repo_root().join("target/iso-root/boot/grubpayload.bin");
@@ -1207,7 +1208,7 @@ fn verify_grub_image(img: &MemImage, p1_first: u64) -> Result<(), String> {
         .and_then(|n| u16::try_from(n).ok())
         .ok_or("core.img block-list length does not fit u16")?;
 
-    // --- LBA0: patched boot.img, partition table preserved ---
+    // --- LBA0: patched boot.img ---
     let mbr = img.range(0, BOOT_BYTES).ok_or("LBA0 out of range")?;
     let mut expected = boot_art.to_vec();
     expected[0x03..0x5a].copy_from_slice(&mbr[0x03..0x5a]);
@@ -1219,8 +1220,23 @@ fn verify_grub_image(img: &MemImage, p1_first: u64) -> Result<(), String> {
     if mbr != expected {
         return Err("LBA0 is not the patched GRUB boot.img".into());
     }
-    if mbr[0x1be + 4] != 0xEE || mbr[510..512] != [0x55, 0xAA] {
-        return Err("protective MBR damaged by the GRUB install".into());
+    let word = |n: u64| (n as u32).to_le_bytes();
+    let table = [
+        [0, 0, 1, 0],
+        [0xEE, 0xFE, 0xFF, 0xFF],
+        word(1),
+        word(p2.first_lba - 1),
+        [0x80, 0xFE, 0xFF, 0xFF],
+        [0x0E, 0xFE, 0xFF, 0xFF],
+        word(p2.first_lba),
+        word(p2.last_lba - p2.first_lba + 1),
+    ]
+    .concat();
+    if mbr[0x1be..0x1de] != table[..] || mbr[0x1de..0x1fe] != [0; 32] {
+        return Err("LBA0 does not mark p2 as the partition to start from".into());
+    }
+    if mbr[510..512] != [0x55, 0xAA] {
+        return Err("LBA0 has no boot signature".into());
     }
 
     // --- p1: patched core.img, whole sectors ---
