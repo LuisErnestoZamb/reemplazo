@@ -164,4 +164,21 @@ mod tests {
             "main.rs",
         );
     }
+
+    /// It used to restart the computer after four minutes without a key.
+    #[test]
+    fn the_desktop_only_leaves_when_asked_to() {
+        let main = code("user/desktop/src/main.rs");
+        let leaves = |text: &str| text.matches("summary(").count();
+        assert_eq!(leaves(&main), 3, "the function and its two Esc calls");
+        let key = block_after(&main, "fn handle_key(", "main.rs");
+        let esc = block_after(key, "if key == sys::KEY_ESC", "handle_key");
+        assert_eq!(leaves(esc), 2);
+        let entry = block_after(&main, "fn main()", "main.rs");
+        let event_loop = block_after(entry, "    loop {", "main");
+        assert_eq!(leaves(event_loop), 0);
+        assert!(!event_loop.contains("sys::time("), "no timed exit");
+        let exits = main.matches("sys::exit(").count();
+        assert_eq!(exits, 4, "`summary` and three failures");
+    }
 }
