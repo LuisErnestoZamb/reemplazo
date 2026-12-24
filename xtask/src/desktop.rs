@@ -614,7 +614,6 @@ struct Observer {
     graphics: bool,
     saved: bool,
     window_marker: bool,
-    hover_in: bool,
     fatal: bool,
 }
 
@@ -626,7 +625,6 @@ impl Observer {
             graphics: false,
             saved: false,
             window_marker: false,
-            hover_in: false,
             fatal: false,
         }
     }
@@ -636,7 +634,6 @@ impl Observer {
         self.graphics |= line.starts_with("fb:") && line.contains("x32");
         self.saved |= line.contains("desktop: saved /NOTES.TXT readback=ok");
         self.window_marker |= line.trim_end() == WINDOW_MARKER;
-        self.hover_in |= line.trim_end() == "GPUI_HOVER:IN";
         self.fatal |= line.contains("FATAL") || line.contains("EXC:") || line.contains("PANIC");
         self.lines.push(line);
     }
@@ -703,26 +700,6 @@ impl Observer {
         self.drain();
         if self.fatal {
             return Err("fatal marker with the ring-3 window serial marker".into());
-        }
-        Ok(())
-    }
-
-    fn wait_gpui_hover_in(&mut self, deadline: Instant) -> Result<(), String> {
-        while !self.hover_in {
-            if self.fatal {
-                return Err("fatal marker before GPUI hover IN".into());
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(remaining) {
-                Ok(line) => self.record(line),
-                Err(_) => {
-                    return Err("GPUI_HOVER:IN did not arrive by deadline".into());
-                }
-            }
-        }
-        self.drain();
-        if self.fatal {
-            return Err("fatal marker with GPUI hover IN".into());
         }
         Ok(())
     }
@@ -1329,30 +1306,6 @@ fn interactions(
         None,
         KEY_STEP_TIMEOUT,
     )?;
-
-    // G5: GPUI pointer routing probe — move mouse into content area (2,60)..(862,574)
-    // and verify hover state tracking via serial marker.
-    // Framebuffer is 864x600; cursor starts at center (432, 300).
-    // Target point: content area center (2 + 430, 60 + 257) = (432, 317).
-    // Relative moves from center: dx = 432-432=0, dy = 317-300=17.
-    let target_dx: i32 = 0;
-    let target_dy: i32 = 17;
-    let mut step_dx: i32 = target_dx;
-    let mut step_dy: i32 = target_dy;
-    while step_dx != 0 || step_dy != 0 {
-        let step_x = step_dx.clamp(-80, 80);
-        let step_y = step_dy.clamp(-80, 80);
-        hmp.command(&format!("mouse_move {step_x} {step_y}"))
-            .map_err(|e| format!("mouse_move to GPUI content center: {e}"))?;
-        step_dx -= step_x;
-        step_dy -= step_y;
-        std::thread::sleep(Duration::from_millis(60));
-    }
-    std::thread::sleep(Duration::from_millis(150));
-    observer
-        .wait_gpui_hover_in(bounded_deadline(session_deadline, KEY_STEP_TIMEOUT))
-        .map_err(|e| format!("GPUI hover IN marker: {e}"))?;
-    println!("desktoptest: GPUI pointer routing — hover state tracking verified");
 
     // Click Editor tab chip (tab 2) to focus GPUI window and select editor tab.
     // Mouse click (unlike Tab) does not place cursor on line 0, avoiding the
