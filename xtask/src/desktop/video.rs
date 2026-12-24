@@ -5,14 +5,18 @@
 //! - a 16-bit framebuffer, and a 24-bit one with no network card: the tabs
 //!   are drawn and answer a click;
 //! - a framebuffer too small for the desktop, and none at all: the setup console takes the email and the token,
-//!   the token reaches neither the screen nor the serial port, and Escape
+//!   the token reaches neither the screen nor the serial port, the account
+//!   service answers over HTTPS when there is a network, and Escape
 //!   restarts the machine.
 
 use super::*;
 
-const EMAIL: &str = "ana@example.org";
+/// The service's own example address; nothing real is ever sent.
+const EMAIL: &str = "ana@example.com";
 const TOKEN: &str = "tok-7f3q";
 const TEXT_WINDOW: u64 = 0xb8000;
+/// DHCP, DNS, the TLS handshake under emulation and the reply.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(45);
 const TEXT_BYTES: usize = 80 * 25 * 2;
 
 struct Case {
@@ -197,6 +201,10 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
     if observer.lines.iter().any(|line| line.contains(TOKEN)) {
         return Err("the token reached the serial port".into());
     }
+    // How the header of every JSON web token starts.
+    if observer.lines.iter().any(|line| line.contains("eyJ")) {
+        return Err("the access token reached the serial port".into());
+    }
     Ok(())
 }
 
@@ -313,11 +321,28 @@ fn console(
     let masked = format!("Token:   {}_", "*".repeat(TOKEN.len()));
     expect(&mut hmp, "token", &[EMAIL, &masked])?;
     keys(&mut hmp, "\n")?;
-    expect(
-        &mut hmp,
-        "ready",
-        &["Datos completos.", "no se ha enviado nada"],
-    )?;
+    if case.network {
+        // Either answer proves the whole path. Which one the service gives to
+        // an example account is its own business.
+        let deadline = Instant::now() + SIGN_IN_TIMEOUT;
+        observer.wait_line("SETUP_SIGN_IN_DONE", deadline)?;
+        let answered = |outcome: &str| observer.lines.iter().any(|l| l.contains(outcome));
+        let answer = if answered("setup: sign-in Accepted") {
+            "Cuenta verificada."
+        } else if answered("setup: sign-in Rejected") && answered("http: status 4") {
+            "El servidor no acepto"
+        } else {
+            return Err("the account service did not answer (it needs internet)".into());
+        };
+        expect(&mut hmp, "sign-in", &[EMAIL, answer])?;
+    } else {
+        let refused = ["No hay red", &"*".repeat(TOKEN.len())];
+        expect(&mut hmp, "sign-in", &refused)?;
+        // A stray key must not hide the reason.
+        keys(&mut hmp, "x")?;
+        std::thread::sleep(Duration::from_millis(300));
+        expect(&mut hmp, "reason kept", &refused)?;
+    }
     let frame = capture_window(
         &mut hmp,
         &iso_dir.join(format!("{}.ppm", case.label)),

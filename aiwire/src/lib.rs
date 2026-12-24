@@ -33,6 +33,8 @@
 
 extern crate alloc;
 
+pub mod account;
+
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};

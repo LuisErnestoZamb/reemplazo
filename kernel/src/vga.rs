@@ -487,12 +487,24 @@ fn last_attr_offset(cols: usize, rows: usize) -> Option<usize> {
         .checked_add(CELL - 1)
 }
 
+/// While set, printed lines skip the text buffer: the screen belongs to an app
+/// that draws its own cells. Serial and the logs still get them.
+static OWNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Give the screen to an app (`true`) or back to the printed lines.
+pub fn set_owned(owned: bool) {
+    OWNED.store(owned, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// One formatted write to the text buffer, if present. Called by
 /// `serial_print!` next to the UART write; never fails.
 pub fn mirror(args: fmt::Arguments<'_>) {
     // SSH console capture: forward before the VGA sink so a captured
     // builtin's output is byte-identical to what the screen shows.
     crate::console::push(args);
+    if OWNED.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     // SAFETY: CONSOLE is written once by `init` during early boot,
     // before any mirrored print; single core (IRQ0 handlers never
     // print — see serial.rs).

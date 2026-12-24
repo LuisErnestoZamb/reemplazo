@@ -4,9 +4,10 @@
 //! It shows on a text screen, and on a graphics screen `fb` can draw on but
 //! the desktop does not fit. In a graphics mode `fb` refuses, nothing shows.
 //!
-//! It asks for the account's email and token and lists the devices that have
-//! no driver. Nothing is sent anywhere yet: the service's protocol is still to
-//! be defined (issue #35), and the screen says so.
+//! It asks for the account's email and token, checks them with the account
+//! service and lists the devices that have no driver. The list is not sent yet:
+//! that part of the service is still to be defined (issue #35), and the screen
+//! says so.
 //!
 //! What is typed goes straight into the text cells and never through
 //! `serial_println!`, which also feeds the serial port, the persistent log and
@@ -14,10 +15,11 @@
 
 use core::fmt::Write as _;
 
-use mmpolicy::setup::{Form, Input, Problem, Step, tail};
+use mmpolicy::setup::{Form, Input, Outcome, Problem, Step, tail};
 
 use crate::keyboard::Key;
-use crate::{drivers, keyboard, pci, vga};
+use crate::netstack::Stack;
+use crate::{account, drivers, keyboard, pci, vga};
 
 const NORMAL: u8 = 0x07;
 const BRIGHT: u8 = 0x0F;
@@ -66,12 +68,14 @@ impl core::fmt::Write for Row {
 }
 
 /// Run the console until Escape restarts the machine.
-pub(crate) fn run(network: bool) -> ! {
+pub(crate) fn run(mut stack: Option<&mut Stack>) -> ! {
+    let network = stack.is_some();
     // On a graphics screen too small or too large for the desktop, the text
     // cells reach the panel through the mirror.
     crate::fb::enable_mirror();
     // The last line the log writes: from here on the screen is the form's.
     serial_println!("SETUP_CONSOLE_OK");
+    vga::set_owned(true);
     vga::clear_screen();
     let mut form = Form::new();
     draw(&form, network);
@@ -91,8 +95,21 @@ pub(crate) fn run(network: bool) -> ! {
             Key::Enter | Key::Tab => Input::Enter,
             _ => continue,
         };
-        form.apply(input);
+        let sign_in = form.apply(input);
         draw(&form, network);
+        if sign_in {
+            vga::idle_flush();
+            let outcome = match stack.as_deref_mut() {
+                Some(stack) => account::login(stack, form.email.as_bytes(), form.token.as_bytes()),
+                None => Outcome::NoCard,
+            };
+            serial_println!("setup: sign-in {outcome:?}");
+            serial_println!("SETUP_SIGN_IN_DONE"); // `cargo xtask videotest` waits for it
+            form.finish(outcome);
+            // Keys typed while it was busy were not meant for the next field.
+            while keyboard::next_event().is_some() {}
+            draw(&form, network);
+        }
     }
 }
 
@@ -139,9 +156,11 @@ fn draw(form: &Form, network: bool) {
     let (attr, text) = match (form.problem, form.step) {
         (Some(Problem::Email), _) => (BAD, "Revisa el correo: debe ser como nombre@dominio.com"),
         (Some(Problem::EmptyToken), _) => (BAD, "Escribe el token."),
-        (None, Step::Ready) => (
+        (Some(Problem::SignIn(outcome)), _) => (BAD, sign_in_problem(outcome)),
+        (None, Step::Ready) => (NORMAL, "Comprobando la cuenta..."),
+        (None, Step::Done) => (
             GOOD,
-            "Datos completos. El envio aun no esta disponible: no se ha enviado nada.",
+            "Cuenta verificada. La lista de drivers aun no se puede enviar.",
         ),
         (None, _) => (NORMAL, ""),
     };
@@ -162,12 +181,28 @@ fn draw(form: &Form, network: bool) {
     line(
         rows.saturating_sub(1),
         NORMAL,
-        if form.step == Step::Ready {
-            "Enter: corregir los datos   Esc: reiniciar"
-        } else {
-            "Enter: continuar   Esc: reiniciar"
+        match form.step {
+            Step::Ready => "Enter: reintentar   Retroceso: corregir   Esc: reiniciar",
+            Step::Done => "Enter: usar otra cuenta   Esc: reiniciar",
+            Step::Email | Step::Token => "Enter: continuar   Esc: reiniciar",
         },
     );
+}
+
+fn sign_in_problem(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Rejected => {
+            "El servidor no acepto el correo o el token. Escribe el token otra vez."
+        }
+        Outcome::NoCard => "No hay red: no se puede comprobar la cuenta en este equipo.",
+        Outcome::NoAddress => "La red no dio una direccion a este equipo. Revisa el cable.",
+        Outcome::NoServer => "No se encontro api.nidevaina.com. Revisa la conexion a internet.",
+        Outcome::NoSecureConnection => {
+            "No hubo una conexion segura. Revisa la red y la fecha del equipo."
+        }
+        Outcome::ServerError(_) => "El servidor respondio con un error. Intentalo mas tarde.",
+        Outcome::Accepted => "",
+    }
 }
 
 /// Is there a wired card this kernel has a driver for?

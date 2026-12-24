@@ -1134,6 +1134,62 @@ impl Stack {
         }
     }
 
+    /// Does this machine hold an address from the network's DHCP server?
+    pub fn has_lease(&self) -> bool {
+        self.lease.is_some()
+    }
+
+    /// Ask the network for an address and use it instead of the static one.
+    /// `false`, with the static address kept, when no server answers in time.
+    pub fn acquire_lease(&mut self) -> bool {
+        let handle = self.sockets.add(dhcpv4::Socket::new());
+        let deadline = clock::now_ms() + OP_DEADLINE_MS;
+        let mut lease = None;
+        while lease.is_none() && clock::now_ms() <= deadline {
+            self.poll();
+            if let Some(DhcpEvent::Configured(config)) =
+                self.sockets.get_mut::<dhcpv4::Socket>(handle).poll()
+            {
+                let mut dns = [Ipv4Address::UNSPECIFIED; 4];
+                let dns_count = config.dns_servers.len().min(dns.len());
+                for (slot, server) in dns.iter_mut().zip(config.dns_servers.iter()) {
+                    *slot = *server;
+                }
+                lease = Some(LeaseInfo {
+                    address: config.address,
+                    router: config.router,
+                    dns,
+                    dns_count,
+                });
+            }
+        }
+        // Nothing would act on a renewal, so the client does not stay.
+        self.sockets.remove(handle);
+        let Some(lease) = lease else {
+            serial_println!("dhcp: no answer");
+            return false;
+        };
+        self.iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+            let _ = addrs.push(IpCidr::Ipv4(lease.address));
+        });
+        // The old route belonged to the old address.
+        self.iface.routes_mut().remove_default_ipv4_route();
+        if let Some(router) = lease.router {
+            let _ = self.iface.routes_mut().add_default_ipv4_route(router);
+        }
+        // A network that names no DNS server usually has it on the router.
+        let server = (lease.dns_count > 0).then_some(lease.dns[0]);
+        if let Some(server) = server.or(lease.router) {
+            self.sockets
+                .get_mut::<dns::Socket>(self.dns_handle)
+                .update_servers(&[IpAddress::Ipv4(server)]);
+        }
+        serial_println!("dhcp: lease {}", lease.address);
+        self.lease = Some(lease);
+        true
+    }
+
     /// One A-record query with a deadline: prints the old resolver's
     /// `dns: name -> ip` line and returns the first address (`None` =
     /// no answer — the shell must not die on a typo).
@@ -1165,10 +1221,8 @@ impl Stack {
                         return None;
                     }
                 }
-                Err(GetQueryResultError::Failed) => {
-                    dns_sock.cancel_query(query);
-                    return None;
-                }
+                // smoltcp already freed the query; cancelling it would panic.
+                Err(GetQueryResultError::Failed) => return None,
             }
         }
     }

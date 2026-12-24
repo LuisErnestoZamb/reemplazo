@@ -69,8 +69,28 @@ impl<const N: usize> Drop for Line<N> {
 pub enum Step {
     Email,
     Token,
-    /// Both are filled in.
+    /// Both are filled in and the service has not answered yet.
     Ready,
+    /// The service accepted them.
+    Done,
+}
+
+/// How an attempt to sign in ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Accepted,
+    /// The service answered and refused the email or the token.
+    Rejected,
+    /// There is no network card in use.
+    NoCard,
+    /// The network gave this machine no address.
+    NoAddress,
+    /// The service's name did not resolve.
+    NoServer,
+    /// No connection with a valid certificate, or it broke.
+    NoSecureConnection,
+    /// Any other HTTP status.
+    ServerError(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +105,7 @@ pub enum Input {
 pub enum Problem {
     Email,
     EmptyToken,
+    SignIn(Outcome),
 }
 
 pub struct Form {
@@ -104,10 +125,14 @@ impl Form {
         }
     }
 
-    /// Apply one key. Enter accepts the current field, and starts over once
-    /// both are filled in; Backspace on an empty token goes back to the email.
-    pub fn apply(&mut self, input: Input) {
-        self.problem = None;
+    /// Apply one key. `true` asks the caller to sign in and report back
+    /// through [`Form::finish`].
+    ///
+    /// Enter accepts the current field, repeats a sign-in that failed on the
+    /// way, and starts over after a good one. Backspace goes back a field when
+    /// there is nothing to erase.
+    pub fn apply(&mut self, input: Input) -> bool {
+        let problem = self.problem.take();
         match (self.step, input) {
             (Step::Email, Input::Char(c)) => {
                 self.email.push(c);
@@ -122,13 +147,34 @@ impl Form {
                 self.step = Step::Token;
             }
             (Step::Email, Input::Enter) => self.problem = Some(Problem::Email),
-            (Step::Token, Input::Enter) if self.token.len > 0 => self.step = Step::Ready,
-            (Step::Token, Input::Enter) => self.problem = Some(Problem::EmptyToken),
-            (Step::Ready, Input::Enter) => {
-                self.token.wipe();
-                self.step = Step::Email;
+            (Step::Token, Input::Enter) if self.token.len > 0 => {
+                self.step = Step::Ready;
+                return true;
             }
-            (Step::Ready, _) => {}
+            (Step::Token, Input::Enter) => self.problem = Some(Problem::EmptyToken),
+            (Step::Ready, Input::Enter) => return true,
+            (Step::Ready, Input::Backspace) => self.step = Step::Token,
+            (Step::Done, Input::Enter) => self.step = Step::Email,
+            // Nothing to do with it: what the screen says still holds.
+            (Step::Ready | Step::Done, _) => self.problem = problem,
+        }
+        false
+    }
+
+    /// Record how the sign-in ended. The token is kept only when trying the
+    /// same one again makes sense.
+    pub fn finish(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Accepted => {
+                self.token.wipe();
+                self.step = Step::Done;
+            }
+            Outcome::Rejected => {
+                self.token.wipe();
+                self.step = Step::Token;
+                self.problem = Some(Problem::SignIn(outcome));
+            }
+            _ => self.problem = Some(Problem::SignIn(outcome)),
         }
     }
 }
@@ -167,20 +213,48 @@ mod tests {
     }
 
     #[test]
-    fn email_then_token_then_ready() {
+    fn email_then_token_then_signed_in() {
         let mut form = Form::new();
         typed(&mut form, "ana@example.org");
         form.apply(Input::Enter);
         assert_eq!(form.step, Step::Token);
         typed(&mut form, "s3cret");
-        form.apply(Input::Enter);
+        assert!(form.apply(Input::Enter));
         assert_eq!(form.step, Step::Ready);
         assert_eq!(form.email.as_bytes(), b"ana@example.org");
         assert_eq!(form.token.as_bytes(), b"s3cret");
-        // Starting over keeps the address and forgets the token.
-        form.apply(Input::Enter);
+        form.finish(Outcome::Accepted);
+        assert_eq!((form.step, form.problem), (Step::Done, None));
+        assert!(form.token.bytes.iter().all(|&b| b == 0));
+        // Starting over keeps the address.
+        assert!(!form.apply(Input::Enter));
         assert_eq!(form.step, Step::Email);
         assert_eq!(form.email.as_bytes(), b"ana@example.org");
+    }
+
+    #[test]
+    fn a_failed_sign_in_keeps_the_token_only_to_try_it_again() {
+        let mut form = Form::new();
+        typed(&mut form, "ana@example.org");
+        form.apply(Input::Enter);
+        typed(&mut form, "tok");
+        assert!(form.apply(Input::Enter));
+        form.finish(Outcome::NoServer);
+        assert_eq!(form.problem, Some(Problem::SignIn(Outcome::NoServer)));
+        assert_eq!(form.token.as_bytes(), b"tok");
+        assert!(!form.apply(Input::Char('x')));
+        assert_eq!(form.problem, Some(Problem::SignIn(Outcome::NoServer)));
+        assert!(form.apply(Input::Enter), "Enter tries again");
+        assert_eq!(form.problem, None);
+        form.finish(Outcome::ServerError(500));
+        assert!(!form.apply(Input::Backspace));
+        assert_eq!(
+            (form.step, form.token.as_bytes()),
+            (Step::Token, &b"tok"[..])
+        );
+        assert!(form.apply(Input::Enter));
+        form.finish(Outcome::Rejected);
+        assert_eq!(form.step, Step::Token);
         assert!(form.token.bytes.iter().all(|&b| b == 0));
     }
 

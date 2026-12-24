@@ -405,6 +405,8 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
         // mutates the frame when it recognizes its own 2-byte instruction.
         13 if crate::pstate::on_probe_fault(frame) => None,
         vector @ 0..=31 => {
+            // The dump matters more than whatever app has the screen.
+            crate::vga::set_owned(false);
             serial_println!(
                 "FATAL: exception {vector} err={:#x} rip={:#x} cr2={:#x}",
                 error,

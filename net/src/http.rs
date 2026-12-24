@@ -168,6 +168,16 @@ impl ResponseParser {
         self.line_dirty = false;
     }
 
+    /// [`Self::reset`], and overwrite what the last response left behind. The
+    /// head buffer can also hold the start of the body.
+    pub fn wipe(&mut self) {
+        self.head.fill(0);
+        self.line.fill(0);
+        // Keep the compiler from dropping the stores as dead.
+        core::hint::black_box(&mut *self);
+        self.reset();
+    }
+
     /// The response status code, once the head has been parsed.
     pub fn status(&self) -> Option<u16> {
         self.status

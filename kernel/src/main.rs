@@ -21,6 +21,7 @@ extern crate alloc;
 #[macro_use]
 mod serial;
 
+mod account;
 mod ahci;
 mod apps;
 mod ata;
@@ -744,7 +745,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
                 serial_println!("hw: desktop: the console is NOT visible in this graphics mode");
                 crate::logdisk::log(0xAC, b"setup console: not visible in this graphics mode");
             }
-            setup_console::run(stack.is_some());
+            setup_console::run(stack.as_mut());
         }
         // Packet 52 I2: the desktop uses the same pointer bring-up as the tab
         // shell. USB HID boot-pointer reports cover the MacBook trackpad; the
@@ -1318,6 +1319,7 @@ fn panic(info: &PanicInfo) -> ! {
     // Restore before the dump: the machine must never print a fault at a low
     // multiplier (halt restores again as the final backstop).
     crate::pstate::restore();
+    vga::set_owned(false);
     serial_println!("PANIC: {}", info);
     halt()
 }

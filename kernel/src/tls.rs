@@ -44,6 +44,21 @@ use smoltcp::wire::Ipv4Address;
 /// Pinned trust anchor: USERTrust ECC Certification Authority (DER).
 /// sha256 = 4ff460d54b9c86dabfbcfc5712e0400d2bed3fbc4d4fbdaa86e06adcd2a9ad7a
 const ROOT_CA: &[u8] = include_bytes!("usertrust_ecc_ca.der");
+/// Second trust anchor, for the account service alone: GTS Root R4 (DER), as
+/// shipped in macOS's system roots.
+/// sha256 = 71cca5391f9e794b04802530b363e121da8a3043bb26662fea4dca7fc951a4bd
+const ACCOUNT_ROOT_CA: &[u8] = include_bytes!("gts_root_r4.der");
+
+/// The one root a host's chain must end in. Adding a root for one host does
+/// not make it trusted for the others.
+fn trust_anchor(host: &str) -> &'static [u8] {
+    if host == crate::account::HOST {
+        ACCOUNT_ROOT_CA
+    } else {
+        ROOT_CA
+    }
+}
+
 /// Encrypted-record buffer: the TLS maximum (16640) per `embedded-tls`.
 const READ_BUF: usize = 16640;
 /// Write-record buffer: our records are small (ClientHello ≈ 400 B,
@@ -404,11 +419,9 @@ static mut SOFT_REQ: [u8; SOFT_REQ_CAP] = [0; SOFT_REQ_CAP];
 /// TCP socket on the way out so the next attempt finds a connectable
 /// socket. The boot paths are untouched and byte-identical.
 ///
-/// Trust is unchanged: the same pinned USERTrust ECC root, the same
-/// hostname/chain/EKU checks. An endpoint whose chain does not
-/// terminate there (Let's Encrypt, Amazon, …) therefore fails closed
-/// with an error, not a fallback — the documented single-root caveat
-/// until the multi-root store lands.
+/// Trust: the one root [`trust_anchor`] pins for the host, and the same
+/// hostname/chain/EKU checks. An endpoint whose chain ends anywhere else
+/// (Let's Encrypt, Amazon, …) fails closed with an error, not a fallback.
 pub(crate) fn tls_open_soft<'a>(
     stack: &'a mut Stack,
     handle: SocketHandle,
@@ -469,7 +482,7 @@ pub(crate) fn tls_open_soft<'a>(
         TlsConnection::new(stream, read_buf, write_buf);
 
     let verifier: CertVerifier<'_, Aes128GcmSha256, RtcClock, CERT_SIZE> =
-        CertVerifier::new(Certificate::X509(ROOT_CA));
+        CertVerifier::new(Certificate::X509(trust_anchor(host)));
     let config = TlsConfig::new().with_server_name(host);
     if let Err(e) = tls.open(TlsContext::new(&config, verifier)) {
         // Never a halt on the user path. Recycle the transport: close
@@ -482,9 +495,9 @@ pub(crate) fn tls_open_soft<'a>(
         };
         stream.tcp().abort();
         stream.pump();
-        return Err("TLS handshake failed (endpoint chain vs pinned USERTrust root)");
+        return Err("TLS handshake failed (endpoint chain vs the root pinned for it)");
     }
-    serial_println!("tls: handshake ok (TLS 1.3, pinned USERTrust ECC root)");
+    serial_println!("tls: handshake ok (TLS 1.3, pinned root)");
     Ok(tls)
 }
 
@@ -509,7 +522,27 @@ pub(crate) fn tls_post_soft<F>(
     post: Post<'_>,
     extra_headers: &[&str],
     cap: usize,
+    on: F,
+) -> Result<(u16, usize), &'static str>
+where
+    F: FnMut(PostEvent<'_>) -> Result<ReadFlow, &'static str>,
+{
+    let mut scratch = [0u8; SCRATCH];
+    let result = post_soft(tls, host, post, extra_headers, cap, on, &mut scratch);
+    // It held the decrypted reply, which can carry a secret.
+    wipe(&mut scratch);
+    result
+}
+
+/// [`tls_post_soft`] over the caller's read buffer.
+fn post_soft<F>(
+    tls: TlsConnection<'_, Stream<'_>, Aes128GcmSha256>,
+    host: &str,
+    post: Post<'_>,
+    extra_headers: &[&str],
+    cap: usize,
     mut on: F,
+    scratch: &mut [u8; SCRATCH],
 ) -> Result<(u16, usize), &'static str>
 where
     F: FnMut(PostEvent<'_>) -> Result<ReadFlow, &'static str>,
@@ -542,9 +575,8 @@ where
     let mut status = 0u16;
     let mut head_sent = false;
     let mut body_total = 0usize;
-    let mut scratch = [0u8; SCRATCH];
     loop {
-        match tls.read(&mut scratch) {
+        match tls.read(&mut scratch[..]) {
             Ok(0) => {
                 soft_shutdown(tls);
                 return Err("transport EOF without close_notify (truncated response)");
@@ -634,6 +666,28 @@ fn soft_shutdown(tls: TlsConnection<'_, Stream<'_>, Aes128GcmSha256>) {
     stream.tcp().abort();
     stream.pump();
     serial_println!("tls: soft connection closed (RST, no TIME-WAIT)");
+}
+
+/// Overwrite a buffer that held a secret.
+pub(crate) fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    // Keep the compiler from dropping the stores as dead.
+    core::hint::black_box(bytes);
+}
+
+/// Wipe what a finished [`tls_post_soft`] left in the shared buffers: the
+/// request, and the reply as decrypted and as parsed. Call it with no session open.
+pub(crate) fn wipe_buffers() {
+    // SAFETY: the statics of this module have one user at a time on the single
+    // core (see `READ_STORAGE`), and `tls_post_soft` consumed its session, so
+    // nothing borrows them here.
+    unsafe {
+        wipe(&mut *addr_of_mut!(READ_STORAGE));
+        wipe(&mut *addr_of_mut!(WRITE_STORAGE));
+        wipe(&mut *addr_of_mut!(STAGING));
+        wipe(&mut *addr_of_mut!(SOFT_REQ));
+        (*addr_of_mut!(PARSER)).wipe();
+    }
 }
 
 /// The exchange all entry points share: send `request` (a complete
