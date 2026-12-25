@@ -2410,28 +2410,6 @@ pub const fn may_park_yield(switched: bool) -> bool {
     !switched
 }
 
-// --- Combined-mode service pump policy (packet 46, §8 F3) -------------------
-
-/// Whether one bounded services step is due in this PIT tick.
-///
-/// This is the cadence gate for the tabshell combined-mode pump (packet 46
-/// §2 increment 3): at most **one** stack poll per PIT tick, on the shell's
-/// own yield. The packet pins the exact predicate — `now != 0 && last != now`
-/// — so the tick-gate vectors below are written against those two clauses,
-/// not against a re-derived rule (the critic's F3).
-///
-/// Fail-closed rules:
-/// - `now_tick == 0` is "the PIT is not armed": a frozen clock never fires.
-/// - `last_tick == now_tick` is "already pumped this tick": never twice.
-/// - Any other pair is a new observation and fires **once**; `last` is then
-///   updated to `now`, so even a wrapped/backwards tick cannot make the pump
-///   fire repeatedly inside one tick. The raw boolean complement of
-///   [`should_park_yield`] would fire on a frozen clock; this does not, which
-///   is exactly why the two clauses are written out.
-pub const fn service_due(last_tick: u64, now_tick: u64) -> bool {
-    now_tick != 0 && last_tick != now_tick
-}
-
 // --- Listener half-open policy (D-58) ---------------------------------------
 
 /// How long a service listener may sit in the half-open state (SYN received,
@@ -2453,7 +2431,7 @@ const _: () = assert!(HALF_OPEN_DEADLINE_MS >= 1_000);
 
 /// Has a half-open listener's deadline expired? `deadline_ms == 0` means
 /// "no half-open observed", so a zeroed field never fires — the same
-/// frozen-clock fail-closed rule as [`service_due`].
+/// frozen-clock fail-closed rule as [`report_due`].
 pub const fn half_open_expired(deadline_ms: u64, now_ms: u64) -> bool {
     deadline_ms != 0 && now_ms >= deadline_ms
 }
@@ -2556,7 +2534,7 @@ pub const fn stalled_frame_step(count: u32, counted_frame: u16, frame: u16) -> (
     }
 }
 
-// --- Fault-resume policy (tab-shell packet §7-F1, D-47) ---------------------
+// --- Fault-resume policy (D-47) ---------------------
 
 /// Which frame a CPL3 fault must resume.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2678,127 +2656,6 @@ pub fn clamp_cursor_x(x: i32, framebuffer_width: u32) -> i32 {
 ///   `last_ms`, so the next forward observation reports normally.
 pub const fn report_due(last_ms: u64, now_ms: u64, period_ms: u64) -> bool {
     period_ms != 0 && now_ms != 0 && now_ms >= last_ms.saturating_add(period_ms)
-}
-
-// --- The fixed status bar (D-54) -------------------------------------------
-
-/// DHCP outcome shown by the status bar: the lazy attempt is armed and no
-/// answer has arrived yet.
-pub const DHCP_PENDING: u8 = 0;
-/// DHCP outcome: a lease was accepted; the address is meaningful.
-pub const DHCP_OK: u8 = 1;
-/// DHCP outcome: the attempt's deadline passed without a lease.
-pub const DHCP_TIMEOUT: u8 = 2;
-
-/// Status-bar redraw cadence in PIT ticks (100 Hz → one redraw every five
-/// seconds, the same window the idle percentage averages over).
-pub const STATUS_BAR_PERIOD_TICKS: u64 = 500;
-
-/// Is the status-bar redraw due at `now_tick`? Units are PIT ticks; the
-/// rules are [`report_due`]'s: zero now (the PIT is not armed) never draws,
-/// and a backwards tick never fires.
-pub const fn status_bar_due(last_tick: u64, now_tick: u64) -> bool {
-    report_due(last_tick, now_tick, STATUS_BAR_PERIOD_TICKS)
-}
-
-/// Fixed-capacity writer for the status-bar row: writes what fits and drops
-/// the rest. The bar is ONE screen row, so truncation is the only
-/// alternative to wrapping into a scroll.
-struct BarWriter<'a> {
-    buf: &'a mut [u8],
-    len: usize,
-}
-
-impl core::fmt::Write for BarWriter<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let room = self.buf.len().saturating_sub(self.len);
-        let n = s.len().min(room);
-        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
-        self.len += n;
-        Ok(())
-    }
-}
-
-/// One status-bar snapshot: the values the kernel sampled for this redraw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StatusBar {
-    /// The parked-tick window, 0..=100.
-    pub idle_percent: u8,
-    /// Driver-boundary frame counters.
-    pub tx: u64,
-    pub rx: u64,
-    pub err: u64,
-    /// One of [`DHCP_PENDING`], [`DHCP_OK`], [`DHCP_TIMEOUT`].
-    pub dhcp: u8,
-    /// The sshd listener is armed.
-    pub sshd_up: bool,
-    /// CPU temperature in C, `None` when the DTS gave no valid reading.
-    pub temp_c: Option<u8>,
-    /// Fan tachometer RPM, `None` when the Apple SMC did not answer.
-    pub fan_rpm: Option<u16>,
-}
-
-impl StatusBar {
-    /// Compose the fixed bar into `out`, returning the written length
-    /// (never more than `out.len()`; a longer line is truncated, never
-    /// wrapped):
-    ///
-    /// `idle: NN%  net: tx=T rx=R err=E  dhcp: pending|OK|TIMEOUT  sshd: up  temp: NC fan: Nrpm`
-    ///
-    /// The double spaces are field separators the lane parser relies on.
-    /// Every input is a snapshot value, so the function is pure and
-    /// host-testable; the kernel draws the row and mirrors it to serial.
-    pub fn render(&self, out: &mut [u8]) -> usize {
-        use core::fmt::Write as _;
-        let mut writer = BarWriter { buf: out, len: 0 };
-        let Self {
-            idle_percent,
-            tx,
-            rx,
-            err,
-            dhcp,
-            sshd_up,
-            temp_c,
-            fan_rpm,
-        } = *self;
-        let _ = write!(
-            writer,
-            "idle: {idle_percent}%  net: tx={tx} rx={rx} err={err}  dhcp: "
-        );
-        match dhcp {
-            DHCP_OK => {
-                let _ = write!(writer, "OK");
-            }
-            DHCP_TIMEOUT => {
-                let _ = write!(writer, "TIMEOUT");
-            }
-            // Pending, and any unknown state, reads as pending: the bar never
-            // claims a lease it does not have.
-            _ => {
-                let _ = write!(writer, "pending");
-            }
-        }
-        let _ = write!(writer, "  sshd: {}", if sshd_up { "up" } else { "down" });
-        // Thermal telemetry last: the row truncates at the console width, so
-        // the boot-critical fields keep their columns on a narrow console.
-        match temp_c {
-            Some(temp) => {
-                let _ = write!(writer, "  temp: {temp}C");
-            }
-            None => {
-                let _ = write!(writer, "  temp: --");
-            }
-        }
-        match fan_rpm {
-            Some(rpm) => {
-                let _ = write!(writer, " fan: {rpm}rpm");
-            }
-            None => {
-                let _ = write!(writer, " fan: --");
-            }
-        }
-        writer.len
-    }
 }
 
 // --- CPU power and thermal policy (the fan fix) ---------------------------
@@ -4714,63 +4571,6 @@ mod power_thermal_tests {
         // A zero target is unusable even if the readout would "fit".
         assert_eq!(dts_celsius(0, Some(0)), None);
     }
-
-    fn bar(dhcp: u8, sshd_up: bool, temp_c: Option<u8>, fan_rpm: Option<u16>) -> StatusBar {
-        StatusBar {
-            idle_percent: 94,
-            tx: 12,
-            rx: 3,
-            err: 0,
-            dhcp,
-            sshd_up,
-            temp_c,
-            fan_rpm,
-        }
-    }
-
-    fn assert_bar(bar: StatusBar, expected: &str) {
-        let mut out = [0u8; 160];
-        let len = bar.render(&mut out);
-        assert_eq!(core::str::from_utf8(&out[..len]).unwrap(), expected);
-    }
-
-    /// The shipped shape, thermal fields included, exactly as the lane
-    /// parser expects it.
-    #[test]
-    fn the_bar_carries_the_thermal_fields() {
-        assert_bar(
-            bar(DHCP_OK, true, Some(58), Some(1793)),
-            "idle: 94%  net: tx=12 rx=3 err=0  dhcp: OK  sshd: up  temp: 58C fan: 1793rpm",
-        );
-        assert_bar(
-            bar(DHCP_TIMEOUT, false, Some(100), Some(6200)),
-            "idle: 94%  net: tx=12 rx=3 err=0  dhcp: TIMEOUT  sshd: down  temp: 100C fan: 6200rpm",
-        );
-    }
-
-    /// An absent thermal source renders a placeholder, never a fabricated 0.
-    #[test]
-    fn the_bar_shows_placeholders_when_thermal_sources_are_absent() {
-        assert_bar(
-            bar(DHCP_PENDING, false, None, None),
-            "idle: 94%  net: tx=12 rx=3 err=0  dhcp: pending  sshd: down  temp: -- fan: --",
-        );
-        assert_bar(
-            bar(DHCP_OK, true, Some(58), None),
-            "idle: 94%  net: tx=12 rx=3 err=0  dhcp: OK  sshd: up  temp: 58C fan: --",
-        );
-    }
-
-    /// The bar is ONE row: every capacity truncates, never wraps or panics.
-    #[test]
-    fn the_bar_truncates_instead_of_wrapping() {
-        let bar = bar(DHCP_OK, true, Some(58), Some(1793));
-        let mut out = [0u8; 160];
-        for cap in 0..=out.len() {
-            let len = bar.render(&mut out[..cap]);
-            assert!(len <= cap, "cap {cap} wrote {len}");
-        }
-    }
 }
 
 // --- F0 netinstall target selection (packet 51) ---------------------------
@@ -4812,30 +4612,6 @@ pub fn pick_netinstall_target(is_target: &[bool]) -> NetinstallTargetPick {
 #[cfg(test)]
 mod hwauto_tests {
     use super::*;
-
-    /// The pump fires once per tick, never on a frozen clock, never twice in
-    /// one tick, and never on a tick that did not change. The `now == 0` row
-    /// is the precision F3 asks for: the raw complement of
-    /// `should_park_yield` would fire there, a service pump must not.
-    #[test]
-    fn service_due_matches_the_pump_predicate() {
-        assert!(service_due(0, 1));
-        assert!(service_due(41, 42));
-        assert!(!service_due(0, 0), "a frozen PIT must not pump");
-        assert!(!service_due(42, 42), "one pump per tick, not per yield");
-        // The packet's exact predicate is `last != now`; a wrapped/backwards
-        // tick is one new observation (the caller then stores `now`, so it
-        // cannot repeat inside the tick).
-        assert!(service_due(7, 5));
-        assert!(!service_due(u64::MAX, u64::MAX));
-        // Both functions share the same-tick rule; they disagree only at
-        // `now == 0`, by design.
-        for (last, now) in [(0u64, 0u64), (0, 1), (3, 3), (3, 4), (9, 2)] {
-            if now != 0 {
-                assert_eq!(service_due(last, now), !should_park_yield(last, now));
-            }
-        }
-    }
 
     /// The half-open listener bound: a zeroed deadline never fires (the
     /// field's "none observed" value), the deadline itself is inclusive at

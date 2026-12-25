@@ -69,7 +69,6 @@ mod shell;
 mod sky2;
 mod ssh;
 mod sshd;
-mod status_bar;
 mod thermal;
 mod tick_stack;
 mod tls;
@@ -149,12 +148,6 @@ fn desktop_mode(info: &BootInfo) -> bool {
 /// exercised on real hardware.
 fn shell_mode(info: &BootInfo) -> bool {
     info.modules.contains(ModuleKind::Shell)
-}
-
-/// True when GRUB passed a `tabshell` module: enter the Fase-1 ring-3 tab
-/// shell directly. No NIC is required — the shell makes no network call.
-fn tabshell_mode(info: &BootInfo) -> bool {
-    info.modules.contains(ModuleKind::TabShell)
 }
 
 /// True when GRUB passed a `wm` module: run the kernel-owned pixel/window
@@ -241,8 +234,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     let demo = demo_mode(&boot);
     let desktop = desktop_mode(&boot);
     let shell = shell_mode(&boot);
-    let tabshell = tabshell_mode(&boot);
-    if sshd_len.is_some() && !tabshell {
+    if sshd_len.is_some() && !desktop {
         hwtest::start_watchdog();
     }
     let wm = wm_mode(&boot);
@@ -516,7 +508,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // sky2 — `sky2::init` prints nothing when the device is absent.
     let nic = crate::e1000::init(scan)
         .map(netstack::Nic::e1000)
-        .or_else(|| crate::sky2::init(scan, !desktop && !tabshell).map(netstack::Nic::sky2));
+        .or_else(|| crate::sky2::init(scan, !desktop).map(netstack::Nic::sky2));
     if let Some(nic) = nic.as_ref() {
         crate::drivers::nic_is_up(nic.kind());
     }
@@ -628,11 +620,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // Hardware bring-up mode: an `sshd` module means "serve sshd on
     // the real LAN instead of running the smoke chain" — the only
     // observability channel this machine has (no serial port).
-    // A boot carrying **both** flags is the combined tab-shell mode
-    // (packet 46): the shell wins and owns the services pump, so this
-    // branch is tabshell-exclusive.
+    // With the desktop the service runs beside it, below.
     if let Some(len) = sshd_len
-        && !tabshell
+        && !desktop
     {
         // Black-screen diagnosis (MacBook2,1 GMA950): dump MTRR/PAT/PCI-BAR
         // state and run an aperture readback test. The output lands in the
@@ -747,6 +737,30 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         } else {
             serial_println!("hw: desktop: no supported NIC — running without a network");
         }
+        let ask_first =
+            boot.modules.contains(ModuleKind::Account) && setup_console::is_needed(stack.as_ref());
+        if let Some(len) = sshd_len {
+            // SAFETY: `SSHD_MODULE` is written once by `capture_sshd_module`,
+            // before the allocator exists, and `len` is what it wrote; single
+            // core, only read here.
+            let raw = unsafe {
+                core::slice::from_raw_parts(core::ptr::addr_of!(SSHD_MODULE) as *const u8, len)
+            };
+            match (stack.as_mut(), crate::keyfile::module_config(raw)) {
+                _ if crate::userland::module::sshd3_bytes().is_none() => {
+                    serial_println!("hw: desktop: no `sshd3` module — no remote access");
+                }
+                (Some(stack), Some(cfg)) => {
+                    let netlog = boot.modules.contains(ModuleKind::Netlog);
+                    crate::services::start_beside_desktop(stack, &cfg, netlog);
+                }
+                (None, _) => serial_println!("hw: desktop: no network — no remote access"),
+                (_, None) => {
+                    serial_println!("hw: desktop: `sshd` is not 64 bytes — no remote access");
+                }
+            }
+        }
+        let network = stack.is_some();
         keyboard::init();
         if !gfx::available() {
             serial_println!("hw: desktop: no graphics screen it fits on — setup console");
@@ -761,11 +775,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
                 serial_println!("hw: desktop: the console is NOT visible in this graphics mode");
                 crate::logdisk::log(0xAC, b"setup console: not visible in this graphics mode");
             }
-            setup_console::run(stack.as_mut(), false);
+            setup_console::run(network, false);
             halt(); // it only returns for the desktop
         }
-        if boot.modules.contains(ModuleKind::Account) && setup_console::is_needed(stack.as_ref()) {
-            setup_console::run(stack.as_mut(), true);
+        if ask_first {
+            setup_console::run(network, true);
         }
         // Packet 52 I2: the desktop uses the same pointer bring-up as the tab
         // shell. USB HID boot-pointer reports cover the MacBook trackpad; the
@@ -789,56 +803,6 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         }
         crate::userland::boot_proof(false);
         serial_println!("FATAL: desktop: user-desktop module missing");
-        halt();
-    }
-
-    if tabshell {
-        // Fase-1 tab shell (D-40/D-44): a ring-3 process owns the console and
-        // the compositor, draws the tab bar and the Home tab, and hosts the
-        // app tabs it spawns itself. **No NIC is required** — the shell makes
-        // no network call, so this branch precedes the whole network chain
-        // and only depends on the paths already proved by BOOT_OK..E1000_OK.
-        serial_println!("hw: tabshell mode — entering ring-3 tab shell");
-        keyboard::init();
-        // F1.5 (D-49): the built-in pointer. The USB HID boot-pointer driver
-        // (the MacBook's trackpad path, F1.5b) is already enumerated by
-        // `usb::init` during the boot chain; the i8042 AUX bring-up is the
-        // secondary path for external PS/2 mice. Both are soft failures — no
-        // pointer input must never block the keyboard-only boot.
-        mouse::init();
-        if !mouse::available() && !usb::pointer_available() {
-            serial_println!("TABSHELL_MOUSE_UNAVAILABLE");
-        }
-        // Combined mode (packet 46): the same boot carrying the 64-byte
-        // `sshd` module turns the shell into the remote console — static
-        // address, sshd/netlog listeners, lazy DHCP and the service pump
-        // that runs from `sys_yield`. Every failure here is one serial line,
-        // never a halt: the keyboard-only shell is the fallback.
-        if let Some(len) = sshd_len {
-            // SAFETY: `SSHD_MODULE` is written once by
-            // `capture_sshd_module` before the allocator exists; single
-            // core, interrupts still off during capture, read-only here.
-            let raw = unsafe {
-                core::slice::from_raw_parts(core::ptr::addr_of!(SSHD_MODULE) as *const u8, len)
-            };
-            match crate::keyfile::module_config(raw) {
-                Some(cfg) => match stack.as_mut() {
-                    Some(stack) => crate::services::arm(stack, cfg),
-                    None => serial_println!(
-                        "hw: tabshell: no NIC — network services stay off (keyboard-only shell)"
-                    ),
-                },
-                None => serial_println!(
-                    "hw: tabshell: sshd module malformed (want 64 bytes) — network services stay off"
-                ),
-            }
-        }
-        // The framebuffer mirror and the compositor are installed here, and
-        // console ownership transfers to the spawned shell (load.rs). The
-        // mirror stays on: the tabshell's scene keeps the console band.
-        crate::userland::sched::reboot_on_exit();
-        crate::userland::boot_proof(true);
-        serial_println!("FATAL: tabshell: tab-shell module missing");
         halt();
     }
 

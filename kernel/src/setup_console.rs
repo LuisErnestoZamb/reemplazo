@@ -14,6 +14,10 @@
 //! What is typed goes straight into the text cells and never through
 //! `serial_println!`, which also feeds the serial port, the persistent log and
 //! the network log. The code is covered with asterisks once it is sent.
+//!
+//! On a boot with remote access (`crate::services`) the service runs while this
+//! console waits for a key, and not while it uses the network or the disk.
+//! Nobody gets a picture of this screen (`crate::screenshot`).
 
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -26,6 +30,7 @@ use mmpolicy::setup::{
 
 use crate::keyboard::Key;
 use crate::netstack::{self, Stack};
+use crate::userland::{socket, turn};
 use crate::{account, clock, drivers, keyboard, pci, session, vga};
 
 pub(crate) const NORMAL: u8 = 0x07;
@@ -92,7 +97,9 @@ fn is_list_new() -> bool {
 /// Run the console. `desktop` says that the desktop comes next: then it returns
 /// once there is a session. There is no other way past the sign-in, and Escape
 /// restarts the machine, or while the service is being asked stops that.
-pub(crate) fn run(mut stack: Option<&mut Stack>, desktop: bool) {
+///
+/// `network`: a card is registered with [`socket::register`].
+pub(crate) fn run(network: bool, desktop: bool) {
     // On a graphics screen too small or too large for the desktop, the text
     // cells reach the panel through the mirror.
     crate::fb::enable_mirror();
@@ -101,18 +108,18 @@ pub(crate) fn run(mut stack: Option<&mut Stack>, desktop: bool) {
     // The last line the log writes: from here on the screen is the form's.
     serial_println!("SETUP_CONSOLE_OK");
     vga::set_owned(true);
-    let network = stack.is_some();
     let mut next = Screen::first(session::exists(), network && is_list_new());
     loop {
-        next = match (next, stack.as_deref_mut()) {
-            (Screen::SignIn, stack) => {
-                let signed_in = sign_in(stack, desktop);
+        next = match next {
+            Screen::SignIn => {
+                let signed_in = sign_in(network, desktop);
                 Screen::after_sign_in(signed_in, network && is_list_new())
             }
-            (Screen::List, Some(stack)) => Screen::after_list(offer_list(stack)),
+            Screen::List if network => Screen::after_list(offer_list()),
             // Nothing is asked about the list without a network.
-            (Screen::List, None) | (Screen::Leave, _) => {
+            Screen::List | Screen::Leave => {
                 if desktop {
+                    wait_for_services();
                     vga::clear_screen();
                     vga::set_owned(false);
                     return;
@@ -131,14 +138,33 @@ fn wait_key() -> Key {
         if let Some(key) = keyboard::next_event() {
             return key;
         }
-        crate::power::idle();
+        if !turn::from_boot() {
+            crate::power::idle();
+        }
+    }
+}
+
+/// Wait until no remote command is half done. From then to the next
+/// [`wait_key`] this console has the network, the disk and the deep stack to
+/// itself.
+fn wait_for_services() {
+    while netstack::in_use() {
+        if !turn::from_boot() {
+            crate::power::idle();
+        }
     }
 }
 
 /// Ask the service through `f`, for as long as one attempt may take.
-fn ask(f: impl FnOnce() -> Outcome) -> Outcome {
+fn ask(f: impl FnOnce(&mut Stack) -> Outcome) -> Outcome {
     vga::idle_flush();
-    let (outcome, cancelled) = netstack::cancellable(ATTEMPT_MS, f);
+    wait_for_services();
+    // The timer keeps off the stack too.
+    netstack::hold(true);
+    let (outcome, cancelled) = netstack::cancellable(ATTEMPT_MS, || {
+        socket::with_stack(f).unwrap_or(Outcome::NoCard)
+    });
+    netstack::hold(false);
     // Keys typed while it was busy were not meant for what comes next.
     while keyboard::next_event().is_some() {}
     outcome.or_cancelled(cancelled)
@@ -146,8 +172,7 @@ fn ask(f: impl FnOnce() -> Outcome) -> Outcome {
 
 /// Returns with a session: `true` for a new one, and `false` for the one there
 /// was, when the user leaves.
-fn sign_in(mut stack: Option<&mut Stack>, desktop: bool) -> bool {
-    let network = stack.is_some();
+fn sign_in(network: bool, desktop: bool) -> bool {
     // Somebody whose old session is no longer good may go on with it.
     let optional = session::exists();
     let mut form = Form::new();
@@ -155,7 +180,12 @@ fn sign_in(mut stack: Option<&mut Stack>, desktop: bool) -> bool {
     draw(&form, network, desktop, optional);
     loop {
         let input = match wait_key() {
-            Key::Esc if optional => return false,
+            Key::Esc if optional => {
+                // Nobody may find a code typed in part, here or on the panel.
+                form.code.wipe();
+                vga::clear_screen();
+                return false;
+            }
             Key::Esc => {
                 form.code.wipe();
                 crate::power::reboot();
@@ -170,9 +200,10 @@ fn sign_in(mut stack: Option<&mut Stack>, desktop: bool) -> bool {
         if !send {
             continue;
         }
-        let outcome = match stack.as_deref_mut() {
-            Some(stack) => ask(|| account::login(stack, form.code.as_bytes())),
-            None => Outcome::NoCard,
+        let outcome = if network {
+            ask(|stack| account::login(stack, form.code.as_bytes()))
+        } else {
+            Outcome::NoCard
         };
         serial_println!("setup: sign-in {outcome:?}");
         form.finish(outcome, clock::now_ms());
@@ -206,7 +237,7 @@ fn rest(network: bool) {
 
 /// Show the list and send it if the user says so. `true` when they want to
 /// sign in again first.
-fn offer_list(stack: &mut Stack) -> bool {
+fn offer_list() -> bool {
     let missing = Missing::find();
     let mut list = List::new();
     let mut top = 0;
@@ -234,7 +265,7 @@ fn offer_list(stack: &mut Stack) -> bool {
             ListAction::Nothing => {}
             ListAction::Send => {
                 draw_list(&list, &missing, top, true);
-                let outcome = ask(|| {
+                let outcome = ask(|stack| {
                     session::with(|session| {
                         account::send_list(stack, session.credential, &missing.sendable)
                     })
@@ -247,6 +278,7 @@ fn offer_list(stack: &mut Stack) -> bool {
                 list.finish(outcome, clock::now_ms());
             }
             ListAction::Decline => {
+                wait_for_services();
                 session::choose(Choice::Declined, &missing.sendable);
                 serial_println!("setup: list declined");
                 return false;
@@ -522,7 +554,7 @@ fn draw_list(list: &List, missing: &Missing, top: usize, sending: bool) -> usize
     }
     let keys = match list.step {
         _ if sending => "Esc: cancelar",
-        ListStep::Ask => "S: enviarla   N: no enviarla",
+        ListStep::Ask => "S: enviarla   N o Esc: no enviarla",
         ListStep::Sent => "Enter: continuar",
         ListStep::Failed(_) => "Enter: reintentar   Esc: seguir sin enviarla",
         ListStep::SignInAgain => "Enter: iniciar sesion   Esc: seguir sin enviarla",

@@ -843,18 +843,6 @@ pub(crate) fn on_tick(busy: bool) {
     }
 }
 
-/// An explicit boost signal (a user-input event or a network packet burst).
-/// Raises to the firmware's max P-state and resets the decay budget. No-op
-/// when the governor is off. The PIT busy-tick path also raises, but this
-/// lets a source that knows it saw input/traffic boost immediately.
-pub(crate) fn boost() {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    DECAY.store(mmpolicy::GOVERNOR_DECAY_TICKS, Ordering::Relaxed);
-    raise();
-}
-
 /// Force the firmware's max P-state: used on panic/halt paths so a fault dump
 /// or a final park never sits at the low multiplier. Idempotent, fail-soft.
 pub(crate) fn restore() {

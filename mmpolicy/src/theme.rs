@@ -1,11 +1,8 @@
 //! The dark-gray theme: one palette, one spacing scale, one interactive-state
 //! model — pure constants and invariants.
 //!
-//! Before this module there were two disagreeing hardcoded sets: the kernel
-//! compositor's `kernel/src/gfx/compositor.rs` constants and the tab shell's
-//! literals (`userlib`/`user/tabshell/src/lib.rs`). This module is now the
-//! single **role** vocabulary both sides name; the kernel already re-exports
-//! it, and the ring-3 apps consume it through the same `mmpolicy` symlink in
+//! The single **role** vocabulary that the kernel's compositor and the ring-3
+//! programs name; the kernel re-exports it, and the ring-3 apps consume it through the same `mmpolicy` symlink in
 //! their own repository.
 //!
 //! # What is ratified here (2026 UI redesign: dark-gray browser-style)
@@ -440,7 +437,7 @@ mod tests {
     }
 
     /// Eight chips plus their gaps fit the narrowest supported framebuffer
-    /// width (800 px), which is the tab shell's real constraint.
+    /// width (800 px), which is the real constraint.
     #[test]
     fn the_bar_fits_eight_chips_at_the_narrowest_width() {
         const CHIPS: u32 = 8;

@@ -57,7 +57,8 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
         // Reports whether a provisioned log disk was found and attempts
         // a real write so a high-LBA AHCI failure is visible remotely.
         let before = crate::logdisk::count();
-        if crate::logdisk::enabled() {
+        // The desktop keeps its files on that disk: only look there.
+        if crate::logdisk::enabled() && !crate::services::beside_desktop() {
             crate::logdisk::log(0xE3, b"SSH log probe");
         }
         let (probes, fail, ahci, ide) = crate::logdisk::diagnostics();
@@ -79,8 +80,9 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
         );
         return (put(out, text.as_bytes()), 0);
     }
-    if rest == b"showcase" && crate::services::timer_pump_armed() {
-        let msg = b"not available while the tab shell runs: the screen is its own\n";
+    if needs_the_devices(rest) && crate::services::beside_desktop() {
+        // What somebody types there, a sign-in code too, is not for a command.
+        let msg = b"not available beside the desktop: the screen and the keyboard are its own\n";
         return (put(out, msg), 2);
     }
     if rest == b"showcase" {
@@ -186,6 +188,10 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
             "usb: avail={avail} dead={dead} nak={nak} complete={complete} err={err:?} first_byte={byte:?} first_status={st:#010x} maxpkt={mp} maxpkt0={mp0} low_speed={ls} addr={addr}\n"
         );
         return (put(out, text.as_bytes()), 0);
+    }
+    if rest == b"screenshot" && crate::vga::is_owned() {
+        let msg = b"screenshot: not while the sign-in is on the screen\n";
+        return (put(out, msg), 2);
     }
     if rest == b"screenshot" {
         // Packet 46 §7 decision 2 / §4 rule 2: this exec only **arms** the

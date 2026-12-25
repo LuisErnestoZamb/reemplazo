@@ -124,6 +124,7 @@ const DISPATCH_NET: &str = "kernel::userland::net::dispatch_net";
 const DISPATCH_SSHD: &str = "kernel::sshd::ring3::dispatch_sshd3";
 const SSHD_EXEC: &str = "kernel::sshd::ring3::sys_sshd_exec";
 const ON_BIG_STACK: &str = "kernel::bigstack::on_big_stack";
+const HASH_RANGE: &str = "kernel::bigstack::hash_range";
 const TLS_OPEN: &str = "kernel::tls::tls_open_soft";
 const TLS_WORKER: &str = "kernel::userland::net::tls_worker";
 const THREAD_DISPATCH: &str = "kernel::userland::thread::dispatch_thread";
@@ -564,6 +565,31 @@ const CHAINS: &[ChainSpec] = &[
             SEND_THE_REST,
             WAIT_FOR_NETWORK,
             PAUSE,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "exec-check",
+        entry: Entry::Syscall,
+        tail: &[
+            DISPATCH_SSHD,
+            SSHD_EXEC,
+            ON_BIG_STACK,
+            HASH_RANGE,
+            SHARE,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "tls-check",
+        entry: Entry::Syscall,
+        tail: &[
+            DISPATCH_NET,
+            ON_BIG_STACK,
+            HASH_RANGE,
+            SHARE,
             INTERRUPT_DISPATCH,
             TICK_STACK,
         ],

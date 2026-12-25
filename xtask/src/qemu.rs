@@ -164,10 +164,9 @@ pub(crate) fn qemu_invocation(
     qemu_invocation_fw(root, iso_path, container, disks, ahci_disks, &[])
 }
 
-/// [`qemu_invocation`] with slirp `hostfwd` rules (packet 46: the tabshell
-/// combined mode publishes guest :2222/:2226 on the container loopback so
-/// the lane's real OpenSSH client and the PPM fetch reach the guest through
-/// `10.0.2.15`). Empty slice = the established invocation, byte-identical.
+/// [`qemu_invocation`] with slirp `hostfwd` rules: they publish the
+/// guest's :2222/:2226 on the container loopback, so that the lane's real
+/// OpenSSH client and the PPM fetch reach the guest. Empty slice = the established invocation, byte-identical.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn qemu_invocation_fw(
     root: &Path,

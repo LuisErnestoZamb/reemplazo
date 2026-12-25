@@ -27,7 +27,6 @@ const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
     ("app", None),
     ("drivers", Some("user-drivers")),
     ("testapp", Some("user-testapp")),
-    ("tabshell", Some("user-tabshell")),
     ("stdhello", Some("user-stdhello")),
     ("sshd", Some("user-sshd")),
     ("gpui", None),
@@ -656,40 +655,6 @@ fn build_user_desktop(root: &Path) -> Option<PathBuf> {
     Some(elf)
 }
 
-/// Build the Fase-1 tab shell in its own workspace. The same strict ELF
-/// contract as the desktop applies (one writable, fully file-backed
-/// `PT_LOAD`, no `.bss`): the U1 loader maps exactly this shape, and the
-/// shell/image is reloaded by `Spawn` for every app tab.
-fn build_user_tabshell(root: &Path) -> Option<PathBuf> {
-    let uroot = userland_src(root)?;
-    let elf = build_ring3(
-        root,
-        "tabshell",
-        "user-tabshell",
-        &uroot.join("user/tabshell/target"),
-    )?;
-    let bytes = match std::fs::read(&elf) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("xtask tabshell: cannot read {}: {e}", elf.display());
-            return None;
-        }
-    };
-    if let Err(e) = super::desktop::validate_user_elf(&bytes) {
-        eprintln!("xtask tabshell: invalid user ELF {}: {e}", elf.display());
-        return None;
-    }
-    if bytes.len() as u64 > HELLO_MODULE_CAP {
-        eprintln!(
-            "xtask tabshell: ELF is {} B, above the {HELLO_MODULE_CAP} B module cap",
-            bytes.len()
-        );
-        return None;
-    }
-    println!("xtask tabshell: built and validated {}", elf.display());
-    Some(elf)
-}
-
 /// Build the hito-6 parent/child executable in its own workspace and target
 /// directory. Reusing the desktop's strict ELF validator enforces the same
 /// seeded-static contract: exactly one writable, fully file-backed PT_LOAD
@@ -903,7 +868,7 @@ pub(crate) fn iso(root: &Path) -> bool {
 /// branch (whose `NETINSTALL_MODE_OK` the lane asserts) never ran.
 pub(crate) fn iso_netinstall(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, false, false, None, false, false, false, false, true,
+        root, false, false, false, false, None, false, false, false, true,
     )
 }
 
@@ -932,7 +897,6 @@ fn iso_desktop_with(root: &Path, programs: &[ImageProgram]) -> bool {
         false,
         false,
         Some(programs),
-        false,
         false,
         false,
         false,
@@ -999,6 +963,46 @@ fn only_user_programs(iso: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The image for people gives nobody remote access: its menu loads only these
+/// modules, and the tree has none of the others' files.
+fn no_remote_access(cfg: &str, iso: &[u8]) -> Result<(), String> {
+    const KNOWN: [&str; 7] = [
+        "grubpayload",
+        "payload",
+        "hello",
+        "desktop",
+        "apps",
+        "account",
+        "setup",
+    ];
+    let mut modules = 0;
+    for line in cfg.lines().filter(|line| line.contains("module")) {
+        let [command, _, name] = line.split_whitespace().collect::<Vec<_>>()[..] else {
+            return Err(format!("the user ISO's menu has the line {line:?}"));
+        };
+        if command != "module2" || !KNOWN.contains(&name) {
+            return Err(format!("the user ISO's menu loads {name:?}"));
+        }
+        modules += 1;
+    }
+    if modules == 0 {
+        return Err("the user ISO's menu loads no module".into());
+    }
+    // As ISO 9660 and Rock Ridge write them, and a line of the service itself.
+    for service in [
+        "SSHD.BIN",
+        "sshd.bin",
+        "SSHD3.ELF",
+        "sshd3.elf",
+        "SSHD_ACCEPT_OK",
+    ] {
+        if iso.windows(service.len()).any(|w| w == service.as_bytes()) {
+            return Err(format!("the user ISO has remote access ({service:?})"));
+        }
+    }
+    Ok(())
+}
+
 /// `cargo xtask iso-user`: the ISO for people, apart from the test ones, as
 /// `target/reemplazo.iso`. Its menu starts the desktop or the install screen,
 /// and a disk installed from it starts the desktop.
@@ -1027,6 +1031,8 @@ pub(crate) fn iso_user(root: &Path) -> bool {
         .map_err(|e| e.to_string())
         .and_then(|bytes| {
             only_user_programs(&bytes)?;
+            let cfg = std::fs::read_to_string(&cfg_path).map_err(|e| e.to_string())?;
+            no_remote_access(&cfg, &bytes)?;
             super::account_mock::for_people(root, &bytes)
         });
     if let Err(e) = checked {
@@ -1046,123 +1052,8 @@ pub(crate) fn iso_user(root: &Path) -> bool {
 /// into the WM boot path; the ordinary ISO and all of its assertions stay put.
 pub(crate) fn iso_wm(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, false, false, None, false, true, false, false, false,
+        root, false, false, false, false, None, false, true, false, false,
     )
-}
-
-/// The Fase-1 tab-shell ISO: the `user-tabshell` ELF in the loader's one
-/// `hello` slot plus the `tabshell` mode flag. The kernel's tab-shell branch
-/// needs no NIC (it precedes the network chain), so the lane asserts only
-/// `BOOT_OK … E1000_OK` and then the shell's own markers.
-///
-/// Packet 46: the same ISO also stages the 64-byte `sshd` module, so the boot
-/// is the **combined mode** (shell + sshd/netlog/screenshot). The shipped
-/// kernel therefore runs the service pump, and the lane proves the PPM dump
-/// over the real port. One keypair serves as the host key and the lane's
-/// `interop_key` client key (the hwtest ISO does the same).
-pub(crate) fn iso_tabshell(root: &Path) -> bool {
-    // The per-run keypair is generated **before** the image is built: the
-    // sshd module embeds its seed and must be inside the ISO, which
-    // grub-mkrescue assembles at the end of `iso_inner_ex`. The keys
-    // therefore live in a scratch directory *outside* the ISO root — that
-    // whole tree is copied into the artifact.
-    let key_dir = root.join(TABLESHELL_KEY_DIR);
-    if let Err(e) = std::fs::create_dir_all(&key_dir) {
-        eprintln!("xtask tabshell: cannot create {}: {e}", key_dir.display());
-        return false;
-    }
-    let mut client_seed = [0u8; 32];
-    let mut server_seed = [0u8; 32];
-    let mut authorized = Vec::new();
-    if let Err(e) = generate_ssh_smoke_keys(
-        &key_dir,
-        &mut client_seed,
-        &mut server_seed,
-        &mut authorized,
-    ) {
-        eprintln!("xtask tabshell: cannot write the sshd keys: {e}");
-        return false;
-    }
-    if !iso_inner_ex(
-        root, false, false, false, false, None, false, false, false, true, false,
-    ) {
-        return false;
-    }
-    // The lane's OpenSSH client key at its documented path (bind-mounted as
-    // `/iso`), copied **after** grub-mkrescue so the host private key never
-    // ships inside the bootable image.
-    let iso_root = root.join("target/iso-root");
-    for suffix in ["", ".pub"] {
-        let from = key_dir.join(format!("{INTEROP_KEY_FILE}{suffix}"));
-        let to = iso_root.join(format!("{INTEROP_KEY_FILE}{suffix}"));
-        if let Err(e) = std::fs::copy(&from, &to) {
-            eprintln!(
-                "xtask tabshell: cannot stage {} at {}: {e}",
-                from.display(),
-                to.display()
-            );
-            return false;
-        }
-    }
-    true
-}
-
-/// Where the tab-shell lane's per-run keypair lives. Deliberately a sibling
-/// of `target/iso-root`, never inside it: `grub-mkrescue` copies the whole
-/// ISO root into the artifact, and the host private key must not ship there.
-const TABLESHELL_KEY_DIR: &str = "target/tabshell-keys";
-
-/// Stage the combined-mode `sshd.bin` (64 B: host seed ‖ authorized key) and
-/// insert its `module2 … sshd` line into the tab-shell ISO's GRUB config.
-fn stage_tabshell_sshd_module(root: &Path) -> bool {
-    let iso_root = root.join("target/iso-root");
-    // The keypair was generated by `iso_tabshell` before the build started;
-    // reading it from the scratch dir (not the ISO root) is what lets the
-    // module be staged *before* grub-mkrescue builds the image.
-    let key_file = root.join(TABLESHELL_KEY_DIR).join(INTEROP_KEY_FILE);
-    let raw_key = match std::fs::read(&key_file) {
-        Ok(raw) => raw,
-        Err(e) => {
-            eprintln!("xtask tabshell: cannot read {}: {e}", key_file.display());
-            return false;
-        }
-    };
-    let (seed, public) = match parse_openssh_ed25519(&raw_key) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("xtask tabshell: cannot parse {}: {e}", key_file.display());
-            return false;
-        }
-    };
-    let mut module = [0u8; 64];
-    module[..32].copy_from_slice(&seed);
-    module[32..].copy_from_slice(&public);
-    if let Err(e) = std::fs::write(iso_root.join("boot/sshd.bin"), module) {
-        eprintln!("xtask tabshell: cannot write boot/sshd.bin: {e}");
-        return false;
-    }
-    let cfg_path = iso_root.join("boot/grub/grub.cfg");
-    let cfg = match std::fs::read_to_string(&cfg_path) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("xtask tabshell: cannot read {}: {e}", cfg_path.display());
-            return false;
-        }
-    };
-    let cfg = cfg.replacen(
-        "    module2 /boot/tabshell.flag tabshell\n    boot\n",
-        "    module2 /boot/tabshell.flag tabshell\n    module2 /boot/sshd.bin sshd\n    boot\n",
-        1,
-    );
-    if !cfg.contains("module2 /boot/sshd.bin sshd") {
-        eprintln!("xtask tabshell: base grub.cfg has no tabshell insertion point");
-        return false;
-    }
-    if let Err(e) = std::fs::write(&cfg_path, cfg) {
-        eprintln!("xtask tabshell: cannot write {}: {e}", cfg_path.display());
-        return false;
-    }
-    true
 }
 
 /// Hito 6: stage the actual `user-git` ELF in the loader's one `hello`
@@ -1173,7 +1064,7 @@ fn stage_tabshell_sshd_module(root: &Path) -> bool {
 /// exclusively user-git, not user-desktop.
 pub(crate) fn iso_git(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, false, false, None, true, false, false, false, false,
+        root, false, false, false, false, None, true, false, false, false,
     )
 }
 
@@ -1188,7 +1079,7 @@ pub(crate) fn iso_git(root: &Path) -> bool {
 /// image and the desktop's `user-desktop` image.
 pub(crate) fn iso_stdhello(root: &Path) -> bool {
     iso_inner_ex(
-        root, false, false, true, false, None, false, false, true, false, false,
+        root, false, false, true, false, None, false, false, true, false,
     )
 }
 
@@ -1278,7 +1169,7 @@ pub(crate) fn iso_inner(
     shell: bool,
 ) -> bool {
     iso_inner_ex(
-        root, hwtest, user_mode, demo, shell, None, false, false, false, false, false,
+        root, hwtest, user_mode, demo, shell, None, false, false, false, false,
     )
 }
 
@@ -1293,7 +1184,6 @@ fn iso_inner_ex(
     git: bool,
     wm: bool,
     stdhello: bool,
-    tabshell: bool,
     netinstall: bool,
 ) -> bool {
     if !build_kernel(root) {
@@ -1324,14 +1214,6 @@ fn iso_inner_ex(
     };
     let git_elf = if git {
         match build_user_git(root) {
-            Some(elf) => Some(elf),
-            None => return false,
-        }
-    } else {
-        None
-    };
-    let tabshell_elf = if tabshell {
-        match build_user_tabshell(root) {
             Some(elf) => Some(elf),
             None => return false,
         }
@@ -1491,49 +1373,6 @@ fn iso_inner_ex(
             return false;
         }
         if !stage_programs(root, desktop.unwrap_or_default()) {
-            return false;
-        }
-    }
-    if let Some(elf) = tabshell_elf {
-        if let Err(e) = std::fs::copy(&elf, iso_root.join("boot/hello.elf")) {
-            eprintln!("xtask tabshell: cannot stage {}: {e}", elf.display());
-            return false;
-        }
-        if let Err(e) = std::fs::write(iso_root.join("boot/tabshell.flag"), b"tabshell") {
-            eprintln!("xtask tabshell: cannot write tabshell.flag: {e}");
-            return false;
-        }
-        let cfg_path = boot_dir.join("grub.cfg");
-        let cfg = match std::fs::read_to_string(&cfg_path) {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                eprintln!("xtask tabshell: cannot read {}: {e}", cfg_path.display());
-                return false;
-            }
-        };
-        let cfg = cfg.replacen(
-            "    boot\n",
-            "    module2 /boot/hello.elf hello\n    module2 /boot/tabshell.flag tabshell\n    boot\n",
-            1,
-        );
-        if !cfg.contains("module2 /boot/hello.elf hello")
-            || !cfg.contains("module2 /boot/tabshell.flag tabshell")
-        {
-            eprintln!("xtask tabshell: base grub.cfg has no boot insertion point");
-            return false;
-        }
-        if let Err(e) = std::fs::write(&cfg_path, cfg) {
-            eprintln!("xtask tabshell: cannot write {}: {e}", cfg_path.display());
-            return false;
-        }
-        // Packet 46: the combined mode also needs the 64-byte `sshd` module
-        // in the same GRUB entry. It is staged **here**, before the
-        // grub-mkrescue at the end of this function builds the image — the
-        // module cannot be added to an ISO that already exists. (It was
-        // staged after the build until 2026-12-06, so the lane booted a
-        // shell whose `sshd_len` was `None`: `services::arm` never ran and
-        // `TABSHELL_DHCP_OK` could never appear.)
-        if !stage_tabshell_sshd_module(root) || !crate::lane_ssh::stage_sshd3(root, &iso_root) {
             return false;
         }
     }
@@ -1802,67 +1641,29 @@ mod tests {
         ),
     ];
 
-    /// Packet 46 / the 2026-12-06 tabshell lane failure: the `sshd` module
-    /// must be staged into the ISO root **before** grub-mkrescue builds the
-    /// image, and the per-run keypair must be generated *outside* the ISO
-    /// root (grub-mkrescue copies the whole tree into the artifact).
-    ///
-    /// Both were wrong: `iso_tabshell` staged the module after
-    /// `iso_inner_ex` returned, so the booted ISO carried no `sshd` module —
-    /// `sshd_len` was `None`, `services::arm` never ran, and
-    /// `TABSHELL_DHCP_OK` could never appear. A pristine `2e595cf` worktree
-    /// failed identically, which is what exposed it as pre-existing.
     #[test]
-    fn the_tabshell_sshd_module_is_staged_before_the_iso_is_built() {
-        let source = include_str!("build.rs");
-
-        // `iso_tabshell`: generate the keys first, then build; the module
-        // staging moved into the build.
-        let at = source
-            .find("pub(crate) fn iso_tabshell(")
-            .expect("iso_tabshell");
-        let body = &source[at..];
-        let body = &body[..body.find("\n}\n").expect("iso_tabshell body")];
-        let keys = body
-            .find("generate_ssh_smoke_keys(")
-            .expect("the keypair generation");
-        let build = body.find("iso_inner_ex(").expect("the build call");
-        assert!(
-            keys < build,
-            "the keypair must exist before the build stages its module"
-        );
-        assert!(
-            !body.contains("stage_tabshell_sshd_module("),
-            "the module must be staged inside the build, not after it"
-        );
-
-        // `iso_inner_ex`: the staging call precedes grub-mkrescue.
-        let build_fn = source.find("fn iso_inner_ex(").expect("iso_inner_ex");
-        let rest = &source[build_fn..];
-        let stage = rest
-            .find("stage_tabshell_sshd_module(root)")
-            .expect("the staging call");
-        let mkrescue = rest.find("\"grub-mkrescue\"").expect("grub-mkrescue");
-        assert!(
-            stage < mkrescue,
-            "a module added after grub-mkrescue is not in the ISO"
-        );
-
-        // The staging function reads the key from the scratch dir, never the
-        // ISO root (the host private key must not ship inside the image).
-        let stage_fn = source
-            .find("fn stage_tabshell_sshd_module(")
-            .expect("stage fn");
-        let stage_body = &source[stage_fn..];
-        let stage_body = &stage_body[..stage_body.find("\n}\n").expect("stage body")];
-        assert!(
-            stage_body.contains("TABLESHELL_KEY_DIR"),
-            "the key must come from the scratch directory"
-        );
-        assert!(
-            !stage_body.contains("iso_root.join(INTEROP_KEY_FILE)"),
-            "the host private key must never be read from the ISO root"
-        );
+    fn the_user_iso_gives_nobody_remote_access() {
+        let menu = |module: &str| {
+            format!("menuentry \"x\" {{\n    module2 /boot/a payload\n    {module}\n    boot\n}}\n")
+        };
+        assert!(no_remote_access(&menu("module2 /boot/b account"), b"..").is_ok());
+        for other in ["sshd", "sshd3", "netlog", "anything"] {
+            assert!(no_remote_access(&menu(&format!("module2 /boot/b {other}")), b"").is_err());
+        }
+        assert!(no_remote_access(&menu("module /boot/b account"), b"").is_err());
+        assert!(no_remote_access(&menu("module2 /boot/b"), b"").is_err());
+        assert!(no_remote_access("menuentry \"x\" {\n    boot\n}\n", b"").is_err());
+        for file in ["SSHD.BIN", "sshd3.elf", "SSHD_ACCEPT_OK"] {
+            let iso = format!("..{file}..");
+            assert!(no_remote_access(&menu(""), iso.as_bytes()).is_err());
+        }
+        // Nor does the disk installed from it.
+        assert!(DESKTOP_EARLY_CFG.contains("module2 "));
+        assert!(!DESKTOP_EARLY_CFG.contains("ssh") && !DESKTOP_EARLY_CFG.contains("netlog"));
+        let build = include_str!("build.rs");
+        let build = &build[build.find("pub(crate) fn iso_user(").expect("iso_user")..];
+        let at = |text: &str| build.find(text).expect(text);
+        assert!(at("no_remote_access(&cfg, &bytes)?") < at("target/reemplazo.iso"));
     }
 
     #[test]
@@ -1918,8 +1719,8 @@ mod tests {
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .collect();
-        assert_eq!(args.len(), 11, "root + ten mode flags");
-        assert_eq!(args[10], "true", "the netinstall flag must be set");
+        assert_eq!(args.len(), 10, "root + nine mode flags");
+        assert_eq!(args[9], "true", "the netinstall flag must be set");
 
         // `iso_inner_ex`: the default rewrite precedes grub-mkrescue.
         let build_fn = source.find("fn iso_inner_ex(").expect("iso_inner_ex");

@@ -204,12 +204,12 @@ pub(crate) enum ModuleKind {
     SshdRing3,
     /// Hardware bring-up sshd configuration.
     Sshd,
+    /// With `sshd` and `sshd3` beside the desktop: serve the serial output too.
+    Netlog,
     /// Opt-in boot-mode flags (their bytes are unused).
     Demo,
     Desktop,
     Shell,
-    /// The Fase-1 ring-3 tab shell (D-40/D-44).
-    TabShell,
     Wm,
     Production,
     /// Netinstall mode (F0): boot the installer path directly.
@@ -238,10 +238,10 @@ impl ModuleKind {
             "apps" => Self::Apps,
             "sshd3" => Self::SshdRing3,
             "sshd" => Self::Sshd,
+            "netlog" => Self::Netlog,
             "demo" => Self::Demo,
             "desktop" => Self::Desktop,
             "shell" => Self::Shell,
-            "tabshell" => Self::TabShell,
             "wm" => Self::Wm,
             "production" => Self::Production,
             "install" => Self::Install,

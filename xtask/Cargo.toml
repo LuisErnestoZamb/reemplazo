@@ -37,17 +37,9 @@ filestore = { path = "../filestore" }
 git-pktline = { path = "../git-pktline" }
 git-pack = { path = "../git-pack" }
 git-store = { path = "../git-store" }
-# The `tabshell` lane shares the guest's marker strings, key codes and pixel
-# probes through the crate's library target instead of duplicating them (the
-# `gpui_font_guard` precedent, but a **runtime** dependency: the lane's marker
-# and probe vectors are built from these constants, not only compared in a
-# test). Root `Cargo.toml` excludes the crate's nested workspace root (F3).
-# D-56: source moved to the sibling userland repo; vendor/userland is the
-# gitignored in-repo sync but cargo manifest deps need a stable path.
-user-tabshell = { path = "../../userland/user/tabshell" }
 # The `desktoptest` lane aims its clicks and pixel probes with the desktop's own
 # tab-strip layout, so it cannot click where no tab is; the lane keeps its own
-# colours and a host test pins the geometry. Already linked via tabshell.
+# colours and a host test pins the geometry.
 user-gpui = { path = "../../userland/user/gpui" }
 # mmpolicy is used by wmtest for theme palette values during runtime tests.
 mmpolicy = { path = "../mmpolicy" }
@@ -59,7 +51,7 @@ aiwire = { path = "../aiwire" }
 # The ABI guard calls the pure user-side helpers directly. `ipc_handle`'s
 # encoding is a fourth representation the D-4 check must pin: a full PID
 # leaking its generation bits into the handle made every send to a recycled
-# slot EPERM (the tab-shell lane's F1). host build only, no syscall executed.
+# slot EPERM. host build only, no syscall executed.
 userlib = { path = "../../userland/userlib" }
 # The visual pins execute the shared font crate on the host: the proof titles
 # are rasterized with the exact `fontkit` the kernel links and checked against

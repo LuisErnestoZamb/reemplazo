@@ -490,7 +490,7 @@ the table above records.
   `sock_send2`, `sock_recv2`, `sock_close2`, `sock_open`) implement the
   server-mode TCP interface. They are dispatched when `socket::register(stack)`
   is called: in desktop mode, and wherever the SSH server (`user/sshd`) runs —
-  as the only process of a boot, or next to the tab shell. The stack has one
+  as the only process of a boot, or next to the desktop. The stack has one
   server socket. **On the ordinary boot path socket syscalls are NOT
   registered.**
 

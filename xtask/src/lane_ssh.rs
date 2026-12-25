@@ -470,7 +470,7 @@ fn drops_seen(serial: &Path) -> usize {
 /// Offer a freshly generated key the volume does not authorize. Only an
 /// explicit `Permission denied` counts: a dropped or refused connection is not
 /// an authentication verdict, so it is retried until the deadline and fails.
-fn run_wrong_key(container: &str, port: &str) -> bool {
+pub(crate) fn run_wrong_key(container: &str, port: &str) -> bool {
     let keygen = Command::new("docker")
         .args(["exec", container, "sh", "-c"])
         .arg(format!(
@@ -1302,7 +1302,12 @@ fn docker_ssh_command(container: &str, port: &str, command: &str) -> Command {
 }
 
 /// [`docker_ssh_command`] with an explicit private key path.
-fn docker_ssh_command_with_key(container: &str, port: &str, command: &str, key: &str) -> Command {
+pub(crate) fn docker_ssh_command_with_key(
+    container: &str,
+    port: &str,
+    command: &str,
+    key: &str,
+) -> Command {
     let mut cmd = Command::new("docker");
     cmd.args([
         "exec",
@@ -1660,7 +1665,7 @@ mod tests {
     /// The `sshd3` module must be injected into the
     /// **default** GRUB entry, before its `boot`, and never into the
     /// netinstall entry. A module appended after `boot` is silently ignored by
-    /// GRUB (the packet-46 tabshell lesson), and one landing in the second
+    /// GRUB, and one landing in the second
     /// entry would only be loaded by a menu choice the lane never makes.
     #[test]
     fn sshd3_module_lands_in_the_default_menuentry_only() {

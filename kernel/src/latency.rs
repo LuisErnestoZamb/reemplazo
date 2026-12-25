@@ -249,8 +249,12 @@ pub(crate) fn closed() {
 
 /// The running system call is about to be parked: what [`resume_call`] needs.
 pub(crate) fn leave_call() -> u64 {
-    CALL_SINCE.store(0, Relaxed);
-    CALL.load(Relaxed)
+    let call = CALL.load(Relaxed);
+    let since = CALL_SINCE.swap(0, Relaxed);
+    if since != 0 {
+        SCHED.blame(since, clock::counter(), call);
+    }
+    call
 }
 
 pub(crate) fn resume_call(call: u64) {
@@ -275,6 +279,12 @@ pub(crate) fn scheduled(waited: bool) {
         SCHED.end(now);
     }
     SCHED.begin(now);
+}
+
+/// The boot path goes on, for as long as it likes: only the time that programs
+/// leave each other waiting counts.
+pub(crate) fn boot_resumed() {
+    SCHED.since.store(0, Relaxed);
 }
 
 /// The pointer and the keyboard were read.

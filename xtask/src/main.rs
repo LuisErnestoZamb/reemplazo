@@ -71,7 +71,6 @@ mod lane_install;
 mod lane_q35;
 mod lane_smoke;
 mod lane_ssh;
-mod lane_tabshell;
 mod lane_user;
 mod log;
 mod mocks;
@@ -121,7 +120,7 @@ const TOOLS_IMAGE: &str = "reemplazo-tools";
 
 /// The user-facing subcommand list; the usage line and the dispatch `match`
 /// below must agree (pinned by `usage_lists_every_dispatch_word`).
-const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|smoke-desktop-install|videotest|tabshell|wmtest|stdhello-test|provisionlog|readlog|logtest>";
+const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-desktop-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|smoke-desktop-install|videotest|wmtest|stdhello-test|provisionlog|readlog|logtest>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -145,7 +144,6 @@ fn main() {
         "desktoptest" => desktop::desktoptest(&root),
         "smoke-desktop-install" => desktop::installed::smoke_desktop_install(&root),
         "videotest" => desktop::video::videotest(&root),
-        "tabshell" => lane_tabshell::tabshell(&root),
         "wmtest" => wmtest::wmtest(&root),
         "stdhello-test" => stdhello_test::stdhello_test(&root),
         "iso" => iso(&root),
@@ -155,6 +153,7 @@ fn main() {
         "smoke-q35" => lane_q35::smoke_q35(&root),
         "smoke-urepo" => lane_install::smoke_urepo(&root),
         "smoke-ssh" => lane_ssh::smoke_ssh(&root),
+        "smoke-desktop-ssh" => desktop::remote::smoke_desktop_ssh(&root),
         "smoke-git-real" => git_real::smoke_git_real(&root),
         "smoke-netinstall-real" => lane_install::smoke_netinstall_real(&root),
         "run" => lane_smoke::run(&root),
@@ -220,6 +219,7 @@ mod tests {
             "smoke-q35",
             "smoke-urepo",
             "smoke-ssh",
+            "smoke-desktop-ssh",
             "smoke-netinstall-real",
             "run",
             "hwtest",
@@ -228,7 +228,6 @@ mod tests {
             "desktoptest",
             "smoke-desktop-install",
             "videotest",
-            "tabshell",
             "wmtest",
             "stdhello-test",
             "provisionlog",

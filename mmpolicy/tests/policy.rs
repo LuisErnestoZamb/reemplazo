@@ -1745,7 +1745,7 @@ fn yield_park_only_on_a_same_tick_repeat() {
     assert!(!mmpolicy::should_park_yield(0, 1));
 }
 
-// --- fault_resume: the tab-shell packet's §7-F1 has_parent gate -------------
+// --- fault_resume: the has_parent gate (D-47) -------------------------------
 
 /// The gate is the packet's "one real hole": without it a faulting shell
 /// resumes an unrelated Ready app and leaves an orphan UI. The
@@ -1816,118 +1816,6 @@ fn stalled_frame_step_is_cadence_independent() {
     let (next, _, tripped) = mmpolicy::stalled_frame_step(count, counted, 70);
     assert_eq!(next, mmpolicy::STALLED_FRAME_LIMIT);
     assert!(tripped, "the 64th distinct frame must trip");
-}
-
-// --- the fixed status bar (D-54) -------------------------------------------
-
-fn bar(
-    idle_percent: u8,
-    net: (u64, u64, u64),
-    dhcp: u8,
-    sshd_up: bool,
-    temp_c: Option<u8>,
-    fan_rpm: Option<u16>,
-) -> mmpolicy::StatusBar {
-    let (tx, rx, err) = net;
-    mmpolicy::StatusBar {
-        idle_percent,
-        tx,
-        rx,
-        err,
-        dhcp,
-        sshd_up,
-        temp_c,
-        fan_rpm,
-    }
-}
-
-#[test]
-fn the_status_bar_line_is_exact() {
-    let mut out = [0u8; 160];
-    // QEMU's fail-soft placeholders: no DTS target and no SMC answer, so the
-    // thermal fields are absent and render `--`, never a fabricated zero.
-    let n = bar(94, (12, 3, 0), mmpolicy::DHCP_PENDING, true, None, None).render(&mut out);
-    assert_eq!(
-        &out[..n],
-        b"idle: 94%  net: tx=12 rx=3 err=0  dhcp: pending  sshd: up  temp: -- fan: --"
-    );
-    // The bar carries the values the thermal policy derives:
-    // `dts_celsius` turns the DTS readout into an absolute temperature and
-    // `smc_fan_rpm` converts the SMC's quarter-RPM register. The DHCP
-    // address is not a bar field -- it lives in the TABSHELL_DHCP_OK marker.
-    let n = bar(
-        100,
-        (4_294_967_295, 7, 2),
-        mmpolicy::DHCP_OK,
-        true,
-        mmpolicy::dts_celsius(42, Some(100)),
-        Some(mmpolicy::smc_fan_rpm(1793 << 2)),
-    )
-    .render(&mut out);
-    assert_eq!(
-        &out[..n],
-        b"idle: 100%  net: tx=4294967295 rx=7 err=2  dhcp: OK  sshd: up  temp: 58C fan: 1793rpm"
-    );
-    // A genuine zero reading is not an absent one: only `None` renders `--`.
-    let n = bar(
-        0,
-        (0, 0, 0),
-        mmpolicy::DHCP_TIMEOUT,
-        false,
-        Some(0),
-        Some(0),
-    )
-    .render(&mut out);
-    assert_eq!(
-        &out[..n],
-        b"idle: 0%  net: tx=0 rx=0 err=0  dhcp: TIMEOUT  sshd: down  temp: 0C fan: 0rpm"
-    );
-}
-
-#[test]
-fn the_status_bar_truncates_instead_of_wrapping() {
-    // A bar that does not fit is cut at the row width: it must never spill
-    // into a second row (that would scroll the console the bar lives in).
-    let mut out = [0u8; 24];
-    let n = bar(
-        94,
-        (12, 3, 0),
-        mmpolicy::DHCP_OK,
-        true,
-        Some(58),
-        Some(1793),
-    )
-    .render(&mut out);
-    assert_eq!(n, 24);
-    assert_eq!(&out[..n], b"idle: 94%  net: tx=12 rx");
-    // Zero capacity is legal and writes nothing.
-    let mut empty = [0u8; 0];
-    assert_eq!(
-        bar(94, (1, 1, 0), mmpolicy::DHCP_PENDING, true, None, None).render(&mut empty),
-        0
-    );
-}
-
-#[test]
-fn the_status_bar_redraw_cadence_fails_closed() {
-    assert!(
-        !mmpolicy::status_bar_due(0, 0),
-        "an unarmed PIT never draws"
-    );
-    assert!(
-        !mmpolicy::status_bar_due(100, 99),
-        "a backwards tick never fires"
-    );
-    assert!(
-        !mmpolicy::status_bar_due(100, 100 + 499),
-        "the period is 500 ticks"
-    );
-    assert!(mmpolicy::status_bar_due(100, 100 + 500));
-    assert!(mmpolicy::status_bar_due(0, 500));
-    assert!(
-        mmpolicy::status_bar_due(0, 10_000),
-        "a late draw still fires"
-    );
 }
 
 /// A program's adjacent segments are one extent, which may be longer than the

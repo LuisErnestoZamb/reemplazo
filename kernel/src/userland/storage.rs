@@ -54,6 +54,8 @@ static SAVING: AtomicUsize = AtomicUsize::new(usize::MAX);
 const _: () = assert!(vfs::MAX_FILES <= u32::BITS as usize);
 
 static mut STATE: Option<State> = None;
+/// See [`disks`].
+static mut DISKS: &[(String, ata::Disk)] = &[];
 
 /// `f` on the store, once nobody else uses it. `None` without a store.
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -90,6 +92,13 @@ pub(crate) fn settle() {
     commit(None);
 }
 
+/// Every disk that [`mount`] was given, and its name. Looking for them again
+/// would reset one in use.
+pub(crate) fn disks() -> &'static [(String, ata::Disk)] {
+    // SAFETY: see `mount`, the only writer.
+    unsafe { DISKS }
+}
+
 /// The disk that keeps the files, once [`mount`] found it.
 pub(super) fn disk() -> Option<&'static ata::Disk> {
     with_state(|state| state.part.disk)
@@ -118,6 +127,9 @@ fn find(disk: &ata::Disk) -> Option<u32> {
 pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
     // The disk is in use until the machine goes off.
     let disks: &'static [(String, ata::Disk)] = disks.leak();
+    // SAFETY: the boot path, single core: `mount` runs once, before the first
+    // program and the services, and `disks` copies the reference out.
+    unsafe { DISKS = disks };
     crate::logdisk::replace_handle(disks.iter().map(|(_, disk)| disk));
     let mut found = disks
         .iter()

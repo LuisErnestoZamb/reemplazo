@@ -61,8 +61,8 @@ const PHASE_STREAMING: u8 = 2;
 
 static PHASE: AtomicU8 = AtomicU8::new(PHASE_IDLE);
 /// Has the one-shot listener been put into smoltcp's `Listen` for the
-/// current arm? The combined mode defers that one state write to the timer
-/// path (see [`arm`] / [`pump`]); boots without the services pump arm it
+/// current arm? Beside the desktop that one state write is left to the
+/// timer (see [`arm`] / [`pump`]); boots without the desktop arm it
 /// directly from the exec, so this is already `true` when the pump first
 /// sees the window.
 static LISTENED: AtomicBool = AtomicBool::new(false);
@@ -128,10 +128,9 @@ fn peer_matches(addr: IpAddress) -> bool {
 /// the shell is never halted).
 ///
 /// **Ownership (D-58).** The exec records the arm; it never accepts a
-/// connection or streams a byte. In the combined mode the services pump owns
-/// the listener lifecycle too: the socket goes into `Listen` on the next
+/// connection or streams a byte. Beside the desktop the timer owns the listener lifecycle too: the socket goes into `Listen` on the next
 /// timer slice (one smoltcp state write, no I/O in the session step). Boots
-/// without that pump (a key volume and `hwtest`) arm it here; the service's
+/// without a desktop (a key volume and `hwtest`) arm it here; the service's
 /// own socket calls poll the stack there.
 pub fn arm(stack: &mut Stack, peer: IpAddress) -> bool {
     // The kernel enables smoltcp's `proto-ipv4` only, so this is the sole
@@ -148,7 +147,7 @@ pub fn arm(stack: &mut Stack, peer: IpAddress) -> bool {
         clock::now_ms().saturating_add(ARM_DEADLINE_MS),
         Ordering::Relaxed,
     );
-    if crate::services::timer_pump_armed() {
+    if crate::services::beside_desktop() {
         // The timer path owns it: `pump` puts the socket into `Listen` on its
         // next slice, still inside the arm deadline.
         LISTENED.store(false, Ordering::Relaxed);
@@ -206,13 +205,18 @@ pub(crate) fn abort(stack: &mut Stack, reason: &str) {
 /// unless armed.
 ///
 /// This is also where the **listener** is armed for an intent the exec
-/// recorded in the combined mode: the services timer calls it on every tick,
+/// recorded beside the desktop: the services timer calls it on every tick,
 /// so the accept and the dump are the timer path's work end to end (D-58).
 pub fn pump(stack: &mut Stack) {
     if !armed() {
         return;
     }
-    // Deferred listener (combined mode): one smoltcp state write, no I/O.
+    // It was not when the port was armed, but no code may ever be in a picture.
+    if crate::vga::is_owned() {
+        abort(stack, "the screen has a sign-in on it");
+        return;
+    }
+    // Deferred listener (beside the desktop): one smoltcp state write, no I/O.
     // A stale socket from a previous window must not hold the port.
     if PHASE.load(Ordering::Relaxed) == PHASE_ARMED && !LISTENED.swap(true, Ordering::Relaxed) {
         if clock::now_ms() > DEADLINE_MS.load(Ordering::Relaxed) {

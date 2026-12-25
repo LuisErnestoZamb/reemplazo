@@ -58,7 +58,16 @@ pub(crate) mod tests {
     #[test]
     fn the_canary_is_armed_before_the_switch_and_checked_after_it() {
         let source = code("kernel/src/bigstack.rs");
-        let on = block_after(&source, "pub(crate) fn on_big_stack(", "bigstack.rs");
+        // Others may run during the work and the check: they wait for the network
+        // stack, so nobody finds this one taken.
+        let held = block_after(&source, "pub(crate) fn on_big_stack(", "bigstack.rs");
+        let hold = index_of(held, "netstack::hold(true)", "on_big_stack");
+        let work = index_of(held, "switch()", "on_big_stack");
+        assert!(hold < work && work < index_of(held, "netstack::hold(false)", "on_big_stack"));
+        assert_eq!(source.matches("switch()").count(), 2, "its only caller");
+        let hash = block_after(&source, "fn hash_range(", "bigstack.rs");
+        assert!(hash.contains("power::window()") && hash.contains("turn::share()"));
+        let on = block_after(&source, "fn switch() ->", "bigstack.rs");
         let arm = index_of(on, "arm();", "on_big_stack");
         let switch = index_of(on, "core::arch::asm!", "on_big_stack");
         let check = index_of(on, "check();", "on_big_stack");

@@ -99,6 +99,15 @@ impl<'a> Desk<'a> {
         }
     }
 
+    pub(super) fn pointer(&self) -> (i32, i32) {
+        self.pointer
+    }
+
+    /// The panel now.
+    pub(super) fn panel(&mut self) -> Result<wmtest::Ppm, String> {
+        self.view().map(|view| view.frame)
+    }
+
     fn view(&mut self) -> Result<View, String> {
         let name = format!("{}.ppm", self.bench.label);
         let frame = capture_stopped(

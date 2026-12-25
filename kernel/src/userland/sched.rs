@@ -85,7 +85,7 @@ static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static mut SAVED_IDLE_FRAME: [u8; core::mem::size_of::<InterruptFrame>()] =
     [0; core::mem::size_of::<InterruptFrame>()];
 
-/// Set by the boot modes a person uses (desktop, tab shell): when their
+/// Set by the boot mode a person uses, the desktop: when its
 /// ring-3 process ends, the machine reboots instead of running the boot
 /// proofs, whose last step halts by design. Off everywhere else, so
 /// `smoke-user` and `smoke-git` keep their chains.
@@ -489,6 +489,8 @@ fn reset() {
 pub fn init() {
     reset();
     prove();
+    // The proof's processes are gone: nobody waits.
+    crate::latency::boot_resumed();
     // Hito 2: the PIT tick is a real preemption source from here on.
     // `pit::on_tick` still filters ring-0 frames (PREEMPT_USER_ONLY), so the
     // 30-marker boot chain is untouched until a CPL3 frame is interrupted.

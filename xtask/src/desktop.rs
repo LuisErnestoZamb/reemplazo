@@ -6,6 +6,8 @@ use mmpolicy::latency::{Breach, may_be_the_host};
 
 mod drive;
 pub(crate) mod installed;
+mod pointer;
+pub(crate) mod remote;
 mod screen;
 mod stalls;
 pub(crate) mod video;
@@ -365,18 +367,12 @@ const WINDOW_MARKER: &str = "DESKTOP_WINDOW_OK";
 const WINDOW_FRAMEBUFFER_WIDTH: usize = 864;
 const WINDOW_FRAMEBUFFER_HEIGHT: usize = 600;
 
-/// The lane's HMP channel. Shared with `lane_tabshell` (`pub(crate)`): both
-/// lanes drive a headless QEMU through the same monitor, and a second copy of
-/// the prompt/reply handling would be a second thing to keep in sync.
+/// The lane's HMP channel.
 pub(crate) struct Hmp {
     stream: TcpStream,
 }
 
 impl Hmp {
-    pub(crate) fn connect(root: &Path, deadline: Instant) -> std::io::Result<Self> {
-        Self::connect_to(monitor_port(root), deadline)
-    }
-
     fn connect_to(port: u16, deadline: Instant) -> std::io::Result<Self> {
         let addr = ("127.0.0.1", port);
         loop {
@@ -797,6 +793,7 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
     desk.key("esc")?;
     std::thread::sleep(Duration::from_secs(1));
     desk.look("home-after-esc")?;
+    pointer::leaves_no_trail(desk)?;
 
     // The menu lists the programs and starts none; Esc closes it.
     desk.open_menu("menu")?;

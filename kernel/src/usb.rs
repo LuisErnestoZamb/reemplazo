@@ -2456,8 +2456,8 @@ pub fn poll_pointer() {
     }
 }
 
-/// Did `init` enumerate a USB HID pointer? Read by the tab-shell branch to
-/// decide whether to print `TABSHELL_MOUSE_UNAVAILABLE`.
+/// Did `init` enumerate a USB HID pointer? The boot says when there is
+/// none.
 pub fn pointer_available() -> bool {
     POINTER_AVAILABLE.load(Ordering::Relaxed)
 }

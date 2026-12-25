@@ -274,7 +274,7 @@ pub(super) struct Place<'a> {
 pub(super) struct Console<'a> {
     place: Place<'a>,
     hmp: Hmp,
-    observer: &'a mut Observer,
+    pub(super) observer: &'a mut Observer,
 }
 
 impl<'a> Console<'a> {
@@ -306,7 +306,7 @@ impl<'a> Console<'a> {
         keys(&mut self.hmp, text)
     }
 
-    fn mark(&mut self) -> usize {
+    pub(super) fn mark(&mut self) -> usize {
         self.observer.drain();
         self.observer.lines.len()
     }
@@ -343,11 +343,11 @@ impl<'a> Console<'a> {
             ..
         } = self.place;
         let guest = format!("{monitor_dir}/{name}");
-        capture_window(&mut self.hmp, &iso_dir.join(&name), &guest).map(drop)
+        capture_stopped(&mut self.hmp, &iso_dir.join(&name), &guest).map(drop)
     }
 
     /// Type a code in lower case, and see it in upper case.
-    fn type_code(&mut self, code: &str) -> Result<(), String> {
+    pub(super) fn type_code(&mut self, code: &str) -> Result<(), String> {
         self.expect("empty field", &["Codigo:  _"])?;
         self.picture("account-code")?;
         self.keys(&code.to_lowercase())?;
@@ -358,6 +358,11 @@ impl<'a> Console<'a> {
     /// machine has a disk for the session; without one the console warns.
     pub(super) fn sign_in(&mut self, code: &str, saved: bool) -> Result<(), String> {
         self.type_code(code)?;
+        self.granted(code, saved)
+    }
+
+    /// The rest of [`Self::sign_in`], once the code is typed.
+    pub(super) fn granted(&mut self, code: &str, saved: bool) -> Result<(), String> {
         self.exchange("\n", Reply::Grant, "setup: sign-in Accepted")?
             .is_login(code)?;
         if saved {
@@ -381,6 +386,7 @@ impl<'a> Console<'a> {
             "Se envian 1 de 1.",
             "USB no se envian",
             "Enviar la lista?",
+            "S: enviarla   N o Esc: no enviarla",
         ];
         self.expect("list", &wanted)?;
         self.picture("account-list")
@@ -391,6 +397,19 @@ impl<'a> Console<'a> {
         self.list()?;
         let mark = self.mark();
         self.keys("n")?;
+        self.outcome(mark, "setup: list declined")
+    }
+
+    /// Leave the monitor to somebody else: QEMU serves one connection.
+    pub(super) fn leave(self) -> &'a mut Observer {
+        self.observer
+    }
+
+    /// The same, as the help says that Escape does.
+    pub(super) fn decline_list_with_escape(&mut self) -> Result<(), String> {
+        self.list()?;
+        let mark = self.mark();
+        self.command("sendkey esc")?;
         self.outcome(mark, "setup: list declined")
     }
 

@@ -166,7 +166,7 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
 }
 
 /// A Linux partition on a disk of 64 MiB nobody marked for erasing.
-fn unmarked_disk(sectors: u32) -> Vec<u8> {
+pub(super) fn unmarked_disk(sectors: u32) -> Vec<u8> {
     let mut disk = vec![0x5A; 64 << 20];
     disk[..512].fill(0);
     disk[450] = 0x83;

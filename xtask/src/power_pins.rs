@@ -238,14 +238,6 @@ pub(crate) mod tests {
             fan.contains("SMC_PRESENT.store(false"),
             "one failed read latches the SMC off, never a retry loop"
         );
-
-        // The bar is where the telemetry becomes visible.
-        let bar = code("kernel/src/status_bar.rs");
-        let draw = block_after(&bar, "fn draw(", "status_bar.rs");
-        assert!(
-            draw.contains("crate::thermal::sample()"),
-            "the bar draws the thermal sample"
-        );
     }
 
     /// Issue #31: boot hands a stale manual fan back first, then reports the
@@ -378,30 +370,6 @@ pub(crate) mod tests {
             block_after(tach, "if FAN_MANUAL.swap(false", "thermal.rs").contains("restore_auto();"),
             "a tachometer latch never strands a manual fan"
         );
-    }
-
-    /// The shipped bar appends the thermal fields to the pinned prefix, with
-    /// placeholders when a source is absent (the writer truncates, never
-    /// wraps).
-    #[test]
-    fn the_bar_carries_temp_and_fan_after_the_pinned_prefix() {
-        let text = raw("mmpolicy/src/lib.rs");
-        assert!(
-            text.contains("\"idle: {idle_percent}%  net: tx={tx} rx={rx} err={err}  dhcp: \""),
-            "the pinned prefix changed"
-        );
-        for literal in [
-            "\"  sshd: {}\"",
-            "\"  temp: {temp}C\"",
-            "\"  temp: --\"",
-            "\" fan: {rpm}rpm\"",
-            "\" fan: --\"",
-        ] {
-            assert!(
-                text.contains(literal),
-                "the bar is missing the thermal field {literal}"
-            );
-        }
     }
 
     /// Issue #26: the detection must recognize Merom by the host-tested

@@ -65,9 +65,11 @@ pub(crate) fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
     }
     // SAFETY: single core, and the int 0x80 gate runs with IF=0. A network
     // wait does let the timer in, but `services::tick_timer` leaves the stack
-    // alone while `netstack::in_use`. So nothing else uses the stack during
-    // `f`. An open TLS session (`net.rs`) stores a borrow of its parts, used
-    // only inside that module's own system calls.
+    // alone while `netstack::in_use`. The sign-in calls this from the boot path
+    // with interrupts on, and holds the stack (`netstack::hold`) meanwhile. So
+    // nothing else uses the stack during `f`. An open TLS session (`net.rs`)
+    // stores a borrow of its parts, used only inside that module's own system
+    // calls.
     unsafe { Some(f(&mut *(ptr as *mut Stack))) }
 }
 
@@ -284,9 +286,6 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     // reported, not swallowed: the ring-3 sshd (D-57) treats a zero return as
     // "the listener is up", so a half-armed listener must never look healthy.
     let bound = with_stack(|stack| {
-        // Nobody can reach a machine without an address. Without one this
-        // still listens: it works once another call gets the address.
-        stack.online();
         let listen_handle: SocketHandle = stack.listen_handle;
         let sock = stack.sockets.get_mut::<tcp::Socket>(listen_handle);
         if sock.is_open() {
@@ -302,13 +301,14 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
         // Store the handle in the table entry and mark as used
         store_handle(index, listen_handle);
         mark_used(index);
+        // Nobody can reach a machine without an address of its network, and a
+        // fixed one may belong to another. It listens already, so a peer that
+        // knows the fixed address does not wait for the answer.
+        stack.online();
         true
     });
     match bound {
-        Some(true) => {
-            crate::sshd::note_listening(current_pid());
-            0
-        }
+        Some(true) => 0,
         Some(false) => EINVAL,
         None => EPERM, // no registered netstack (the neutral boot)
     }

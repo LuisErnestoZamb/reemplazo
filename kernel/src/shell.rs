@@ -598,6 +598,15 @@ fn marker_of(disk: &ata::Disk) -> Marker {
 /// The `disks` builtin: one line per detected disk, or a single line
 /// when there is none. Read-only by construction (see [`inventory`]).
 fn list_disks() {
+    // The desktop has its disks in use: each read waits its turn there, and
+    // nothing looks for them again.
+    let mounted = crate::userland::storage::disks();
+    for (id, disk) in mounted {
+        print_disk("disks", id, disk, marker_of(disk));
+    }
+    if !mounted.is_empty() {
+        return;
+    }
     let entries = inventory();
     if entries.is_empty() {
         serial_println!("disks: no disks detected");
@@ -613,17 +622,20 @@ fn list_disks() {
 /// builtins resolve, **before** anything may be written (AGENTS.md:
 /// show the exact device and its size before acting).
 fn print_entry(cmd: &str, entry: &Entry) {
+    print_disk(cmd, &entry.id, &entry.disk, entry.marker);
+}
+
+fn print_disk(cmd: &str, id: &str, disk: &ata::Disk, marker: Marker) {
     let mut name_buf = [0u8; 40];
     // Model bytes come from the device (untrusted) and `serial_print!`
     // evaluates its arguments twice, so sanitize into the buffer once
     // and pass the `&str` — `ata::Drive::model_name`'s contract.
-    let model = entry.disk.model_name(&mut name_buf);
-    let sectors = u64::from(entry.disk.sectors());
+    let model = disk.model_name(&mut name_buf);
+    let sectors = u64::from(disk.sectors());
     serial_println!(
-        "{cmd}: {} '{model}' {sectors} sectors ({} MiB) {}",
-        entry.id,
+        "{cmd}: {id} '{model}' {sectors} sectors ({} MiB) {}",
         sectors / 2048,
-        entry.marker.as_str(),
+        marker.as_str(),
     );
 }
 

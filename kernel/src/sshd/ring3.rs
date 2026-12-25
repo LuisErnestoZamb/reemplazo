@@ -9,8 +9,8 @@
 //! - [`run`]: the service is the only process (the bring-up mode and a boot
 //!   with a key volume). It never returns: when the service ends, for any
 //!   reason, the machine reboots.
-//! - [`stage_beside_shell`] and [`spawn_beside_shell`]: the service runs next
-//!   to the tab shell, which outlives it.
+//! - [`start_beside_desktop`]: the service runs next to the desktop, from
+//!   before its sign-in, and the desktop outlives it.
 //!
 //! ## Key material
 //!
@@ -59,28 +59,12 @@ static KEYS_TAKEN: AtomicBool = AtomicBool::new(false);
 /// other caller (and to every boot that never spawned a service).
 const NO_PID: u32 = u32::MAX;
 static SERVICE_PID: AtomicU32 = AtomicU32::new(NO_PID);
-/// The service must be spawned next to the tab shell.
-static BESIDE_SHELL: AtomicBool = AtomicBool::new(false);
-/// The service got its listener at least once.
-static LISTENED: AtomicBool = AtomicBool::new(false);
 
 /// May `pid` take the stack's one server socket? Once the service exists,
 /// nobody else may: it closes and opens that socket between two connections.
 pub(crate) fn may_listen(pid: u32) -> bool {
     let service = SERVICE_PID.load(Ordering::Acquire);
     service == NO_PID || service == pid
-}
-
-/// Record that `pid` has its listener, for the status bar.
-pub(crate) fn note_listening(pid: u32) {
-    if SERVICE_PID.load(Ordering::Acquire) == pid {
-        LISTENED.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Is the service alive, and has it listened?
-pub(crate) fn service_up() -> bool {
-    LISTENED.load(Ordering::Relaxed) && sched::process_is_live(SERVICE_PID.load(Ordering::Acquire))
 }
 
 /// Stage the boot's key material for the service's one ABI-77 read.
@@ -175,8 +159,7 @@ fn exec_worker() {
     let slot = unsafe { &mut *EXEC.0.get() };
     let ran = crate::userland::socket::with_stack(|stack| {
         // Until the command is done nobody else touches the stack, also while
-        // a wait in it lets the others run.
-        crate::netstack::hold(true);
+        // a wait in it lets the others run: `on_big_stack` holds it.
         let command = &slot.cmd[..slot.cmd_len];
         let alone = super::exec::needs_the_devices(command);
         if alone {
@@ -194,7 +177,6 @@ fn exec_worker() {
             unsafe { core::arch::asm!("cli", options(nostack)) };
             HAS_THE_DEVICES.store(false, Ordering::Relaxed);
         }
-        crate::netstack::hold(false);
         slot.out_len = len;
         slot.status = status;
     });
@@ -306,34 +288,25 @@ pub(crate) fn run(stack: &mut Stack, cfg: Option<&ServerConfig>) -> ! {
     enter(pid)
 }
 
-/// Keep the keys for the service that [`spawn_beside_shell`] starts. `false`
-/// when this boot does not carry it.
-pub(crate) fn stage_beside_shell(cfg: &ServerConfig) -> bool {
-    if module::sshd3_bytes().is_none() {
-        return false;
-    }
+/// Give the service a process of its own beside the boot path, which goes on to
+/// the sign-in and the desktop. PID0 counts as its parent, so its end ends
+/// nothing else. `false`, after one line, when it cannot start.
+pub(crate) fn start_beside_desktop(cfg: &ServerConfig) -> bool {
+    // The console stays with the boot path, which gives it to the desktop.
+    crate::userland::console::set_owner(0);
     stage_keys(cfg);
-    BESIDE_SHELL.store(true, Ordering::Release);
-    true
-}
-
-/// Start the staged service next to the tab shell, once the shell has its own
-/// process. Every failure is one line: the shell runs without remote access.
-/// PID0 counts as the parent, so the end of the service never ends the shell.
-pub(crate) fn spawn_beside_shell() {
-    if !BESIDE_SHELL.swap(false, Ordering::AcqRel) {
-        return;
-    }
     let Some(pid) = spawn() else {
         serial_println!("sshd3: the service could not start — no remote access");
-        return;
+        return false;
     };
     if !crate::userland::spawn::adopt(pid) {
         // Nothing has run it yet, so it can be ended here.
         SERVICE_PID.store(NO_PID, Ordering::Release);
         let _ = crate::userland::spawn::terminate(pid, 1);
         serial_println!("sshd3: no child record for the service — no remote access");
+        return false;
     }
+    true
 }
 
 /// Load the service and give it a process. `None` after one line with the

@@ -30,8 +30,8 @@ pub(crate) mod tests {
 
     /// The fan fix's mechanism: a pointer report must flush **only** the
     /// pointer. `present_cursor` degrades to a full present whenever anything
-    /// else is pending (so no scene change is ever dropped), and the shell's
-    /// mouse arm must no longer re-present the whole scene per record.
+    /// else is pending (so no scene change is ever dropped), and the
+    /// desktop must not present its whole surface per record.
     #[test]
     fn a_pointer_report_presents_only_the_pointer() {
         let compositor = code("kernel/src/gfx/compositor.rs");
@@ -63,24 +63,6 @@ pub(crate) mod tests {
         assert!(
             pump.contains("if cursor_moved {"),
             "the flush must be gated on real motion"
-        );
-
-        let shell = code("user/tabshell/src/shell.rs");
-        let start = index_of(&shell, "match event.kind {", "shell.rs");
-        let end = shell[start..]
-            .find("sys::key_read()")
-            .map(|offset| start + offset)
-            .unwrap_or_else(|| {
-                panic!("shell.rs: the input match no longer ends before sys::key_read()")
-            });
-        let mouse_arm = &shell[start..end];
-        assert!(
-            !mouse_arm.contains("present_bar"),
-            "a mouse record must not present the whole scene (the D-53 fan)"
-        );
-        assert!(
-            mouse_arm.contains("mouse_ok("),
-            "the mouse arm must keep the MOUSE_OK marker"
         );
     }
 
@@ -120,37 +102,6 @@ pub(crate) mod tests {
         assert!(
             moves.contains("mmpolicy::clamp_cursor_y") && moves.contains("console_band_rows()"),
             "pointer motion must clamp below the mirrored console band"
-        );
-    }
-
-    /// The DHCP give-up is final and observable: the timeout prints the marker
-    /// once, clears the active flag **and** removes the socket, so
-    /// `Stack::poll` can no longer dispatch (and retransmit) it.
-    #[test]
-    fn the_dhcp_giveup_is_final_and_prints_its_marker() {
-        let netstack = code("kernel/src/netstack.rs");
-        let body = block_after(&netstack, "pub fn lazy_dhcp_step(", "netstack.rs");
-        let timeout_at = index_of(body, "lazy_dhcp_deadline", "lazy_dhcp_step");
-        let giveup = &body[timeout_at..];
-        assert!(
-            giveup.contains("self.sockets.remove(handle)"),
-            "the give-up must refund the socket; setting the flag alone left smoltcp retransmitting"
-        );
-        assert!(
-            giveup.contains("self.lazy_dhcp_active = false"),
-            "the give-up must stop the pump"
-        );
-        // The marker is a string literal (blanked by the projection), so the
-        // exact shipped bytes are pinned instead: one give-up site, one line.
-        let text = raw("kernel/src/netstack.rs");
-        assert_eq!(
-            text.matches("\"TABSHELL_DHCP_TIMEOUT\"").count(),
-            1,
-            "exactly one give-up site prints the marker"
-        );
-        assert!(
-            text.contains("serial_println!(\"TABSHELL_DHCP_TIMEOUT\")"),
-            "the silent timeout must print its marker"
         );
     }
 
@@ -241,7 +192,7 @@ pub(crate) mod tests {
         let events = code("kernel/src/userland/gfx_event.rs");
         assert!(
             events.contains("crate::idle::report_due_now()"),
-            "the shell's wait loop is where the periodic line is sampled"
+            "the desktop's wait loop is where the periodic line is sampled"
         );
     }
 
@@ -267,108 +218,30 @@ pub(crate) mod tests {
 
         let services = code("kernel/src/services.rs");
         let irq_step = block_after(&services, "pub fn tick_timer(", "services.rs");
-        assert!(
-            irq_step.contains("network_step("),
-            "the timer slice must do the bounded network step"
-        );
-        let held = index_of(irq_step, "crate::netstack::in_use()", "services.rs");
-        assert!(
-            held < index_of(irq_step, "network_step(", "services.rs"),
-            "the timer keeps off a stack that a system call is using"
-        );
-        assert!(
-            irq_step.contains("due(&LAST_TIMER_TICK)"),
-            "the timer slice needs its own per-tick gate"
-        );
-        // The marker is a string literal (blanked by the projection), so the
-        // exact shipped bytes are pinned instead: one site, one line.
+        let step = index_of(irq_step, "stack.poll()", "services.rs");
+        for busy in ["crate::netstack::in_use()", "net::tls_busy()"] {
+            assert!(
+                index_of(irq_step, busy, "services.rs") < step,
+                "the timer keeps off a stack that a system call is using"
+            );
+        }
+        assert!(irq_step.contains("TIMER_STEPS.fetch_add(1"));
+        // `smoke-desktop-ssh` waits for this marker. It is not printed from the
+        // timer, which could be in the middle of another line.
+        assert!(!irq_step.contains("serial_println!"));
+        let report = block_after(&services, "pub(crate) fn report_timer(", "services.rs");
+        assert!(report.contains("TIMER_STEPS.load(Ordering::Relaxed) >= TIMER_MARKER_AT"));
         let text = raw("kernel/src/services.rs");
-        assert!(
-            text.contains("serial_println!(\"TABSHELL_TIMER_PUMP_OK\")"),
-            "the timer slice must prove it ran (the lane's marker)"
-        );
         assert_eq!(
-            text.matches("\"TABSHELL_TIMER_PUMP_OK\"").count(),
-            1,
-            "exactly one site prints the timer-pump marker"
-        );
-        let yield_step = block_after(&services, "pub fn tick()", "services.rs");
-        assert!(
-            yield_step.contains("due(&LAST_TICK)") && yield_step.contains("network_step("),
-            "the yield slice keeps its own gate"
-        );
-    }
-
-    /// D-54: the fixed status bar is ONE row outside the scrolling region,
-    /// drawn from the timer path (the parked shell's only wakeup), and its
-    /// serial copy is the UART alone — never the scrolling console.
-    #[test]
-    fn the_fixed_bar_is_drawn_from_the_timer_path() {
-        let vga = code("kernel/src/vga.rs");
-        let scroll = block_after(&vga, "fn scroll(", "vga.rs");
-        assert!(
-            scroll.contains("self.rows.saturating_sub(self.reserved_rows)"),
-            "the scroll region must exclude the reserved bar row"
-        );
-        let reserve = block_after(&vga, "pub fn reserve_last_row(", "vga.rs");
-        assert!(
-            reserve.contains("console.reserved_rows = 1"),
-            "enabling the bar must reserve exactly the last row"
-        );
-        let row = block_after(&vga, "pub fn status_row(", "vga.rs");
-        assert!(
-            row.contains("console.rows - 1") && row.contains("BAR_ATTR"),
-            "the bar is written at the last row with the bar attribute"
-        );
-        assert!(
-            row.contains("read_volatile") && row.contains("continue"),
-            "only changed bar cells are written (a full row is ~20k framebuffer stores per redraw)"
-        );
-
-        let services = code("kernel/src/services.rs");
-        let timer = block_after(&services, "pub fn tick_timer(", "services.rs");
-        assert!(
-            timer.contains("crate::status_bar::tick(stack)"),
-            "the bar's draw belongs to the timer path (the parked shell still reports)"
-        );
-        let arm = block_after(&services, "pub(crate) fn arm(", "services.rs");
-        assert!(
-            arm.contains("crate::status_bar::enable()"),
-            "the combined mode arms the bar"
-        );
-
-        let bar = code("kernel/src/status_bar.rs");
-        let tick = block_after(&bar, "pub fn tick(", "status_bar.rs");
-        assert!(
-            tick.contains("mmpolicy::status_bar_due("),
-            "the bar is rate-limited by the host-tested policy"
-        );
-        let draw = block_after(&bar, "fn draw(", "status_bar.rs");
-        assert!(
-            draw.contains("crate::vga::status_row(text)"),
-            "the draw paints the reserved row"
-        );
-        assert!(
-            bar.contains("crate::sshd::service_up()"),
-            "the bar reports the live service, not what the boot intended"
-        );
-        assert!(
-            draw.contains("SerialPort::COM1") && !draw.contains("serial_println!"),
-            "the serial copy must be UART-only: serial_println would mirror into the scrolling console"
-        );
-
-        // The shipped bar shape, pinned on the raw bytes (the projection
-        // blanks the literal): the lane parser depends on the double spaces.
-        let text = raw("mmpolicy/src/lib.rs");
-        assert!(
-            text.contains("\"idle: {idle_percent}%  net: tx={tx} rx={rx} err={err}  dhcp: \""),
-            "the shipped bar shape changed; the lane's parser would time out"
+            text.matches("serial_println!(\"SERVICES_TIMER_OK\")")
+                .count(),
+            1
         );
     }
 
     /// D-58: the two data streams (`netlog` :2224, the one-shot
     /// `screenshot` :2226) are reached from the **timer path** — IRQ0 →
-    /// `services::tick_timer` → `network_step` → `Stack::poll` → both pumps.
+    /// `services::tick_timer` → `Stack::poll` → both pumps.
     ///
     /// The parked shell's only wakeup is IRQ0 (D-54), so a stream that is
     /// only pumped by a boot-phase loop or an sshd session step dies the
@@ -388,13 +261,8 @@ pub(crate) mod tests {
         let services = code("kernel/src/services.rs");
         let timer = block_after(&services, "pub fn tick_timer(", "services.rs");
         assert!(
-            timer.contains("network_step("),
-            "the timer slice must take the bounded network step"
-        );
-        let step = block_after(&services, "fn network_step(", "services.rs");
-        assert!(
-            step.contains("stack.poll()"),
-            "the network step must poll the one stack"
+            timer.contains("stack.poll()"),
+            "the timer slice must poll the one stack"
         );
 
         let netstack = code("kernel/src/netstack.rs");
@@ -419,16 +287,16 @@ pub(crate) mod tests {
     /// stack. Both call sites live in the screenshot module, which owns the
     /// whole lifecycle.
     #[test]
-    fn the_screenshot_listener_is_armed_by_the_pump_in_combined_mode() {
+    fn the_screenshot_listener_is_armed_by_the_pump_beside_the_desktop() {
         let shot = code("kernel/src/screenshot.rs");
         let arm = block_after(&shot, "pub fn arm(", "screenshot.rs");
         assert!(
-            arm.contains("crate::services::timer_pump_armed()"),
+            arm.contains("crate::services::beside_desktop()"),
             "the exec must ask whether the timer pump owns the stream"
         );
         assert!(
             arm.contains("LISTENED.store(false"),
-            "the combined-mode arm must defer the listen to the pump"
+            "the arm beside the desktop must defer the listen to the pump"
         );
         assert!(
             arm.contains("screenshot_listen(PORT"),

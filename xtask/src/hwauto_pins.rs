@@ -3,8 +3,8 @@
 //! The kernel is never host-tested (D-11), so — like `f15_pins`/`ual6_pins` —
 //! these tests inspect the shipped source. They pin **where** the fragile
 //! wiring lives (the pump's placement, the arm authorization boundary, the
-//! soft-TX window, the additive lease), not that QEMU or silicon behaves.
-//! The real gate is `cargo xtask smoke-ssh` / `cargo xtask tabshell` and the
+//! soft-TX window), not that QEMU or silicon behaves.
+//! The real gate is `cargo xtask smoke-ssh` / `smoke-desktop-ssh` and the
 //! operator's hardware session.
 //!
 //! The projection is comment- and literal-aware (the `ual6_pins` sanitizer
@@ -276,56 +276,22 @@ mod tests {
 
     // --- increment 2: the branch order and the pump placement ---------------
 
-    /// A boot carrying both flags must reach the **tabshell** branch (the
-    /// shell owns the pump); the `sshd`-only hwtest branch is excluded by
-    /// `&& !tabshell`. The combined arming happens *before* `boot_proof`.
+    /// The bring-up mode takes the machine and never comes back, so a boot with
+    /// the desktop must not reach it: there the service runs beside the desktop.
     #[test]
-    fn tabshell_wins_over_hwtest_and_arms_before_ring3() {
+    fn the_desktop_wins_over_hwtest() {
         let main = code("kernel/src/main.rs");
         let hwtest = index_of(&main, "if let Some(len) = sshd_len", "main.rs sshd branch");
-        let window = &main[hwtest..main.len().min(hwtest + 160)];
-        assert!(
-            window.contains("!tabshell"),
-            "the sshd-only branch must be tabshell-exclusive: {window:?}"
-        );
-        let branch = block_after(&main, "if tabshell {", "main.rs tabshell branch");
-        let arm = index_of(branch, "crate::services::arm(", "tabshell branch");
-        let boot = index_of(
-            branch,
-            "crate::userland::boot_proof(true)",
-            "tabshell branch",
-        );
-        assert!(
-            arm < boot,
-            "the combined mode must be armed before ring 3 starts"
-        );
-        assert!(branch.contains("module_config"));
-    }
-
-    /// Packet §8 F3, the subtle half: `services::tick()` runs **before**
-    /// `yield_current` (the half-switched window) and at the very top of
-    /// `sys_yield`, before the tick bookkeeping. Moving it after the switch
-    /// turns this red.
-    #[test]
-    fn services_pump_runs_at_the_top_of_sys_yield() {
-        let syscall = code("kernel/src/userland/syscall.rs");
-        let body = block_after(&syscall, "fn sys_yield(", "sys_yield");
-        let tick = index_of(body, "crate::services::tick()", "sys_yield");
-        let switch = index_of(body, "super::sched::yield_current(", "sys_yield");
-        let now = index_of(body, "let now = crate::pit::ticks()", "sys_yield");
-        assert!(
-            tick < switch,
-            "the pump must run before yield_current installs a peer's context"
-        );
-        assert!(
-            tick < now,
-            "the pump is the first statement of sys_yield (the packet's placement)"
-        );
+        let condition = &main[hwtest..];
+        let condition = &condition[..index_of(condition, "{", "main.rs sshd branch")];
+        assert!(condition.contains("&& !desktop"), "{condition:?}");
+        let desktop = index_of(&main, "\n    if desktop {", "main.rs desktop branch");
+        assert!(hwtest < desktop);
     }
 
     /// No SSH protocol code runs in ring 0 (D-57): the kernel only starts the
-    /// service, next to the shell once the shell has its own process, and the
-    /// service is a recorded child so its end does not end the shell.
+    /// service, and next to the desktop it is a recorded child, so its end does
+    /// not end the desktop.
     #[test]
     fn the_ssh_server_is_a_process() {
         for gone in ["accept.rs", "auth.rs", "channel.rs"] {
@@ -340,24 +306,11 @@ mod tests {
                 "{path}"
             );
         }
-        let services = code("kernel/src/services.rs");
-        let arm = block_after(&services, "pub(crate) fn arm(", "services::arm");
-        assert!(arm.contains("crate::sshd::stage_beside_shell(&cfg)"));
-
-        let load = code("kernel/src/userland/load.rs");
-        let proof = block_after(&load, "fn boot_proof(", "boot_proof");
-        let shell = index_of(proof, "spawn_with_stack(", "boot_proof");
-        let service = index_of(proof, "crate::sshd::spawn_beside_shell()", "boot_proof");
-        let enter = index_of(proof, "enter_user(", "boot_proof");
-        assert!(shell < service && service < enter);
-
         let ring3 = code("kernel/src/sshd/ring3.rs");
-        let beside = block_after(&ring3, "fn spawn_beside_shell()", "ring3.rs");
+        let beside = block_after(&ring3, "fn start_beside_desktop(", "ring3.rs");
         assert!(beside.contains("spawn::adopt(pid)"));
         let owner = block_after(&ring3, "fn may_listen(", "ring3.rs");
         assert!(owner.contains("service == NO_PID || service == pid"));
-        let up = block_after(&ring3, "fn service_up(", "ring3.rs");
-        assert!(up.contains("LISTENED.load(") && up.contains("process_is_live("));
         let run = block_after(&ring3, "pub(crate) fn run(", "ring3.rs");
         let reboot = index_of(run, "sched::reboot_on_exit()", "run");
         assert!(reboot < index_of(run, "spawn()", "run"));
@@ -395,42 +348,6 @@ mod tests {
         let timer = block_after(&idt, "32 => {", "idt.rs");
         let watch = index_of(timer, "crate::hwtest::watchdog_tick()", "idt.rs");
         assert!(watch < index_of(timer, "crate::pit::on_tick(frame)", "idt.rs"));
-    }
-
-    // --- increment 3: lazy DHCP ---------------------------------------------
-
-    /// The lazy lease appends (never `addrs.clear()`), prints exactly the
-    /// combined-mode marker, and is driven once per pump tick.
-    #[test]
-    fn lazy_dhcp_is_additive_and_never_prints_dhcp_ok() {
-        let netstack = code("kernel/src/netstack.rs");
-        let step = block_after(&netstack, "pub fn lazy_dhcp_step(", "lazy_dhcp_step");
-        assert!(step.contains("apply_lease_additive"));
-        assert!(
-            raw("kernel/src/netstack.rs").contains("serial_println!(\"TABSHELL_DHCP_OK"),
-            "the combined-mode marker must be printed (and it is not DHCP_OK)"
-        );
-        assert!(
-            !step.contains("addrs.clear()"),
-            "a lease must never wipe the static address"
-        );
-        let apply = block_after(
-            &netstack,
-            "pub fn apply_lease_additive(",
-            "apply_lease_additive",
-        );
-        assert!(apply.contains("contains(&cidr)"));
-        assert!(!apply.contains("addrs.clear()"));
-        let services = code("kernel/src/services.rs");
-        let step = block_after(&services, "fn network_step(", "network_step");
-        assert!(step.contains("stack.lazy_dhcp_step()"));
-        assert!(services.contains("stack.enable_lazy_dhcp()"));
-        // D-54: both pump paths (yield and IRQ0) run the same bounded step, so
-        // a lease can complete while the shell is parked.
-        let tick = block_after(&services, "pub fn tick()", "services::tick");
-        assert!(tick.contains("network_step("));
-        let timer = block_after(&services, "pub fn tick_timer(", "services::tick_timer");
-        assert!(timer.contains("network_step("));
     }
 
     // --- increment 4: the screenshot authorization boundary & port ----------
@@ -564,13 +481,10 @@ mod tests {
             on < ran && ran < off,
             "interrupts are enabled for the command only, and masked again"
         );
-        let hold = index_of(worker, "crate::netstack::hold(true)", "exec_worker");
-        let release = index_of(worker, "crate::netstack::hold(false)", "exec_worker");
-        assert!(
-            hold < index_of(worker, "asm!(", "exec_worker")
-                && index_of(worker, "exec::run_command(", "exec_worker") < release,
-            "the timer keeps off the stack while the command uses it"
-        );
+        // `on_big_stack` holds the network stack for all of it (`bigstack_pins`).
+        assert!(!worker.contains("netstack::hold("));
+        let free = index_of(call, "netstack::wait_until_free()", "sys_sshd_exec");
+        assert!(free < index_of(call, "try_acquire_busy()", "sys_sshd_exec"));
 
         let sshd = crate::f15_pins::tests::code("user/sshd/src/main.rs");
         assert_eq!(sshd.matches("sys::sshd_exec(").count(), 1);
@@ -601,11 +515,11 @@ mod tests {
 
     // --- the soft-TX window -------------------------------------------------
 
-    /// A broken network card halts a boot proof. Only the two modes with
-    /// somebody at the machine, the desktop and the tab shell, switch the card
-    /// off instead and go on (issue #65).
+    /// A broken network card halts a boot proof. Only the mode with
+    /// somebody at the machine, the desktop, switches the card off instead and
+    /// goes on (issue #65).
     #[test]
-    fn a_broken_card_halts_every_boot_but_the_two_with_a_person() {
+    fn a_broken_card_halts_every_boot_but_the_one_with_a_person() {
         let netstack = code("kernel/src/netstack.rs");
         let tx = block_after(&netstack, "impl TxToken for Tx<'_> {", "TxToken");
         assert!(tx.contains("self.nic.broken("));
@@ -617,14 +531,11 @@ mod tests {
         );
         assert!(broken.matches("dev.stop()").count() == 2);
         assert!(broken.contains("drivers::nic_is_off()"));
-        let services = code("kernel/src/services.rs");
-        let arm = block_after(&services, "pub(crate) fn arm(", "services::arm");
-        assert!(arm.contains("crate::netstack::set_soft_tx()"));
         let sites: usize = kernel_sources()
             .iter()
             .map(|(_, source)| source.matches("netstack::set_soft_tx(").count())
             .sum();
-        assert_eq!(sites, 2);
+        assert_eq!(sites, 1);
         let main = code("kernel/src/main.rs");
         let desktop = block_after(&main, "\n    if desktop {", "desktop mode");
         assert!(desktop.contains("netstack::set_soft_tx()"));
@@ -632,31 +543,17 @@ mod tests {
 
     // --- IRQ-context rule ---------------------------------------------------
 
-    /// Bounded network work from the timer path, nothing else (D-54 amendment
-    /// of packet §4 rule 4).
+    /// Bounded network work from the timer path, nothing else (D-54):
     ///
-    /// Packet 46 banned *all* network work in an IRQ handler because the pump
-    /// then also served the **blocking** sshd session. D-54 measured the cost
-    /// of that ban: a shell parked in `gfx_wait_event` (`sti; hlt; cli`) only
-    /// pumps when it yields, so a real router's DHCP timeline ran past it.
-    /// The rule is therefore narrowed, not dropped:
-    ///
-    /// - the IRQ sources still never name `netstack::`, `stack.poll`,
-    ///   `lazy_dhcp_step` or `screenshot::pump` directly;
-    /// - the **only** IRQ-visible entry point is `services::tick_timer()`;
-    /// - that slice does the non-blocking `network_step` and never the
-    ///   work of a session;
-    /// - the yield pump keeps exactly one caller (`sys_yield`).
+    /// - the IRQ sources never name `netstack::`, `stack.poll` or
+    ///   `screenshot::pump` directly;
+    /// - the **only** IRQ-visible entry point is `services::tick_timer()`, which
+    ///   never waits and never does the work of a session.
     #[test]
     fn no_network_poll_in_an_irq_handler() {
         for path in ["kernel/src/idt.rs", "kernel/src/pit.rs"] {
             let source = code(path);
-            for needle in [
-                "netstack::",
-                "stack.poll",
-                "lazy_dhcp_step",
-                "screenshot::pump",
-            ] {
+            for needle in ["netstack::", "stack.poll", "screenshot::pump"] {
                 assert!(
                     !source.contains(needle),
                     "{path} must not run network work directly ({needle})"
@@ -668,23 +565,14 @@ mod tests {
             idt.contains("crate::services::tick_timer()"),
             "the timer path's only network entry point is the bounded slice"
         );
-        let mut yield_sites = Vec::new();
         let mut timer_sites = Vec::new();
         for (name, source) in kernel_sources() {
             for line in source.lines() {
-                if line.contains("services::tick(") {
-                    yield_sites.push(name.clone());
-                }
                 if line.contains("services::tick_timer(") {
                     timer_sites.push(name.clone());
                 }
             }
         }
-        assert_eq!(
-            yield_sites,
-            vec!["kernel/src/userland/syscall.rs".to_string()],
-            "the yield pump must have exactly one caller"
-        );
         assert_eq!(
             timer_sites,
             vec!["kernel/src/idt.rs".to_string()],
@@ -719,8 +607,7 @@ mod tests {
 
     // --- the lanes ----------------------------------------------------------
 
-    /// The `smoke-ssh` third/fourth phases and the tabshell screenshot scene
-    /// are wired to the same helpers and vectors the lane runs.
+    /// The `smoke-ssh` third/fourth phases and the desktop's screenshot are wired to the same helpers and vectors the lane runs.
     #[test]
     fn lanes_run_the_screenshot_and_reboot_phases() {
         let ssh = code("xtask/src/lane_ssh.rs");
@@ -733,9 +620,10 @@ mod tests {
         assert!(run.contains("run_reboot_probe("));
         assert!(run.contains("SHOT_PORT"));
         assert!(ssh.contains("pub(crate) const SHOT_PORT: u16 = 2226;"));
-        let tab = code("xtask/src/lane_tabshell.rs");
-        assert!(tab.contains("screenshot_scene(iso_dir"));
-        assert!(raw("xtask/src/lane_tabshell.rs").contains("TABSHELL_DHCP_OK"));
+        let remote = code("xtask/src/desktop/remote.rs");
+        let desktop = block_after(&remote, "fn beside_the_desktop(", "remote.rs");
+        assert!(desktop.contains("picture(place, "));
+        assert!(desktop.contains("restart(container, "));
     }
 
     /// The operator-measured 3 MB stall: every layer — kernel transfer, kernel
@@ -751,10 +639,6 @@ mod tests {
         let ssh = code("xtask/src/lane_ssh.rs");
         assert!(ssh.contains("SSH_FETCH_TIMEOUT_SECS"));
         assert!(raw("xtask/src/lane_ssh.rs").contains("\"timeout\""));
-        let tab = code("xtask/src/lane_tabshell.rs");
-        assert!(tab.contains("FETCH_TIMEOUT_SECS"));
-        assert!(tab.contains("set_read_timeout"));
-        assert!(raw("xtask/src/lane_tabshell.rs").contains("\"timeout\""));
     }
 
     /// The kernel arm leaves the screenshot socket closed until the exec:

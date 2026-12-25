@@ -1625,14 +1625,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "user-tabshell"
-version = "0.1.0"
-dependencies = [
- "user-gpui",
- "userlib",
-]
-
-[[package]]
 name = "userlib"
 version = "0.1.0"
 
@@ -1696,7 +1688,6 @@ dependencies = [
  "mmpolicy",
  "ssh-wire",
  "user-gpui",
- "user-tabshell",
  "userlib",
 ]
 

@@ -99,6 +99,33 @@ pub(crate) fn give_way() -> bool {
     true
 }
 
+/// The boot path waits for a person, with interrupts on: until the next tick,
+/// the services started beside it have the processor. `false` when none of them
+/// wants it. The caller must use nothing that a system call uses too, except
+/// between [`crate::netstack::in_use`] being false and its next call here.
+pub(crate) fn from_boot() -> bool {
+    if sched::current_pid() != 0 || !crate::power::interrupts_enabled() {
+        return false;
+    }
+    // SAFETY: ring 0, and interrupts are on: `sti` below restores that.
+    unsafe { core::arch::asm!("cli", options(nostack)) };
+    sched::sleep_until(pit::ticks() + 1);
+    let gave = sched::somebody_is_due();
+    if gave {
+        let frame = crate::idt::current_frame();
+        // SAFETY: as in `give_way`, with PID0's own process: its page table is
+        // the boot's, and the frame is on the boot stack, which stays in use
+        // until `enter_user`. `schedule` saves and restores the FPU state.
+        unsafe { core::arch::asm!("int 129") };
+        crate::idt::set_current_frame(frame);
+        crate::latency::boot_resumed();
+    }
+    sched::sleep_until(0);
+    // SAFETY: as above; the scheduler's borrows ended with its calls.
+    unsafe { core::arch::asm!("sti", options(nostack)) };
+    gave
+}
+
 /// The end of a process that never was in ring 3: run the others, on this stack
 /// until then. The caller has terminated it.
 pub(super) fn leave() -> ! {

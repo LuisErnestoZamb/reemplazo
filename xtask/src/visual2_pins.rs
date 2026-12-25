@@ -38,13 +38,6 @@ mod pin_tests {
             "exactly one ring-3 handoff in the desktop branch"
         );
 
-        let tabshell = block_after(&main, "if tabshell {", "main.rs tabshell branch");
-        index_of(
-            tabshell,
-            "crate::userland::boot_proof(true)",
-            "tabshell branch keeps the console band",
-        );
-
         let load = code("kernel/src/userland/load.rs");
         let boot_body = block_after(&load, "fn boot_proof(mirror: bool)", "load.rs boot_proof");
         let gate = index_of(boot_body, "if mirror {", "load.rs boot_proof mirror gate");

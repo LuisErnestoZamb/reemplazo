@@ -98,7 +98,11 @@ mod tests {
     #[test]
     fn the_shell_screen_is_its_own_and_a_wait_without_the_clock_ends() {
         let exec = code("kernel/src/sshd/exec.rs");
-        let refuse = index_of(&exec, "&& crate::services::timer_pump_armed()", "exec.rs");
+        let refuse = index_of(
+            &exec,
+            "needs_the_devices(rest) && crate::services::beside_desktop()",
+            "exec.rs",
+        );
         assert!(refuse < index_of(&exec, "crate::shell::execute(", "exec.rs"));
         let power = code("kernel/src/power.rs");
         let wait = block_after(&power, "pub fn wait_ms(", "power.rs");

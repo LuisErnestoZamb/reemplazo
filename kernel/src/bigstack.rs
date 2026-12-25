@@ -79,12 +79,15 @@ static GUARDED_STATE: AtomicU8 = AtomicU8::new(0);
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+#[inline(never)] // a row of the stack budget gate
 fn hash_range(start: *const u8, len: usize) -> u64 {
     let mut hash = FNV_OFFSET;
     for offset in 0..len {
         if offset % (64 * 1024) == 0 {
-            // Megabytes, in a system call: the timer gets its turn.
+            // Megabytes, in a system call: the timer and the other programs
+            // get their turn.
             crate::power::window();
+            crate::userland::turn::share();
         }
         // SAFETY: the range registered by `guard_range` is readable and
         // immutable for the rest of the boot (single core). Volatile so the
@@ -242,6 +245,16 @@ pub(crate) fn on_big_stack() -> Option<u8> {
     // This function assumes the latch was taken via try_acquire_busy() before
     // writing parameters and the worker pointer.
 
+    // Others may run during the work and the check after it. Whoever wants this
+    // stack wants the network's first, and waits for that.
+    crate::netstack::hold(true);
+    let status = switch();
+    crate::netstack::hold(false);
+    status
+}
+
+/// [`on_big_stack`], with the network stack held.
+fn switch() -> Option<u8> {
     // Reset result status.
     RESULT_STATUS.store(0, Ordering::Relaxed);
 

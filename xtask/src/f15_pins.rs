@@ -4,7 +4,7 @@
 //! these tests inspect the shipped source rather than a model of it. They
 //! are structural guards: they pin **where** the two measured fixes are
 //! wired, not that the wiring is correct. The runtime proof is the QEMU
-//! lanes (`cargo xtask tabshell`) and, for the real defect, the operator's
+//! lanes (`cargo xtask desktoptest`) and, for the real defect, the operator's
 //! hardware re-boot (D-49 §3).
 //!
 //! # The projection is comment- and literal-aware
@@ -606,71 +606,52 @@ pub(crate) mod tests {
 
     // --- F1: both ring-3 poll loops park ------------------------------------
 
-    /// §7-1 / layer-B F1: the **app** poll loop must park every iteration.
-    /// Its only park is the coalescing `sys_yield`; deleting it (MUT-E) or
-    /// replacing it with a spin (MUT-P) leaves the app polling at full speed,
-    /// which starves the shell and brings the fan back — the D-49 defect.
+    /// §7-1 / layer-B F1: a program in a tab polls its inbox, and must park every
+    /// iteration. Its only park is `sys_yield`; without it the program polls at
+    /// full speed, which starves the rest and brings the fan back (D-49).
     #[test]
-    fn ring3_app_loop_parks_each_iteration() {
-        let app = code("user/tabshell/src/app.rs");
-        let run = live_block_after(&app, "pub fn run(child:", "app.rs run");
-        let loop_body = live_block_after(&run, "loop {", "app.rs poll loop");
+    fn a_program_in_a_tab_parks_each_iteration() {
+        let app = code("user/app/src/runtime.rs");
+        let serve = &app[index_of(&app, "let mut pane = match opened", "runtime.rs")..];
+        let turn = live_block_after(serve, "    loop {", "runtime.rs loop");
+        assert!(turn.contains("inbox.next(sys::ipc_recv)"));
         assert!(
-            loop_body.contains("sys::ipc_recv("),
-            "the app loop must still drain its inbox"
-        );
-        assert!(
-            loop_body.contains("sys::yield_now()"),
-            "the app poll loop must park every iteration (D-49 §7-1); a loop without the \
-             coalescing yield spins at full speed and starves the shell"
+            turn.contains("sys::yield_now()"),
+            "a loop without the coalescing yield spins at full speed"
         );
     }
 
-    /// §7-1 / layer-B F1 (shell half): the shell's loop waits on the parking
-    /// event service with a **positive** deadline, then yields. A `0` ms
-    /// timeout (MUT-Q) turns the parking wait into a polling one.
+    /// §7-1 / layer-B F1 (the desktop's half): each turn waits on the parking
+    /// event service with a **positive** deadline, and lets the programs run.
+    /// With 0 ms the wait is a poll, not a park.
     #[test]
-    fn shell_waits_on_the_event_service_then_yields() {
-        let shell = code("user/tabshell/src/shell.rs");
-        let run = live_block_after(&shell, "pub fn run() -> !", "shell.rs run");
-        let wait = index_of(&run, "sys::gfx_wait_event(", "shell.rs run loop");
-        let after = &run[wait + "sys::gfx_wait_event(".len()..];
-        let close = after.find(')').expect("the event wait call must close");
-        let arguments = &after[..close];
-        let timeout = arguments.rsplit(',').next().unwrap_or("").trim().to_owned();
-        let ticks: u64 = timeout.parse().unwrap_or_else(|error| {
-            panic!(
-                "the event wait's deadline must be a positive integer literal, found {timeout:?}: {error}"
-            )
-        });
-        assert!(
-            ticks > 0,
-            "the event wait must carry a positive deadline; 0 ms is a poll, not a park"
-        );
-        assert!(
-            run[wait..].contains("sys::yield_now()"),
-            "the run loop must yield to a runnable app after the parking wait"
-        );
-        assert!(run.contains("EventRecord::from_bytes"));
+    fn the_desktop_waits_on_the_event_service_then_yields() {
+        let desktop = code("user/desktop/src/main.rs");
+        let event = live_block_after(&desktop, "fn event(&mut self)", "desktop event");
+        assert!(event.contains("sys::gfx_wait_event(&mut record, INPUT_WAIT_MS)"));
+        assert!(event.contains("EventRecord::from_bytes"));
+        let wait = index_of(&desktop, "const INPUT_WAIT_MS: u64 = ", "desktop main.rs");
+        let wait = &desktop[wait + "const INPUT_WAIT_MS: u64 = ".len()..];
+        let wait: u64 = wait[..wait.find(';').expect("the constant ends")]
+            .parse()
+            .expect("a literal");
+        assert!(wait > 0, "0 ms is a poll, not a park");
+        let turn = live_block_after(&desktop, "fn turn(&mut self)", "desktop turn");
+        let waited = index_of(&turn, "self.event()", "desktop turn");
+        assert!(waited < index_of(&turn, "sys::yield_now()", "desktop turn"));
     }
 
     // --- increment 3: the pointer path --------------------------------------
 
-    /// Increment 3: the tab-shell branch initialises the pointer before the
+    /// Increment 3: the desktop branch initialises the pointer before the
     /// ring-3 handoff, and the event pump polls the USB pointer into the
     /// compositor's motion-only API.
     #[test]
-    fn tabshell_initialises_the_pointer_and_the_pump_feeds_the_cursor() {
+    fn the_desktop_initialises_the_pointer_and_the_pump_feeds_the_cursor() {
         let main = code("kernel/src/main.rs");
-        // The mode diagnostic is a string literal (blanked by the
-        // projection); the branch itself is code.
-        let branch = live_block_after(&main, "if tabshell {", "main.rs tab-shell branch");
-        let mouse = index_of(&branch, "mouse::init()", "tabshell branch");
-        let boot = index_of(
-            &branch,
-            "crate::userland::boot_proof(true)",
-            "tabshell branch",
-        );
+        let branch = live_block_after(&main, "    if desktop {", "main.rs desktop branch");
+        let mouse = index_of(&branch, "mouse::init()", "desktop branch");
+        let boot = index_of(&branch, "crate::userland::boot_proof(", "desktop branch");
         assert!(mouse < boot, "the pointer must be up before ring 3 starts");
 
         let pump = code("kernel/src/userland/gfx_event.rs");
@@ -748,18 +729,16 @@ pub(crate) mod tests {
         assert!(guard.contains("return;"));
     }
 
-    /// The DHCP attempt of a machine started without a cable begins, with a
-    /// new request, when the cable is plugged in.
+    /// Nobody hears the request of a machine without a cable, so it is sent when
+    /// there is one: every use that needs an address looks again.
     #[test]
     fn a_late_cable_still_gets_an_address() {
         let netstack = code("kernel/src/netstack.rs");
-        let step = live_block_after(&netstack, "pub fn lazy_dhcp_step(", "netstack.rs");
-        let link = index_of(&step, "if !self.dev.has_link()", "lazy_dhcp_step");
-        let reset = index_of(&step, ".reset();", "lazy_dhcp_step");
-        let give_up = index_of(&step, "self.sockets.remove(handle)", "lazy_dhcp_step");
-        assert!(link < reset && reset < give_up);
-        let no_link = block_after(&step, "if !self.dev.has_link()", "lazy_dhcp_step");
-        assert!(no_link.contains("return;"));
+        let online = live_block_after(&netstack, "pub fn online(&mut self)", "netstack.rs");
+        let link = index_of(&online, "if self.dev.has_link()", "online");
+        let no_link = index_of(&online, "return false;", "online");
+        let ask = index_of(&online, "self.acquire_lease()", "online");
+        assert!(link < no_link && no_link < ask);
     }
 
     /// The timer may hand the fan back, but never in the middle of a change.
@@ -1072,7 +1051,8 @@ mod appletouch_pins {
         // literals and the projection blanks literal bodies.
         for lane in [
             "xtask/src/lane_smoke.rs",
-            "xtask/src/lane_tabshell.rs",
+            "xtask/src/desktop.rs",
+            "xtask/src/desktop/remote.rs",
             "xtask/src/lane_install.rs",
             "xtask/src/lane_ssh.rs",
             "xtask/src/lane_user.rs",

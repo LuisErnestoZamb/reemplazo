@@ -2,7 +2,7 @@
 //! D-54).
 //!
 //! The D-53 fan finding is a **measured** CPU-duty problem: with a live
-//! trackpad the tab shell never leaves the poll path long enough to park. The
+//! trackpad the desktop never leaves the poll path long enough to park. The
 //! operator's photograph is the acceptance gate and the machine has no serial
 //! port, so the fix must be visible **on screen**: one line in the mirrored
 //! text console (the "boot ring", rows `0..fb::console_band_rows()`) carries
@@ -27,7 +27,7 @@
 //!
 //! The slice's ABI ceiling is `0..=41`; the metric therefore lives in the
 //! kernel and is drawn into the ring-3 console the shell already owns (the
-//! framebuffer mirror), exactly where `TABSHELL_*` markers already appear.
+//! framebuffer mirror).
 //! The ring-3 shell needs no read path: the operator reads the screen and the
 //! lane reads the serial mirror of the same line.
 
@@ -80,9 +80,8 @@ pub(crate) fn on_pit_tick() {
 
 /// Sample the idle window now: `(percent, tx, rx, err)`.
 ///
-/// Consumes the since-last-report counters, so exactly ONE reporter may call
-/// it per window: the fixed status bar when it is enabled, the scrolling
-/// line otherwise (D-54).
+/// Consumes the since-last-report counters, so only one reporter may
+/// call it per window: the periodic report, or the bring-up mode's.
 pub(crate) fn window() -> (u8, u64, u64, u64) {
     let ticks = crate::pit::ticks();
     let parked_ticks = PARKED_TICKS.load(Ordering::Relaxed);
@@ -96,14 +95,7 @@ pub(crate) fn window() -> (u8, u64, u64, u64) {
 /// Print the periodic `idle: NN% net: tx=.. rx=.. err=..` line when the window
 /// elapsed. Safe to call on every poll pass: the fast path is one atomic load
 /// and one clock read.
-///
-/// D-54: when the fixed status bar is live it owns the report (the timer
-/// path draws it), so this scrolling line stands down instead of consuming
-/// the same window.
 pub(crate) fn report_due_now() {
-    if crate::status_bar::enabled() {
-        return;
-    }
     let now = crate::clock::now_ms();
     let last = LAST_REPORT_MS.load(Ordering::Relaxed);
     let due = mmpolicy::report_due(last, now, mmpolicy::IDLE_REPORT_PERIOD_MS);
