@@ -1,0 +1,158 @@
+//! When the service may be asked again (§ 2): not before it says, and with
+//! growing waits when it does not answer.
+
+/// The wait when the service names none, and the first one after a failure.
+pub const DEFAULT_S: u32 = 60;
+/// Failures in a row do not wait longer than this.
+pub const LONGEST_S: u32 = 3600;
+
+/// The seconds of a `Retry-After` header. The other form, a date, counts as
+/// none.
+pub fn seconds(header: &[u8]) -> Option<u32> {
+    if header.is_empty() || !header.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    // Too large a number is still "not for a long time".
+    Some(header.iter().fold(0u32, |sum, b| {
+        sum.saturating_mul(10).saturating_add(u32::from(b - b'0'))
+    }))
+}
+
+/// How a request for drivers ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reply {
+    /// Answered, and at least one driver is being prepared.
+    Preparing { retry_after: Option<u32> },
+    /// Answered, with nothing left to wait for.
+    Settled,
+    /// 429.
+    TooMany { retry_after: Option<u32> },
+    /// 5xx, or no answer at all.
+    Failed { retry_after: Option<u32> },
+    /// 401: only a new sign-in helps.
+    SignIn,
+    /// 400 or 413: the same request would be refused again.
+    Refused,
+}
+
+/// Whether to ask, and from when. Times are milliseconds of any clock that only
+/// goes forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Schedule {
+    due_ms: Option<u64>,
+    failures: u32,
+}
+
+impl Schedule {
+    /// Ask now.
+    pub const fn new() -> Self {
+        Schedule {
+            due_ms: Some(0),
+            failures: 0,
+        }
+    }
+
+    pub fn may_ask(&self, now_ms: u64) -> bool {
+        self.due_ms.is_some_and(|due| now_ms >= due)
+    }
+
+    /// Nothing more to ask until something else changes: a sign-in, another
+    /// list or another system version. That takes a new schedule.
+    pub fn is_over(&self) -> bool {
+        self.due_ms.is_none()
+    }
+
+    pub fn replied(&mut self, reply: Reply, now_ms: u64) {
+        let wait_s = match reply {
+            Reply::Settled | Reply::SignIn | Reply::Refused => {
+                self.due_ms = None;
+                return;
+            }
+            Reply::Preparing { retry_after } => {
+                self.failures = 0;
+                retry_after.unwrap_or(DEFAULT_S)
+            }
+            Reply::TooMany { retry_after } | Reply::Failed { retry_after } => {
+                let doubled = DEFAULT_S.saturating_mul(1 << self.failures.min(16));
+                self.failures = self.failures.saturating_add(1);
+                doubled.min(LONGEST_S).max(retry_after.unwrap_or(0))
+            }
+        };
+        // A zero would mean asking without a pause.
+        let wait_ms = u64::from(wait_s.max(1)) * 1000;
+        self.due_ms = Some(now_ms.saturating_add(wait_ms));
+    }
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_number_of_seconds_is_taken() {
+        assert_eq!(seconds(b"60"), Some(60));
+        assert_eq!(seconds(b"99999999999"), Some(u32::MAX));
+        for header in [&b""[..], b"-1", b"+5", b"1.5", b"Fri, 31 Dec 1999"] {
+            assert_eq!(seconds(header), None);
+        }
+    }
+
+    #[test]
+    fn preparing_is_asked_again_after_the_wait_and_never_before() {
+        let mut schedule = Schedule::new();
+        assert!(schedule.may_ask(0));
+        for (retry_after, wait_ms) in [(Some(90), 90_000), (None, 60_000), (Some(0), 1000)] {
+            schedule.replied(Reply::Preparing { retry_after }, 5000);
+            assert!(!schedule.may_ask(5000 + wait_ms - 1));
+            assert!(schedule.may_ask(5000 + wait_ms));
+        }
+        schedule.replied(
+            Reply::Preparing {
+                retry_after: Some(u32::MAX),
+            },
+            u64::MAX - 5,
+        );
+        assert!(!schedule.may_ask(u64::MAX - 1));
+    }
+
+    #[test]
+    fn failures_wait_longer_each_time_up_to_an_hour() {
+        let mut schedule = Schedule::new();
+        let failed = Reply::Failed { retry_after: None };
+        for wait in [60, 120, 240, 480, 960, 1920, 3600, 3600] {
+            schedule.replied(failed, 0);
+            assert!(!schedule.may_ask(wait * 1000 - 1), "{wait}");
+            assert!(schedule.may_ask(wait * 1000), "{wait}");
+        }
+        // The service may ask for more, and an answer starts the count again.
+        schedule.replied(
+            Reply::TooMany {
+                retry_after: Some(7200),
+            },
+            0,
+        );
+        assert!(!schedule.may_ask(7_199_999));
+        schedule.replied(Reply::Preparing { retry_after: None }, 0);
+        schedule.replied(failed, 0);
+        assert!(schedule.may_ask(60_000));
+        for _ in 0..100 {
+            schedule.replied(failed, 0);
+        }
+        assert!(schedule.may_ask(3_600_000));
+    }
+
+    #[test]
+    fn some_replies_end_the_asking() {
+        for reply in [Reply::Settled, Reply::SignIn, Reply::Refused] {
+            let mut schedule = Schedule::new();
+            schedule.replied(reply, 0);
+            assert!(schedule.is_over() && !schedule.may_ask(u64::MAX));
+        }
+    }
+}

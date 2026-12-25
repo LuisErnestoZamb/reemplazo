@@ -255,6 +255,7 @@ pub(super) fn tls_chat(
             PostEvent::Head {
                 status,
                 content_type,
+                ..
             } => {
                 head_status = status;
                 if status != 200 {

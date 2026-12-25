@@ -1,91 +1,188 @@
-//! Signing in to the account service over HTTPS (issue #35).
+//! The account service over HTTPS (issue #35): signing in, and sending the list
+//! of devices without a driver.
 //!
-//! The email and the token travel only inside a TLS connection whose
-//! certificate was checked. Neither they nor the reply are logged, and every
+//! The code and the credential travel only inside a TLS connection whose
+//! certificate was checked. Neither they nor a reply are logged, and every
 //! buffer that held them is wiped before returning.
 
+use alloc::{format, vec, vec::Vec};
+
 use aiwire::account::{login_body, parse_session};
-use mmpolicy::setup::{EMAIL_MAX, Outcome, TOKEN_MAX};
+use driver_wire::answer::{self, Status};
+use driver_wire::request::{self, PciId};
+use driver_wire::retry;
+use mmpolicy::setup::Outcome;
+use smoltcp::wire::Ipv4Address;
 
 use crate::netstack::Stack;
 use crate::tls::{self, Post, PostEvent, ReadFlow};
 
 pub(crate) const HOST: &str = "api.nidevaina.com";
-const PATH: &str = "/login";
 /// Its own port, so a socket another client left behind is no obstacle.
 const LOCAL_PORT: u16 = 49_190;
-/// Both values with every byte escaped, plus the JSON around them.
-const BODY_CAP: usize = 2 * (EMAIL_MAX + TOKEN_MAX) + 64;
-const REPLY_CAP: usize = 4096;
+/// Room for an answer about every device of a request.
+const REPLY_CAP: usize = 16 * 1024;
 
-/// Ask the service whether it accepts this email and token. Takes up to half
-/// a minute when the network does not answer.
-pub(crate) fn login(stack: &mut Stack, email: &[u8], token: &[u8]) -> Outcome {
-    let mut body = [0u8; BODY_CAP];
-    let outcome = match login_body(email, token, &mut body) {
-        Some(len) => exchange(stack, &body[..len]),
-        // The form only takes what fits, so this is unreachable from it.
-        None => Outcome::Rejected,
+/// The one root the service's certificate must end in: GTS Root R4 (DER), as
+/// shipped in macOS's system roots.
+/// sha256 = 71cca5391f9e794b04802530b363e121da8a3043bb26662fea4dca7fc951a4bd
+#[cfg(not(feature = "lane-account"))]
+pub(crate) const ROOT_CA: &[u8] = include_bytes!("gts_root_r4.der");
+/// A lane's own root, made for one run. Everything else is checked the same.
+#[cfg(feature = "lane-account")]
+pub(crate) const ROOT_CA: &[u8] = include_bytes!(env!("REEMPLAZO_LANE_ROOT"));
+
+/// Said when the console opens. `iso-user` looks for it in the image, and
+/// refuses one that has it.
+#[cfg(feature = "lane-account")]
+pub(crate) const LANE_MARK: &str = "account: LANE SERVER, not an image for people";
+
+#[cfg(not(feature = "lane-account"))]
+fn address(stack: &mut Stack) -> Option<Ipv4Address> {
+    stack.resolve(HOST)
+}
+
+/// The computer that runs QEMU, where the lane's server listens.
+#[cfg(feature = "lane-account")]
+fn address(_: &mut Stack) -> Option<Ipv4Address> {
+    Some(Ipv4Address::new(10, 0, 2, 2))
+}
+
+/// Exchange the code for a credential, which is on the disk when this returns.
+/// Takes up to half a minute when the network does not answer.
+pub(crate) fn login(stack: &mut Stack, code: &[u8]) -> Outcome {
+    let mut body = [0u8; 64];
+    let Some(len) = login_body(code, &mut body) else {
+        // The form only gives whole codes, so this is unreachable from it.
+        return Outcome::Rejected;
     };
+    // The code is spent by now, so the credential is saved as soon as it is
+    // complete, before the connection is even closed.
+    let result = post(stack, "/login", &[], &body[..len], |reply| {
+        let session = parse_session(reply)?;
+        crate::session::keep(session.access_token, session.expires_in)
+    });
     tls::wipe(&mut body);
+    match result {
+        Ok(()) => Outcome::Accepted,
+        Err(outcome) => outcome.of_a_login(),
+    }
+}
+
+/// Send the list with the saved credential.
+pub(crate) fn send_list(stack: &mut Stack, credential: &str, devices: &[PciId]) -> Outcome {
+    let mut body = vec![0u8; request::BODY_CAP];
+    let Some(len) = request::body(devices, env!("CARGO_PKG_VERSION"), &mut body) else {
+        // The console only sends what fits, so this is unreachable from it.
+        return Outcome::ServerError(400);
+    };
+    let mut bearer = format!("Authorization: Bearer {credential}").into_bytes();
+    let result = match core::str::from_utf8(&bearer) {
+        Ok(header) => post(stack, "/drivers", &[header], &body[..len], |reply| {
+            let answer = answer::parse(reply, devices).ok()?;
+            let count = |is: fn(&Status) -> bool| answer.devices.iter().filter(|s| is(s)).count();
+            serial_println!(
+                "account: {} devices sent, {} preparing, {} available",
+                devices.len(),
+                count(|status| matches!(status, Status::Preparing)),
+                count(|status| matches!(status, Status::Available(_)))
+            );
+            Some(())
+        }),
+        Err(_) => Err(Outcome::Rejected),
+    };
+    tls::wipe(&mut bearer);
+    result.map_or_else(|outcome| outcome, |()| Outcome::Accepted)
+}
+
+/// One POST. `take` gets the body of a 200 as it grows, until it is enough.
+fn post<R>(
+    stack: &mut Stack,
+    path: &str,
+    more_headers: &[&str],
+    body: &[u8],
+    take: impl FnMut(&[u8]) -> Option<R>,
+) -> Result<R, Outcome> {
+    // Never grows, so no copy of the credential is left behind.
+    let mut reply = Vec::with_capacity(REPLY_CAP);
+    let result = exchange(stack, path, more_headers, body, &mut reply, take);
+    tls::wipe(&mut reply);
     tls::wipe_buffers();
-    if matches!(outcome, Outcome::NoServer | Outcome::NoSecureConnection) {
+    if matches!(
+        result,
+        Err(Outcome::NoServer | Outcome::NoSecureConnection | Outcome::NoAnswer)
+    ) {
         // The machine may have moved to another network: ask it for an
         // address again on the next attempt.
         stack.lease = None;
     }
-    outcome
+    result
 }
 
-fn exchange(stack: &mut Stack, body: &[u8]) -> Outcome {
+fn exchange<R>(
+    stack: &mut Stack,
+    path: &str,
+    more_headers: &[&str],
+    body: &[u8],
+    reply: &mut Vec<u8>,
+    mut take: impl FnMut(&[u8]) -> Option<R>,
+) -> Result<R, Outcome> {
     if !stack.has_lease() && !stack.acquire_lease() {
-        return Outcome::NoAddress;
+        return Err(Outcome::NoAddress);
     }
-    let Some(ip) = stack.resolve(HOST) else {
-        return Outcome::NoServer;
-    };
+    let ip = address(stack).ok_or(Outcome::NoServer)?;
     let handle = stack.tcp5_handle;
-    let conn = match tls::tls_open_soft(stack, handle, ip, HOST, LOCAL_PORT) {
-        Ok(conn) => conn,
-        Err(why) => {
-            serial_println!("account: {why}");
-            return Outcome::NoSecureConnection;
-        }
-    };
+    let conn = tls::tls_open_soft(stack, handle, ip, HOST, LOCAL_PORT).map_err(|why| {
+        serial_println!("account: {why}");
+        Outcome::NoSecureConnection
+    })?;
     let post = Post {
-        path: PATH,
+        path,
         content_type: "application/json",
         body,
     };
-    let headers = ["Accept: application/json", "User-Agent: reemplazo/0.1"];
-    let mut reply = [0u8; REPLY_CAP];
-    let mut got = 0;
+    let mut headers = vec!["Accept: application/json", "User-Agent: reemplazo/0.1"];
+    headers.extend_from_slice(more_headers);
+    let mut wait_s = None;
+    let mut taken = None;
     let result = tls::tls_post_soft(conn, HOST, post, &headers, REPLY_CAP, |event| {
-        if let PostEvent::Body(chunk) = event {
-            // `REPLY_CAP` also bounds the exchange, so this fits.
-            reply
-                .get_mut(got..got + chunk.len())
-                .ok_or("reply too long")?
-                .copy_from_slice(chunk);
-            got += chunk.len();
+        match event {
+            PostEvent::Head {
+                status,
+                retry_after,
+                ..
+            } => {
+                wait_s = retry_after.and_then(retry::seconds);
+                if status != 200 {
+                    return Ok(ReadFlow::Stop);
+                }
+            }
+            PostEvent::Body(chunk) => {
+                // `REPLY_CAP` also bounds the exchange, so this fits.
+                if chunk.len() > reply.capacity() - reply.len() {
+                    return Err("reply too long");
+                }
+                reply.extend_from_slice(chunk);
+                taken = take(reply);
+                if taken.is_some() {
+                    return Ok(ReadFlow::Stop);
+                }
+            }
         }
         Ok(ReadFlow::Continue)
     });
-    let outcome = match result {
-        Ok((200, _)) => match parse_session(&reply[..got]) {
-            Some(session) => {
-                crate::session::keep(session.access_token, session.expires_in);
-                Outcome::Accepted
-            }
-            None => Outcome::ServerError(200),
-        },
-        Ok((400 | 401 | 403 | 422, _)) => Outcome::Rejected,
-        Ok((status, _)) => Outcome::ServerError(status),
-        Err(why) => {
+    // Whatever broke afterwards does not matter once the reply was taken.
+    if let Some(taken) = taken {
+        return Ok(taken);
+    }
+    Err(match (result, wait_s) {
+        (Ok((401, _)), _) => Outcome::Rejected,
+        (Ok((429, _)), wait_s) => Outcome::TooMany(wait_s.unwrap_or(retry::DEFAULT_S)),
+        (Ok((500..=599, _)), Some(wait_s)) => Outcome::Unavailable(wait_s),
+        (Ok((status, _)), _) => Outcome::ServerError(status),
+        (Err(why), _) => {
             serial_println!("account: {why}");
-            Outcome::NoSecureConnection
+            Outcome::NoAnswer
         }
-    };
-    tls::wipe(&mut reply);
-    outcome
+    })
 }

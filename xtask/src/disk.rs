@@ -1170,10 +1170,17 @@ impl FilesPart {
         files
     }
 
-    /// Somebody signed in on this disk.
-    pub(crate) fn has_session(&self) -> bool {
+    /// What the system keeps of the account, as `driver_wire::record` has it.
+    pub(crate) fn session(&self) -> Option<Vec<u8>> {
         let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
-        filestore::load_session(self, &mut buf).is_some()
+        filestore::load_session(self, &mut buf).map(<[u8]>::to_vec)
+    }
+
+    pub(crate) fn save_session(&self, session: &[u8]) -> Result<(), String> {
+        let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
+        filestore::save_session(self, &mut buf, session)
+            .then_some(())
+            .ok_or("cannot save a session on the disk".into())
     }
 
     /// Cut the power in the middle of saving `path`.

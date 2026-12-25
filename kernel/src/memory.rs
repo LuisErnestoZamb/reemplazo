@@ -758,6 +758,10 @@ mod user_space {
     /// the program that ended at `image_end`, its stack and its page tables.
     /// `None`, with nothing freed, when `root_phys` is no table or is the one
     /// loaded now.
+    ///
+    /// `#[inline(always)]`: the stack budget gate measures `reap`, the only
+    /// caller, together with this.
+    #[inline(always)]
     pub fn free_user_space(root_phys: u64, image_end: u64) -> Option<mmpolicy::teardown::Released> {
         let root = Frame::from_phys(root_phys)?;
         if current_pml4()? == root {

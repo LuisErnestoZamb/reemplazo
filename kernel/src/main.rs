@@ -764,7 +764,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
             setup_console::run(stack.as_mut(), false);
             halt(); // it only returns for the desktop
         }
-        if boot.modules.contains(ModuleKind::Account) && !session::exists() {
+        if boot.modules.contains(ModuleKind::Account) && setup_console::is_needed(stack.as_ref()) {
             setup_console::run(stack.as_mut(), true);
         }
         // Packet 52 I2: the desktop uses the same pointer bring-up as the tab

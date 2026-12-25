@@ -396,6 +396,7 @@ static WAITING: AtomicBool = AtomicBool::new(false);
 /// In a system call interrupts are off, so without the sleep the clock would
 /// stand still: no deadline would pass, smoltcp would never retransmit, and
 /// the CPU would spin at full speed.
+#[inline(never)] // a row of the stack budget gate
 pub(crate) fn wait_for_network(idle: &mut u32) {
     *idle += 1;
     if *idle < BUSY_POLLS || crate::power::interrupts_enabled() {

@@ -2,7 +2,10 @@
 
 How a running system obtains a driver it does not have, without a reboot. This
 file is the contract between the OS, the driver service and the `drivers`
-repository. Nothing here is implemented yet; the issues at the end track it.
+repository. Implemented so far: the system signs in and sends the request of § 1
+for PCI devices (#35), and the crate `driver-wire` reads the answer and does
+steps 1 to 6 of § 4 (#44). Nothing is downloaded or loaded yet; the issues at
+the end track it.
 
 ## Shape
 
@@ -61,7 +64,14 @@ not covered installs the same package from a USB stick (§ Offline).
 ```
 
 At most 32 devices and 16 KiB. Hardware ids only: never serial numbers, MAC
-addresses or anything typed by the user. The OS shows the list first (#35).
+addresses or anything typed by the user. The OS shows the list first and sends it
+only after a yes; it remembers the answer and asks again when the list changes
+(#35). For now only PCI devices are sent, each with all of its fields: one
+invalid device, or an empty list, makes the whole request a `400`.
+
+The bearer credential comes from `POST /login` with
+`{"enrollment_code":"…"}`: six characters of `A-H J-N P-Z 2-9`, which work
+once. It has no expiry; a `401` means that a new code is needed.
 
 ## 2. Answer
 

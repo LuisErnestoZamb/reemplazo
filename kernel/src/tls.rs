@@ -45,16 +45,12 @@ use smoltcp::wire::Ipv4Address;
 /// Pinned trust anchor: USERTrust ECC Certification Authority (DER).
 /// sha256 = 4ff460d54b9c86dabfbcfc5712e0400d2bed3fbc4d4fbdaa86e06adcd2a9ad7a
 const ROOT_CA: &[u8] = include_bytes!("usertrust_ecc_ca.der");
-/// Second trust anchor, for the account service alone: GTS Root R4 (DER), as
-/// shipped in macOS's system roots.
-/// sha256 = 71cca5391f9e794b04802530b363e121da8a3043bb26662fea4dca7fc951a4bd
-const ACCOUNT_ROOT_CA: &[u8] = include_bytes!("gts_root_r4.der");
 
 /// The one root a host's chain must end in. Adding a root for one host does
 /// not make it trusted for the others.
 fn trust_anchor(host: &str) -> &'static [u8] {
     if host == crate::account::HOST {
-        ACCOUNT_ROOT_CA
+        crate::account::ROOT_CA
     } else {
         ROOT_CA
     }
@@ -404,6 +400,8 @@ pub(crate) enum PostEvent<'a> {
     Head {
         status: u16,
         content_type: Option<&'a [u8]>,
+        /// The raw `Retry-After` value.
+        retry_after: Option<&'a [u8]>,
     },
     /// One decoded body chunk (`Content-Length`, chunked and
     /// close-delimited framing all arrive through here).
@@ -619,6 +617,7 @@ where
                     match on(PostEvent::Head {
                         status: s,
                         content_type,
+                        retry_after: http::header_value(parser.head(), b"retry-after"),
                     }) {
                         Ok(ReadFlow::Continue) => {}
                         Ok(ReadFlow::Stop) => break,

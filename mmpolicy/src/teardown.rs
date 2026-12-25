@@ -41,6 +41,7 @@ pub struct Released {
 ///
 /// `read` gives entry `index` of the table at a physical address. A table is
 /// never read again after `free` got it.
+#[inline(never)] // a row of the stack budget gate
 pub fn release(
     root: u64,
     loaded: Loaded,

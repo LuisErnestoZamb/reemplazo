@@ -1,24 +1,30 @@
-//! The account form of the temporary setup console (issue #34).
-//!
-//! On a machine whose screen cannot show the desktop, a text console asks for
-//! an email address and a token. This is the form alone: no drawing, no
-//! hardware and no network.
+//! The account console's two screens (issues #34 and #35): the form that takes
+//! the enrollment code, and the question about the list of devices. This is
+//! what they decide alone: no drawing, no hardware and no network.
 
-/// RFC 5321's limit for an address.
-pub const EMAIL_MAX: usize = 254;
-/// Room for a long signed token.
-pub const TOKEN_MAX: usize = 1024;
+/// Characters in an enrollment code.
+pub const CODE_LEN: usize = 6;
 
-/// A line of printable ASCII, wiped when it is cleared or dropped.
-pub struct Line<const N: usize> {
-    bytes: [u8; N],
+/// The character as a code has it, or `None` when no code has it. `I`, `O`, `0`
+/// and `1` are left out because they are easy to confuse.
+pub const fn code_char(c: char) -> Option<u8> {
+    let c = c.to_ascii_uppercase();
+    match c {
+        'A'..='H' | 'J'..='N' | 'P'..='Z' | '2'..='9' => Some(c as u8),
+        _ => None,
+    }
+}
+
+/// The code being typed, wiped when it is cleared or dropped.
+pub struct Code {
+    bytes: [u8; CODE_LEN],
     len: usize,
 }
 
-impl<const N: usize> Line<N> {
+impl Code {
     pub const fn new() -> Self {
-        Line {
-            bytes: [0; N],
+        Code {
+            bytes: [0; CODE_LEN],
             len: 0,
         }
     }
@@ -27,14 +33,19 @@ impl<const N: usize> Line<N> {
         &self.bytes[..self.len]
     }
 
-    /// Append a character. `false` when it does not belong in an address or a
-    /// token (spaces included), or the line is full.
+    fn is_full(&self) -> bool {
+        self.len == CODE_LEN
+    }
+
+    /// `false` when no code has this character. One too many is ignored.
     fn push(&mut self, c: char) -> bool {
-        if !c.is_ascii_graphic() || self.len == N {
+        let Some(byte) = code_char(c) else {
             return false;
+        };
+        if !self.is_full() {
+            self.bytes[self.len] = byte;
+            self.len += 1;
         }
-        self.bytes[self.len] = c as u8;
-        self.len += 1;
         true
     }
 
@@ -53,46 +64,92 @@ impl<const N: usize> Line<N> {
     }
 }
 
-impl<const N: usize> Default for Line<N> {
+impl Default for Code {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> Drop for Line<N> {
+impl Drop for Code {
     fn drop(&mut self) {
         self.wipe();
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
-    Email,
-    Token,
-    /// Both are filled in and the service has not answered yet.
-    Ready,
-    /// The service accepted them.
-    Done,
-}
-
-/// How an attempt to sign in ended.
+/// How a request to the service ended, for signing in and for the list alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Accepted,
-    /// The service answered and refused the email or the token.
+    /// The service answered and refused the code or the credential.
     Rejected,
+    /// Too many attempts: not again before these seconds.
+    TooMany(u32),
+    /// The service is not working, and says for how many seconds.
+    Unavailable(u32),
     /// There is no network card in use.
     NoCard,
     /// The network gave this machine no address.
     NoAddress,
     /// The service's name did not resolve.
     NoServer,
-    /// No connection with a valid certificate, or it broke.
+    /// No connection with a valid certificate. Nothing was sent.
     NoSecureConnection,
-    /// Any other HTTP status.
+    /// The connection broke after sending: the service may have acted on it.
+    NoAnswer,
+    /// The service took the code and gave no session that can be used: the code
+    /// may be spent.
+    NoSession,
+    /// Any other HTTP status, or an answer that makes no sense.
     ServerError(u16),
-    /// The person did not want to wait for the answer.
+    /// The person did not want to wait, and nothing was sent.
     Cancelled,
+}
+
+impl Outcome {
+    /// What it means for a code that works once.
+    pub fn of_a_login(self) -> Self {
+        match self {
+            Outcome::ServerError(400) => Outcome::Rejected,
+            Outcome::ServerError(200..=299) => Outcome::NoSession,
+            _ => self,
+        }
+    }
+
+    /// What it was when the person pressed Escape meanwhile. The key may come
+    /// after the answer, or after a code that works once was sent.
+    pub fn or_cancelled(self, cancelled: bool) -> Self {
+        match self {
+            Outcome::NoAddress | Outcome::NoServer | Outcome::NoSecureConnection if cancelled => {
+                Outcome::Cancelled
+            }
+            _ => self,
+        }
+    }
+}
+
+/// The wait the service asked for.
+#[derive(Clone, Copy)]
+struct Wait {
+    until_ms: u64,
+}
+
+impl Wait {
+    const NONE: Wait = Wait { until_ms: 0 };
+
+    fn after(outcome: Outcome, now_ms: u64) -> Self {
+        match outcome {
+            Outcome::TooMany(seconds) | Outcome::Unavailable(seconds) => Wait {
+                until_ms: now_ms.saturating_add(u64::from(seconds) * 1000),
+            },
+            _ => Wait::NONE,
+        }
+    }
+
+    /// Whole seconds still to wait, if any.
+    fn left(self, now_ms: u64) -> Option<u32> {
+        let left = self.until_ms.saturating_sub(now_ms).div_ceil(1000);
+        (left > 0).then(|| u32::try_from(left).unwrap_or(u32::MAX))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,78 +159,88 @@ pub enum Input {
     Enter,
 }
 
-/// Why Enter did not move on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Code,
+    /// The code is complete and the service has not accepted it yet.
+    Ready,
+    /// The service accepted it.
+    Done,
+}
+
+/// Why the form did not go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
-    Email,
-    EmptyToken,
+    /// No code has the character just typed.
+    Character,
+    /// Enter before the six characters.
+    Short,
     SignIn(Outcome),
+    /// The service asked to wait these seconds more.
+    Wait(u32),
 }
 
 pub struct Form {
-    pub email: Line<EMAIL_MAX>,
-    pub token: Line<TOKEN_MAX>,
+    pub code: Code,
     pub step: Step,
     pub problem: Option<Problem>,
+    wait: Wait,
 }
 
 impl Form {
     pub const fn new() -> Self {
         Form {
-            email: Line::new(),
-            token: Line::new(),
-            step: Step::Email,
+            code: Code::new(),
+            step: Step::Code,
             problem: None,
+            wait: Wait::NONE,
         }
     }
 
     /// Apply one key. `true` asks the caller to sign in and report back
     /// through [`Form::finish`].
     ///
-    /// Enter accepts the current field, repeats a sign-in that failed on the
-    /// way, and starts over after a good one. Backspace goes back a field when
-    /// there is nothing to erase.
-    pub fn apply(&mut self, input: Input) -> bool {
+    /// Enter sends the code, and repeats a sign-in that failed on the way.
+    /// Backspace goes back to correct the code.
+    pub fn apply(&mut self, input: Input, now_ms: u64) -> bool {
         let problem = self.problem.take();
         match (self.step, input) {
-            (Step::Email, Input::Char(c)) => {
-                self.email.push(c);
+            (Step::Code, Input::Char(c)) => {
+                if !self.code.push(c) {
+                    self.problem = Some(Problem::Character);
+                }
             }
-            (Step::Token, Input::Char(c)) => {
-                self.token.push(c);
+            (Step::Code, Input::Backspace) => self.code.pop(),
+            (Step::Code, Input::Enter) if !self.code.is_full() => {
+                self.problem = Some(Problem::Short);
             }
-            (Step::Email, Input::Backspace) => self.email.pop(),
-            (Step::Token, Input::Backspace) if self.token.len == 0 => self.step = Step::Email,
-            (Step::Token, Input::Backspace) => self.token.pop(),
-            (Step::Email, Input::Enter) if plausible_email(self.email.as_bytes()) => {
-                self.step = Step::Token;
-            }
-            (Step::Email, Input::Enter) => self.problem = Some(Problem::Email),
-            (Step::Token, Input::Enter) if self.token.len > 0 => {
+            (Step::Code | Step::Ready, Input::Enter) => {
+                if let Some(seconds) = self.wait.left(now_ms) {
+                    self.problem = Some(Problem::Wait(seconds));
+                    return false;
+                }
                 self.step = Step::Ready;
                 return true;
             }
-            (Step::Token, Input::Enter) => self.problem = Some(Problem::EmptyToken),
-            (Step::Ready, Input::Enter) => return true,
-            (Step::Ready, Input::Backspace) => self.step = Step::Token,
-            (Step::Done, Input::Enter) => self.step = Step::Email,
+            (Step::Ready, Input::Backspace) => self.step = Step::Code,
             // Nothing to do with it: what the screen says still holds.
             (Step::Ready | Step::Done, _) => self.problem = problem,
         }
         false
     }
 
-    /// Record how the sign-in ended. The token is kept only when trying the
-    /// same one again makes sense.
-    pub fn finish(&mut self, outcome: Outcome) {
+    /// Record how the sign-in ended. The code is kept only when trying the same
+    /// one again makes sense.
+    pub fn finish(&mut self, outcome: Outcome, now_ms: u64) {
+        self.wait = Wait::after(outcome, now_ms);
         match outcome {
             Outcome::Accepted => {
-                self.token.wipe();
+                self.code.wipe();
                 self.step = Step::Done;
             }
-            Outcome::Rejected => {
-                self.token.wipe();
-                self.step = Step::Token;
+            Outcome::Rejected | Outcome::NoSession => {
+                self.code.wipe();
+                self.step = Step::Code;
                 self.problem = Some(Problem::SignIn(outcome));
             }
             _ => self.problem = Some(Problem::SignIn(outcome)),
@@ -187,21 +254,130 @@ impl Default for Form {
     }
 }
 
-/// Catches typing mistakes only; the server decides whether it exists.
-fn plausible_email(address: &[u8]) -> bool {
-    let mut parts = address.split(|&b| b == b'@');
-    let (Some(user), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    !user.is_empty()
-        && domain.contains(&b'.')
-        && domain.split(|&b| b == b'.').all(|label| !label.is_empty())
+/// What the console shows next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    SignIn,
+    List,
+    /// Nothing more to ask.
+    Leave,
 }
 
-/// The part of a line `width` columns wide that keeps its end, where the
-/// typing happens, in view.
-pub fn tail(bytes: &[u8], width: usize) -> &[u8] {
-    &bytes[bytes.len().saturating_sub(width)..]
+impl Screen {
+    pub fn first(has_session: bool, is_list_new: bool) -> Self {
+        if has_session {
+            Self::after_sign_in(true, is_list_new)
+        } else {
+            Screen::SignIn
+        }
+    }
+
+    /// Who leaves the sign-in without a new session goes on with the old one,
+    /// and is not asked about the list: it could not be sent, and a no meant
+    /// for the sign-in would be remembered as one to the list.
+    pub fn after_sign_in(signed_in: bool, is_list_new: bool) -> Self {
+        if signed_in && is_list_new {
+            Screen::List
+        } else {
+            Screen::Leave
+        }
+    }
+
+    pub fn after_list(sign_in_again: bool) -> Self {
+        if sign_in_again {
+            Screen::SignIn
+        } else {
+            Screen::Leave
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListInput {
+    Yes,
+    No,
+    Enter,
+    Escape,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListStep {
+    /// Waiting for a yes or a no.
+    Ask,
+    /// The service took it.
+    Sent,
+    /// It did not get there; it can be tried again.
+    Failed(Outcome),
+    /// The service does not know the saved credential any more.
+    SignInAgain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListAction {
+    Nothing,
+    /// Send it and report back through [`List::finish`].
+    Send,
+    /// Remember the no, and go on.
+    Decline,
+    /// Go on. The question comes back another day if nothing was sent.
+    Leave,
+    SignIn,
+}
+
+/// Whether to send the list of devices without a driver. Every step has a key
+/// that goes on without it.
+pub struct List {
+    pub step: ListStep,
+    /// Seconds the person still has to wait to try again, if they tried.
+    pub wait_s: Option<u32>,
+    wait: Wait,
+}
+
+impl List {
+    pub const fn new() -> Self {
+        List {
+            step: ListStep::Ask,
+            wait_s: None,
+            wait: Wait::NONE,
+        }
+    }
+
+    pub fn apply(&mut self, input: ListInput, now_ms: u64) -> ListAction {
+        self.wait_s = None;
+        match (self.step, input) {
+            (ListStep::Ask, ListInput::Yes) => ListAction::Send,
+            // Enter is no answer: it may have been meant for the last screen.
+            (ListStep::Ask, ListInput::No | ListInput::Escape) => ListAction::Decline,
+            (ListStep::Sent, ListInput::Enter | ListInput::Escape) => ListAction::Leave,
+            (ListStep::Failed(_), ListInput::Enter) => {
+                self.wait_s = self.wait.left(now_ms);
+                if self.wait_s.is_some() {
+                    ListAction::Nothing
+                } else {
+                    ListAction::Send
+                }
+            }
+            (ListStep::SignInAgain, ListInput::Enter) => ListAction::SignIn,
+            (ListStep::Failed(_) | ListStep::SignInAgain, ListInput::Escape) => ListAction::Leave,
+            _ => ListAction::Nothing,
+        }
+    }
+
+    pub fn finish(&mut self, outcome: Outcome, now_ms: u64) {
+        self.wait = Wait::after(outcome, now_ms);
+        self.step = match outcome {
+            Outcome::Accepted => ListStep::Sent,
+            Outcome::Rejected => ListStep::SignInAgain,
+            _ => ListStep::Failed(outcome),
+        };
+    }
+}
+
+impl Default for List {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]
@@ -210,111 +386,217 @@ mod tests {
 
     fn typed(form: &mut Form, text: &str) {
         for c in text.chars() {
-            form.apply(Input::Char(c));
+            assert!(!form.apply(Input::Char(c), 0));
         }
     }
 
-    #[test]
-    fn email_then_token_then_signed_in() {
+    fn ready(code: &str) -> Form {
         let mut form = Form::new();
-        typed(&mut form, "ana@example.org");
-        form.apply(Input::Enter);
-        assert_eq!(form.step, Step::Token);
-        typed(&mut form, "s3cret");
-        assert!(form.apply(Input::Enter));
-        assert_eq!(form.step, Step::Ready);
-        assert_eq!(form.email.as_bytes(), b"ana@example.org");
-        assert_eq!(form.token.as_bytes(), b"s3cret");
-        form.finish(Outcome::Accepted);
+        typed(&mut form, code);
+        assert!(form.apply(Input::Enter, 0));
+        form
+    }
+
+    #[test]
+    fn a_code_is_typed_in_any_case_and_signs_in() {
+        let mut form = Form::new();
+        typed(&mut form, "ab2z");
+        typed(&mut form, "9K");
+        assert_eq!(form.code.as_bytes(), b"AB2Z9K");
+        typed(&mut form, "7");
+        assert_eq!(form.code.as_bytes(), b"AB2Z9K", "a seventh does not fit");
+        assert!(form.apply(Input::Enter, 0));
+        assert_eq!((form.step, form.problem), (Step::Ready, None));
+        form.finish(Outcome::Accepted, 0);
         assert_eq!((form.step, form.problem), (Step::Done, None));
-        assert!(form.token.bytes.iter().all(|&b| b == 0));
-        // Starting over keeps the address.
-        assert!(!form.apply(Input::Enter));
-        assert_eq!(form.step, Step::Email);
-        assert_eq!(form.email.as_bytes(), b"ana@example.org");
+        assert_eq!(form.code.bytes, [0; CODE_LEN]);
+        assert!(!form.apply(Input::Enter, 0));
     }
 
     #[test]
-    fn a_failed_sign_in_keeps_the_token_only_to_try_it_again() {
+    fn characters_no_code_has_are_refused_as_they_are_typed() {
         let mut form = Form::new();
-        typed(&mut form, "ana@example.org");
-        form.apply(Input::Enter);
-        typed(&mut form, "tok");
-        assert!(form.apply(Input::Enter));
-        form.finish(Outcome::NoServer);
-        assert_eq!(form.problem, Some(Problem::SignIn(Outcome::NoServer)));
-        assert_eq!(form.token.as_bytes(), b"tok");
-        assert!(!form.apply(Input::Char('x')));
-        assert_eq!(form.problem, Some(Problem::SignIn(Outcome::NoServer)));
-        assert!(form.apply(Input::Enter), "Enter tries again");
+        typed(&mut form, "A");
+        for c in "IOio01 -@\u{f1}\u{df}\u{131}\u{7}".chars() {
+            form.apply(Input::Char(c), 0);
+            assert_eq!(form.problem, Some(Problem::Character), "{c:?}");
+            assert_eq!(form.code.as_bytes(), b"A");
+        }
+        typed(&mut form, "b");
         assert_eq!(form.problem, None);
-        form.finish(Outcome::ServerError(500));
-        assert!(!form.apply(Input::Backspace));
-        assert_eq!(
-            (form.step, form.token.as_bytes()),
-            (Step::Token, &b"tok"[..])
-        );
-        assert!(form.apply(Input::Enter));
-        form.finish(Outcome::Cancelled);
-        assert_eq!(form.token.as_bytes(), b"tok");
-        assert!(form.apply(Input::Enter), "and so after cancelling");
-        form.finish(Outcome::Rejected);
-        assert_eq!(form.step, Step::Token);
-        assert!(form.token.bytes.iter().all(|&b| b == 0));
+        let taken = (0..=char::MAX as u32)
+            .filter_map(char::from_u32)
+            .filter_map(code_char)
+            .fold(0u64, |set, b| set | 1 << (b - b'0'));
+        assert_eq!(taken.count_ones(), 32);
     }
 
     #[test]
-    fn a_mistyped_address_is_not_accepted() {
-        for bad in [
-            "",
-            "ana",
-            "@example.org",
-            "ana@",
-            "ana@example",
-            "ana@.org",
-            "ana@example.",
-            "a@b@c.org",
-            "ana@example..org",
+    fn a_short_code_is_not_sent() {
+        let mut form = Form::new();
+        assert!(!form.apply(Input::Enter, 0));
+        assert_eq!(form.problem, Some(Problem::Short));
+        typed(&mut form, "ABCDE");
+        assert!(!form.apply(Input::Enter, 0));
+        form.apply(Input::Backspace, 0);
+        assert_eq!(form.code.bytes, *b"ABCD\0\0");
+    }
+
+    #[test]
+    fn the_code_is_kept_only_to_try_it_again() {
+        let mut form = ready("ABC234");
+        for outcome in [
+            Outcome::NoServer,
+            Outcome::NoAnswer,
+            Outcome::ServerError(500),
+            Outcome::Cancelled,
         ] {
-            let mut form = Form::new();
-            typed(&mut form, bad);
-            form.apply(Input::Enter);
-            assert_eq!(form.step, Step::Email, "{bad}");
-            assert_eq!(form.problem, Some(Problem::Email), "{bad}");
+            form.finish(outcome, 0);
+            assert_eq!(form.problem, Some(Problem::SignIn(outcome)));
+            // A stray key does not hide the reason.
+            assert!(!form.apply(Input::Char('x'), 0));
+            assert_eq!(form.problem, Some(Problem::SignIn(outcome)));
+            assert_eq!(form.code.as_bytes(), b"ABC234");
+            assert!(form.apply(Input::Enter, 0), "Enter tries again");
+        }
+        form.finish(Outcome::NoServer, 0);
+        assert!(!form.apply(Input::Backspace, 0));
+        assert_eq!(
+            (form.step, form.code.as_bytes()),
+            (Step::Code, &b"ABC234"[..])
+        );
+        assert!(form.apply(Input::Enter, 0));
+        form.finish(Outcome::Rejected, 0);
+        assert_eq!(form.step, Step::Code);
+        assert_eq!(form.code.bytes, [0; CODE_LEN]);
+    }
+
+    #[test]
+    fn too_many_attempts_wait_as_long_as_the_service_says() {
+        let mut form = ready("ABC234");
+        form.finish(Outcome::TooMany(60), 5_000);
+        assert!(!form.apply(Input::Enter, 5_000));
+        assert_eq!(form.problem, Some(Problem::Wait(60)));
+        // Correcting the code does not get around it.
+        form.apply(Input::Backspace, 6_000);
+        assert!(!form.apply(Input::Enter, 64_999));
+        assert_eq!(form.problem, Some(Problem::Wait(1)));
+        assert!(form.apply(Input::Enter, 65_000));
+        form.finish(Outcome::Unavailable(30), 65_000);
+        assert!(!form.apply(Input::Enter, 94_999));
+        form.finish(Outcome::TooMany(u32::MAX), u64::MAX - 1);
+        assert!(!form.apply(Input::Enter, u64::MAX - 1));
+    }
+
+    #[test]
+    fn escape_never_hides_that_the_code_may_be_spent() {
+        for sent in [
+            Outcome::Accepted,
+            Outcome::Rejected,
+            Outcome::NoAnswer,
+            Outcome::TooMany(60),
+            Outcome::Unavailable(60),
+            Outcome::ServerError(500),
+        ] {
+            assert_eq!(sent.or_cancelled(true), sent);
+        }
+        for before in [
+            Outcome::NoAddress,
+            Outcome::NoServer,
+            Outcome::NoSecureConnection,
+        ] {
+            assert_eq!(before.or_cancelled(true), Outcome::Cancelled);
+            assert_eq!(before.or_cancelled(false), before);
         }
     }
 
     #[test]
-    fn an_empty_token_is_not_accepted_and_backspace_returns_to_the_email() {
-        let mut form = Form::new();
-        typed(&mut form, "ana@example.org");
-        form.apply(Input::Enter);
-        form.apply(Input::Enter);
-        assert_eq!(form.problem, Some(Problem::EmptyToken));
-        typed(&mut form, "x");
-        assert_eq!(form.problem, None);
-        form.apply(Input::Backspace);
-        assert_eq!((form.step, form.token.bytes[0]), (Step::Token, 0));
-        form.apply(Input::Backspace);
-        assert_eq!(form.step, Step::Email);
+    fn a_code_taken_without_a_session_may_be_spent() {
+        for status in [200, 201, 204, 299] {
+            let outcome = Outcome::ServerError(status).of_a_login();
+            assert_eq!(outcome, Outcome::NoSession, "{status}");
+        }
+        assert_eq!(Outcome::ServerError(400).of_a_login(), Outcome::Rejected);
+        for other in [
+            Outcome::ServerError(300),
+            Outcome::ServerError(500),
+            Outcome::NoAnswer,
+        ] {
+            assert_eq!(other.of_a_login(), other);
+        }
+        let mut form = ready("ABC234");
+        form.finish(Outcome::NoSession, 0);
+        assert_eq!((form.step, form.code.bytes), (Step::Code, [0; CODE_LEN]));
+        assert_eq!(form.problem, Some(Problem::SignIn(Outcome::NoSession)));
     }
 
     #[test]
-    fn a_line_takes_only_printable_ascii_and_never_overflows() {
-        let mut line = Line::<3>::new();
-        assert!(!line.push(' ') && !line.push('ñ') && !line.push('\u{7}'));
-        assert!(line.push('a') && line.push('b') && line.push('c'));
-        assert!(!line.push('d'));
-        assert_eq!(line.as_bytes(), b"abc");
-        line.wipe();
-        assert_eq!((line.as_bytes(), line.bytes), (&b""[..], [0; 3]));
-        line.pop();
-        assert_eq!(line.len, 0);
+    fn leaving_the_sign_in_after_a_401_leaves_the_list_undecided() {
+        assert_eq!(Screen::first(false, true), Screen::SignIn);
+        assert_eq!(Screen::first(true, true), Screen::List);
+        assert_eq!(Screen::first(true, false), Screen::Leave);
+
+        let mut list = List::new();
+        assert_eq!(list.apply(ListInput::Yes, 0), ListAction::Send);
+        list.finish(Outcome::Rejected, 0);
+        assert_eq!(list.apply(ListInput::Enter, 0), ListAction::SignIn);
+        assert_eq!(Screen::after_list(true), Screen::SignIn);
+        // Escape there: no second question that another Escape would decline.
+        assert_eq!(Screen::after_sign_in(false, true), Screen::Leave);
+        // With a new session it can be sent.
+        assert_eq!(Screen::after_sign_in(true, true), Screen::List);
+        assert_eq!(Screen::after_sign_in(true, false), Screen::Leave);
+        assert_eq!(Screen::after_list(false), Screen::Leave);
     }
 
     #[test]
-    fn a_long_line_shows_its_end() {
-        assert_eq!(tail(b"abcdef", 4), b"cdef");
-        assert_eq!(tail(b"ab", 4), b"ab");
+    fn the_list_goes_only_after_a_yes() {
+        let mut list = List::new();
+        for input in [ListInput::Enter, ListInput::Other] {
+            assert_eq!(list.apply(input, 0), ListAction::Nothing);
+        }
+        for input in [ListInput::No, ListInput::Escape] {
+            assert_eq!(List::new().apply(input, 0), ListAction::Decline);
+        }
+        assert_eq!(list.apply(ListInput::Yes, 0), ListAction::Send);
+        list.finish(Outcome::Accepted, 0);
+        assert_eq!(list.step, ListStep::Sent);
+        assert_eq!(list.apply(ListInput::Yes, 0), ListAction::Nothing);
+        assert_eq!(list.apply(ListInput::Enter, 0), ListAction::Leave);
+    }
+
+    #[test]
+    fn nothing_about_the_list_keeps_anybody_out() {
+        for outcome in [
+            Outcome::Accepted,
+            Outcome::Rejected,
+            Outcome::TooMany(60),
+            Outcome::Unavailable(60),
+            Outcome::NoCard,
+            Outcome::NoAddress,
+            Outcome::NoServer,
+            Outcome::NoSecureConnection,
+            Outcome::NoAnswer,
+            Outcome::ServerError(400),
+            Outcome::Cancelled,
+        ] {
+            let mut list = List::new();
+            list.finish(outcome, 0);
+            assert_eq!(list.apply(ListInput::Escape, 0), ListAction::Leave);
+        }
+    }
+
+    #[test]
+    fn a_failed_list_is_tried_again_and_not_before_the_wait() {
+        let mut list = List::new();
+        list.finish(Outcome::NoAnswer, 0);
+        assert_eq!(list.apply(ListInput::Enter, 0), ListAction::Send);
+        list.finish(Outcome::TooMany(60), 0);
+        assert_eq!(list.apply(ListInput::Enter, 59_001), ListAction::Nothing);
+        assert_eq!(list.wait_s, Some(1));
+        assert_eq!(list.apply(ListInput::Enter, 60_000), ListAction::Send);
+        assert_eq!(list.wait_s, None);
+        list.finish(Outcome::Rejected, 0);
+        assert_eq!(list.apply(ListInput::Enter, 0), ListAction::SignIn);
     }
 }

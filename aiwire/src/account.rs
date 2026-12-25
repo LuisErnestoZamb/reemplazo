@@ -1,10 +1,18 @@
 //! Wire format of the account service's login (issue #35).
 //!
-//! `POST /login` takes `{"email":…,"token":…}` and answers 200 with
-//! `{"access_token":…,"token_type":"Bearer","expires_in":…}`, or an error
-//! status. The reply is untrusted input.
+//! `POST /login` takes `{"enrollment_code":…}` and answers 200 with
+//! `{"access_token":…,"token_type":"Bearer"}`, or an error status. The code
+//! works once. The reply is untrusted input.
 
 use serde::Deserialize;
+
+/// Longest credential, which also has to fit in a request's head.
+pub const CREDENTIAL_CAP: usize = 1024;
+
+/// Is this safe to put in a request's head, and short enough to be kept?
+pub fn is_credential(text: &str) -> bool {
+    (1..=CREDENTIAL_CAP).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_graphic())
+}
 
 /// What the service grants. Borrowed from the reply, so no copy of the access
 /// token outlives the caller's buffer.
@@ -12,44 +20,31 @@ use serde::Deserialize;
 pub struct Session<'a> {
     pub access_token: &'a str,
     token_type: &'a str,
-    /// Seconds.
-    pub expires_in: u64,
+    /// Seconds. The service grants credentials that do not say.
+    pub expires_in: Option<u64>,
 }
 
-/// Parse a 200 reply. `None` unless it grants a bearer token that is safe to
-/// put in a header.
+/// Parse a 200 reply. `None` unless it grants a bearer token that
+/// [`is_credential`]. Part of a reply is `None` too.
 pub fn parse_session(body: &[u8]) -> Option<Session<'_>> {
     let session: Session = serde_json::from_slice(body).ok()?;
-    let usable = !session.access_token.is_empty()
-        && session.access_token.bytes().all(|b| b.is_ascii_graphic())
+    let usable = is_credential(session.access_token)
         && session.token_type.eq_ignore_ascii_case("bearer")
-        && session.expires_in > 0;
+        && session.expires_in != Some(0);
     usable.then_some(session)
 }
 
-/// Write the login request's body into `out`. No heap copy of the token is
-/// made. `None` when it does not fit, or a value is not printable ASCII.
-pub fn login_body(email: &[u8], token: &[u8], out: &mut [u8]) -> Option<usize> {
-    let mut len = 0;
-    let mut put = |bytes: &[u8]| {
-        out.get_mut(len..len + bytes.len())?.copy_from_slice(bytes);
-        len += bytes.len();
-        Some(())
-    };
-    for (label, value) in [
-        (&b"{\"email\":\""[..], email),
-        (&b"\",\"token\":\""[..], token),
-    ] {
-        put(label)?;
-        for &byte in value {
-            match byte {
-                b'"' | b'\\' => put(&[b'\\', byte])?,
-                b' '..=b'~' => put(&[byte])?,
-                _ => return None,
-            }
-        }
+/// Write the login request's body into `out`. `None` when it does not fit, or
+/// the code has anything but letters and digits.
+pub fn login_body(code: &[u8], out: &mut [u8]) -> Option<usize> {
+    if code.is_empty() || !code.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
     }
-    put(b"\"}")?;
+    let mut len = 0;
+    for part in [&b"{\"enrollment_code\":\""[..], code, b"\"}"] {
+        out.get_mut(len..len + part.len())?.copy_from_slice(part);
+        len += part.len();
+    }
     Some(len)
 }
 
@@ -58,14 +53,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_services_own_reply_is_accepted() {
+    fn a_reply_with_or_without_an_expiry_is_accepted() {
+        let session = parse_session(br#"{"access_token":"aB3-_x","token_type":"Bearer"}"#).unwrap();
+        assert_eq!((session.access_token, session.expires_in), ("aB3-_x", None));
         let session = parse_session(
             br#"{"access_token":"aaa.bbb.","token_type":"Bearer","expires_in":3600}"#,
         )
         .unwrap();
         assert_eq!(
             (session.access_token, session.expires_in),
-            ("aaa.bbb.", 3600)
+            ("aaa.bbb.", Some(3600))
         );
     }
 
@@ -75,31 +72,44 @@ mod tests {
             &b""[..],
             b"{}",
             br#"{"error":"invalid_request","message":"no"}"#,
-            br#"{"access_token":"","token_type":"Bearer","expires_in":3600}"#,
-            br#"{"access_token":"a b","token_type":"Bearer","expires_in":3600}"#,
-            br#"{"access_token":"a\r\nX: y","token_type":"Bearer","expires_in":3600}"#,
-            br#"{"access_token":"a","token_type":"mac","expires_in":3600}"#,
+            br#"{"access_token":"","token_type":"Bearer"}"#,
+            br#"{"access_token":"a b","token_type":"Bearer"}"#,
+            br#"{"access_token":"a\r\nX: y","token_type":"Bearer"}"#,
+            br#"{"access_token":"a","token_type":"mac"}"#,
+            br#"{"access_token":"a"}"#,
             br#"{"access_token":"a","token_type":"Bearer","expires_in":0}"#,
-            br#"{"access_token":"a","token_type":"Bearer","expires_in":3600"#,
+            br#"{"access_token":"a","token_type":"Bearer","expires_in":"x"}"#,
         ] {
             assert!(parse_session(body).is_none());
         }
+        // The kernel tries it after each piece that arrives.
+        let whole = br#"{"access_token":"a","token_type":"Bearer"}"#;
+        assert!((0..whole.len()).all(|cut| parse_session(&whole[..cut]).is_none()));
+        assert!(parse_session(whole).is_some());
     }
 
     #[test]
-    fn the_body_is_json_whatever_the_token_holds() {
-        let token = br#"a"b\c{}"#;
-        let mut out = [0; 128];
-        let len = login_body(b"ana@example.com", token, &mut out).unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&out[..len]).unwrap();
-        assert_eq!(value["email"], "ana@example.com");
-        assert_eq!(value["token"], core::str::from_utf8(token).unwrap());
+    fn a_token_too_long_to_be_kept_is_refused() {
+        let reply = |len: usize| {
+            let token = "a".repeat(len);
+            alloc::format!(r#"{{"access_token":"{token}","token_type":"Bearer"}}"#)
+        };
+        assert!(parse_session(reply(CREDENTIAL_CAP).as_bytes()).is_some());
+        assert!(parse_session(reply(CREDENTIAL_CAP + 1).as_bytes()).is_none());
     }
 
     #[test]
-    fn a_body_that_does_not_fit_or_is_not_ascii_is_refused() {
-        assert!(login_body(b"a@b.c", b"t", &mut [0; 20]).is_none());
-        assert!(login_body(b"a@b.c", b"t\n", &mut [0; 128]).is_none());
-        assert!(login_body("ñ@b.c".as_bytes(), b"t", &mut [0; 128]).is_none());
+    fn the_body_is_the_services_json() {
+        let mut out = [0; 64];
+        let len = login_body(b"ABC234", &mut out).unwrap();
+        assert_eq!(&out[..len], br#"{"enrollment_code":"ABC234"}"#);
+    }
+
+    #[test]
+    fn a_body_that_does_not_fit_or_is_not_a_code_is_refused() {
+        assert!(login_body(b"ABC234", &mut [0; 20]).is_none());
+        for code in [&b""[..], b"AB\"234", b"ABC 23", b"ABC23\n", b"\xc3\xb1BC23"] {
+            assert!(login_body(code, &mut [0; 64]).is_none());
+        }
     }
 }

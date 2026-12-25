@@ -4,19 +4,18 @@
 //!
 //! - a 16-bit framebuffer, and a 24-bit one with no network card: the tabs
 //!   are drawn and a program opens in one;
-//! - a framebuffer too small for the desktop, and none at all: the setup console takes the email and the token,
-//!   the token reaches neither the screen nor the serial port, the account
-//!   service answers over HTTPS when there is a network, and Escape
-//!   restarts the machine.
+//! - a framebuffer too small for the desktop, and none at all: the setup
+//!   console takes the code, and Escape restarts the machine. With a network
+//!   the lane's own account service (`account_mock`) refuses it, hangs up, asks
+//!   to wait and accepts it, and then takes the list of devices. The code is
+//!   not readable on the screen once it is sent, nor ever on the serial port.
 
 use super::drive::{Bench, Desk};
 use super::*;
+use crate::account_mock::{self, CODES, GOOD, OLD_CREDENTIAL, Reply, Request, SECOND, WRONG};
 
-/// The service's own example address; nothing real is ever sent.
-const EMAIL: &str = "ana@example.com";
-pub(super) const TOKEN: &str = "tok-7f3q";
 pub(super) const TEXT_WINDOW: u64 = 0xb8000;
-/// DHCP, DNS, the TLS handshake under emulation and the reply.
+/// DHCP, the TLS handshake under emulation and the reply.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(45);
 const TEXT_BYTES: usize = 80 * 25 * 2;
 
@@ -63,7 +62,7 @@ const CASES: [Case; 4] = [
 ];
 
 pub(crate) fn videotest(root: &Path) -> bool {
-    if !build::iso_desktop(root) {
+    if !build::iso_desktop(root) || !account_mock::stage_lane_kernel(root) {
         return false;
     }
     let iso_dir = root.join("target/iso-root");
@@ -91,17 +90,18 @@ pub(crate) fn videotest(root: &Path) -> bool {
         println!("videotest: {}: passed", case.label);
         true
     });
-    // Leave the ordinary desktop ISO behind, not the last case's.
+    // Leave the ordinary desktop ISO behind, not the last case's, and the
+    // pictures beside it.
     if let Err(e) = std::fs::write(&cfg_path, &base) {
         eprintln!("videotest: cannot restore {}: {e}", cfg_path.display());
         return false;
     }
-    if !build::repack_iso(root) {
+    if !build::iso_with_ordinary_kernel(root) {
         return false;
     }
     if passed {
         println!(
-            "videotest: PASS — tabs at 16 and 24 bits (24 without a network card); setup console on a small and on a text screen, token hidden"
+            "videotest: PASS — tabs at 16 and 24 bits (24 without a network card); setup console on a small and on a text screen: code hidden, every answer of the service understood, list sent"
         );
     }
     passed
@@ -138,14 +138,9 @@ fn without_network(args: Vec<String>) -> Vec<String> {
 }
 
 fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
-    let invocation = qemu_invocation(
-        root,
-        &iso_dir.join("os.iso"),
-        &vm_container(root, "videotest"),
-        &[],
-        &[],
-    )
-    .ok_or("cannot prepare QEMU")?;
+    let container = vm_container(root, "videotest");
+    let invocation = qemu_invocation(root, &iso_dir.join("os.iso"), &container, &[], &[])
+        .ok_or("cannot prepare QEMU")?;
     let port = monitor_port(root);
     let observer = boot(
         root,
@@ -166,7 +161,22 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
                 };
                 tabs(bench, observer).map(drop)
             } else {
-                console(root, iso_dir, monitor_dir, case, observer)
+                // On a graphics screen the cells live in kernel RAM and are
+                // drawn as pixels.
+                let cells_at = if case.mode.is_some() {
+                    vga_text_address(root)?
+                } else {
+                    TEXT_WINDOW
+                };
+                let place = Place {
+                    root,
+                    container: &container,
+                    port,
+                    iso_dir,
+                    monitor_dir,
+                    cells_at,
+                };
+                console(Console::open(place, observer)?, case)
             }
         },
     )?;
@@ -225,12 +235,16 @@ pub(super) fn boot(
     if let Err(e) = std::fs::write(&log, observer.lines.join("\n")) {
         eprintln!("xtask: cannot save {}: {e}", log.display());
     }
-    if observer.lines.iter().any(|line| line.contains(TOKEN)) {
-        return Err("the token reached the serial port".into());
+    let said = |secret: &str| observer.lines.iter().any(|line| line.contains(secret));
+    if CODES.into_iter().any(said) {
+        return Err("a code reached the serial port".into());
+    }
+    if said(account_mock::credential()) || said(OLD_CREDENTIAL) {
+        return Err("the credential reached the serial port".into());
     }
     // How the header of every JSON web token starts.
-    if observer.lines.iter().any(|line| line.contains("eyJ")) {
-        return Err("the access token reached the serial port".into());
+    if said("eyJ") {
+        return Err("an access token reached the serial port".into());
     }
     verdict?;
     if observer.fatal {
@@ -243,50 +257,305 @@ pub(super) fn boot(
     Ok(observer)
 }
 
-/// Fill in the account console that comes before the tabs. With `network` the
-/// service has to accept the account; without it, nothing opens the tabs.
-pub(super) fn sign_in(
-    root: &Path,
-    port: u16,
-    iso_dir: &Path,
-    monitor_dir: &str,
-    network: bool,
-    observer: &mut Observer,
-) -> Result<(), String> {
-    observer.wait_line("SETUP_CONSOLE_OK", Instant::now() + BOOT_TIMEOUT)?;
-    let mut hmp = Hmp::connect_to(port, Instant::now() + KEY_STEP_TIMEOUT)
-        .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
-    let cells = vga_text_address(root)?;
-    let expect = |hmp: &mut Hmp, wanted: &[&str]| {
-        expect_text(hmp, cells, iso_dir, monitor_dir, "account.bin", wanted)
-    };
-    expect(&mut hmp, &["Inicia sesion para entrar", "Correo:  _"])?;
-    keys(&mut hmp, &format!("{EMAIL}\n{TOKEN}"))?;
-    let hidden = "*".repeat(TOKEN.len());
-    expect(&mut hmp, &[EMAIL, &hidden])?;
-    keys(&mut hmp, "\n")?;
-    observer.wait_line("SETUP_SIGN_IN_DONE", Instant::now() + SIGN_IN_TIMEOUT)?;
-    if network {
-        let accepted = |line: &String| line.contains("setup: sign-in Accepted");
-        if !observer.lines.iter().any(accepted) {
-            return Err("the account service did not accept the example account".into());
-        }
-        return Ok(());
-    }
-    // Keys that do something elsewhere, and time for the tabs to open.
-    keys(&mut hmp, "\t\nx")?;
-    std::thread::sleep(Duration::from_secs(3));
-    expect(&mut hmp, &["No hay red", &hidden])?;
-    observer.drain();
-    if observer
-        .lines
-        .iter()
-        .any(|line| line.contains(WINDOW_MARKER))
-    {
-        return Err("the tabs opened without an account".into());
-    }
-    Ok(())
+/// Where a machine is, and how to reach it.
+#[derive(Clone, Copy)]
+pub(super) struct Place<'a> {
+    pub(super) root: &'a Path,
+    /// QEMU's, where the account service listens too.
+    pub(super) container: &'a str,
+    pub(super) port: u16,
+    pub(super) iso_dir: &'a Path,
+    pub(super) monitor_dir: &'a str,
+    /// Address of the text cells.
+    pub(super) cells_at: u64,
 }
+
+/// The account console of a machine.
+pub(super) struct Console<'a> {
+    place: Place<'a>,
+    hmp: Hmp,
+    observer: &'a mut Observer,
+}
+
+impl<'a> Console<'a> {
+    /// Wait for it to open.
+    pub(super) fn open(place: Place<'a>, observer: &'a mut Observer) -> Result<Self, String> {
+        observer.wait_line("SETUP_CONSOLE_OK", Instant::now() + BOOT_TIMEOUT)?;
+        let hmp = Hmp::connect_to(place.port, Instant::now() + KEY_STEP_TIMEOUT)
+            .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
+        Ok(Console {
+            place,
+            hmp,
+            observer,
+        })
+    }
+
+    fn expect(&mut self, step: &str, wanted: &[&str]) -> Result<(), String> {
+        let Place {
+            cells_at,
+            iso_dir,
+            monitor_dir,
+            ..
+        } = self.place;
+        let name = "account.bin";
+        expect_text(&mut self.hmp, cells_at, iso_dir, monitor_dir, name, wanted)
+            .map_err(|e| format!("{step}: {e}"))
+    }
+
+    fn keys(&mut self, text: &str) -> Result<(), String> {
+        keys(&mut self.hmp, text)
+    }
+
+    fn mark(&mut self) -> usize {
+        self.observer.drain();
+        self.observer.lines.len()
+    }
+
+    /// Wait for what the console says after `mark` about a request.
+    fn outcome(&mut self, mark: usize, wanted: &str) -> Result<(), String> {
+        let (about, _) = wanted.rsplit_once(' ').ok_or("no outcome")?;
+        let deadline = Instant::now() + SIGN_IN_TIMEOUT;
+        let line = self.observer.wait_after(mark, about, deadline)?;
+        if line != wanted {
+            return Err(format!("{wanted:?} expected, and it says {line:?}"));
+        }
+        Ok(())
+    }
+
+    /// Press `key`, which sends a request, have the service answer `reply`, and
+    /// check what the console says came of it.
+    fn exchange(&mut self, key: &str, reply: Reply, wanted: &str) -> Result<Request, String> {
+        let server = account_mock::listen(self.place.root, self.place.container)?;
+        let mark = self.mark();
+        self.keys(key)?;
+        let request = server.answer(reply, SIGN_IN_TIMEOUT)?;
+        self.outcome(mark, wanted)?;
+        println!("account: {reply:?}: {wanted}");
+        Ok(request)
+    }
+
+    /// Keep what the screen shows now as `<name>.ppm`, for somebody to look at.
+    fn picture(&mut self, name: &str) -> Result<(), String> {
+        let name = format!("{name}.ppm");
+        let Place {
+            iso_dir,
+            monitor_dir,
+            ..
+        } = self.place;
+        let guest = format!("{monitor_dir}/{name}");
+        capture_window(&mut self.hmp, &iso_dir.join(&name), &guest).map(drop)
+    }
+
+    /// Type a code in lower case, and see it in upper case.
+    fn type_code(&mut self, code: &str) -> Result<(), String> {
+        self.expect("empty field", &["Codigo:  _"])?;
+        self.picture("account-code")?;
+        self.keys(&code.to_lowercase())?;
+        self.expect("typed code", &[&format!("Codigo:  {code}_")])
+    }
+
+    /// Sign in with a code the service accepts. `saved` says whether this
+    /// machine has a disk for the session; without one the console warns.
+    pub(super) fn sign_in(&mut self, code: &str, saved: bool) -> Result<(), String> {
+        self.type_code(code)?;
+        self.exchange("\n", Reply::Grant, "setup: sign-in Accepted")?
+            .is_login(code)?;
+        if saved {
+            return self.observer.wait_line("session: saved", Instant::now());
+        }
+        let memory = "session: not on the disk, only in memory";
+        self.observer.wait_line(memory, Instant::now())?;
+        let warning = [
+            "la sesion no se pudo guardar en el disco",
+            "reiniciar hara falta un codigo nuevo",
+        ];
+        self.expect("not saved", &warning)?;
+        self.keys("\n")
+    }
+
+    /// The console asks about the only device of QEMU's without a driver.
+    fn list(&mut self) -> Result<(), String> {
+        let wanted = [
+            "dispositivos sin driver",
+            "Video           1234:1111",
+            "Se envian 1 de 1.",
+            "USB no se envian",
+            "Enviar la lista?",
+        ];
+        self.expect("list", &wanted)?;
+        self.picture("account-list")
+    }
+
+    /// Say no to the list.
+    pub(super) fn decline_list(&mut self) -> Result<(), String> {
+        self.list()?;
+        let mark = self.mark();
+        self.keys("n")?;
+        self.outcome(mark, "setup: list declined")
+    }
+
+    /// Send the list with `key`: what arrives is what the screen shows.
+    fn send_list(&mut self, key: &str, reply: Reply, outcome: &str) -> Result<(), String> {
+        let request = self.exchange(key, reply, outcome)?;
+        let devices = request.is_list(account_mock::credential())?;
+        let [id] = devices[..] else {
+            return Err(format!("{} devices were sent", devices.len()));
+        };
+        let ids = format!(
+            "{:04x}:{:04x}  {:04x}:{:04x}",
+            id.vendor, id.device, id.subsystem_vendor, id.subsystem
+        );
+        let class = format!(
+            "{:02x}.{:02x}.{:02x}  {:02x}",
+            id.class, id.subclass, id.prog_if, id.revision
+        );
+        self.expect("what was sent", &[&ids, &class])
+    }
+
+    /// Send the list, and go on.
+    pub(super) fn accept_list(&mut self) -> Result<(), String> {
+        self.list()?;
+        self.send_list("s", Reply::Preparing, "setup: list Accepted")?;
+        self.expect("list sent", &["Lista enviada", "Enter: continuar"])?;
+        self.keys("\n")
+    }
+
+    /// The service does not know the credential any more: go to sign in again.
+    fn refused_list(&mut self) -> Result<(), String> {
+        self.list()?;
+        self.send_list("s", Reply::Status(401), "setup: list Rejected")?;
+        let offer = [
+            "Tu sesion ya no es valida",
+            "Enter: iniciar sesion",
+            "Esc: seguir sin enviarla",
+        ];
+        self.expect("session refused", &offer)?;
+        self.keys("\n")?;
+        self.expect("again", &["Codigo:  _", "Esc: seguir sin cambiarla"])
+    }
+
+    /// Signing in again with `code` leads back to the question.
+    pub(super) fn sign_in_again(&mut self, code: &str) -> Result<(), String> {
+        self.refused_list()?;
+        self.sign_in(code, false)
+    }
+
+    /// Going on without signing in again neither asks about the list once more
+    /// nor takes it for a no.
+    pub(super) fn abandon_sign_in(&mut self) -> Result<(), String> {
+        self.refused_list()?;
+        let mark = self.mark();
+        self.command("sendkey esc")?;
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        while !self.said(mark, WINDOW_MARKER) {
+            if Instant::now() >= deadline {
+                return Err("the tabs did not open after leaving the sign-in".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if self.said(mark, "setup: ") {
+            return Err("leaving the sign-in said something about the list".into());
+        }
+        Ok(())
+    }
+
+    fn said(&mut self, mark: usize, wanted: &str) -> bool {
+        self.observer.drain();
+        self.observer.lines[mark..]
+            .iter()
+            .any(|line| line.contains(wanted))
+    }
+
+    /// Without a network card nothing opens the tabs.
+    pub(super) fn cannot_sign_in(&mut self) -> Result<(), String> {
+        self.expect("first screen", &["Inicia sesion para entrar"])?;
+        self.type_code(GOOD)?;
+        let mark = self.mark();
+        self.keys("\n")?;
+        self.outcome(mark, "setup: sign-in NoCard")?;
+        // Keys that do something elsewhere, and time for the tabs to open.
+        self.keys("\t\nx")?;
+        std::thread::sleep(Duration::from_secs(3));
+        self.expect("no network", &["No hay red", HIDDEN])?;
+        self.observer.drain();
+        let opened = |line: &String| line.contains(WINDOW_MARKER);
+        if self.observer.lines.iter().any(opened) {
+            return Err("the tabs opened without an account".into());
+        }
+        Ok(())
+    }
+
+    /// Without a cable nobody answers, and one attempt takes long. The screen
+    /// says how to stop it, Escape does it at once, and the code is kept.
+    fn cancel_a_sign_in(&mut self) -> Result<(), String> {
+        self.command("set_link net0 off")?;
+        let mark = self.mark();
+        self.keys("\n")?;
+        let checking = ["Comprobando el codigo", "Esc: cancelar", HIDDEN];
+        self.expect("checking", &checking)?;
+        let begun = Instant::now();
+        self.command("sendkey esc")?;
+        self.outcome(mark, "setup: sign-in Cancelled")?;
+        let took = begun.elapsed();
+        if took > KEY_STEP_TIMEOUT {
+            return Err(format!("Escape took {took:?}"));
+        }
+        println!("sign-in: Escape ended it in {took:?}");
+        self.expect("cancelled", &["Cancelado", HIDDEN])?;
+        self.command("set_link net0 on")
+    }
+
+    fn command(&mut self, line: &str) -> Result<(), String> {
+        self.hmp
+            .command(line)
+            .map(drop)
+            .map_err(|e| format!("{line}: {e}"))
+    }
+
+    /// Every answer of the service to a code, up to a good one.
+    fn every_answer(&mut self) -> Result<(), String> {
+        self.exchange("\n", Reply::Cut, "setup: sign-in NoAnswer")?
+            .is_login(GOOD)?;
+        self.expect("cut connection", &["No llego la respuesta", HIDDEN])?;
+        // The code was spent, as the message warns.
+        self.exchange("\n", Reply::Status(401), "setup: sign-in Rejected")?
+            .is_login(GOOD)?;
+        self.expect("used code", &["no es correcto o ya se uso", "Codigo:  _"])?;
+
+        const WAIT_S: u32 = 12;
+        self.type_code(WRONG)?;
+        let busy = format!("setup: sign-in TooMany({WAIT_S})");
+        self.exchange("\n", Reply::TooMany(WAIT_S), &busy)?;
+        let begun = Instant::now();
+        let wait = format!("Espera {WAIT_S} segundos");
+        self.expect("too many", &["Demasiados intentos", &wait, HIDDEN])?;
+        // Nobody listens now: a request would end as `NoSecureConnection`.
+        let mark = self.mark();
+        self.keys("\n")?;
+        self.expect("too soon", &["el servidor pide esperar"])?;
+        if begun.elapsed() >= Duration::from_secs(WAIT_S.into()) {
+            return Err("the lane was too slow to see the wait".into());
+        }
+        self.observer.drain();
+        let asked = |line: &String| line.starts_with("setup: sign-in");
+        if self.observer.lines[mark..].iter().any(asked) {
+            return Err("it asked again before the service's wait was over".into());
+        }
+        let over = Duration::from_secs(u64::from(WAIT_S) + 1);
+        std::thread::sleep(over.saturating_sub(begun.elapsed()));
+        self.exchange("\n", Reply::Status(401), "setup: sign-in Rejected")?
+            .is_login(WRONG)?;
+        self.type_code(SECOND)?;
+        self.exchange("\n", Reply::GrantTooLong, "setup: sign-in NoSession")?
+            .is_login(SECOND)?;
+        let spent = ["puede estar gastado", "Pide otro codigo", "Codigo:  _"];
+        self.expect("useless session", &spent)?;
+        self.sign_in(SECOND, false)
+    }
+}
+
+/// The code once it was sent.
+const HIDDEN: &str = "Codigo:  ******";
 
 /// The desktop starts empty, its menu lists every program, and one of them
 /// opens in a tab.
@@ -300,110 +569,62 @@ pub(super) fn tabs<'a>(bench: Bench<'a>, observer: &'a mut Observer) -> Result<D
     Ok(desk)
 }
 
-/// Without a cable nobody answers, and one attempt takes long. The screen says
-/// how to stop it, Escape does it at once, and what was typed is kept.
-fn cancel_a_sign_in(
-    hmp: &mut Hmp,
-    observer: &mut Observer,
-    expect: &impl Fn(&mut Hmp, &str, &[&str]) -> Result<(), String>,
-) -> Result<(), String> {
-    hmp.command("set_link net0 off")
-        .map_err(|e| format!("set_link off: {e}"))?;
-    observer.drain();
-    let mark = observer.lines.len();
-    keys(hmp, "\n")?;
-    expect(hmp, "checking", &["Comprobando la cuenta", "Esc: cancelar"])?;
-    let begun = Instant::now();
-    hmp.key("esc").map_err(|e| format!("send Escape: {e}"))?;
-    let line = observer.wait_after(mark, "setup: sign-in", begun + KEY_STEP_TIMEOUT)?;
-    if !line.contains("Cancelled") {
-        return Err(format!("Escape did not cancel: {line:?}"));
-    }
-    println!("sign-in: Escape ended it in {:?}", begun.elapsed());
-    let token = "*".repeat(TOKEN.len());
-    expect(hmp, "cancelled", &["Cancelado", EMAIL, &token])?;
-    hmp.command("set_link net0 on")
-        .map_err(|e| format!("set_link on: {e}"))?;
-    Ok(())
-}
-
-fn console(
-    root: &Path,
-    iso_dir: &Path,
-    monitor_dir: &str,
-    case: &Case,
-    observer: &mut Observer,
-) -> Result<(), String> {
-    observer.wait_line("SETUP_CONSOLE_OK", Instant::now() + BOOT_TIMEOUT)?;
-    let mut hmp = Hmp::connect(root, Instant::now() + KEY_STEP_TIMEOUT)
-        .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
-    // On a graphics screen the cells live in kernel RAM and are drawn as pixels.
-    let cells_at = if case.mode.is_some() {
-        vga_text_address(root)?
-    } else {
-        TEXT_WINDOW
-    };
-    let name = format!("{}.bin", case.label);
-    let expect = |hmp: &mut Hmp, label: &str, wanted: &[&str]| {
-        expect_text(hmp, cells_at, iso_dir, monitor_dir, &name, wanted)
-            .map_err(|e| format!("{label}: {e}"))
-    };
-    expect(
-        &mut hmp,
+fn console(mut console: Console<'_>, case: &Case) -> Result<(), String> {
+    console.expect(
         "first screen",
         &[
             "configuracion inicial",
-            "Correo:  _",
+            "Codigo:  _",
             if case.network {
                 "Red: tarjeta detectada."
             } else {
                 "Red: ninguna tarjeta compatible."
             },
-            "Dispositivos sin driver: ",
+            "Dispositivos sin driver: 1",
             "Video           1234:1111",
         ],
     )?;
-    let (user, domain) = EMAIL.split_at(3);
-    keys(&mut hmp, user)?;
-    keys(&mut hmp, "\n")?;
-    expect(&mut hmp, "bad email", &["Revisa el correo"])?;
-    keys(&mut hmp, domain)?;
-    keys(&mut hmp, "\n")?;
-    keys(&mut hmp, TOKEN)?;
-    let masked = format!("Token:   {}_", "*".repeat(TOKEN.len()));
-    expect(&mut hmp, "token", &[EMAIL, &masked])?;
-    if case.network {
-        cancel_a_sign_in(&mut hmp, observer, &expect)?;
+    let (start, rest) = GOOD.split_at(2);
+    console.keys(&start.to_lowercase())?;
+    for never in ["0", "o", "-"] {
+        console.keys(never)?;
+        let refused = ["no llevan ese caracter", &format!("Codigo:  {start}_")];
+        console.expect("a character no code has", &refused)?;
     }
-    observer.drain();
-    let mark = observer.lines.len();
-    keys(&mut hmp, "\n")?;
+    console.keys("\n")?;
+    console.expect("short code", &["Faltan caracteres"])?;
+    console.keys(rest)?;
+    console.expect("typed code", &[&format!("Codigo:  {GOOD}_")])?;
     if case.network {
-        // Either answer proves the whole path. Which one the service gives to
-        // an example account is its own business.
-        let deadline = Instant::now() + SIGN_IN_TIMEOUT;
-        observer.wait_after(mark, "SETUP_SIGN_IN_DONE", deadline)?;
-        let answered = |outcome: &str| observer.lines.iter().any(|l| l.contains(outcome));
-        let answer = if answered("setup: sign-in Accepted") {
-            "Cuenta verificada."
-        } else if answered("setup: sign-in Rejected") && answered("http: status 4") {
-            "El servidor no acepto"
-        } else {
-            return Err("the account service did not answer (it needs internet)".into());
-        };
-        expect(&mut hmp, "sign-in", &[EMAIL, answer])?;
+        console.cancel_a_sign_in()?;
+        console.every_answer()?;
+        console.list()?;
+        console.send_list("s", Reply::Cut, "setup: list NoAnswer")?;
+        let retry = ["No llego la respuesta", "Esc: seguir sin enviarla"];
+        console.expect("cut list", &retry)?;
+        console.send_list("\n", Reply::Preparing, "setup: list Accepted")?;
+        console.expect("list sent", &["Lista enviada"])?;
+        console.keys("\n")?;
+        console.expect("at rest", &["Enter: usar otra cuenta"])?;
+        // Another account, or not: the same list is not asked about again.
+        console.keys("\n")?;
+        console.expect("another account", &["Codigo:  _", "seguir sin cambiarla"])?;
+        console.command("sendkey esc")?;
+        console.expect("at rest again", &["Enter: usar otra cuenta"])?;
     } else {
-        let refused = ["No hay red", &"*".repeat(TOKEN.len())];
-        expect(&mut hmp, "sign-in", &refused)?;
+        let mark = console.mark();
+        console.keys("\n")?;
+        console.outcome(mark, "setup: sign-in NoCard")?;
+        console.expect("no network", &["No hay red", HIDDEN])?;
         // A stray key must not hide the reason.
-        keys(&mut hmp, "x")?;
+        console.keys("x")?;
         std::thread::sleep(Duration::from_millis(300));
-        expect(&mut hmp, "reason kept", &refused)?;
+        console.expect("reason kept", &["No hay red", HIDDEN])?;
     }
     let frame = capture_window(
-        &mut hmp,
-        &iso_dir.join(format!("{}.ppm", case.label)),
-        &format!("{monitor_dir}/{}.ppm", case.label),
+        &mut console.hmp,
+        &console.place.iso_dir.join(format!("{}.ppm", case.label)),
+        &format!("{}/{}.ppm", console.place.monitor_dir, case.label),
     )?;
     if case.mode.is_some() {
         // Row 1 holds the title in white, drawn at 8 pixels a cell.
@@ -416,14 +637,15 @@ fn console(
         }
     }
     // The monitor closes with the machine, so the key's own reply is moot.
-    let _ = hmp.key("esc");
-    observer.wait_line(
+    let _ = console.hmp.key("esc");
+    console.observer.wait_line(
         "power: reboot via the 8042 reset line",
         Instant::now() + KEY_STEP_TIMEOUT,
     )
 }
 
-/// Wait until the text cells at `cells_at` hold all of `wanted`.
+/// Wait until the text cells at `cells_at` hold all of `wanted`. A code may be
+/// there only while the lane types it, which is when it is wanted.
 pub(super) fn expect_text(
     hmp: &mut Hmp,
     cells_at: u64,
@@ -449,11 +671,19 @@ pub(super) fn expect_text(
             Err(e) => return Err(format!("cannot read {name}: {e}")),
         };
         let text: String = cells.iter().step_by(2).map(|&b| char::from(b)).collect();
-        if text.contains(TOKEN) {
-            return Err("the token is readable on the screen".into());
+        if text.contains(account_mock::credential()) || text.contains(OLD_CREDENTIAL) {
+            return Err("the credential is on the screen".into());
         }
+        let typing = |code: &str| wanted.iter().any(|want| want.contains(code));
+        let uncovered = CODES
+            .into_iter()
+            .any(|code| text.contains(code) && !typing(code));
         match wanted.iter().find(|want| !text.contains(**want)) {
-            None => return Ok(()),
+            None if !uncovered => return Ok(()),
+            None if Instant::now() >= deadline => {
+                return Err("the code is readable on the screen".into());
+            }
+            None => std::thread::sleep(Duration::from_millis(200)),
             Some(want) if Instant::now() >= deadline => {
                 return Err(format!("{want:?} is not on the screen:\n{text}"));
             }

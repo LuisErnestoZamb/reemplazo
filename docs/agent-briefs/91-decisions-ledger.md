@@ -662,9 +662,11 @@ x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
   is not encrypted: whoever has the machine can read it. The operator accepts it.
 - Trying the system from the ISO on a machine that has it installed uses that
   disk's files and session.
-- A saved session opens the tabs without a network, and also after it expired:
-  the service grants one hour, and asking at every boot is what saving avoids.
-  (The agent's reading of the decision, not yet confirmed by the operator.)
+- A saved session opens the tabs without a network.
+- **Amended 2026-12-25:** the service now takes a six-character code that works
+  once, instead of an email and a token, and what it grants does not expire. The
+  list of devices without a driver is shown and sent only after a yes; the answer
+  is remembered for that list. No answer about it closes the way to the tabs.
 
 ## D-64 — few tokens: a model review only where a mistake is costly (operator, 2026-12-24)
 
@@ -690,3 +692,15 @@ x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
   the programs' files in memory there.
 - Chat, Editor, Terminal and `tabshell` go away; the tab system stays.
 - Nothing may freeze the system, in any component (issue #65).
+
+## D-66 — system calls that wait let the others run (issue #65, 2026-12-25)
+
+- `spawn_path` answers before the program is read; an error while loading is the
+  child's exit code. `kill` may answer before the process ends, and `waitpid` says
+  `EBUSY` until its open files are saved. Network calls that do not wait answer
+  `EAGAIN` while another process uses the stack. Texts: `docs/syscall-abi.md`.
+- The call numbers and arguments are the same, so the ABI number does not change.
+- The lanes fail over 20 ms with interrupts off, 120 ms without scheduling and
+  60 ms without input. A breach passes only if the emulator's host was measured to
+  stop at least as long in that boot, and never twice for one cause.
+- Threads of one program still wait for each other; no shipped program has them.

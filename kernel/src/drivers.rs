@@ -2,6 +2,8 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use driver_wire::request::PciId;
+
 use crate::pci::Scan;
 
 /// `vendor << 16 | device` of the network card in use; 0 while there is none.
@@ -35,6 +37,25 @@ pub(crate) fn covers(dev: &pci::Device) -> bool {
 pub(crate) fn is_missing(dev: &pci::Device) -> bool {
     let (_, needs_driver) = crate::hwdetect::classify(dev);
     needs_driver && !covers(dev) && !matches!(dev.class, 0x06 | 0x11)
+}
+
+/// What the driver service needs to know about a device. `None` for the few
+/// (CardBus bridges) that have no subsystem ids where the others do.
+pub(crate) fn service_id(dev: &pci::Device) -> Option<PciId> {
+    if dev.header_type & 0x7F != 0 {
+        return None;
+    }
+    let subsystem = crate::pci::read32(dev.location, 0x2C);
+    Some(PciId {
+        vendor: dev.vendor_id,
+        device: dev.device_id,
+        subsystem_vendor: pci::vendor_id(subsystem),
+        subsystem: pci::device_id(subsystem),
+        class: dev.class,
+        subclass: dev.subclass,
+        prog_if: dev.prog_if,
+        revision: dev.revision,
+    })
 }
 
 /// Look at every optional device. Absent hardware means no output.

@@ -11,6 +11,9 @@
 # container (its loopback is where VM1 publishes guest :2222) against
 # our sshd. ssh-keygen ships with it and is what generates the per-run
 # keypair's OpenSSH-format private key on the host.
+#
+# openssl is the TLS end of the lanes' account server
+# (xtask/src/account_mock.rs); it signs nothing here and holds no real key.
 # Pin the base image by digest (audit-boot H3): the moving
 # `trixie-slim` tag lets an upstream change swap QEMU/GRUB/OpenSSH in
 # the toolchain without any commit here. This is the multi-arch index
@@ -28,4 +31,5 @@ RUN apt-get update \
         qemu-system-x86 \
         netcat-openbsd \
         openssh-client \
+        openssl \
     && rm -rf /var/lib/apt/lists/*

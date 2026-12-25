@@ -337,6 +337,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-wire"
+version = "0.1.0"
+dependencies = [
+ "aiwire",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -825,6 +836,7 @@ dependencies = [
  "aiwire",
  "ath-wire",
  "ctr",
+ "driver-wire",
  "ed25519-dalek",
  "editorbuf",
  "embassy-crypto",
@@ -1671,6 +1683,8 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "aiwire",
+ "driver-wire",
  "ed25519-dalek",
  "fat",
  "filestore",

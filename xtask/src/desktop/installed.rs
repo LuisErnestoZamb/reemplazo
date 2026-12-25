@@ -1,26 +1,31 @@
 //! `smoke-desktop-install`: a disk installed from the user ISO starts the
 //! desktop by itself (issue #39), with its programs in `/APPS` (issue #42).
 //!
-//! First the user ISO itself, which only has the programs for people: tried
-//! without installing, installed with its install screen (issue #41) on a disk
-//! with the wipe marker, next to a disk it must not touch, and started from
-//! that disk. Then the same ISO with the lanes' TESTAPP added, installed on a
+//! First the user ISO itself, which only has the programs for people and signs
+//! in to the real service only: tried without installing, installed with its
+//! install screen (issue #41) on a disk with the wipe marker, next to a disk it
+//! must not touch, and started from that disk. Then the same ISO with the
+//! lanes' kernel, tried with a network, and with TESTAPP added, installed on a
 //! disk without the marker (D-62), and three boots of that disk alone: with a
 //! network, with the cable out, and with no network card. In each boot TESTAPP
 //! adds to its file and the machine is then killed; the file must have it all
 //! at the end, also after a save cut in the middle (issue #40). The first boot
 //! also makes the disk slow and the servers silent (issue #65, `stalls`).
 //!
-//! The tabs ask for an account first (issue #35). The first boot of the disk
-//! signs in with the service's example account, which needs internet; the next
-//! ones enter with the saved session, also without a network.
+//! The tabs ask for an account first (issue #35). The lanes' kernel signs in to
+//! `account_mock`; the first boot of the disk also sends the list of devices,
+//! and the next ones enter with the saved session and ask nothing, also without
+//! a network. No lane signs in to the real service: the disk of the user ISO
+//! gets a session in the format of an older system instead, and says no to the
+//! list.
 //!
 //! QEMU's card does not report its cable to the driver, so "cable out" here is
 //! a network where nobody answers; only the sky2 shows a missing link.
 
 use super::drive::{Bench, Desk};
-use super::video::{TEXT_WINDOW, TOKEN, boot, expect_text, keys, sign_in, tabs};
+use super::video::{Console, Place, TEXT_WINDOW, boot, expect_text, keys, tabs};
 use super::*;
+use crate::account_mock::{self, CODES, GOOD, OLD_CREDENTIAL, SECOND};
 use crate::disk::{FilesPart, old_start, verify_installed_image, write_target_image};
 use crate::lane_common::{monitor_port, monitor_port_n};
 use crate::qemu::{qemu_invocation, qemu_invocation_disk};
@@ -104,6 +109,14 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
         return false;
     }
     println!("smoke-desktop-install: the user ISO, installed on a marked disk: passed");
+    if !build::iso_with_lane_kernel(root) {
+        return false;
+    }
+    if let Err(e) = try_with_account(root, &iso_dir, &other, &target) {
+        eprintln!("smoke-desktop-install: FAIL — trying with an account: {e}");
+        return false;
+    }
+    println!("smoke-desktop-install: tried with an account, nothing written: passed");
     if !build::iso_user_with_lane_programs(root) {
         return false;
     }
@@ -119,13 +132,12 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
         notes.insert_str(0, case.stalls.unwrap_or_default());
         let result = run(root, &iso_dir, &target, case, &before).and_then(|()| {
             let image = std::fs::read(&target).map_err(|e| e.to_string())?;
-            if image.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()) {
-                return Err("the typed token is on the disk".into());
+            let has = |code: &str| image.windows(code.len()).any(|w| w == code.as_bytes());
+            if CODES.into_iter().any(has) {
+                return Err("a code is on the disk".into());
             }
             let part = FilesPart::open(&target)?;
-            if !part.has_session() {
-                return Err("the session is not on the disk".into());
-            }
+            has_session(&part, account_mock::credential())?;
             let files = part.files();
             let mut want: std::collections::BTreeMap<_, _> = case
                 .left
@@ -164,31 +176,76 @@ fn unmarked_disk(sectors: u32) -> Vec<u8> {
     disk
 }
 
-/// Leave the menu alone: it has to ask for an account, start the tabs only with
-/// one, and write on no disk.
-fn try_it(root: &Path, iso_dir: &Path, disks: &[&Path; 2]) -> Result<(), String> {
+/// The disk keeps this credential.
+fn has_session(part: &FilesPart, credential: &str) -> Result<(), String> {
+    let kept = part.session().ok_or("the session is not on the disk")?;
+    let kept = driver_wire::record::read(&kept).ok_or("the session cannot be read")?;
+    (kept.credential == credential)
+        .then_some(())
+        .ok_or("the disk has another session".into())
+}
+
+/// Leave the menu alone and `drive` the system it starts, which must write on
+/// no disk.
+fn try_it(
+    root: &Path,
+    iso_dir: &Path,
+    disks: &[&Path; 2],
+    network: bool,
+    drive: impl FnOnce(Place<'_>, &mut Observer) -> Result<(), String>,
+) -> Result<(), String> {
     let read = || disks.map(|disk| std::fs::read(disk).map_err(|e| e.to_string()));
     let before = read();
+    let label = if network { "try" } else { "try-offline" };
     let container = vm_container(root, "smoke-desktop-install");
-    let port = monitor_port(root);
-    for (label, network) in [("try-offline", false), ("try", true)] {
-        let invocation = qemu_invocation(root, &iso_dir.join("os.iso"), &container, disks, &[])
-            .ok_or("cannot prepare QEMU")?;
-        let drive = |observer: &mut Observer, monitor_dir: &str| {
-            sign_in(root, port, iso_dir, monitor_dir, network, observer)?;
-            if network {
-                observer.wait_line("session: not on the disk, only in memory", Instant::now())?;
-                tabs(user_bench(port, iso_dir, monitor_dir, label), observer)?;
-            }
-            Ok(())
-        };
-        boot(root, iso_dir, label, network, invocation, drive)
-            .map_err(|e| format!("{label}: {e}"))?;
-    }
+    let invocation = qemu_invocation(root, &iso_dir.join("os.iso"), &container, disks, &[])
+        .ok_or("cannot prepare QEMU")?;
+    let cells_at = vga_text_address(root)?;
+    boot(
+        root,
+        iso_dir,
+        label,
+        network,
+        invocation,
+        |observer, monitor_dir| {
+            let place = Place {
+                root,
+                container: &container,
+                port: monitor_port(root),
+                iso_dir,
+                monitor_dir,
+                cells_at,
+            };
+            drive(place, observer)
+        },
+    )
+    .map_err(|e| format!("{label}: {e}"))?;
     if read() != before {
         return Err("trying the system wrote on a disk".into());
     }
     Ok(())
+}
+
+/// Sign in without a place to keep the session. The credential stops being
+/// good, another code replaces it, that one stops being good too, and the
+/// person goes on without the list.
+fn try_with_account(
+    root: &Path,
+    iso_dir: &Path,
+    other: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    write_target_image(target).map_err(|e| format!("cannot write a disk: {e}"))?;
+    try_it(root, iso_dir, &[other, target], true, |place, observer| {
+        let mut console = Console::open(place, observer)?;
+        console.sign_in(GOOD, false)?;
+        console.sign_in_again(SECOND)?;
+        console.abandon_sign_in()?;
+        // QEMU's monitor takes one client at a time, and `tabs` is the next.
+        drop(console);
+        let bench = user_bench(place.port, iso_dir, place.monitor_dir, "try");
+        tabs(bench, observer).map(drop)
+    })
 }
 
 /// Install through the screen, as a person does.
@@ -209,7 +266,9 @@ fn install(
     .map_err(|e| format!("cannot write a disk: {e}"))?;
     let before = std::fs::read(target).map_err(|e| e.to_string())?;
     if marked {
-        try_it(root, iso_dir, &[other, target])?;
+        try_it(root, iso_dir, &[other, target], false, |place, observer| {
+            Console::open(place, observer)?.cannot_sign_in()
+        })?;
     }
     let iso = iso_dir.join("os.iso");
     let container = vm_container(root, "smoke-desktop-install");
@@ -328,21 +387,55 @@ fn user_bench<'a>(port: u16, iso_dir: &'a Path, monitor_dir: &'a str, label: &'a
     }
 }
 
-/// Start the disk that the user ISO installed, and open its program.
+/// Start the disk that the user ISO installed, twice, and open its program.
+/// This is the kernel for people, so it must not use the network: the session
+/// is already there, and it says no to the list.
 fn run_user(root: &Path, iso_dir: &Path, disk: &Path) -> Result<(), String> {
+    let old = driver_wire::record::write(1_800_000_000, OLD_CREDENTIAL, None);
+    FilesPart::open(disk)?.save_session(&old)?;
     let container = vm_container(root, "smoke-desktop-install");
-    let invocation =
-        qemu_invocation_disk(root, iso_dir, &container, disk).ok_or("cannot prepare QEMU")?;
     let port = monitor_port_n(root, 2);
-    let label = "installed-user";
-    let drive = |observer: &mut Observer, monitor_dir: &str| {
-        sign_in(root, port, iso_dir, monitor_dir, true, observer)?;
-        let desk = tabs(user_bench(port, iso_dir, monitor_dir, label), observer)?;
-        from_the_disk(desk.observer, USER_PROGRAMS.len())
-    };
-    boot(root, iso_dir, label, true, invocation, drive)
-        .map(drop)
-        .map_err(|e| format!("{label}: {e}"))
+    let cells_at = vga_text_address(root)?;
+    for (label, asks) in [("installed-user", true), ("installed-user-again", false)] {
+        let invocation =
+            qemu_invocation_disk(root, iso_dir, &container, disk).ok_or("cannot prepare QEMU")?;
+        let drive = |observer: &mut Observer, monitor_dir: &str| {
+            if asks {
+                let place = Place {
+                    root,
+                    container: &container,
+                    port,
+                    iso_dir,
+                    monitor_dir,
+                    cells_at,
+                };
+                Console::open(place, observer)?.decline_list()?;
+                observer.wait_line("session: saved", Instant::now())?;
+            }
+            let desk = tabs(user_bench(port, iso_dir, monitor_dir, label), observer)?;
+            let observer = desk.observer;
+            observer.wait_line("session: restored", Instant::now())?;
+            if !asks {
+                asked_nothing(observer)?;
+            }
+            if observer.lines.iter().any(|line| line.starts_with("dhcp: ")) {
+                return Err("the image for people used the network".into());
+            }
+            from_the_disk(observer, USER_PROGRAMS.len())
+        };
+        boot(root, iso_dir, label, true, invocation, drive).map_err(|e| format!("{label}: {e}"))?;
+        has_session(&FilesPart::open(disk)?, OLD_CREDENTIAL)?;
+    }
+    Ok(())
+}
+
+/// The tabs opened without the account console.
+fn asked_nothing(observer: &Observer) -> Result<(), String> {
+    let console = |line: &String| line.contains("SETUP_CONSOLE_OK");
+    if observer.lines.iter().any(console) {
+        return Err("it asked again for what it already knew".into());
+    }
+    Ok(())
 }
 
 /// The programs are the ones on the disk: this boot has no module with them.
@@ -381,10 +474,20 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
     // A QEMU of the host has nobody to listen for it.
     let server = invocation.2.clone().filter(|_| case.cable);
     let serves = server.is_some();
+    let cells_at = vga_text_address(root)?;
     let drive = |observer: &mut Observer, monitor_dir: &str| {
         if case.signs_in {
-            sign_in(root, port, iso_dir, monitor_dir, true, observer)?;
-            observer.wait_line("session: saved", Instant::now())?;
+            let place = Place {
+                root,
+                container: &container,
+                port,
+                iso_dir,
+                monitor_dir,
+                cells_at,
+            };
+            let mut console = Console::open(place, observer)?;
+            console.sign_in(GOOD, true)?;
+            console.accept_list()?;
         }
         let bench = Bench {
             programs: &LANE_PROGRAMS,
@@ -395,6 +498,7 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
         if !case.signs_in {
             desk.observer
                 .wait_line("session: restored", Instant::now())?;
+            asked_nothing(desk.observer)?;
         }
         if let Some(container) = &server {
             listen(container, "80")?;

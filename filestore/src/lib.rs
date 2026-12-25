@@ -172,6 +172,7 @@ fn record(kind: Kind, buf: &Buffer) -> Record<'_> {
 
 /// Write one copy of one slot. The data is already in
 /// `buf[SECTOR..SECTOR + data_len]`.
+#[inline(never)] // a row of the kernel's stack budget gate
 fn write(
     disk: &impl Disk,
     buf: &mut Buffer,
@@ -350,6 +351,7 @@ impl Store {
     /// Replace what `slot` holds. The data is already in
     /// `buf[SECTOR..SECTOR + data_len]`. On `false` the version before is
     /// still the good one.
+    #[inline(always)] // so that gate sees its caller call `write`
     pub fn save(
         &mut self,
         disk: &impl Disk,

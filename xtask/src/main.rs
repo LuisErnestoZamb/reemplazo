@@ -46,6 +46,7 @@ pub(crate) use std::sync::mpsc;
 pub(crate) use std::time::{Duration, Instant};
 
 mod abi;
+mod account_mock;
 mod apps;
 mod ath_pins;
 #[cfg(test)]

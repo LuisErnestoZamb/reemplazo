@@ -648,6 +648,10 @@ impl Disk {
     }
 
     /// Write whole sectors from `buf`; same contract as the read path.
+    ///
+    /// `#[inline(always)]`: the stack budget gate measures the callers with
+    /// this in their frames, and the drivers' own functions after them.
+    #[inline(always)]
     pub(crate) fn write_sectors(&self, lba: u32, buf: &[u8]) -> bool {
         let Some(_command) = begin_command() else {
             return false;

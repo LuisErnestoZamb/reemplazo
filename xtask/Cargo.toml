@@ -51,6 +51,9 @@ user-tabshell = { path = "../../userland/user/tabshell" }
 user-gpui = { path = "../../userland/user/gpui" }
 # mmpolicy is used by wmtest for theme palette values during runtime tests.
 mmpolicy = { path = "../mmpolicy" }
+# The lanes' account server compares what arrives with the documented request.
+driver-wire = { path = "../driver-wire" }
+aiwire = { path = "../aiwire" }
 
 [dev-dependencies]
 # The ABI guard calls the pure user-side helpers directly. `ipc_handle`'s

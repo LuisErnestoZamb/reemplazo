@@ -388,6 +388,8 @@ pub(crate) fn check(root: &Path) -> bool {
                 "-p",
                 "aiwire",
                 "-p",
+                "driver-wire",
+                "-p",
                 "git-pktline",
                 "-p",
                 "ssh-wire",
@@ -440,6 +442,7 @@ pub(crate) fn check(root: &Path) -> bool {
                 "warnings",
             ],
         )
+        && lint_lane_kernel(root)
         // D-56: `user-hello` lives in the userland workspace (root workspace
         // member there) — the ring-3 cross-clippy pass must run in ITS
         // workspace, not the kernel's (where the package no longer resolves).
@@ -473,6 +476,8 @@ pub(crate) fn check(root: &Path) -> bool {
                 "ahci-wire",
                 "-p",
                 "aiwire",
+                "-p",
+                "driver-wire",
                 "-p",
                 "git-pktline",
                 "-p",
@@ -519,6 +524,23 @@ pub(crate) fn check(root: &Path) -> bool {
     // The stack budget gate reads the same release artifact: its frames
     // and call edges are measured from the binary, never transcribed
     // (D1b's F2-2), so a real codegen regression cannot pass it.
+}
+
+/// Lint the kernel of the lanes that sign in ([`super::account_mock`]). Any
+/// certificate does for that.
+fn lint_lane_kernel(root: &Path) -> bool {
+    let linted = Command::new("cargo")
+        .args(["clippy", "-p", "kernel", "--release"])
+        .args(["--target", "x86_64-unknown-none"])
+        .args(["--features", "lane-account"])
+        .args(["--", "-D", "warnings"])
+        .env(
+            "REEMPLAZO_LANE_ROOT",
+            root.join("kernel/src/gts_root_r4.der"),
+        )
+        .current_dir(root)
+        .status();
+    linted.is_ok_and(|status| status.success())
 }
 
 pub(crate) fn build_kernel(root: &Path) -> bool {
@@ -935,6 +957,26 @@ fn stage_programs(root: &Path, programs: &[ImageProgram]) -> bool {
     super::apps::stage(root, &staged)
 }
 
+/// Turn the ISO in `target/iso-root` into the same one with the lanes' kernel,
+/// which signs in to [`super::account_mock`]. `target/reemplazo.iso` stays as it
+/// is.
+pub(crate) fn iso_with_lane_kernel(root: &Path) -> bool {
+    super::account_mock::stage_lane_kernel(root) && repack_iso(root)
+}
+
+/// Undo [`iso_with_lane_kernel`].
+pub(crate) fn iso_with_ordinary_kernel(root: &Path) -> bool {
+    if !build_kernel(root) {
+        return false;
+    }
+    let built = root.join("target/x86_64-unknown-none/release/kernel");
+    if let Err(e) = std::fs::copy(built, root.join("target/iso-root/boot/kernel.elf")) {
+        eprintln!("xtask: cannot put the ordinary kernel in the ISO: {e}");
+        return false;
+    }
+    repack_iso(root)
+}
+
 /// Turn the user ISO in `target/iso-root` into the same one with the lanes'
 /// programs. `target/reemplazo.iso` stays as it is.
 pub(crate) fn iso_user_with_lane_programs(root: &Path) -> bool {
@@ -983,7 +1025,10 @@ pub(crate) fn iso_user(root: &Path) -> bool {
     let iso = root.join("target/iso-root/os.iso");
     let checked = std::fs::read(&iso)
         .map_err(|e| e.to_string())
-        .and_then(|bytes| only_user_programs(&bytes));
+        .and_then(|bytes| {
+            only_user_programs(&bytes)?;
+            super::account_mock::for_people(root, &bytes)
+        });
     if let Err(e) = checked {
         eprintln!("xtask: {}: {e}", iso.display());
         return false;
