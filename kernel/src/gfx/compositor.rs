@@ -5,6 +5,8 @@
 //! cursor is drawn last. Only after that complete image exists is it copied to
 //! the hardware, so an old cursor can never survive as a ghost.
 
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use crate::fb::{Framebuffer, PixelFormat};
 use crate::keyboard::Key;
 use crate::mouse::{MouseButtons, MouseEvent};
@@ -344,6 +346,59 @@ struct Drag {
     grab_y: i32,
 }
 
+/// Where a program's pointer is: `x` in the upper half, `y` in the lower one.
+/// Not in the [`Compositor`], because the timer tick moves the pointer also
+/// while a system call holds that to draw a scene.
+static POINTER: AtomicU64 = AtomicU64::new(0);
+/// The compositor has not drawn it there yet.
+static POINTER_MOVED: AtomicBool = AtomicBool::new(false);
+
+fn pointer() -> (i32, i32) {
+    let packed = POINTER.load(Ordering::Relaxed);
+    ((packed >> 32) as i32, packed as i32)
+}
+
+fn set_pointer(x: i32, y: i32) {
+    let packed = u64::from(x as u32) << 32 | u64::from(y as u32);
+    POINTER.store(packed, Ordering::Relaxed);
+}
+
+/// Apply a relative pointer motion with **no** focus, raise or drag
+/// side effects (F1.5 §7 answer 2: motion + buttons only). Called by the
+/// ring-3 event pump for every mouse record; the button bits travel in
+/// the record itself, and click-to-focus stays deferred behind the
+/// post-60 ABI block (D-40 §6). Clamps to the framebuffer; a zero delta or a
+/// move clamped back to the same cell is a no-op (a button-only report must
+/// not force a flush).
+///
+/// Returns `true` when the position really changed, so the caller knows a
+/// [`Compositor::present_cursor`] is needed (D-53: the pump flushes the pointer
+/// instead of the shell re-presenting the whole scene per report).
+pub fn pointer_move(dx: i32, dy: i32) -> bool {
+    let Some(screen) = crate::fb::framebuffer() else {
+        return false;
+    };
+    let screen = screen.info();
+    let previous = pointer();
+    // Both axes clamp into the rows the compositor **owns and flushes**:
+    // the mirrored console band (`0..console_band_rows`) is painted by the
+    // text mirror and deliberately skipped by every flush, so a pointer
+    // there could be drawn and restored in the shadow surface but never on
+    // screen (D-54).
+    let x = mmpolicy::clamp_cursor_x(previous.0.saturating_add(dx), screen.width as u32);
+    let y = mmpolicy::clamp_cursor_y(
+        previous.1.saturating_add(dy),
+        crate::fb::console_band_rows(),
+        screen.height as u32,
+    );
+    if (dx, dy) == (0, 0) || previous == (x, y) {
+        return false;
+    }
+    set_pointer(x, y);
+    POINTER_MOVED.store(true, Ordering::Relaxed);
+    true
+}
+
 /// The complete WM state. Window slots never move, so focus/drag indices stay
 /// valid while the separate bottom-to-top `order` array is rearranged.
 pub struct Compositor {
@@ -414,6 +469,7 @@ impl Compositor {
             crate::fb::console_band_rows(),
             info.height as u32,
         );
+        set_pointer(cursor_x, cursor_y);
         Ok(Self {
             framebuffer,
             surface,
@@ -624,20 +680,34 @@ impl Compositor {
     /// failed user blit) degrades to a full [`Self::present`], so a change can
     /// never be dropped.
     pub fn present_cursor(&mut self) -> Result<(), CompositorError> {
+        if !self.only_the_cursor_moved() {
+            return self.present();
+        }
+        self.redraw_cursor()
+    }
+
+    /// [`Self::present_cursor`] from the timer tick, which has no time for a
+    /// whole scene: `None` when it would take one, and nothing was drawn.
+    pub fn present_cursor_now(&mut self) -> Option<Result<(), CompositorError>> {
+        (self.damage.is_empty() && self.only_the_cursor_moved()).then(|| self.redraw_cursor())
+    }
+
+    fn only_the_cursor_moved(&self) -> bool {
         // The partial path is legal only when the saved backdrop is a clean
         // scene **and** it sits exactly under the pointer (`erase_matches_draw`).
         // Any other pending change — or any divergence between where the
         // pointer is drawn and what the backdrop saved — degrades to a full
         // present, so a scene change can never be dropped and a stale backdrop
         // can never be painted back (D-54's trail).
-        if self.dirty
-            || self.full_damage
-            || self.user_blit_failed
-            || !self.cursor_bg.valid
-            || !self.cursor_bg.erase_matches_draw()
-        {
-            return self.present();
-        }
+        !self.dirty
+            && !self.full_damage
+            && !self.user_blit_failed
+            && self.cursor_bg.valid
+            && self.cursor_bg.erase_matches_draw()
+    }
+
+    fn redraw_cursor(&mut self) -> Result<(), CompositorError> {
+        self.follow_pointer();
         let fb_w = self.surface.width() as u32;
         let fb_h = self.surface.height() as u32;
         // 1. Erase first: put the **clean** scene back under the old pointer.
@@ -738,39 +808,13 @@ impl Compositor {
         (self.cursor_x, self.cursor_y)
     }
 
-    /// Apply a relative pointer motion with **no** focus, raise or drag
-    /// side effects (F1.5 §7 answer 2: motion + buttons only). Called by the
-    /// ring-3 event pump for every mouse record; the button bits travel in
-    /// the record itself, and click-to-focus stays deferred behind the
-    /// post-60 ABI block (D-40 §6). Clamps to the framebuffer and records that
-    /// the pointer moved; a zero delta or a move clamped back to the same cell
-    /// is a no-op (a button-only report must not force a flush).
-    ///
-    /// Returns `true` when the position really changed, so the caller knows a
-    /// [`Self::present_cursor`] is needed (D-53: the pump flushes the pointer
-    /// instead of the shell re-presenting the whole scene per report).
-    pub fn pointer_move(&mut self, dx: i32, dy: i32) -> bool {
-        if dx == 0 && dy == 0 {
-            return false;
+    /// Take over where [`pointer_move`] has put the pointer meanwhile. Once per
+    /// drawing, because the timer tick can move it again in the middle of one.
+    fn follow_pointer(&mut self) {
+        if POINTER_MOVED.swap(false, Ordering::Relaxed) {
+            (self.cursor_x, self.cursor_y) = pointer();
+            self.cursor_moved = true;
         }
-        let previous = (self.cursor_x, self.cursor_y);
-        let (width, height) = (self.surface.width() as u32, self.surface.height() as u32);
-        // Both axes clamp into the rows the compositor **owns and flushes**:
-        // the mirrored console band (`0..console_band_rows`) is painted by the
-        // text mirror and deliberately skipped by every flush, so a pointer
-        // there could be drawn and restored in the shadow surface but never on
-        // screen (D-54).
-        self.cursor_x = mmpolicy::clamp_cursor_x(self.cursor_x.saturating_add(dx), width);
-        self.cursor_y = mmpolicy::clamp_cursor_y(
-            self.cursor_y.saturating_add(dy),
-            crate::fb::console_band_rows(),
-            height,
-        );
-        if previous == (self.cursor_x, self.cursor_y) {
-            return false;
-        }
-        self.cursor_moved = true;
-        true
     }
 
     fn raise_and_focus(&mut self, slot: usize) {
@@ -973,6 +1017,7 @@ impl Compositor {
             let right = (left + rect.w as usize).min(self.surface.width());
             let bottom = ((rect.y + rect.h) as usize).min(self.surface.height());
             for y in band_rows.max(rect.y as usize)..bottom {
+                crate::power::window();
                 let pixels = self
                     .surface
                     .row(y)
@@ -989,6 +1034,7 @@ impl Compositor {
     /// Full-scene redraw. Cursor pixels are intentionally the final writes.
     /// After render, the full screen is marked as dirty for the flush.
     pub fn render(&mut self) {
+        self.follow_pointer();
         // Failure is per render, not a permanent poison: a later present may
         // succeed after B2's registry again makes the surface available.
         self.user_blit_failed = false;
@@ -1277,6 +1323,7 @@ impl Compositor {
         // the entire screen including the band, since the compositor owns it now.
         let start_row = if crate::fb::mirroring() { first_row } else { 0 };
         for y in start_row..self.surface.height() {
+            crate::power::window();
             let row = self
                 .surface
                 .row(y)

@@ -5,9 +5,30 @@ use super::*;
 mod drive;
 pub(crate) mod installed;
 mod screen;
+mod stalls;
 pub(crate) mod video;
 use std::process::ChildStdin;
 use user_gpui::tab_strip::{Hit, Layout, Menu};
+
+/// One `LAT_BREACH` line of the kernel.
+struct Breach<'a> {
+    us: u64,
+    /// Since the boot.
+    times: u64,
+    line: &'a str,
+}
+
+/// A line that cannot be read counts as the longest wait there is.
+fn latency_breach<'a>(line: &'a str, kind: &str) -> Option<Breach<'a>> {
+    let rest = line.strip_prefix("LAT_BREACH ")?.strip_prefix(kind)?;
+    let us = rest.strip_prefix('=')?.split_once("us ");
+    let number = |text: Option<&str>| text.and_then(|t| t.parse().ok()).unwrap_or(u64::MAX);
+    Some(Breach {
+        us: number(us.map(|(us, _)| us)),
+        times: number(line.rsplit_once("times=").map(|(_, times)| times)),
+        line,
+    })
+}
 
 const VGA_TEXT_BYTES: usize = 80 * 25 * 2;
 const PT_LOAD: u32 = 1;
@@ -544,6 +565,48 @@ impl Observer {
         Ok(())
     }
 
+    /// The kernel's report of how long it left somebody waiting, up to now. It
+    /// comes every few seconds. Any breach of a bound is an error.
+    fn check_latency(&mut self, label: &str) -> Result<(), String> {
+        const REPORT: Duration = Duration::from_secs(12);
+        self.drain();
+        let mark = self.lines.len();
+        let deadline = Instant::now() + REPORT;
+        while !self.lines[mark..].iter().any(|l| l.starts_with("LAT_MAX ")) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(line) => self.record(line),
+                Err(_) => return Err("the kernel did not report its latency".into()),
+            }
+        }
+        let worst = self.lines.iter().rfind(|l| l.starts_with("LAT_MAX "));
+        println!("{label}: {}", worst.map_or("", |line| line.trim_end()));
+        self.breaches()
+    }
+
+    /// Any wait over its bound is an error, but for the few short ones that
+    /// can be the emulator's own computer; those are printed.
+    fn breaches(&self) -> Result<(), String> {
+        for kind in ["irq", "sched", "input"] {
+            let lines = self.lines.iter().map(|line| line.trim_end());
+            let breaches: Vec<_> = lines
+                .filter_map(|line| latency_breach(line, kind))
+                .collect();
+            let Some(times) = breaches.iter().map(|b| b.times).max() else {
+                continue;
+            };
+            let worst = breaches.iter().max_by_key(|b| b.us).expect("not empty");
+            if !mmpolicy::latency::may_be_the_host(times, worst.us) {
+                return Err(format!(
+                    "somebody waited too long, {times} times: {}",
+                    worst.line
+                ));
+            }
+            println!("tolerated as a stall of the host: {}", worst.line);
+        }
+        Ok(())
+    }
+
     fn wait_window_marker(&mut self, deadline: Instant) -> Result<(), String> {
         while !self.window_marker {
             if self.fatal {
@@ -565,6 +628,26 @@ impl Observer {
         }
         Ok(())
     }
+}
+
+/// [`capture_window`] for the lanes that measure latency. QEMU writes the file
+/// with its devices locked, which the machine would count as a stall of its own
+/// (`LAT_MAX`); stopped, its clocks stand still. Stopping throws away the network
+/// packets that QEMU holds for the machine, so the other lanes do not.
+fn capture_stopped(
+    hmp: &mut Hmp,
+    dump_host: &Path,
+    dump_monitor: &str,
+) -> Result<wmtest::Ppm, String> {
+    let command = |hmp: &mut Hmp, line: &str| {
+        hmp.command(line)
+            .map(drop)
+            .map_err(|e| format!("HMP {line} failed: {e}"))
+    };
+    command(hmp, "stop")?;
+    let frame = capture_window(hmp, dump_host, dump_monitor);
+    command(hmp, "cont")?;
+    frame
 }
 
 pub(crate) fn capture_window(
@@ -858,6 +941,14 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
         ));
     }
     desk.look("home-after-busy")?;
+    let returned = stalls::sleeping_program(desk)?;
+    if returned.free != free[TESTAPP] {
+        return Err(format!(
+            "after a sleeping program {} frames are free, not {}",
+            returned.free, free[TESTAPP]
+        ));
+    }
+    desk.look("home-after-sleep")?;
 
     desk.observer.drain();
     let count = |wanted: &str| {
@@ -876,7 +967,7 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
             return Err(format!("{line:?} is {} times in the log", count(line)));
         }
     }
-    Ok(())
+    desk.observer.check_latency("desktoptest")
 }
 
 /// While TESTAPP computes for five seconds and answers nobody, the pointer
@@ -935,6 +1026,17 @@ fn crash(desk: &mut drive::Desk<'_>) -> Result<drive::Returned, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_latency_line_is_read_as_the_kernel_writes_it() {
+        let line = "LAT_BREACH irq=75900us cause=41 bound=20000us times=2";
+        let breach = latency_breach(line, "irq").expect("a breach");
+        assert_eq!((breach.us, breach.times), (75_900, 2));
+        assert!(latency_breach(line, "sched").is_none());
+        assert!(latency_breach("LAT_MAX irq=1us", "irq").is_none());
+        let cut = latency_breach("LAT_BREACH irq=75", "irq").expect("a breach");
+        assert_eq!((cut.us, cut.times), (u64::MAX, u64::MAX));
+    }
 
     #[test]
     fn url_keys_include_colon_and_enter() {

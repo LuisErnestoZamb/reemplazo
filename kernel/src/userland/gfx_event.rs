@@ -1,6 +1,8 @@
 //! Exclusive ring-3 keyboard/mouse events over the existing polled decoders.
 //!
-//! The kernel shell and WM remain the decoders' only kernel-mode consumers; they
+//! While a program owns the events, the timer tick reads both devices
+//! ([`tick`]), so that no wait of any program stops the pointer or loses a key.
+//! The kernel shell and WM are the decoders' other consumers; they
 //! are not running while a ring-3 process executes. Ring-3 consumers share the
 //! console's first-use ownership token, so a foreign process is refused before
 //! it can pump either decoder. The fixed-size queue refuses overflow rather
@@ -8,13 +10,14 @@
 
 use core::cell::UnsafeCell;
 
+use crate::gfx::compositor;
 use crate::gfx::input::{EVENT_QUEUE_CAP, Event, EventQueue};
 use crate::keyboard::Key;
 use crate::mouse::{MouseButtons, MouseEvent};
 
-use super::console;
 use super::syscall::EINVAL;
 use super::userptr;
+use super::{console, sched, turn};
 
 /// `gfx_event_read(buf: *mut u8, len: u64) -> i64` (40).
 pub const NR_GFX_EVENT_READ: u64 = 40;
@@ -23,7 +26,10 @@ pub const NR_GFX_WAIT_EVENT: u64 = 41;
 
 const EVENT_RECORD_LEN: usize = 16;
 const MAX_WAIT_MS: u64 = 60_000;
-const INPUT_POLLS_PER_PASS: usize = 16;
+/// A tick's worth of input fits many times over; the rest waits for the next.
+const INPUT_PASSES: usize = 32;
+/// How long a waiting owner sleeps when no event wakes it.
+const LOOK_TICKS: u64 = 5;
 const EVENT_KEY: u8 = 1;
 const EVENT_MOUSE: u8 = 2;
 const FLAG_MOUSE_OVERFLOW: u8 = 1;
@@ -32,6 +38,10 @@ const FLAG_BUTTON_STATE_CHANGE: u8 = 2;
 struct EventState {
     queue: EventQueue,
     previous_buttons: u32,
+    /// The buttons of the last mouse event that was queued, and whether that
+    /// event was a movement alone, to which another one can be added.
+    queued_buttons: MouseButtons,
+    queued_motion: bool,
     owner_pid: Option<u32>,
     overflow_reported: bool,
     non_ascii_dropped: u32,
@@ -47,6 +57,8 @@ impl EventState {
         Self {
             queue: EventQueue::new(),
             previous_buttons: 0,
+            queued_buttons: MouseButtons::empty(),
+            queued_motion: false,
             owner_pid: None,
             overflow_reported: false,
             non_ascii_dropped: 0,
@@ -63,8 +75,9 @@ impl EventState {
 
 struct EventCell(UnsafeCell<EventState>);
 
-// SAFETY: every access is scoped by IrqGuard on the single boot core. No
-// reference escapes its closure, and no IRQ handler touches this queue.
+// SAFETY: every access is scoped by IrqGuard on the single boot core, the timer
+// tick's included. No reference escapes its closure, and no closure lets
+// interrupts in (`power::window`), so two never overlap.
 unsafe impl Sync for EventCell {}
 
 static EVENTS: EventCell = EventCell(UnsafeCell::new(EventState::new()));
@@ -136,6 +149,9 @@ fn drop_non_ascii(state: &mut EventState) {
 }
 
 fn push_event(state: &mut EventState, event: Event) {
+    if let Some(owner) = state.owner_pid {
+        sched::wake(owner);
+    }
     if let Event::Key(key) = event
         && console::encode_key(key).is_none()
     {
@@ -151,33 +167,76 @@ fn push_event(state: &mut EventState, event: Event) {
     }
 }
 
-/// Poll a bounded burst, exactly on the syscall side (never from an IRQ).
+fn push_mouse(state: &mut EventState, mouse: MouseEvent) {
+    let motion = mouse.buttons == state.queued_buttons && !mouse.overflow;
+    if motion && state.queued_motion && state.queue.extend_motion(mouse) {
+        return;
+    }
+    state.queued_buttons = mouse.buttons;
+    state.queued_motion = motion;
+    push_event(state, Event::Mouse(mouse));
+}
+
+/// Move everything the devices have into the queue. When that is full they
+/// keep the rest.
 fn pump(state: &mut EventState) {
     // F1.5b: the USB HID pointer (the MacBook trackpad's path) feeds the same
     // `mouse` queue the PS/2 decoder fills, so both sources share one
     // consumer and one ordering below.
-    crate::usb::poll_pointer();
-    crate::mouse::poll();
-    for _ in 0..INPUT_POLLS_PER_PASS {
-        if let Some(mouse) = crate::mouse::next_event() {
-            // Apply motion to the installed compositor with no focus/raise
-            // (F1.5 §7 answer 2). The button bits still travel in the record.
-            // A compositor borrow here is independent of the event-state
-            // borrow held by the caller (`with_compositor` has its own guard).
-            let moved = crate::gfx::with_compositor(|compositor| {
-                compositor.pointer_move(i32::from(mouse.dx), i32::from(mouse.dy))
-            })
-            .unwrap_or(false);
+    for _ in 0..INPUT_PASSES {
+        if state.queue.is_full() {
+            return;
+        }
+        crate::latency::input();
+        crate::usb::poll_pointer();
+        crate::mouse::poll();
+        let mut idle = true;
+        while !state.queue.is_full()
+            && let Some(mouse) = crate::mouse::next_event()
+        {
+            idle = false;
+            // Motion with no focus/raise (F1.5 §7 answer 2). The button bits
+            // still travel in the record.
+            let moved = compositor::pointer_move(i32::from(mouse.dx), i32::from(mouse.dy));
             if moved {
                 state.cursor_moved = true;
             }
-            push_event(state, Event::Mouse(mouse));
+            push_mouse(state, mouse);
         }
+        if state.queue.is_full() {
+            return;
+        }
+        // Part of a key's code also reads as "no key".
         if let Some(key) = crate::keyboard::next_event() {
             push_event(state, Event::Key(key));
-        } else {
-            break;
+        } else if idle && !crate::keyboard::waiting() {
+            return;
         }
+    }
+}
+
+/// The timer tick's turn to read the devices, whatever the programs are doing.
+/// It runs with interrupts off and never waits for more than a USB frame.
+pub(crate) fn tick() {
+    // The diagnostics of a remote command use the USB devices themselves.
+    if crate::netstack::held() {
+        return;
+    }
+    let moved = with_state(|state| {
+        if state.owner_pid.is_some() {
+            pump(state);
+        }
+        state.cursor_moved
+    });
+    // While a scene is being drawn the pointer waits for the next tick.
+    if !moved || crate::gfx::compositor_in_use() {
+        return;
+    }
+    let drawn = crate::gfx::with_compositor(|compositor| compositor.present_cursor_now());
+    // A scene is due as well: the owner's next call draws both.
+    if let Some(Some(outcome)) = drawn {
+        with_state(|state| state.cursor_moved = false);
+        report_cursor(outcome);
     }
 }
 
@@ -244,11 +303,15 @@ fn next_record() -> Option<[u8; EVENT_RECORD_LEN]> {
 /// the next full present repairs the screen.
 fn flush_cursor() {
     let outcome = crate::gfx::with_compositor(|compositor| compositor.present_cursor());
-    match outcome {
-        Some(Ok(())) => {}
-        Some(Err(error)) => serial_println!("gfx: pointer present failed: {error:?}"),
-        // No compositor installed: nothing owns the screen yet.
-        None => {}
+    // No compositor installed: nothing owns the screen yet.
+    if let Some(outcome) = outcome {
+        report_cursor(outcome);
+    }
+}
+
+fn report_cursor(outcome: Result<(), compositor::CompositorError>) {
+    if let Err(error) = outcome {
+        serial_println!("gfx: pointer present failed: {error:?}");
     }
 }
 
@@ -300,17 +363,17 @@ fn sys_wait_event(buf: u64, len: u64, timeout_ms: u64) -> i64 {
         // measures exactly what the photograph must prove; the call is two
         // atomic loads and one clock read until the five-second window elapses.
         crate::idle::report_due_now();
+        crate::logdisk::write_deferred();
         if let Some(record) = next_record() {
             return copy_record(buf, &record);
         }
         if crate::clock::now_ms() >= deadline {
             return 0;
         }
-        // SAFETY: this is the int 0x80 path with IF=0 after the PIT/PIC/IDT
-        // were armed. next_record's IRQ guard and mutable state borrow have
-        // both been dropped, no scheduler borrow is live, and IRQ0 cannot
-        // preempt this ring-0 frame. idle_syscall restores IF=0 on return.
-        unsafe { crate::power::idle_syscall() };
+        // An event ends it sooner. `next_record`'s borrows are over, and the
+        // mapping at `buf` stays: only this process changes its own, and all
+        // of it sleeps here.
+        turn::pause(crate::pit::ticks() + LOOK_TICKS);
     }
 }
 

@@ -1,0 +1,189 @@
+//! Waits forced on one program, during which everything else goes on (issue
+//! #65): the pointer moves, the menu opens, and a key moves its mark, which is
+//! another process than the one that waits. Then the tab is closed in the
+//! middle of some of them: the memory comes back, and what was being saved is
+//! whole on the disk.
+
+use super::drive::{Desk, Returned};
+use super::*;
+
+/// A disk that needs ten seconds for a program.
+const SLOW_READS: &str = "0 8192 0";
+/// And five for each sector it writes after the first.
+const SLOW_WRITES: &str = "0 0 100";
+const FAST: &str = "0 0 0";
+/// Typed into TESTAPP's file by [`slow_disk`], and all of it saved.
+pub(super) const TYPED: &str = "slow-cut-";
+
+/// With the pointer on the plus and the menu closed: the shell answers, and
+/// `done` has not come since `mark`, so the program was still waiting.
+pub(super) fn others_go_on(
+    desk: &mut Desk<'_>,
+    step: &str,
+    mark: usize,
+    done: &str,
+) -> Result<(), String> {
+    let plus = desk.shown.clone();
+    desk.travel((0, 200))?;
+    desk.change(&format!("{step}-pointer-away"), &plus)?;
+    desk.travel((0, -200))?;
+    desk.click_plus()?;
+    desk.change(&format!("{step}-menu"), &plus)?;
+    let opened = desk.shown.clone();
+    let menu = desk.shown.menu.as_mut().ok_or("no menu")?;
+    let (key, row) = if menu.selected == 0 {
+        ("down", 1)
+    } else {
+        ("up", menu.selected - 1)
+    };
+    menu.selected = row;
+    desk.key(key)?;
+    desk.change(&format!("{step}-key-in-menu"), &opened)?;
+    let moved = desk.shown.clone();
+    desk.key("esc")?;
+    desk.shown.menu = None;
+    desk.change(&format!("{step}-menu-closed"), &moved)?;
+    still_waits(desk, step, mark, done)
+}
+
+fn still_waits(desk: &mut Desk<'_>, step: &str, mark: usize, done: &str) -> Result<(), String> {
+    if desk.has_line(mark, done) {
+        return Err(format!(
+            "{step}: the program no longer waited: this proves nothing"
+        ));
+    }
+    Ok(())
+}
+
+/// TESTAPP sleeps ten seconds in one system call, and is ended there.
+pub(super) fn sleeping_program(desk: &mut Desk<'_>) -> Result<Returned, String> {
+    desk.open_digit(TESTAPP)?;
+    desk.point_plus()?;
+    desk.look("before-sleep")?;
+    let mark = desk.mark();
+    desk.key("pgup")?;
+    desk.line(mark, "testapp: sleep start")?;
+    others_go_on(desk, "sleep", mark, "testapp: sleep end")?;
+    let returned = desk.close_tab_nearby(0)?;
+    still_waits(desk, "sleep", mark, "testapp: sleep end")?;
+    Ok(returned)
+}
+
+fn throttle(desk: &mut Desk<'_>, bytes: &str) -> Result<(), String> {
+    let command = format!("block_set_io_throttle ide0-hd0 {bytes} 0 0 0");
+    let answer = desk.hmp.command(&command).map_err(|e| e.to_string())?;
+    if answer.contains("rror") || answer.contains("not found") {
+        return Err(format!("{command}: {answer}"));
+    }
+    Ok(())
+}
+
+fn same_memory(step: &str, returned: Returned, before: Returned) -> Result<(), String> {
+    if returned.free != before.free {
+        return Err(format!(
+            "{step}: {} frames are free, not {}",
+            returned.free, before.free
+        ));
+    }
+    Ok(())
+}
+
+/// The disk of an installed system gets slow. DRIVERS is in the first tab and
+/// active, TESTAPP in the second with `notes`. They end the same way, with
+/// [`TYPED`] before `notes`. The answer is what the memory should be whenever
+/// DRIVERS is alone.
+pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, String> {
+    let alone = desk.close_tab(1)?;
+
+    desk.point_plus()?;
+    throttle(desk, SLOW_READS)?;
+    let mark = desk.mark();
+    desk.click_plus()?;
+    desk.shapes("slow-open-menu")?;
+    desk.click_row_nearby(TESTAPP)?;
+    desk.back_to_plus()?;
+    others_go_on(desk, "slow-open", mark, "desktop: opened TESTAPP")?;
+    // Closed while it loads. It has no memory of its own to report yet.
+    desk.cancel_tab_nearby(1)?;
+    for line in ["desktop: opened TESTAPP", "desktop: TESTAPP did not"] {
+        still_waits(desk, "slow-open", mark, line)?;
+    }
+    throttle(desk, FAST)?;
+    desk.drivers("slow-open-cancelled")?;
+
+    let open = |desk: &mut Desk<'_>, step: &str, notes: &str| {
+        desk.open_menu(&format!("{step}-menu"))?;
+        desk.open_row(TESTAPP)?;
+        desk.testapp(step, notes, Some(""))
+    };
+    open(desk, "opens-after-cancel", notes)?;
+    same_memory("after-cancel", desk.close_tab(1)?, alone)?;
+
+    // Saving.
+    open(desk, "before-slow-save", notes)?;
+    let (first, second) = TYPED.split_at(5);
+    video::keys(&mut desk.hmp, first)?;
+    desk.point_plus()?;
+    desk.testapp("typed-for-slow-save", &format!("{first}{notes}"), Some(""))?;
+    throttle(desk, SLOW_WRITES)?;
+    let mark = desk.mark();
+    desk.key("ret")?;
+    others_go_on(desk, "slow-save", mark, "testapp: saved")?;
+    desk.line(mark, SAVED)?;
+
+    // Its tab is closed in the middle of the next one.
+    video::keys(&mut desk.hmp, second)?;
+    desk.testapp("typed-for-cut-save", &format!("{TYPED}{notes}"), None)?;
+    let mark = desk.mark();
+    desk.key("ret")?;
+    still_waits(desk, "cut-save", mark, "testapp: saved")?;
+    let returned = desk.close_tab_nearby(1)?;
+    still_waits(desk, "cut-save", mark, "testapp: saved")?;
+    same_memory("cut-save", returned, alone)?;
+    throttle(desk, FAST)?;
+    desk.drivers("after-cut-save")?;
+    open(desk, "read-after-cut-save", &format!("{TYPED}{notes}"))?;
+    Ok(alone)
+}
+
+/// TESTAPP, in the second tab, waits for a server that accepts and says
+/// nothing, and then for one that does not even accept. It is ended both times.
+/// `listen` starts the first. TESTAPP is open again at the end, with `notes`.
+pub(super) fn silent_servers(
+    desk: &mut Desk<'_>,
+    alone: Returned,
+    notes: &str,
+    listen: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    listen()?;
+    desk.point_plus()?;
+    let mark = desk.mark();
+    desk.key("end")?;
+    desk.line(mark, "testapp: tls start")?;
+    others_go_on(desk, "silent-server", mark, "testapp: tls errno")?;
+    let returned = desk.close_tab_nearby(1)?;
+    still_waits(desk, "silent-server", mark, "testapp: tls errno")?;
+    same_memory("silent-server", returned, alone)?;
+
+    desk.open_menu("menu-after-silent-server")?;
+    desk.open_row(TESTAPP)?;
+    desk.point_plus()?;
+    let link = |desk: &mut Desk<'_>, state: &str| {
+        let command = format!("set_link net0 {state}");
+        desk.hmp
+            .command(&command)
+            .map(drop)
+            .map_err(|e| format!("{command}: {e}"))
+    };
+    link(desk, "off")?;
+    let mark = desk.mark();
+    desk.key("right")?;
+    let returned = desk.close_tab_nearby(1)?;
+    still_waits(desk, "no-server", mark, "testapp: tcp")?;
+    same_memory("no-server", returned, alone)?;
+    link(desk, "on")?;
+
+    desk.open_menu("menu-after-no-server")?;
+    desk.open_row(TESTAPP)?;
+    desk.testapp("testapp-after-no-server", notes, Some(""))
+}

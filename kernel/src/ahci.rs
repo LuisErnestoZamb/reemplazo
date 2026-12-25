@@ -31,13 +31,9 @@
 //! ## Bounded, fail-closed
 //!
 //! Every wait — engine stop/start (CR/FR), COMRESET (DET), command
-//! completion (PxCI) — is bounded, and the port-level waits are bounded
-//! *twice*: the PIT wall clock first ([`LINK_WAIT_TICKS`] for the link
-//! after COMRESET, [`ENGINE_WAIT_TICKS`] for CR/FR) so their cost is the
-//! same on TCG and on silicon, with [`POLL_LIMIT`] spins as the
-//! independent fallback when the clock is not advancing at all; the
-//! completion poll is bounded by [`POLL_LIMIT`] alone. Either expiry
-//! fails closed: a missing or wedged device becomes `None`/`false`,
+//! completion (PxCI) — is bounded in real time ([`Wait`]), also with
+//! interrupts off: [`LINK_US`] for the link after COMRESET, [`ENGINE_US`]
+//! for CR/FR, [`DISK_US`] for a command. Expiry fails closed: a missing or wedged device becomes `None`/`false`,
 //! never a hung boot. No `unwrap`/`expect` touches device data; capacity
 //! is checked against the IDENTIFY-reported sector count before any
 //! command is programmed.
@@ -64,6 +60,7 @@
 
 use crate::memory::{self, Frame};
 use crate::pci::{Scan, read32, write32};
+use crate::wait::Wait;
 use ahci_wire::cmd;
 use ahci_wire::fis::H2dFis;
 use ahci_wire::geometry::{self, DATA_FRAMES};
@@ -84,45 +81,23 @@ const DMA_FRAMES: usize = 3 + DATA_FRAMES;
 /// error, not a comment.
 const _: () = assert!(memory::FRAME_SIZE as usize == ahci_wire::FRAME_BYTES);
 
-/// Spin ceiling for the port-level waits (their *secondary* bound) and
-/// the primary bound for the PxCI completion poll, mirroring `e1000`'s
-/// `TX_POLLS`.
+/// Budget for the *link* wait ([`wait_device_present`]).
 ///
-/// The port-level waits are wall-clock bounded first
-/// ([`LINK_WAIT_TICKS`]/[`ENGINE_WAIT_TICKS`]); this ceiling is the
-/// independent fallback for a clock that is not advancing (IRQ0 masked,
-/// interrupts off): the loop then exits after this many spins exactly as
-/// it did before the wall-clock bound existed, so a wedged controller
-/// still becomes `false` instead of a hung boot. Either expiry fails
-/// closed. The completion poll keeps this as its only bound: PxCI
-/// completion is device-speed, and QEMU answers in microseconds while
-/// real silicon takes milliseconds.
-const POLL_LIMIT: u32 = 20_000_000;
-
-/// Wall-clock budget for the *link* wait ([`wait_device_present`]):
-/// 500 PIT ticks = 5 s at [`crate::pit::HZ`].
-///
-/// Deliberately separate from [`ENGINE_WAIT_TICKS`]: after COMRESET the
+/// Deliberately separate from [`ENGINE_US`]: after COMRESET the
 /// device has to re-establish the PHY link, which is not the same event
-/// as the HBA's own CR/FR transitions (§10.6.1). The 1 ms figure in
-/// [`bring_up`] is the minimum COMRESET *assertion* time (§10.5.1), not
-/// a link-up bound — a slow device (the MacBook's 5400 rpm disk waking
-/// from PARK) may take far longer than QEMU's instant model, and real
-/// ICH7 silicon is still unvalidated (`docs/hardware.md` §4), so the
-/// budget errs long rather than mistaking a slow disk for an empty port.
-/// On the QEMU lanes this costs time only on ports with nothing
-/// attached (`list` checks `DET` in one read instead; `probe` returns on
-/// the first marked disk), and a dead PIT still fails closed through
-/// [`POLL_LIMIT`].
-const LINK_WAIT_TICKS: u64 = 500;
+/// as the HBA's own CR/FR transitions (§10.6.1). A slow device (the
+/// MacBook's 5400 rpm disk waking from PARK) may take far longer than
+/// QEMU's instant model, and real ICH7 silicon is still unvalidated
+/// (`docs/hardware.md` §4), so the budget errs long rather than mistaking
+/// a slow disk for an empty port.
+const LINK_US: u64 = 5_000_000;
 
-/// Wall-clock budget for the engine CR/FR transitions ([`wait_cmd_bits`]):
-/// 100 PIT ticks = 1 s at [`crate::pit::HZ`] — far above the µs a
-/// compliant HBA needs to set or clear CR/FR (AHCI 1.3.1 §10.6.1), a
-/// bound on the controller's own logic rather than on any device. Kept
-/// separate from [`LINK_WAIT_TICKS`] so the two waits can be sized
-/// independently; a dead PIT still fails closed through [`POLL_LIMIT`].
-const ENGINE_WAIT_TICKS: u64 = 100;
+/// Budget for the engine CR/FR transitions ([`wait_cmd_bits`]): far above
+/// the µs a compliant HBA needs to set or clear CR/FR (AHCI 1.3.1 §10.6.1).
+const ENGINE_US: u64 = 1_000_000;
+
+/// How long COMRESET stays asserted: 1 ms at least (§10.5.1).
+const COMRESET_US: u64 = 10_000;
 
 /// `IDENTIFY DEVICE` transfers one 512-byte parameter block.
 const IDENTIFY_BYTES: usize = 512;
@@ -492,7 +467,8 @@ impl AhciDisk {
             return false;
         }
 
-        for _ in 0..POLL_LIMIT {
+        let mut wait = Wait::for_disk();
+        while wait.again() {
             let Some(is) = port_read(self.mmio, self.port, reg::PORT_IS) else {
                 return false;
             };
@@ -520,7 +496,6 @@ impl AhciDisk {
                 let _ = port_write(self.mmio, self.port, reg::PORT_IS, 0xFFFF_FFFF);
                 return ok;
             }
-            core::hint::spin_loop();
         }
         let _ = port_write(self.mmio, self.port, reg::PORT_IS, 0xFFFF_FFFF);
         self.abandon();
@@ -610,13 +585,9 @@ impl Chunk<'_> {
 }
 
 /// Poll PxCMD until `bit` has `want` value; `false` on timeout or a
-/// vanished port. Dual-bounded: the wall clock ([`ENGINE_WAIT_TICKS`])
-/// is the primary bound, [`POLL_LIMIT`] spins the independent fallback
-/// when the PIT is not advancing — either expiry returns `false`, so a
-/// wedged controller can never hang the boot.
+/// vanished port, so a wedged controller can never hang the boot.
 fn wait_cmd_bits(mmio: u64, port: u8, bit: u32, want: bool) -> bool {
-    let start = crate::pit::ticks();
-    let mut spins: u32 = 0;
+    let mut wait = Wait::up_to(ENGINE_US);
     loop {
         let Some(cmd) = port_read(mmio, port, reg::PORT_CMD) else {
             return false;
@@ -624,33 +595,25 @@ fn wait_cmd_bits(mmio: u64, port: u8, bit: u32, want: bool) -> bool {
         if (cmd & bit != 0) == want {
             return true;
         }
-        if crate::pit::ticks().wrapping_sub(start) >= ENGINE_WAIT_TICKS || spins >= POLL_LIMIT {
+        if !wait.again() {
             return false;
         }
-        spins += 1;
-        core::hint::spin_loop();
     }
 }
 
 /// Wait for PxSSTS.DET = 3 (device present, PHY established). False on
-/// timeout — a port with nothing attached. Dual-bounded like
-/// [`wait_cmd_bits`], but against [`LINK_WAIT_TICKS`]: an empty port
-/// never answers, and the wall-clock bound keeps that cost identical on
-/// TCG and on silicon instead of CPU-speed-dependent spins.
+/// timeout — a port with nothing attached.
 fn wait_device_present(mmio: u64, port: u8) -> bool {
-    let start = crate::pit::ticks();
-    let mut spins: u32 = 0;
+    let mut wait = Wait::up_to(LINK_US);
     loop {
         match port_read(mmio, port, reg::PORT_SSTS) {
             Some(ssts) if reg::device_present(ssts) => return true,
             Some(_) => {}
             None => return false,
         }
-        if crate::pit::ticks().wrapping_sub(start) >= LINK_WAIT_TICKS || spins >= POLL_LIMIT {
+        if !wait.again() {
             return false;
         }
-        spins += 1;
-        core::hint::spin_loop();
     }
 }
 
@@ -661,24 +624,12 @@ fn wait_device_present(mmio: u64, port: u8) -> bool {
 fn bring_up(mmio: u64, port: u8, dma: &Dma) -> bool {
     if !reg::device_present(port_read(mmio, port, reg::PORT_SSTS).unwrap_or(0)) {
         // PxSCTL.DET = 1 issues COMRESET; the host keeps it asserted for
-        // at least 1 ms, clears it and waits for DET = 3. `pit::ticks` is
-        // the only calibrated clock here and interrupts are armed before
-        // the PCI scan (`main.rs`), so one tick is ≥ 10 ms > 1 ms.
+        // at least 1 ms, clears it and waits for DET = 3.
         if !port_write(mmio, port, reg::PORT_SCTL, reg::SCTL_DET_COMRESET) {
             return false;
         }
-        let start = crate::pit::ticks();
-        let mut spins: u32 = 0;
-        while crate::pit::ticks() == start {
-            // Dead-PIT fallback: by [`POLL_LIMIT`] spins the assertion has
-            // dwarfed 1 ms on any hardware, so proceed — if the clock never
-            // advanced, the `wait_device_present` below fails closed anyway.
-            if spins >= POLL_LIMIT {
-                break;
-            }
-            spins += 1;
-            core::hint::spin_loop();
-        }
+        let mut wait = Wait::up_to(COMRESET_US);
+        while wait.again() {}
         if !port_write(mmio, port, reg::PORT_SCTL, 0) || !wait_device_present(mmio, port) {
             return false;
         }
@@ -910,7 +861,7 @@ pub(crate) fn list(scan: &Scan) -> alloc::vec::Vec<AhciDisk> {
         }
         // A listing never *resets* a port: [`bring_up`] issues COMRESET
         // when `PxSSTS.DET` reports nothing linked and then waits the
-        // whole [`LINK_WAIT_TICKS`] budget for a device that is not
+        // whole [`LINK_US`] budget for a device that is not
         // coming — seconds per empty port (the budget is sized for real
         // silicon, so an attached-but-slow disk is not mistaken for an
         // empty one). The boot probe pays that only until its first

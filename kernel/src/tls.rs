@@ -27,9 +27,10 @@
 //! the smoke (the framer itself trusts the declared `Content-Length`).
 
 use crate::clock;
-use crate::netstack::{E1000Phy, OP_DEADLINE_MS, Stack, wait_for_network};
+use crate::netstack::{E1000Phy, OP_DEADLINE_MS, Stack, is_late, wait_for_network};
 use core::cmp::min;
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, Ordering};
 use embedded_io::{ErrorKind, Read, Write};
 use embedded_tls::TlsError;
 use embedded_tls::blocking::{
@@ -74,10 +75,19 @@ const BODY_HEAD_CAP: usize = 512;
 /// stuck or hostile server cannot keep us reading forever (the smoke
 /// test has a 30 s budget).
 const READ_CAP: usize = 64 * 1024;
-/// Hardware-independent poll budget for every transport wait. User
-/// syscalls enter through `int 0x80` with IF=0, so the PIT-backed wall
-/// clock cannot advance there; this bound is the stop that always works.
-const MAX_TLS_ITERS: u32 = 2_000_000;
+/// A program is sending or receiving over its open session: [`Stream`] moves
+/// what it can now and does not wait. A record cut short this way is finished
+/// by the session's next call.
+static AT_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Run `f` on a session without any wait in it.
+pub(crate) fn at_once<R>(f: impl FnOnce() -> R) -> R {
+    AT_ONCE.store(true, Ordering::Relaxed);
+    let result = f();
+    AT_ONCE.store(false, Ordering::Relaxed);
+    result
+}
+
 /// One read/parse chunk: decrypted bytes in, body staging out (the
 /// framer never expands, so this size fits both).
 const SCRATCH: usize = 1460;
@@ -134,6 +144,7 @@ pub(crate) struct Stream<'a> {
 
 impl Stream<'_> {
     fn pump(&mut self) {
+        self.dev.refill();
         self.iface.poll(clock::now(), self.dev, self.socks);
     }
 
@@ -152,11 +163,9 @@ impl Read for Stream<'_> {
             return Ok(0);
         }
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
-        let mut iters = 0u32;
         let mut idle = 0;
         loop {
             self.pump();
-            iters += 1;
             let tcp = self.tcp();
             if tcp.can_recv() {
                 return tcp
@@ -166,7 +175,7 @@ impl Read for Stream<'_> {
             if !tcp.may_recv() && tcp.recv_queue() == 0 {
                 return Ok(0); // peer FIN → transport EOF
             }
-            if iters >= MAX_TLS_ITERS || clock::now_ms() > deadline {
+            if AT_ONCE.load(Ordering::Relaxed) || is_late(deadline) {
                 return Err(TlsError::Io(ErrorKind::TimedOut));
             }
             wait_for_network(&mut idle);
@@ -178,14 +187,12 @@ impl Write for Stream<'_> {
     fn write(&mut self, data: &[u8]) -> Result<usize, TlsError> {
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         let mut sent = 0;
-        let mut iters = 0u32;
         let mut idle = 0;
         while sent < data.len() {
             self.pump();
-            iters += 1;
             // A full socket buffer comes back as a short/zero write
             // (only `InvalidState` is an error), so polling continues
-            // until the deadline or the hardware-independent poll budget.
+            // until the deadline.
             match self.tcp().send_slice(&data[sent..]) {
                 Ok(0) => {}
                 Ok(n) => {
@@ -195,7 +202,10 @@ impl Write for Stream<'_> {
                 }
                 Err(_) => return Err(TlsError::Io(ErrorKind::Other)), // not connected/finished
             }
-            if iters >= MAX_TLS_ITERS || clock::now_ms() > deadline {
+            if AT_ONCE.load(Ordering::Relaxed) && sent > 0 {
+                break;
+            }
+            if AT_ONCE.load(Ordering::Relaxed) || is_late(deadline) {
                 return Err(TlsError::Io(ErrorKind::TimedOut));
             }
             wait_for_network(&mut idle);
@@ -205,12 +215,10 @@ impl Write for Stream<'_> {
 
     fn flush(&mut self) -> Result<(), TlsError> {
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
-        let mut iters = 0u32;
         let mut idle = 0;
         while self.tcp().send_queue() > 0 {
             self.pump();
-            iters += 1;
-            if iters >= MAX_TLS_ITERS || clock::now_ms() > deadline {
+            if AT_ONCE.load(Ordering::Relaxed) || is_late(deadline) {
                 return Err(TlsError::Io(ErrorKind::TimedOut));
             }
             wait_for_network(&mut idle);
@@ -241,14 +249,12 @@ pub(crate) fn tls_open<'a>(
             crate::halt();
         }
     }
-    let mut iters = 0u32;
     loop {
         stack.poll();
-        iters += 1;
         if stack.sockets.get::<tcp::Socket>(handle).state() == tcp::State::Established {
             break;
         }
-        if iters >= MAX_TLS_ITERS || clock::now_ms() > deadline {
+        if clock::now_ms() > deadline {
             fatal("tcp connect timeout");
         }
     }
@@ -456,17 +462,15 @@ pub(crate) fn tls_open_soft<'a>(
         }
     }
     let deadline = clock::now_ms() + OP_DEADLINE_MS;
-    let mut iters = 0u32;
     let mut idle = 0;
     loop {
         stack.poll();
-        iters += 1;
         match stack.sockets.get::<tcp::Socket>(handle).state() {
             tcp::State::Established => break,
             tcp::State::Closed => return Err("connection refused or reset"),
             _ => {}
         }
-        if iters >= MAX_TLS_ITERS || clock::now_ms() > deadline {
+        if is_late(deadline) {
             stack.sockets.get_mut::<tcp::Socket>(handle).abort();
             stack.poll();
             return Err("tcp connect timeout");
@@ -851,16 +855,14 @@ fn exchange(
     }
     stream.tcp().close();
     let deadline = clock::now_ms() + OP_DEADLINE_MS;
-    let mut iters = 0u32;
     loop {
         stream.pump();
-        iters += 1;
         let state = stream.tcp().state();
         if state == tcp::State::TimeWait || state == tcp::State::Closed {
             serial_println!("{}: connection closed cleanly ({state})", policy.who);
             return (status, body_total, loc_len);
         }
-        if iters >= MAX_TLS_ITERS || clock::now_ms() > deadline {
+        if clock::now_ms() > deadline {
             fatal_as(
                 policy.who,
                 "timeout closing connection (never reached TimeWait/Closed)",

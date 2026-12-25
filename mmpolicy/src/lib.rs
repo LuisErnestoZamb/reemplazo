@@ -147,6 +147,7 @@ pub const ABI_VERSION: u32 = 1;
 
 pub mod apps;
 pub mod installer;
+pub mod latency;
 pub mod rgb;
 pub mod setup;
 pub mod teardown;

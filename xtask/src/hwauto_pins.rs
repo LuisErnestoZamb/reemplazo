@@ -518,11 +518,11 @@ mod tests {
         assert!(!ehci.contains("write"));
         assert_eq!(ehci.matches("read32(base + operational, ").count(), 2);
 
-        // A dead link must end in a reset, not in a frozen screen.
+        // A dead card must not stop the machine: it goes on without one.
         let sky2 = code("kernel/src/sky2.rs");
-        let fatal = block_after(&sky2, "fn fatal(", "sky2 fatal");
-        assert!(fatal.contains("crate::power::reboot()") && !fatal.contains("halt()"));
-        assert!(fatal.contains("if crate::power::interrupts_enabled() {"));
+        for stop in ["halt()", "reboot()", "panic!", "FATAL"] {
+            assert!(!sky2.contains(stop), "sky2.rs: {stop}");
+        }
 
         // The drivers tab: nothing without a driver may read as loaded.
         let syscall = code("kernel/src/userland/syscall.rs");
@@ -601,17 +601,22 @@ mod tests {
 
     // --- the soft-TX window -------------------------------------------------
 
-    /// The soft-TX mode belongs to the tab shell: `TxToken::consume` still
-    /// halts everywhere else, and only `services::arm` turns the mode on.
+    /// A broken network card halts a boot proof. Only the two modes with
+    /// somebody at the machine, the desktop and the tab shell, switch the card
+    /// off instead and go on (issue #65).
     #[test]
-    fn soft_tx_mode_is_the_tab_shells_only() {
+    fn a_broken_card_halts_every_boot_but_the_two_with_a_person() {
         let netstack = code("kernel/src/netstack.rs");
         let tx = block_after(&netstack, "impl TxToken for Tx<'_> {", "TxToken");
-        assert!(tx.contains("SOFT_TX.load"));
+        assert!(tx.contains("self.nic.broken("));
+        let broken = block_after(&netstack, "fn broken(", "Nic::broken");
+        let proof = block_after(broken, "if !SOFT_TX.load(Ordering::Relaxed) {", "broken");
         assert!(
-            tx.contains("crate::halt()"),
+            proof.contains("crate::halt()"),
             "the fail-closed halt must remain the default path"
         );
+        assert!(broken.matches("dev.stop()").count() == 2);
+        assert!(broken.contains("drivers::nic_is_off()"));
         let services = code("kernel/src/services.rs");
         let arm = block_after(&services, "pub(crate) fn arm(", "services::arm");
         assert!(arm.contains("crate::netstack::set_soft_tx()"));
@@ -619,7 +624,10 @@ mod tests {
             .iter()
             .map(|(_, source)| source.matches("netstack::set_soft_tx(").count())
             .sum();
-        assert_eq!(sites, 1);
+        assert_eq!(sites, 2);
+        let main = code("kernel/src/main.rs");
+        let desktop = block_after(&main, "\n    if desktop {", "desktop mode");
+        assert!(desktop.contains("netstack::set_soft_tx()"));
     }
 
     // --- IRQ-context rule ---------------------------------------------------

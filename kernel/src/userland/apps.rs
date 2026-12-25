@@ -13,15 +13,14 @@
 
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use mmpolicy::apps::{self, APP_FILE_CAP, ARCHIVE_CAP, Catalog, CatalogError, LIST_CAP, Name};
 
 use super::syscall::{E2BIG, EINVAL, EIO, ENOENT, ENOMEM};
 use super::userptr;
 use crate::bootinfo::{BootInfo, ModuleKind};
+use crate::clock;
 use crate::install::Part;
-use crate::pit;
 
 /// `app_list(out: *mut u8, len: u64) -> bytes written` (81).
 pub const NR_APP_LIST: u64 = 81;
@@ -122,8 +121,6 @@ pub(crate) fn capture(info: &BootInfo) {
 /// List the programs on the system partition, unless the boot module gave
 /// them. After `storage::mount`, before the first program.
 pub(crate) fn mount() {
-    COUNTER_AT_MOUNT.store(counter(), Ordering::Relaxed);
-    TICKS_AT_MOUNT.store(pit::ticks(), Ordering::Relaxed);
     // SAFETY: the boot path, before the first program; see `StoreCell`. The
     // borrow ends with this function.
     let store = unsafe { &mut *STORE.0.get() };
@@ -188,16 +185,14 @@ impl Program {
     }
 }
 
-/// Read the program `path` names: `ENOENT`, `E2BIG`, `ENOMEM` or `EIO` when it
-/// cannot be.
-///
-/// `#[inline(never)]`: `xtask/src/stack_budget.rs` measures the chain through
-/// this function and needs its symbol.
-#[inline(never)]
-pub(super) fn open(path: &[u8]) -> Result<Program, i64> {
-    let store = store();
+/// Is there a program at `path`, and may it be loaded? `ENOENT` or `E2BIG`.
+pub(super) fn find(path: &[u8]) -> Result<Name, i64> {
     let name = Name::from_path(path).ok_or(ENOENT)?;
-    let place = store.catalog.find(name).ok_or(ENOENT)?;
+    place(&name).map(|_| name)
+}
+
+fn place(name: &Name) -> Result<(Place, usize), i64> {
+    let place = store().catalog.find(*name).ok_or(ENOENT)?;
     let size = match place {
         Place::Archive(data) => data.len(),
         Place::Disk(size) => size as usize,
@@ -205,6 +200,18 @@ pub(super) fn open(path: &[u8]) -> Result<Program, i64> {
     if size > APP_FILE_CAP {
         return Err(E2BIG);
     }
+    Ok((place, size))
+}
+
+/// Read the program `name`: `ENOMEM`, `EIO`, or what [`find`] answers, when it
+/// cannot be.
+///
+/// `#[inline(never)]`: `xtask/src/stack_budget.rs` measures the chain through
+/// this function and needs its symbol.
+#[inline(never)]
+pub(super) fn open(name: &Name) -> Result<Program, i64> {
+    let store = store();
+    let (place, size) = place(name)?;
     if let Place::Archive(data) = place {
         return Ok(Program::Archive(data));
     }
@@ -221,51 +228,30 @@ pub(super) fn open(path: &[u8]) -> Result<Program, i64> {
     Ok(Program::Disk(data))
 }
 
-/// The processor's counter against the timer's ticks, both since [`mount`].
-/// Loading a program runs with interrupts off, where the ticks stand still.
-static COUNTER_AT_MOUNT: AtomicU64 = AtomicU64::new(0);
-static TICKS_AT_MOUNT: AtomicU64 = AtomicU64::new(0);
-/// Counts in a millisecond, measured once: before the first program is opened,
-/// so that no earlier load has lost ticks. 0 until then.
-static COUNTS_PER_MS: AtomicU64 = AtomicU64::new(0);
-
-fn counter() -> u64 {
-    // SAFETY: `rdtsc` exists on every x86-64 and only reads a counter; CR4.TSD
-    // does not matter in ring 0.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
-/// Measures how long a program takes to load.
+/// Measures how long a program takes to load, also with interrupts off.
 #[derive(Clone, Copy)]
 pub(super) struct Stopwatch(u64);
 
 impl Stopwatch {
     pub(super) fn start() -> Self {
-        let now = counter();
-        if COUNTS_PER_MS.load(Ordering::Relaxed) == 0 {
-            let counts = now.wrapping_sub(COUNTER_AT_MOUNT.load(Ordering::Relaxed));
-            let ticks = pit::ticks().saturating_sub(TICKS_AT_MOUNT.load(Ordering::Relaxed));
-            if ticks > 0 {
-                COUNTS_PER_MS.store(counts / (ticks * 1000 / pit::HZ), Ordering::Relaxed);
-            }
-        }
-        Self(now)
+        Self(clock::counter())
     }
 
+    /// Counts of the TSC since then.
     pub(super) fn elapsed(self) -> u64 {
-        counter().wrapping_sub(self.0)
+        clock::counter().wrapping_sub(self.0)
     }
 }
 
 /// Say how long a program took to load, `read` of it for its file.
 #[inline(never)] // away from the frame that the load itself runs on
 pub(super) fn report_load(path: &[u8], bytes: usize, read: u64, clock: Stopwatch) {
-    let per_ms = COUNTS_PER_MS.load(Ordering::Relaxed).max(1);
+    let ms = |counts| clock::counts_to_us(counts) / 1000;
     serial_println!(
         "apps: loaded {} in {} ms, {} ms to read its {} KiB",
         core::str::from_utf8(path).unwrap_or("?"),
-        clock.elapsed() / per_ms,
-        read / per_ms,
+        ms(clock.elapsed()),
+        ms(read),
         bytes.div_ceil(1024)
     );
 }

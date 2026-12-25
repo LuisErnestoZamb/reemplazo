@@ -16,6 +16,8 @@
 //! log through `LogWrite`/`LogRead` (syscalls 28/29) implemented in
 //! `userland/log.rs`; the formatting application is `user/logger`.
 
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
 use crate::ata;
 
 /// Provisioned-region header, 16 bytes at [`base_lba`].
@@ -280,6 +282,9 @@ fn region_is_unpartitioned(sectors: u32, base: u32) -> bool {
 /// Push the last records out of the drive's cache. The reset at 0xCF9 cuts
 /// the power, which would lose them.
 pub fn flush() {
+    if ata::is_busy() {
+        return;
+    }
     // SAFETY: single-core; see `read_at`.
     unsafe {
         if !core::mem::take(&mut *core::ptr::addr_of_mut!(UNFLUSHED)) {
@@ -316,7 +321,50 @@ fn log_base() -> Option<u32> {
     }
 }
 
+/// Records of the timer tick, which must not use the disk: a system call may be
+/// in the middle of a command. [`write_deferred`] writes them. When there are
+/// more, the newest are dropped.
+const DEFERRED_CAP: usize = 8;
+static mut DEFERRED: [EarlyRecord; DEFERRED_CAP] = [EarlyRecord {
+    code: 0,
+    len: 0,
+    label: [0; LABEL_LEN],
+}; DEFERRED_CAP];
+static DEFERRED_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn defer(code: u8, label: &[u8]) {
+    let slot = DEFERRED_LEN.load(Relaxed);
+    let len = label.len().min(LABEL_LEN);
+    // SAFETY: the timer tick, with interrupts off on the one processor.
+    // `write_deferred` copies a record out before it lets interrupts in.
+    let deferred = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED) };
+    if let Some(record) = deferred.get_mut(slot) {
+        record.code = code;
+        record.len = len as u8;
+        record.label[..len].copy_from_slice(&label[..len]);
+        DEFERRED_LEN.store(slot + 1, Relaxed);
+    }
+}
+
+/// Write what the timer tick logged. In a system call, with interrupts off.
+pub fn write_deferred() {
+    if ata::is_busy() {
+        return;
+    }
+    for slot in 0..DEFERRED_LEN.load(Relaxed) {
+        // SAFETY: slots below the length are complete, and the tick only
+        // writes at and above it.
+        let record = unsafe { (*core::ptr::addr_of!(DEFERRED))[slot] };
+        log(record.code, &record.label[..usize::from(record.len)]);
+    }
+    DEFERRED_LEN.store(0, Relaxed);
+}
+
 pub fn log(code: u8, label: &[u8]) {
+    if crate::tick_stack::active() || ata::is_busy() {
+        defer(code, label);
+        return;
+    }
     if !unsafe { ENABLED } {
         // Pre-disk record: capture it so the provision-time replay below
         // keeps the boot's record order (e.g. `fb::init` runs before any
@@ -342,7 +390,8 @@ pub fn log(code: u8, label: &[u8]) {
     buf[16..24].copy_from_slice(&now[..8]);
     let n = label.len().min(LABEL_LEN);
     buf[24..24 + n].copy_from_slice(&label[..n]);
-    if write_at(base + 1 + seq, &buf) {
+    // Nobody else runs while the disk writes it: they may log too.
+    if crate::userland::turn::alone(|| write_at(base + 1 + seq, &buf)) {
         // SAFETY: single-core boot, no other user of these statics.
         unsafe {
             SEQ += 1;

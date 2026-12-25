@@ -224,7 +224,7 @@ pub(crate) mod tests {
 
         let wait = block_after(&thermal, "fn wait_status(", "thermal.rs");
         assert!(
-            wait.contains("WAIT_SPINS") && wait.contains("spin_loop"),
+            wait.contains("Wait::up_to(WAIT_US)") && wait.contains("wait.again()"),
             "every SMC status wait is bounded (F1.5)"
         );
 

@@ -1734,7 +1734,7 @@ mod tests {
             "close flushes queued data, then puts the reset on the wire"
         );
         let send = block_after(&socket, "pub fn sys_send(", "socket.rs");
-        let queued = index_of(send, "total_sent += n", "sys_send");
+        let queued = index_of(send, "sock.send_slice(bytes)", "sys_send");
         assert!(
             send[queued..].contains("stack.poll();"),
             "the last chunk is offered to the wire before returning"

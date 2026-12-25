@@ -192,6 +192,14 @@ pub struct Process {
     pub active_tid: u32,
     /// Next monotonically increasing process-local tid; never reused.
     pub next_tid: u32,
+
+    /// Parked in a system call until this tick; 0 when it is not
+    /// (`userland/turn.rs`).
+    pub wake_tick: u64,
+    /// Operations in progress that must end before the process may.
+    pub operations: u32,
+    /// It was killed in the middle of one.
+    pub kill_pending: bool,
 }
 
 impl Process {
@@ -222,6 +230,9 @@ impl Process {
             threaded: false,
             active_tid: 0,
             next_tid: 1,
+            wake_tick: 0,
+            operations: 0,
+            kill_pending: false,
         }
     }
 
@@ -261,6 +272,9 @@ impl Process {
             threaded: false,
             active_tid: 0,
             next_tid: 1,
+            wake_tick: 0,
+            operations: 0,
+            kill_pending: false,
         }
     }
 

@@ -12,6 +12,7 @@
 //!   polled with bounded waits, exactly like `e1000`/`ata` — IRQ-driven
 //!   USB (resolving the PIRQ line) is future work (§2.7 step 8). Every
 //!   wait has a `POLL_LIMIT` iteration cap and a `pit::ticks()` deadline.
+//!   The wait for a frame, which the timer tick may need, goes by the TSC.
 //!   With IF=1 the tick deadline requires a live IRQ0; with IF=0 the
 //!   iteration cap bounds the spin even though the PIT cannot advance.
 //! - **Boot keyboard only.** HID *report descriptors* are declared in
@@ -157,6 +158,7 @@
 use crate::mouse::{MouseButtons, MouseEvent};
 use crate::pci::{Scan, read32, write32};
 use crate::port::inw;
+use crate::wait::Wait;
 use alloc::format;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
@@ -331,6 +333,8 @@ const NAK_TICKS: u64 = 4;
 const NAK_FRAMES: u16 = 40;
 /// Frame-counter wait bound: one frame is 1 ms; 5 ticks = 50 ms.
 const FRAME_TICKS: u64 = 5;
+/// The same for a wait that may have interrupts off. A frame takes 1 ms.
+const FRAME_US: u64 = 20_000;
 
 /// Failed transfers in a row before a device is given up.
 const MAX_FAILURES: u8 = 3;
@@ -364,8 +368,9 @@ static POINTER_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 /// The live controller + keyboard. Raw pointers into DMA memory shared
 /// with the device — accessed through volatile reads/writes only, and
-/// only from the shell's poll path (no IRQ handler touches USB:
-/// `USBINTR` stays 0). `static mut` + `addr_of_mut!` mirrors
+/// by one consumer at a time: the kernel's own shell, or, while a program owns
+/// the events, its system calls and the timer tick, both with interrupts off
+/// (`gfx_event::tick`; `USBINTR` stays 0). `static mut` + `addr_of_mut!` mirrors
 /// `keyboard::DECODER`'s documented single-consumer contract.
 static mut KBD: Option<UsbKbd> = None;
 
@@ -1462,19 +1467,15 @@ impl UsbKbd {
         let start = self
             .last_unlink_frame
             .unwrap_or(reg_read(self.io, FRNUM) & 0x7FF);
-        let deadline = crate::pit::ticks().saturating_add(FRAME_TICKS);
-        let mut spins = 0u32;
+        let mut wait = Wait::up_to(FRAME_US);
         loop {
             if reg_read(self.io, FRNUM) & 0x7FF != start {
                 return Ok(());
             }
-            if spins > POLL_LIMIT || crate::pit::ticks() >= deadline {
+            if !wait.again() {
                 return Err("frame counter not advancing (controller dead?)");
             }
-            spins += 1;
-            if spin {
-                core::hint::spin_loop();
-            } else {
+            if !spin {
                 // IF=0 degrades to the old bounded spin; IF=1 sleeps only
                 // when the required boundary has not already passed.
                 crate::power::idle();
@@ -2371,8 +2372,7 @@ pub fn init(scan: &Scan) {
                         Err(why) => fatal(why),
                     }
                     // SAFETY: single-threaded boot path; `AVAILABLE` gates
-                    // every later access and no IRQ handler touches USB
-                    // (USBINTR = 0). Stored exactly once.
+                    // every later access. Stored exactly once.
                     unsafe { *core::ptr::addr_of_mut!(KBD) = Some(kbd) };
                     AVAILABLE.store(true, Ordering::Relaxed);
                     serial_println!("USB_KBD_OK"); // machine-checked by `cargo xtask smoke`
@@ -2438,8 +2438,7 @@ pub fn poll_pointer() {
     if !POINTER_AVAILABLE.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: single consumer (the ring-3 event pump, never an IRQ handler
-    // — USBINTR stays 0), stored once by `init` before `POINTER_AVAILABLE`
+    // SAFETY: one consumer at a time (see `KBD`), stored once by `init` before `POINTER_AVAILABLE`
     // was set; `addr_of_mut!` avoids a direct reference to the `static mut`.
     let pointer = unsafe { (*core::ptr::addr_of_mut!(POINTER)).as_mut() };
     let Some(pointer) = pointer else {
@@ -2463,6 +2462,14 @@ pub fn pointer_available() -> bool {
     POINTER_AVAILABLE.load(Ordering::Relaxed)
 }
 
+/// Are there translated bytes that [`next_scancode`] has not given yet?
+pub fn bytes_waiting() -> bool {
+    // SAFETY: as `poll`; read-only.
+    AVAILABLE.load(Ordering::Relaxed)
+        && unsafe { (*core::ptr::addr_of!(KBD)).as_ref() }
+            .is_some_and(|kbd| !kbd.dead && kbd.pending_pos < kbd.pending_len)
+}
+
 /// Pump one step of the USB keyboard (poll one interrupt-IN transfer
 /// when the queue is empty). Called from `keyboard::poll_decoded`
 /// *alongside* the i8042 path (module header: QEMU's dispatch is
@@ -2474,8 +2481,7 @@ pub fn poll() {
     if !AVAILABLE.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: single consumer (the shell's keyboard poll, never an IRQ
-    // handler — USBINTR stays 0), stored once by `init` before
+    // SAFETY: one consumer at a time (see `KBD`), stored once by `init` before
     // `AVAILABLE` was set; `addr_of_mut!` avoids a direct reference to
     // the `static mut`.
     let kbd = unsafe { (*core::ptr::addr_of_mut!(KBD)).as_mut() };
@@ -2504,7 +2510,7 @@ pub fn poll_debug(iters: u32) -> (bool, bool, u32, u32, Option<&'static str>, Op
     if !AVAILABLE.load(Ordering::Relaxed) {
         return (false, true, 0, 0, None, None, 0);
     }
-    // SAFETY: as `poll` — single consumer, polled, no IRQ handler.
+    // SAFETY: as `poll` — one consumer at a time (see `KBD`).
     let kbd = unsafe { (*core::ptr::addr_of_mut!(KBD)).as_mut() };
     let Some(kbd) = kbd else {
         return (true, true, 0, 0, None, None, 0);
@@ -2587,7 +2593,7 @@ pub fn next_scancode() -> Option<u8> {
     if !AVAILABLE.load(Ordering::Relaxed) {
         return None;
     }
-    // SAFETY: as `poll` — single consumer, polled, no IRQ handler.
+    // SAFETY: as `poll` — one consumer at a time (see `KBD`).
     let kbd = unsafe { (*core::ptr::addr_of_mut!(KBD)).as_mut() }?;
     if kbd.dead || kbd.pending_pos >= kbd.pending_len {
         return None;

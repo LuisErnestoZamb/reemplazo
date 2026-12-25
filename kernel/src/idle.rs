@@ -106,7 +106,9 @@ pub(crate) fn report_due_now() {
     }
     let now = crate::clock::now_ms();
     let last = LAST_REPORT_MS.load(Ordering::Relaxed);
-    if !mmpolicy::report_due(last, now, mmpolicy::IDLE_REPORT_PERIOD_MS) {
+    let due = mmpolicy::report_due(last, now, mmpolicy::IDLE_REPORT_PERIOD_MS);
+    crate::latency::report(due);
+    if !due {
         return;
     }
     if REPORTING.swap(true, Ordering::Relaxed) {

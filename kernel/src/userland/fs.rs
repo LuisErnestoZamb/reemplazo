@@ -134,8 +134,8 @@ pub(super) fn is_being_written(slot: usize) -> bool {
 }
 
 /// `EIO` when the change to `slot` did not reach the disk.
-fn stored(slot: usize) -> i64 {
-    if storage::has_failed(slot) { EIO } else { 0 }
+fn stored(saved: bool) -> i64 {
+    if saved { 0 } else { EIO }
 }
 
 fn readable(flags: u16) -> bool {
@@ -148,6 +148,7 @@ fn writable(flags: u16) -> bool {
     access == O_WRONLY || access == O_RDWR
 }
 
+#[inline(never)]
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     if flags & !FLAG_MASK != 0 || flags & 3 == 3 {
         return EINVAL;
@@ -165,7 +166,10 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     let slot = match vfs::lookup(bytes) {
         Ok(s) => s,
         Err(EINVAL) if flags & O_CREAT != 0 => match vfs::create(bytes) {
-            Ok(s) => s,
+            Ok(s) => {
+                storage::forget_name(s);
+                s
+            }
             Err(e) => return e,
         },
         Err(e) => return e,
@@ -213,6 +217,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     EPERM // per-process fd table full
 }
 
+#[inline(never)]
 fn sys_close(fd: u64) -> i64 {
     let Some(index) = find_fd(fd, current_pid()) else {
         return EINVAL;
@@ -220,14 +225,15 @@ fn sys_close(fd: u64) -> i64 {
     let entry = &FILES[index];
     entry.used.store(0, Ordering::Relaxed);
     let slot = entry.vslot.load(Ordering::Relaxed) as usize;
-    if is_being_written(slot) || !vfs::is_dirty(slot) {
+    if is_being_written(slot) || storage::is_saved(slot) {
         return 0;
     }
-    storage::commit(Some(slot));
+    // Read before the wait: a process that opens a file may take the entry.
     let flags = entry.flags.load(Ordering::Relaxed);
+    let saved = storage::commit(Some(slot));
     // A reader is not to blame for what somebody else could not save.
     if writable(flags) || u64::from(flags) & O_CREAT != 0 {
-        stored(slot)
+        stored(saved)
     } else {
         0
     }
@@ -365,6 +371,7 @@ fn sys_truncate(fd: u64, len: u64) -> i64 {
     }
 }
 
+#[inline(never)]
 fn sys_unlink(path_ptr: u64, path_len: u64) -> i64 {
     if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
         return EINVAL;
@@ -384,14 +391,12 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> i64 {
         return EPERM;
     }
     match vfs::unlink(path) {
-        Ok(()) => {
-            storage::commit(Some(slot));
-            stored(slot)
-        }
+        Ok(()) => stored(storage::commit(Some(slot))),
         Err(errno) => errno,
     }
 }
 
+#[inline(never)]
 fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> i64 {
     if old_len == 0
         || old_len > vfs::MAX_PATH as u64
@@ -433,14 +438,12 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> i64 {
         return EPERM;
     }
     match vfs::rename(old, new) {
-        Ok(()) => {
-            storage::commit_renamed(source);
-            stored(source)
-        }
+        Ok(()) => stored(storage::commit_renamed(source)),
         Err(errno) => errno,
     }
 }
 
+#[inline(never)]
 fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
     let Some(index) = find_fd(fd, current_pid()) else {
         return EINVAL;
@@ -506,7 +509,7 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
 /// simply keeps a tombstoned PID's entries, which no other PID can use.
 /// Uses slot-based indexing (decoded from PID) to match entries created
 /// during sys_open.
-pub fn release_pid(pid: u32) {
+pub fn release_pid(pid: u32) -> bool {
     let (slot_decoded, _generation) = decode_pid(pid);
     let mut wrote = false;
     for entry in &FILES {
@@ -517,7 +520,5 @@ pub fn release_pid(pid: u32) {
             wrote |= vfs::is_dirty(entry.vslot.load(Ordering::Relaxed) as usize);
         }
     }
-    if wrote {
-        storage::commit(None);
-    }
+    wrote
 }

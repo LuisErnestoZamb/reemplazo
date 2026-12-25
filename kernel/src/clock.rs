@@ -9,7 +9,10 @@
 //! armed, i.e. [`crate::main`]'s `arm_interrupts` must run before the
 //! network chain (it does; `INT_OK` proof stays late).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::pit;
+use crate::port::{inb, outb};
 use smoltcp::time::Instant;
 
 /// The stack's idea of "now". `Instant` is an i64 of microseconds;
@@ -32,4 +35,63 @@ pub fn now_ms() -> u64 {
 /// it from wrapping into the past at either integer boundary.
 pub fn now_ns() -> i64 {
     (pit::ticks().saturating_mul(10_000_000)).min(i64::MAX as u64) as i64
+}
+
+/// Counts of the TSC in a microsecond. Until [`calibrate`], and if it cannot
+/// measure, more than any processor has: a deadline is then late, never early.
+static COUNTS_PER_US: AtomicU64 = AtomicU64::new(FASTEST);
+const FASTEST: u64 = 6_000;
+
+/// The processor's time-stamp counter. It goes on with interrupts off. It may
+/// stand still in a deep sleep, so it measures work and polling, not naps.
+pub fn counter() -> u64 {
+    // SAFETY: `rdtsc` exists on every x86-64 and only reads a counter; CR4.TSD
+    // does not matter in ring 0.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+pub fn counts_to_us(counts: u64) -> u64 {
+    counts / COUNTS_PER_US.load(Ordering::Relaxed)
+}
+
+pub fn us_to_counts(us: u64) -> u64 {
+    us.saturating_mul(COUNTS_PER_US.load(Ordering::Relaxed))
+}
+
+/// Measure the counter against the PIT's channel 2, which needs no interrupt.
+/// The best of three: whatever disturbs a measurement makes it longer.
+pub fn calibrate() {
+    const PERIOD: u16 = 11_932; // 10 ms at 1.193182 MHz
+    const PERIOD_US: u64 = 10_000;
+    /// A read of the port takes about 1 us, so this is ten periods.
+    const POLLS: u32 = 100_000;
+    let mut best = u64::MAX;
+    for _ in 0..3 {
+        // SAFETY: the PC's fixed ports of the timer (0x42, 0x43) and of its
+        // gate (0x61). Channel 2 only drives the speaker, which bit 1 keeps
+        // off; the tick is channel 0 and is not touched.
+        let done = unsafe {
+            let gate = inb(0x61) & !0x03;
+            outb(0x61, gate);
+            outb(0x43, 0xB0); // channel 2, both bytes, mode 0: one shot
+            outb(0x42, PERIOD as u8);
+            outb(0x42, (PERIOD >> 8) as u8);
+            outb(0x61, gate | 0x01);
+            let start = counter();
+            let done = (0..POLLS).any(|_| inb(0x61) & 0x20 != 0);
+            let counts = counter().wrapping_sub(start);
+            outb(0x61, gate);
+            done.then_some(counts)
+        };
+        if let Some(counts) = done {
+            best = best.min(counts);
+        }
+    }
+    let rate = best / PERIOD_US;
+    if best != u64::MAX && (100..=FASTEST).contains(&rate) {
+        COUNTS_PER_US.store(rate, Ordering::Relaxed);
+        serial_println!("clock: the TSC counts {rate} MHz");
+    } else {
+        serial_println!("clock: the TSC could not be measured, deadlines will be late");
+    }
 }

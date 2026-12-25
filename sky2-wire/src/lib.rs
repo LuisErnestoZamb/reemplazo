@@ -633,7 +633,7 @@ pub const fn tx_class_index(frame_len: usize) -> usize {
 
 /// One snapshot of the driver's TX size-class counters: attempts and
 /// successes per class plus the total TX error count (a frame the driver
-/// refused, or whose descriptor never reported done within [`TX_POLLS`] —
+/// refused, or whose descriptor never reported done within the caller's limit —
 /// the kernel-side bound).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TxClassStats {

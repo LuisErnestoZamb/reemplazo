@@ -56,6 +56,7 @@ use crate::netstack::Stack;
 use super::process::{MAX_PROCS, decode_pid};
 use super::sched::current_pid;
 use super::syscall::{EINVAL, EPERM};
+use super::turn::Operation;
 use super::userptr;
 
 // --- Static parameter slots for bigstack TLS handshake ------------------
@@ -189,9 +190,6 @@ const IP_CAP: usize = 4;
 const RECV_STAGE: usize = 2048;
 /// Per-operation deadline (wall clock ms), bounded even if the mock dies.
 const OP_MS: u64 = 5_000;
-/// Hardware-independent iteration budget for the network loops: with
-/// IF masked the PIT deadline never expires, so this is the real stop.
-const MAX_NET_ITERS: u32 = 2_000_000;
 /// Local ports for the user sockets begin above every boot-chain port
 /// (49152..=49167), so a lingering TIME-WAIT never collides.
 const LOCAL_PORT_BASE: u16 = 49_200;
@@ -275,6 +273,54 @@ fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
     // by `tls_busy()` before any plain-socket call creates a second borrow.
     let stack = unsafe { &mut *(ptr as *mut Stack) };
     Some(f(stack))
+}
+
+/// Sockets closed while another program was waiting in the middle of using the
+/// stack: one bit per entry of the pool, and [`LISTENER`].
+static LEFTOVERS: AtomicU8 = AtomicU8::new(0);
+pub(super) const LISTENER: u8 = 1 << POOL_LEN;
+
+/// End the connection of `handle`, whose bit is `bit`. It never waits, so that
+/// closing a program does not either.
+pub(super) fn abort(handle: SocketHandle, bit: u8) {
+    if crate::netstack::in_use() {
+        LEFTOVERS.fetch_or(bit, Ordering::Relaxed);
+        return;
+    }
+    let _ = with_stack(|stack| stack.sockets.get_mut::<tcp::Socket>(handle).abort());
+}
+
+/// What [`abort`] could not do. Before anybody uses those sockets again.
+pub(crate) fn abort_leftovers(stack: &mut Stack) {
+    let bits = LEFTOVERS.swap(0, Ordering::Relaxed);
+    if bits == 0 {
+        return;
+    }
+    for index in 0..POOL_LEN {
+        if bits & 1 << index != 0
+            && let Some(handle) = pool_handle(index)
+        {
+            stack.sockets.get_mut::<tcp::Socket>(handle).abort();
+        }
+    }
+    if bits & LISTENER != 0 {
+        let handle = stack.listen_handle;
+        stack.sockets.get_mut::<tcp::Socket>(handle).abort();
+    }
+}
+
+/// Before a call that uses the stack. One that `waits` anyway waits here too
+/// until nobody else is in the middle of using it, and keeps it until the
+/// operation it gets is over. `None`: not now.
+pub(super) fn enter(waits: bool) -> Option<Option<Operation>> {
+    let operation = waits.then(Operation::begin);
+    if waits && !crate::netstack::wait_until_free() || crate::netstack::in_use() {
+        return None;
+    }
+    if !tls_busy() {
+        let _ = with_stack(abort_leftovers);
+    }
+    Some(operation)
 }
 
 // --- Handle table ---------------------------------------------------------
@@ -410,7 +456,7 @@ unsafe impl Sync for SessionSlot {}
 
 static SESSION: SessionSlot = SessionSlot(UnsafeCell::new(None));
 
-fn tls_busy() -> bool {
+pub(crate) fn tls_busy() -> bool {
     // SAFETY: see `SessionSlot`. The Option tag is read atomically-ish on
     // one core with interrupts masked by the gate; no writer races it.
     unsafe { (*SESSION.0.get()).is_some() }
@@ -538,17 +584,13 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
             return false;
         }
         let deadline = clock::now_ms() + OP_MS;
-        // `wait_for_network` keeps the clock running; the iteration budget
-        // still bounds the wait if the timer ever stops.
-        let mut iters = 0u32;
         let mut idle = 0;
         loop {
             stack.poll();
             if stack.sockets.get::<tcp::Socket>(handle).state() == tcp::State::Established {
                 return true;
             }
-            iters += 1;
-            if iters > MAX_NET_ITERS || clock::now_ms() > deadline {
+            if crate::netstack::is_late(deadline) {
                 return false;
             }
             crate::netstack::wait_for_network(&mut idle);
@@ -593,10 +635,14 @@ fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
         let Some(conn) = session.as_mut() else {
             return EINVAL;
         };
-        return match conn.write(bytes) {
-            Ok(n) => n as i64,
-            Err(_) => EAGAIN,
-        };
+        return crate::tls::at_once(|| {
+            let Ok(n) = conn.write(bytes) else {
+                return EAGAIN;
+            };
+            // What does not leave now goes with the next call.
+            let _ = conn.flush();
+            n as i64
+        });
     }
     if tls_busy() {
         return EPERM;
@@ -609,34 +655,13 @@ fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
         return EINVAL;
     };
     with_stack(|stack| {
-        let deadline = clock::now_ms() + OP_MS;
-        let mut sent = 0usize;
-        let mut iters = 0u32;
-        let mut idle = 0;
-        while sent < bytes.len() {
-            stack.poll();
-            match stack
-                .sockets
-                .get_mut::<tcp::Socket>(socket_handle)
-                .send_slice(&bytes[sent..])
-            {
-                Ok(n) if n > 0 => {
-                    sent += n;
-                    idle = 0;
-                }
-                _ => {
-                    if stack.sockets.get::<tcp::Socket>(socket_handle).state() == tcp::State::Closed
-                    {
-                        return sent as i64;
-                    }
-                    iters += 1;
-                    if iters > MAX_NET_ITERS || clock::now_ms() > deadline {
-                        return if sent == 0 { EAGAIN } else { sent as i64 };
-                    }
-                    crate::netstack::wait_for_network(&mut idle);
-                }
-            }
+        stack.poll();
+        let sock = stack.sockets.get_mut::<tcp::Socket>(socket_handle);
+        let sent = sock.send_slice(bytes).unwrap_or(0);
+        if sent == 0 && !bytes.is_empty() && sock.state() != tcp::State::Closed {
+            return EAGAIN;
         }
+        stack.poll();
         sent as i64
     })
     .unwrap_or(EINVAL)
@@ -665,8 +690,13 @@ fn sys_recv(handle: i64, buf: u64, len: u64) -> i64 {
         };
         let mut staged = [0u8; RECV_STAGE];
         let take = staged.len().min(len as usize);
-        return match conn.read(&mut staged[..take]) {
-            Ok(0) => 0, // orderly TLS close
+        let read = crate::tls::at_once(|| {
+            let _ = conn.flush(); // the rest of a record that did not fit
+            conn.read(&mut staged[..take])
+        });
+        return match read {
+            // orderly TLS close
+            Ok(0) | Err(embedded_tls::TlsError::ConnectionClosed) => 0,
             Ok(n) => {
                 let w = copy_out(buf, &staged[..n]);
                 if w < 0 { w } else { n as i64 }
@@ -725,9 +755,7 @@ fn sys_close(handle: i64) -> i64 {
         && pool_owned_by(pool, index)
         && let Some(socket_handle) = pool_handle(pool)
     {
-        let _ = with_stack(|stack| {
-            stack.sockets.get_mut::<tcp::Socket>(socket_handle).abort();
-        });
+        abort(socket_handle, 1 << pool);
     }
     retire_handle(pool, index);
     0
@@ -816,7 +844,8 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
     };
 
     // SAFETY: The int 0x80 syscall uses a DPL3 interrupt gate (idt.rs line 24-27),
-    // so IF=0 on entry and the stack switch is not preemptible.
+    // so IF=0 on entry. The worker lets other processes run while it waits for
+    // the network; BUSY, taken above, keeps them off this stack until it ends.
     // The worker reads parameters from TLS_*_SLOT statics, calls tls_open_soft,
     // and writes result via bigstack::set_success/failure.
     unsafe { bigstack::set_worker(tls_worker) };
@@ -854,6 +883,15 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
 /// instead of summing every inlined arm into one bloated function.
 #[inline(never)]
 pub fn dispatch_net(nr: u64, args: [u64; 6]) -> Option<i64> {
+    let _operation = match nr {
+        NR_DNS_RESOLVE | NR_SOCK_CONNECT | NR_TLS_UPGRADE | NR_SOCK_SEND | NR_SOCK_RECV => {
+            match enter(!matches!(nr, NR_SOCK_SEND | NR_SOCK_RECV)) {
+                Some(operation) => operation,
+                None => return Some(EAGAIN),
+            }
+        }
+        _ => None,
+    };
     let ret = match nr {
         NR_DNS_RESOLVE => sys_dns(args[0], args[1], args[2], args[3]),
         NR_SOCK_CONNECT => sys_connect(args[0], args[1], args[2]),
@@ -931,9 +969,7 @@ pub fn release_pid(pid: u32) {
         {
             // Never reset a merely-open socket: both the per-PID entry and
             // the exclusive owner token must name this exact handle slot.
-            let _ = with_stack(|stack| {
-                stack.sockets.get_mut::<tcp::Socket>(socket_handle).abort();
-            });
+            abort(socket_handle, 1 << pool);
         }
         retire_handle(pool, index);
     }

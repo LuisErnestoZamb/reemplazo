@@ -35,15 +35,22 @@ pub(crate) mod tests {
     #[test]
     fn a_pointer_report_presents_only_the_pointer() {
         let compositor = code("kernel/src/gfx/compositor.rs");
-        let body = block_after(&compositor, "pub fn present_cursor(", "compositor.rs");
-        for gate in ["self.dirty", "self.full_damage", "erase_matches_draw()"] {
+        let gate = block_after(&compositor, "fn only_the_cursor_moved(", "compositor.rs");
+        for pending in ["!self.dirty", "!self.full_damage", "erase_matches_draw()"] {
             assert!(
-                body.contains(gate),
-                "present_cursor must degrade to a full present when {gate} is pending"
+                gate.contains(pending),
+                "present_cursor must degrade to a full present unless {pending}"
             );
         }
+        let present = block_after(&compositor, "pub fn present_cursor(", "compositor.rs");
+        assert!(present.contains("if !self.only_the_cursor_moved()"));
+        // The timer tick has no time for a full present, so it refuses.
+        let now = block_after(&compositor, "pub fn present_cursor_now(", "compositor.rs");
+        assert!(now.contains("self.damage.is_empty() && self.only_the_cursor_moved()"));
+        assert!(!now.contains("self.present()"));
+        let redraw = block_after(&compositor, "fn redraw_cursor(", "compositor.rs");
         assert!(
-            body.contains("self.flush()"),
+            redraw.contains("self.flush()"),
             "the pointer-only present must flush the damaged cursor rows"
         );
 
@@ -85,13 +92,13 @@ pub(crate) mod tests {
     #[test]
     fn the_pointer_backdrop_erases_before_it_captures() {
         let compositor = code("kernel/src/gfx/compositor.rs");
-        let body = block_after(&compositor, "pub fn present_cursor(", "compositor.rs");
-        let restore = index_of(body, "self.restore_cursor_backdrop()", "present_cursor");
-        let capture = index_of(body, "self.capture_cursor_backdrop()", "present_cursor");
-        let draw = index_of(body, "self.draw_cursor()", "present_cursor");
+        let body = block_after(&compositor, "fn redraw_cursor(", "compositor.rs");
+        let restore = index_of(body, "self.restore_cursor_backdrop()", "redraw_cursor");
+        let capture = index_of(body, "self.capture_cursor_backdrop()", "redraw_cursor");
+        let draw = index_of(body, "self.draw_cursor()", "redraw_cursor");
         assert!(
             restore < capture && capture < draw,
-            "present_cursor must erase, then capture, then draw ({restore} < {capture} < {draw})"
+            "redraw_cursor must erase, then capture, then draw ({restore} < {capture} < {draw})"
         );
         assert!(
             body.contains("self.cursor_bg.drawn = None"),
@@ -246,11 +253,12 @@ pub(crate) mod tests {
     fn the_timer_path_pumps_services_without_blocking() {
         let idt = code("kernel/src/idt.rs");
         let timer_arm = block_after(&idt, "32 => {", "idt.rs");
+        let work = block_after(&idt, "fn timer_work(", "idt.rs");
         assert!(
-            timer_arm.contains("crate::services::tick_timer()"),
+            work.contains("crate::services::tick_timer()"),
             "the IRQ0 arm must run the bounded services slice"
         );
-        let timer_at = index_of(timer_arm, "crate::services::tick_timer()", "idt.rs");
+        let timer_at = index_of(timer_arm, "crate::tick_stack::run(timer_work)", "idt.rs");
         let seam_at = index_of(timer_arm, "crate::pit::on_tick(frame)", "idt.rs");
         assert!(
             timer_at < seam_at,
@@ -371,8 +379,9 @@ pub(crate) mod tests {
     fn the_data_streams_are_reached_from_the_timer_path() {
         let idt = code("kernel/src/idt.rs");
         let timer_irq = block_after(&idt, "32 => {", "idt.rs");
+        let work = block_after(&idt, "fn timer_work(", "idt.rs");
         assert!(
-            timer_irq.contains("crate::services::tick_timer()"),
+            timer_irq.contains("run(timer_work)") && work.contains("crate::services::tick_timer()"),
             "IRQ0 must run the bounded services slice"
         );
 

@@ -1,0 +1,92 @@
+//! A program of the store loads itself (issue #65).
+//!
+//! `spawn_path` only makes its process and answers at once: the desktop that
+//! asks goes on while a slow disk reads the program. The process starts in the
+//! kernel, in [`load_myself`], on its own stack and with the kernel's page
+//! table; it reads its file, maps it, and enters ring 3 for good. If it cannot,
+//! it ends with the errno as its exit code, as `spawn_path` answered before.
+
+use core::cell::UnsafeCell;
+
+use mmpolicy::apps::{MAX_PATH, Name};
+
+use super::process::{MAX_PROCS, pid_slot};
+use super::spawn::{self, ARGV_STRINGS_CAP};
+use super::syscall::EFAULT;
+use super::{apps, sched, turn};
+
+/// What a process has to load.
+#[derive(Clone, Copy)]
+struct Order {
+    name: Name,
+    argv: [u8; ARGV_STRINGS_CAP],
+    argv_len: usize,
+    parent: u32,
+}
+
+struct Orders(UnsafeCell<[Option<Order>; MAX_PROCS]>);
+
+// SAFETY: single core. An entry is written in the system call that makes its
+// process, before that can run, and taken by the process itself; neither waits
+// or lets interrupts in while it holds the reference, and no interrupt handler
+// uses it.
+unsafe impl Sync for Orders {}
+
+static ORDERS: Orders = Orders(UnsafeCell::new([None; MAX_PROCS]));
+
+fn order(pid: u32) -> Option<&'static mut Option<Order>> {
+    // SAFETY: as above; both callers use the reference for one statement.
+    unsafe { (*ORDERS.0.get()).get_mut(pid_slot(pid)?) }
+}
+
+/// Make a process that loads the program `name`. `None` when the table is full.
+/// `argv` was checked ([`spawn::argv_fits`]).
+pub(super) fn start(name: Name, argv: &[u8], parent: u32) -> Option<u32> {
+    let pid = sched::spawn_in_kernel(load_myself)?;
+    let mut copy = [0; ARGV_STRINGS_CAP];
+    copy[..argv.len()].copy_from_slice(argv);
+    if let Some(order) = order(pid) {
+        *order = Some(Order {
+            name,
+            argv: copy,
+            argv_len: argv.len(),
+            parent,
+        });
+    }
+    Some(pid)
+}
+
+/// The first thing such a process runs, with interrupts off.
+extern "C" fn load_myself() -> ! {
+    let pid = sched::current_pid();
+    match program(pid) {
+        Ok(program) => sched::become_program(program),
+        Err(errno) => {
+            // Killed meanwhile: the exit code of any killed process.
+            let code = if turn::dying() { 0 } else { errno };
+            let _ = spawn::terminate(pid, code);
+            turn::leave()
+        }
+    }
+}
+
+#[inline(never)] // a row of the stack budget gate
+fn program(pid: u32) -> Result<sched::Program, i64> {
+    let order = order(pid).and_then(Option::take).ok_or(EFAULT)?;
+    let clock = apps::Stopwatch::start();
+    // The disk makes this wait, and others run meanwhile.
+    let operation = turn::Operation::begin();
+    let file = apps::open(&order.name)?;
+    let read = clock.elapsed();
+    if turn::dying() {
+        return Err(0);
+    }
+    drop(operation);
+    // From here to ring 3 nobody else runs.
+    let argv = &order.argv[..order.argv_len];
+    let program = spawn::load_into(pid, file.bytes(), argv, order.parent)?;
+    let mut path = [0; MAX_PATH];
+    let path = order.name.path(&mut path).as_bytes();
+    apps::report_load(path, file.bytes().len(), read, clock);
+    Ok(program)
+}

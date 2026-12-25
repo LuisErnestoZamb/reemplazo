@@ -93,6 +93,27 @@ const RESET: &str = "kernel::userland::sched::reset";
 const FIRST_FRAME: &str = "kernel::userland::sched::first_frame";
 const FAULT_RESUME: &str = "kernel::userland::sched::fault_proof_resume";
 const FAULT_HOOK: &str = "kernel::userland::fault_hook";
+/// A program of the store loads itself, on its own stack (issue #65).
+const LOAD_MYSELF: &str = "kernel::userland::launch::load_myself";
+const LOADER: &str = "kernel::userland::launch::program";
+const LOAD_INTO: &str = "kernel::userland::spawn::load_into";
+const BECOME_PROGRAM: &str = "kernel::userland::sched::become_program";
+const INSTALL_CONTEXT: &str = "kernel::userland::sched::install_context";
+/// Saving a file, down to the disk driver.
+const DISPATCH_FS: &str = "kernel::userland::fs::dispatch_fs";
+const SYS_CLOSE: &str = "kernel::userland::fs::sys_close";
+const SYS_RENAME: &str = "kernel::userland::fs::sys_rename";
+const COMMIT: &str = "kernel::userland::storage::commit";
+const SAVE: &str = "<kernel::userland::storage::State>::save";
+const FILESTORE_WRITE: &str = "filestore::write::<kernel::userland::storage::Part>";
+const AHCI_WRITE: &str = "<kernel::ahci::AhciDisk>::write_sectors";
+/// Where a system call lets the others run: from here an interrupt enters the
+/// kernel again on the same stack, and the rest is on the timer's. A tick let
+/// in by `power::window` goes the same way.
+const PAUSE_FOR_OTHERS: &str = "kernel::userland::turn::pause_for_others";
+const SHARE: &str = "kernel::userland::turn::share";
+const WINDOW: &str = "kernel::power::window";
+const TICK_STACK: &str = "kernel::tick_stack::run";
 const GFX_SURFACE: &str = "kernel::userland::gfx_surface::dispatch_gfx_surface";
 const DISPATCH_NET: &str = "kernel::userland::net::dispatch_net";
 const DISPATCH_SSHD: &str = "kernel::sshd::ring3::dispatch_sshd3";
@@ -148,7 +169,13 @@ enum Entry {
     Syscall,
     Irq,
     Exit,
+    /// A process that starts in the kernel: no interrupt brought it there.
+    Loader,
 }
+
+/// What `sched::spawn_in_kernel` leaves above such a process: the slot of its
+/// first frame and 8 bytes of alignment.
+const LOADER_BYTES: usize = 192 + 8;
 
 impl Entry {
     fn prefix(self) -> &'static [&'static str] {
@@ -156,6 +183,7 @@ impl Entry {
             Entry::Syscall => &[INTERRUPT_DISPATCH, SYSCALL_HOOK, DISPATCH_INNER],
             Entry::Irq => &[INTERRUPT_DISPATCH],
             Entry::Exit => &[INTERRUPT_DISPATCH, SYSCALL_HOOK],
+            Entry::Loader => &[LOAD_MYSELF],
         }
     }
 }
@@ -190,9 +218,9 @@ const CHAINS: &[ChainSpec] = &[
     },
     ChainSpec {
         name: "app-open",
-        entry: Entry::Syscall,
+        entry: Entry::Loader,
         tail: &[
-            SPAWN,
+            LOADER,
             APP_OPEN,
             FAT_READ_FILE,
             FAT_LOCATE,
@@ -201,13 +229,16 @@ const CHAINS: &[ChainSpec] = &[
             DISK_READ,
             AHCI_COMMAND,
             AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
         ],
     },
     ChainSpec {
         name: "app-open-ide",
-        entry: Entry::Syscall,
+        entry: Entry::Loader,
         tail: &[
-            SPAWN,
+            LOADER,
             APP_OPEN,
             FAT_READ_FILE,
             FAT_LOCATE,
@@ -215,6 +246,127 @@ const CHAINS: &[ChainSpec] = &[
             FAT_READ_BYTES,
             DISK_READ,
             PCI_IDE_READ,
+            SHARE,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "app-load",
+        entry: Entry::Loader,
+        tail: &[
+            LOADER,
+            LOAD_INTO,
+            LOAD,
+            WINDOW,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "app-parse",
+        entry: Entry::Loader,
+        tail: &[LOADER, LOAD_INTO, LOAD, ELF_PARSE],
+    },
+    ChainSpec {
+        name: "app-enter",
+        entry: Entry::Loader,
+        tail: &[
+            BECOME_PROGRAM,
+            INSTALL_CONTEXT,
+            PUBLISH,
+            INITIALIZE,
+            INSERT_FIXED,
+        ],
+    },
+    ChainSpec {
+        name: "app-fail",
+        entry: Entry::Loader,
+        tail: &[TERMINATE, SCHED_EXIT, TEARDOWN],
+    },
+    ChainSpec {
+        name: "save-close",
+        entry: Entry::Syscall,
+        tail: &[
+            DISPATCH_FS,
+            SYS_CLOSE,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "save-rename",
+        entry: Entry::Syscall,
+        tail: &[
+            DISPATCH_FS,
+            SYS_RENAME,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "save-exit",
+        entry: Entry::Exit,
+        tail: &[
+            PROCESS_EXIT,
+            TERMINATE,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "save-fault",
+        entry: Entry::Irq,
+        tail: &[
+            FAULT_HOOK,
+            TERMINATE,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "save-kill",
+        entry: Entry::Syscall,
+        tail: &[
+            SPAWN,
+            TERMINATE,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
         ],
     },
     ChainSpec {
@@ -666,8 +818,13 @@ fn reachable_without_switch(tables: &Tables, root: &str, target: &str) -> bool {
     false
 }
 
-/// The one hop the disassembly cannot show: `interrupt_dispatch` reaches the
-/// vector hook through the IDT (a stored address, not a `call`).
+/// The interrupt inside a system call: `int 129` or a tick, not a `call`.
+fn enters_again(from: &str, to: &str) -> bool {
+    matches!(from, PAUSE_FOR_OTHERS | SHARE | WINDOW) && to == INTERRUPT_DISPATCH
+}
+
+/// The hops the disassembly cannot show. The first: `interrupt_dispatch`
+/// reaches the vector hook through the IDT (a stored address, not a `call`).
 fn declared_entry_hop(from: &str, to: &str) -> bool {
     (from == INTERRUPT_DISPATCH
         && matches!(
@@ -682,6 +839,7 @@ fn declared_entry_hop(from: &str, to: &str) -> bool {
         // The disk's dispatch is a tail `jmp` too: summing both frames is more
         // than the stack it uses.
         || (from == DISK_READ && to == PCI_IDE_READ)
+        || enters_again(from, to)
 }
 
 /// Measure every row against a threshold. `cargo xtask check` passes the
@@ -708,7 +866,10 @@ fn evaluate_with_threshold(text: &str, threshold: usize) -> Result<BudgetReport,
             .map(|(index, name)| index > 0 && alloc_shim_folded(&tables, path[index - 1], name))
             .collect();
         let mut frames = Vec::new();
-        let mut bytes = entry + ENTRY_ALIGN_SLACK;
+        let mut bytes = match spec.entry {
+            Entry::Loader => LOADER_BYTES,
+            _ => entry + ENTRY_ALIGN_SLACK,
+        };
         for (index, name) in path.iter().enumerate() {
             if folded[index] {
                 // The shim's reservation lives inside the caller's measured
@@ -720,6 +881,9 @@ fn evaluate_with_threshold(text: &str, threshold: usize) -> Result<BudgetReport,
             let Some(next) = path.get(index + 1).copied() else {
                 continue;
             };
+            if enters_again(name, next) {
+                bytes += entry + ENTRY_ALIGN_SLACK;
+            }
             if folded[index + 1]
                 || declared_entry_hop(name, next)
                 || function.callees.contains(next)
@@ -1231,12 +1395,23 @@ mod tests {
             40 + 2 * 8 + 15 * 8 + 8,
             "CPU + stub + GPRs + RA"
         );
-        for row in &report.rows {
+        for (row, spec) in report.rows.iter().zip(CHAINS) {
             let frames: usize = row.frames.iter().map(|(_, frame)| *frame).sum();
+            let interrupt = report.entry + ENTRY_ALIGN_SLACK;
+            let entered = match spec.entry {
+                Entry::Loader => LOADER_BYTES,
+                _ => interrupt,
+            };
+            // A chain that lets the others run is interrupted once more.
+            let again = spec
+                .tail
+                .iter()
+                .filter(|name| **name == INTERRUPT_DISPATCH)
+                .count();
             assert_eq!(
                 row.bytes,
-                report.entry
-                    + ENTRY_ALIGN_SLACK
+                entered
+                    + again * interrupt
                     + frames
                     + RETURN_ADDRESS_BYTES * (row.frames.len() - 1),
                 "row `{}` must include the entry term and every frame",

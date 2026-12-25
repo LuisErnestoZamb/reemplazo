@@ -7,11 +7,13 @@
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use filestore::{
     Buffer, Kind, PARTITION_SECTORS, PARTITION_TYPE, Pending, RECORD_BYTES, SECTOR, Store,
 };
 
+use super::turn::{Lock, Operation};
 use super::{fs, vfs};
 use crate::ata;
 
@@ -38,26 +40,38 @@ struct State {
     part: Part<'static>,
     store: Store,
     buf: Box<Buffer>,
-    /// Renamed files not saved yet, one bit per slot; see [`Pending`].
-    renamed: u32,
 }
+
+/// One save or load at a time, with everything it does on the disk: other
+/// programs run while it waits, and may change files meanwhile.
+static FILES: Lock = Lock::new();
+static MOUNTED: AtomicBool = AtomicBool::new(false);
+/// Renamed files not saved yet, one bit per slot; see [`Pending`].
+static RENAMED: AtomicU32 = AtomicU32::new(0);
+/// The slot on its way to the disk.
+static SAVING: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 const _: () = assert!(vfs::MAX_FILES <= u32::BITS as usize);
 
 static mut STATE: Option<State> = None;
 
-fn state() -> Option<&'static mut State> {
-    // SAFETY: single core. `mount` and then `session` run on the boot path,
-    // before the first program. Afterwards only system calls and the end of a
-    // program that faulted in ring 3 get here, with interrupts off, and no
-    // hardware interrupt handler does. None of them keeps
-    // the reference or reaches this function again while it holds one.
-    unsafe { (*addr_of_mut!(STATE)).as_mut() }
+/// `f` on the store, once nobody else uses it. `None` without a store.
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    if !MOUNTED.load(Relaxed) {
+        return None;
+    }
+    let _operation = Operation::begin();
+    let _files = FILES.take()?;
+    // SAFETY: `mount` wrote it before it set `MOUNTED`, and nobody writes the
+    // option again. `FILES` keeps every other call out until the reference
+    // ends, also while the disk makes this one wait, and no interrupt handler
+    // comes here.
+    unsafe { (*addr_of_mut!(STATE)).as_mut() }.map(f)
 }
 
 /// The disk that keeps the files, once [`mount`] found it.
 pub(super) fn disk() -> Option<&'static ata::Disk> {
-    state().map(|state| state.part.disk)
+    with_state(|state| state.part.disk)
 }
 
 /// Make the partition that starts at `first` an empty store.
@@ -118,87 +132,94 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
         "files: {count} loaded from {id}, {} damaged copies",
         store.damaged()
     );
-    // SAFETY: as in `state`; no program runs yet.
-    unsafe {
-        *addr_of_mut!(STATE) = Some(State {
-            part,
-            store,
-            buf,
-            renamed: 0,
-        })
-    };
+    // SAFETY: the boot path, single core: no program runs yet, and
+    // `with_state` gives no reference while `MOUNTED` is not set.
+    unsafe { *addr_of_mut!(STATE) = Some(State { part, store, buf }) };
+    MOUNTED.store(true, Relaxed);
     commit(None);
 }
 
 /// The sign-in session a previous boot saved. Programs have no way to it.
 pub(crate) fn load_session() -> Option<Vec<u8>> {
-    let state = state()?;
-    let session = filestore::load_session(&state.part, &mut state.buf).map(<[u8]>::to_vec);
-    crate::tls::wipe(&mut state.buf[..]);
-    session
+    with_state(|state| {
+        let session = filestore::load_session(&state.part, &mut state.buf).map(<[u8]>::to_vec);
+        crate::tls::wipe(&mut state.buf[..]);
+        session
+    })
+    .flatten()
 }
 
 /// `false` when there is no disk for it or the disk did not take it.
 pub(crate) fn save_session(session: &[u8]) -> bool {
-    let Some(state) = state() else {
-        return false;
-    };
-    let saved = filestore::save_session(&state.part, &mut state.buf, session);
-    crate::tls::wipe(&mut state.buf[..]);
-    saved
+    with_state(|state| {
+        let saved = filestore::save_session(&state.part, &mut state.buf, session);
+        crate::tls::wipe(&mut state.buf[..]);
+        saved
+    })
+    .unwrap_or(false)
 }
 
 /// Whether `slot` would be lost if the machine went off. A file still being
 /// written counts as kept: closing it saves it.
 pub(super) fn is_temporary(slot: usize) -> bool {
-    state().is_none() || (vfs::is_dirty(slot) && !fs::is_being_written(slot))
+    !MOUNTED.load(Relaxed) || (!is_saved(slot) && !fs::is_being_written(slot))
 }
 
-/// Whether a change to `slot` should have reached the disk and did not.
-pub(super) fn has_failed(slot: usize) -> bool {
-    state().is_some() && vfs::is_dirty(slot)
+/// Has the disk everything in `slot`? Not yet while it is on its way there.
+pub(super) fn is_saved(slot: usize) -> bool {
+    !vfs::is_dirty(slot) && SAVING.load(Relaxed) != slot
 }
 
 /// Write what changed in `slot`, then whatever else is waiting. It stops at
 /// the first failure, because a dying disk takes seconds to say no; what is
 /// left is tried again with the next change.
-pub(super) fn commit(slot: Option<usize>) {
-    let Some(state) = state() else {
-        return;
-    };
-    let mut first = slot;
-    while let Some(slot) = state.pending().next(first.take()) {
-        if !state.save(slot) {
-            return;
+///
+/// `false` when `slot` should have reached the disk and did not.
+pub(super) fn commit(slot: Option<usize>) -> bool {
+    with_state(|state| {
+        let mut first = slot;
+        let mut wanted = slot;
+        let mut failed = false;
+        while let Some(next) = pending().next(first.take()) {
+            if !state.save(next) {
+                failed = true;
+                break;
+            }
+            // Somebody may change it again before the rest is written.
+            wanted = wanted.filter(|&wanted| wanted != next);
         }
-    }
+        // Whoever writes it now saves it on closing it.
+        wanted.is_none_or(|slot| !vfs::is_dirty(slot) || (!failed && fs::is_being_written(slot)))
+    })
+    // Without a place for the files nothing is expected of the disk.
+    .unwrap_or(!MOUNTED.load(Relaxed))
 }
 
 /// [`commit`] for a file with a new name, even if a program is writing it.
-pub(super) fn commit_renamed(slot: usize) {
-    if let Some(state) = state() {
-        state.renamed |= 1 << slot;
+pub(super) fn commit_renamed(slot: usize) -> bool {
+    RENAMED.fetch_or(1 << slot, Relaxed);
+    commit(Some(slot))
+}
+
+/// A new file takes `slot`: it does not inherit the mark of the one before.
+pub(super) fn forget_name(slot: usize) {
+    RENAMED.fetch_and(!(1 << slot), Relaxed);
+}
+
+fn pending() -> Pending {
+    let slots = |is: fn(usize) -> bool| {
+        (0..vfs::MAX_FILES).fold(0, |bits, slot| bits | u32::from(is(slot)) << slot)
+    };
+    let used = slots(vfs::is_used);
+    Pending {
+        changed: slots(vfs::is_dirty),
+        used,
+        written: slots(fs::is_being_written),
+        renamed: RENAMED.load(Relaxed) & used,
     }
-    commit(Some(slot));
 }
 
 impl State {
-    fn pending(&mut self) -> Pending {
-        let slots = |is: fn(usize) -> bool| {
-            (0..vfs::MAX_FILES).fold(0, |bits, slot| bits | u32::from(is(slot)) << slot)
-        };
-        let used = slots(vfs::is_used);
-        // Every deletion comes through here before its slot is used again, so
-        // the next file there does not inherit the mark.
-        self.renamed &= used;
-        Pending {
-            changed: slots(vfs::is_dirty),
-            used,
-            written: slots(fs::is_being_written),
-            renamed: self.renamed,
-        }
-    }
-
     #[inline(never)]
     fn save(&mut self, slot: usize) -> bool {
         let mut path = [0u8; vfs::MAX_PATH];
@@ -213,6 +234,11 @@ impl State {
                 vfs::read(slot, 0, &mut self.buf[SECTOR..]),
             ),
         };
+        // `buf` has all of it. What a program changes from here on, while the
+        // disk works, marks the slot again.
+        vfs::set_dirty(slot, false);
+        let renamed = RENAMED.fetch_and(!(1 << slot), Relaxed) & (1 << slot);
+        SAVING.store(slot, Relaxed);
         let saved = self.store.save(
             &self.part,
             &mut self.buf,
@@ -221,10 +247,10 @@ impl State {
             &path[..path_len],
             data_len,
         );
-        if saved {
-            vfs::set_clean(slot);
-            self.renamed &= !(1 << slot);
-        } else {
+        SAVING.store(usize::MAX, Relaxed);
+        if !saved {
+            vfs::set_dirty(slot, true);
+            RENAMED.fetch_or(renamed, Relaxed);
             serial_println!("files: the disk did not take a file");
         }
         saved

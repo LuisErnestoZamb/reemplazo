@@ -107,6 +107,7 @@ pub(crate) unsafe fn idle_syscall() {
     // P-state is managed by the mini-governor (pstate.rs), not by a per-wake
     // park/restore pair.
     crate::idle::note_park();
+    crate::latency::open();
     // SAFETY: `sti` has a one-instruction interrupt shadow, so `sti; hlt`
     // cannot lose an interrupt between enabling IRQs and sleeping. IRQ entry
     // clears IF and uses the current (lower) kernel RSP, leaving the outer
@@ -127,6 +128,37 @@ pub(crate) unsafe fn idle_syscall() {
             }
         }
     }
+    crate::latency::closed();
+}
+
+/// Let the timer in for a moment, from a long piece of work inside a system
+/// call: without it the pointer, the keys, the network and the clock stand
+/// still. Cheap to call often; it opens at most once per millisecond.
+///
+/// The tick uses the input devices, the event queue, the compositor and the
+/// network stack (these two only when nobody holds them), and the thread
+/// table's deadlines. Never call this with one of the others half changed.
+pub(crate) fn window() {
+    const EVERY_US: u64 = 1_000;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::clock::counter();
+    if now.wrapping_sub(LAST.load(Ordering::Relaxed)) < crate::clock::us_to_counts(EVERY_US)
+        // Before the first program the caller decides about interrupts.
+        || !crate::idt::SCHED_ACTIVE.load(Ordering::Relaxed)
+        || crate::tick_stack::active()
+        || interrupts_enabled()
+    {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    crate::latency::open();
+    // SAFETY: programs run, so the IDT, the PIC and the timer are set up, and
+    // only IRQ0 is unmasked. Its handler does not switch away from a ring-0
+    // frame and returns here; `cli` restores what the caller had. `sti` takes
+    // effect after the next instruction, hence the `nop`.
+    unsafe { core::arch::asm!("sti", "nop", "cli", options(nostack)) };
+    crate::latency::closed();
 }
 
 /// `mwait` only sleeps after a `monitor`. Nobody writes the watched line: the

@@ -475,8 +475,7 @@ fn sys_clock_realtime() -> i64 {
 }
 
 /// `clock_sleep`: park this syscall until an absolute `clock::now_ns()`
-/// deadline. This deliberately returns the incoming frame: no scheduler state
-/// changes and no other process runs during the bounded kernel-side wait.
+/// deadline, while other processes run.
 fn sys_clock_sleep(deadline_ns: i64) -> i64 {
     if deadline_ns < 0 {
         return EINVAL;
@@ -486,11 +485,9 @@ fn sys_clock_sleep(deadline_ns: i64) -> i64 {
         return EINVAL;
     }
     while crate::clock::now_ns() < deadline_ns {
-        // SAFETY: this is the int 0x80 path with IF=0 after the IDT/PIC/PIT
-        // were armed. There is no scheduler or IRQ-shared borrow live, IRQ0
-        // advances the same PIT counter read above without rescheduling this
-        // ring-0 frame, and idle_syscall restores IF=0 before each iteration.
-        unsafe { crate::power::idle_syscall() };
+        let left_ms = (deadline_ns - crate::clock::now_ns()).max(0) as u64 / 1_000_000;
+        // Rounded up: the loop looks at the clock again.
+        super::turn::pause(crate::pit::ticks() + left_ms * crate::pit::HZ / 1000 + 1);
     }
     0
 }

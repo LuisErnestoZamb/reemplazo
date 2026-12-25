@@ -22,8 +22,8 @@ use pci::IdeChannel;
 
 use crate::pci::Scan;
 use crate::port::{inb, inw, outb, outw};
+use crate::wait::Wait;
 
-const POLL_LIMIT: u32 = 10_000_000;
 const ST_ERR: u8 = 0x01;
 const ST_DRQ: u8 = 0x08;
 const ST_BSY: u8 = 0x80;
@@ -129,7 +129,7 @@ impl PciIde {
     }
 
     fn wait_bsy_clear(&self) -> bool {
-        let mut spins = 0u32;
+        let mut wait = Wait::for_disk();
         loop {
             // SAFETY: PCI BAR I/O port, read-only; single-core boot.
             let status = unsafe { inb(self.status()) };
@@ -139,16 +139,14 @@ impl PciIde {
             if status & ST_BSY == 0 {
                 return true;
             }
-            spins += 1;
-            if spins > POLL_LIMIT {
+            if !wait.again() {
                 return false;
             }
-            core::hint::spin_loop();
         }
     }
 
     fn wait_drq(&self) -> bool {
-        let mut spins = 0u32;
+        let mut wait = Wait::for_disk();
         loop {
             // SAFETY: see `wait_bsy_clear`.
             let status = unsafe { inb(self.status()) };
@@ -163,16 +161,14 @@ impl PciIde {
                     return true;
                 }
             }
-            spins += 1;
-            if spins > POLL_LIMIT {
+            if !wait.again() {
                 return false;
             }
-            core::hint::spin_loop();
         }
     }
 
     fn wait_drq_clear(&self) -> bool {
-        let mut spins = 0u32;
+        let mut wait = Wait::for_disk();
         loop {
             // SAFETY: see `wait_bsy_clear`.
             let status = unsafe { inb(self.status()) };
@@ -182,11 +178,9 @@ impl PciIde {
             if status & ST_BSY == 0 && status & ST_DRQ == 0 {
                 return status & ST_ERR == 0;
             }
-            spins += 1;
-            if spins > POLL_LIMIT {
+            if !wait.again() {
                 return false;
             }
-            core::hint::spin_loop();
         }
     }
 
@@ -219,6 +213,7 @@ impl PciIde {
             return false;
         }
         for i in 0..count {
+            crate::wait::between_sectors();
             let sector_lba = lba + i as u32;
             let Some(sector) = buf.get_mut(i * 512..i * 512 + 512) else {
                 return false;
@@ -281,6 +276,7 @@ impl PciIde {
             return false;
         }
         for i in 0..count {
+            crate::wait::between_sectors();
             let sector_lba = lba + i as u32;
             let Some(sector) = buf.get(i * 512..i * 512 + 512) else {
                 return false;

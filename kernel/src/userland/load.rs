@@ -333,6 +333,8 @@ fn map_segment(
     let writable = seg.flags & PF_W != 0;
     let mut page = first;
     while page < last {
+        // The timer tick touches neither this scratch nor the frames.
+        crate::power::window();
         let frame = memory::alloc_zeroed().ok_or(LoadError::NoFrames)?;
         if let Err(e) = copy_file_part(image, seg, page, frame) {
             memory::free(frame);

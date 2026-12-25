@@ -186,8 +186,9 @@ pub enum Key {
 /// idle loop feeds [`next_char`], and it stops polling for the whole
 /// duration a builtin like `tui` runs (the builtin *is* the call stack
 /// under `shell::run`), so [`next_event`] is the only consumer inside
-/// that window. No IRQ handler touches the decoder (IRQ1 is masked,
-/// polled milestone), so preemption cannot alias it either.
+/// that window. IRQ1 is masked, and the timer tick reads only while a program
+/// owns the events: every other reader is then a system call with interrupts
+/// off, so the two never overlap.
 pub fn next_event() -> Option<Key> {
     match poll_decoded()? {
         DecodedKey::Unicode(c) => match c {
@@ -220,9 +221,9 @@ pub fn next_event() -> Option<Key> {
 ///
 /// SAFETY contract: the decoder has exactly **one** consumer at a
 /// time — the shell's idle loop (`next_char`), or a builtin that
-/// borrowed the loop's stack for its whole run (`next_event`); no IRQ
-/// handler reads the controller (IRQ1 stays masked, polled
-/// milestone), so no re-entry or aliasing is possible. The USB queue
+/// borrowed the loop's stack for its whole run (`next_event`), or, while a
+/// program owns the events, its system calls and the timer tick, both with
+/// interrupts off. So no re-entry or aliasing is possible. The USB queue
 /// obeys the same rule: `crate::usb`'s bytes are drained only here.
 fn poll_decoded() -> Option<DecodedKey> {
     // PS/2 first — the i8042 path is untouched and preferred whenever
@@ -239,11 +240,15 @@ fn poll_decoded() -> Option<DecodedKey> {
     // the usage→set-1 translation, `pc-keyboard` still owns decoding.
     crate::usb::poll();
     let byte = crate::usb::next_scancode()?;
-    // SAFETY: see the function docs — single consumer, polled, no IRQ
-    // handler touches DECODER.
+    // SAFETY: see the function docs — one consumer at a time.
     let decoder = unsafe { &mut *core::ptr::addr_of_mut!(DECODER) };
     let event = decoder.add_byte(byte).ok().flatten()?;
     decoder.process_keyevent(event)
+}
+
+/// Has either wire something that was not read yet?
+pub(crate) fn waiting() -> bool {
+    (AVAILABLE.load(Ordering::Relaxed) && status() & OBF != 0) || crate::usb::bytes_waiting()
 }
 
 /// One PS/2 byte → decoded key: controller check, AUX forwarding, or one
@@ -262,8 +267,7 @@ fn poll_ps2() -> Option<DecodedKey> {
     }
     let byte = read_data();
 
-    // SAFETY: see `poll_decoded` — single consumer, polled, no IRQ
-    // handler touches DECODER.
+    // SAFETY: see `poll_decoded` — one consumer at a time.
     let decoder = unsafe { &mut *core::ptr::addr_of_mut!(DECODER) };
     // Err = unknown scancode (ignored, decoder state already reset),
     // None = E0/E1 prefix byte consumed.

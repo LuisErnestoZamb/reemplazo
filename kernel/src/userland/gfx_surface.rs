@@ -475,6 +475,8 @@ pub(in crate::userland) fn blit_user_surface(
             return false;
         };
         for row_index in 0..height {
+            // The timer tick never touches the surfaces or their owners.
+            crate::power::window();
             let Some(destination_y) = dst_y.checked_add(row_index) else {
                 return false;
             };

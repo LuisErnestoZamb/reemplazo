@@ -31,6 +31,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use super::apps;
+use super::launch;
 use super::load::LoadError;
 use super::process::MAX_PROCS;
 use super::sched::{self, current_pid};
@@ -95,7 +96,7 @@ pub const ARGV_BASE: u64 = USER_END - USER_STACK_SIZE + 0x100;
 /// Where the NUL-separated argv strings begin inside that block.
 const ARGV_STRINGS_OFF: u64 = 0x60;
 /// Maximum bytes of argv strings we will copy (the whole block is 0x100 B).
-const ARGV_STRINGS_CAP: usize = 160;
+pub(super) const ARGV_STRINGS_CAP: usize = 160;
 /// Bytes zeroed at `ARGV_BASE` before publishing the block.
 const ARGV_BLOCK_LEN: usize = 0x100;
 /// At most four arguments are representable in the block.
@@ -261,15 +262,31 @@ fn reap(child: &Child) -> Option<i64> {
 /// Terminate a real scheduler process, release everything it owns, and only
 /// then make its child record waitable. The PCB and the address space stay
 /// until [`reap`].
+///
+/// A process that another one ends in the middle of an operation finishes that
+/// first, because its stack is what releases the disk or the network. `true`
+/// then as well, and its record becomes waitable a moment later.
 pub(crate) fn terminate(pid: u32, code: i64) -> bool {
-    if pid == 0 || !sched::exit(pid) {
+    if pid == 0 || !sched::is_alive(pid) {
+        return false;
+    }
+    let own = pid == current_pid();
+    if !own && sched::in_operation(pid) {
+        sched::kill_later(pid);
+        return true;
+    }
+    let wrote = super::fs::release_pid(pid);
+    // The disk makes it wait, which only a live process can.
+    if own && wrote {
+        super::storage::commit(None);
+    }
+    if !sched::exit(pid) {
         return false;
     }
 
     // `net::release_pid` owns the required TLS-before-plain-socket ordering:
     // dropping the session ends its exclusive `Stack` borrow before aborts.
     super::net::release_pid(pid);
-    super::fs::release_pid(pid);
     super::pipe::release_pid(pid);
     super::ipc::release_pid(pid);
     super::console::release_pid(pid);
@@ -277,14 +294,23 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     publish_exit(pid, code);
     // Its own children that ended before it have nobody to wait for them now.
     reap_orphans();
+    // Last: others run meanwhile, and one may get the slot this one had.
+    if !own && wrote {
+        super::storage::commit(None);
+    }
     true
+}
+
+/// Is this what [`write_argv`] takes?
+pub(super) fn argv_fits(argv: &[u8]) -> bool {
+    argv.len() <= ARGV_STRINGS_CAP && argv.last() == Some(&0)
 }
 
 /// Write `argc`, the first two argv pointers, the parent pid and the flat
 /// NUL-separated strings into the child's bottom stack page. The caller must
 /// have checked the blob is non-empty and NUL-terminated.
 fn write_argv(space: &memory::UserPageTable, argv: &[u8], parent: u32) -> Result<(), i64> {
-    if argv.is_empty() || argv.len() > ARGV_STRINGS_CAP || argv[argv.len() - 1] != 0 {
+    if !argv_fits(argv) {
         return Err(EINVAL);
     }
     let argc = argv.iter().filter(|b| **b == 0).count().min(MAX_ARGC);
@@ -393,6 +419,38 @@ fn start(raw: &[u8], argv: &[u8], slot: usize, parent: u32) -> Result<u32, i64> 
     }
 }
 
+/// Map `raw` for `pid`, which is loading itself, and leave its memory in its
+/// record: from here on [`reap`] frees it.
+#[inline(never)] // a row of the stack budget gate
+pub(super) fn load_into(
+    pid: u32,
+    raw: &[u8],
+    argv: &[u8],
+    parent: u32,
+) -> Result<sched::Program, i64> {
+    super::load::load(raw).map_err(load_errno)?;
+    let program = super::load::with_loaded(|process| {
+        write_argv(&process.space, argv, parent).ok()?;
+        Some(sched::Program {
+            cr3: process.space.root.start_phys(),
+            entry: process.entry,
+            stack_top: process.user_stack_top,
+        })
+    });
+    let record = CHILDREN
+        .iter()
+        .find(|child| child.pid.load(Ordering::Relaxed) == pid);
+    let (Some(Some(program)), Some(record)) = (program, record) else {
+        super::load::destroy_loaded();
+        return Err(EFAULT);
+    };
+    super::load::release_loaded();
+    let end = memory::user_load_bounds(program.cr3, program.stack_top).map_or(0, |(_, end)| end);
+    record.root.store(program.cr3, Ordering::Relaxed);
+    record.image_end.store(end, Ordering::Relaxed);
+    Ok(program)
+}
+
 fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
     if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
         return EINVAL;
@@ -445,7 +503,10 @@ fn commit_child(slot: usize, pid: u32, parent: u32) {
     child.pid.store(pid, Ordering::Relaxed);
     child.parent.store(parent, Ordering::Relaxed);
     child.code.store(0, Ordering::Relaxed);
-    let (root, image_end) = sched::address_space(pid).unwrap_or((0, 0));
+    // A process that still has to load itself has none of its own yet.
+    let (root, image_end) = sched::address_space(pid)
+        .filter(|&(_, image_end)| image_end != 0)
+        .unwrap_or((0, 0));
     child.root.store(root, Ordering::Relaxed);
     child.image_end.store(image_end, Ordering::Relaxed);
     child.from_store.store(false, Ordering::Relaxed);
@@ -589,7 +650,9 @@ fn with_elf_buf<R>(f: impl FnOnce(&mut [u8; vfs::FILE_CAP]) -> R) -> Option<R> {
 }
 
 /// `spawn_path(path, argv) -> pid`: a boot module, a program of the store or a
-/// file of the user volume, and argv only (no envp). Each refusal has its own
+/// file of the user volume, and argv only (no envp). A program of the store is
+/// only read after the answer; if that fails, the process ends with the errno
+/// ([`launch`]). Each refusal has its own
 /// errno, so that the desktop can say what is wrong; `EPERM` is only for a path
 /// that leaves the volume.
 fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
@@ -609,12 +672,13 @@ fn spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> Res
 
     // Before the user volume: a file there never stands in for a program.
     if mmpolicy::apps::in_store(path) {
-        let clock = apps::Stopwatch::start();
-        let program = apps::open(path)?;
-        let read = clock.elapsed();
-        let pid = start(program.bytes(), argv, slot, parent)?;
+        let name = apps::find(path)?;
+        if !argv_fits(argv) {
+            return Err(EFAULT);
+        }
+        let pid = launch::start(name, argv, parent).ok_or(EAGAIN)?;
+        commit_child(slot, pid, parent);
         CHILDREN[slot].from_store.store(true, Ordering::Relaxed);
-        apps::report_load(path, program.bytes().len(), read, clock);
         return Ok(pid);
     }
 

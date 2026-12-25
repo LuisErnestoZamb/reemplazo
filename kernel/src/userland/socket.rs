@@ -452,60 +452,17 @@ pub fn sys_send(fd: i64, buf: u64, len: u64) -> i64 {
         None => return EPERM,
     };
 
-    // Use internal staging buffer to avoid holding mutable ref across poll
-    const STAGING_CAP: usize = 2048;
-    static mut STAGING: [u8; STAGING_CAP] = [0; STAGING_CAP];
-
-    // Bounds the wait if the timer ever stops, like net.rs.
-    const MAX_NET_ITERS: u32 = 2_000_000;
-
     let sent = with_stack(|stack| {
-        let deadline = clock::now_ms().saturating_add(5000);
-        let mut total_sent = 0usize;
-        let mut iters = 0u32;
-        let mut idle = 0;
-
-        while total_sent < bytes.len() {
-            stack.poll();
-
-            // Calculate how much to send this iteration
-            let remaining = bytes.len() - total_sent;
-            let chunk = STAGING_CAP.min(remaining);
-
-            // SAFETY: STAGING is a static buffer only accessed in this function
-            // with IF=0 (interrupts masked), so no other code can touch it.
-            let staging = unsafe { &mut STAGING[..chunk] };
-
-            // Copy data to staging
-            staging.copy_from_slice(&bytes[total_sent..total_sent + chunk]);
-
-            match stack
-                .sockets
-                .get_mut::<tcp::Socket>(sock_handle)
-                .send_slice(staging)
-            {
-                Ok(n) if n > 0 => {
-                    total_sent += n;
-                    idle = 0;
-                }
-                _ => {
-                    // Check if connection is closed
-                    if stack.sockets.get::<tcp::Socket>(sock_handle).state() == tcp::State::Closed {
-                        break;
-                    }
-                    // Would block or error - check deadline and iteration budget
-                    iters += 1;
-                    if iters > MAX_NET_ITERS || clock::now_ms() > deadline {
-                        break;
-                    }
-                    crate::netstack::wait_for_network(&mut idle);
-                }
-            }
-        }
-        // Offer the last chunk to the wire now: the caller may close right
-        // away. Nagle can still hold it behind unacknowledged data.
         stack.poll();
-        total_sent as i64
+        let sock = stack.sockets.get_mut::<tcp::Socket>(sock_handle);
+        let sent = sock.send_slice(bytes).unwrap_or(0);
+        if sent == 0 && !bytes.is_empty() && sock.state() != tcp::State::Closed {
+            return EAGAIN;
+        }
+        // Offer it to the wire now: the caller may close right away. Nagle can
+        // still hold it behind unacknowledged data.
+        stack.poll();
+        sent as i64
     });
 
     sent.unwrap_or(EAGAIN)
@@ -622,6 +579,13 @@ pub fn sys_close(fd: i64) -> i64 {
 /// instead of summing every inlined arm into one bloated function.
 #[inline(never)]
 pub fn dispatch_socket(nr: u64, args: [u64; 6]) -> Option<i64> {
+    let _operation = match nr {
+        67 | 69..=73 => match super::net::enter(matches!(nr, 67 | 72 | 73)) {
+            Some(operation) => operation,
+            None => return Some(EAGAIN),
+        },
+        _ => None,
+    };
     let ret = match nr {
         73 => sys_open(),
         67 => sys_bind(args[0] as i64, args[1], args[2], args[3]),
@@ -643,9 +607,7 @@ pub fn release_pid(pid: u32) {
     if slot < SOCK_HANDLES && SOCK_TABLE[slot].used.load(Ordering::Relaxed) != 0 {
         // Abort the socket if it's open before releasing
         if let Some(sock_handle) = socket_handle(slot) {
-            with_stack(|stack| {
-                stack.sockets.get_mut::<tcp::Socket>(sock_handle).abort();
-            });
+            super::net::abort(sock_handle, super::net::LISTENER);
         }
         release_socket(slot);
     }

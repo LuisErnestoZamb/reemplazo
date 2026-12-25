@@ -4,7 +4,9 @@
 //! The keyboard remains the owner of non-AUX bytes. Its PS/2 poll forwards an
 //! AUX byte here instead of dropping it, while [`poll`] only ever reads bytes
 //! whose status has AUX_OBF set. IRQ12 remains masked (the PIC currently
-//! unmasks IRQ0 only), so all state has one ring-0 consumer and no IRQ aliases.
+//! unmasks IRQ0 only). The timer tick reads the state too, but only while a
+//! program owns the events (`gfx_event::tick`); every other reader is then a
+//! system call with interrupts off, so there is one consumer at a time.
 //! USB HID pointer devices are intentionally outside this driver.
 //!
 //! The one bounded wait here — the AUX command reply — **sleeps** through
@@ -311,8 +313,8 @@ pub(crate) fn on_aux_byte(byte: u8) {
         return;
     }
     // SAFETY: single-core polled input. This is called either by `poll` or by
-    // `keyboard::poll_ps2` on the same call stack; IRQ12 is masked and no ISR
-    // accesses STATE, so the mutable reference cannot alias another borrower.
+    // `keyboard::poll_ps2` on the same call stack, one consumer at a time
+    // (module docs), so the mutable reference cannot alias another borrower.
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     if let Some(event) = state.decoder.push(byte) {
         // The PS/2 path has no diagnostic channel of its own; `dropped_packets`
@@ -352,10 +354,10 @@ pub fn available() -> bool {
 /// silent on a machine whose only pointer is USB (layer-A F3).
 ///
 /// SAFETY contract (single consumer): called from the polled `gfx_event`
-/// pump only — never an IRQ handler (USBINTR stays 0, IRQ12 stays masked).
+/// pump only, in a system call or in the timer tick (module docs).
 pub(crate) fn inject_event(event: MouseEvent) -> bool {
     // SAFETY: single-core polled input; `gfx_event::pump` is the only caller
-    // and no IRQ handler touches STATE, so this mutable borrow cannot alias.
+    // and runs with interrupts off, so this mutable borrow cannot alias.
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     state.queue.push(event)
 }
@@ -366,7 +368,7 @@ pub(crate) fn inject_event(event: MouseEvent) -> bool {
 /// on `AVAILABLE`: a machine with no i8042 AUX can still have a USB pointer,
 /// and its reports must be delivered.
 pub fn next_event() -> Option<MouseEvent> {
-    // SAFETY: same single-consumer contract as `on_aux_byte`; no IRQ access.
+    // SAFETY: same single-consumer contract as `on_aux_byte`.
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     state.queue.pop()
 }

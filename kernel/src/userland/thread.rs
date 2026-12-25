@@ -326,7 +326,11 @@ pub(crate) fn activate(process: &mut Process) -> bool {
     };
     let active = &mut table.0[index];
     active.state = ThreadState::Running;
-    active.quantum_left = THREAD_QUANTUM_TICKS;
+    // It goes on with what it had left: processes change more often than
+    // threads, and a full quantum each time would starve its siblings.
+    if active.quantum_left == 0 {
+        active.quantum_left = THREAD_QUANTUM_TICKS;
+    }
     process.active_tid = active.tid;
     process.saved_context = active.saved_context();
     process.fpu = active.fpu;

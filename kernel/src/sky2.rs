@@ -36,13 +36,11 @@
 //!   the one marked **[unverified]** in `docs/hardware.md` §1.9 and
 //!   is exactly what the physical boot must confirm first. Interrupts
 //!   (INTx, the 8259 line from config `0x3c`) are a later milestone.
-//! - **Synchronous TX** (the e1000 `TX_POLLS` discipline): `transmit`
-//!   does not return until the status ring reports the frame done,
-//!   bounded by [`TX_POLLS`]. That buys two things: a wedged chip
-//!   fails loudly on the *first* frame instead of after a full ring,
-//!   and **one** TX buffer is enough — the buffer can only be
-//!   rewritten after the DMA read completed. Making TX asynchronous
-//!   later requires one buffer per ring slot.
+//! - **One frame at a time**: `transmit` stays a moment for the status ring
+//!   to report the frame done ([`TX_STAY_US`]), which it normally does. One TX
+//!   buffer is enough, because `can_send` keeps the next frame back until the
+//!   chip has read this one. A frame on its way for [`TX_LIMIT_US`] with the
+//!   link up means a wedged chip, and the stack stops using the card.
 //! - **DMA**: descriptor rings and packet buffers come from the frame
 //!   allocator as *physical* addresses (`memory::alloc` →
 //!   `Frame::start_phys`), identity-mapped by `entry.S` (first 4 GiB)
@@ -117,7 +115,9 @@
 //!    register/step that misbehaved (every poll here is bounded, so
 //!    the failure is a message, never a hang).
 
+use crate::clock;
 use crate::pci::{Scan, read32, write32};
+use crate::wait::Wait;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 use pci::{CMD_BUS_MASTER, CMD_MEMORY_SPACE, MARVELL_VENDOR, SKY2_88E8053, mem_bar_address};
@@ -158,16 +158,17 @@ const RX_DATA_SIZE: u16 = wire::rx_data_size(MTU);
 /// [`RX_DATA_SIZE`], what the chip may DMA into a buffer).
 const BUF_BYTES: usize = 4096;
 
-/// Spin budget for one transmit waiting on its status entry — the
-/// same bound as `e1000::TX_POLLS`. Real silicon flushes the status
-/// FIFO within one 100 µs level-timer period (sky2.c:3417), so the
-/// success path needs a tiny fraction of this; the bound only turns
-/// a wedged chip into `FATAL: sky2: …` instead of a hang.
-const TX_POLLS: u32 = 10_000_000;
-/// SMI (MDIO) poll budget. Linux allows `PHY_RETRIES = 1000` ×
-/// `udelay(10 µs)` = 10 ms per access (sky2.c:40, 157-171); this spin
-/// budget is the same order of magnitude (an MMIO read is ~µs).
-const PHY_POLLS: u32 = 100_000;
+/// How long [`Sky2::transmit`] stays for its status entry. The chip flushes
+/// the status FIFO within a 100 µs timer period (sky2.c:3417), and the largest
+/// frame takes 1.2 ms at 10 Mbps. A frame that needs more is left on its way.
+const TX_STAY_US: u64 = 2_000;
+/// How long a frame may be on its way: several times the longest pause that
+/// the other end can ask for (335 ms at 100 Mbps).
+const TX_LIMIT_US: u64 = 2_000_000;
+/// One SMI (MDIO) access: `PHY_RETRIES = 1000` × `udelay(10 µs)` in Linux
+/// (sky2.c:40, 157-171).
+const PHY_US: u64 = 10_000;
+const BAD_INDEX: &str = "the chip names a receive buffer that does not exist";
 /// Link-auto-negotiation deadline in milliseconds: gigabit AN takes
 /// ~1-3 s; 10 s matches the stack's `OP_DEADLINE_MS` scale.
 const LINK_DEADLINE_MS: u64 = 10_000;
@@ -414,43 +415,12 @@ const PHY_M_AN_RF: u16 = 1 << 13;
 /// SMI PHY address: `PHY_ADDR_MARV = 0` (sky2.h:815).
 const PHY_ADDR_MARV: u8 = 0;
 
-/// How long the error stays on the panel before the reset.
-const FATAL_GRACE_MS: u64 = 15_000;
-
-/// The card is here but unusable: say so on the panel and in the disk log,
-/// then reset. Only the MacBook has this card, and a halt there left a frozen
-/// screen that needed the power button; the one-shot GRUB entry makes the next
-/// boot Debian.
-fn fatal(msg: &str) -> ! {
-    serial_println!("FATAL: sky2: {msg}");
-    crate::logdisk::log(0xDF, msg.as_bytes());
-    serial_println!("sky2: rebooting in {} s", FATAL_GRACE_MS / 1000);
-    // Repaint after the last line: nothing refreshes the panel in the wait.
-    crate::fb::enable_mirror();
-    crate::vga::idle_flush();
-    // With interrupts masked the clock is stopped and a wait would not end.
-    if crate::power::interrupts_enabled() {
-        crate::power::wait_ms(FATAL_GRACE_MS);
-    }
-    crate::power::reboot()
-}
-
-/// Unwrap an SMI result on the boot-critical path: a dead or timed
-/// out SMI bus with a device present fails closed (`FATAL: sky2: …`).
-fn or_fatal<T>(result: Result<T, &'static str>) -> T {
-    match result {
-        Ok(value) => value,
-        Err(msg) => fatal(msg),
-    }
-}
-
 /// Hand out one physical frame as DMA memory; identity map makes
 /// phys == virt (same contract as `e1000::alloc_frame`).
-fn alloc_frame(msg: &'static str) -> *mut u8 {
-    match crate::memory::alloc() {
-        Some(frame) => frame.start_phys() as *mut u8,
-        None => fatal(msg),
-    }
+fn alloc_frame(msg: &'static str) -> Result<*mut u8, &'static str> {
+    crate::memory::alloc()
+        .map(|frame| frame.start_phys() as *mut u8)
+        .ok_or(msg)
 }
 
 // ---------------------------------------------------------------------------
@@ -532,10 +502,14 @@ pub struct Sky2 {
     mac: [u8; 6],
     /// TX list-element ring (one frame).
     tx_le: *mut Le,
-    /// The single synchronous-TX buffer (see module docs: safe
-    /// because `transmit` does not return until the chip reports the
-    /// frame done).
+    /// The single TX buffer (see module docs: `can_send` says when the chip
+    /// is done with it).
     tx_buf: *mut u8,
+    /// The TSC when the frame in `tx_buf` left, while the chip has not
+    /// reported it done: until then the buffer is the chip's.
+    tx_since: Option<u64>,
+    /// Why the card cannot be used any more.
+    failed: Option<&'static str>,
     /// Next TX ring slot to fill / first slot not yet reported done
     /// (the `tx_prod`/`tx_cons` pair of sky2.h:2225-2226).
     tx_prod: u16,
@@ -606,15 +580,26 @@ pub enum LinkState {
     Up { speed_mbps: u16, full_duplex: bool },
 }
 
-/// Probe, enable, identify, reset, bring the rings and PHY up, wait
-/// for link, verify with `SKY2_OK`. Returns `None` **without any
-/// output** when no `11ab:4362` exists (QEMU — the smoke's marker
-/// chain must not move); parks on a present-but-broken device.
-pub fn init(scan: &Scan) -> Option<Sky2> {
+/// The card, ready for the stack. `None` **without any output** when no
+/// `11ab:4362` exists (QEMU — the smoke's marker chain must not move), and
+/// with the reason when it is there and does not work: the machine goes on
+/// without it. `wait_link`: the caller needs the network at once.
+pub fn init(scan: &Scan, wait_link: bool) -> Option<Sky2> {
     let dev = scan.find(MARVELL_VENDOR, SKY2_88E8053)?;
     serial_println!("sky2: found at {}", dev.location);
-    let loc = dev.location;
+    match bring_up(dev.location, wait_link) {
+        Ok(card) => Some(card),
+        Err(why) => {
+            serial_println!("sky2: the card does not work: {why}");
+            crate::logdisk::log(0xDF, why.as_bytes());
+            None
+        }
+    }
+}
 
+/// Enable, identify, reset, bring the rings and PHY up, `SKY2_OK`. What a
+/// failure leaves behind is never used again, so a late DMA hurts nobody.
+fn bring_up(loc: pci::Location, wait_link: bool) -> Result<Sky2, &'static str> {
     // --- BARs and command register --------------------------------------
     // BAR0 is 64-bit non-prefetchable (measured; sky2.c:4896 maps
     // exactly 0x4000 bytes of it); BAR2 is the 256-byte I/O window
@@ -622,17 +607,17 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
     let bar0 = read32(loc, 0x10);
     let bar1 = read32(loc, 0x14);
     let Some(mmio) = mem_bar_address(bar0, bar1) else {
-        fatal("memory BAR missing or unassigned");
+        return Err("memory BAR missing or unassigned");
     };
     if mmio >= (1u64 << 32) {
         // entry.S identity-maps 4 GiB only — honest constraint, not a guess.
-        fatal("memory BAR is above 4 GiB (outside the identity map)");
+        return Err("memory BAR is above 4 GiB (outside the identity map)");
     }
     let bar2 = read32(loc, 0x18);
     if bar2 & 1 == 0 {
         // Measured as an I/O BAR; anything else means we decoded the
         // wrong function or the firmware left it unassigned.
-        fatal("BAR2 is not an assigned I/O BAR");
+        return Err("BAR2 is not an assigned I/O BAR");
     }
     let io_base = bar2 & !0x3;
     serial_println!(
@@ -652,7 +637,7 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
     );
     let cmd_after = read32(loc, 0x04) as u16;
     if cmd_after & want as u16 != want as u16 {
-        fatal("could not enable I/O + memory + bus master");
+        return Err("could not enable I/O + memory + bus master");
     }
 
     // --- Identification (sky2_init, sky2.c:3120-3226) --------------------
@@ -663,19 +648,19 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
     let chip_id = mmio_read8(mmio, B2_CHIP_ID); // sky2.c:3129
     let chip_rev = (mmio_read8(mmio, B2_MAC_CFG) & CFG_CHIP_R_MSK) >> 4; // sky2.c:3130
     if chip_id == 0xFF {
-        fatal("BAR0 reads 0xff — MMIO not decoded");
+        return Err("BAR0 reads 0xff — MMIO not decoded");
     }
     if chip_id != CHIP_ID_YUKON_EC {
-        fatal("unsupported chip id (only Yukon-EC / 88E8053 is driven)");
+        return Err("unsupported chip id (only Yukon-EC / 88E8053 is driven)");
     }
     if chip_rev == CHIP_REV_YU_EC_A1 {
         // sky2.c:3157-3161 rejects this revision outright.
-        fatal("unsupported revision Yukon-EC rev A1");
+        return Err("unsupported revision Yukon-EC rev A1");
     }
     let pmd_type = mmio_read8(mmio, B2_PMD_TYP);
     if matches!(pmd_type, b'L' | b'S' | b'P') {
         // sky2.c:3211-3213: fibre PHY — out of scope (copper only).
-        fatal("fibre PMD type — copper only");
+        return Err("fibre PMD type — copper only");
     }
     // Port count (sky2.c:3216-3220); the 88E8053 is single-port, but
     // read it rather than assume.
@@ -688,7 +673,7 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
             1u8
         };
     if ports != 1 {
-        fatal("dual-port chip — only port 0 is driven");
+        return Err("dual-port chip — only port 0 is driven");
     }
     let ram_blocks = mmio_read8(mmio, B2_E_0); // 4 KiB blocks (sky2.c:3222)
     let ram_kb = u16::from(ram_blocks) * 4;
@@ -697,7 +682,7 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
     );
 
     // --- Status ring, allocated like sky2_probe (sky2.c:4908-4911) -------
-    let st_le = alloc_frame("out of frames (status ring)");
+    let st_le = alloc_frame("out of frames (status ring)")?;
     // SAFETY: fresh private frame; STATUS_SIZE × 8 = 4096 fits it and
     // the 4 KiB frame base is 8-byte aligned (the ring ABI).
     unsafe {
@@ -716,7 +701,7 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
         // Linux substitutes a random address (sky2.c:4671-4678); we
         // fail closed instead — no CSPRNG has run at probe time and a
         // silent random MAC would be untraceable on the wire.
-        fatal("MAC from B2_MAC_1 is zero/broadcast/multicast");
+        return Err("MAC from B2_MAC_1 is zero/broadcast/multicast");
     }
     if wire::locally_administered(&mac) {
         serial_println!("sky2: note: locally-administered MAC (U/L bit set)");
@@ -732,13 +717,13 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
     );
 
     // --- DMA rings (frame allocator → physical, identity-mapped) ---------
-    let tx_le = alloc_frame("out of frames (TX ring)").cast::<Le>();
-    let tx_buf = alloc_frame("out of frames (TX buffer)");
-    let rx_le = alloc_frame("out of frames (RX ring)").cast::<Le>();
-    let rx_saved = alloc_frame("out of frames (RX scratch)");
+    let tx_le = alloc_frame("out of frames (TX ring)")?.cast::<Le>();
+    let tx_buf = alloc_frame("out of frames (TX buffer)")?;
+    let rx_le = alloc_frame("out of frames (RX ring)")?.cast::<Le>();
+    let rx_saved = alloc_frame("out of frames (RX scratch)")?;
     let mut rx_bufs = [core::ptr::null_mut(); RX_BUFFERS as usize];
     for buf in rx_bufs.iter_mut() {
-        *buf = alloc_frame("out of frames (RX buffer)");
+        *buf = alloc_frame("out of frames (RX buffer)")?;
     }
 
     // tx_init (sky2.c:1108-1117): the first element initializes the
@@ -758,6 +743,8 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
         mac,
         tx_le,
         tx_buf,
+        tx_since: None,
+        failed: None,
         tx_prod: 1,
         tx_cons: 0,
         tx_last_upper: 0,
@@ -786,7 +773,7 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
     };
 
     // --- MAC/PHY/FIFO bring-up (sky2_hw_up → sky2_mac_init) -------------
-    sky2.mac_init();
+    sky2.mac_init()?;
     // RAM buffer partition (sky2_hw_up, sky2.c:1673-1694) when the
     // chip reports internal RAM.
     if let Some(part) = wire::ram_buffer_layout(ram_kb) {
@@ -801,15 +788,15 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
     sky2.prefetch_init(Q_XA1, tx_le as u64, TX_RING - 1);
 
     // --- RX queue: qset, prefetch, buffers, truncation (sky2_rx_start) ---
-    sky2.rx_start();
+    sky2.rx_start()?;
 
     // --- Link: wait for auto-negotiation, then sky2_link_up -------------
     let deadline = crate::clock::now_ms() + LINK_DEADLINE_MS;
-    while !or_fatal(sky2.try_link()) {
-        if crate::clock::now_ms() > deadline {
+    while !sky2.try_link()? {
+        if !wait_link || crate::clock::now_ms() > deadline {
             // Not a fault: the machine works without a network, and
             // `watch_link` picks the cable up when it is plugged in.
-            serial_println!("sky2: no link - continuing without a network");
+            serial_println!("sky2: no link yet");
             crate::logdisk::log(0xDF, b"no link");
             break;
         }
@@ -828,7 +815,7 @@ pub fn init(scan: &Scan) -> Option<Sky2> {
     );
     serial_println!("SKY2_OK"); // printed only on real hardware (module docs)
 
-    Some(sky2)
+    Ok(sky2)
 }
 
 /// `sky2_reset` (sky2.c:3228-3421) for port 0, minus the chip-family
@@ -933,7 +920,7 @@ fn sky2_reset(mmio: u64, st_le: *mut u8) {
 }
 
 impl Sky2 {
-    // --- SMI (MDIO) access — sky2.c:152-206, bounded by PHY_POLLS -------
+    // --- SMI (MDIO) access — sky2.c:152-206, bounded by PHY_US -------
 
     /// Read one PHY register over SMI. `Err` on a dead bus (`0xffff`)
     /// or a poll timeout — callers on the boot-critical path turn
@@ -944,7 +931,8 @@ impl Sky2 {
             gma(GM_SMI_CTRL),
             wire::smi_ctrl(PHY_ADDR_MARV, reg, true),
         );
-        for _ in 0..PHY_POLLS {
+        let mut wait = Wait::up_to(PHY_US);
+        while wait.again() {
             let ctrl = mmio_read16(self.mmio, gma(GM_SMI_CTRL));
             if wire::smi_dead(ctrl) {
                 return Err("SMI read path dead (ctrl = 0xffff)");
@@ -952,7 +940,6 @@ impl Sky2 {
             if wire::smi_read_done(ctrl) {
                 return Ok(mmio_read16(self.mmio, gma(GM_SMI_DATA)));
             }
-            core::hint::spin_loop();
         }
         Err("SMI read timed out")
     }
@@ -965,7 +952,8 @@ impl Sky2 {
             gma(GM_SMI_CTRL),
             wire::smi_ctrl(PHY_ADDR_MARV, reg, false),
         );
-        for _ in 0..PHY_POLLS {
+        let mut wait = Wait::up_to(PHY_US);
+        while wait.again() {
             let ctrl = mmio_read16(self.mmio, gma(GM_SMI_CTRL));
             if wire::smi_dead(ctrl) {
                 return Err("SMI write path dead (ctrl = 0xffff)");
@@ -973,7 +961,6 @@ impl Sky2 {
             if !wire::smi_busy(ctrl) {
                 return Ok(());
             }
-            core::hint::spin_loop();
         }
         Err("SMI write timed out")
     }
@@ -983,7 +970,7 @@ impl Sky2 {
     /// GMAC/GPHY reset, PHY power-up + id check + auto-negotiation
     /// setup, MIB clear, MAC addresses, TX/RX parameters, MAC FIFOs
     /// — the port-0 subset of `sky2_mac_init`.
-    fn mac_init(&self) {
+    fn mac_init(&self) -> Result<(), &'static str> {
         let mmio = self.mmio;
         // GPHY/GMAC reset + stale IRQ sources (sky2.c:902-914).
         mmio_write8(mmio, SK_GPHY_CTRL, GPC_RST_SET);
@@ -1004,10 +991,10 @@ impl Sky2 {
         // Prove the SMI path with the PHY ids before trusting it for
         // the whole init (sky2.c:905-910 does the same cross-check on
         // Yukon-XL). ID0 must be Marvell's OUI; ID1 is reported.
-        let id0 = or_fatal(self.smi_read(PHY_MARV_ID0));
-        let id1 = or_fatal(self.smi_read(PHY_MARV_ID1));
+        let id0 = self.smi_read(PHY_MARV_ID0)?;
+        let id1 = self.smi_read(PHY_MARV_ID1)?;
         if !wire::is_marvell_phy(id0) {
-            fatal("PHY ID0 is not a Marvell OUI — SMI broken?");
+            return Err("PHY ID0 is not a Marvell OUI — SMI broken?");
         }
         if !wire::is_yukon_ec_phy(id1) {
             // Not fatal: any Marvell PHY is driven the same way here;
@@ -1020,7 +1007,7 @@ impl Sky2 {
             serial_println!("sky2: PHY id {id0:#06x}/{id1:#06x}");
         }
 
-        self.phy_init();
+        self.phy_init()?;
 
         // MIB clear (sky2.c:935-941): latch clear mode, read every
         // counter, restore.
@@ -1066,6 +1053,7 @@ impl Sky2 {
             mmio_write16(mmio, SK_RX_GMF_LP_THR, 768 / 8);
             mmio_write32(mmio, SK_TX_GMF_CTRL_T, TX_STFW_ENA);
         }
+        Ok(())
     }
 
     /// Auto-negotiation setup for copper gigabit (the EC subset of
@@ -1073,11 +1061,11 @@ impl Sky2 {
     /// PHY_CTRL energy-detect/crossover, advertisement of 10/100/1000
     /// with pause both directions, restart AN. LED programming is
     /// skipped (cosmetic, sky2.c:474-623; module docs).
-    fn phy_init(&self) {
-        let ext = or_fatal(self.smi_read(PHY_MARV_EXT_CTRL));
-        or_fatal(self.smi_write(PHY_MARV_EXT_CTRL, wire::phy_ext_ctrl_ec(ext)));
-        let ctrl = or_fatal(self.smi_read(PHY_MARV_PHY_CTRL));
-        or_fatal(self.smi_write(PHY_MARV_PHY_CTRL, wire::phy_specific_ctrl_gig(ctrl)));
+    fn phy_init(&self) -> Result<(), &'static str> {
+        let ext = self.smi_read(PHY_MARV_EXT_CTRL)?;
+        self.smi_write(PHY_MARV_EXT_CTRL, wire::phy_ext_ctrl_ec(ext))?;
+        let ctrl = self.smi_read(PHY_MARV_PHY_CTRL)?;
+        self.smi_write(PHY_MARV_PHY_CTRL, wire::phy_specific_ctrl_gig(ctrl))?;
 
         // GM_GP_CTRL ← 0: leave auto-update of speed/duplex/flow
         // control enabled (with SKY2_FLAG_AUTO_PAUSE the pause bits
@@ -1085,13 +1073,14 @@ impl Sky2 {
         mmio_write16(self.mmio, gma(GM_GP_CTRL), 0);
         // sky2.c:458-470: 1000-t control, advertisement, then the
         // PHY control word that restarts auto-negotiation.
-        or_fatal(self.smi_write(PHY_MARV_1000T_CTRL, wire::phy_1000t_ctrl()));
-        or_fatal(self.smi_write(PHY_MARV_AUNE_ADV, wire::phy_advertisement()));
-        or_fatal(self.smi_write(PHY_MARV_CTRL, wire::phy_ctrl_autoneg()));
+        self.smi_write(PHY_MARV_1000T_CTRL, wire::phy_1000t_ctrl())?;
+        self.smi_write(PHY_MARV_AUNE_ADV, wire::phy_advertisement())?;
+        self.smi_write(PHY_MARV_CTRL, wire::phy_ctrl_autoneg())?;
         // sky2.c:677-682: mask for "AN complete" (we poll
         // PHY_MARV_PHY_STAT directly; the mask only arms the latch
         // the future IRQ milestone will read).
-        or_fatal(self.smi_write(PHY_MARV_INT_MASK, PHY_M_IS_AN_COMPL));
+        self.smi_write(PHY_MARV_INT_MASK, PHY_M_IS_AN_COMPL)?;
+        Ok(())
     }
 
     /// Write the station address into GM_SRC_ADDR_{1,2}L/M/H —
@@ -1171,7 +1160,7 @@ impl Sky2 {
     /// `sky2_rx_start` (sky2.c:1518-1571): qset, PCIe watermark,
     /// prefetch the RX ring, submit one element pair per buffer, arm
     /// oversize truncation, publish the producer index.
-    fn rx_start(&mut self) {
+    fn rx_start(&mut self) -> Result<(), &'static str> {
         let mmio = self.mmio;
         self.qset(Q_R1);
         // "On PCI express lowering the watermark gives better
@@ -1185,10 +1174,7 @@ impl Sky2 {
         // sky2_rx_add does on 64-bit builds, sky2.c:1184-1197) and an
         // OP_PACKET element of RX_DATA_SIZE bytes.
         for i in 0..RX_BUFFERS {
-            let buf = match self.rx_bufs.get(usize::from(i)) {
-                Some(&b) => b,
-                None => fatal("rx buffer index out of range"),
-            };
+            let buf = *self.rx_bufs.get(usize::from(i)).ok_or(BAD_INDEX)?;
             // SAFETY: rx_le ring frame (see struct docs); rx_put stays
             // < RX_LE_RING (only 2 × RX_BUFFERS = 64 elements are
             // written before the first wrap, and wraps only recycle
@@ -1218,6 +1204,7 @@ impl Sky2 {
 
         // Tell the chip about the buffers (sky2_rx_update, sky2.c:1480-1483).
         self.put_idx(Q_R1, self.rx_put);
+        Ok(())
     }
 
     /// `sky2_link_up` (sky2.c:2171-2201): IPG for the negotiated
@@ -1337,9 +1324,9 @@ impl Sky2 {
     /// pair at `rx_put`, then publish — the `sky2_rx_submit` +
     /// `sky2_rx_update` pair (sky2.c:1184-1197, 1480-1483).
     fn resubmit_rx(&mut self, buf_idx: u8) {
-        let buf = match self.rx_bufs.get(usize::from(buf_idx)) {
-            Some(&b) => b,
-            None => fatal("rx buffer index out of range"),
+        let Some(&buf) = self.rx_bufs.get(usize::from(buf_idx)) else {
+            self.failed = Some(BAD_INDEX);
+            return;
         };
         let put = self.rx_put;
         let second = next_index(put, RX_LE_RING);
@@ -1378,17 +1365,17 @@ impl Sky2 {
                 wire::StatusEntry::Rx { len } => {
                     let b = self.rx_status_next;
                     self.rx_status_next = next_buffer(b);
+                    let Some(&from) = self.rx_bufs.get(usize::from(b)) else {
+                        self.failed = Some(BAD_INDEX);
+                        break;
+                    };
                     if let Some(n) = len {
                         if self.rx_saved_len == 0 {
                             let n = core::cmp::min(usize::from(n), usize::from(RX_DATA_SIZE));
                             // SAFETY: rx_saved is our private frame
                             // (BUF_BYTES ≥ RX_DATA_SIZE ≥ n).
                             unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    self.rx_bufs[usize::from(b)],
-                                    self.rx_saved,
-                                    n,
-                                );
+                                core::ptr::copy_nonoverlapping(from, self.rx_saved, n);
                             }
                             self.rx_saved_len = n;
                         } else {
@@ -1414,8 +1401,7 @@ impl Sky2 {
         self.mac
     }
 
-    /// Send one Ethernet frame and wait — bounded — for the status
-    /// ring to report it done (synchronous TX, module docs).
+    /// Send one Ethernet frame, after [`Self::can_send`] said yes.
     pub fn transmit(&mut self, frame: &[u8]) -> Result<(), &'static str> {
         let len = frame.len();
 
@@ -1434,6 +1420,9 @@ impl Sky2 {
         }
         if !self.link_up {
             return Ok(()); // no cable: lost, like any frame on a dead wire
+        }
+        if self.tx_since.is_some() {
+            return Err("the TX buffer is still the chip's");
         }
         // SAFETY: `tx_buf` is our private frame and `frame.len()`
         // was checked above, so the copy cannot leave the 4 KiB frame.
@@ -1467,9 +1456,12 @@ impl Sky2 {
         self.tx_prod = slot;
         self.put_idx(Q_XA1, self.tx_prod);
 
-        for _ in 0..TX_POLLS {
+        self.tx_since = Some(clock::counter());
+        let mut wait = Wait::up_to(TX_STAY_US);
+        while wait.again() {
             self.drain_for_tx();
             if self.tx_cons == self.tx_prod {
+                self.tx_since = None;
                 // Record success by size class (Issue #1)
                 match len {
                     0..=512 => self.tx_small_success.fetch_add(1, Ordering::Relaxed),
@@ -1479,15 +1471,44 @@ impl Sky2 {
                 };
                 return Ok(()); // chip is done reading our buffer
             }
-            core::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    /// Is the TX buffer free? `Err`: the card cannot be used any more.
+    pub fn can_send(&mut self) -> Result<bool, &'static str> {
+        if let Some(why) = self.failed {
+            return Err(why);
+        }
+        let Some(since) = self.tx_since else {
+            return Ok(true);
+        };
+        self.drain_for_tx();
+        if self.tx_cons == self.tx_prod {
+            self.tx_since = None;
+            return Ok(true);
+        }
+        if !self.link_up {
+            return Ok(true); // `transmit` drops it without touching the buffer
+        }
+        let on_its_way = clock::counts_to_us(clock::counter().saturating_sub(since));
+        if on_its_way < TX_LIMIT_US {
+            return Ok(false);
         }
         self.tx_errors.fetch_add(1, Ordering::Relaxed);
         if self.link() == LinkState::Down {
             serial_println!("sky2: link lost");
             self.link_up = false;
-            return Ok(());
+            return Ok(true);
         }
         Err("TX descriptor never reported done")
+    }
+
+    /// Stop the chip for good: held in reset it reads and writes no memory.
+    pub fn stop(&mut self) {
+        self.link_up = false;
+        mmio_write8(self.mmio, B0_CTST, CS_RST_SET);
+        let _ = mmio_read8(self.mmio, B0_CTST);
     }
 
     /// Poll for one received frame: the oldest frame first (a scratch
@@ -1495,6 +1516,9 @@ impl Sky2 {
     /// still holds), then the status ring. Copies into `buf` and
     /// returns the length, or `None` when nothing has arrived.
     pub fn receive(&mut self, buf: &mut [u8]) -> Option<usize> {
+        if self.failed.is_some() {
+            return None;
+        }
         self.watch_link();
         if self.rx_saved_len > 0 {
             let n = core::cmp::min(self.rx_saved_len, buf.len());
@@ -1516,16 +1540,16 @@ impl Sky2 {
                     self.rx_status_next = next_buffer(b);
                     let n = core::cmp::min(usize::from(n), usize::from(RX_DATA_SIZE));
                     let len = core::cmp::min(n, buf.len());
+                    let Some(&from) = self.rx_bufs.get(usize::from(b)) else {
+                        self.failed = Some(BAD_INDEX);
+                        return None;
+                    };
                     // SAFETY: rx_bufs[b] is our private 4 KiB frame;
                     // the chip DMA'd at most RX_DATA_SIZE bytes into
                     // it (element length + truncation threshold), and
                     // len ≤ buf.len().
                     unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            self.rx_bufs[usize::from(b)],
-                            buf.as_mut_ptr(),
-                            len,
-                        );
+                        core::ptr::copy_nonoverlapping(from, buf.as_mut_ptr(), len);
                     }
                     self.resubmit_rx(b);
                     self.ack_status(processed);

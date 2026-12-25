@@ -719,15 +719,27 @@ pub(crate) mod tests {
 
         let resolve = live_block_after(&netstack, "pub fn resolve(", "netstack.rs");
         assert!(resolve.contains("wait_for_network("));
-        for (path, waits) in [
-            ("kernel/src/tls.rs", 4),
-            ("kernel/src/userland/net.rs", 2),
-            ("kernel/src/userland/socket.rs", 1),
-        ] {
+        for (path, waits) in [("kernel/src/tls.rs", 4), ("kernel/src/userland/net.rs", 1)] {
             assert!(
                 code(path).matches("wait_for_network(&mut idle)").count() >= waits,
                 "{path}: a network wait lost its sleep"
             );
+        }
+
+        // Data moves or it does not: only a connection is waited for.
+        for path in [
+            "kernel/src/userland/net.rs",
+            "kernel/src/userland/socket.rs",
+        ] {
+            let source = code(path);
+            for call in ["fn sys_send(", "fn sys_recv("] {
+                let body = live_block_after(&source, call, path);
+                assert!(!body.contains("wait_for_network("), "{path}: {call} waits");
+            }
+        }
+        let net = code("kernel/src/userland/net.rs");
+        for call in ["fn sys_send(", "fn sys_recv("] {
+            assert!(live_block_after(&net, call, "net.rs").contains("tls::at_once("));
         }
 
         let services = code("kernel/src/services.rs");
@@ -811,8 +823,11 @@ pub(crate) mod tests {
                 "pointer_move must stay motion-only (D-44 §7-2): found {forbidden:?}"
             );
         }
+        let follow = live_block_after(&compositor, "fn follow_pointer(", "compositor.rs");
         assert!(
-            body.contains("self.cursor_moved = true"),
+            body.contains("POINTER_MOVED.store(true")
+                && follow.contains("POINTER_MOVED.swap(false")
+                && follow.contains("self.cursor_moved = true"),
             "a motion must still request the pointer repaint (D-53: the flag the \
              cursor-only present consumes)"
         );

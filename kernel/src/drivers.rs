@@ -18,6 +18,11 @@ pub(crate) fn nic_is_up(kind: &str) {
     NIC.store(id, Ordering::Relaxed);
 }
 
+/// The card stopped working: from now on it counts as one without a driver.
+pub(crate) fn nic_is_off() {
+    NIC.store(0, Ordering::Relaxed);
+}
+
 /// True only for a device a driver in this kernel brought up in this boot.
 /// The AR5418 is not here: its identity probe is not a working driver (#27).
 pub(crate) fn covers(dev: &pci::Device) -> bool {

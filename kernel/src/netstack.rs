@@ -21,8 +21,9 @@
 use crate::clock;
 use crate::e1000::E1000;
 use crate::sky2::Sky2;
+use crate::userland::turn;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use net::http;
 use net::{SLIRP_GATEWAY, SLIRP_GUEST_IP};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
@@ -46,6 +47,8 @@ pub use crate::sky2::LinkState;
 pub const OP_DEADLINE_MS: u64 = 10_000;
 /// Time between two DHCP attempts after nobody answered one.
 const DHCP_RETRY_MS: u64 = 30_000;
+/// How long two ends take to agree on a speed.
+const LINK_MS: u64 = 5_000;
 /// Echo identity used everywhere (boot proof and shell `ping`): the
 /// ICMP socket is bound to it once, so replies with other ids are
 /// filtered by smoltcp itself.
@@ -192,9 +195,44 @@ impl Nic {
     /// Can frames leave the machine? Costs no hardware access.
     pub fn has_link(&self) -> bool {
         match self {
+            _ if NIC_OFF.load(Ordering::Relaxed) => false,
             Nic::E1000 { .. } => true,
             Nic::Sky2 { dev, .. } => dev.has_link(),
         }
+    }
+
+    /// Can the card take a frame now?
+    fn ready(&mut self) -> bool {
+        if NIC_OFF.load(Ordering::Relaxed) {
+            return false;
+        }
+        let ready = match self {
+            Nic::E1000 { dev, .. } => dev.can_send(),
+            Nic::Sky2 { dev, .. } => dev.can_send(),
+        };
+        ready.unwrap_or_else(|why| {
+            self.broken(why);
+            false
+        })
+    }
+
+    /// The card cannot be trusted any more. A boot proof stops here. With
+    /// somebody at the machine the card is switched off, so that it touches no
+    /// memory, and listed as one that does not work.
+    fn broken(&mut self, why: &str) {
+        if !SOFT_TX.load(Ordering::Relaxed) {
+            serial_println!("FATAL: {}: {why}", self.kind());
+            crate::halt();
+        }
+        if NIC_OFF.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        match self {
+            Nic::E1000 { dev, .. } => dev.stop(),
+            Nic::Sky2 { dev, .. } => dev.stop(),
+        }
+        crate::drivers::nic_is_off();
+        serial_println!("net: {} switched off: {why}", self.kind());
     }
 
     /// RX frames the driver had to drop, when it keeps a counter
@@ -245,16 +283,13 @@ pub struct Tx<'a> {
     nic: &'a mut Nic,
 }
 
-/// The tab shell's **soft-TX** mode (packet 46 §8 F1). There, a broken
-/// transmit ring would freeze a machine somebody is using, with no serial. So
-/// a transmit error is logged (bounded) and the frame dropped, whether the
-/// services pump or a process sent it. Every other boot keeps the fail-closed
-/// halt: only `services::arm` turns this on, and nothing turns it off.
-static SOFT_TX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Frames dropped in soft-TX mode, and how many of them were logged. A
-/// dead sky2 would otherwise print once per retransmit and crawl.
-static SOFT_TX_DROPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-const SOFT_TX_LOG_LIMIT: u32 = 3;
+/// Somebody uses this machine: the desktop or the tab shell runs. There a
+/// broken network card is switched off and everything else goes on
+/// ([`Nic::broken`]). Every other boot is a proof and keeps the fail-closed
+/// halt. Nothing turns this off.
+static SOFT_TX: AtomicBool = AtomicBool::new(false);
+/// The card was switched off for good.
+static NIC_OFF: AtomicBool = AtomicBool::new(false);
 
 /// Driver-boundary frame counters (D-53). Incremented at `Nic::send_frame`
 /// and `Nic::recv_frame` — the one place every NIC shares — so `tx` counts
@@ -275,9 +310,9 @@ pub fn frame_counters() -> (u64, u64, u64) {
     )
 }
 
-/// Turn the soft-TX mode on for the rest of this boot.
+/// See [`SOFT_TX`].
 pub(crate) fn set_soft_tx() {
-    SOFT_TX.store(true, core::sync::atomic::Ordering::Relaxed);
+    SOFT_TX.store(true, Ordering::Relaxed);
 }
 
 impl TxToken for Tx<'_> {
@@ -288,29 +323,16 @@ impl TxToken for Tx<'_> {
         let mut buf = [0u8; FRAME];
         let result = f(&mut buf[..len]);
         if let Err(e) = self.nic.send_frame(&buf[..len]) {
-            if SOFT_TX.load(core::sync::atomic::Ordering::Relaxed) {
-                // Pump mode: a broken ring must not take the shell down.
-                // Bounded logging keeps a dead NIC from flooding serial.
-                let dropped = SOFT_TX_DROPS
-                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                    .saturating_add(1);
-                if dropped <= SOFT_TX_LOG_LIMIT {
-                    serial_println!(
-                        "net: soft-tx drop #{}: {}: {e} (pump mode; shell kept alive)",
-                        dropped,
-                        self.nic.kind()
-                    );
-                }
-            } else {
-                // Boot-time policy: a ring that never completes is fatal,
-                // exactly as every other transmit path in this driver.
-                // (`kind()` keeps the historical `FATAL: e1000: …` text
-                // on the QEMU path byte-identical.)
-                serial_println!("FATAL: {}: {e}", self.nic.kind());
-                crate::halt();
-            }
+            self.nic.broken(e);
         }
         result
+    }
+}
+impl Nic {
+    /// Let the next poll take frames again. Whoever polls the interface calls
+    /// this first, or it hears nothing.
+    pub(crate) fn refill(&mut self) {
+        RX_LEFT.store(RX_PER_POLL, Ordering::Relaxed);
     }
 }
 
@@ -325,6 +347,11 @@ impl Device for Nic {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Rx, Tx<'_>)> {
+        let left = RX_LEFT.load(Ordering::Relaxed);
+        if left == 0 || !self.ready() {
+            return None; // no turn, or an answer could not leave: the frame waits
+        }
+        RX_LEFT.store(left - 1, Ordering::Relaxed);
         let mut frame = [0u8; FRAME];
         let len = self.recv_frame(&mut frame)?;
         self.sniff_arp_reply(&frame[..len]);
@@ -332,7 +359,7 @@ impl Device for Nic {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Tx<'_>> {
-        Some(Tx { nic: self })
+        self.ready().then_some(Tx { nic: self })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -359,7 +386,8 @@ pub struct LeaseInfo {
 /// Fruitless polls before [`wait_for_network`] sleeps: a reply from the local
 /// network arrives well within them.
 const BUSY_POLLS: u32 = 1024;
-/// A system call is sleeping in the middle of using the stack.
+/// A system call is sleeping in the middle of using the stack. Other programs
+/// may be running, and must not touch it.
 static WAITING: AtomicBool = AtomicBool::new(false);
 
 /// One step of a loop that polls the stack until something arrives. `idle`
@@ -375,11 +403,32 @@ pub(crate) fn wait_for_network(idle: &mut u32) {
         return;
     }
     WAITING.store(true, Ordering::Relaxed);
-    // SAFETY: interrupts are only off here inside a system call, long after
-    // the timer was armed. No scheduler borrow is live in a network wait, and
-    // the timer's own use of the stack is held off by `WAITING`.
-    unsafe { crate::power::idle_syscall() };
+    if turn::may_share() {
+        turn::pause(crate::pit::ticks() + 1);
+    } else {
+        // SAFETY: interrupts are only off here inside a system call, long after
+        // the timer was armed. No scheduler borrow is live in a network wait,
+        // and the timer's own use of the stack is held off by `WAITING`.
+        unsafe { crate::power::idle_syscall() };
+    }
     WAITING.store(false, Ordering::Relaxed);
+}
+
+/// Is it time to give up a wait? Also when its program was ended meanwhile.
+pub(crate) fn is_late(deadline_ms: u64) -> bool {
+    clock::now_ms() > deadline_ms || turn::dying()
+}
+
+/// Wait until no other program is in the middle of using the stack. `false`
+/// when this one cannot wait for it. Within a [`turn::Operation`].
+pub(crate) fn wait_until_free() -> bool {
+    while in_use() {
+        if !turn::may_share() || turn::dying() {
+            return false;
+        }
+        turn::pause(crate::pit::ticks() + 1);
+    }
+    true
 }
 
 /// Set while a remote command runs with interrupts enabled.
@@ -394,8 +443,18 @@ pub(crate) fn hold(on: bool) {
 /// Is a system call holding the stack with interrupts enabled? The timer must
 /// not touch it.
 pub(crate) fn in_use() -> bool {
-    WAITING.load(Ordering::Relaxed) || HELD.load(Ordering::Relaxed)
+    WAITING.load(Ordering::Relaxed) || held()
 }
+
+/// Is a remote command running?
+pub(crate) fn held() -> bool {
+    HELD.load(Ordering::Relaxed)
+}
+
+/// Frames that the current poll may still take. A flood must not keep the
+/// kernel, and least of all the timer tick, from everything else.
+static RX_LEFT: AtomicU32 = AtomicU32::new(0);
+const RX_PER_POLL: u32 = 64;
 
 /// One TCP receive buffer. It caps a download at one buffer per round trip,
 /// and stays below what the NIC rings hold between two polls.
@@ -611,6 +670,8 @@ pub struct Stack {
     lazy_dhcp_deadline: u64,
     /// See [`Self::use_dhcp`].
     dhcp_on_demand: bool,
+    /// Until then a link that is not up yet may still come.
+    link_due_ms: u64,
     /// No new DHCP attempt before this time.
     dhcp_retry_ms: u64,
     /// The network may have changed since the lease.
@@ -801,6 +862,7 @@ impl Stack {
             lazy_dhcp_active: false,
             lazy_dhcp_deadline: 0,
             dhcp_on_demand: false,
+            link_due_ms: 0,
             dhcp_retry_ms: 0,
             lease_doubtful: false,
             lazy_dhcp_state: mmpolicy::DHCP_PENDING,
@@ -853,6 +915,7 @@ impl Stack {
     /// the screenshot pump right after it, likewise inert until an
     /// authenticated exec armed the one-shot port (packet 46).
     pub fn poll(&mut self) {
+        self.dev.refill();
         self.iface
             .poll(clock::now(), &mut self.dev, &mut self.sockets);
         crate::netlog::pump(self);
@@ -1188,6 +1251,7 @@ impl Stack {
     /// needs one: starting the machine never waits for a network.
     pub fn use_dhcp(&mut self) {
         self.dhcp_on_demand = true;
+        self.link_due_ms = clock::now_ms() + LINK_MS;
     }
 
     /// Does this machine have an address to talk from? After
@@ -1196,13 +1260,25 @@ impl Stack {
         if !self.dhcp_on_demand || (self.has_lease() && !self.lease_doubtful) {
             return true;
         }
-        self.poll(); // notices a cable plugged in since
-        if !self.dev.has_link() {
-            return false;
+        // Notices a cable plugged in since. Nobody waited for the card while
+        // the machine started, so it may still be talking to the other end.
+        let mut idle = 0;
+        loop {
+            self.poll();
+            if self.dev.has_link() {
+                break;
+            }
+            if is_late(self.link_due_ms) {
+                return false;
+            }
+            wait_for_network(&mut idle);
         }
         if clock::now_ms() >= self.dhcp_retry_ms {
             // Each attempt holds up the program that needed it.
             let _ = self.acquire_lease();
+            if turn::dying() {
+                return false; // cut short: that says nothing about the network
+            }
             self.dhcp_retry_ms = clock::now_ms() + DHCP_RETRY_MS;
         }
         // An address in doubt is better than none.
@@ -1232,7 +1308,7 @@ impl Stack {
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         let mut lease = None;
         let mut idle = 0;
-        while lease.is_none() && clock::now_ms() <= deadline {
+        while lease.is_none() && !is_late(deadline) {
             self.poll();
             wait_for_network(&mut idle);
             if let Some(DhcpEvent::Configured(config)) =
@@ -1306,7 +1382,7 @@ impl Stack {
                     };
                 }
                 Err(GetQueryResultError::Pending) => {
-                    if clock::now_ms() > deadline {
+                    if is_late(deadline) {
                         dns_sock.cancel_query(query);
                         return None;
                     }

@@ -13,7 +13,9 @@
 //! (ring bring-up order + RDT-reclaim pattern), charmOS docs (legacy
 //! descriptor layouts).
 
+use crate::clock;
 use crate::pci::{Scan, read32, write32};
+use crate::wait::Wait;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 use pci::{CMD_BUS_MASTER, CMD_MEMORY_SPACE, E1000_82540EM, INTEL_VENDOR, mem_bar_address};
@@ -81,13 +83,10 @@ const N_DESC: usize = 16;
 /// Bytes usable per TX/RX buffer (RX capped by RCTL.BSIZE = 2048; we
 /// allocate full 4 KiB frames anyway).
 const BUF_BYTES: usize = 4096;
-/// Spin budget for one transmit (waiting on the DD bit). TCG answers
-/// in microseconds; this bounds the failure path instead of hanging.
-pub(crate) const TX_POLLS: u32 = 10_000_000;
-
-/// Poll attempts for an EEPROM read (QEMU answers immediately; real
-/// silicon takes microseconds — spin, never sleep).
-const EEPROM_POLLS: u32 = 100_000;
+/// How long the card may take for the oldest frame in the ring.
+const TX_LIMIT_US: u64 = 2_000_000;
+/// An EEPROM read takes microseconds.
+const EEPROM_US: u64 = 10_000;
 
 // --- Descriptor layouts (Linux `struct e1000_{tx,rx}_desc`, charmOS) --
 #[repr(C)]
@@ -134,12 +133,12 @@ fn eeprom_read(base: u64, word: u8) -> Option<u16> {
         EERD,
         (u32::from(word) << EERD_ADDR_SHIFT) | EERD_START,
     );
-    for _ in 0..EEPROM_POLLS {
+    let mut wait = Wait::up_to(EEPROM_US);
+    while wait.again() {
         let eerd = mmio_read32(base, EERD);
         if eerd & EERD_DONE != 0 {
             return Some((eerd >> EERD_DATA_SHIFT) as u16);
         }
-        core::hint::spin_loop();
     }
     None // timeout: EEPROM did not answer
 }
@@ -205,8 +204,10 @@ pub struct E1000 {
     rx_descs: *mut RxDesc,
     tx_buffers: [*mut u8; N_DESC],
     rx_buffers: [*mut u8; N_DESC],
-    tx_next: usize, // descriptor to submit next
-    rx_next: usize, // descriptor to poll next
+    tx_next: usize,   // descriptor to submit next
+    tx_oldest: usize, // first descriptor the card has not reported done
+    tx_moved: u64,    // the TSC when that one began to wait
+    rx_next: usize,   // descriptor to poll next
 }
 
 /// Probe, enable, read the MAC, bring up the rings, verify with
@@ -373,6 +374,8 @@ pub fn init(scan: &Scan) -> Option<E1000> {
         tx_buffers,
         rx_buffers,
         tx_next: 0,
+        tx_oldest: 0,
+        tx_moved: 0,
         rx_next: 0,
     })
 }
@@ -383,13 +386,46 @@ impl E1000 {
         self.mac
     }
 
-    /// Send one Ethernet frame, waiting for the descriptor's DD bit
-    /// (synchronous TX — fine at boot, replaced by queueing later).
+    /// Is there a free descriptor? `Err`: the card stopped sending.
+    pub fn can_send(&mut self) -> Result<bool, &'static str> {
+        let now = clock::counter();
+        while self.tx_oldest != self.tx_next {
+            // SAFETY: volatile read of device-updated status in our ring;
+            // every index in it is < N_DESC.
+            let status = unsafe { read_volatile(self.tx_descs.add(self.tx_oldest)) }.status;
+            if status & STATUS_DD == 0 {
+                break;
+            }
+            self.tx_oldest = (self.tx_oldest + 1) % N_DESC;
+            self.tx_moved = now;
+        }
+        if self.tx_oldest != self.tx_next
+            && clock::counts_to_us(now.saturating_sub(self.tx_moved)) > TX_LIMIT_US
+        {
+            return Err("TX descriptor never reported DD");
+        }
+        Ok((self.tx_next + 1) % N_DESC != self.tx_oldest)
+    }
+
+    /// Stop the card for good: it no longer reads or writes any memory.
+    pub fn stop(&mut self) {
+        mmio_write32(self.mmio, RCTL, 0);
+        mmio_write32(self.mmio, TCTL, 0);
+        let _ = mmio_read32(self.mmio, STATUS);
+    }
+
+    /// Queue one Ethernet frame, after [`Self::can_send`] said yes.
     pub fn transmit(&mut self, frame: &[u8]) -> Result<(), &'static str> {
         if frame.len() > BUF_BYTES {
             return Err("frame larger than the TX buffer");
         }
+        if !self.can_send()? {
+            return Err("no free TX descriptor");
+        }
         let idx = self.tx_next;
+        if self.tx_oldest == idx {
+            self.tx_moved = clock::counter();
+        }
         let buf = self.tx_buffers[idx];
         // SAFETY: `buf` is our private frame; `frame.len() <= BUF_BYTES`
         // was checked, so the copy cannot leave the 4 KiB frame.
@@ -412,18 +448,9 @@ impl E1000 {
         }
         // Descriptors must hit memory before the device sees TDT.
         fence(Ordering::SeqCst);
-        mmio_write32(self.mmio, TDT, ((idx + 1) % N_DESC) as u32);
-
-        for _ in 0..TX_POLLS {
-            // SAFETY: volatile read of device-updated status in our ring.
-            let d = unsafe { read_volatile(self.tx_descs.add(idx)) };
-            if d.status & STATUS_DD != 0 {
-                self.tx_next = (idx + 1) % N_DESC;
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
-        Err("TX descriptor never reported DD")
+        self.tx_next = (idx + 1) % N_DESC;
+        mmio_write32(self.mmio, TDT, self.tx_next as u32);
+        Ok(())
     }
 
     /// Poll for one received frame; copies it into `buf` and returns the

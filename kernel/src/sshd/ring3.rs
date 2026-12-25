@@ -219,7 +219,9 @@ pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64) -> i
         Ok(bytes) => bytes,
         Err(errno) => return errno,
     };
-    if !crate::bigstack::try_acquire_busy() {
+    // The command uses the network stack, and a TLS handshake the deep one.
+    let _operation = crate::userland::turn::Operation::begin();
+    if !crate::netstack::wait_until_free() || !crate::bigstack::try_acquire_busy() {
         return EAGAIN;
     }
     {

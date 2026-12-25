@@ -584,8 +584,8 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     );
     assert_eq!(
         count(kernel_spawn, "super::load::load(raw)"),
-        1,
-        "a new loader call from the spawn path is an unenumerated per-PID chain"
+        2,
+        "`start` (rows spawn, spawn-file) and `load_into` (rows app-load, app-parse): a new loader call from the spawn path is an unenumerated per-PID chain"
     );
     assert_eq!(
         count(kernel_load, "match load(raw)"),
@@ -691,10 +691,17 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         "thread-last-exit",
         "thread-tls",
         "thread-teardown",
+        "app-load",
+        "app-parse",
+        "app-enter",
+        "save-close",
+        "save-exit",
+        "save-fault",
+        "save-kill",
     ] {
         assert!(
             stack_budget.contains(&format!("name: \"{row}\"")),
-            "the release-derived stack gate lost its D6 row: {row}"
+            "the release-derived stack gate lost its row: {row}"
         );
     }
 

@@ -101,7 +101,7 @@ impl<'a> Desk<'a> {
 
     fn view(&mut self) -> Result<View, String> {
         let name = format!("{}.ppm", self.bench.label);
-        let frame = capture_window(
+        let frame = capture_stopped(
             &mut self.hmp,
             &self.bench.iso_dir.join(&name),
             &format!("{}/{name}", self.bench.monitor_dir),
@@ -335,6 +335,33 @@ impl<'a> Desk<'a> {
         self.returned(mark)
     }
 
+    /// Go to the plus from wherever the pointer is.
+    pub(super) fn back_to_plus(&mut self) -> Result<(), String> {
+        self.travel_to(self.shown.target(self.size.0, Hit::Plus))
+    }
+
+    fn travel_to(&mut self, (x, y): (i32, i32)) -> Result<(), String> {
+        self.travel((x - self.pointer.0, y - self.pointer.1))
+    }
+
+    /// Close a tab whose program may still be opening, without looking first.
+    pub(super) fn cancel_tab_nearby(&mut self, index: usize) -> Result<(), String> {
+        self.travel_to(self.shown.target(self.size.0, Hit::Close(index)))?;
+        let name = self.shown.tabs[index].to_uppercase();
+        let mark = self.mark();
+        click(&mut self.hmp)?;
+        self.line(mark, &format!("desktop: closed {name}"))?;
+        self.removed(index);
+        Ok(())
+    }
+
+    /// [`Desk::close_tab`], quick enough for a program that waits.
+    pub(super) fn close_tab_nearby(&mut self, index: usize) -> Result<Returned, String> {
+        let mark = self.mark();
+        self.cancel_tab_nearby(index)?;
+        self.returned(mark)
+    }
+
     /// The active tab's program ended with an error.
     pub(super) fn crashed(&mut self, notice: &'static str) {
         if let Some(index) = self.shown.active {
@@ -414,6 +441,53 @@ impl<'a> Desk<'a> {
         self.wait(step, |view| shown.check_shapes(view))
     }
 
+    /// What [`Desk::shapes`] would see change since `before`, read from the
+    /// panel's memory. Every capture stops the machine, and stopping it lets a
+    /// slow disk finish what it was doing.
+    pub(super) fn change(&mut self, step: &str, before: &Shown) -> Result<(), String> {
+        let (base, pitch) = self.panel_memory()?;
+        let old = before.probes(self.size.0);
+        let mut probes = self.shown.probes(self.size.0);
+        probes.retain(|probe| !old.contains(probe));
+        if probes.is_empty() {
+            return Err(format!("{step}: nothing changes, so nothing is proved"));
+        }
+        let deadline = Instant::now() + KEY_STEP_TIMEOUT;
+        for (x, y, wanted) in probes {
+            let at = base + y as u64 * pitch + x as u64 * 4;
+            loop {
+                let got = self.word(at)? & 0xFF_FFFF;
+                if got == wanted {
+                    break;
+                }
+                self.observer.drain();
+                if self.observer.fatal || Instant::now() >= deadline {
+                    return Err(format!(
+                        "{step}: pixel ({x},{y}) is {got:#x}, not {wanted:#x}"
+                    ));
+                }
+            }
+        }
+        println!("{}: {step}: the panel is right", self.bench.label);
+        Ok(())
+    }
+
+    /// Where the panel's memory is, and how many bytes a line has.
+    fn panel_memory(&mut self) -> Result<(u64, u64), String> {
+        let pci = self.hmp.command("info pci").map_err(|e| e.to_string())?;
+        let base = vga_memory(&pci).ok_or("QEMU reports no VGA memory")?;
+        let pitch = pitch(&self.observer.lines).ok_or("the kernel reported no 32-bit panel")?;
+        Ok((base, pitch))
+    }
+
+    fn word(&mut self, at: u64) -> Result<u32, String> {
+        let reply = self
+            .hmp
+            .command(&format!("xp /1xw {at:#x}"))
+            .map_err(|e| format!("xp: {e}"))?;
+        memory_word(&reply).ok_or(format!("xp answered {reply:?}"))
+    }
+
     /// Move the pointer without waiting for the machine.
     pub(super) fn nudge(&mut self, dx: i32, dy: i32) -> Result<(), String> {
         self.hmp
@@ -435,20 +509,14 @@ impl<'a> Desk<'a> {
         if y < screen::CHROME_HEIGHT || open.menu.is_some_and(|menu| menu.selected == 0) {
             return Err("the probe does not tell the menu from the program".into());
         }
-        let pci = self.hmp.command("info pci").map_err(|e| e.to_string())?;
-        let base = vga_memory(&pci).ok_or("QEMU reports no VGA memory")?;
-        let pitch = pitch(&self.observer.lines).ok_or("the kernel reported no 32-bit panel")?;
+        let (base, pitch) = self.panel_memory()?;
         let at = base + y as u64 * pitch + x as u64 * 4;
         for turn in 1..=times {
             for wanted in [screen::MENU_BG, screen::CONTENT_BG] {
                 self.button(1)?;
                 let deadline = Instant::now() + KEY_STEP_TIMEOUT;
                 loop {
-                    let reply = self
-                        .hmp
-                        .command(&format!("xp /1xw {at:#x}"))
-                        .map_err(|e| format!("xp: {e}"))?;
-                    let word = memory_word(&reply).ok_or(format!("xp answered {reply:?}"))?;
+                    let word = self.word(at)?;
                     if word & 0xFF_FFFF == wanted {
                         break;
                     }

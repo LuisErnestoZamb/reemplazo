@@ -48,6 +48,7 @@ mod install;
 mod install_console;
 mod keyboard;
 mod keyfile;
+mod latency;
 mod logdisk;
 mod memory;
 mod mouse;
@@ -70,10 +71,12 @@ mod ssh;
 mod sshd;
 mod status_bar;
 mod thermal;
+mod tick_stack;
 mod tls;
 mod usb;
 mod userland;
 mod vga;
+mod wait;
 
 // The network chain runs on smoltcp (docs/smoltcp-eval.md — M2):
 // e1000 is the phy::Device, the old per-protocol drivers are gone.
@@ -269,6 +272,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // armed -- the probe's #GP on a CPU without IA32_PERF_CTL is resumed by the
     // guarded-window fixup -- then let the park path clamp the multiplier.
     // Fail-soft: a missing MSR or firmware-disabled EIST only logs.
+    clock::calibrate();
+    latency::init();
     crate::pstate::init(memory::free_low_page(&boot));
     // Thermal telemetry (the fan evidence): the DTS MSR and the Apple SMC's
     // fan tachometer. Same fail-soft contract -- the bar renders `--` when a
@@ -511,7 +516,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // sky2 — `sky2::init` prints nothing when the device is absent.
     let nic = crate::e1000::init(scan)
         .map(netstack::Nic::e1000)
-        .or_else(|| crate::sky2::init(scan).map(netstack::Nic::sky2));
+        .or_else(|| crate::sky2::init(scan, !desktop && !tabshell).map(netstack::Nic::sky2));
     if let Some(nic) = nic.as_ref() {
         crate::drivers::nic_is_up(nic.kind());
     }
@@ -725,6 +730,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     }
 
     if desktop {
+        netstack::set_soft_tx();
         crate::userland::storage::mount(ata::inventory(scan));
         crate::userland::apps::mount();
         session::restore();
@@ -778,6 +784,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         fb::disable_mirror();
         // With the required module present this never returns here.
         crate::userland::sched::reboot_on_exit();
+        if let Some(stack) = stack.as_mut() {
+            crate::services::keep_moving(stack);
+        }
         crate::userland::boot_proof(false);
         serial_println!("FATAL: desktop: user-desktop module missing");
         halt();

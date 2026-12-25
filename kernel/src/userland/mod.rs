@@ -24,6 +24,7 @@ pub mod gfx_event;
 pub mod gfx_surface;
 pub mod gfx_window;
 pub mod ipc;
+mod launch;
 pub mod load;
 pub mod log;
 pub mod module;
@@ -36,6 +37,7 @@ pub mod spawn;
 pub mod storage;
 pub mod syscall;
 pub mod thread;
+pub(crate) mod turn;
 pub mod userptr;
 pub mod vfs;
 pub mod vgaservice;
@@ -64,6 +66,9 @@ pub(crate) fn process_exit(frame: *mut crate::idt::Frame, code: i64) -> *mut cra
         return sched::schedule(frame);
     }
 
+    // After this one the machine goes off or starts again, so a file that
+    // another program is saving gets to the disk first.
+    storage::commit(None);
     // This line and the chain back to PID0 are load-bearing for the smoke.
     serial_println!("syscall: exit({code}) -> back to idle");
     serial_println!("USER_RETURN_OK");
@@ -87,8 +92,14 @@ fn syscall_hook(frame: *mut crate::idt::Frame) -> *mut crate::idt::Frame {
         if f.rax == spawn::NR_KILL && [0, sched::current_pid()].contains(&(f.rdi as u32)) {
             return process_exit(frame, 0);
         }
+        let me = sched::current_pid();
         // Yield/thread syscalls may switch tasks inside the dispatch.
-        syscall::dispatch_resume(f)
+        let next = syscall::dispatch_resume(f);
+        // Killed in the middle of an operation, which is over now.
+        if core::ptr::eq(next, frame) && sched::current_pid() == me && sched::kill_pending(me) {
+            return process_exit(frame, 0);
+        }
+        next
     }
 }
 

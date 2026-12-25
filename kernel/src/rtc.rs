@@ -38,9 +38,8 @@ const REG_YEAR: u8 = 0x09;
 /// `rtc` crate rejects anything else).
 const REG_CENTURY_CANDIDATES: [u8; 2] = [0x32, 0x48];
 
-/// Bounded wait for the UIP flag: an update cycle is ~244 µs, so a
-/// generous spin budget covers a stuck flag without hanging boot.
-const UIP_SPINS: u32 = 1_000_000;
+/// The clock updates for 2 ms at most, once a second.
+const UPDATE_US: u64 = 10_000;
 
 /// Current UTC epoch seconds, or `None` when the clock is unavailable
 /// (UIP never clears, a register decodes to garbage, or the century
@@ -48,13 +47,11 @@ const UIP_SPINS: u32 = 1_000_000;
 pub fn now_epoch() -> Option<u64> {
     // Wait until the clock is between updates so the registers read
     // as one consistent snapshot.
-    let mut spins = 0;
+    let mut wait = crate::wait::Wait::up_to(UPDATE_US);
     while cmos_read(REG_A) & UIP != 0 {
-        spins += 1;
-        if spins > UIP_SPINS {
+        if !wait.again() {
             return None; // stuck updating: no clock, never a guess
         }
-        core::hint::spin_loop();
     }
 
     let status_b = cmos_read(REG_B);

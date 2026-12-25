@@ -8,7 +8,8 @@
 //! disk without the marker (D-62), and three boots of that disk alone: with a
 //! network, with the cable out, and with no network card. In each boot TESTAPP
 //! adds to its file and the machine is then killed; the file must have it all
-//! at the end, also after a save cut in the middle (issue #40).
+//! at the end, also after a save cut in the middle (issue #40). The first boot
+//! also makes the disk slow and the servers silent (issue #65, `stalls`).
 //!
 //! The tabs ask for an account first (issue #35). The first boot of the disk
 //! signs in with the service's example account, which needs internet; the next
@@ -34,6 +35,8 @@ struct Case {
     dhcp: Option<&'static str>,
     /// Typed at the start of TESTAPP's file.
     types: &'static str,
+    /// Typed before that while the disk is slow, and then the servers silent.
+    stalls: Option<&'static str>,
     /// What the kernel says it loaded.
     files: &'static str,
     /// Then a key for TESTAPP, and what it says it did.
@@ -50,6 +53,7 @@ const CASES: [Case; 3] = [
         cable: true,
         dhcp: Some("dhcp: lease 10.0.2.15/24"),
         types: "one-",
+        stalls: Some(stalls::TYPED),
         files: "files: 0 loaded from ide0, 0 damaged copies",
         // One file takes the name of another.
         command: Some(("up", "testapp: renamed /HELLO.TXT to /DOC/README.TXT")),
@@ -65,6 +69,7 @@ const CASES: [Case; 3] = [
         cable: false,
         dhcp: Some("dhcp: no answer"),
         types: "two-",
+        stalls: None,
         files: "files: 3 loaded from ide0, 0 damaged copies",
         command: Some(("down", "testapp: deleted /DOC/README.TXT")),
         left: &[("/DOC", "")],
@@ -76,6 +81,7 @@ const CASES: [Case; 3] = [
         cable: false,
         dhcp: None,
         types: "three-",
+        stalls: None,
         files: "files: 2 loaded from ide0, 1 damaged copies",
         command: None,
         left: &[("/DOC", "")],
@@ -110,6 +116,7 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
     for (i, case) in CASES.iter().enumerate() {
         let before = notes.trim_end().to_string();
         notes.insert_str(0, case.types);
+        notes.insert_str(0, case.stalls.unwrap_or_default());
         let result = run(root, &iso_dir, &target, case, &before).and_then(|()| {
             let image = std::fs::read(&target).map_err(|e| e.to_string())?;
             if image.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()) {
@@ -272,7 +279,7 @@ fn install(
             // The same on the panel: the warnings in bright red.
             let deadline = Instant::now() + KEY_STEP_TIMEOUT;
             loop {
-                let frame = capture_window(
+                let frame = capture_stopped(
                     &mut hmp,
                     &iso_dir.join("install-screen.ppm"),
                     &format!("{monitor_dir}/install-screen.ppm"),
@@ -349,10 +356,10 @@ fn from_the_disk(observer: &mut Observer, count: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Take one connection to 10.0.2.2:80, which is the container's own loopback.
-/// The listener ends with the container.
-fn listen(container: &str) -> Result<(), String> {
-    let nc = ["nc", "-l", "-s", "127.0.0.1", "-p", "80"];
+/// Take one connection to 10.0.2.2, which is the container's own loopback, and
+/// say nothing on it. The listener ends with the container.
+fn listen(container: &str, port: &str) -> Result<(), String> {
+    let nc = ["nc", "-l", "-s", "127.0.0.1", "-p", port];
     let status = std::process::Command::new("docker")
         .args(["exec", "-d", container])
         .args(nc)
@@ -390,7 +397,7 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
                 .wait_line("session: restored", Instant::now())?;
         }
         if let Some(container) = &server {
-            listen(container)?;
+            listen(container, "80")?;
         }
         if case.card && !case.cable {
             desk.hmp
@@ -425,8 +432,12 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
         if !case.signs_in && !quiet(&desk.observer.lines) {
             return Err("the network was used before a program needed it".into());
         }
+        desk.point_plus()?;
         let mark = desk.mark();
         desk.key("right")?;
+        if case.card && !case.cable {
+            stalls::others_go_on(&mut desk, "no-dhcp", mark, "dhcp: ")?;
+        }
         if let Some(line) = case.dhcp {
             desk.observer
                 .wait_line(line, Instant::now() + KEY_STEP_TIMEOUT)?;
@@ -441,7 +452,20 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
         desk.testapp("after-the-network", &typed, Some(&answer))?;
         desk.key("tab")?;
         desk.next_tab();
-        desk.drivers("next-tab")
+        desk.drivers("next-tab")?;
+        if let Some(more) = case.stalls {
+            let alone = stalls::slow_disk(&mut desk, &typed)?;
+            // A QEMU of the host has no server that accepts.
+            if let Some(container) = &server {
+                let notes = format!("{more}{typed}");
+                stalls::silent_servers(&mut desk, alone, &notes, || {
+                    // `tls_upgrade` opens a connection of its own, to 443.
+                    listen(container, "80")?;
+                    listen(container, "443")
+                })?;
+            }
+        }
+        desk.observer.check_latency(case.label)
     };
     boot(root, iso_dir, case.label, case.card, invocation, drive).map(drop)
 }

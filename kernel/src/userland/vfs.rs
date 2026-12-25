@@ -293,7 +293,7 @@ pub fn restore(slot: usize, kind: Kind, path: &[u8], data: &[u8]) -> bool {
     entry.kind.store(kind as u8, Ordering::Relaxed);
     entry.write(0, data);
     entry.used.store(1, Ordering::Relaxed);
-    set_clean(slot);
+    set_dirty(slot, false);
     true
 }
 
@@ -326,9 +326,9 @@ pub fn is_dirty(slot: usize) -> bool {
         .is_some_and(|s| s.dirty.load(Ordering::Relaxed))
 }
 
-pub fn set_clean(slot: usize) {
+pub fn set_dirty(slot: usize, dirty: bool) {
     if let Some(slot) = SLOTS.get(slot) {
-        slot.dirty.store(false, Ordering::Relaxed);
+        slot.dirty.store(dirty, Ordering::Relaxed);
     }
 }
 

@@ -5,9 +5,10 @@
 //! deterministic static address, the ring-3 sshd (`:2222`, a process of its
 //! own next to the shell, `crate::sshd`), the netlog (`:2224`) listener, a
 //! **lazy** DHCP proof, and the one-shot screenshot port (`:2226`, armed only
-//! by an authenticated exec). A bounded service pump keeps the network alive from the ring-3 **park path** — one stack step at
-//! most once per PIT tick, so the shell never busy-polls the network and no
-//! network work ever runs in an IRQ handler.
+//! by an authenticated exec). A bounded service pump keeps the network alive
+//! from the shell's yields and from the timer tick, one stack step each at most
+//! once per tick, so the shell never busy-polls the network. The desktop has
+//! only the timer's part ([`keep_moving`]).
 //!
 //! # Why `sys_yield` and why at its top
 //!
@@ -24,11 +25,8 @@
 //!
 //! Every service failure here is one serial line, never a halt: a NIC that
 //! came up but cannot carry a frame must not take the keyboard-only shell
-//! down. The one exception is structural and lives in `sky2::init` (a
-//! present-but-broken probe still `fatal`s before the branch) — packet §4
-//! rule 1, a named finding for the next slice. Transmit errors in this mode
-//! are **log-and-drop** (`netstack::set_soft_tx`), whoever sends: the pump or
-//! a process through its socket calls.
+//! down. A card that stops sending is switched off (`netstack::set_soft_tx`),
+//! whoever sends: the pump or a process through its socket calls.
 
 use crate::keyfile::ServerConfig;
 use crate::netstack::Stack;
@@ -39,6 +37,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static STACK_PTR: AtomicU64 = AtomicU64::new(0);
 /// One-shot latch: the pump does nothing at all in every other boot.
 static ARMED: AtomicBool = AtomicBool::new(false);
+/// See [`keep_moving`].
+static MOVING: AtomicBool = AtomicBool::new(false);
 /// Last PIT tick the **yield** pump ran on (`service_due`'s left-hand side).
 static LAST_TICK: AtomicU64 = AtomicU64::new(0);
 /// Last PIT tick the **IRQ0** pump ran on. A separate gate, not a shared one:
@@ -107,9 +107,20 @@ pub(crate) fn arm(stack: &mut Stack, cfg: ServerConfig) {
     );
 }
 
+/// The desktop's part of [`arm`]: from now on the timer steps the network, so
+/// that connections go on while no program makes a network call. Called just
+/// before the first program, when the boot is done with the stack.
+pub(crate) fn keep_moving(stack: &mut Stack) {
+    STACK_PTR.store(stack as *mut Stack as u64, Ordering::Relaxed);
+    MOVING.store(true, Ordering::Relaxed);
+}
+
 /// One bounded services step, at most once per PIT tick (packet §2
 /// increment 3, §8 F3). Called from the top of `sys_yield`.
 pub fn tick() {
+    if crate::netstack::in_use() {
+        return;
+    }
     if !due(&LAST_TICK) {
         return;
     }
@@ -152,6 +163,18 @@ pub fn tick() {
 pub fn tick_timer() {
     // Checked first, so that the tick is not spent.
     if crate::netstack::in_use() {
+        return;
+    }
+    if MOVING.load(Ordering::Relaxed)
+        // An open session keeps a borrow of the stack's parts, and its own
+        // calls step the network.
+        && !crate::userland::net::tls_busy()
+        && let Some(ptr) = stack_ptr()
+    {
+        // SAFETY: as below, and `keep_moving` stored the same pinned stack.
+        let stack = unsafe { &mut *ptr };
+        crate::userland::net::abort_leftovers(stack);
+        stack.poll();
         return;
     }
     if !due(&LAST_TIMER_TICK) {

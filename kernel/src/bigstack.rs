@@ -82,6 +82,10 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 fn hash_range(start: *const u8, len: usize) -> u64 {
     let mut hash = FNV_OFFSET;
     for offset in 0..len {
+        if offset % (64 * 1024) == 0 {
+            // Megabytes, in a system call: the timer gets its turn.
+            crate::power::window();
+        }
         // SAFETY: the range registered by `guard_range` is readable and
         // immutable for the rest of the boot (single core). Volatile so the
         // compiler cannot cache it across two checks.

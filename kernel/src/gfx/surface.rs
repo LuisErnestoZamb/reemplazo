@@ -183,6 +183,8 @@ impl<'a> Surface<'a> {
             return;
         };
         for y in clip.y..clip.y + clip.h {
+            // The timer tick draws only when nobody holds the compositor.
+            crate::power::window();
             let start = y * self.stride + clip.x;
             self.pixels[start..start + clip.w].fill(color);
         }

@@ -62,7 +62,8 @@ itself.
 | `cargo xtask smoke-ssh` | the two-VM SSH end-to-end, including the **real OpenSSH interop** client | two QEMUs at once |
 | `cargo xtask stdhello-test` | the ring-3 allocator proof (`ALLOC_P0_OK probes=17 errno=exact`) | run twice |
 | `cargo xtask wmtest` | the window-manager path | |
-| `cargo xtask desktoptest` | the desktop: nothing open at the start, programs opened, switched, saved from, crashed and closed in their tabs, memory given back, **exact text on the panel** | |
+| `cargo xtask desktoptest` | the desktop: nothing open at the start, programs opened, switched, saved from, crashed and closed in their tabs, memory given back, **exact text on the panel**; nothing waits longer than `mmpolicy::latency` allows | it measures time: run nothing heavy beside it |
+| `cargo xtask smoke-desktop-install` | the same desktop installed on a disk, with a slow disk, silent servers and no DHCP (issue #65): the rest goes on, and a program ended in the middle leaves the disk and the memory whole | needs internet; measures time too |
 | `cargo xtask smoke-production` | the **production** profile: no GitHub, no mocks, no disks, no slirp | the guest must be left **stopped** |
 
 **Rules for the lanes:**

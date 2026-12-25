@@ -29,6 +29,11 @@ pub fn has_pat() -> bool {
     cpuid(1, 0).3 & (1 << 16) != 0
 }
 
+/// Does a hypervisor say that it runs this processor?
+pub fn virtual_machine() -> bool {
+    cpuid(1, 0).2 & (1 << 31) != 0
+}
+
 /// Execute one `cpuid` leaf/subleaf.
 ///
 /// `cpuid` always exists in 64-bit mode and is unprivileged. EBX is

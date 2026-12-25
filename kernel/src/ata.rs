@@ -12,7 +12,8 @@
 //!   IDENTIFY-reported sector count before any port is programmed.
 //! - **No ATAPI, no IRQ, no DMA.** A packet device (CD) answers
 //!   IDENTIFY with ERR and is skipped; IRQ14 stays masked by the PIC,
-//!   so every wait is a *bounded* poll ([`POLL_LIMIT`]) — polling is
+//!   so every wait is a *bounded* poll ([`DISK_US`]; a missing
+//!   drive never spends it, its status reads 00h/FFh) — polling is
 //!   the whole protocol. Bus-master DMA (the PCI BM registers in BAR4)
 //!   is future work: it needs PCI BAR setup and only pays off once
 //!   throughput matters; the ATA `FLUSH CACHE` (0xE7) command for
@@ -37,6 +38,8 @@
 //! that is the same bounded-poll discipline as `crate::rtc`.
 
 use crate::port::{inb, inw, outb, outw};
+use crate::userland::turn::{Lock, Locked};
+use crate::wait::Wait;
 
 // --- Primary channel ports (legacy fixed addresses, see module docs) ---
 /// First port of the channel; `ata_pci` skips it.
@@ -62,13 +65,6 @@ const CMD_READ_SECTORS: u8 = 0x20;
 /// Also used by `ata_pci`.
 pub(crate) const CMD_FLUSH_CACHE: u8 = 0xE7;
 const CMD_WRITE_SECTORS: u8 = 0x30;
-
-/// Bounded poll budget (spins), mirroring `e1000`'s `TX_POLLS`: TCG
-/// answers in microseconds, real silicon in milliseconds — the bound
-/// turns a wedged drive into a failed probe instead of a hung boot.
-/// A *missing* drive never spends it: status reads 00h/FFh and the
-/// first iteration bails out.
-const POLL_LIMIT: u32 = 10_000_000;
 
 /// Magic pattern `xtask smoke-install` writes at LBA0 of `disk.img`.
 /// Must stay byte-identical to `DISK_MAGIC` in `xtask/src/main.rs`.
@@ -182,6 +178,7 @@ impl Drive {
 
         for i in 0..count {
             // `end` above bounds `lba + i` inside the LBA28 window.
+            crate::wait::between_sectors();
             let sector_lba = lba + i as u32;
             let sector = match buf.get_mut(i * 512..i * 512 + 512) {
                 Some(s) => s,
@@ -267,6 +264,7 @@ impl Drive {
 
         for i in 0..count {
             // `end` above bounds `lba + i` inside the LBA28 window.
+            crate::wait::between_sectors();
             let sector_lba = lba + i as u32;
             let sector = match buf.get(i * 512..i * 512 + 512) {
                 Some(s) => s,
@@ -477,7 +475,7 @@ fn identify(unit: u8) -> Option<Drive> {
 /// `false` when status reads 00h/FFh — nothing answers on this unit —
 /// or the budget runs out.
 fn wait_bsy_clear() -> bool {
-    let mut spins = 0u32;
+    let mut wait = Wait::for_disk();
     loop {
         // SAFETY: primary-channel status port; read-only, fixed address.
         let status = unsafe { inb(STATUS) };
@@ -487,11 +485,9 @@ fn wait_bsy_clear() -> bool {
         if status & ST_BSY == 0 {
             return true;
         }
-        spins += 1;
-        if spins > POLL_LIMIT {
+        if !wait.again() {
             return false;
         }
-        core::hint::spin_loop();
     }
 }
 
@@ -499,7 +495,7 @@ fn wait_bsy_clear() -> bool {
 /// BSY has cleared with DRQ set; fails on ERR (command error, ATAPI
 /// IDENTIFY), a vanished drive (00h/FFh), or budget exhaustion.
 fn wait_drq() -> bool {
-    let mut spins = 0u32;
+    let mut wait = Wait::for_disk();
     loop {
         // SAFETY: primary-channel status port; read-only, fixed address.
         let status = unsafe { inb(STATUS) };
@@ -516,11 +512,9 @@ fn wait_drq() -> bool {
             // BSY clear, no ERR, no DRQ: transient — keep polling
             // within the budget.
         }
-        spins += 1;
-        if spins > POLL_LIMIT {
+        if !wait.again() {
             return false;
         }
-        core::hint::spin_loop();
     }
 }
 
@@ -529,7 +523,7 @@ fn wait_drq() -> bool {
 /// vanished drive (00h/FFh) or budget exhaustion — the write path's
 /// per-sector handshake and its final command-completion check.
 fn wait_drq_clear() -> bool {
-    let mut spins = 0u32;
+    let mut wait = Wait::for_disk();
     loop {
         // SAFETY: primary-channel status port; read-only, fixed address.
         let status = unsafe { inb(STATUS) };
@@ -539,11 +533,9 @@ fn wait_drq_clear() -> bool {
         if status & ST_BSY == 0 && status & ST_DRQ == 0 {
             return status & ST_ERR == 0;
         }
-        spins += 1;
-        if spins > POLL_LIMIT {
+        if !wait.again() {
             return false;
         }
-        core::hint::spin_loop();
     }
 }
 
@@ -610,6 +602,20 @@ pub(crate) enum Disk {
     PciIde(crate::ata_pci::PciIde),
 }
 
+/// One transfer at a time, on whichever disk: a program that waits for its own
+/// lets others run, and they may want one too.
+static TRANSFER: Lock = Lock::new();
+
+fn begin_command() -> Option<Locked<'static>> {
+    crate::userland::turn::share();
+    TRANSFER.take()
+}
+
+/// Is a transfer half done?
+pub(crate) fn is_busy() -> bool {
+    TRANSFER.is_taken()
+}
+
 impl Disk {
     /// Wrap a probed AHCI disk in the shared block layer.
     pub(crate) fn ahci(disk: crate::ahci::AhciDisk) -> Disk {
@@ -627,7 +633,13 @@ impl Disk {
 
     /// Read whole sectors into `buf` (see the type docs for the
     /// contract). `false` on any driver-level failure.
+    ///
+    /// `#[inline(never)]`: a row of the stack budget gate, like the drivers'.
+    #[inline(never)]
     pub(crate) fn read_sectors(&self, lba: u32, buf: &mut [u8]) -> bool {
+        let Some(_command) = begin_command() else {
+            return false;
+        };
         match self {
             Disk::Ide(drive) => drive.read_sectors(lba, buf),
             Disk::Ahci(disk) => disk.read_sectors(lba, buf),
@@ -637,6 +649,9 @@ impl Disk {
 
     /// Write whole sectors from `buf`; same contract as the read path.
     pub(crate) fn write_sectors(&self, lba: u32, buf: &[u8]) -> bool {
+        let Some(_command) = begin_command() else {
+            return false;
+        };
         match self {
             Disk::Ide(drive) => drive.write_sectors(lba, buf),
             Disk::Ahci(disk) => disk.write_sectors(lba, buf),
@@ -647,6 +662,9 @@ impl Disk {
     /// Move what was written from the drive's own cache to the platters.
     /// `false` when the drive did not confirm it.
     pub(crate) fn flush(&self) -> bool {
+        let Some(_command) = begin_command() else {
+            return false;
+        };
         match self {
             Disk::Ide(drive) => drive.flush(),
             Disk::Ahci(disk) => disk.flush(),

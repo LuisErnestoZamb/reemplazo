@@ -105,8 +105,9 @@ const STATUS_IB_CLOSED: u8 = 0x02;
 /// Status bit 2: a command is in progress.
 const STATUS_BUSY: u8 = 0x04;
 /// Bound on every status wait. The SMC answers in microseconds; a stuck bus
-/// must become "absent" instead of spinning forever.
-const WAIT_SPINS: u32 = 50_000;
+/// must become "absent" instead of spinning forever. The timer reads the SMC
+/// too, so nothing else runs meanwhile.
+const WAIT_US: u64 = 20_000;
 /// Bound on the trailing-byte flush (the SMC may have extra bytes after the
 /// requested data; never trust a count we do not control).
 const FLUSH_LIMIT: usize = 16;
@@ -130,11 +131,11 @@ fn status() -> u8 {
 
 /// Wait until `status & mask == value`, bounded.
 fn wait_status(value: u8, mask: u8) -> bool {
-    for _ in 0..WAIT_SPINS {
+    let mut wait = crate::wait::Wait::up_to(WAIT_US);
+    while wait.again() {
         if status() & mask == value {
             return true;
         }
-        core::hint::spin_loop();
     }
     false
 }

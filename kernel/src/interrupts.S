@@ -82,6 +82,9 @@ ISR_NOERR 47                /* IRQ15: secondary ATA */
 /* --- User syscall gate (IDT entry 0x80, DPL3 interrupt gate) ---------- */
 ISR_NOERR 128               /* int 0x80: ring 3 → ring 0 syscall entry */
 
+/* --- A system call parks itself (userland/turn.rs, IDT entry 0x81, DPL0) - */
+ISR_NOERR 129
+
 /* --- Shared fallback for all other vectors --------------------------- */
 .global isr_unexpected
 isr_unexpected:
@@ -197,3 +200,4 @@ isr_stub_table:
     .quad isr_unexpected
     .endr
     .quad isr_128           /* index 128 = 0x80: user syscall gate */
+    .quad isr_129           /* index 129 = 0x81: the kernel's own switch */

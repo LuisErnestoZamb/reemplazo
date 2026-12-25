@@ -175,7 +175,7 @@ impl Shown {
     /// Every pixel the strip, the toolbar, the content frame and the menu are
     /// held to. All of them keep clear of glyphs and of the 12x18 cursor at the
     /// points [`Shown::target`] returns.
-    fn probes(&self, width: i32) -> Vec<(i32, i32, u32)> {
+    pub(super) fn probes(&self, width: i32) -> Vec<(i32, i32, u32)> {
         let layout = self.layout(width);
         let base = TAB_STRIP_HEIGHT - 1;
         let mut probes = Vec::new();

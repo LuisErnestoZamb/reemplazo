@@ -227,11 +227,22 @@ the table above records.
   a stale handle can never address a replacement socket
   (`kernel/src/userland/net.rs`). While a TLS session is live, the plain-socket
   calls are refused with `EPERM` so no two `&mut Stack` borrows can coexist.
+  `sock_send` and `sock_recv` never wait, with TLS neither: `EAGAIN` when there
+  is nothing to read or no room, and a short count when only a part fits.
+- **System calls that wait** (`clock_sleep`, `gfx_wait_event`, the disk behind
+  `close`, `fs_unlink` and `fs_rename`, and `dns_resolve`, `sock_connect`,
+  `tls_upgrade`) stop only the process that made them; the others run meanwhile
+  (`kernel/src/userland/turn.rs`). One process at a time uses the network that
+  way: `sock_send` and the other calls that do not wait answer `EAGAIN` until it
+  is done, and the calls that do wait take their turn.
 - **22 `spawn`** resolves only the one registered executable, `/GIT.ELF`
   (`kernel/src/userland/spawn.rs::GIT_IMAGE`); an unknown path is `EINVAL`, not a
   silent fallback to whatever image happens to be staged.
 - **23 `waitpid`** is a bounded poll: an alive child is `-16` (`EBUSY`) unless
   `WNOHANG` is set, in which case the call returns `0`.
+- **24 `kill`** answers `0` at once. A process in the middle of a disk or network
+  operation finishes or abandons that first, and `waitpid` says `EBUSY` until
+  then; it never returns to ring 3.
 - **28 `log_write`** maps a refused user buffer to `EINVAL` rather than `EFAULT`
   (`kernel/src/userland/log.rs::sys_log_write` drops the validator's error). This is
   a live inconsistency with every other subsystem, recorded here as the code's
@@ -337,10 +348,9 @@ the table above records.
   an **absolute deadline in the monotonic clock's units and epoch**, not a
   duration. A past deadline returns `0` immediately, a negative deadline or one
   more than **60 seconds** beyond the current reading is `EINVAL`, and a live
-  deadline is reached without an early return. The wait is a bounded
-  **kernel-side park** on the incoming frame: `power::idle_syscall()`
-  (`sti; hlt; cli`) halts between PIT ticks, and **no other process runs**
-  during the sleep. It does not use the scheduler's `Blocked` state.
+  deadline is reached without an early return. The process is
+  parked inside the call (`kernel/src/userland/turn.rs`), the others run
+  meanwhile, and the processor halts between PIT ticks when none can.
 - **45 `random_bytes`** fills exactly `len` bytes from the same seeded ChaCha12
   CSPRNG used by the kernel's network/TLS paths, in four-byte draws with a hard
   64 KiB request cap. `len == 0` returns `0` without touching the pointer. The
@@ -447,7 +457,10 @@ the table above records.
   program or file. `E2BIG`: a program over 2 MiB, or one that needs more than the
   112 pages (448 KiB) a process has for its image. `ENOEXEC`: not a valid ELF.
   `EAGAIN`: the process or child table is full. `EIO`: the disk did not give the
-  file. `ENOMEM`: no memory. `EPERM` is only for a path that leaves the volume.
+  file. `ENOMEM`: no memory. A program of the store is read by its own process,
+  after the call answered (`kernel/src/userland/launch.rs`), so that a slow disk
+  does not stop the caller: only `ENOENT`, `E2BIG` for the file's size and
+  `EAGAIN` come from the call, and the others are that process's exit code. `EPERM` is only for a path that leaves the volume.
   Number 22 keeps its own answers (`EPERM` for a full table, `EINVAL` for the rest).
 - **81 `app_list`** writes the names of the store's programs in order, each
   followed by a line feed and without `.ELF`. There are at most 16, so 144 bytes

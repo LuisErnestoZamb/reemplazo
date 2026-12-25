@@ -52,7 +52,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// PIT is 100 Hz ([`crate::pit::HZ`]); 10 ticks = 100 ms quantum.
-const QUANTUM_TICKS: u32 = 10;
+const QUANTUM_TICKS: u32 = 2;
 
 /// Reserved bytes at the top of a kernel stack for its initial/idle frame.
 /// The reserve is 16-byte aligned and covers the complete 176-byte CPL3
@@ -66,6 +66,8 @@ const _: () = assert!(FRAME_SLOT_SIZE < KERNEL_STACK_SIZE as u64);
 /// they are used only when synthesizing a brand-new CPL3 frame.
 const USER_CS: u64 = 0x1b; // flat user code selector (GDT entry 3, DPL3) — m-privilege owns the GDT
 const USER_SS: u64 = 0x23;
+/// The kernel's data selector (`entry.S`).
+const KERNEL_SS: u64 = 0x10;
 const RFLAGS_IF: u64 = 1 << 9;
 
 /// Set by the owner once real user processes may be preempted. Off in
@@ -208,17 +210,35 @@ impl Scheduler {
         if self.len == 0 || self.len > MAX_PROCS {
             return None;
         }
+        let now = crate::pit::ticks();
         for k in 0..self.len {
             let idx = (from + k) % self.len;
             let pid = self.queue[idx];
             if let Some(p) = self.proc(pid)
                 && p.state == State::Ready
+                && p.wake_tick <= now
                 && super::thread::has_ready(p)
             {
                 return Some(idx);
             }
         }
         None
+    }
+
+    /// Is a system call that was parked due to go on? It waited for the
+    /// machine or for a person, so it does not wait for a quantum as well.
+    fn sleeper_is_due(&self) -> bool {
+        let now = crate::pit::ticks();
+        self.procs
+            .iter()
+            .any(|p| p.state == State::Ready && (1..=now).contains(&p.wake_tick))
+    }
+
+    /// Will a parked system call go on by itself?
+    fn has_sleeper(&self) -> bool {
+        self.procs
+            .iter()
+            .any(|p| p.state == State::Ready && p.wake_tick != 0)
     }
 
     /// Find a free slot for spawning. Returns the slot index if available.
@@ -569,6 +589,89 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     Some(encoded_pid)
 }
 
+/// What a process needs to enter ring 3 for the first time.
+pub(super) struct Program {
+    pub(super) cr3: u64,
+    pub(super) entry: u64,
+    pub(super) stack_top: u64,
+}
+
+/// A process that starts in the kernel, at `work`, with interrupts off and
+/// PID0's page table, and turns into a program with [`become_program`].
+pub(super) fn spawn_in_kernel(work: extern "C" fn() -> !) -> Option<u32> {
+    let cr3 = {
+        let _guard = IrqGuard::lock();
+        sched_mut().procs[0].cr3_phys
+    };
+    let pid = spawn_with_stack(work as usize as u64, cr3, 0)?;
+    let _guard = IrqGuard::lock();
+    let p = sched_mut().proc_mut(pid)?;
+    // Not the program's yet.
+    p.user_entry = 0;
+    let frame = p.saved_context.cast::<InterruptFrame>();
+    // SAFETY: `spawn_with_stack` just built this frame in the slot at the top
+    // of the new process's own stack, and nothing runs on that before the
+    // scheduler picks it. The stack pointer it starts with is below the slot,
+    // which `become_program` uses again, and 8 past a multiple of 16, as at
+    // the entry of any function.
+    unsafe {
+        (*frame).cs = u64::from(crate::idt::CODE_SELECTOR);
+        (*frame).rflags = 1 << 1; // the bit that is always set; interrupts off
+        (*frame).user_rsp = frame as u64 - 8;
+        (*frame).user_ss = KERNEL_SS;
+    }
+    Some(pid)
+}
+
+/// Enter ring 3 with what the current process, made by [`spawn_in_kernel`], has
+/// loaded.
+pub(super) fn become_program(program: Program) -> ! {
+    let guard = IrqGuard::lock();
+    let s = sched_mut();
+    let pid = s.current_pid;
+    let Some(p) = s.proc_mut(pid) else {
+        fatal("a process that loads itself has no PCB");
+    };
+    p.cr3_phys = program.cr3;
+    p.user_entry = program.entry;
+    p.user_stack_top = program.stack_top;
+    if let Some((base, end)) = crate::memory::user_load_bounds(program.cr3, program.stack_top) {
+        p.user_map_base = base;
+        p.brk_end = end;
+    }
+    p.quantum_left = QUANTUM_TICKS;
+    let frame = (p.kernel_stack_top - FRAME_SLOT_SIZE) as *mut c_void;
+    p.saved_context = frame;
+    let fpu = p.fpu.0.as_ptr();
+    // SAFETY: the slot is above everything this process ever put on its stack
+    // (`spawn_in_kernel`), and as large as a frame.
+    // The program's registers start at zero.
+    unsafe {
+        core::ptr::write_bytes(frame.cast::<u8>(), 0, FRAME_SLOT_SIZE as usize);
+        build_user_frame(frame, program.entry, program.stack_top);
+    }
+    install_context(s, pid);
+    crate::idt::clear_fs_gs();
+    core::mem::forget(guard); // `iretq` loads the program's own flags
+    // SAFETY: the image was saved by `spawn_with_stack`. Then the frame just
+    // built, for ring 3, as `isr_common` leaves one: 15 registers, the vector
+    // and the error code, and what `iretq` takes. The page table and `RSP0` of
+    // this process are loaded, and every borrow is over.
+    unsafe {
+        crate::idt::fxrstor(fpu);
+        core::arch::asm!(
+            "mov rsp, {frame}",
+            "pop r15", "pop r14", "pop r13", "pop r12", "pop r11",
+            "pop r10", "pop r9", "pop r8", "pop rdi", "pop rsi",
+            "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax",
+            "add rsp, 16",
+            "iretq",
+            frame = in(reg) frame,
+            options(noreturn),
+        )
+    }
+}
+
 /// Publish a process tombstone. Every termination path goes through this
 /// helper, so the drain of the dying process's mappings can never be skipped:
 /// `mm::teardown_pid` runs first, then the tombstone is published. The
@@ -651,6 +754,9 @@ pub fn reap_pcb(pid: u32) {
         p.threaded = false;
         p.active_tid = 0;
         p.next_tid = 1;
+        p.wake_tick = 0;
+        p.operations = 0;
+        p.kill_pending = false;
         // Increment generation for next allocation from this slot
         let new_generation = p.generation.wrapping_add(1);
         p.generation = new_generation;
@@ -753,12 +859,12 @@ fn resume_context(s: &mut Scheduler, next_idx: usize) -> Option<*mut InterruptFr
 }
 
 /// After the current process died with nobody ready: a peer whose threads all
-/// sleep on a timeout becomes ready on a later tick, so wait for it. `None`
-/// when no thread will wake by itself.
+/// sleep on a timeout, or whose system call is parked, becomes ready on a later
+/// tick, so wait for it. `None` when nobody will wake by itself.
 ///
 /// The caller holds IF=0 and no scheduler borrow it uses afterwards.
 fn wait_for_timed_peer() -> Option<usize> {
-    while super::thread::has_timed_wait() {
+    while super::thread::has_timed_wait() || sched_mut().has_sleeper() {
         // SAFETY: the current process is dead, so this runs in its int 0x80 or
         // CPL3-fault gate with IF=0, on its kernel stack, which stays allocated
         // until another process runs. IRQ0 only marks threads ready: it never
@@ -811,6 +917,7 @@ pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     }
 
     let mut next_idx = s.next_ready(s.head).or_else(|| s.next_ready(0));
+    crate::latency::scheduled(next_idx.is_some_and(|index| s.queue[index] != old_pid));
     let dead = s.proc(old_pid).is_some_and(|p| p.state == State::Exited);
     if next_idx.is_none() && dead {
         next_idx = wait_for_timed_peer();
@@ -1210,6 +1317,12 @@ pub fn on_tick(frame: *mut InterruptFrame) -> *mut InterruptFrame {
             p.quantum_left = QUANTUM_TICKS;
             NEED_RESCHED.store(true, Ordering::Release);
         }
+        if s.sleeper_is_due() {
+            NEED_RESCHED.store(true, Ordering::Release);
+        }
+        let Some(p) = s.proc_mut(pid) else {
+            return frame;
+        };
         // D-33: a ring-3 thread quantum expires at the same safe returned-frame
         // point as process preemption. A ring-0 syscall is never abandoned.
         super::thread::preempt(p, frame)
@@ -1218,6 +1331,68 @@ pub fn on_tick(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     // scheduler borrow and the IF=0 guard are gone. The returned frame is
     // installed by the asm epilogue, not by this IRQ handler.
     take_resched_frame(next).unwrap_or(next)
+}
+
+/// `f` on the process `pid`, or `T::default()` when there is none.
+fn with_process<T: Default>(pid: u32, f: impl FnOnce(&mut Process) -> T) -> T {
+    let _guard = IrqGuard::lock();
+    sched_mut().proc_mut(pid).map(f).unwrap_or_default()
+}
+
+/// What `userland/turn.rs` asks: is this a program's system call, which can be
+/// parked and resumed?
+pub(super) fn can_park() -> bool {
+    SCHED_ACTIVE.load(Ordering::Acquire)
+        && with_process(current_pid(), |p| p.pid != 0 && p.state == State::Running)
+}
+
+/// Not to be picked before tick `tick`; 0: any time.
+pub(super) fn sleep_until(tick: u64) {
+    with_process(current_pid(), |p| p.wake_tick = tick);
+}
+
+/// Has the current process's sleep ended?
+pub(super) fn is_due() -> bool {
+    with_process(current_pid(), |p| p.wake_tick <= crate::pit::ticks())
+}
+
+/// End the sleep of `pid`: what it waits for may be there. Also from the tick.
+pub(super) fn wake(pid: u32) {
+    // Not 0, so that the next tick still sees a sleeper that is due.
+    with_process(pid, |p| p.wake_tick = p.wake_tick.min(1));
+}
+
+/// Can anybody but the current process run now?
+pub(super) fn somebody_is_due() -> bool {
+    let _guard = IrqGuard::lock();
+    sched_mut().next_ready(0).is_some()
+}
+
+pub(super) fn enter_operation(pid: u32) {
+    with_process(pid, |p| p.operations += 1);
+}
+
+pub(super) fn leave_operation(pid: u32) {
+    with_process(pid, |p| p.operations = p.operations.saturating_sub(1));
+}
+
+pub(super) fn in_operation(pid: u32) -> bool {
+    with_process(pid, |p| p.operations > 0)
+}
+
+/// End `pid` when its operation is over, which it hurries.
+pub(super) fn kill_later(pid: u32) {
+    with_process(pid, |p| p.kill_pending = true);
+    wake(pid);
+}
+
+pub(super) fn kill_pending(pid: u32) -> bool {
+    with_process(pid, |p| p.kill_pending)
+}
+
+/// Is `pid` a process that has not ended?
+pub(super) fn is_alive(pid: u32) -> bool {
+    with_process(pid, |p| p.is_allocated() && p.state != State::Exited)
 }
 
 /// Milestone-2 safe point: when the tick latched a reschedule, perform the

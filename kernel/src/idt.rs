@@ -19,15 +19,16 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 global_asm!(include_str!("interrupts.S"), options(att_syntax));
 
 /// Code selector of the GDT64 built in `entry.S` (index 1 → 0x08).
-const CODE_SELECTOR: u16 = 0x08;
+pub(crate) const CODE_SELECTOR: u16 = 0x08;
 /// 64-bit interrupt gate, present, DPL 0 (SDM Vol.3A §6.11.1.2).
 const INTERRUPT_GATE: u8 = 0x8E;
 /// As above but DPL 3: user software may execute `int 0x80`. The gate's
 /// target is still the ring-0 code selector 0x08; DPL only gates *entry*.
 const USER_INTERRUPT_GATE: u8 = 0xEE;
 /// Stub table has one slot per vector 0..=128 (index 128 is `int 0x80`).
-const STUB_COUNT: usize = 129;
+const STUB_COUNT: usize = 130;
 const USER_VECTOR: usize = 0x80;
+const RFLAGS_IF: u64 = 1 << 9;
 
 /// Register frame saved by `isr_common`, lowest address first. The trailing
 /// `user_rsp`/`user_ss` pair is present only when the interrupted context
@@ -127,7 +128,7 @@ pub fn init() {
     // SAFETY: `isr_stub_table` is a link-time constant emitted by
     // interrupts.S; STUB_COUNT bounds the copy.
     let stubs = unsafe { core::ptr::addr_of!(isr_stub_table).read() };
-    // Vector 0x80 is the only DPL3 gate; everything >= 129 keeps the
+    // Vector 0x80 is the only DPL3 gate; everything >= 130 keeps the
     // shared fallback (its stub pushes the 0xFFFF sentinel).
     let fallback = isr_unexpected as *const () as usize;
 
@@ -344,6 +345,41 @@ fn cr2() -> u64 {
     v
 }
 
+/// What every tick does besides counting: read the pointer and the keys, and
+/// one bounded step of the network (D-54). Neither waits, and each stays out
+/// when the interrupted system call holds what it needs. Both are a few atomic
+/// loads in a boot that did not turn them on.
+extern "C" fn timer_work() {
+    crate::userland::gfx_event::tick();
+    crate::services::tick_timer();
+}
+
+/// The scheduler's work for a parked system call, on the timer's stack: the
+/// call's own may be deep already. Interrupts are off, so no tick needs it.
+fn switch(frame: *mut Frame) -> *mut Frame {
+    static FRAME: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn work() {
+        let frame = FRAME.load(Ordering::Relaxed) as *mut Frame;
+        FRAME.store(
+            crate::userland::sched::schedule(frame) as usize,
+            Ordering::Relaxed,
+        );
+    }
+    FRAME.store(frame as usize, Ordering::Relaxed);
+    crate::tick_stack::run(work);
+    FRAME.load(Ordering::Relaxed) as *mut Frame
+}
+
+/// The frame of the interrupt being served. A system call keeps it across a
+/// wait in which others run.
+pub(crate) fn current_frame() -> usize {
+    CURRENT_FRAME.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_current_frame(frame: usize) {
+    CURRENT_FRAME.store(frame, Ordering::Relaxed);
+}
+
 /// Top-level dispatcher called from `isr_common` (interrupts.S).
 ///
 /// Returns the frame the asm epilogue must resume. The caller switches `rsp`
@@ -368,6 +404,9 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
         let f = unsafe { &*frame };
         (f.vector, f.cs, f.rip, f.error)
     };
+    // SAFETY: as above, two more plain reads of the same frame.
+    let (number, flags) = unsafe { ((*frame).rax, (*frame).rflags) };
+    crate::latency::enter(vector, number, flags & RFLAGS_IF != 0);
     let fault_addr = if vector == 14 { cr2() } else { 0 };
 
     let next = match vector {
@@ -420,13 +459,9 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
             // PIT timer: account the tick, EOI so IRQ0 can fire again.
             crate::pit::tick();
             crate::pic::eoi(0);
-            // D-54: the services pump's bounded **network** slice from the
-            // timer path. A shell parked in `gfx_wait_event` (`sti; hlt; cli`)
-            // produces a ring-0 frame, which `pit::on_tick`'s PREEMPT_USER_ONLY
-            // filter skips — so this call sits *before* that seam and runs on
-            // every tick. Inert (one atomic load) unless the tabshell combined
-            // mode armed it.
-            crate::services::tick_timer();
+            // Before `pit::on_tick`, whose PREEMPT_USER_ONLY filter skips the
+            // ring-0 frame of a program that waits inside a system call.
+            crate::tick_stack::run(timer_work);
             crate::hwtest::watchdog_tick();
             Some(crate::pit::on_tick(frame))
         }
@@ -449,7 +484,9 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
                 Some(f(frame))
             }
         }
-        // --- shared fallback for vectors >= 129 (sentinel 0xFFFF) ---
+        // `turn::give_way`, from inside a system call.
+        crate::userland::turn::VECTOR => Some(switch(frame)),
+        // --- shared fallback for vectors >= 130 (sentinel 0xFFFF) ---
         _ => {
             serial_println!(
                 "FATAL: unexpected interrupt, err={:#x} rip={:#x}",
@@ -462,5 +499,9 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
 
     crate::userland::sched::check_stack_guards();
     CURRENT_FRAME.store(previous, Ordering::Relaxed);
-    next.unwrap_or(frame)
+    let next = next.unwrap_or(frame);
+    // SAFETY: the epilogue is about to resume this very frame, so it is one.
+    let on_after = unsafe { (*next).rflags } & RFLAGS_IF != 0;
+    crate::latency::leave(vector, on_after);
+    next
 }

@@ -110,6 +110,12 @@ pub fn with_compositor<R>(f: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
         .map(f)
 }
 
+/// Is somebody in the middle of using the compositor? Only the timer tick can
+/// find it so.
+pub fn compositor_in_use() -> bool {
+    COMPOSITOR_BORROWED.load(Ordering::Acquire)
+}
+
 /// Take the unique back buffer for one compositor lifetime. The atomic makes
 /// accidental second ownership fail closed instead of creating `&mut` aliases.
 fn take_surface(width: usize, height: usize) -> Option<Surface<'static>> {

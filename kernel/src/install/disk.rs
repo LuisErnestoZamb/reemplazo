@@ -158,7 +158,8 @@ impl fat::BlockDevice for Part<'_> {
         fat::checked_end(self.2, offset, buf.len())?;
         let abs = self.1.checked_add(offset).ok_or(fat::Error::OutOfRange)?;
         let lba = u32::try_from(abs / 512).map_err(|_| fat::Error::OutOfRange)?;
-        if self.0.read_sectors(lba, buf) {
+        // A program that was killed while it loads does not read the rest.
+        if !crate::userland::turn::dying() && self.0.read_sectors(lba, buf) {
             Ok(())
         } else {
             Err(fat::Error::Read)
