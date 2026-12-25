@@ -7,6 +7,7 @@
 use alloc::vec::Vec;
 
 use ed25519_dalek::{Signature, VerifyingKey};
+use mmpolicy::drivers::Reason;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -30,6 +31,22 @@ pub struct Key {
 
 /// One build of a driver, by name.
 pub type Build<'a> = (&'a str, u64);
+
+impl From<Refusal> for Reason {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Magic | Refusal::Length | Refusal::Manifest => Reason::Format,
+            Refusal::UnknownKey | Refusal::RevokedKey => Reason::Key,
+            Refusal::Signature => Reason::Signature,
+            Refusal::Arch | Refusal::DriverAbi => Reason::System,
+            Refusal::OtherDevice => Reason::Device,
+            Refusal::RevokedBuild => Reason::Revoked,
+            Refusal::SetAside => Reason::SetAside,
+            Refusal::Build => Reason::Old,
+            Refusal::ModuleSize | Refusal::ModuleHash => Reason::Damaged,
+        }
+    }
+}
 
 /// What is this package for?
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +102,10 @@ pub enum Channel {
     /// Nobody has seen it work on the real device: ask before installing it.
     Experimental,
 }
+
+/// A package's signature. No two packages share one: it covers the manifest,
+/// and with it the module's hash.
+pub type PackageId = [u8; 64];
 
 /// An approved and intact package for the device.
 #[derive(Debug, PartialEq, Eq)]
@@ -194,6 +215,9 @@ impl Manifest<'_> {
     }
 }
 
+/// The most that has to be read of a file before its module.
+pub const HEAD_CAP: usize = HEADER + MANIFEST_CAP;
+
 /// The parts of a file whose lengths add up (step 1).
 struct Parts<'a> {
     key: u32,
@@ -201,12 +225,14 @@ struct Parts<'a> {
     signed_header: &'a [u8],
     signature: &'a [u8; 64],
     manifest: &'a [u8],
-    module: &'a [u8],
+    module_len: usize,
 }
 
-fn split(file: &[u8]) -> Result<Parts<'_>, Refusal> {
-    let rest = file.strip_prefix(MAGIC).ok_or(Refusal::Magic)?;
-    if file.len() > PACKAGE_CAP {
+/// `head` is how a file of `file_len` bytes starts: [`HEAD_CAP`] bytes of it,
+/// or all.
+fn split(head: &[u8], file_len: usize) -> Result<Parts<'_>, Refusal> {
+    let rest = head.strip_prefix(MAGIC).ok_or(Refusal::Magic)?;
+    if file_len > PACKAGE_CAP {
         return Err(Refusal::Length);
     }
     let (signed_header, rest) = rest.split_first_chunk::<12>().ok_or(Refusal::Length)?;
@@ -218,16 +244,16 @@ fn split(file: &[u8]) -> Result<Parts<'_>, Refusal> {
     let whole = HEADER
         .checked_add(manifest_len)
         .and_then(|sum| sum.checked_add(module_len));
-    if !(1..=MANIFEST_CAP).contains(&manifest_len) || module_len == 0 || whole != Some(file.len()) {
+    if !(1..=MANIFEST_CAP).contains(&manifest_len) || module_len == 0 || whole != Some(file_len) {
         return Err(Refusal::Length);
     }
-    let (manifest, module) = rest.split_at(manifest_len);
+    let manifest = rest.get(..manifest_len).ok_or(Refusal::Length)?;
     Ok(Parts {
         key: u32::from_le_bytes([k0, k1, k2, k3]),
         signed_header,
         signature,
         manifest,
-        module,
+        module_len,
     })
 }
 
@@ -244,9 +270,67 @@ fn check_signature(parts: &Parts<'_>, context: &Context<'_>) -> Result<(), Refus
         .map_err(|_| Refusal::Signature)
 }
 
+/// A package that passed every check but the last one, the module's hash: the
+/// module does not have to be in memory for that.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Head<'a> {
+    pub name: &'a str,
+    pub build: u64,
+    pub channel: Channel,
+    pub commit: &'a str,
+    pub uses: Vec<&'a str>,
+    pub exact: bool,
+    pub id: PackageId,
+    /// Where the module starts in the file. It ends with it.
+    pub module_at: usize,
+    module_sha256: &'a str,
+}
+
+impl Head<'_> {
+    /// The end of step 6. `module` was fed the whole module, in order.
+    pub fn check(&self, module: ModuleHash) -> Result<(), Refusal> {
+        is_hex_of(self.module_sha256, &module.0.finalize())
+            .then_some(())
+            .ok_or(Refusal::ModuleHash)
+    }
+}
+
+/// The hash of a module, piece by piece.
+#[derive(Default)]
+pub struct ModuleHash(Sha256);
+
+impl ModuleHash {
+    pub fn update(&mut self, piece: &[u8]) {
+        self.0.update(piece);
+    }
+}
+
 /// Check `file` in the order of § 4, stopping at the first failure.
 pub fn verify<'a>(file: &'a [u8], context: &Context<'_>) -> Result<Package<'a>, Refusal> {
-    let parts = split(file)?;
+    let head = verify_head(file, file.len(), context)?;
+    let module = file.get(head.module_at..).ok_or(Refusal::Length)?;
+    let mut hash = ModuleHash::default();
+    hash.update(module);
+    head.check(hash)?;
+    Ok(Package {
+        name: head.name,
+        build: head.build,
+        channel: head.channel,
+        commit: head.commit,
+        uses: head.uses,
+        exact: head.exact,
+        module,
+    })
+}
+
+/// [`verify`] up to the module's hash, for a file of `file_len` bytes that
+/// starts with `head`: the first [`HEAD_CAP`] bytes, or all of a shorter one.
+pub fn verify_head<'a>(
+    head: &'a [u8],
+    file_len: usize,
+    context: &Context<'_>,
+) -> Result<Head<'a>, Refusal> {
+    let parts = split(head, file_len)?;
     check_signature(&parts, context)?;
 
     let manifest: Manifest =
@@ -292,40 +376,35 @@ pub fn verify<'a>(file: &'a [u8], context: &Context<'_>) -> Result<Package<'a>, 
         return Err(Refusal::Build);
     }
     // Step 6.
-    if usize::try_from(manifest.module_size) != Ok(parts.module.len()) {
+    if usize::try_from(manifest.module_size) != Ok(parts.module_len) {
         return Err(Refusal::ModuleSize);
     }
-    if !is_digest_of(manifest.module_sha256, parts.module) {
-        return Err(Refusal::ModuleHash);
-    }
-    Ok(Package {
+    Ok(Head {
         name: manifest.name,
         build: manifest.build,
         channel: manifest.channel,
         commit: manifest.commit,
         uses: manifest.uses,
         exact,
-        module: parts.module,
+        id: *parts.signature,
+        module_at: file_len - parts.module_len,
+        module_sha256: manifest.module_sha256,
     })
 }
 
 /// `hex` has the 64 digits of a SHA-256.
-fn is_digest_of(hex: &str, data: &[u8]) -> bool {
-    let digest = Sha256::digest(data);
+fn is_hex_of(hex: &str, digest: &[u8]) -> bool {
     let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
     let digit = |b: u8| char::from(b).to_digit(16);
     rest.is_empty()
         && pairs.len() == digest.len()
-        && pairs
-            .iter()
-            .zip(digest.iter())
-            .all(|(&[high, low], &byte)| {
-                digit(high)
-                    .zip(digit(low))
-                    .map(|(high, low)| high * 16 + low)
-                    == Some(byte.into())
-            })
+        && pairs.iter().zip(digest).all(|(&[high, low], &byte)| {
+            digit(high)
+                .zip(digit(low))
+                .map(|(high, low)| high * 16 + low)
+                == Some(byte.into())
+        })
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

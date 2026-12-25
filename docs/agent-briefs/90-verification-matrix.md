@@ -65,6 +65,7 @@ itself.
 | `cargo xtask desktoptest` | the desktop: nothing open at the start, programs opened, switched, saved from, crashed and closed in their tabs, memory given back, **exact text on the panel**; nothing waits longer than `mmpolicy::latency` allows | it measures time: run nothing heavy beside it |
 | `cargo xtask smoke-desktop-ssh` | the SSH service beside the desktop and during its sign-in: only with both modules, no code in a picture, a command or the netlog, a tab used during a remote command, idle CPU, a remote restart | measures time too |
 | `cargo xtask smoke-desktop-install` | the same desktop installed on a disk, with a slow disk, silent servers and no DHCP (issue #65): the rest goes on, and a program ended in the middle leaves the disk and the memory whole | needs internet; measures time too |
+| `cargo xtask smoke-drivers` | drivers in the background on an installed disk (issue #44): refused by signature, size or age, cut and resumed, declined, stored, there after a boot without a network, and noticed when damaged | the service is the lane's own; measures time too |
 | `cargo xtask smoke-production` | the **production** profile: no GitHub, no mocks, no disks, no slirp | the guest must be left **stopped** |
 
 **Rules for the lanes:**

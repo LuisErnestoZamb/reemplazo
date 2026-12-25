@@ -50,9 +50,10 @@ pub(crate) fn is_saved() -> bool {
 
 /// Run `f` on the session. `f` must not change it.
 pub(crate) fn with<R>(f: impl FnOnce(&Record<'_>) -> R) -> Option<R> {
-    // SAFETY: single core, and only the boot path uses this module, before
-    // any program runs. Only `set` writes the option, and no `f` here calls
-    // it: the reference ends with this function.
+    // SAFETY: single core. Only `set` writes the option, from the sign-in on
+    // the boot path. `userland::driver_work` starts after that and only reads,
+    // so nothing changes it while an `f` there lets others run; no `f` calls
+    // `set`. The reference ends with this function.
     let bytes = unsafe { (*addr_of!(SESSION)).as_deref() }?;
     record::read(bytes).map(|record| f(&record))
 }

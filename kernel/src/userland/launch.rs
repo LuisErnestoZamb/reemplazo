@@ -37,6 +37,24 @@ unsafe impl Sync for Orders {}
 
 static ORDERS: Orders = Orders(UnsafeCell::new([None; MAX_PROCS]));
 
+/// The program of the store that each process is, or is about to be. A PID is not used
+/// twice, so an entry of an earlier process says nothing about a later one.
+struct Loaded(UnsafeCell<[Option<(u32, Name)>; MAX_PROCS]>);
+
+// SAFETY: as for `Orders`.
+unsafe impl Sync for Loaded {}
+
+static LOADED: Loaded = Loaded(UnsafeCell::new([None; MAX_PROCS]));
+
+/// Is `pid` the program `name`, as the store has it?
+pub(super) fn runs(pid: u32, name: &Name) -> bool {
+    // SAFETY: as above, for one statement.
+    let loaded = unsafe { &*LOADED.0.get() };
+    pid_slot(pid)
+        .and_then(|slot| loaded.get(slot)?.as_ref())
+        .is_some_and(|(owner, loaded)| *owner == pid && loaded == name)
+}
+
 fn order(pid: u32) -> Option<&'static mut Option<Order>> {
     // SAFETY: as above; both callers use the reference for one statement.
     unsafe { (*ORDERS.0.get()).get_mut(pid_slot(pid)?) }
@@ -56,10 +74,17 @@ pub(super) fn start(name: Name, argv: &[u8], parent: u32) -> Option<u32> {
             parent,
         });
     }
+    // From now on, and not once it is loaded: others run meanwhile, and what
+    // they may do to a program depends on which one it is.
+    if let Some(slot) = pid_slot(pid) {
+        // SAFETY: as in `runs`.
+        unsafe { (*LOADED.0.get())[slot] = Some((pid, name)) };
+    }
     Some(pid)
 }
 
 /// The first thing such a process runs, with interrupts off.
+#[inline(never)] // a row of the stack budget gate
 extern "C" fn load_myself() -> ! {
     let pid = sched::current_pid();
     match program(pid) {
@@ -75,6 +100,7 @@ extern "C" fn load_myself() -> ! {
 
 /// The end of a program that somebody else ended with files to save
 /// ([`sched::divert`]): it saves them, and then nothing of it is left.
+#[inline(never)] // a row of the stack budget gate
 pub(super) extern "C" fn save_and_end() -> ! {
     // The exit code of any killed process.
     let _ = spawn::terminate(sched::current_pid(), 0);

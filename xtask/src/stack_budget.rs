@@ -120,11 +120,16 @@ const SHARE: &str = "kernel::userland::turn::share";
 const WINDOW: &str = "kernel::power::window";
 const TICK_STACK: &str = "kernel::tick_stack::run";
 const GFX_SURFACE: &str = "kernel::userland::gfx_surface::dispatch_gfx_surface";
+const MAP_SURFACE: &str = "kernel::userland::syscall::mm::map_surface";
 const DISPATCH_NET: &str = "kernel::userland::net::dispatch_net";
 const DISPATCH_SSHD: &str = "kernel::sshd::ring3::dispatch_sshd3";
 const SSHD_EXEC: &str = "kernel::sshd::ring3::sys_sshd_exec";
 const ON_BIG_STACK: &str = "kernel::bigstack::on_big_stack";
 const HASH_RANGE: &str = "kernel::bigstack::hash_range";
+/// The process that looks for drivers (issue #44).
+const DRIVER_RUN: &str = "kernel::userland::driver_work::run";
+const DRIVER_LOOP: &str = "<kernel::userland::driver_work::Work>::go_on";
+const DRIVER_DEEP: &str = "<kernel::userland::driver_work::Work>::deep";
 const TLS_OPEN: &str = "kernel::tls::tls_open_soft";
 const TLS_WORKER: &str = "kernel::userland::net::tls_worker";
 const THREAD_DISPATCH: &str = "kernel::userland::thread::dispatch_thread";
@@ -180,6 +185,8 @@ enum Entry {
     /// A process that somebody ended, with files to save: it starts again in
     /// the kernel like a loader, with nothing left on its stack.
     Saver,
+    /// The process that looks for drivers: like a loader, but it stays.
+    Drivers,
 }
 
 /// What `sched::start_in_kernel` leaves above such a process: the slot of its
@@ -194,6 +201,7 @@ impl Entry {
             Entry::Exit => &[INTERRUPT_DISPATCH, SYSCALL_HOOK],
             Entry::Loader => &[LOAD_MYSELF],
             Entry::Saver => &[SAVE_AND_END],
+            Entry::Drivers => &[DRIVER_RUN],
         }
     }
 }
@@ -452,7 +460,7 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "surface",
         entry: Entry::Syscall,
-        tail: &[GFX_SURFACE, INITIALIZE, INSERT_FIXED],
+        tail: &[GFX_SURFACE, MAP_SURFACE, INITIALIZE, INSERT_FIXED],
     },
     ChainSpec {
         name: "munmap",
@@ -477,7 +485,14 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "schedule",
         entry: Entry::Syscall,
-        tail: &[SCHEDULE, RESUME_CONTEXT, PUBLISH, INITIALIZE, INSERT_FIXED],
+        tail: &[
+            SCHEDULE,
+            RESUME_CONTEXT,
+            INSTALL_CONTEXT,
+            PUBLISH,
+            INITIALIZE,
+            INSERT_FIXED,
+        ],
     },
     ChainSpec {
         name: "exit-init",
@@ -485,6 +500,7 @@ const CHAINS: &[ChainSpec] = &[
         tail: &[
             PROCESS_EXIT,
             EXIT_CURRENT,
+            INSTALL_CONTEXT,
             PUBLISH,
             INITIALIZE,
             INSERT_FIXED,
@@ -493,7 +509,13 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "fault-resume",
         entry: Entry::Irq,
-        tail: &[FAULT_RESUME, PUBLISH, INITIALIZE, INSERT_FIXED],
+        tail: &[
+            FAULT_RESUME,
+            INSTALL_CONTEXT,
+            PUBLISH,
+            INITIALIZE,
+            INSERT_FIXED,
+        ],
     },
     ChainSpec {
         name: "first-frame",
@@ -503,7 +525,7 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "reset",
         entry: Entry::Irq,
-        tail: &[RESET, PUBLISH, INITIALIZE, INSERT_FIXED],
+        tail: &[RESET, INSTALL_CONTEXT, PUBLISH, INITIALIZE, INSERT_FIXED],
     },
     ChainSpec {
         name: "thread-create",
@@ -598,6 +620,40 @@ const CHAINS: &[ChainSpec] = &[
         name: "tls-to-switch",
         entry: Entry::Syscall,
         tail: &[DISPATCH_NET, ON_BIG_STACK],
+    },
+    ChainSpec {
+        name: "drivers-switch",
+        entry: Entry::Drivers,
+        tail: &[DRIVER_LOOP, DRIVER_DEEP, ON_BIG_STACK],
+    },
+    ChainSpec {
+        name: "drivers-wait",
+        entry: Entry::Drivers,
+        tail: &[
+            DRIVER_LOOP,
+            DRIVER_DEEP,
+            PAUSE,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "drivers-check",
+        entry: Entry::Drivers,
+        tail: &[
+            DRIVER_LOOP,
+            DRIVER_DEEP,
+            ON_BIG_STACK,
+            HASH_RANGE,
+            SHARE,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "drivers-end",
+        entry: Entry::Drivers,
+        tail: &[TERMINATE, SCHED_EXIT, TEARDOWN],
     },
     ChainSpec {
         name: "exec-to-switch",
@@ -964,7 +1020,7 @@ fn evaluate_with_threshold(text: &str, threshold: usize) -> Result<BudgetReport,
             .collect();
         let mut frames = Vec::new();
         let mut bytes = match spec.entry {
-            Entry::Loader | Entry::Saver => LOADER_BYTES,
+            Entry::Loader | Entry::Saver | Entry::Drivers => LOADER_BYTES,
             _ => entry + ENTRY_ALIGN_SLACK,
         };
         for (index, name) in path.iter().enumerate() {
@@ -1015,7 +1071,7 @@ fn evaluate_with_threshold(text: &str, threshold: usize) -> Result<BudgetReport,
     // The TLS handshake must be unreachable from every per-PID entry without
     // the bigstack switch: the rows above stop at `on_big_stack`, so a direct
     // call path into `tls_open_soft` would leave a whole chain unaccounted.
-    for root in [DISPATCH_INNER, SYSCALL_HOOK, INTERRUPT_DISPATCH] {
+    for root in [DISPATCH_INNER, SYSCALL_HOOK, INTERRUPT_DISPATCH, DRIVER_RUN] {
         if reachable_without_switch(&tables, root, TLS_OPEN) {
             return Err(format!(
                 "`{TLS_OPEN}` is reachable from `{root}` without passing through `{ON_BIG_STACK}`"
@@ -1496,7 +1552,7 @@ mod tests {
             let frames: usize = row.frames.iter().map(|(_, frame)| *frame).sum();
             let interrupt = report.entry + ENTRY_ALIGN_SLACK;
             let entered = match spec.entry {
-                Entry::Loader | Entry::Saver => LOADER_BYTES,
+                Entry::Loader | Entry::Saver | Entry::Drivers => LOADER_BYTES,
                 _ => interrupt,
             };
             // A chain that lets the others run is interrupted once more.

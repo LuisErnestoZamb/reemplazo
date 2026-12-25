@@ -79,6 +79,7 @@ const SETTLE_MS: u64 = 15_000;
 /// a program: the programs that were ended save their files, and what is left
 /// goes to the disk. A file that a running program has open stays as it was
 /// last saved.
+#[inline(never)] // a row of the stack budget gate
 pub(crate) fn settle() {
     let _operation = Operation::begin();
     let deadline = crate::clock::now_ms().saturating_add(SETTLE_MS);
@@ -208,6 +209,7 @@ pub(super) fn is_saved(slot: usize) -> bool {
 /// left is tried again with the next change.
 ///
 /// `false` when `slot` should have reached the disk and did not.
+#[inline(never)] // a row of the stack budget gate
 pub(super) fn commit(slot: Option<usize>) -> bool {
     with_state(|state| {
         let mut first = slot;

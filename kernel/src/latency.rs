@@ -21,6 +21,8 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// `Cause`s: a system call's number, this plus a vector, or a program.
 const VECTOR: u64 = 1 << 32;
 const USER: u64 = 1 << 33;
+/// A process that never leaves the kernel, so it makes no system call.
+const KERNEL: u64 = 1 << 34;
 
 /// Everything here is written with interrupts off, on the one processor.
 struct Gap {
@@ -129,6 +131,7 @@ impl core::fmt::Display for Cause {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.0 {
             USER => f.write_str("user"),
+            KERNEL => f.write_str("kernel"),
             vector if vector >= VECTOR => write!(f, "irq{}", vector - VECTOR),
             number => write!(f, "{number}"),
         }
@@ -245,6 +248,12 @@ pub(crate) fn closed() {
         masked(now);
         IRQ.begin(now);
     }
+}
+
+/// The current process stays in the kernel. When it is parked its cause is kept
+/// for it, like a system call's.
+pub(crate) fn no_call() {
+    CALL.store(KERNEL, Relaxed);
 }
 
 /// The running system call is about to be parked: what [`resume_call`] needs.

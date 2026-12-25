@@ -801,6 +801,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         if let Some(stack) = stack.as_mut() {
             crate::services::keep_moving(stack);
         }
+        crate::userland::driver_work::allow(stack.is_some());
         crate::userland::boot_proof(false);
         serial_println!("FATAL: desktop: user-desktop module missing");
         halt();

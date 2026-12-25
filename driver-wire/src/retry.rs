@@ -52,6 +52,19 @@ impl Schedule {
         }
     }
 
+    /// Ask, but not before `ms`: something was asked already.
+    pub const fn not_before(ms: u64) -> Self {
+        Schedule {
+            due_ms: Some(ms),
+            failures: 0,
+        }
+    }
+
+    /// When it is time to ask, if ever.
+    pub fn due_ms(&self) -> Option<u64> {
+        self.due_ms
+    }
+
     pub fn may_ask(&self, now_ms: u64) -> bool {
         self.due_ms.is_some_and(|due| now_ms >= due)
     }
@@ -107,6 +120,9 @@ mod tests {
     fn preparing_is_asked_again_after_the_wait_and_never_before() {
         let mut schedule = Schedule::new();
         assert!(schedule.may_ask(0));
+        let later = Schedule::not_before(70);
+        assert!(!later.may_ask(69) && later.may_ask(70));
+        assert_eq!(later.due_ms(), Some(70));
         for (retry_after, wait_ms) in [(Some(90), 90_000), (None, 60_000), (Some(0), 1000)] {
             schedule.replied(Reply::Preparing { retry_after }, 5000);
             assert!(!schedule.may_ask(5000 + wait_ms - 1));

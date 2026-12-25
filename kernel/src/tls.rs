@@ -28,6 +28,7 @@
 
 use crate::clock;
 use crate::netstack::{E1000Phy, OP_DEADLINE_MS, Stack, is_late, wait_for_network};
+use crate::userland::turn;
 use core::cmp::min;
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -147,14 +148,8 @@ impl Stream<'_> {
     fn tcp(&mut self) -> &mut tcp::Socket<'static> {
         self.socks.get_mut(self.handle)
     }
-}
 
-impl embedded_io::ErrorType for Stream<'_> {
-    type Error = TlsError;
-}
-
-impl Read for Stream<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
+    fn read_now(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -177,10 +172,8 @@ impl Read for Stream<'_> {
             wait_for_network(&mut idle);
         }
     }
-}
 
-impl Write for Stream<'_> {
-    fn write(&mut self, data: &[u8]) -> Result<usize, TlsError> {
+    fn write_now(&mut self, data: &[u8]) -> Result<usize, TlsError> {
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         let mut sent = 0;
         let mut idle = 0;
@@ -209,7 +202,7 @@ impl Write for Stream<'_> {
         Ok(sent)
     }
 
-    fn flush(&mut self) -> Result<(), TlsError> {
+    fn flush_now(&mut self) -> Result<(), TlsError> {
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         let mut idle = 0;
         while self.tcp().send_queue() > 0 {
@@ -223,6 +216,26 @@ impl Write for Stream<'_> {
             wait_for_network(&mut idle);
         }
         Ok(())
+    }
+}
+
+impl embedded_io::ErrorType for Stream<'_> {
+    type Error = TlsError;
+}
+
+impl Read for Stream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
+        crate::power::shut(|| self.read_now(buf))
+    }
+}
+
+impl Write for Stream<'_> {
+    fn write(&mut self, data: &[u8]) -> Result<usize, TlsError> {
+        crate::power::shut(|| self.write_now(data))
+    }
+
+    fn flush(&mut self) -> Result<(), TlsError> {
+        crate::power::shut(|| self.flush_now())
     }
 }
 
@@ -402,6 +415,8 @@ pub(crate) enum PostEvent<'a> {
         content_type: Option<&'a [u8]>,
         /// The raw `Retry-After` value.
         retry_after: Option<&'a [u8]>,
+        /// The raw `Content-Range` value.
+        content_range: Option<&'a [u8]>,
     },
     /// One decoded body chunk (`Content-Length`, chunked and
     /// close-delimited framing all arrive through here).
@@ -424,6 +439,9 @@ pub(crate) enum ReadFlow {
 /// chat request (a 512-byte message can double under JSON escaping).
 const SOFT_REQ_CAP: usize = 8192;
 static mut SOFT_REQ: [u8; SOFT_REQ_CAP] = [0; SOFT_REQ_CAP];
+
+/// An open session over the stack.
+pub(crate) type Connection<'a> = TlsConnection<'a, Stream<'a>, Aes128GcmSha256>;
 
 /// Fallible [`tls_open`] for **user-driven** work (A4's chat).
 ///
@@ -502,7 +520,16 @@ pub(crate) fn tls_open_soft<'a>(
     let verifier: CertVerifier<'_, Aes128GcmSha256, RtcClock, CERT_SIZE> =
         CertVerifier::new(Certificate::X509(trust_anchor(host)));
     let config = TlsConfig::new().with_server_name(host);
-    if let Err(e) = tls.open(TlsContext::new(&config, verifier)) {
+    // The certificates take tens of milliseconds, and the library has no place in
+    // them for a pause. The timer may come only while the stack is held, or it
+    // would use it too; the transport shuts it out again.
+    let open = || tls.open(TlsContext::new(&config, verifier));
+    let opened = if crate::netstack::in_use() {
+        crate::power::wide_open(open)
+    } else {
+        open()
+    };
+    if let Err(e) = opened {
         // Never a halt on the user path. Recycle the transport: close
         // is best-effort (a failed handshake has nothing to notify),
         // then RST so no TIME-WAIT holds the port.
@@ -546,18 +573,43 @@ where
     F: FnMut(PostEvent<'_>) -> Result<ReadFlow, &'static str>,
 {
     let mut scratch = [0u8; SCRATCH];
-    let result = post_soft(tls, host, post, extra_headers, cap, on, &mut scratch);
+    let build = |req: &mut [u8]| {
+        http::build_post(
+            req,
+            host,
+            post.path,
+            post.content_type,
+            post.body,
+            extra_headers,
+        )
+    };
+    let result = request_soft(tls, build, cap, on, &mut scratch);
     // It held the decrypted reply, which can carry a secret.
     wipe(&mut scratch);
     result
 }
 
-/// [`tls_post_soft`] over the caller's read buffer.
-fn post_soft<F>(
+/// [`tls_post_soft`] for a GET. Redirects are the caller's business, like any
+/// other status.
+pub(crate) fn tls_get_soft<F>(
     tls: TlsConnection<'_, Stream<'_>, Aes128GcmSha256>,
     host: &str,
-    post: Post<'_>,
-    extra_headers: &[&str],
+    path: &str,
+    headers: &[&str],
+    cap: usize,
+    on: F,
+) -> Result<(u16, usize), &'static str>
+where
+    F: FnMut(PostEvent<'_>) -> Result<ReadFlow, &'static str>,
+{
+    let build = |req: &mut [u8]| http::build_request(req, host, path, headers);
+    request_soft(tls, build, cap, on, &mut [0u8; SCRATCH])
+}
+
+/// Send what `build` writes, and read the answer over the caller's buffer.
+fn request_soft<F>(
+    tls: TlsConnection<'_, Stream<'_>, Aes128GcmSha256>,
+    build: impl FnOnce(&mut [u8]) -> Option<usize>,
     cap: usize,
     mut on: F,
     scratch: &mut [u8; SCRATCH],
@@ -567,16 +619,9 @@ where
 {
     // SAFETY: single-use static request buffer (module SAFETY note).
     let req = unsafe { &mut *addr_of_mut!(SOFT_REQ) };
-    let Some(req_len) = http::build_post(
-        req,
-        host,
-        post.path,
-        post.content_type,
-        post.body,
-        extra_headers,
-    ) else {
+    let Some(req_len) = build(req) else {
         soft_shutdown(tls);
-        return Err("POST request does not fit the buffer");
+        return Err("the request does not fit the buffer");
     };
 
     let mut tls = tls;
@@ -594,6 +639,10 @@ where
     let mut head_sent = false;
     let mut body_total = 0usize;
     loop {
+        // A fast server never makes this wait. Beside programs, the caller
+        // holds the stack and the buffers (`netstack::hold`).
+        crate::power::window();
+        turn::share();
         match tls.read(&mut scratch[..]) {
             Ok(0) => {
                 soft_shutdown(tls);
@@ -618,6 +667,7 @@ where
                         status: s,
                         content_type,
                         retry_after: http::header_value(parser.head(), b"retry-after"),
+                        content_range: http::header_value(parser.head(), b"content-range"),
                     }) {
                         Ok(ReadFlow::Continue) => {}
                         Ok(ReadFlow::Stop) => break,

@@ -138,6 +138,7 @@ pub(crate) unsafe fn idle_syscall() {
 /// The tick uses the input devices, the event queue, the compositor and the
 /// network stack (these two only when nobody holds them), and the thread
 /// table's deadlines. Never call this with one of the others half changed.
+#[inline(never)] // a row of the stack budget gate
 pub(crate) fn window() {
     const EVERY_US: u64 = 1_000;
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -158,6 +159,55 @@ pub(crate) fn window() {
     // frame and returns here; `cli` restores what the caller had. `sti` takes
     // effect after the next instruction, hence the `nop`.
     unsafe { core::arch::asm!("sti", "nop", "cli", options(nostack)) };
+    crate::latency::closed();
+}
+
+/// Interrupts stay on during `f`, a long computation inside a system call that
+/// has no place for a [`window`], but for the parts of it that run
+/// [`shut`]. Only the timer comes, and it switches to nobody.
+///
+/// The same condition as for a window holds everywhere in `f` outside [`shut`].
+pub(crate) fn wide_open<R>(f: impl FnOnce() -> R) -> R {
+    // As for a window. Nested, or with interrupts on already, `f` just runs.
+    if !crate::idt::SCHED_ACTIVE.load(core::sync::atomic::Ordering::Relaxed)
+        || crate::tick_stack::active()
+        || interrupts_enabled()
+    {
+        return f();
+    }
+    WIDE_OPEN.store(true, core::sync::atomic::Ordering::Relaxed);
+    let_in();
+    let result = f();
+    keep_out();
+    WIDE_OPEN.store(false, core::sync::atomic::Ordering::Relaxed);
+    result
+}
+
+/// Run `f` as a system call does, also inside [`wide_open`].
+pub(crate) fn shut<R>(f: impl FnOnce() -> R) -> R {
+    if !WIDE_OPEN.load(core::sync::atomic::Ordering::Relaxed) || !interrupts_enabled() {
+        return f();
+    }
+    keep_out();
+    let result = f();
+    let_in();
+    result
+}
+
+/// One processor, and only one computation at a time has the big stack.
+static WIDE_OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn let_in() {
+    crate::latency::open();
+    // SAFETY: only `wide_open` and `shut` call this, with programs running, so
+    // the IDT, the PIC and the timer are set up and only IRQ0 is unmasked. Its
+    // handler does not switch away from a ring-0 frame.
+    unsafe { core::arch::asm!("sti", options(nostack)) };
+}
+
+fn keep_out() {
+    // SAFETY: the state of a system call, which is where `let_in` came from.
+    unsafe { core::arch::asm!("cli", options(nostack)) };
     crate::latency::closed();
 }
 

@@ -10,7 +10,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use std::hash::{BuildHasher, Hasher, RandomState};
 
 const KEY_ID: u32 = 3;
-const MODULE: &[u8] = b"\x7fELF not really";
+pub(crate) const MODULE: &[u8] = b"\x7fELF not really";
 
 /// A key nobody has seen before and nobody keeps.
 fn new_key() -> SigningKey {
@@ -68,20 +68,20 @@ const BARE: Context<'static> = Context {
     purpose: Purpose::Install,
 };
 
-struct Bench {
+pub(crate) struct Bench {
     key: SigningKey,
     keys: [Key; 1],
 }
 
 impl Bench {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let key = new_key();
         let public = key.verifying_key().to_bytes();
         let keys = [Key { id: KEY_ID, public }];
         Bench { key, keys }
     }
 
-    fn context(&self) -> Context<'_> {
+    pub(crate) fn context(&self) -> Context<'_> {
         Context {
             keys: &self.keys,
             ..BARE
@@ -90,6 +90,16 @@ impl Bench {
 
     fn pack(&self, manifest: &str) -> Vec<u8> {
         pack_as(&self.key, KEY_ID, CONTEXT, manifest, MODULE)
+    }
+
+    /// A good package with another module.
+    pub(crate) fn pack_module(&self, module: &[u8]) -> Vec<u8> {
+        let signed = hex(&Sha256::digest(module));
+        let size = format!("\"module_size\":{}", module.len());
+        let manifest = manifest()
+            .replacen(&hex(&Sha256::digest(MODULE)), &signed, 1)
+            .replacen(&format!("\"module_size\":{}", MODULE.len()), &size, 1);
+        pack_as(&self.key, KEY_ID, CONTEXT, &manifest, module)
     }
 
     /// Why a well signed package with this manifest is refused.
@@ -407,4 +417,29 @@ fn the_order_of_the_checks() {
     }
     let forged = pack_as(&new_key(), KEY_ID, CONTEXT, &text, MODULE);
     assert_eq!(verify(&forged, &bench.context()), Err(Refusal::Signature));
+}
+
+/// A module that is never whole in memory: the head alone decides everything
+/// but the hash, and says the same as the whole file.
+#[test]
+fn the_head_is_enough_for_all_but_the_hash() {
+    let bench = Bench::new();
+    let module = vec![7; 3 * HEAD_CAP];
+    let file = bench.pack_module(&module);
+    let head = verify_head(&file[..HEAD_CAP], file.len(), &bench.context()).unwrap();
+    assert_eq!((head.name, head.build), ("hda", 7));
+    assert_eq!(file[head.module_at..], module);
+    let mut hash = ModuleHash::default();
+    for piece in module.chunks(1000) {
+        hash.update(piece);
+    }
+    assert_eq!(head.check(hash), Ok(()));
+    let mut hash = ModuleHash::default();
+    hash.update(&module[1..]);
+    assert_eq!(head.check(hash), Err(Refusal::ModuleHash));
+    // Too little of the head, or a file of another length.
+    let short = &file[..HEADER + 10];
+    let refused = |head, len| verify_head(head, len, &bench.context()).unwrap_err();
+    assert_eq!(refused(short, file.len()), Refusal::Length);
+    assert_eq!(refused(&file[..HEAD_CAP], file.len() - 1), Refusal::Length);
 }

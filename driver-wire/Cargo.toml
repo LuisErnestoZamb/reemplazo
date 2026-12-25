@@ -8,6 +8,9 @@ publish.workspace = true
 # What a credential may be: the login that takes one and the record that keeps
 # it must agree.
 aiwire = { path = "../aiwire" }
+# How the kernel reaches a partition, and what the Drivers program is told.
+filestore = { path = "../filestore" }
+mmpolicy = { path = "../mmpolicy" }
 # All of them are already in the kernel: JSON as in `aiwire`, signatures and
 # hashes as in the ssh service.
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }

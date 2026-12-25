@@ -401,6 +401,7 @@ pub(super) fn current_bounds() -> Option<LoaderLayout> {
 
 /// Install `pid`'s kernel stack / page table as the current hardware
 /// context. Called inside `schedule` with IF=0.
+#[inline(never)] // a row of the stack budget gate
 fn install_context(s: &Scheduler, pid: u32) {
     let Some(p) = s.proc(pid) else {
         return;
@@ -660,6 +661,7 @@ fn start_in_kernel(p: &mut Process, work: extern "C" fn() -> !) {
 
 /// Enter ring 3 with what the current process, made by [`spawn_in_kernel`], has
 /// loaded.
+#[inline(never)] // a row of the stack budget gate
 pub(super) fn become_program(program: Program) -> ! {
     let guard = IrqGuard::lock();
     let s = sched_mut();
@@ -852,6 +854,7 @@ pub fn install_frame(pid: u32, frame: *mut c_void) -> bool {
 ///
 /// `None` means the target's saved frame is missing (an invariant break for
 /// a `Ready` process); the caller decides its own fallback.
+#[inline(never)] // a row of the stack budget gate
 fn resume_context(s: &mut Scheduler, next_idx: usize) -> Option<*mut InterruptFrame> {
     let next_pid = *s.queue.get(next_idx)?;
     {
@@ -922,6 +925,7 @@ fn wait_for_timed_peer() -> Option<usize> {
 /// 3. install its `TSS.RSP0` + CR3 (via [`resume_context`]);
 /// 4. return its saved frame. With no other runnable process we return
 ///    the original frame, i.e. the current context simply continues.
+#[inline(never)] // a row of the stack budget gate
 pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     let _guard = IrqGuard::lock();
     let s = sched_mut();

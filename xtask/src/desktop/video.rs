@@ -325,7 +325,7 @@ impl<'a> Console<'a> {
     /// Press `key`, which sends a request, have the service answer `reply`, and
     /// check what the console says came of it.
     fn exchange(&mut self, key: &str, reply: Reply, wanted: &str) -> Result<Request, String> {
-        let server = account_mock::listen(self.place.root, self.place.container)?;
+        let server = account_mock::listen(self.place.root, self.place.container, 1)?;
         let mark = self.mark();
         self.keys(key)?;
         let request = server.answer(reply, SIGN_IN_TIMEOUT)?;
@@ -431,10 +431,13 @@ impl<'a> Console<'a> {
         self.expect("what was sent", &[&ids, &class])
     }
 
-    /// Send the list, and go on.
-    pub(super) fn accept_list(&mut self) -> Result<(), String> {
-        self.list()?;
-        self.send_list("s", Reply::Preparing, "setup: list Accepted")?;
+    /// Send the list of `count` devices to a service that is already there.
+    pub(super) fn send_devices(&mut self, count: usize) -> Result<(), String> {
+        let wanted = format!("Se envian {count} de {count}.");
+        self.expect("list", &[&wanted, "Enviar la lista?"])?;
+        let mark = self.mark();
+        self.keys("s")?;
+        self.outcome(mark, "setup: list Accepted")?;
         self.expect("list sent", &["Lista enviada", "Enter: continuar"])?;
         self.keys("\n")
     }

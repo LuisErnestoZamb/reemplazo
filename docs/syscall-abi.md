@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–81)
+# Userland syscall ABI (live, numbers 0–83)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 76 ratified numbers spanning `0..=81`, all with handlers.
+whole live surface is the 78 ratified numbers spanning `0..=83`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -22,7 +22,7 @@ Number 58 and range `62..=66` remain reserved.
   the version in a manifest line (`name abi-version len`). The kernel refuses the
   whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
   loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
-  `0..=81`.
+  `0..=83`.
 
 ## 1. Mechanism
 
@@ -91,6 +91,7 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → socket::dispatch_socket             (67…73)
           → sshd::ring3::dispatch_sshd3         (77, 80)
           → driver_info::sys_driver_info        (78)
+          → driver_work::dispatch               (82, 83)
           → ENOSYS (-38)
 ```
 
@@ -182,6 +183,8 @@ lists the errno values the handler can actually return.
 | 79 | `gfx_framebuffer_size` | — | `(width << 32) | height` | `-14` `ENOENT` |
 | 80 | `sshd_exec` | `cmd: *const u8, cmd_len: u64, out: *mut u8, out_len: u64` | `(status << 32) + bytes written` | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 81 | `app_list` | `out: *mut u8, len: u64` | bytes written, `0` when there are no programs | `-1` `EINVAL`, `-2` `EFAULT` |
+| 82 | `driver_work` | `out: *mut u8, len: u64` | bytes written (multiple of 120), `0` when no driver is looked for | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 83 | `driver_answer` | `location: u64, revision: u64, yes: u64` | `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -254,7 +257,8 @@ the table above records.
 - **25–27 `ipc_send` / `ipc_recv` / `ipc_close`** are the IPC trio, implemented in
   `kernel/src/userland/ipc.rs` and reached through `spawn::dispatch_spawn`'s fallback
   (`kernel/src/userland/spawn.rs:342`). The failure sets in §4 are exact:
-  `ipc_send` returns `EPERM` for a forged handle or a full inbox, `EINVAL` for a length
+  `ipc_send` returns `EPERM` for a forged handle, a full inbox or a message to the
+  Drivers program that is not from the desktop (82), `EINVAL` for a length
   over the inbox cap, and `EFAULT` for a bad user buffer; `ipc_recv` returns `EINVAL` for a
   length over the cap, `EFAULT` for a bad buffer, and `EPERM` when the caller's inbox is
   closed; `ipc_close` can fail only with `EPERM`. A full inbox is refused, never truncated,
@@ -301,7 +305,8 @@ the table above records.
   A window id is a positive `i64` encoding `(generation << 8) | slot`, with
   generation at least 1 and a slot below 8; kernel-client ids 1 and 2 are not
   ring-3 addressable. `gfx_window_create` validates the surface, geometry and
-  printable-ASCII title and registers the window without presenting it.
+  printable-ASCII title and registers the window without presenting it; it is
+  `EPERM` while the Drivers program shows its window (82).
   `gfx_window_present` synchronously renders and flushes the scene, sampling
   every user surface through its physical frames under the supervisor identity
   map. `gfx_window_destroy` removes the window, retires its slot generation and
@@ -467,6 +472,20 @@ the table above records.
 - **81 `app_list`** writes the names of the store's programs in order, each
   followed by a line feed and without `.ELF`. There are at most 16, so 144 bytes
   are always enough; a buffer that is too small is `EINVAL` and stays untouched.
+- **82 `driver_work` and 83 `driver_answer`** (issue #44) are for the process that
+  loaded `/APPS/DRIVERS.ELF` from the store, which no program can write, and that
+  the desktop started; every other one gets `EPERM`. The desktop is the only
+  process with no parent. Nobody else may send that program a
+  message (25) or open a window (37) while it shows one: a false key, or another
+  picture over the question, would approve a driver. 82 writes one record of 120 bytes
+  (`mmpolicy::drivers::Record`, at most 32) for each device without a driver that
+  this boot knows how to ask for: where it is, how far its driver is, and why it
+  is refused. It names no credential, address or key. 83 is the person's answer
+  about the record with that location and revision: `yes` 1 or 0 to one that waits,
+  or 1 to a declined one, to be asked again. The revision is another one as
+  soon as the record is about something else, a package with the same name and
+  build included; then it is `EAGAIN` and nothing happens. The answer is obeyed later, on the
+  process of `kernel/src/userland/driver_work.rs`, and 82 shows it.
 
 - **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the
   ring-3 face of the kernel-owned 4 KiB selection buffer
@@ -641,7 +660,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `mem_map_aligned`, `thread_create`, `thread_join`, `thread_exit`, `tls_set`,
 `futex_wait`, `futex_wake`, `wait_any`, `pipe_create`, `spawn`,
 `waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`,
-`clip_set`, `clip_get`, `clip_clear`, `sshd_keys`, `driver_info`, `app_list`. Four decoding
+`clip_set`, `clip_get`, `clip_clear`, `sshd_keys`, `driver_info`, `app_list`,
+`driver_work`, `driver_answer`. Four decoding
 helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
@@ -663,7 +683,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 76 handled numbers spanning `0..=81` (58 and `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 78 handled numbers spanning `0..=83` (58 and `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
@@ -688,7 +708,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=81` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=83` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

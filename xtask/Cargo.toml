@@ -46,6 +46,8 @@ mmpolicy = { path = "../mmpolicy" }
 # The lanes' account server compares what arrives with the documented request.
 driver-wire = { path = "../driver-wire" }
 aiwire = { path = "../aiwire" }
+# The hash in the driver packages that the lane signs. The kernel has the same.
+sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 # The ABI guard calls the pure user-side helpers directly. `ipc_handle`'s

@@ -47,6 +47,69 @@ mod tests {
         index_of(open, ".any(|entry| entry.used", "sys_open");
     }
 
+    /// A yes to a driver comes from the person: no other program can type it,
+    /// ask for it, or paint over the question.
+    #[test]
+    fn only_the_desktop_reaches_the_program_that_asks_about_drivers() {
+        let work = code("kernel/src/userland/driver_work.rs");
+        let desktop = block_after(&work, "fn is_desktop(", "driver_work.rs");
+        index_of(
+            desktop,
+            "drivers::is_desktop(pid, spawn::has_parent(pid), sched::is_alive(pid))",
+            "is_desktop",
+        );
+        let asks = block_after(&work, "fn asks_the_person(", "driver_work.rs");
+        index_of(
+            asks,
+            "is_drivers(pid) && spawn::parent(pid).is_some_and(is_desktop)",
+            "asks_the_person",
+        );
+        for call in ["fn sys_driver_work(", "fn sys_driver_answer("] {
+            let body = block_after(&work, call, "driver_work.rs");
+            let refuse = "if !asks_the_person(sched::current_pid()) {";
+            assert!(index_of(body, refuse, call) < index_of(body, "shared(", call));
+        }
+        let may = block_after(&work, "fn may_send(", "driver_work.rs");
+        index_of(may, "!is_drivers(to) || is_desktop(from)", "may_send");
+        let may = block_after(&work, "fn may_cover(", "driver_work.rs");
+        index_of(
+            may,
+            "pid == owner || !asks_the_person(owner) || is_desktop(pid)",
+            "may_cover",
+        );
+
+        let ipc = code("kernel/src/userland/ipc.rs");
+        let send = block_after(&ipc, "fn sys_send(", "ipc.rs");
+        let refuse = index_of(send, "!driver_work::may_send(current_pid(),", "sys_send");
+        assert!(refuse < index_of(send, "INBOXES", "sys_send"));
+
+        let window = code("kernel/src/userland/gfx_window.rs");
+        let create = block_after(&window, "fn sys_create(", "gfx_window.rs");
+        let refuse = index_of(create, "!driver_work::may_cover(pid,", "sys_create");
+        assert!(refuse < index_of(create, ".add_user_window(", "sys_create"));
+
+        // Its name counts from its first moment, not once it is loaded.
+        let launch = code("kernel/src/userland/launch.rs");
+        let start = block_after(&launch, "fn start(", "launch.rs");
+        index_of(start, "= Some((pid, name))", "start");
+    }
+
+    #[test]
+    fn a_driver_is_downloaded_once_and_stored_as_it_was_shown() {
+        let work = code("kernel/src/userland/driver_work.rs");
+        let obey = block_after(&work, "fn obey(", "driver_work.rs");
+        let same = index_of(obey, "rows.answered(&answer)?", "obey");
+        let approve = "table.approve(part, &name, build, &shown)";
+        assert!(same < index_of(obey, approve, "obey"));
+        index_of(obey, "search(self.agreed, self.schedule.is_some())", "obey");
+        let hear = block_after(&work, "fn hear(", "driver_work.rs");
+        let shared = index_of(hear, "job.rows.push(at)", "hear");
+        assert!(shared < index_of(hear, "self.jobs.push(Job {", "hear"));
+        let take = block_after(&work, "fn take(", "driver_work.rs");
+        let add = index_of(take, "place.table.add(", "take");
+        assert!(add < index_of(take, "self.serve(at, name, build)", "take"));
+    }
+
     #[test]
     fn the_installer_decides_before_it_writes() {
         let disk = code("kernel/src/install/disk.rs");

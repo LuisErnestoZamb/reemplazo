@@ -187,11 +187,17 @@ fn find_by_pid(pid: u32) -> Option<&'static Child> {
         .find(|c| c.pid.load(Ordering::Relaxed) == pid)
 }
 
+/// Who started `pid`; `None` for a process that nobody did.
+pub(super) fn parent(pid: u32) -> Option<u32> {
+    let parent = find_by_pid(pid)?.parent.load(Ordering::Relaxed);
+    (parent != u32::MAX).then_some(parent)
+}
+
 /// Check if a process has a parent (is a spawned child rather than the boot-proof).
 /// This is used to distinguish between real Exit (for spawned children) and
 /// the boot-proof exit path (for the initial process that starts the smoke tests).
 pub(crate) fn has_parent(pid: u32) -> bool {
-    find_by_pid(pid).is_some_and(|c| c.parent.load(Ordering::Relaxed) != u32::MAX)
+    parent(pid).is_some()
 }
 
 /// Transition one child record to its terminal state without overwriting an
@@ -271,6 +277,7 @@ fn reap(child: &Child) -> Option<i64> {
 /// leaves files to save does that itself, in the kernel
 /// ([`launch::save_and_end`]): the one that ends it does not wait for the disk.
 /// `true` in both cases as well, and its record becomes waitable later.
+#[inline(never)] // a row of the stack budget gate
 pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     if pid == 0 || !sched::is_alive(pid) {
         return false;
@@ -516,14 +523,18 @@ fn commit_child(slot: usize, pid: u32, parent: u32) {
     child.state.store(CHILD_ALIVE, Ordering::Release);
 }
 
-/// Record a process the kernel itself started, with PID0 as its parent: its
+/// The parent of a process that the kernel itself started. It is no process, so
+/// nobody waits for such a child, and [`reap_orphans`] gives its place back.
+const KERNEL: u32 = u32::MAX - 1;
+
+/// Record a process the kernel itself started. It has a parent, [`KERNEL`]: its
 /// end then resumes the other processes instead of ending the boot process's
 /// chain. `false` when the table is full.
 pub(crate) fn adopt(pid: u32) -> bool {
     let Some(slot) = free_slot() else {
         return false;
     };
-    commit_child(slot, pid, 0);
+    commit_child(slot, pid, KERNEL);
     true
 }
 

@@ -15,6 +15,7 @@ use mmpolicy::{
 use crate::gfx::compositor::{Client, Compositor, CompositorError, UserSurface};
 use crate::memory::Frame;
 
+use super::driver_work;
 use super::gfx_surface::{self, Surface};
 use super::sched;
 use super::syscall::{EINVAL, ENOMEM, ENOSYS, EPERM};
@@ -170,6 +171,16 @@ fn sys_create(surface: i64, x: u64, y: u64, title: u64, title_len: u64) -> Resul
     // and the commit; no user process or IRQ can mutate either registry.
     crate::gfx::with_compositor(|compositor| -> Result<u64, i64> {
         prune_dead_windows(compositor, None)?;
+        // A new window goes above all the others.
+        let covers = (0..MAX_WINDOWS)
+            .filter_map(|slot| compositor.window(slot))
+            .any(|window| match window.client {
+                Client::User(user) => !driver_work::may_cover(pid, user.owner),
+                _ => false,
+            });
+        if covers {
+            return Err(EPERM);
+        }
 
         let info = surface_info(surface, pid)?;
         let x = decode_i32(x).map_err(|error| error.code())?;

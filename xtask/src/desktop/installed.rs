@@ -13,11 +13,10 @@
 //! also makes the disk slow and the servers silent (issue #65, `stalls`).
 //!
 //! The tabs ask for an account first (issue #35). The lanes' kernel signs in to
-//! `account_mock`; the first boot of the disk also sends the list of devices,
-//! and the next ones enter with the saved session and ask nothing, also without
-//! a network. No lane signs in to the real service: the disk of the user ISO
-//! gets a session in the format of an older system instead, and says no to the
-//! list.
+//! `account_mock`, and the next boots enter with the saved session and ask
+//! nothing, also without a network. No lane signs in to the real service: the
+//! disk of the user ISO gets a session in the format of an older system
+//! instead. All say no to the list of devices; `smoke-drivers` sends it.
 //!
 //! QEMU's card does not report its cable to the driver, so "cable out" here is
 //! a network where nobody answers; only the sky2 shows a missing link.
@@ -177,7 +176,7 @@ pub(super) fn unmarked_disk(sectors: u32) -> Vec<u8> {
 }
 
 /// The disk keeps this credential.
-fn has_session(part: &FilesPart, credential: &str) -> Result<(), String> {
+pub(super) fn has_session(part: &FilesPart, credential: &str) -> Result<(), String> {
     let kept = part.session().ok_or("the session is not on the disk")?;
     let kept = driver_wire::record::read(&kept).ok_or("the session cannot be read")?;
     (kept.credential == credential)
@@ -249,7 +248,7 @@ fn try_with_account(
 }
 
 /// Install through the screen, as a person does.
-fn install(
+pub(super) fn install(
     root: &Path,
     iso_dir: &Path,
     other: &Path,
@@ -376,7 +375,12 @@ fn install(
 }
 
 /// The desktop of the user ISO, which lists only the programs for people.
-fn user_bench<'a>(port: u16, iso_dir: &'a Path, monitor_dir: &'a str, label: &'a str) -> Bench<'a> {
+pub(super) fn user_bench<'a>(
+    port: u16,
+    iso_dir: &'a Path,
+    monitor_dir: &'a str,
+    label: &'a str,
+) -> Bench<'a> {
     Bench {
         port,
         iso_dir,
@@ -487,7 +491,8 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
             };
             let mut console = Console::open(place, observer)?;
             console.sign_in(GOOD, true)?;
-            console.accept_list()?;
+            // Else the machine would ask for drivers in the middle of this.
+            console.decline_list()?;
         }
         let bench = Bench {
             programs: &LANE_PROGRAMS,

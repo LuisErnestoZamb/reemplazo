@@ -526,8 +526,13 @@ pub(crate) fn check(root: &Path) -> bool {
 }
 
 /// Lint the kernel of the lanes that sign in ([`super::account_mock`]). Any
-/// certificate does for that.
+/// certificate and any key do for that.
 fn lint_lane_kernel(root: &Path) -> bool {
+    let no_key = root.join("target/no-driver-key");
+    if let Err(e) = std::fs::write(&no_key, [0; 32]) {
+        eprintln!("xtask: cannot write {}: {e}", no_key.display());
+        return false;
+    }
     let linted = Command::new("cargo")
         .args(["clippy", "-p", "kernel", "--release"])
         .args(["--target", "x86_64-unknown-none"])
@@ -537,6 +542,7 @@ fn lint_lane_kernel(root: &Path) -> bool {
             "REEMPLAZO_LANE_ROOT",
             root.join("kernel/src/gts_root_r4.der"),
         )
+        .env("REEMPLAZO_LANE_DRIVER_KEY", no_key)
         .current_dir(root)
         .status();
     linted.is_ok_and(|status| status.success())

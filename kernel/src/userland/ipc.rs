@@ -24,6 +24,7 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
+use super::driver_work;
 use super::process::{MAX_PROCS, PID_GENERATION_MAX, decode_pid, encode_pid};
 use super::sched;
 use super::sched::current_pid;
@@ -134,6 +135,10 @@ fn sys_send(target: u64, buf: u64, len: u64) -> i64 {
     let Some((slot, generation)) = decode(target) else {
         return EPERM;
     };
+    // Before anything is read or opened, and also while the target still loads.
+    if !driver_work::may_send(current_pid(), encode_pid(slot as u32, generation)) {
+        return EPERM;
+    }
     if len > IPC_CAP as u64 {
         return EINVAL;
     }

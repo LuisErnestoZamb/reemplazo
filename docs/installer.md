@@ -171,6 +171,8 @@ available as a PCI device in the container's QEMU 10.0.13 *(verified with
   | — | GPT header/entries + backup | LBA0 hybrid MBR (§8.6), LBA1 header, LBA2.. entries, backup at end | CRC32-protected |
   | p1 | `bios_grub` (EF02, GUID `21686148-6449-6e6f-744e-656564454649`) | 1 MiB @ 1 MiB | `core.img` (≈172 KB, §4.2) |
   | p2 | Microsoft Basic Data (or EFI System — GRUB doesn't care, but Basic Data is honest here) | rest of disk, 1 MiB-aligned, at most 4,000,000 sectors (FAT16's limit) | FAT32 volume (§4.3) |
+  | p3 | `filestore::PARTITION_TYPE` | right after p2 | the user's files and the session |
+  | p4 | `driver_wire::store::PARTITION_TYPE` | 8 MiB, or 64 MiB on a disk of 4 GiB or more | downloaded drivers (`docs/driver-protocol.md` §4) |
 
 ---
 

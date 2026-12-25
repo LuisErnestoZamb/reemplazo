@@ -342,6 +342,8 @@ version = "0.1.0"
 dependencies = [
  "aiwire",
  "ed25519-dalek",
+ "filestore",
+ "mmpolicy",
  "serde",
  "serde_json",
  "sha2",
@@ -1686,6 +1688,7 @@ dependencies = [
  "git-store",
  "gptwire",
  "mmpolicy",
+ "sha2",
  "ssh-wire",
  "user-gpui",
  "userlib",

@@ -21,6 +21,7 @@ const P2_MAX_SECTORS: u64 = 4_000_000;
 /// p2 in the hybrid MBR: FAT16, found by sector number.
 const P2_MBR_TYPE: u8 = 0x0E;
 const P3_SECTORS: u64 = filestore::PARTITION_SECTORS as u64;
+const DRIVERS_TYPE: Guid = Guid::from_bytes(driver_wire::store::PARTITION_TYPE);
 /// Refuse anything smaller than this: GPT's fixed layout needs 34
 /// sectors of bookkeeping at each end, and p2 must reach FAT16's
 /// 4085-cluster window at 512 B/cluster (≈4218 sectors). 16384
@@ -45,6 +46,7 @@ const DISK_GUID: Guid = Guid::from_bytes([0xA5; 16]);
 const P1_UNIQUE_GUID: Guid = Guid::from_bytes([0xB1; 16]);
 const P2_UNIQUE_GUID: Guid = Guid::from_bytes([0xB2; 16]);
 const P3_UNIQUE_GUID: Guid = Guid::from_bytes([0xB3; 16]);
+const P4_UNIQUE_GUID: Guid = Guid::from_bytes([0xB4; 16]);
 
 /// `boot.img` field offsets — GRUB 2.12's
 /// `include/grub/i386-pc/boot.h`:
@@ -248,13 +250,23 @@ pub(super) fn check_room(
     Ok(())
 }
 
+/// Sectors of p4, the downloaded drivers, on a disk of `total` sectors.
+fn p4_sectors(total: u64) -> u64 {
+    use driver_wire::store::{LARGE_DISK_SECTORS, LARGE_SECTORS, SMALL_SECTORS};
+    u64::from(if total >= LARGE_DISK_SECTORS {
+        LARGE_SECTORS
+    } else {
+        SMALL_SECTORS
+    })
+}
+
 /// Last sector of p2 on a disk of `total` sectors. p3, the user's files, comes
-/// right after it on a whole MiB: at the end of the usable area, or where p2
-/// reaches [`P2_MAX_SECTORS`] on a larger disk.
+/// right after it on a whole MiB, and then p4: at the end of the usable area,
+/// or where p2 reaches [`P2_MAX_SECTORS`] on a larger disk.
 fn p2_last_lba(total: u64) -> Option<u64> {
     let (_, last_usable) = gptwire::usable_range(total * 512)?;
     let p3 = (last_usable + 1)
-        .checked_sub(P3_SECTORS)?
+        .checked_sub(P3_SECTORS + p4_sectors(total))?
         .min(P2_FIRST_LBA + P2_MAX_SECTORS)
         / 2048
         * 2048;
@@ -327,6 +339,17 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
             Ok(p) => p,
             Err(e) => fatal(e),
         },
+        match Partition::new(
+            DRIVERS_TYPE,
+            P4_UNIQUE_GUID,
+            p2_last + P3_SECTORS + 1,
+            p2_last + P3_SECTORS + p4_sectors(total),
+        )
+        .with_name(b"DRIVERS")
+        {
+            Ok(p) => p,
+            Err(e) => fatal(e),
+        },
     ];
     let dev = GptDev(target);
     if let Err(e) = gptwire::write(&dev, DISK_GUID, &layout) {
@@ -388,6 +411,11 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
         .is_ok_and(|first| crate::userland::storage::format(target, first))
     {
         fatal_msg("writing the empty store for the user's files");
+    }
+    if !u32::try_from(p2_last + P3_SECTORS + 1)
+        .is_ok_and(|first| crate::userland::driver_work::format(target, first))
+    {
+        fatal_msg("writing the empty table of drivers");
     }
 
     // The desktop goes with whatever kernel is installed, unless the payload

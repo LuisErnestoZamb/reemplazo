@@ -92,7 +92,7 @@ subjectAltName = DNS:api.nidevaina.com
 ";
 
 /// Make a root and a certificate for the service's name in `dir`, for two days.
-fn certificates(dir: &Path) -> Result<(), String> {
+pub(crate) fn certificates(dir: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let write = |name: &str, text: &str| {
@@ -125,7 +125,7 @@ fn certificates(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn dir(root: &Path) -> PathBuf {
+pub(crate) fn dir(root: &Path) -> PathBuf {
     root.join("target/lane-account")
 }
 
@@ -133,7 +133,11 @@ fn dir(root: &Path) -> PathBuf {
 /// in place of the one there. The ISO still has to be packed.
 pub(crate) fn stage_lane_kernel(root: &Path) -> bool {
     let dir = dir(root);
-    if let Err(e) = certificates(&dir) {
+    let public = dir.join("driver.pub");
+    if let Err(e) = certificates(&dir).and_then(|()| {
+        std::fs::write(&public, driver_service::public_key())
+            .map_err(|e| format!("cannot write the key of its drivers: {e}"))
+    }) {
         eprintln!("xtask: the lanes' account server: {e}");
         return false;
     }
@@ -142,6 +146,7 @@ pub(crate) fn stage_lane_kernel(root: &Path) -> bool {
         .args(["--target", "x86_64-unknown-none"])
         .args(["--features", "lane-account"])
         .env("REEMPLAZO_LANE_ROOT", dir.join("root.der"))
+        .env("REEMPLAZO_LANE_DRIVER_KEY", &public)
         .current_dir(root)
         .status();
     if !built.is_ok_and(|status| status.success()) {
@@ -222,19 +227,26 @@ impl Reply {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Request {
     pub(crate) path: String,
-    head: String,
+    pub(crate) head: String,
     body: String,
 }
 
 impl Request {
     /// Find a whole request in what `s_server` printed, which has the
     /// connection's details before it.
-    fn find(output: &[u8]) -> Option<Request> {
+    pub(crate) fn find(output: &[u8]) -> Option<Request> {
         let text = String::from_utf8_lossy(output);
-        let text = &text[text.find("POST /")?..];
-        let (head, rest) = text.split_once("\r\n\r\n")?;
-        let path = head.strip_prefix("POST ")?.split(' ').next()?;
-        let len: usize = header(head, "Content-Length")?.parse().ok()?;
+        let start = ["POST /", "GET /"]
+            .iter()
+            .filter_map(|m| text.find(m))
+            .min();
+        let (head, rest) = text[start?..].split_once("\r\n\r\n")?;
+        let mut line = head.split(' ');
+        let (method, path) = (line.next()?, line.next()?);
+        let len: usize = match method {
+            "GET" => 0,
+            _ => header(head, "Content-Length")?.parse().ok()?,
+        };
         Some(Request {
             path: path.into(),
             head: head.into(),
@@ -258,8 +270,7 @@ impl Request {
     /// The devices of a list, sent with `credential` and in the format of
     /// `docs/driver-protocol.md` to the last byte.
     pub(crate) fn is_list(&self, credential: &str) -> Result<Vec<PciId>, String> {
-        let bearer = format!("Bearer {credential}");
-        if self.path != "/drivers" || header(&self.head, "Authorization") != Some(&bearer) {
+        if self.path != "/drivers" || !self.has(credential) {
             return Err(format!("not a list with the credential, on {}", self.path));
         }
         let devices = self.devices();
@@ -269,6 +280,12 @@ impl Request {
             return Err(format!("the list is not in the format: {}", self.body));
         }
         Ok(devices)
+    }
+
+    /// The credential goes with it, to the right host.
+    pub(crate) fn has(&self, credential: &str) -> bool {
+        header(&self.head, "Authorization") == Some(&format!("Bearer {credential}"))
+            && header(&self.head, "Host") == Some(HOST)
     }
 
     /// The first text field called `name`.
@@ -285,7 +302,7 @@ impl Request {
             .collect()
     }
 
-    fn devices(&self) -> Vec<PciId> {
+    pub(crate) fn devices(&self) -> Vec<PciId> {
         let field = |name: &str, at: usize| {
             let text = self.words(name).get(at).cloned().unwrap_or_default();
             u16::from_str_radix(&text, 16).unwrap_or(0)
@@ -305,25 +322,25 @@ impl Request {
     }
 }
 
-fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().find_map(|line| {
         let (key, value) = line.split_once(':')?;
         key.eq_ignore_ascii_case(name).then(|| value.trim())
     })
 }
 
-/// A server that waits for one request.
+/// A server that waits for requests, one after another.
 pub(crate) struct Listener {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    output: mpsc::Receiver<Vec<u8>>,
+    pub(crate) child: Child,
+    pub(crate) stdin: Option<ChildStdin>,
+    pub(crate) output: mpsc::Receiver<Vec<u8>>,
 }
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Listen on port 443 of `container`, which the machine sees as 10.0.2.2.
-/// Returns once it takes connections.
-pub(crate) fn listen(root: &Path, container: &str) -> Result<Listener, String> {
+/// Returns once it takes connections, and stops after `count` of them.
+pub(crate) fn listen(root: &Path, container: &str, count: u32) -> Result<Listener, String> {
     let dir = dir(root);
     let read = |name: &str| {
         std::fs::read_to_string(dir.join(name)).map_err(|e| format!("cannot read {name}: {e}"))
@@ -346,14 +363,20 @@ pub(crate) fn listen(root: &Path, container: &str) -> Result<Listener, String> {
     }
     let mut command = Command::new("docker");
     command.args(["exec", "-i", container, "openssl"]);
-    serve(command, "/tmp/lane.pem", 443)
+    serve(command, "/tmp/lane.pem", 443, count)
 }
 
 /// `openssl` is the command that runs it, wherever that is.
-fn serve(mut openssl: Command, pem: &str, port: u16) -> Result<Listener, String> {
+pub(crate) fn serve(
+    mut openssl: Command,
+    pem: &str,
+    port: u16,
+    count: u32,
+) -> Result<Listener, String> {
     let mut child = openssl
         .args(["s_server", "-accept", &format!("127.0.0.1:{port}")])
-        .args(["-naccept", "1", "-tls1_3", "-num_tickets", "0"])
+        .args(["-naccept", &count.to_string()])
+        .args(["-tls1_3", "-num_tickets", "0"])
         .args(["-ciphersuites", "TLS_AES_128_GCM_SHA256"])
         .args(["-cert", pem, "-key", pem])
         .stdin(Stdio::piped())
@@ -494,6 +517,22 @@ mod tests {
             "{lane}ROOT_CA: &[u8] = include_bytes!(env!(\"REEMPLAZO_LANE_ROOT\"));"
         )));
         assert_eq!(account.matches("REEMPLAZO_LANE_ROOT").count(), 1);
+        // No key signs drivers for people yet, so their system takes none. A
+        // lane's key comes only from outside, with the lane's mark.
+        assert!(account.contains(&format!(
+            "{people}DRIVER_KEYS: &[driver_wire::package::Key] = &[];"
+        )));
+        assert!(account.contains(&format!(
+            "{lane}DRIVER_KEYS: &[driver_wire::package::Key] = "
+        )));
+        assert_eq!(account.matches("DRIVER_KEYS").count(), 2);
+        assert_eq!(account.matches("REEMPLAZO_LANE_DRIVER_KEY").count(), 1);
+        // Without a key nothing is downloaded, and nothing else checks one.
+        let work = read("kernel/src/userland/driver_work.rs");
+        let guard = "_ if account::DRIVER_KEYS.is_empty() => Next::Refuse(Reason::NoKey),";
+        assert_eq!(work.matches(guard).count(), 1);
+        assert_eq!(work.matches("keys: account::DRIVER_KEYS,").count(), 1);
+        assert_eq!(work.matches("DRIVER_KEYS").count(), 3);
         assert!(OPENSSL_CONFIG.contains(LANE_ROOT));
         // Nobody else turns the feature on, and nothing skips a check with it.
         assert!(read("kernel/Cargo.toml").contains("\nlane-account = []\n"));
@@ -610,7 +649,7 @@ mod tests {
         .enumerate()
         {
             let port = 20_000 + (std::process::id() % 20_000) as u16 + at as u16;
-            let listener = serve(Command::new("openssl"), &pem, port).expect("a server");
+            let listener = serve(Command::new("openssl"), &pem, port, 1).expect("a server");
             let mut command = match &client {
                 Some(program) => {
                     let mut command = Command::new(program);

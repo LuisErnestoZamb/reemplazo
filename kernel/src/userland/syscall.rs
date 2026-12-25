@@ -305,7 +305,7 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
                     let count_out_ptr = frame.rdx;
                     Some(driver_info::sys_driver_info(out_ptr, len, count_out_ptr))
                 } else {
-                    None
+                    super::driver_work::dispatch(n, [frame.rdi, frame.rsi, frame.rdx])
                 }
             })
             .unwrap_or(ENOSYS),

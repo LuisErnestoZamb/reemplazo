@@ -308,6 +308,7 @@ impl AhciDisk {
     /// Write `buf.len() / 512` sectors (1..=256) from `buf` starting at
     /// `lba`; same contract as the read path (write-through: `true`
     /// means the device consumed the bytes).
+    #[inline(never)] // a row of the stack budget gate
     pub(crate) fn write_sectors(&self, lba: u32, buf: &[u8]) -> bool {
         let Some((plan, chunks)) = self.plan(lba, buf.len()) else {
             return false;
@@ -351,6 +352,7 @@ impl AhciDisk {
     /// One `READ/WRITE DMA EXT` command for at most
     /// [`geometry::MAX_CMD_SECTORS`] sectors, using the DMA frames as
     /// the PRDT's scatter/gather list.
+    #[inline(never)] // a row of the stack budget gate
     fn one_command(&self, lba: u64, sectors: u16, data: Chunk<'_>) -> bool {
         // The command's direction *is* the chunk's direction: deriving it
         // here makes an inconsistent (direction, buffer) pair

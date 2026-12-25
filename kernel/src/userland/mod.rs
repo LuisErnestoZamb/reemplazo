@@ -18,6 +18,7 @@
 pub mod apps;
 pub mod clip;
 pub mod console;
+pub(crate) mod driver_work;
 pub mod elf;
 pub mod fs;
 pub mod gfx_event;

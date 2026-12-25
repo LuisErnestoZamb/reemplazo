@@ -318,6 +318,7 @@ fn gpt_name(kind: Guid) -> &'static str {
         0x00, 0x53, 0x46, 0x48, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC,
         0xAC,
     ]);
+    const DRIVERS: Guid = Guid::from_bytes(driver_wire::store::PARTITION_TYPE);
     match kind {
         LINUX => "Linux",
         SWAP => "intercambio de Linux",
@@ -325,6 +326,7 @@ fn gpt_name(kind: Guid) -> &'static str {
         MAC => "macOS",
         gptwire::TYPE_BASIC_DATA => "datos",
         filestore::PARTITION_TYPE => "archivos de reemplazo",
+        DRIVERS => "drivers de reemplazo",
         _ => "otra",
     }
 }

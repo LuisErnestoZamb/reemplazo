@@ -11,10 +11,13 @@
 extern crate alloc;
 
 pub mod answer;
+pub mod download;
 pub mod package;
 pub mod record;
 pub mod request;
 pub mod retry;
+pub mod rows;
+pub mod store;
 
 /// Version of the interface between the kernel and a driver.
 pub const DRIVER_ABI: u32 = 1;

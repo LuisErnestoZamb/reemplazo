@@ -156,6 +156,7 @@ impl ProcessMm {
         userptr::set_vmas(self.vmas);
     }
 
+    #[inline(never)] // a row of the stack budget gate
     fn initialize(
         &mut self,
         root: Frame,
@@ -476,6 +477,7 @@ fn rollback_surface_committed(start: u64, committed: usize, ptes: &[u64]) {
 ///
 /// Indexes the per-PID table by slot (lower 8 bits of pid) and validates
 /// that the stored generation matches the live PCB's generation.
+#[inline(never)] // a row of the stack budget gate
 pub(in crate::userland) fn publish_process(pid: u32, root_phys: u64, layout: Option<LoaderLayout>) {
     let Some(layout) = layout.filter(|_| pid != 0) else {
         userptr::clear();
@@ -519,6 +521,7 @@ pub(in crate::userland) fn publish_process(pid: u32, root_phys: u64, layout: Opt
 }
 
 /// `mmap(len) -> address`: allocate one bounded anonymous user-RW mapping.
+#[inline(never)] // a row of the stack budget gate
 pub(super) fn sys_mmap(len: u64) -> i64 {
     let irq = IrqGuard::new();
     let pid = sched::current_pid();
@@ -790,6 +793,7 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
 /// the first one is committed, every committed leaf is read back against the
 /// exact physical frame, and every failure clears only the PTEs committed by
 /// this call. No surface frame is ever freed here.
+#[inline(never)] // a row of the stack budget gate
 pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, i64> {
     if pid == 0 {
         return Err(super::EPERM);
@@ -1050,6 +1054,7 @@ pub(in crate::userland) fn unmap_surface(pid: u32, base: u64, frames: &[u64]) ->
 /// frames are never freed: they are shared with the loader's mapping
 /// hierarchy, and go with the rest of the address space when the process is
 /// reaped (`memory::free_user_space`).
+#[inline(never)] // a row of the stack budget gate
 pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
     if pid == 0 {
         // PID0 is the ring-0 idle context and can never own mappings

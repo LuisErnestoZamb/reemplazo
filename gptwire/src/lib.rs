@@ -214,6 +214,10 @@ impl Guid {
         Self(bytes)
     }
 
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+
     pub(crate) fn is_zero(&self) -> bool {
         self.0 == [0u8; 16]
     }

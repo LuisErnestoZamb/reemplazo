@@ -4,6 +4,7 @@ use super::*;
 
 use mmpolicy::latency::{Breach, may_be_the_host};
 
+pub(crate) mod downloads;
 mod drive;
 pub(crate) mod installed;
 mod pointer;

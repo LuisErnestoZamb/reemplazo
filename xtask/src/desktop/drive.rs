@@ -173,6 +173,26 @@ impl<'a> Desk<'a> {
         })
     }
 
+    /// DRIVERS, in the active tab, says `state` about the device at `location`
+    /// (as the serial port writes it), and its status bar starts with `bar`, or
+    /// asks nothing.
+    pub(super) fn driver_state(
+        &mut self,
+        step: &str,
+        location: &str,
+        state: &str,
+        bar: Option<&str>,
+    ) -> Result<(), String> {
+        let devices = devices(&self.observer.lines)?;
+        let row = devices
+            .iter()
+            .position(|(at, _)| at.eq_ignore_ascii_case(location))
+            .ok_or(format!("no device at {location}"))?;
+        self.wait(step, |view| {
+            screen::driver_state(view, row, state, bar, devices.len())
+        })
+    }
+
     /// DRIVERS is in the active tab with every device the kernel found.
     pub(super) fn drivers(&mut self, step: &str) -> Result<(), String> {
         let devices = devices(&self.observer.lines)?;
@@ -404,6 +424,17 @@ impl<'a> Desk<'a> {
     pub(super) fn silent(&mut self, index: usize, notice: &'static str) {
         self.removed(index);
         self.shown.notice = Some(notice);
+    }
+
+    /// Choose a program for which the kernel has no place.
+    pub(super) fn open_refused(&mut self, row: usize, notice: &'static str) -> Result<(), String> {
+        self.open_menu("menu-refused")?;
+        let (_, name) = self.name(row);
+        let mark = self.mark();
+        self.click_row_nearby(row)?;
+        self.line(mark, &format!("desktop: cannot open {name} errno=-11"))?;
+        self.silent(self.shown.tabs.len() - 1, notice);
+        self.park()
     }
 
     pub(super) fn has_line(&mut self, mark: usize, wanted: &str) -> bool {

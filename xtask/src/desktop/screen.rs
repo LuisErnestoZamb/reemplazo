@@ -405,6 +405,63 @@ pub(super) fn testapp(view: &View, notes: &str, status: Option<&str>) -> Result<
     status.map_or(Ok(()), |status| line(4, status, INK_MUTED, BODY_PX))
 }
 
+/// Where DRIVERS writes its row `at`, and the ground under it.
+fn driver_row(at: usize) -> (i32, u32) {
+    let striped = mmpolicy::theme::blend(CONTENT_BG, HEADER_BG, 10);
+    let y = widgets::PAD + LINE_HEIGHT + 2 + at as i32 * LINE_HEIGHT + 2;
+    (
+        y,
+        if at.is_multiple_of(2) {
+            CONTENT_BG
+        } else {
+            striped
+        },
+    )
+}
+
+/// Where DRIVERS writes its status bar.
+fn driver_bar(view: &View) -> i32 {
+    let content_h = view.size().1 - CHROME_HEIGHT - CONTENT_MARGIN;
+    content_h - widgets::BAR_H + (widgets::BAR_H - widgets::font_line(CAPTION_PX)) / 2
+}
+
+/// DRIVERS says `state` about the device in its row `at`, and its status bar
+/// starts with `bar`. Without one nothing is asked: it counts the `devices`.
+pub(super) fn driver_state(
+    view: &View,
+    at: usize,
+    state: &str,
+    bar: Option<&str>,
+    devices: usize,
+) -> Result<(), String> {
+    let (y, ground) = driver_row(at);
+    let x = widgets::PAD + 680;
+    view.text(inside(x, y, state, INK_MUTED, ground, BODY_PX))?;
+    match bar {
+        Some(bar) => {
+            let y = driver_bar(view);
+            view.text(inside(widgets::PAD, y, bar, INK, MENU_BG, CAPTION_PX))
+        }
+        None => driver_count(view, devices).map(drop),
+    }
+}
+
+/// The status bar counts the devices. Returns how many it calls driverless.
+fn driver_count(view: &View, devices: usize) -> Result<usize, String> {
+    let y = driver_bar(view);
+    let mut last = Err("no device was found".into());
+    for without in 0..=devices {
+        let text = format!("Devices: {devices}   Without driver: {without}");
+        last = view
+            .text(inside(widgets::PAD, y, &text, INK, MENU_BG, CAPTION_PX))
+            .map(|()| without);
+        if last.is_ok() {
+            break;
+        }
+    }
+    last
+}
+
 /// DRIVERS with every device the kernel found, as (`location`, `vendor:device`),
 /// and their number in the status bar. Returns how many it calls driverless.
 pub(super) fn drivers(view: &View, devices: &[(String, String)]) -> Result<usize, String> {
@@ -425,29 +482,15 @@ pub(super) fn drivers(view: &View, devices: &[(String, String)]) -> Result<usize
             CAPTION_PX,
         ))?;
     }
-    let striped = mmpolicy::theme::blend(CONTENT_BG, HEADER_BG, 10);
     for (at, (location, ids)) in devices.iter().enumerate() {
-        let y = pad + LINE_HEIGHT + 2 + at as i32 * LINE_HEIGHT + 2;
-        let ground = if at % 2 == 0 { CONTENT_BG } else { striped };
+        let (y, ground) = driver_row(at);
         for (x, text) in [(pad, location), (pad + 120, ids)] {
             // Bright with a working driver, muted otherwise.
             let line = |ink| view.text(inside(x, y, text, ink, ground, BODY_PX));
             line(INK).or_else(|_| line(INK_MUTED))?;
         }
     }
-    let content_h = view.size().1 - CHROME_HEIGHT - CONTENT_MARGIN;
-    let y = content_h - widgets::BAR_H + (widgets::BAR_H - widgets::font_line(CAPTION_PX)) / 2;
-    let mut last = Err("no device was found".into());
-    for without in 0..=devices.len() {
-        let text = format!("Devices: {}   Without driver: {without}", devices.len());
-        last = view
-            .text(inside(pad, y, &text, INK, MENU_BG, CAPTION_PX))
-            .map(|()| without);
-        if last.is_ok() {
-            break;
-        }
-    }
-    last
+    driver_count(view, devices.len())
 }
 
 #[cfg(test)]

@@ -185,6 +185,7 @@ impl Drop for IrqGuard {
 /// Fail-closed: any scratch that is not `Free` is `ScratchBusy`, never a
 /// silent overwrite, and a failed load frees exactly the frames it registered
 /// and leaves the scratch `Free`.
+#[inline(never)] // a row of the stack budget gate
 pub(crate) fn load(raw: &[u8]) -> Result<(), LoadError> {
     let guard = IrqGuard::lock();
     guard.with_scratch(|scratch| {
@@ -491,6 +492,7 @@ pub(crate) fn boot_proof(mirror: bool) {
             // The PCB owns the child's frames now (cr3 is live); the scratch
             // handle is dead weight, so release it without freeing anything.
             release_loaded();
+            super::driver_work::spawn();
             let kstack = match crate::userland::sched::stack_top_for_pid(pid) {
                 Some(top) => top,
                 None => {

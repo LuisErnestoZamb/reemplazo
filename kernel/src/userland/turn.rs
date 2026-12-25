@@ -51,6 +51,7 @@ pub(crate) fn dying() -> bool {
 
 /// Sleep until tick `until`, or until [`sched::wake`]. In a system call, with
 /// interrupts off and the timer armed.
+#[inline(never)] // a row of the stack budget gate
 pub(crate) fn pause(until: u64) {
     if !can_park() {
         if pit::ticks() < until {
@@ -72,6 +73,7 @@ pub(crate) fn pause(until: u64) {
 }
 
 /// Sleep until the next tick, but only if there is somebody to run meanwhile.
+#[inline(never)] // a row of the stack budget gate
 pub(crate) fn pause_for_others() -> bool {
     sched::sleep_until(pit::ticks() + 1);
     let gave = give_way();
@@ -143,6 +145,7 @@ pub(super) fn leave() -> ! {
 }
 
 /// A place in a long operation where others may run, if it had its slice.
+#[inline(never)] // a row of the stack budget gate
 pub(crate) fn share() {
     let used = clock::counter().saturating_sub(SLICE.load(Relaxed));
     if used > clock::us_to_counts(SLICE_US) && may_share() {

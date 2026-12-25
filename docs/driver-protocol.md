@@ -3,9 +3,10 @@
 How a running system obtains a driver it does not have, without a reboot. This
 file is the contract between the OS, the driver service and the `drivers`
 repository. Implemented so far: the system signs in and sends the request of § 1
-for PCI devices (#35), and the crate `driver-wire` reads the answer and does
-steps 1 to 6 of § 4 (#44). Nothing is downloaded or loaded yet; the issues at
-the end track it.
+for PCI devices (#35), and then asks again in the background, downloads, checks
+(§ 4, steps 1 to 6), asks the person and stores (#44). No driver is loaded yet
+(#46), and there is no release key: a system for people refuses every package
+and downloads none.
 
 ## Shape
 
@@ -105,6 +106,7 @@ The answer is a hint, not an authority: nothing in it is signed. `url` is a path
 on the same host. `channel` is only shown early; the one that counts is in the
 signed manifest. `revocations` is the number of the newest revocation list
 (§ 5); when it is higher than the stored one, the OS fetches that list first.
+Until § 5 is implemented it has none, and installs nothing if there is one.
 
 Errors: `400` malformed, `401` sign in again, `413` too large, `429` with
 `Retry-After`, `5xx` retry with growing waits. An error never removes a driver.
@@ -160,6 +162,19 @@ In this order, stopping at the first failure, with nothing changed:
 Then it is stored beside the installed build, never over it, and the switch to
 the new one is a single small write. Until that write, a power loss leaves the
 old build in use.
+
+The place is a partition of its own, the fourth one that the installer makes (8
+MiB, or 64 MiB on a disk of 4 GiB or more). It starts
+with two copies of a table, written in turn with a number and a hash, and then
+come the packages as they arrived. The table says which build of each driver is
+stored, was stored before, waits for the person or was declined
+(`driver-wire/src/store.rs`). A disk installed before this has no such
+partition, and the Drivers tab says so.
+
+**The person.** A package that passed waits until the person says yes or no in
+the Drivers tab, which shows its name, build and channel. The yes stores the very
+package that was shown, and nothing else. A declined build is not downloaded
+again, and an older one never replaces a newer one that waits.
 
 **One owner per device.** Exact ids win over a class match. A device that already
 has a working driver, built in or not, is not handed to another without asking.
@@ -246,7 +261,6 @@ reference machine has no IOMMU. Therefore:
   identity; the agent must never hold that key. Proposal: its branches are the
   exception, and the operator signs the merge.
 - Spending limit per driver and per month.
-- Whether each installation is confirmed or authorised once.
 - License of the `drivers` repository. It decides which existing drivers may be
   used as a source; Linux's are GPL-2.0.
 

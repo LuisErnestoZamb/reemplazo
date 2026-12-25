@@ -989,9 +989,9 @@ pub(crate) fn verify_installed_image(path: &Path, fixtures: bool) -> bool {
         return fail("target too small for the fixed GPT layout");
     };
     let partitions = gpt.partitions();
-    if partitions.len() != 3 {
+    if partitions.len() != 4 {
         return fail(format_args!(
-            "expected 3 partitions, found {}",
+            "expected 4 partitions, found {}",
             partitions.len()
         ));
     }
@@ -1004,8 +1004,11 @@ pub(crate) fn verify_installed_image(path: &Path, fixtures: bool) -> bool {
     let p3 = partitions
         .iter()
         .find(|p| p.type_guid == filestore::PARTITION_TYPE);
-    let (Some(p1), Some(p2), Some(p3)) = (p1, p2, p3) else {
-        return fail("bios_grub / basic-data / files partition missing");
+    let p4 = partitions
+        .iter()
+        .find(|p| p.type_guid == gptwire::Guid::from_bytes(driver_wire::store::PARTITION_TYPE));
+    let (Some(p1), Some(p2), Some(p3), Some(p4)) = (p1, p2, p3, p4) else {
+        return fail("bios_grub / basic-data / files / drivers partition missing");
     };
     if (p1.first_lba, p1.last_lba) != (P1_FIRST_LBA, P1_LAST_LBA) {
         return fail(format_args!("p1 is {}..{}", p1.first_lba, p1.last_lba));
@@ -1014,12 +1017,16 @@ pub(crate) fn verify_installed_image(path: &Path, fixtures: bool) -> bool {
         return fail(format_args!("p2 is {}..{}", p2.first_lba, p2.last_lba));
     }
     let files = u64::from(filestore::PARTITION_SECTORS);
+    let drivers = u64::from(driver_wire::store::SMALL_SECTORS);
     // On this small disk p2 takes all it can, up to a whole MiB before p3.
-    if p3.first_lba != (last_usable + 1 - files) / 2048 * 2048
+    if p3.first_lba != (last_usable + 1 - files - drivers) / 2048 * 2048
         || p3.first_lba != p2.last_lba + 1
         || p3.last_lba - p3.first_lba + 1 != files
     {
         return fail(format_args!("p3 is {}..{}", p3.first_lba, p3.last_lba));
+    }
+    if p4.first_lba != p3.last_lba + 1 || p4.last_lba - p4.first_lba + 1 != drivers {
+        return fail(format_args!("p4 is {}..{}", p4.first_lba, p4.last_lba));
     }
 
     // Mount p2 and require the network installer's final state
