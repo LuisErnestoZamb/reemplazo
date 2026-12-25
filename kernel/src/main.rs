@@ -1310,6 +1310,7 @@ pub(crate) fn halt() -> ! {
     // firmware's multiplier back first (idempotent, fail-soft).
     crate::pstate::restore();
     crate::hwtest::reboot_instead_of_halt();
+    crate::install_console::restart_instead_of_halt();
     loop {
         // SAFETY: `hlt` with interrupts disabled is the canonical idle; it
         // cannot violate memory safety.

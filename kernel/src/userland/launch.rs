@@ -5,6 +5,9 @@
 //! kernel, in [`load_myself`], on its own stack and with the kernel's page
 //! table; it reads its file, maps it, and enters ring 3 for good. If it cannot,
 //! it ends with the errno as its exit code, as `spawn_path` answered before.
+//!
+//! [`save_and_end`] is the other end: a program that is ended goes back into
+//! the kernel for good, to save its files.
 
 use core::cell::UnsafeCell;
 
@@ -68,6 +71,14 @@ extern "C" fn load_myself() -> ! {
             turn::leave()
         }
     }
+}
+
+/// The end of a program that somebody else ended with files to save
+/// ([`sched::divert`]): it saves them, and then nothing of it is left.
+pub(super) extern "C" fn save_and_end() -> ! {
+    // The exit code of any killed process.
+    let _ = spawn::terminate(sched::current_pid(), 0);
+    turn::leave()
 }
 
 #[inline(never)] // a row of the stack budget gate

@@ -218,8 +218,7 @@ fn pump(state: &mut EventState) {
 /// The timer tick's turn to read the devices, whatever the programs are doing.
 /// It runs with interrupts off and never waits for more than a USB frame.
 pub(crate) fn tick() {
-    // The diagnostics of a remote command use the USB devices themselves.
-    if crate::netstack::held() {
+    if crate::sshd::has_the_devices() {
         return;
     }
     let moved = with_state(|state| {

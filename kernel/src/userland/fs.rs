@@ -510,15 +510,21 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
 /// Uses slot-based indexing (decoded from PID) to match entries created
 /// during sys_open.
 pub fn release_pid(pid: u32) -> bool {
-    let (slot_decoded, _generation) = decode_pid(pid);
-    let mut wrote = false;
-    for entry in &FILES {
-        if entry.pid.load(Ordering::Relaxed) == slot_decoded
-            && entry.used.load(Ordering::Relaxed) != 0
-        {
-            entry.used.store(0, Ordering::Relaxed);
-            wrote |= vfs::is_dirty(entry.vslot.load(Ordering::Relaxed) as usize);
-        }
+    let wrote = has_unsaved(pid);
+    for entry in open_files(pid) {
+        entry.used.store(0, Ordering::Relaxed);
     }
     wrote
+}
+
+/// Has `pid` a file open that the disk does not have as it is now?
+pub(super) fn has_unsaved(pid: u32) -> bool {
+    open_files(pid).any(|entry| vfs::is_dirty(entry.vslot.load(Ordering::Relaxed) as usize))
+}
+
+fn open_files(pid: u32) -> impl Iterator<Item = &'static OpenFile> {
+    let (slot, _generation) = decode_pid(pid);
+    FILES.iter().filter(move |entry| {
+        entry.pid.load(Ordering::Relaxed) == slot && entry.used.load(Ordering::Relaxed) != 0
+    })
 }

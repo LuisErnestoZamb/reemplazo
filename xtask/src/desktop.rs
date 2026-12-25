@@ -2,6 +2,8 @@
 
 use super::*;
 
+use mmpolicy::latency::{Breach, may_be_the_host};
+
 mod drive;
 pub(crate) mod installed;
 mod screen;
@@ -10,24 +12,28 @@ pub(crate) mod video;
 use std::process::ChildStdin;
 use user_gpui::tab_strip::{Hit, Layout, Menu};
 
-/// One `LAT_BREACH` line of the kernel.
-struct Breach<'a> {
-    us: u64,
-    /// Since the boot.
-    times: u64,
-    line: &'a str,
-}
-
-/// A line that cannot be read counts as the longest wait there is.
-fn latency_breach<'a>(line: &'a str, kind: &str) -> Option<Breach<'a>> {
+/// One `LAT_BREACH` line of the kernel, and how many there were by then. Every
+/// breach has its line. A number that cannot be read is the largest there is.
+fn latency_breach<'a>(line: &'a str, kind: &str) -> Option<(Breach<&'a str>, u64)> {
     let rest = line.strip_prefix("LAT_BREACH ")?.strip_prefix(kind)?;
     let us = rest.strip_prefix('=')?.split_once("us ");
     let number = |text: Option<&str>| text.and_then(|t| t.parse().ok()).unwrap_or(u64::MAX);
-    Some(Breach {
+    let breach = Breach {
         us: number(us.map(|(us, _)| us)),
-        times: number(line.rsplit_once("times=").map(|(_, times)| times)),
-        line,
-    })
+        cause: us
+            .and_then(|(_, rest)| rest.strip_prefix("cause=")?.split(' ').next())
+            .unwrap_or(""),
+    };
+    let times = number(line.rsplit_once("times=").map(|(_, times)| times));
+    Some((breach, times))
+}
+
+/// How long the emulator's computer stopped the machine, from a `LAT_MAX` line.
+/// One that cannot be read excuses nothing.
+fn host_late(line: &str) -> u64 {
+    line.rsplit_once(" host=")
+        .and_then(|(_, us)| us.trim_end().strip_suffix("us")?.parse().ok())
+        .unwrap_or(0)
 }
 
 const VGA_TEXT_BYTES: usize = 80 * 25 * 2;
@@ -580,29 +586,28 @@ impl Observer {
             }
         }
         let worst = self.lines.iter().rfind(|l| l.starts_with("LAT_MAX "));
-        println!("{label}: {}", worst.map_or("", |line| line.trim_end()));
-        self.breaches()
+        let worst = worst.map_or("", |line| line.trim_end());
+        println!("{label}: {worst}");
+        self.breaches(host_late(worst))
     }
 
-    /// Any wait over its bound is an error, but for the few short ones that
-    /// can be the emulator's own computer; those are printed.
-    fn breaches(&self) -> Result<(), String> {
+    /// Any wait over its bound is an error, but for the few that the emulator's
+    /// own computer explains; those are printed.
+    fn breaches(&self, host_us: u64) -> Result<(), String> {
         for kind in ["irq", "sched", "input"] {
             let lines = self.lines.iter().map(|line| line.trim_end());
-            let breaches: Vec<_> = lines
-                .filter_map(|line| latency_breach(line, kind))
-                .collect();
-            let Some(times) = breaches.iter().map(|b| b.times).max() else {
-                continue;
-            };
-            let worst = breaches.iter().max_by_key(|b| b.us).expect("not empty");
-            if !mmpolicy::latency::may_be_the_host(times, worst.us) {
+            let (breaches, times): (Vec<_>, Vec<_>) =
+                lines.filter_map(|line| latency_breach(line, kind)).unzip();
+            let times = times.into_iter().max().unwrap_or(0);
+            // A line that got lost may be the one that matters.
+            if times != breaches.len() as u64 || !may_be_the_host(&breaches, host_us) {
                 return Err(format!(
-                    "somebody waited too long, {times} times: {}",
-                    worst.line
+                    "somebody waited too long, {times} times ({kind}, host {host_us}us): {breaches:?}"
                 ));
             }
-            println!("tolerated as a stall of the host: {}", worst.line);
+            if !breaches.is_empty() {
+                println!("tolerated as a stall of the host: {kind} {breaches:?}");
+            }
         }
         Ok(())
     }
@@ -1030,12 +1035,14 @@ mod tests {
     #[test]
     fn a_latency_line_is_read_as_the_kernel_writes_it() {
         let line = "LAT_BREACH irq=75900us cause=41 bound=20000us times=2";
-        let breach = latency_breach(line, "irq").expect("a breach");
-        assert_eq!((breach.us, breach.times), (75_900, 2));
+        let (breach, times) = latency_breach(line, "irq").expect("a breach");
+        assert_eq!((breach.us, breach.cause, times), (75_900, "41", 2));
         assert!(latency_breach(line, "sched").is_none());
         assert!(latency_breach("LAT_MAX irq=1us", "irq").is_none());
-        let cut = latency_breach("LAT_BREACH irq=75", "irq").expect("a breach");
-        assert_eq!((cut.us, cut.times), (u64::MAX, u64::MAX));
+        let (cut, times) = latency_breach("LAT_BREACH irq=75", "irq").expect("a breach");
+        assert_eq!((cut.us, cut.cause, times), (u64::MAX, "", u64::MAX));
+        assert_eq!(host_late("LAT_MAX irq=1us cause=2 host=107068us"), 107_068);
+        assert_eq!(host_late("LAT_MAX irq=1us cause=2 host=10"), 0);
     }
 
     #[test]

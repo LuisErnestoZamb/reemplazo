@@ -8,6 +8,7 @@
 
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use gptwire::Guid;
 use mmpolicy::installer::{Action, Input, MARK_WORD, Permission, Problem, Step, WORD, Wizard};
@@ -75,7 +76,9 @@ pub(crate) fn run(payloads: &Payloads) -> ! {
                     Some(start) => Permit::Shown(start),
                     None => Permit::Marked,
                 };
+                INSTALLING.store(true, Ordering::Relaxed);
                 let result = install::guided_install(&entries[at].disk, permit, payloads, None);
+                INSTALLING.store(false, Ordering::Relaxed);
                 if let Err(e) = &result {
                     serial_println!("install: {e}");
                 } else {
@@ -93,6 +96,28 @@ pub(crate) fn run(payloads: &Payloads) -> ! {
             }
         }
         draw(&wizard, entries, &contents, &refusal);
+    }
+}
+
+/// The installer is writing on the disk.
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// The kernel stops for good. If it was installing, the disk is left half
+/// written and its reason is on the screen: let the person restart from there.
+/// It returns at once otherwise, and on a second failure.
+pub(crate) fn restart_instead_of_halt() {
+    if !INSTALLING.swap(false, Ordering::Relaxed) || !crate::power::interrupts_enabled() {
+        return;
+    }
+    serial_println!("La instalacion no termino: ese disco no arrancara hasta instalar otra vez.");
+    serial_println!("Enter: reiniciar");
+    loop {
+        vga::idle_flush();
+        match keyboard::next_event() {
+            Some(Key::Enter | Key::Esc) => crate::power::reboot(),
+            Some(_) => {}
+            None => crate::power::idle(),
+        }
     }
 }
 

@@ -709,6 +709,11 @@ impl Disk {
 /// answer is not listed.
 pub(crate) fn inventory(scan: &crate::pci::Scan) -> alloc::vec::Vec<(alloc::string::String, Disk)> {
     let mut disks = alloc::vec::Vec::new();
+    // Looking for disks resets their channels: not in the middle of a transfer
+    // that another program waits for.
+    let Some(_command) = begin_command() else {
+        return disks;
+    };
     for drive in list().into_iter().flatten() {
         disks.push((alloc::format!("ide{}", drive.unit()), Disk::Ide(drive)));
     }

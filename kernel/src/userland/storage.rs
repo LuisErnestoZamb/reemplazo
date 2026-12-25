@@ -13,7 +13,7 @@ use filestore::{
     Buffer, Kind, PARTITION_SECTORS, PARTITION_TYPE, Pending, RECORD_BYTES, SECTOR, Store,
 };
 
-use super::turn::{Lock, Operation};
+use super::turn::{self, Lock, Operation};
 use super::{fs, vfs};
 use crate::ata;
 
@@ -67,6 +67,19 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     // ends, also while the disk makes this one wait, and no interrupt handler
     // comes here.
     unsafe { (*addr_of_mut!(STATE)).as_mut() }.map(f)
+}
+
+/// Wait until no save is under way. `false` after `limit_ms`. Only inside an
+/// [`Operation`]: nobody else could end it otherwise.
+pub(crate) fn wait_for_saves(limit_ms: u64) -> bool {
+    let deadline = crate::clock::now_ms().saturating_add(limit_ms);
+    while FILES.is_taken() || ata::is_busy() {
+        if !turn::may_share() || crate::clock::now_ms() > deadline {
+            return false;
+        }
+        turn::pause(crate::pit::ticks() + 1);
+    }
+    true
 }
 
 /// The disk that keeps the files, once [`mount`] found it.

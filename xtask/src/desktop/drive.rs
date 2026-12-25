@@ -346,11 +346,17 @@ impl<'a> Desk<'a> {
 
     /// Close a tab whose program may still be opening, without looking first.
     pub(super) fn cancel_tab_nearby(&mut self, index: usize) -> Result<(), String> {
-        self.travel_to(self.shown.target(self.size.0, Hit::Close(index)))?;
         let name = self.shown.tabs[index].to_uppercase();
         let mark = self.mark();
-        click(&mut self.hmp)?;
+        self.leave_tab_nearby(index)?;
         self.line(mark, &format!("desktop: closed {name}"))?;
+        Ok(())
+    }
+
+    /// Click a tab's x and do not wait for its program to be gone.
+    pub(super) fn leave_tab_nearby(&mut self, index: usize) -> Result<(), String> {
+        self.travel_to(self.shown.target(self.size.0, Hit::Close(index)))?;
+        click(&mut self.hmp)?;
         self.removed(index);
         Ok(())
     }
@@ -511,11 +517,15 @@ impl<'a> Desk<'a> {
         }
         let (base, pitch) = self.panel_memory()?;
         let at = base + y as u64 * pitch + x as u64 * 4;
+        // Reading the memory stops QEMU for a moment, which the machine counts
+        // as its own if it was repainting: a look now and then, not all the time.
+        const LOOK_EVERY: Duration = Duration::from_millis(60);
         for turn in 1..=times {
             for wanted in [screen::MENU_BG, screen::CONTENT_BG] {
                 self.button(1)?;
                 let deadline = Instant::now() + KEY_STEP_TIMEOUT;
                 loop {
+                    std::thread::sleep(LOOK_EVERY);
                     let word = self.word(at)?;
                     if word & 0xFF_FFFF == wanted {
                         break;

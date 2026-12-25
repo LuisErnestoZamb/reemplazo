@@ -19,7 +19,7 @@ use core::fmt::Write as _;
 use mmpolicy::setup::{Form, Input, Outcome, Problem, Step, tail};
 
 use crate::keyboard::Key;
-use crate::netstack::Stack;
+use crate::netstack::{self, Stack};
 use crate::{account, drivers, keyboard, pci, vga};
 
 pub(crate) const NORMAL: u8 = 0x07;
@@ -29,6 +29,9 @@ pub(crate) const BAD: u8 = 0x0C;
 
 /// First row of the device list.
 const LIST_ROW: usize = 13;
+/// The longest that one attempt to sign in may take. Each step has its own
+/// limit, but a bad network can use up several.
+const SIGN_IN_MS: u64 = 60_000;
 /// Column where a field's text starts.
 const FIELD_X: usize = 10;
 
@@ -70,7 +73,7 @@ impl core::fmt::Write for Row {
 
 /// Run the console. `desktop` says that the desktop comes next: then it returns
 /// once the service accepted the account. There is no other way past it, and
-/// Escape restarts the machine.
+/// Escape restarts the machine, or while an account is being checked stops that.
 pub(crate) fn run(mut stack: Option<&mut Stack>, desktop: bool) {
     let network = stack.is_some();
     // On a graphics screen too small or too large for the desktop, the text
@@ -103,7 +106,17 @@ pub(crate) fn run(mut stack: Option<&mut Stack>, desktop: bool) {
         if sign_in {
             vga::idle_flush();
             let outcome = match stack.as_deref_mut() {
-                Some(stack) => account::login(stack, form.email.as_bytes(), form.token.as_bytes()),
+                Some(stack) => {
+                    let (outcome, cancelled) = netstack::cancellable(SIGN_IN_MS, || {
+                        account::login(stack, form.email.as_bytes(), form.token.as_bytes())
+                    });
+                    // The answer may have come just before the key.
+                    if cancelled && outcome != Outcome::Accepted {
+                        Outcome::Cancelled
+                    } else {
+                        outcome
+                    }
+                }
                 None => Outcome::NoCard,
             };
             serial_println!("setup: sign-in {outcome:?}");
@@ -198,6 +211,7 @@ fn draw(form: &Form, network: bool, desktop: bool) {
         rows.saturating_sub(1),
         NORMAL,
         match form.step {
+            Step::Ready if form.problem.is_none() => "Esc: cancelar",
             Step::Ready => "Enter: reintentar   Retroceso: corregir   Esc: reiniciar",
             Step::Done => "Enter: usar otra cuenta   Esc: reiniciar",
             Step::Email | Step::Token => "Enter: continuar   Esc: reiniciar",
@@ -217,6 +231,7 @@ fn sign_in_problem(outcome: Outcome) -> &'static str {
             "No hubo una conexion segura. Revisa la red y la fecha del equipo."
         }
         Outcome::ServerError(_) => "El servidor respondio con un error. Intentalo mas tarde.",
+        Outcome::Cancelled => "Cancelado. La cuenta no se ha comprobado.",
         Outcome::Accepted => "",
     }
 }

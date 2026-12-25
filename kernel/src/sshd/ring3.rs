@@ -146,8 +146,8 @@ struct ExecSlot {
 struct ExecCell(UnsafeCell<ExecSlot>);
 
 // SAFETY: touched only by `sys_sshd_exec` and the worker it runs to completion,
-// never at the same time. Single core, a ring-0 frame is never rescheduled, and
-// no interrupt handler uses it.
+// never at the same time: the deep-work latch keeps a second call out while the
+// worker waits. Single core, and no interrupt handler uses it.
 unsafe impl Sync for ExecCell {}
 
 static EXEC: ExecCell = ExecCell(UnsafeCell::new(ExecSlot {
@@ -158,6 +158,14 @@ static EXEC: ExecCell = ExecCell(UnsafeCell::new(ExecSlot {
     status: 0,
 }));
 
+/// A remote diagnostic uses the screen and the USB devices itself.
+static HAS_THE_DEVICES: AtomicBool = AtomicBool::new(false);
+
+/// Must the timer keep off the input devices?
+pub(crate) fn has_the_devices() -> bool {
+    HAS_THE_DEVICES.load(Ordering::Relaxed)
+}
+
 /// Runs the staged command on the 64 KiB stack (`shell::execute` and the
 /// full-screen apps do not fit the 16 KiB per-process one).
 fn exec_worker() {
@@ -166,19 +174,26 @@ fn exec_worker() {
     // to the slot while this worker runs.
     let slot = unsafe { &mut *EXEC.0.get() };
     let ran = crate::userland::socket::with_stack(|stack| {
-        // `ping`, `resolve`, `showcase` and `reboot` wait on the PIT clock,
-        // which is frozen while IF=0.
+        // Until the command is done nobody else touches the stack, also while
+        // a wait in it lets the others run.
         crate::netstack::hold(true);
-        // SAFETY: the IDT, PIC and PIT are armed and only IRQ0 is unmasked. Its
-        // handler counts the tick and returns this ring-0 frame unswitched; the
-        // services pump, the only other user of `Stack`, stays out while the
-        // stack is held. No scheduler borrow is live. IF=0 is restored below,
-        // before returning to the syscall path.
-        unsafe { core::arch::asm!("sti", options(nostack)) };
-        let (len, status) =
-            super::exec::run_command(stack, &slot.cmd[..slot.cmd_len], &mut slot.out);
-        // SAFETY: restores the `int 0x80` gate's IF=0.
-        unsafe { core::arch::asm!("cli", options(nostack)) };
+        let command = &slot.cmd[..slot.cmd_len];
+        let alone = super::exec::needs_the_devices(command);
+        if alone {
+            HAS_THE_DEVICES.store(true, Ordering::Relaxed);
+            // SAFETY: the IDT, PIC and PIT are armed and only IRQ0 is unmasked.
+            // Its handler counts the tick and returns this ring-0 frame
+            // unswitched; it stays out of the network stack and the input
+            // devices, which are marked as taken. No scheduler borrow is live.
+            // IF=0 is restored below, before returning to the syscall path.
+            unsafe { core::arch::asm!("sti", options(nostack)) };
+        }
+        let (len, status) = super::exec::run_command(stack, command, &mut slot.out);
+        if alone {
+            // SAFETY: restores the `int 0x80` gate's IF=0.
+            unsafe { core::arch::asm!("cli", options(nostack)) };
+            HAS_THE_DEVICES.store(false, Ordering::Relaxed);
+        }
         crate::netstack::hold(false);
         slot.out_len = len;
         slot.status = status;
@@ -241,9 +256,12 @@ pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64) -> i
     // SAFETY: the worker returned, so this is the only reference to the slot.
     let slot = unsafe { &*EXEC.0.get() };
     let len = slot.out_len.min(EXEC_OUT_CAP);
-    // SAFETY: `validate_write` proved the whole output range writable, and the
-    // process (its only mapper) has not run since. `len` is within it, and a
-    // kernel static cannot overlap a user range.
+    // Others may have run while the command waited.
+    if let Err(errno) = userptr::validate_write(out, EXEC_OUT_CAP) {
+        return errno;
+    }
+    // SAFETY: `validate_write` just proved the whole output range writable.
+    // `len` is within it, and a kernel static cannot overlap a user range.
     unsafe { core::ptr::copy_nonoverlapping(slot.out.as_ptr(), out as *mut u8, len) };
     (i64::from(slot.status) << 32) | len as i64
 }

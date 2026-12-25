@@ -74,6 +74,7 @@ pub fn on_tick(frame: *mut crate::idt::Frame) -> *mut crate::idt::Frame {
     // stack; reading the saved CS is a plain aligned load, single-core.
     let from_user = unsafe { (*frame).cs & 3 } == 3;
     if !from_user {
+        crate::userland::sched::charge_tick();
         return frame;
     }
     crate::userland::sched::on_tick(frame)

@@ -9,7 +9,7 @@ mod exec;
 mod ring3;
 
 pub(crate) use ring3::{
-    dispatch_sshd3 as dispatch_ring3, may_listen, note_listening, run, service_up,
+    dispatch_sshd3 as dispatch_ring3, has_the_devices, may_listen, note_listening, run, service_up,
     spawn_beside_shell, stage_beside_shell,
 };
 

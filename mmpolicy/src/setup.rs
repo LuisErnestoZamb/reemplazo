@@ -91,6 +91,8 @@ pub enum Outcome {
     NoSecureConnection,
     /// Any other HTTP status.
     ServerError(u16),
+    /// The person did not want to wait for the answer.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +255,9 @@ mod tests {
             (Step::Token, &b"tok"[..])
         );
         assert!(form.apply(Input::Enter));
+        form.finish(Outcome::Cancelled);
+        assert_eq!(form.token.as_bytes(), b"tok");
+        assert!(form.apply(Input::Enter), "and so after cancelling");
         form.finish(Outcome::Rejected);
         assert_eq!(form.step, Step::Token);
         assert!(form.token.bytes.iter().all(|&b| b == 0));

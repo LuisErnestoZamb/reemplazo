@@ -11,9 +11,11 @@ use super::*;
 const SLOW_READS: &str = "0 8192 0";
 /// And five for each sector it writes after the first.
 const SLOW_WRITES: &str = "0 0 100";
-const FAST: &str = "0 0 0";
-/// Typed into TESTAPP's file by [`slow_disk`], and all of it saved.
-pub(super) const TYPED: &str = "slow-cut-";
+/// More than any disk does. Taking the limit away instead would make QEMU stop
+/// the machine until the disk is idle, and the lane would measure that.
+const FAST: &str = "0 1000000000000 1000000000000";
+/// Typed into TESTAPP's file by [`slow_disk`], in three parts, and all saved.
+pub(super) const TYPED: &str = "open-slow-cut-";
 
 /// With the pointer on the plus and the menu closed: the shell answers, and
 /// `done` has not come since `mark`, so the program was still waiting.
@@ -121,7 +123,9 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
 
     // Saving.
     open(desk, "before-slow-save", notes)?;
-    let (first, second) = TYPED.split_at(5);
+    // What is typed after opening the file again goes before the rest.
+    let (third, rest) = TYPED.split_at(5);
+    let (first, second) = rest.split_at(5);
     video::keys(&mut desk.hmp, first)?;
     desk.point_plus()?;
     desk.testapp("typed-for-slow-save", &format!("{first}{notes}"), Some(""))?;
@@ -133,7 +137,8 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
 
     // Its tab is closed in the middle of the next one.
     video::keys(&mut desk.hmp, second)?;
-    desk.testapp("typed-for-cut-save", &format!("{TYPED}{notes}"), None)?;
+    let two = format!("{first}{second}{notes}");
+    desk.testapp("typed-for-cut-save", &two, None)?;
     let mark = desk.mark();
     desk.key("ret")?;
     still_waits(desk, "cut-save", mark, "testapp: saved")?;
@@ -142,7 +147,29 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
     same_memory("cut-save", returned, alone)?;
     throttle(desk, FAST)?;
     desk.drivers("after-cut-save")?;
-    open(desk, "read-after-cut-save", &format!("{TYPED}{notes}"))?;
+    open(desk, "read-after-cut-save", &two)?;
+    same_memory("read-after-cut-save", desk.close_tab(1)?, alone)?;
+
+    // Its tab is closed with a file open that is not on the disk yet: whoever
+    // closes it does not wait for that, and it gets there.
+    open(desk, "before-left-open", &two)?;
+    video::keys(&mut desk.hmp, third)?;
+    let all = format!("{TYPED}{notes}");
+    desk.point_plus()?;
+    desk.testapp("typed-for-left-open", &all, Some(""))?;
+    let mark = desk.mark();
+    desk.key("home")?;
+    desk.line(mark, "testapp: left open /NOTES.TXT")?;
+    throttle(desk, SLOW_WRITES)?;
+    let mark = desk.mark();
+    desk.leave_tab_nearby(1)?;
+    desk.back_to_plus()?;
+    others_go_on(desk, "left-open", mark, "desktop: closed TESTAPP")?;
+    desk.line(mark, "desktop: closed TESTAPP")?;
+    same_memory("left-open", desk.returned(mark)?, alone)?;
+    throttle(desk, FAST)?;
+    desk.drivers("after-left-open")?;
+    open(desk, "read-after-left-open", &all)?;
     Ok(alone)
 }
 

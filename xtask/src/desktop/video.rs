@@ -300,6 +300,33 @@ pub(super) fn tabs<'a>(bench: Bench<'a>, observer: &'a mut Observer) -> Result<D
     Ok(desk)
 }
 
+/// Without a cable nobody answers, and one attempt takes long. The screen says
+/// how to stop it, Escape does it at once, and what was typed is kept.
+fn cancel_a_sign_in(
+    hmp: &mut Hmp,
+    observer: &mut Observer,
+    expect: &impl Fn(&mut Hmp, &str, &[&str]) -> Result<(), String>,
+) -> Result<(), String> {
+    hmp.command("set_link net0 off")
+        .map_err(|e| format!("set_link off: {e}"))?;
+    observer.drain();
+    let mark = observer.lines.len();
+    keys(hmp, "\n")?;
+    expect(hmp, "checking", &["Comprobando la cuenta", "Esc: cancelar"])?;
+    let begun = Instant::now();
+    hmp.key("esc").map_err(|e| format!("send Escape: {e}"))?;
+    let line = observer.wait_after(mark, "setup: sign-in", begun + KEY_STEP_TIMEOUT)?;
+    if !line.contains("Cancelled") {
+        return Err(format!("Escape did not cancel: {line:?}"));
+    }
+    println!("sign-in: Escape ended it in {:?}", begun.elapsed());
+    let token = "*".repeat(TOKEN.len());
+    expect(hmp, "cancelled", &["Cancelado", EMAIL, &token])?;
+    hmp.command("set_link net0 on")
+        .map_err(|e| format!("set_link on: {e}"))?;
+    Ok(())
+}
+
 fn console(
     root: &Path,
     iso_dir: &Path,
@@ -345,12 +372,17 @@ fn console(
     keys(&mut hmp, TOKEN)?;
     let masked = format!("Token:   {}_", "*".repeat(TOKEN.len()));
     expect(&mut hmp, "token", &[EMAIL, &masked])?;
+    if case.network {
+        cancel_a_sign_in(&mut hmp, observer, &expect)?;
+    }
+    observer.drain();
+    let mark = observer.lines.len();
     keys(&mut hmp, "\n")?;
     if case.network {
         // Either answer proves the whole path. Which one the service gives to
         // an example account is its own business.
         let deadline = Instant::now() + SIGN_IN_TIMEOUT;
-        observer.wait_line("SETUP_SIGN_IN_DONE", deadline)?;
+        observer.wait_after(mark, "SETUP_SIGN_IN_DONE", deadline)?;
         let answered = |outcome: &str| observer.lines.iter().any(|l| l.contains(outcome));
         let answer = if answered("setup: sign-in Accepted") {
             "Cuenta verificada."

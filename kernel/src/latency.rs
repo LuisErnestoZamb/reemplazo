@@ -34,9 +34,15 @@ struct Gap {
     worst_us: AtomicU64,
     worst_cause: AtomicU64,
     breaches: AtomicU64,
-    /// The worst breach not printed yet.
-    breach_us: AtomicU64,
-    breach_cause: AtomicU64,
+    /// Those not printed yet, by their number. The lanes let few pass, so
+    /// which ones more than these were does not matter: the number is printed.
+    unprinted: [Breach; 4],
+}
+
+/// `us` is 0 where there is none.
+struct Breach {
+    us: AtomicU64,
+    cause: AtomicU64,
 }
 
 impl Gap {
@@ -50,8 +56,12 @@ impl Gap {
             worst_us: AtomicU64::new(0),
             worst_cause: AtomicU64::new(0),
             breaches: AtomicU64::new(0),
-            breach_us: AtomicU64::new(0),
-            breach_cause: AtomicU64::new(0),
+            unprinted: [const {
+                Breach {
+                    us: AtomicU64::new(0),
+                    cause: AtomicU64::new(0),
+                }
+            }; 4],
         }
     }
 
@@ -89,11 +99,10 @@ impl Gap {
             self.worst_cause.store(cause, Relaxed);
         }
         if us > self.bound_us {
-            self.breaches.fetch_add(1, Relaxed);
-            if us > self.breach_us.load(Relaxed) {
-                self.breach_us.store(us, Relaxed);
-                self.breach_cause.store(cause, Relaxed);
-            }
+            let earlier = self.breaches.fetch_add(1, Relaxed);
+            let breach = &self.unprinted[earlier as usize % self.unprinted.len()];
+            breach.us.store(us, Relaxed);
+            breach.cause.store(cause, Relaxed);
         }
     }
 }
@@ -289,15 +298,17 @@ pub(crate) fn report(all: bool) {
         return;
     }
     for gap in [&IRQ, &SCHED, &INPUT] {
-        let us = gap.breach_us.swap(0, Relaxed);
-        if us != 0 {
-            line(format_args!(
-                "LAT_BREACH {}={us}us cause={} bound={}us times={}\n",
-                gap.name,
-                Cause(gap.breach_cause.load(Relaxed)),
-                gap.bound_us,
-                gap.breaches.load(Relaxed)
-            ));
+        for breach in &gap.unprinted {
+            let us = breach.us.swap(0, Relaxed);
+            if us != 0 {
+                line(format_args!(
+                    "LAT_BREACH {}={us}us cause={} bound={}us times={}\n",
+                    gap.name,
+                    Cause(breach.cause.load(Relaxed)),
+                    gap.bound_us,
+                    gap.breaches.load(Relaxed)
+                ));
+            }
         }
     }
     if all {

@@ -747,18 +747,72 @@ fn run_guest_ssh(
         .map_err(|error| format!("cannot run the guest ssh: {error}"))
 }
 
+/// Issue #65: a remote `ping` that nobody answers waits ten seconds, and the
+/// person at the machine opens, uses and closes a tab meanwhile.
+fn ping_while_a_tab_opens(
+    iso_dir: &Path,
+    container: Option<&str>,
+    hmp: &mut Hmp,
+    observer: &mut Observer,
+    session: Instant,
+) -> Result<(), String> {
+    let key = interop_key(iso_dir, container);
+    let name = container.map(str::to_string);
+    let ping = std::thread::spawn(move || run_guest_ssh(name.as_deref(), &key, "ping 10.0.2.77"));
+    observer.wait(
+        "ping: ICMP echo -> 10.0.2.77",
+        bounded(session, STEP_TIMEOUT),
+    )?;
+    let begun = Instant::now();
+    for (key, marker) in [
+        ("ret", format!("{} app", model::MARK_OPEN)),
+        ("z", "TABSHELL_KEY_ROUTED 7a".to_string()),
+        ("delete", model::MARK_CLOSE.to_string()),
+    ] {
+        hmp.key(key)
+            .map_err(|error| format!("send {key} during the ping: {error}"))?;
+        observer.wait(&marker, bounded(session, STEP_TIMEOUT))?;
+    }
+    if ping.is_finished() {
+        return Err(format!(
+            "the remote ping stopped the tabs: they answered after {:?}",
+            begun.elapsed()
+        ));
+    }
+    println!(
+        "tabshell: a tab opened, took a key and closed in {:?} during a remote ping",
+        begun.elapsed()
+    );
+    let out = ping
+        .join()
+        .map_err(|_| "the remote ping's thread panicked".to_string())??;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || !text.contains("ping: no reply (timeout)") {
+        return Err(format!("the remote ping said {text:?}"));
+    }
+    // What the others printed meanwhile is not the command's output.
+    if text.contains("TABSHELL_") {
+        return Err(format!(
+            "the remote ping answered somebody else's lines: {text:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn interop_key(iso_dir: &Path, container: Option<&str>) -> String {
+    match container {
+        Some(_) => "/iso/interop_key".into(),
+        None => iso_dir.join(INTEROP_KEY_FILE).display().to_string(),
+    }
+}
+
 /// Packet 46 increment 5 / §3: the real screenshot scene. An authenticated
 /// `ssh … screenshot` ARMS the one-shot port for this peer; the PPM is then
 /// fetched off the raw port (never an HMP `screendump`), and its header,
 /// exact length (`header + w*h*3`) and the lane's own Home-scene probes are
 /// asserted against the streamed bytes.
 fn screenshot_scene(iso_dir: &Path, container: Option<&str>) -> Result<(), String> {
-    let host_key = iso_dir.join(INTEROP_KEY_FILE);
-    let key = if container.is_some() {
-        "/iso/interop_key".to_string()
-    } else {
-        host_key.display().to_string()
-    };
+    let key = interop_key(iso_dir, container);
     let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
     loop {
         let out = run_guest_ssh(container, &key, "screenshot")?;
@@ -1377,6 +1431,23 @@ fn drive(
         if observer.fatal {
             return Err("guest reported FATAL/PANIC after final marker".into());
         }
+
+        ping_while_a_tab_opens(
+            iso_dir,
+            container.as_deref(),
+            &mut hmp,
+            &mut observer,
+            session,
+        )?;
+        expect_scene(
+            &mut hmp,
+            &mut observer,
+            dump_host,
+            dump_monitor,
+            HOME_SCENE,
+            "home-after-ping",
+            bounded(session, STEP_TIMEOUT),
+        )?;
 
         // Packet 46 increment 5: the screenshot over the real port. The
         // Home scene is on screen, the authenticated exec arms :2226, and

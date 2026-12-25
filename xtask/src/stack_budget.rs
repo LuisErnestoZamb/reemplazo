@@ -95,6 +95,7 @@ const FAULT_RESUME: &str = "kernel::userland::sched::fault_proof_resume";
 const FAULT_HOOK: &str = "kernel::userland::fault_hook";
 /// A program of the store loads itself, on its own stack (issue #65).
 const LOAD_MYSELF: &str = "kernel::userland::launch::load_myself";
+const SAVE_AND_END: &str = "kernel::userland::launch::save_and_end";
 const LOADER: &str = "kernel::userland::launch::program";
 const LOAD_INTO: &str = "kernel::userland::spawn::load_into";
 const BECOME_PROGRAM: &str = "kernel::userland::sched::become_program";
@@ -171,9 +172,12 @@ enum Entry {
     Exit,
     /// A process that starts in the kernel: no interrupt brought it there.
     Loader,
+    /// A process that somebody ended, with files to save: it starts again in
+    /// the kernel like a loader, with nothing left on its stack.
+    Saver,
 }
 
-/// What `sched::spawn_in_kernel` leaves above such a process: the slot of its
+/// What `sched::start_in_kernel` leaves above such a process: the slot of its
 /// first frame and 8 bytes of alignment.
 const LOADER_BYTES: usize = 192 + 8;
 
@@ -184,6 +188,7 @@ impl Entry {
             Entry::Irq => &[INTERRUPT_DISPATCH],
             Entry::Exit => &[INTERRUPT_DISPATCH, SYSCALL_HOOK],
             Entry::Loader => &[LOAD_MYSELF],
+            Entry::Saver => &[SAVE_AND_END],
         }
     }
 }
@@ -357,6 +362,22 @@ const CHAINS: &[ChainSpec] = &[
         entry: Entry::Syscall,
         tail: &[
             SPAWN,
+            TERMINATE,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "save-ended",
+        entry: Entry::Saver,
+        tail: &[
             TERMINATE,
             COMMIT,
             SAVE,
@@ -867,7 +888,7 @@ fn evaluate_with_threshold(text: &str, threshold: usize) -> Result<BudgetReport,
             .collect();
         let mut frames = Vec::new();
         let mut bytes = match spec.entry {
-            Entry::Loader => LOADER_BYTES,
+            Entry::Loader | Entry::Saver => LOADER_BYTES,
             _ => entry + ENTRY_ALIGN_SLACK,
         };
         for (index, name) in path.iter().enumerate() {
@@ -1399,7 +1420,7 @@ mod tests {
             let frames: usize = row.frames.iter().map(|(_, frame)| *frame).sum();
             let interrupt = report.entry + ENTRY_ALIGN_SLACK;
             let entered = match spec.entry {
-                Entry::Loader => LOADER_BYTES,
+                Entry::Loader | Entry::Saver => LOADER_BYTES,
                 _ => interrupt,
             };
             // A chain that lets the others run is interrupted once more.

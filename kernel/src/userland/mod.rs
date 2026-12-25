@@ -99,7 +99,10 @@ fn syscall_hook(frame: *mut crate::idt::Frame) -> *mut crate::idt::Frame {
         if core::ptr::eq(next, frame) && sched::current_pid() == me && sched::kill_pending(me) {
             return process_exit(frame, 0);
         }
-        next
+        if sched::current_pid() == 0 {
+            return next;
+        }
+        sched::take_resched_frame(next).unwrap_or(next)
     }
 }
 

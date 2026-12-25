@@ -264,8 +264,10 @@ fn reap(child: &Child) -> Option<i64> {
 /// until [`reap`].
 ///
 /// A process that another one ends in the middle of an operation finishes that
-/// first, because its stack is what releases the disk or the network. `true`
-/// then as well, and its record becomes waitable a moment later.
+/// first, because its stack is what releases the disk or the network. One that
+/// leaves files to save does that itself, in the kernel
+/// ([`launch::save_and_end`]): the one that ends it does not wait for the disk.
+/// `true` in both cases as well, and its record becomes waitable later.
 pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     if pid == 0 || !sched::is_alive(pid) {
         return false;
@@ -275,9 +277,11 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
         sched::kill_later(pid);
         return true;
     }
-    let wrote = super::fs::release_pid(pid);
+    if !own && super::fs::has_unsaved(pid) && sched::divert(pid, launch::save_and_end) {
+        return true;
+    }
     // The disk makes it wait, which only a live process can.
-    if own && wrote {
+    if super::fs::release_pid(pid) && own {
         super::storage::commit(None);
     }
     if !sched::exit(pid) {
@@ -294,10 +298,6 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     publish_exit(pid, code);
     // Its own children that ended before it have nobody to wait for them now.
     reap_orphans();
-    // Last: others run meanwhile, and one may get the slot this one had.
-    if !own && wrote {
-        super::storage::commit(None);
-    }
     true
 }
 

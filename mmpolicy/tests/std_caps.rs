@@ -698,6 +698,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         "save-exit",
         "save-fault",
         "save-kill",
+        "save-ended",
     ] {
         assert!(
             stack_budget.contains(&format!("name: \"{row}\"")),

@@ -241,8 +241,8 @@ the table above records.
 - **23 `waitpid`** is a bounded poll: an alive child is `-16` (`EBUSY`) unless
   `WNOHANG` is set, in which case the call returns `0`.
 - **24 `kill`** answers `0` at once. A process in the middle of a disk or network
-  operation finishes or abandons that first, and `waitpid` says `EBUSY` until
-  then; it never returns to ring 3.
+  operation finishes or abandons that first, and one with files to save saves
+  them itself; `waitpid` says `EBUSY` until then. It never returns to ring 3.
 - **28 `log_write`** maps a refused user buffer to `EINVAL` rather than `EFAULT`
   (`kernel/src/userland/log.rs::sys_log_write` drops the validator's error). This is
   a live inconsistency with every other subsystem, recorded here as the code's
@@ -333,12 +333,10 @@ the table above records.
   on addition. It pumps and pops before checking that deadline, so a zero
   timeout is exactly one non-blocking poll. A timeout above 60,000 ms is
   `EINVAL`; there is no infinite wait. Between polls it calls
-  `power::idle_syscall()` (`sti; hlt; cli`), sleeping until the next PIT IRQ
-  rather than spinning. The clock has a real resolution of **10 ms** (100 Hz),
+  `turn::pause`, which lets the other processes run, or sleeps until the next
+  PIT IRQ when there are none. The clock has a real resolution of **10 ms** (100 Hz),
   so a timeout below 10 ms returns after the next tick and other timeouts may
-  overshoot by one tick. The waiting process stays in ring 0: the PIT counter
-  advances, but no other process is scheduled during this bounded kernel-side
-  wait. The scheduler's unwired `Blocked` state is deliberately not used.
+  overshoot by one tick. The other threads of the waiting process do not run.
 - **42–44 `clock_*`** share two explicit time bases. `clock_monotonic` returns
   `pit::ticks() * 10_000_000`: nanosecond units since boot with the PIT's
   **10 ms** resolution, saturated at `i64::MAX` rather than wrapping negative.
@@ -536,8 +534,9 @@ the table above records.
   (`kernel/src/sshd/exec.rs`: `echo`, `sh` and its allowed builtins, `logstatus`,
   `showcase`, `usbdebug`, `kbdtest`, `screenshot`, `reboot`). Only the PID the
   kernel started as that server may call it; everyone else gets `EPERM`, and so
-  does a boot with no network stack. While a command runs, the services timer
-  pump keeps off the network stack. The kernel cannot
+  does a boot with no network stack. While a command waits, other programs run,
+  but not in `showcase` and `kbdtest`, which use the screen and the USB devices
+  themselves; the network stack is the command's until it ends. The kernel cannot
   see SSH authentication, so the service must call it only after
   `USERAUTH_SUCCESS`. `cmd_len` is 1 to 256 and `out_len` exactly 4096, else
   `EINVAL`; both ranges are validated before anything runs. The command runs on

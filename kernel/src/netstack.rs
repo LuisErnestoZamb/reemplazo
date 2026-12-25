@@ -23,7 +23,7 @@ use crate::e1000::E1000;
 use crate::sky2::Sky2;
 use crate::userland::turn;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use net::http;
 use net::{SLIRP_GATEWAY, SLIRP_GUEST_IP};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
@@ -414,9 +414,42 @@ pub(crate) fn wait_for_network(idle: &mut u32) {
     WAITING.store(false, Ordering::Relaxed);
 }
 
-/// Is it time to give up a wait? Also when its program was ended meanwhile.
+/// Is it time to give up a wait? Also when its program was ended meanwhile, or
+/// the person cancelled it.
 pub(crate) fn is_late(deadline_ms: u64) -> bool {
-    clock::now_ms() > deadline_ms || turn::dying()
+    clock::now_ms() > deadline_ms || turn::dying() || given_up()
+}
+
+/// When [`cancellable`] gives up; 0 outside it.
+static LIMIT_MS: AtomicU64 = AtomicU64::new(0);
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Run `f`, whose waits for the network all end when the person presses Escape
+/// or after `limit_ms`. Also tells whether it was Escape. Every other key
+/// pressed meanwhile is lost. Before the first program only: from then on the
+/// keys belong to the programs.
+pub(crate) fn cancellable<R>(limit_ms: u64, f: impl FnOnce() -> R) -> (R, bool) {
+    CANCELLED.store(false, Ordering::Relaxed);
+    LIMIT_MS.store(clock::now_ms() + limit_ms, Ordering::Relaxed);
+    let result = f();
+    LIMIT_MS.store(0, Ordering::Relaxed);
+    (result, CANCELLED.load(Ordering::Relaxed))
+}
+
+fn given_up() -> bool {
+    static LOOKED: AtomicU64 = AtomicU64::new(0);
+    let limit = LIMIT_MS.load(Ordering::Relaxed);
+    if limit == 0 {
+        return false;
+    }
+    // The keyboard is slow to read, and nobody types faster than the ticks.
+    let now = crate::pit::ticks();
+    if LOOKED.swap(now, Ordering::Relaxed) != now
+        && let Some(crate::keyboard::Key::Esc) = crate::keyboard::next_event()
+    {
+        CANCELLED.store(true, Ordering::Relaxed);
+    }
+    CANCELLED.load(Ordering::Relaxed) || clock::now_ms() > limit
 }
 
 /// Wait until no other program is in the middle of using the stack. `false`
@@ -431,24 +464,19 @@ pub(crate) fn wait_until_free() -> bool {
     true
 }
 
-/// Set while a remote command runs with interrupts enabled.
+/// Set while a remote command runs.
 static HELD: AtomicBool = AtomicBool::new(false);
 
-/// Keep the timer off the stack while a system call uses it with interrupts
-/// enabled.
+/// Keep the timer and the other programs off the stack while a system call has
+/// it for longer than its own network waits.
 pub(crate) fn hold(on: bool) {
     HELD.store(on, Ordering::Relaxed);
 }
 
-/// Is a system call holding the stack with interrupts enabled? The timer must
-/// not touch it.
+/// Is a system call in the middle of using the stack? The timer must not touch
+/// it.
 pub(crate) fn in_use() -> bool {
-    WAITING.load(Ordering::Relaxed) || held()
-}
-
-/// Is a remote command running?
-pub(crate) fn held() -> bool {
-    HELD.load(Ordering::Relaxed)
+    WAITING.load(Ordering::Relaxed) || HELD.load(Ordering::Relaxed)
 }
 
 /// Frames that the current poll may still take. A flood must not keep the
@@ -1401,6 +1429,7 @@ impl Stack {
         let payload = *b"pinging";
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         let mut sent = false;
+        let mut idle = 0;
         serial_println!("ping: ICMP echo -> {ip}");
         loop {
             self.poll();
@@ -1420,11 +1449,12 @@ impl Stack {
                 serial_println!("ping: reply from {ip} ({} bytes)", payload.len());
                 return true;
             }
-            if clock::now_ms() > deadline {
+            if is_late(deadline) {
                 serial_println!("ping: no reply (timeout)");
                 self.reset_icmp();
                 return false;
             }
+            wait_for_network(&mut idle);
         }
     }
 

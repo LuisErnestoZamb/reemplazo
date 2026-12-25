@@ -5,6 +5,7 @@ use alloc::string::ToString;
 use smoltcp::socket::tcp;
 
 use crate::netstack::Stack;
+use crate::userland::turn;
 
 /// The self-terminating shell builtins the remote console may run. Must
 /// stay in sync with the arms of `shell::execute` (a name here that the
@@ -27,11 +28,21 @@ fn put(out: &mut [u8], text: &[u8]) -> usize {
     keep + tail
 }
 
+/// The diagnostics that take the whole screen or read the keyboard themselves,
+/// for people bringing up a machine. Nothing else runs meanwhile.
+pub(super) fn needs_the_devices(command: &[u8]) -> bool {
+    matches!(command.trim_ascii(), b"showcase" | b"kbdtest")
+}
+
+/// How long a reboot waits for files that are being saved. A disk that needs
+/// longer for one command is given up by its driver.
+const SAVE_MS: u64 = 15_000;
+
 /// Run one command of an **authenticated** session: the output goes to `out`,
 /// and the result is `(output length, exit status)`.
 ///
-/// The caller is ABI 80 (`ring3.rs`), which runs it with IRQ0 enabled: `ping`,
-/// `resolve` and `showcase` wait on the PIT clock.
+/// The caller is ABI 80 (`ring3.rs`), as a [`turn::Operation`]: whatever waits
+/// here lets the other programs run, except what [`needs_the_devices`].
 pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> (usize, u32) {
     const UNKNOWN: &[u8] =
         b"sshd: unknown command (echo|sh|logstatus|showcase|screenshot|reboot)\n";
@@ -231,7 +242,10 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
         // Remote recovery: the operator can always return the machine
         // to the loader's next entry (the one-shot GRUB cycle).
         serial_println!("sshd: reboot requested over ssh");
-        crate::power::reboot();
+        if !crate::userland::storage::wait_for_saves(SAVE_MS) {
+            serial_println!("sshd: rebooting although a save has not ended");
+        }
+        turn::alone(|| crate::power::reboot());
     }
     (put(out, UNKNOWN), 127)
 }

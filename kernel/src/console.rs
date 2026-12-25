@@ -10,7 +10,9 @@
 //! appending (the SSH layer reports the truncation).
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+use crate::userland::sched;
 
 const CAP: usize = 8 * 1024;
 
@@ -20,10 +22,13 @@ const CAP: usize = 8 * 1024;
 static mut BUF: [u8; CAP] = [0; CAP];
 static LEN: AtomicUsize = AtomicUsize::new(0);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+/// Whose prints are captured: other programs run while a command waits.
+static OWNER: AtomicU32 = AtomicU32::new(0);
 
 /// Start a capture: clears the buffer, arms the sink.
 pub(crate) fn begin() {
     LEN.store(0, Ordering::Relaxed);
+    OWNER.store(sched::current_pid(), Ordering::Relaxed);
     CAPTURING.store(true, Ordering::Relaxed);
 }
 
@@ -40,7 +45,10 @@ pub(crate) fn end() -> &'static [u8] {
 /// Forward one formatted write into the sink. No-op (and lock-free)
 /// when no capture is armed.
 pub(crate) fn push(args: fmt::Arguments<'_>) {
-    if !CAPTURING.load(Ordering::Relaxed) {
+    if !CAPTURING.load(Ordering::Relaxed)
+        || crate::tick_stack::active()
+        || OWNER.load(Ordering::Relaxed) != sched::current_pid()
+    {
         return;
     }
     let _ = fmt::write(&mut Sink, args);

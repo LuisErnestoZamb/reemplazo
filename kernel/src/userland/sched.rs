@@ -605,22 +605,54 @@ pub(super) fn spawn_in_kernel(work: extern "C" fn() -> !) -> Option<u32> {
     };
     let pid = spawn_with_stack(work as usize as u64, cr3, 0)?;
     let _guard = IrqGuard::lock();
-    let p = sched_mut().proc_mut(pid)?;
-    // Not the program's yet.
+    start_in_kernel(sched_mut().proc_mut(pid)?, work);
+    Some(pid)
+}
+
+/// Whatever the process `pid` was doing, it goes on at `work` instead, in the
+/// kernel, with interrupts off and its own page table. Its other threads end.
+/// `false` if it is the current one, inside an operation, or not alive.
+pub(super) fn divert(pid: u32, work: extern "C" fn() -> !) -> bool {
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    let running = s.current_pid == pid;
+    let Some(p) = s.proc_mut(pid).filter(|p| {
+        !running && p.pid != 0 && p.is_allocated() && p.state != State::Exited && p.operations == 0
+    }) else {
+        return false;
+    };
+    super::thread::release_pid(pid);
+    p.threaded = false;
+    p.active_tid = 0;
+    p.next_tid = 1;
+    p.fs_base = 0;
+    p.wake_tick = 0;
+    start_in_kernel(p, work);
+    p.state = State::Ready;
+    true
+}
+
+/// The first thing `p` runs, once the scheduler picks it, is `work`.
+fn start_in_kernel(p: &mut Process, work: extern "C" fn() -> !) {
+    // Not the program's yet, or no longer.
     p.user_entry = 0;
-    let frame = p.saved_context.cast::<InterruptFrame>();
-    // SAFETY: `spawn_with_stack` just built this frame in the slot at the top
-    // of the new process's own stack, and nothing runs on that before the
-    // scheduler picks it. The stack pointer it starts with is below the slot,
-    // which `become_program` uses again, and 8 past a multiple of 16, as at
-    // the entry of any function.
+    let frame = (p.kernel_stack_top - FRAME_SLOT_SIZE) as *mut InterruptFrame;
+    p.saved_context = frame.cast::<c_void>();
+    // SAFETY: the slot is the top of the process's own stack, as large as a
+    // frame, and nothing runs on that stack: the process is not the current
+    // one, and whatever it left there is given up (`spawn_in_kernel` has just
+    // made it; `divert` takes only one outside an operation, whose stack holds
+    // nothing that others need). The stack pointer it starts with is below the
+    // slot, which `become_program` uses again, and 8 past a multiple of 16, as
+    // at the entry of any function.
     unsafe {
+        core::ptr::write_bytes(frame.cast::<u8>(), 0, FRAME_SLOT_SIZE as usize);
+        (*frame).rip = work as usize as u64;
         (*frame).cs = u64::from(crate::idt::CODE_SELECTOR);
         (*frame).rflags = 1 << 1; // the bit that is always set; interrupts off
         (*frame).user_rsp = frame as u64 - 8;
         (*frame).user_ss = KERNEL_SS;
     }
-    Some(pid)
 }
 
 /// Enter ring 3 with what the current process, made by [`spawn_in_kernel`], has
@@ -1331,6 +1363,27 @@ pub fn on_tick(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     // scheduler borrow and the IF=0 guard are gone. The returned frame is
     // installed by the asm epilogue, not by this IRQ handler.
     take_resched_frame(next).unwrap_or(next)
+}
+
+/// A tick inside a system call. It never switches there, but the program had
+/// this time too: otherwise one that spends most of it in system calls would
+/// keep the processor for many times its quantum. [`take_resched_frame`]
+/// switches when the call ends.
+pub(crate) fn charge_tick() {
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    let due = s.sleeper_is_due();
+    let pid = s.current_pid;
+    let Some(p) = s.proc_mut(pid).filter(|p| p.pid != 0) else {
+        return;
+    };
+    p.quantum_left = p.quantum_left.saturating_sub(1);
+    if p.quantum_left == 0 {
+        p.quantum_left = QUANTUM_TICKS;
+    } else if !due {
+        return;
+    }
+    NEED_RESCHED.store(true, Ordering::Release);
 }
 
 /// `f` on the process `pid`, or `T::default()` when there is none.
