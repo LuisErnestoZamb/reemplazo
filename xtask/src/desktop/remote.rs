@@ -14,7 +14,7 @@ use super::installed::unmarked_disk;
 use super::screen::View;
 use super::video::{Console, Place, boot};
 use super::*;
-use crate::account_mock::{self, CODES, GOOD, OLD_CREDENTIAL};
+use crate::account_mock::{self, GOOD, OLD_CREDENTIAL, TYPED};
 use crate::lane_ssh::{self, SHOT_PORT, SSH_REBOOT_SERIAL, SSHD_HOST_PORT};
 
 const LABEL: &str = "desktop-ssh";
@@ -253,7 +253,7 @@ fn ssh(container: &str, command: &str) -> Result<(i32, String), String> {
 
 fn has_no_secret(text: &str) -> Result<(), String> {
     let secrets = [account_mock::credential(), OLD_CREDENTIAL];
-    match CODES
+    match TYPED
         .iter()
         .chain(&secrets)
         .any(|secret| text.contains(secret))
@@ -389,7 +389,7 @@ fn beside_the_desktop(place: Place<'_>, observer: &mut Observer) -> Result<(), S
             console
                 .observer
                 .wait_after(mark, &line, Instant::now() + KEY_STEP_TIMEOUT)?;
-            console.type_code(GOOD)?;
+            console.type_licence(GOOD)?;
             still_waiting(console.observer, mark)
         },
         "a code was typed",
@@ -485,7 +485,7 @@ fn restart(container: &str, observer: &mut Observer) -> Result<(), String> {
 fn stuck_at_the_sign_in(place: Place<'_>, observer: &mut Observer) -> Result<(), String> {
     let mut console = Console::open(place, observer)?;
     services_are_up(console.observer)?;
-    console.type_code(GOOD)?;
+    console.type_licence(GOOD)?;
     let log = listen(place.container, NETLOG_PORT, 5)?;
     let log = String::from_utf8_lossy(&log);
     if !log.contains("BOOT_OK") || !log.contains("SETUP_CONSOLE_OK") {
@@ -652,7 +652,7 @@ mod tests {
         assert_eq!(setup.matches("set_owned(false)").count(), 1);
         let sign_in = block_after(&setup, "fn sign_in(", "setup_console.rs");
         let escape = block_after(sign_in, "Key::Esc if optional => {", "sign_in");
-        let wiped = index_of(escape, "form.code.wipe()", "sign_in");
+        let wiped = index_of(escape, "form.wipe()", "sign_in");
         assert!(wiped < index_of(escape, "vga::clear_screen()", "sign_in"));
 
         let vga = code("kernel/src/vga.rs");

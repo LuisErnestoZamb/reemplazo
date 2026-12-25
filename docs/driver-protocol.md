@@ -71,8 +71,9 @@ only after a yes; it remembers the answer and asks again when the list changes
 invalid device, or an empty list, makes the whole request a `400`.
 
 The bearer credential comes from `POST /login` with
-`{"enrollment_code":"…"}`: six characters of `A-H J-N P-Z 2-9`, which work
-once. It has no expiry; a `401` means that a new code is needed.
+`{"email":"…","enrollment_code":"…"}`, which have to belong to the same
+licence. The code is six characters of `A-H J-N P-Z 2-9` and works once. The
+credential has no expiry; a `401` means that a new code is needed.
 
 ## 2. Answer
 

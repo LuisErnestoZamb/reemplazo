@@ -12,7 +12,9 @@
 
 use super::drive::{Bench, Desk};
 use super::*;
-use crate::account_mock::{self, CODES, GOOD, OLD_CREDENTIAL, Reply, Request, SECOND, WRONG};
+use crate::account_mock::{
+    self, EMAIL, GOOD, OLD_CREDENTIAL, Reply, Request, SECOND, TYPED, WRONG,
+};
 
 pub(super) const TEXT_WINDOW: u64 = 0xb8000;
 /// DHCP, the TLS handshake under emulation and the reply.
@@ -236,8 +238,8 @@ pub(super) fn boot(
         eprintln!("xtask: cannot save {}: {e}", log.display());
     }
     let said = |secret: &str| observer.lines.iter().any(|line| line.contains(secret));
-    if CODES.into_iter().any(said) {
-        return Err("a code reached the serial port".into());
+    if TYPED.into_iter().any(said) {
+        return Err("an email or a code reached the serial port".into());
     }
     if said(account_mock::credential()) || said(OLD_CREDENTIAL) {
         return Err("the credential reached the serial port".into());
@@ -346,18 +348,29 @@ impl<'a> Console<'a> {
         capture_stopped(&mut self.hmp, &iso_dir.join(&name), &guest).map(drop)
     }
 
+    /// Fill in an empty form.
+    pub(super) fn type_licence(&mut self, code: &str) -> Result<(), String> {
+        self.expect("empty form", &["Correo:  _", "La @ se escribe con"])?;
+        self.picture("account-email")?;
+        self.keys(EMAIL)?;
+        self.expect("typed email", &[&format!("Correo:  {EMAIL}_")])?;
+        self.keys("\n")?;
+        self.type_code(code)
+    }
+
     /// Type a code in lower case, and see it in upper case.
-    pub(super) fn type_code(&mut self, code: &str) -> Result<(), String> {
-        self.expect("empty field", &["Codigo:  _"])?;
+    fn type_code(&mut self, code: &str) -> Result<(), String> {
+        let empty = [&format!("Correo:  {EMAIL} "), "Codigo:  _"];
+        self.expect("empty code", &empty)?;
         self.picture("account-code")?;
         self.keys(&code.to_lowercase())?;
         self.expect("typed code", &[&format!("Codigo:  {code}_")])
     }
 
-    /// Sign in with a code the service accepts. `saved` says whether this
+    /// Sign in from an empty form with a code the service accepts. `saved` says whether this
     /// machine has a disk for the session; without one the console warns.
     pub(super) fn sign_in(&mut self, code: &str, saved: bool) -> Result<(), String> {
-        self.type_code(code)?;
+        self.type_licence(code)?;
         self.granted(code, saved)
     }
 
@@ -453,7 +466,7 @@ impl<'a> Console<'a> {
         ];
         self.expect("session refused", &offer)?;
         self.keys("\n")?;
-        self.expect("again", &["Codigo:  _", "Esc: seguir sin cambiarla"])
+        self.expect("again", &["Correo:  _", "Esc: seguir sin cambiarla"])
     }
 
     /// Signing in again with `code` leads back to the question.
@@ -491,7 +504,7 @@ impl<'a> Console<'a> {
     /// Without a network card nothing opens the tabs.
     pub(super) fn cannot_sign_in(&mut self) -> Result<(), String> {
         self.expect("first screen", &["Inicia sesion para entrar"])?;
-        self.type_code(GOOD)?;
+        self.type_licence(GOOD)?;
         let mark = self.mark();
         self.keys("\n")?;
         self.outcome(mark, "setup: sign-in NoCard")?;
@@ -513,7 +526,7 @@ impl<'a> Console<'a> {
         self.command("set_link net0 off")?;
         let mark = self.mark();
         self.keys("\n")?;
-        let checking = ["Comprobando el codigo", "Esc: cancelar", HIDDEN];
+        let checking = ["Comprobando la licencia", "Esc: cancelar", HIDDEN];
         self.expect("checking", &checking)?;
         let begun = Instant::now();
         self.command("sendkey esc")?;
@@ -542,7 +555,7 @@ impl<'a> Console<'a> {
         // The code was spent, as the message warns.
         self.exchange("\n", Reply::Status(401), "setup: sign-in Rejected")?
             .is_login(GOOD)?;
-        self.expect("used code", &["no es correcto o ya se uso", "Codigo:  _"])?;
+        self.expect("used code", &["el codigo ya se uso", EMAIL, "Codigo:  _"])?;
 
         const WAIT_S: u32 = 12;
         self.type_code(WRONG)?;
@@ -572,7 +585,8 @@ impl<'a> Console<'a> {
             .is_login(SECOND)?;
         let spent = ["puede estar gastado", "Pide otro codigo", "Codigo:  _"];
         self.expect("useless session", &spent)?;
-        self.sign_in(SECOND, false)
+        self.type_code(SECOND)?;
+        self.granted(SECOND, false)
     }
 }
 
@@ -596,7 +610,7 @@ fn console(mut console: Console<'_>, case: &Case) -> Result<(), String> {
         "first screen",
         &[
             "configuracion inicial",
-            "Codigo:  _",
+            "Correo:  _",
             if case.network {
                 "Red: tarjeta detectada."
             } else {
@@ -606,6 +620,20 @@ fn console(mut console: Console<'_>, case: &Case) -> Result<(), String> {
             "Video           1234:1111",
         ],
     )?;
+    console.keys("lane")?;
+    console.keys(" ")?;
+    let refused = ["Un correo no lleva ese caracter", "Correo:  lane_"];
+    console.expect("a character no email has", &refused)?;
+    console.keys("\n")?;
+    console.expect("half an email", &["Revisa el correo", "Correo:  lane_"])?;
+    let (_, rest) = EMAIL.split_at(4);
+    console.keys(rest)?;
+    console.keys("\n")?;
+    let help = ["Codigo:  _", "Retroceso: volver al correo"];
+    console.expect("no code yet", &help)?;
+    console.command("sendkey backspace")?;
+    console.expect("back at the email", &[&format!("Correo:  {EMAIL}_")])?;
+    console.keys("\n")?;
     let (start, rest) = GOOD.split_at(2);
     console.keys(&start.to_lowercase())?;
     for never in ["0", "o", "-"] {
@@ -630,7 +658,7 @@ fn console(mut console: Console<'_>, case: &Case) -> Result<(), String> {
         console.expect("at rest", &["Enter: usar otra cuenta"])?;
         // Another account, or not: the same list is not asked about again.
         console.keys("\n")?;
-        console.expect("another account", &["Codigo:  _", "seguir sin cambiarla"])?;
+        console.expect("another account", &["Correo:  _", "seguir sin cambiarla"])?;
         console.command("sendkey esc")?;
         console.expect("at rest again", &["Enter: usar otra cuenta"])?;
     } else {
@@ -697,9 +725,10 @@ pub(super) fn expect_text(
             return Err("the credential is on the screen".into());
         }
         let typing = |code: &str| wanted.iter().any(|want| want.contains(code));
-        let uncovered = CODES
+        let uncovered = TYPED
             .into_iter()
-            .any(|code| text.contains(code) && !typing(code));
+            // The email stays readable.
+            .any(|code| code != EMAIL && text.contains(code) && !typing(code));
         match wanted.iter().find(|want| !text.contains(**want)) {
             None if !uncovered => return Ok(()),
             None if Instant::now() >= deadline => {

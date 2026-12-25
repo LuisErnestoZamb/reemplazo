@@ -24,7 +24,7 @@
 use super::drive::{Bench, Desk};
 use super::video::{Console, Place, TEXT_WINDOW, boot, expect_text, keys, tabs};
 use super::*;
-use crate::account_mock::{self, CODES, GOOD, OLD_CREDENTIAL, SECOND};
+use crate::account_mock::{self, GOOD, OLD_CREDENTIAL, SECOND, TYPED};
 use crate::disk::{FilesPart, old_start, verify_installed_image, write_target_image};
 use crate::lane_common::{monitor_port, monitor_port_n};
 use crate::qemu::{qemu_invocation, qemu_invocation_disk};
@@ -132,7 +132,7 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
         let result = run(root, &iso_dir, &target, case, &before).and_then(|()| {
             let image = std::fs::read(&target).map_err(|e| e.to_string())?;
             let has = |code: &str| image.windows(code.len()).any(|w| w == code.as_bytes());
-            if CODES.into_iter().any(has) {
+            if TYPED.into_iter().any(has) {
                 return Err("a code is on the disk".into());
             }
             let part = FilesPart::open(&target)?;

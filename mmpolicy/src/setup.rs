@@ -1,6 +1,110 @@
 //! The account console's two screens (issues #34 and #35): the form that takes
-//! the enrollment code, and the question about the list of devices. This is
+//! the email and the enrollment code, and the question about the list of devices. This is
 //! what they decide alone: no drawing, no hardware and no network.
+
+/// RFC 5321's limit for an address.
+pub const EMAIL_MAX: usize = 254;
+
+/// The email being typed, wiped when it is cleared or dropped.
+pub struct Email {
+    bytes: [u8; EMAIL_MAX],
+    len: usize,
+}
+
+impl Email {
+    pub const fn new() -> Self {
+        Email {
+            bytes: [0; EMAIL_MAX],
+            len: 0,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    /// `false` when no address has this character, or there is no room.
+    fn push(&mut self, c: char) -> bool {
+        if !c.is_ascii() || !email_byte(c as u8) || self.len == EMAIL_MAX {
+            return false;
+        }
+        self.bytes[self.len] = c as u8;
+        self.len += 1;
+        true
+    }
+
+    fn pop(&mut self) {
+        if self.len > 0 {
+            self.len -= 1;
+            self.bytes[self.len] = 0;
+        }
+    }
+
+    pub fn wipe(&mut self) {
+        self.bytes.fill(0);
+        self.len = 0;
+        // Keep the compiler from dropping the stores as dead.
+        core::hint::black_box(&self.bytes);
+    }
+
+    /// Catches typing mistakes only: the service decides whether it exists.
+    fn is_plausible(&self) -> bool {
+        let mut parts = self.as_bytes().split(|&b| b == b'@');
+        let (Some(user), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        !user.is_empty()
+            && domain.contains(&b'.')
+            && domain.split(|&b| b == b'.').all(|label| !label.is_empty())
+    }
+}
+
+impl Default for Email {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Email {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+/// What RFC 5322 allows in an address without quotes. None of it needs an
+/// escape in JSON.
+pub const fn email_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'@' | b'.'
+                | b'!'
+                | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'/'
+                | b'='
+                | b'?'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'{'
+                | b'|'
+                | b'}'
+                | b'~'
+        )
+}
+
+/// The part of `bytes` that fits in `width` columns: its end, where the typing
+/// happens.
+pub fn tail(bytes: &[u8], width: usize) -> &[u8] {
+    &bytes[bytes.len().saturating_sub(width)..]
+}
 
 /// Characters in an enrollment code.
 pub const CODE_LEN: usize = 6;
@@ -80,7 +184,7 @@ impl Drop for Code {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Accepted,
-    /// The service answered and refused the code or the credential.
+    /// The service answered and refused the email, the code or the credential.
     Rejected,
     /// Too many attempts: not again before these seconds.
     TooMany(u32),
@@ -161,8 +265,9 @@ pub enum Input {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    Email,
     Code,
-    /// The code is complete and the service has not accepted it yet.
+    /// Both are complete and the service has not accepted it yet.
     Ready,
     /// The service accepted it.
     Done,
@@ -171,6 +276,10 @@ pub enum Step {
 /// Why the form did not go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
+    /// No address has the character just typed, or it is too long.
+    EmailCharacter,
+    /// Enter on something that is not an address.
+    Email,
     /// No code has the character just typed.
     Character,
     /// Enter before the six characters.
@@ -181,6 +290,7 @@ pub enum Problem {
 }
 
 pub struct Form {
+    pub email: Email,
     pub code: Code,
     pub step: Step,
     pub problem: Option<Problem>,
@@ -190,8 +300,9 @@ pub struct Form {
 impl Form {
     pub const fn new() -> Self {
         Form {
+            email: Email::new(),
             code: Code::new(),
-            step: Step::Code,
+            step: Step::Email,
             problem: None,
             wait: Wait::NONE,
         }
@@ -200,11 +311,23 @@ impl Form {
     /// Apply one key. `true` asks the caller to sign in and report back
     /// through [`Form::finish`].
     ///
-    /// Enter sends the code, and repeats a sign-in that failed on the way.
-    /// Backspace goes back to correct the code.
+    /// Enter accepts the email, sends both after the code, and repeats a sign-in
+    /// that failed on the way. Backspace goes back to correct the code, and from
+    /// an empty code to the email.
     pub fn apply(&mut self, input: Input, now_ms: u64) -> bool {
         let problem = self.problem.take();
         match (self.step, input) {
+            (Step::Email, Input::Char(c)) => {
+                if !self.email.push(c) {
+                    self.problem = Some(Problem::EmailCharacter);
+                }
+            }
+            (Step::Email, Input::Backspace) => self.email.pop(),
+            (Step::Email, Input::Enter) if self.email.is_plausible() => self.step = Step::Code,
+            (Step::Email, Input::Enter) => self.problem = Some(Problem::Email),
+            (Step::Code, Input::Backspace) if self.code.as_bytes().is_empty() => {
+                self.step = Step::Email;
+            }
             (Step::Code, Input::Char(c)) => {
                 if !self.code.push(c) {
                     self.problem = Some(Problem::Character);
@@ -229,13 +352,19 @@ impl Form {
         false
     }
 
+    /// Forget what was typed.
+    pub fn wipe(&mut self) {
+        self.email.wipe();
+        self.code.wipe();
+    }
+
     /// Record how the sign-in ended. The code is kept only when trying the same
-    /// one again makes sense.
+    /// one again makes sense, and the email until the service accepts it.
     pub fn finish(&mut self, outcome: Outcome, now_ms: u64) {
         self.wait = Wait::after(outcome, now_ms);
         match outcome {
             Outcome::Accepted => {
-                self.code.wipe();
+                self.wipe();
                 self.step = Step::Done;
             }
             Outcome::Rejected | Outcome::NoSession => {
@@ -390,8 +519,19 @@ mod tests {
         }
     }
 
-    fn ready(code: &str) -> Form {
+    const EMAIL: &str = "ana+x@example.org";
+
+    /// The form with the email accepted.
+    fn at_the_code() -> Form {
         let mut form = Form::new();
+        typed(&mut form, EMAIL);
+        assert!(!form.apply(Input::Enter, 0), "an email alone is not sent");
+        assert_eq!((form.step, form.problem), (Step::Code, None));
+        form
+    }
+
+    fn ready(code: &str) -> Form {
+        let mut form = at_the_code();
         typed(&mut form, code);
         assert!(form.apply(Input::Enter, 0));
         form
@@ -399,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_code_is_typed_in_any_case_and_signs_in() {
-        let mut form = Form::new();
+        let mut form = at_the_code();
         typed(&mut form, "ab2z");
         typed(&mut form, "9K");
         assert_eq!(form.code.as_bytes(), b"AB2Z9K");
@@ -410,12 +550,69 @@ mod tests {
         form.finish(Outcome::Accepted, 0);
         assert_eq!((form.step, form.problem), (Step::Done, None));
         assert_eq!(form.code.bytes, [0; CODE_LEN]);
+        assert_eq!(form.email.bytes, [0; EMAIL_MAX]);
         assert!(!form.apply(Input::Enter, 0));
     }
 
     #[test]
-    fn characters_no_code_has_are_refused_as_they_are_typed() {
+    fn a_mistyped_address_is_not_accepted() {
+        for bad in [
+            "",
+            "ana",
+            "@example.org",
+            "ana@",
+            "ana@example",
+            "ana@.org",
+            "ana@example.",
+            "a@b@c.org",
+            "ana@example..org",
+        ] {
+            let mut form = Form::new();
+            typed(&mut form, bad);
+            assert!(!form.apply(Input::Enter, 0));
+            assert_eq!(form.step, Step::Email, "{bad}");
+            assert_eq!(form.problem, Some(Problem::Email), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_address_takes_no_character_that_json_escapes_and_never_overflows() {
         let mut form = Form::new();
+        for c in " \"\\<>(),:;[]\u{f1}\u{7}\u{7f}\u{140}".chars() {
+            form.apply(Input::Char(c), 0);
+            assert_eq!(form.problem, Some(Problem::EmailCharacter), "{c:?}");
+            assert_eq!(form.email.as_bytes(), b"");
+        }
+        typed(&mut form, &"a".repeat(EMAIL_MAX));
+        assert_eq!(form.problem, None);
+        typed(&mut form, "b");
+        assert_eq!(form.problem, Some(Problem::EmailCharacter));
+        assert_eq!(form.email.as_bytes(), [b'a'; EMAIL_MAX]);
+    }
+
+    #[test]
+    fn the_email_is_kept_and_backspace_goes_back_to_it() {
+        let mut form = ready("ABC234");
+        form.finish(Outcome::Rejected, 0);
+        assert_eq!(form.email.as_bytes(), EMAIL.as_bytes());
+        typed(&mut form, "A");
+        form.apply(Input::Backspace, 0);
+        assert_eq!(form.step, Step::Code);
+        form.apply(Input::Backspace, 0);
+        assert_eq!(form.step, Step::Email);
+        form.apply(Input::Backspace, 0);
+        assert_eq!(form.email.as_bytes(), b"ana+x@example.or");
+    }
+
+    #[test]
+    fn a_long_line_shows_its_end() {
+        assert_eq!(tail(b"abcdef", 4), b"cdef");
+        assert_eq!(tail(b"ab", 4), b"ab");
+    }
+
+    #[test]
+    fn characters_no_code_has_are_refused_as_they_are_typed() {
+        let mut form = at_the_code();
         typed(&mut form, "A");
         for c in "IOio01 -@\u{f1}\u{df}\u{131}\u{7}".chars() {
             form.apply(Input::Char(c), 0);
@@ -433,7 +630,7 @@ mod tests {
 
     #[test]
     fn a_short_code_is_not_sent() {
-        let mut form = Form::new();
+        let mut form = at_the_code();
         assert!(!form.apply(Input::Enter, 0));
         assert_eq!(form.problem, Some(Problem::Short));
         typed(&mut form, "ABCDE");

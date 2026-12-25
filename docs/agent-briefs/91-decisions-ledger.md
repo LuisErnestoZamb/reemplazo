@@ -667,6 +667,9 @@ x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
   once, instead of an email and a token, and what it grants does not expire. The
   list of devices without a driver is shown and sent only after a yes; the answer
   is remembered for that list. No answer about it closes the way to the tabs.
+- **Amended again 2026-12-25 (operator):** a licence needs two values, its email
+  and its code. The form asks for both, and the service has to refuse a code sent
+  with the email of another licence.
 
 ## D-64 — few tokens: a model review only where a mistake is costly (operator, 2026-12-24)
 

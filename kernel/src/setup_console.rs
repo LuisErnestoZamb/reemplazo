@@ -7,13 +7,14 @@
 //! can draw on but the desktop does not fit. In a graphics mode `fb` refuses,
 //! nothing shows.
 //!
-//! It takes the account's code, exchanges it with the account service, and
+//! It takes the account's email and code, exchanges them with the service, and
 //! offers to send the list of devices without a driver. Only the sign-in is
 //! mandatory: nothing about the list keeps anybody out of the desktop.
 //!
 //! What is typed goes straight into the text cells and never through
 //! `serial_println!`, which also feeds the serial port, the persistent log and
-//! the network log. The code is covered with asterisks once it is sent.
+//! the network log. The code is covered with asterisks once it is sent. The email
+//! stays readable: it is what somebody has to check when the service says no.
 //!
 //! On a boot with remote access (`crate::services`) the service runs while this
 //! console waits for a key, and not while it uses the network or the disk.
@@ -25,7 +26,7 @@ use core::fmt::Write as _;
 use driver_wire::record::Choice;
 use driver_wire::request::{MAX_DEVICES, PciId};
 use mmpolicy::setup::{
-    Form, Input, List, ListAction, ListInput, ListStep, Outcome, Problem, Screen, Step,
+    Form, Input, List, ListAction, ListInput, ListStep, Outcome, Problem, Screen, Step, tail,
 };
 
 use crate::keyboard::Key;
@@ -181,13 +182,13 @@ fn sign_in(network: bool, desktop: bool) -> bool {
     loop {
         let input = match wait_key() {
             Key::Esc if optional => {
-                // Nobody may find a code typed in part, here or on the panel.
-                form.code.wipe();
+                // Nobody may find what was typed in part, here or on the panel.
+                form.wipe();
                 vga::clear_screen();
                 return false;
             }
             Key::Esc => {
-                form.code.wipe();
+                form.wipe();
                 crate::power::reboot();
             }
             Key::Char(c) => Input::Char(c),
@@ -201,7 +202,7 @@ fn sign_in(network: bool, desktop: bool) -> bool {
             continue;
         }
         let outcome = if network {
-            ask(|stack| account::login(stack, form.code.as_bytes()))
+            ask(|stack| account::login(stack, form.email.as_bytes(), form.code.as_bytes()))
         } else {
             Outcome::NoCard
         };
@@ -320,11 +321,28 @@ fn draw(form: &Form, network: bool, desktop: bool, optional: bool) {
     line(
         4,
         NORMAL,
-        "Escribe el codigo de tu cuenta: 6 letras y numeros. Sirve una sola vez.",
+        "Escribe el correo de tu licencia y su codigo, que sirve una sola vez.",
     );
-    field(6, "Codigo:", form, cols);
+    let typing = form.step == Step::Email;
+    // Room for the cursor. A longer address shows its end.
+    let email = tail(form.email.as_bytes(), cols.saturating_sub(FIELD_X + 1));
+    field(6, "Correo:", email, false, typing, cols);
+    let typing = form.step == Step::Code;
+    // The code: readable while it is typed, and covered from then on.
+    let covered = matches!(form.step, Step::Ready | Step::Done);
+    field(7, "Codigo:", form.code.as_bytes(), covered, typing, cols);
 
     match (form.problem, form.step) {
+        (Some(Problem::EmailCharacter), _) => {
+            line(
+                9,
+                BAD,
+                "Un correo no lleva ese caracter, o ya es demasiado largo.",
+            );
+        }
+        (Some(Problem::Email), _) => {
+            line(9, BAD, "Revisa el correo: debe ser como nombre@dominio.com");
+        }
         (Some(Problem::Character), _) => {
             line(
                 9,
@@ -335,13 +353,15 @@ fn draw(form: &Form, network: bool, desktop: bool, optional: bool) {
         (Some(Problem::Short), _) => line(9, BAD, "Faltan caracteres: el codigo tiene 6."),
         (Some(Problem::Wait(seconds)), _) => wait_line(9, seconds),
         (Some(Problem::SignIn(outcome)), _) => outcome_line(9, outcome, SIGN_IN_WORDS),
-        (None, Step::Ready) => line(9, NORMAL, "Comprobando el codigo..."),
+        (None, Step::Ready) => line(9, NORMAL, "Comprobando la licencia..."),
         (None, Step::Done) if session::is_saved() => line(9, GOOD, "Cuenta verificada."),
         (None, Step::Done) => line(
             9,
             BAD,
             "Cuenta verificada, pero la sesion no se pudo guardar en el disco: al",
         ),
+        // The layout is the American one, whatever is printed on the keys.
+        (None, Step::Email) => line(9, NORMAL, "La @ se escribe con Mayusculas+2."),
         (None, Step::Code) => line(9, NORMAL, ""),
     }
     if form.step == Step::Done && !session::is_saved() {
@@ -370,7 +390,10 @@ fn draw(form: &Form, network: bool, desktop: bool, optional: bool) {
         Step::Ready if form.problem.is_none() => format_args!("Esc: cancelar"),
         Step::Ready => format_args!("Enter: reintentar   Retroceso: corregir   Esc: {escape}"),
         Step::Done => format_args!("Enter: continuar"),
-        Step::Code => format_args!("Enter: continuar   Esc: {escape}"),
+        Step::Code if form.code.as_bytes().is_empty() => {
+            format_args!("Enter: continuar   Retroceso: volver al correo   Esc: {escape}")
+        }
+        Step::Email | Step::Code => format_args!("Enter: continuar   Esc: {escape}"),
     };
     line_of(rows.saturating_sub(1), NORMAL, keys);
 }
@@ -384,9 +407,9 @@ struct Words {
 }
 
 const SIGN_IN_WORDS: Words = Words {
-    rejected: "El codigo no es correcto o ya se uso. Escribelo otra vez o pide otro.",
+    rejected: "El correo o el codigo no son correctos, o el codigo ya se uso.",
     no_answer: "No llego la respuesta. Reintenta; si dice que ya se uso, pide otro codigo.",
-    cancelled: "Cancelado. El codigo no se ha enviado.",
+    cancelled: "Cancelado. No se ha enviado nada.",
 };
 const LIST_WORDS: Words = Words {
     rejected: "Tu sesion ya no es valida: hay que iniciar sesion otra vez para enviarla.",
@@ -572,17 +595,15 @@ fn has_known_card() -> bool {
         .any(|dev| (dev.class, dev.subclass) == (0x02, 0x00) && !drivers::is_missing(dev))
 }
 
-/// The code: readable while it is typed, and covered from then on.
-fn field(y: usize, label: &str, form: &Form, cols: usize) {
+fn field(y: usize, label: &str, text: &[u8], covered: bool, typing: bool, cols: usize) {
     let mut row = Row::at(1, y, NORMAL);
     let _ = row.write_str(label);
     row.attr = BRIGHT;
     while row.x < FIELD_X {
         row.put(b' ');
     }
-    let typing = form.step == Step::Code;
-    for &byte in form.code.as_bytes() {
-        row.put(if typing { byte } else { b'*' });
+    for &byte in text {
+        row.put(if covered { b'*' } else { byte });
     }
     if typing {
         row.put(b'_');

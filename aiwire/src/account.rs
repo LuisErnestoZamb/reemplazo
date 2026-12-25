@@ -1,8 +1,8 @@
 //! Wire format of the account service's login (issue #35).
 //!
-//! `POST /login` takes `{"enrollment_code":…}` and answers 200 with
-//! `{"access_token":…,"token_type":"Bearer"}`, or an error status. The code
-//! works once. The reply is untrusted input.
+//! `POST /login` takes `{"email":…,"enrollment_code":…}`, which have to belong to the
+//! same licence, and answers 200 with `{"access_token":…,"token_type":"Bearer"}`, or
+//! an error status. The code works once. The reply is untrusted input.
 
 use serde::Deserialize;
 
@@ -35,13 +35,23 @@ pub fn parse_session(body: &[u8]) -> Option<Session<'_>> {
 }
 
 /// Write the login request's body into `out`. `None` when it does not fit, or
-/// the code has anything but letters and digits.
-pub fn login_body(code: &[u8], out: &mut [u8]) -> Option<usize> {
+/// the email or the code has something that JSON would escape.
+pub fn login_body(email: &[u8], code: &[u8], out: &mut [u8]) -> Option<usize> {
+    let plain = |b: &u8| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\');
+    if email.is_empty() || !email.iter().all(plain) {
+        return None;
+    }
     if code.is_empty() || !code.iter().all(u8::is_ascii_alphanumeric) {
         return None;
     }
     let mut len = 0;
-    for part in [&b"{\"enrollment_code\":\""[..], code, b"\"}"] {
+    for part in [
+        &b"{\"email\":\""[..],
+        email,
+        b"\",\"enrollment_code\":\"",
+        code,
+        b"\"}",
+    ] {
         out.get_mut(len..len + part.len())?.copy_from_slice(part);
         len += part.len();
     }
@@ -101,15 +111,26 @@ mod tests {
     #[test]
     fn the_body_is_the_services_json() {
         let mut out = [0; 64];
-        let len = login_body(b"ABC234", &mut out).unwrap();
-        assert_eq!(&out[..len], br#"{"enrollment_code":"ABC234"}"#);
+        let len = login_body(b"ana+x@example.org", b"ABC234", &mut out).unwrap();
+        let want = br#"{"email":"ana+x@example.org","enrollment_code":"ABC234"}"#;
+        assert_eq!(&out[..len], want);
     }
 
     #[test]
-    fn a_body_that_does_not_fit_or_is_not_a_code_is_refused() {
-        assert!(login_body(b"ABC234", &mut [0; 20]).is_none());
+    fn a_body_that_does_not_fit_or_needs_an_escape_is_refused() {
+        assert!(login_body(b"a@b.c", b"ABC234", &mut [0; 40]).is_none());
         for code in [&b""[..], b"AB\"234", b"ABC 23", b"ABC23\n", b"\xc3\xb1BC23"] {
-            assert!(login_body(code, &mut [0; 64]).is_none());
+            assert!(login_body(b"a@b.c", code, &mut [0; 64]).is_none());
+        }
+        for email in [
+            &b""[..],
+            b"a\"@b.c",
+            b"a\\@b.c",
+            b"a @b.c",
+            b"a\n@b.c",
+            b"\xc3\xb1@b.c",
+        ] {
+            assert!(login_body(email, b"ABC234", &mut [0; 64]).is_none());
         }
     }
 }

@@ -27,13 +27,21 @@ const LANE_ROOT: &str = "reemplazo lane root";
 const SERVICE_ROOT: &str = "kernel/src/gts_root_r4.der";
 const HOST: &str = "api.nidevaina.com";
 
+/// The email the lanes type.
+pub(crate) const EMAIL: &str = "lane.user@example.org";
 /// Codes the lanes type. None of them means anything to the real service.
 pub(crate) const GOOD: &str = "XQ7ZK4";
 pub(crate) const SECOND: &str = "HW9TB2";
 pub(crate) const WRONG: &str = "VVN3J8";
-pub(crate) const CODES: [&str; 3] = [GOOD, SECOND, WRONG];
+/// What somebody types to sign in, which must not come out anywhere.
+pub(crate) const TYPED: [&str; 4] = [EMAIL, GOOD, SECOND, WRONG];
 /// What an older system left on a disk. Not a credential of anything.
 pub(crate) const OLD_CREDENTIAL: &str = "lane.old-session.0000";
+
+/// The body of a login, to the last byte.
+fn login_json(code: &str) -> String {
+    format!(r#"{{"email":"{EMAIL}","enrollment_code":"{code}"}}"#)
+}
 
 /// What the server grants, new in each run: 43 characters, as the real one.
 pub(crate) fn credential() -> &'static str {
@@ -254,14 +262,14 @@ impl Request {
         })
     }
 
-    /// It exchanges exactly this code, and nothing else.
+    /// It exchanges exactly this code with the email, and nothing else.
     pub(crate) fn is_login(&self, code: &str) -> Result<(), String> {
-        let want = format!(r#"{{"enrollment_code":"{code}"}}"#);
+        let want = login_json(code);
         let right = self.path == "/login"
             && self.body == want
             && header(&self.head, "Host") == Some(HOST)
             && header(&self.head, "Authorization").is_none();
-        // The body is not printed: it has the code.
+        // The body is not printed: it has the email and the code.
         right
             .then_some(())
             .ok_or(format!("not the login expected, on {}", self.path))
@@ -555,7 +563,7 @@ mod tests {
 
     #[test]
     fn a_request_is_read_once_it_is_whole() {
-        let body = format!(r#"{{"enrollment_code":"{GOOD}"}}"#);
+        let body = login_json(GOOD);
         let output = arrived("/login", "", &body);
         for cut in 0..output.len() {
             assert_eq!(Request::find(&output[..cut]), None);
@@ -595,7 +603,7 @@ mod tests {
         assert!(busy.starts_with("HTTP/1.1 429 ") && busy.contains("\r\nRetry-After: 5\r\n"));
         assert_eq!(reply(Reply::Cut), None);
         assert_eq!(credential().len(), 43);
-        assert!(CODES.iter().all(|code| {
+        assert!([GOOD, SECOND, WRONG].iter().all(|code| {
             code.len() == mmpolicy::setup::CODE_LEN
                 && code
                     .chars()
@@ -638,7 +646,7 @@ mod tests {
         // Another client can be tried with `LANE_CLIENT=<program>`, which gets
         // the port, the root's file and the body.
         let client = std::env::var("LANE_CLIENT").ok();
-        let body = format!(r#"{{"enrollment_code":"{GOOD}"}}"#);
+        let body = login_json(GOOD);
         for (at, (reply, wanted)) in [
             (Reply::Grant, credential()),
             (Reply::TooMany(5), "Retry-After: 5"),

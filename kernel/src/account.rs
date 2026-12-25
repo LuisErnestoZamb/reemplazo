@@ -12,7 +12,7 @@ use aiwire::account::{login_body, parse_session};
 use driver_wire::answer::{self, Status};
 use driver_wire::request::{self, PciId};
 use driver_wire::retry;
-use mmpolicy::setup::Outcome;
+use mmpolicy::setup::{EMAIL_MAX, Outcome};
 use smoltcp::wire::Ipv4Address;
 
 use crate::clock;
@@ -61,12 +61,12 @@ fn address(_: &mut Stack) -> Option<Ipv4Address> {
     Some(Ipv4Address::new(10, 0, 2, 2))
 }
 
-/// Exchange the code for a credential, which is on the disk when this returns.
+/// Exchange the email and the code of a licence for a credential, which is on the disk when this returns.
 /// Takes up to half a minute when the network does not answer.
-pub(crate) fn login(stack: &mut Stack, code: &[u8]) -> Outcome {
-    let mut body = [0u8; 64];
-    let Some(len) = login_body(code, &mut body) else {
-        // The form only gives whole codes, so this is unreachable from it.
+pub(crate) fn login(stack: &mut Stack, email: &[u8], code: &[u8]) -> Outcome {
+    let mut body = [0u8; EMAIL_MAX + 64];
+    let Some(len) = login_body(email, code, &mut body) else {
+        // The form only gives addresses and whole codes, so this is unreachable from it.
         return Outcome::Rejected;
     };
     // The code is spent by now, so the credential is saved as soon as it is
