@@ -121,6 +121,23 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
     open(desk, "opens-after-cancel", notes)?;
     same_memory("after-cancel", desk.close_tab(1)?, alone)?;
 
+    // TESTAPP ends a program that is loading, and itself before that one has
+    // noticed: it is an orphan when it ends.
+    open(desk, "before-abandoned", notes)?;
+    desk.point_plus()?;
+    throttle(desk, SLOW_READS)?;
+    let mark = desk.mark();
+    desk.key("backspace")?;
+    desk.line(mark, "testapp: abandoned errno=0")?;
+    desk.line(mark, "desktop: TESTAPP crashed")?;
+    desk.crashed(CRASHED);
+    desk.back_to_plus()?;
+    same_memory("abandoned", desk.returned(mark)?, alone)?;
+    throttle(desk, FAST)?;
+    // The next program loads after the orphan is done with the disk.
+    open(desk, "opens-after-abandoned", notes)?;
+    same_memory("after-abandoned", desk.close_tab(1)?, alone)?;
+
     // Saving.
     open(desk, "before-slow-save", notes)?;
     // What is typed after opening the file again goes before the rest.

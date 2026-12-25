@@ -140,9 +140,11 @@ static CHILDREN: [Child; MAX_PROCS] = [const { Child::new() }; MAX_PROCS];
 /// Reap the exited children whose parent is gone: nobody is left to wait for
 /// them. It runs when any process ends, waits or starts another.
 ///
-/// One whose address space is still loaded is left for the next time: that is
-/// an orphan inside its own [`terminate`]. The other ones are dead and not
-/// loaded, which is all that [`reap`] needs.
+/// The current process is left for the next time: that is an orphan inside its
+/// own [`terminate`], which still needs its slot and its stack to switch away.
+/// One that never got a program has the kernel's address space, so whether its
+/// own is loaded does not tell. The other ones are dead and not loaded, which
+/// is all that [`reap`] needs.
 ///
 /// `#[inline(never)]`: a row of the stack budget gate.
 #[inline(never)]
@@ -151,6 +153,7 @@ fn reap_orphans() {
         if child.pid.load(Ordering::Relaxed) != 0
             && child.state.load(Ordering::Acquire) == CHILD_EXITED
             && !sched::process_is_live(child.parent.load(Ordering::Relaxed))
+            && child.pid.load(Ordering::Relaxed) != current_pid()
             && !memory::is_loaded(child.root.load(Ordering::Relaxed))
         {
             let _ = reap(child);

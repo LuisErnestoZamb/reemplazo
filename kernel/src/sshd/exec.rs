@@ -34,10 +34,6 @@ pub(super) fn needs_the_devices(command: &[u8]) -> bool {
     matches!(command.trim_ascii(), b"showcase" | b"kbdtest")
 }
 
-/// How long a reboot waits for files that are being saved. A disk that needs
-/// longer for one command is given up by its driver.
-const SAVE_MS: u64 = 15_000;
-
 /// Run one command of an **authenticated** session: the output goes to `out`,
 /// and the result is `(output length, exit status)`.
 ///
@@ -242,9 +238,7 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
         // Remote recovery: the operator can always return the machine
         // to the loader's next entry (the one-shot GRUB cycle).
         serial_println!("sshd: reboot requested over ssh");
-        if !crate::userland::storage::wait_for_saves(SAVE_MS) {
-            serial_println!("sshd: rebooting although a save has not ended");
-        }
+        crate::userland::storage::settle();
         turn::alone(|| crate::power::reboot());
     }
     (put(out, UNKNOWN), 127)

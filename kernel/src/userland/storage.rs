@@ -14,7 +14,7 @@ use filestore::{
 };
 
 use super::turn::{self, Lock, Operation};
-use super::{fs, vfs};
+use super::{fs, sched, vfs};
 use crate::ata;
 
 struct Part<'a> {
@@ -69,17 +69,25 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     unsafe { (*addr_of_mut!(STATE)).as_mut() }.map(f)
 }
 
-/// Wait until no save is under way. `false` after `limit_ms`. Only inside an
-/// [`Operation`]: nobody else could end it otherwise.
-pub(crate) fn wait_for_saves(limit_ms: u64) -> bool {
-    let deadline = crate::clock::now_ms().saturating_add(limit_ms);
-    while FILES.is_taken() || ata::is_busy() {
+/// How long a restart waits for files. A disk that needs longer for one command
+/// is given up by its driver.
+const SETTLE_MS: u64 = 15_000;
+
+/// Before the machine goes off or starts again, in a system call or a fault of
+/// a program: the programs that were ended save their files, and what is left
+/// goes to the disk. A file that a running program has open stays as it was
+/// last saved.
+pub(crate) fn settle() {
+    let _operation = Operation::begin();
+    let deadline = crate::clock::now_ms().saturating_add(SETTLE_MS);
+    while sched::is_ending(fs::has_unsaved) || FILES.is_taken() || ata::is_busy() {
         if !turn::may_share() || crate::clock::now_ms() > deadline {
-            return false;
+            serial_println!("files: restarting although a save has not ended");
+            return;
         }
         turn::pause(crate::pit::ticks() + 1);
     }
-    true
+    commit(None);
 }
 
 /// The disk that keeps the files, once [`mount`] found it.

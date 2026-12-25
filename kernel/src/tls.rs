@@ -218,6 +218,9 @@ impl Write for Stream<'_> {
         let mut idle = 0;
         while self.tcp().send_queue() > 0 {
             self.pump();
+            if !self.tcp().is_open() {
+                return Err(TlsError::Io(ErrorKind::Other)); // reset by the peer
+            }
             if AT_ONCE.load(Ordering::Relaxed) || is_late(deadline) {
                 return Err(TlsError::Io(ErrorKind::TimedOut));
             }

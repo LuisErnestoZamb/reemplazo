@@ -146,6 +146,7 @@ pub const MAX_SURFACE_SPAN_BYTES: u64 = 4096 * PAGE_SIZE;
 pub const ABI_VERSION: u32 = 1;
 
 pub mod apps;
+pub mod cable;
 pub mod installer;
 pub mod latency;
 pub mod rgb;

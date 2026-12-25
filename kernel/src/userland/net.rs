@@ -742,6 +742,36 @@ fn sys_recv(handle: i64, buf: u64, len: u64) -> i64 {
     }
 }
 
+/// How long closing a TLS connection waits for what was not sent yet.
+const CLOSE_MS: u64 = 2_000;
+
+/// `sys_send` accepts bytes that do not leave at once. Before the connection
+/// goes they get a last, short chance; other programs run meanwhile.
+#[inline(never)]
+fn send_the_rest() {
+    let _operation = Operation::begin();
+    if !crate::netstack::wait_until_free() {
+        return;
+    }
+    // SAFETY: as in `sys_send`. The caller owns the session, and while it waits
+    // here nobody else gets to it: every call on it is refused to others, and
+    // the operation puts off the end of this process.
+    let Some(conn) = (unsafe { &mut *SESSION.0.get() }).as_mut() else {
+        return;
+    };
+    let deadline = clock::now_ms() + CLOSE_MS;
+    let mut idle = 0;
+    // Any other error is a connection that ended: nobody would get the rest.
+    while let Err(embedded_tls::TlsError::Io(embedded_io::ErrorKind::TimedOut)) =
+        crate::tls::at_once(|| conn.flush())
+    {
+        if crate::netstack::is_late(deadline) {
+            return;
+        }
+        crate::netstack::wait_for_network(&mut idle);
+    }
+}
+
 fn sys_close(handle: i64) -> i64 {
     let pid = current_pid();
     let Some(index) = find(handle, pid) else {
@@ -750,6 +780,7 @@ fn sys_close(handle: i64) -> i64 {
     let entry = &SOCKS[index];
     let pool = entry.pool.load(Ordering::Relaxed) as usize;
     if entry.tls.load(Ordering::Relaxed) != 0 {
+        send_the_rest();
         drop_session();
     } else if !tls_busy()
         && pool_owned_by(pool, index)

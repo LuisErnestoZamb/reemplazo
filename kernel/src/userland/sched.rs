@@ -627,6 +627,7 @@ pub(super) fn divert(pid: u32, work: extern "C" fn() -> !) -> bool {
     p.next_tid = 1;
     p.fs_base = 0;
     p.wake_tick = 0;
+    p.kill_pending = true;
     start_in_kernel(p, work);
     p.state = State::Ready;
     true
@@ -924,22 +925,20 @@ pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     let s = sched_mut();
     let old_pid = s.current_pid;
 
-    match s.proc_mut(old_pid) {
-        Some(p) => {
-            p.saved_context = frame.cast::<c_void>();
-            super::thread::save_active_frame(p, frame);
-            if p.state == State::Running {
-                p.state = State::Ready;
-            }
-            // Save x87/XMM/MXCSR into the outgoing PCB and selected TCB.
-            // SAFETY: `fpu.0` is a 16-byte-aligned 512-byte buffer in the
-            // static PCB array; single core, IF=0, ring 0 (fxsave writes
-            // only that buffer and reads live FPU state).
-            unsafe { crate::idt::fxsave(p.fpu.0.as_mut_ptr()) };
-            super::thread::save_active_fpu(p);
-            super::thread::deactivate(p);
+    // Without one the process ended and even its slot is free: `dead` below.
+    if let Some(p) = s.proc_mut(old_pid) {
+        p.saved_context = frame.cast::<c_void>();
+        super::thread::save_active_frame(p, frame);
+        if p.state == State::Running {
+            p.state = State::Ready;
         }
-        None => return frame,
+        // Save x87/XMM/MXCSR into the outgoing PCB and selected TCB.
+        // SAFETY: `fpu.0` is a 16-byte-aligned 512-byte buffer in the
+        // static PCB array; single core, IF=0, ring 0 (fxsave writes
+        // only that buffer and reads live FPU state).
+        unsafe { crate::idt::fxsave(p.fpu.0.as_mut_ptr()) };
+        super::thread::save_active_fpu(p);
+        super::thread::deactivate(p);
     }
 
     // The demoted current process is `Ready` too, so start the scan at the
@@ -950,7 +949,7 @@ pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
 
     let mut next_idx = s.next_ready(s.head).or_else(|| s.next_ready(0));
     crate::latency::scheduled(next_idx.is_some_and(|index| s.queue[index] != old_pid));
-    let dead = s.proc(old_pid).is_some_and(|p| p.state == State::Exited);
+    let dead = s.proc(old_pid).is_none_or(|p| p.state == State::Exited);
     if next_idx.is_none() && dead {
         next_idx = wait_for_timed_peer();
     }
@@ -1441,6 +1440,14 @@ pub(super) fn kill_later(pid: u32) {
 
 pub(super) fn kill_pending(pid: u32) -> bool {
     with_process(pid, |p| p.kill_pending)
+}
+
+/// Has a process been ended that is still on its way out, and for which `f`
+/// holds?
+pub(super) fn is_ending(f: impl Fn(u32) -> bool) -> bool {
+    let _guard = IrqGuard::lock();
+    let ending = |p: &Process| p.is_allocated() && p.state != State::Exited && p.kill_pending;
+    sched_mut().procs.iter().any(|p| ending(p) && f(p.pid))
 }
 
 /// Is `pid` a process that has not ended?

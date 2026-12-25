@@ -120,6 +120,7 @@ use crate::pci::{Scan, read32, write32};
 use crate::wait::Wait;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{Ordering, fence};
+use mmpolicy::cable::{Overdue, Verdict};
 use pci::{CMD_BUS_MASTER, CMD_MEMORY_SPACE, MARVELL_VENDOR, SKY2_88E8053, mem_bar_address};
 use sky2_wire as wire;
 use sky2_wire::Le;
@@ -508,6 +509,7 @@ pub struct Sky2 {
     /// The TSC when the frame in `tx_buf` left, while the chip has not
     /// reported it done: until then the buffer is the chip's.
     tx_since: Option<u64>,
+    overdue: Overdue,
     /// Why the card cannot be used any more.
     failed: Option<&'static str>,
     /// Next TX ring slot to fill / first slot not yet reported done
@@ -744,6 +746,7 @@ fn bring_up(loc: pci::Location, wait_link: bool) -> Result<Sky2, &'static str> {
         tx_le,
         tx_buf,
         tx_since: None,
+        overdue: Overdue::new(),
         failed: None,
         tx_prod: 1,
         tx_cons: 0,
@@ -1422,7 +1425,9 @@ impl Sky2 {
             return Ok(()); // no cable: lost, like any frame on a dead wire
         }
         if self.tx_since.is_some() {
-            return Err("the TX buffer is still the chip's");
+            // `can_send` said yes because there was no link, and it came back
+            // since. The buffer is still the chip's: this frame is lost too.
+            return Ok(());
         }
         // SAFETY: `tx_buf` is our private frame and `frame.len()`
         // was checked above, so the copy cannot leave the 4 KiB frame.
@@ -1462,6 +1467,7 @@ impl Sky2 {
             self.drain_for_tx();
             if self.tx_cons == self.tx_prod {
                 self.tx_since = None;
+                self.overdue.sent();
                 // Record success by size class (Issue #1)
                 match len {
                     0..=512 => self.tx_small_success.fetch_add(1, Ordering::Relaxed),
@@ -1486,6 +1492,7 @@ impl Sky2 {
         self.drain_for_tx();
         if self.tx_cons == self.tx_prod {
             self.tx_since = None;
+            self.overdue.sent();
             return Ok(true);
         }
         if !self.link_up {
@@ -1496,12 +1503,18 @@ impl Sky2 {
             return Ok(false);
         }
         self.tx_errors.fetch_add(1, Ordering::Relaxed);
-        if self.link() == LinkState::Down {
-            serial_println!("sky2: link lost");
-            self.link_up = false;
-            return Ok(true);
+        match self.overdue.expired(self.link() != LinkState::Down) {
+            Verdict::NoCable => {
+                serial_println!("sky2: link lost");
+                self.link_up = false;
+                Ok(true)
+            }
+            Verdict::Again => {
+                self.tx_since = Some(clock::counter());
+                Ok(false)
+            }
+            Verdict::Broken => Err("TX descriptor never reported done"),
         }
-        Err("TX descriptor never reported done")
     }
 
     /// Stop the chip for good: held in reset it reads and writes no memory.

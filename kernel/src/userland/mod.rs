@@ -66,9 +66,8 @@ pub(crate) fn process_exit(frame: *mut crate::idt::Frame, code: i64) -> *mut cra
         return sched::schedule(frame);
     }
 
-    // After this one the machine goes off or starts again, so a file that
-    // another program is saving gets to the disk first.
-    storage::commit(None);
+    // After this one the machine goes off or starts again.
+    storage::settle();
     // This line and the chain back to PID0 are load-bearing for the smoke.
     serial_println!("syscall: exit({code}) -> back to idle");
     serial_println!("USER_RETURN_OK");
@@ -119,7 +118,11 @@ fn tick_hook(frame: *mut crate::idt::Frame) -> *mut crate::idt::Frame {
 fn fault_hook(frame: *mut crate::idt::Frame, kind: &str) -> *mut crate::idt::Frame {
     // A fault has no user-supplied exit code; use the ABI's plain nonzero
     // failure status while keeping explicit Kill termination at status 0.
-    let _ = spawn::terminate(sched::current_pid(), 1);
+    let pid = sched::current_pid();
+    if !spawn::has_parent(pid) {
+        storage::settle(); // as in `process_exit`
+    }
+    let _ = spawn::terminate(pid, 1);
     sched::on_user_fault(frame, kind)
 }
 

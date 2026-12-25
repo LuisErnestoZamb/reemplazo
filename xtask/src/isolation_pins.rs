@@ -116,7 +116,12 @@ mod tests {
         // the processor is still on it.
         let orphans = block_after(&spawn, "fn reap_orphans(", "spawn.rs");
         let loaded = index_of(orphans, "!memory::is_loaded(", "reap_orphans");
-        assert!(loaded < index_of(orphans, "reap(child)", "reap_orphans"));
+        let current = index_of(orphans, "!= current_pid()", "reap_orphans");
+        assert!(loaded.max(current) < index_of(orphans, "reap(child)", "reap_orphans"));
+        // And whoever lost its slot does not keep the processor.
+        let sched = code("kernel/src/userland/sched.rs");
+        let schedule = block_after(&sched, "pub fn schedule(", "sched.rs");
+        index_of(schedule, "s.proc(old_pid).is_none_or(", "schedule");
         for caller in ["fn terminate(", "fn sys_waitpid(", "fn sys_wait_any("] {
             let body = block_after(&spawn, caller, "spawn.rs");
             index_of(body, "reap_orphans()", caller);
@@ -126,6 +131,55 @@ mod tests {
             index_of(end, "publish_exit(pid, code)", "terminate")
                 < index_of(end, "reap_orphans()", "terminate")
         );
+    }
+
+    /// Every way in which the machine starts again while programs run.
+    #[test]
+    fn a_restart_waits_for_the_files() {
+        let storage = code("kernel/src/userland/storage.rs");
+        let settle = block_after(&storage, "fn settle(", "storage.rs");
+        let begin = index_of(settle, "Operation::begin()", "settle");
+        let wait = index_of(settle, "sched::is_ending(fs::has_unsaved)", "settle");
+        assert!(begin < wait && wait < index_of(settle, "commit(None)", "settle"));
+        let sched = code("kernel/src/userland/sched.rs");
+        let divert = block_after(&sched, "fn divert(", "sched.rs");
+        index_of(divert, "p.kill_pending = true", "divert");
+
+        for (file, function, end) in [
+            ("mod.rs", "fn process_exit(", "sched::exit_current("),
+            ("mod.rs", "fn fault_hook(", "spawn::terminate("),
+            ("../sshd/exec.rs", "fn run_command(", "power::reboot()"),
+        ] {
+            let source = code(&format!("kernel/src/userland/{file}"));
+            let body = block_after(&source, function, file);
+            let settle = index_of(body, "storage::settle()", function);
+            index_of(&body[settle..], end, function);
+        }
+    }
+
+    #[test]
+    fn a_program_that_reads_the_log_waits_for_the_disk() {
+        let log = code("kernel/src/userland/log.rs");
+        let read = block_after(&log, "fn sys_log_read(", "log.rs");
+        let begin = index_of(read, "Operation::begin()", "sys_log_read");
+        let disk = index_of(read, "logdisk::read(", "sys_log_read");
+        assert!(begin < disk);
+        // Its buffer may be gone after the wait.
+        index_of(&read[disk..], "userptr::validate(", "sys_log_read");
+    }
+
+    #[test]
+    fn closing_a_tls_connection_sends_what_was_accepted() {
+        let net = code("kernel/src/userland/net.rs");
+        let close = block_after(&net, "fn sys_close(", "net.rs");
+        assert!(
+            index_of(close, "send_the_rest()", "sys_close")
+                < index_of(close, "drop_session()", "sys_close")
+        );
+        let rest = block_after(&net, "fn send_the_rest(", "net.rs");
+        for part in ["Operation::begin()", "conn.flush()", "is_late(deadline)"] {
+            index_of(rest, part, "send_the_rest");
+        }
     }
 
     #[test]

@@ -112,6 +112,10 @@ const AHCI_WRITE: &str = "<kernel::ahci::AhciDisk>::write_sectors";
 /// kernel again on the same stack, and the rest is on the timer's. A tick let
 /// in by `power::window` goes the same way.
 const PAUSE_FOR_OTHERS: &str = "kernel::userland::turn::pause_for_others";
+const PAUSE: &str = "kernel::userland::turn::pause";
+const SETTLE: &str = "kernel::userland::storage::settle";
+const SEND_THE_REST: &str = "kernel::userland::net::send_the_rest";
+const WAIT_FOR_NETWORK: &str = "kernel::netstack::wait_for_network";
 const SHARE: &str = "kernel::userland::turn::share";
 const WINDOW: &str = "kernel::power::window";
 const TICK_STACK: &str = "kernel::tick_stack::run";
@@ -358,6 +362,40 @@ const CHAINS: &[ChainSpec] = &[
         ],
     },
     ChainSpec {
+        name: "settle-exit",
+        entry: Entry::Exit,
+        tail: &[
+            PROCESS_EXIT,
+            SETTLE,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "settle-fault",
+        entry: Entry::Irq,
+        tail: &[
+            FAULT_HOOK,
+            SETTLE,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
         name: "save-kill",
         entry: Entry::Syscall,
         tail: &[
@@ -516,6 +554,18 @@ const CHAINS: &[ChainSpec] = &[
             EXIT_CURRENT,
             THREAD_RELEASE,
             THREAD_RETIRE,
+        ],
+    },
+    ChainSpec {
+        name: "tls-close",
+        entry: Entry::Syscall,
+        tail: &[
+            DISPATCH_NET,
+            SEND_THE_REST,
+            WAIT_FOR_NETWORK,
+            PAUSE,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
         ],
     },
     ChainSpec {
@@ -841,7 +891,7 @@ fn reachable_without_switch(tables: &Tables, root: &str, target: &str) -> bool {
 
 /// The interrupt inside a system call: `int 129` or a tick, not a `call`.
 fn enters_again(from: &str, to: &str) -> bool {
-    matches!(from, PAUSE_FOR_OTHERS | SHARE | WINDOW) && to == INTERRUPT_DISPATCH
+    matches!(from, PAUSE | PAUSE_FOR_OTHERS | SHARE | WINDOW) && to == INTERRUPT_DISPATCH
 }
 
 /// The hops the disassembly cannot show. The first: `interrupt_dispatch`

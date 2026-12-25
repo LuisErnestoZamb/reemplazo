@@ -229,8 +229,11 @@ the table above records.
   calls are refused with `EPERM` so no two `&mut Stack` borrows can coexist.
   `sock_send` and `sock_recv` never wait, with TLS neither: `EAGAIN` when there
   is nothing to read or no room, and a short count when only a part fits.
+  A count is what the kernel took, not what the other end has: with TLS the rest
+  of it leaves with the next call. `sock_close` gives that rest up to 2 s; without
+  TLS it drops what was not sent, and so does a program that ends without it.
 - **System calls that wait** (`clock_sleep`, `gfx_wait_event`, the disk behind
-  `close`, `fs_unlink` and `fs_rename`, and `dns_resolve`, `sock_connect`,
+  `close`, `fs_unlink`, `fs_rename` and `log_read`, `sock_close` with TLS, and `dns_resolve`, `sock_connect`,
   `tls_upgrade`) stop only the process that made them; the others run meanwhile
   (`kernel/src/userland/turn.rs`). One process at a time uses the network that
   way: `sock_send` and the other calls that do not wait answer `EAGAIN` until it
@@ -243,6 +246,7 @@ the table above records.
 - **24 `kill`** answers `0` at once. A process in the middle of a disk or network
   operation finishes or abandons that first, and one with files to save saves
   them itself; `waitpid` says `EBUSY` until then. It never returns to ring 3.
+  A restart of the machine waits for them, up to 15 s.
 - **28 `log_write`** maps a refused user buffer to `EINVAL` rather than `EFAULT`
   (`kernel/src/userland/log.rs::sys_log_write` drops the validator's error). This is
   a live inconsistency with every other subsystem, recorded here as the code's

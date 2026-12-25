@@ -9,6 +9,7 @@
 //! Numbers 28/29 continue the stable ABI in `docs/syscall-abi.md`.
 
 use super::syscall::EINVAL;
+use super::turn::Operation;
 use super::userptr;
 
 /// `log_write(buf, len) -> i64` — append one record, `0` or `-EINVAL`.
@@ -41,8 +42,16 @@ fn sys_log_read(seq: u64, buf: u64, len: u64) -> i64 {
         return e;
     }
     let mut record = [0u8; RECORD_LEN];
-    if !crate::logdisk::read(seq as u32, &mut record) {
+    // Another program may be using the disk: this one waits for its turn.
+    let operation = Operation::begin();
+    let read = crate::logdisk::read(seq as u32, &mut record);
+    drop(operation);
+    if !read {
         return EINVAL;
+    }
+    // Others may have run meanwhile.
+    if let Err(e) = userptr::validate(buf, RECORD_LEN) {
+        return e;
     }
     // SAFETY: `userptr::validate` proved the whole 512-byte window is a
     // registered user VMA inside the user address region; single core,

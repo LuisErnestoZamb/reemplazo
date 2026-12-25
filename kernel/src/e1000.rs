@@ -18,6 +18,7 @@ use crate::pci::{Scan, read32, write32};
 use crate::wait::Wait;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
+use mmpolicy::cable::{Overdue, Verdict};
 use pci::{CMD_BUS_MASTER, CMD_MEMORY_SPACE, E1000_82540EM, INTEL_VENDOR, mem_bar_address};
 
 // --- Register offsets (Intel 8254x SDM / Linux e1000_regs.h) -----------
@@ -76,6 +77,8 @@ const RCTL_VALUE: u32 = RCTL_EN | RCTL_BAM | RCTL_SECRC;
 const TXD_CMD: u8 = 0x01 | 0x02 | 0x08; // EOP | IFCS | Report Status
 /// DD (Descriptor Done) status bit, TX and RX (Linux e1000_defines.h).
 const STATUS_DD: u8 = 0x01;
+/// Link up, in the device status register.
+const STATUS_LU: u32 = 0x02;
 
 /// Descriptors per ring: 16 × 16 B = 256 B (multiple of 128 ✓ and of
 /// the 8-descriptor multiple the hardware requires).
@@ -207,7 +210,8 @@ pub struct E1000 {
     tx_next: usize,   // descriptor to submit next
     tx_oldest: usize, // first descriptor the card has not reported done
     tx_moved: u64,    // the TSC when that one began to wait
-    rx_next: usize,   // descriptor to poll next
+    overdue: Overdue,
+    rx_next: usize, // descriptor to poll next
 }
 
 /// Probe, enable, read the MAC, bring up the rings, verify with
@@ -376,6 +380,7 @@ pub fn init(scan: &Scan) -> Option<E1000> {
         tx_next: 0,
         tx_oldest: 0,
         tx_moved: 0,
+        overdue: Overdue::new(),
         rx_next: 0,
     })
 }
@@ -398,11 +403,16 @@ impl E1000 {
             }
             self.tx_oldest = (self.tx_oldest + 1) % N_DESC;
             self.tx_moved = now;
+            self.overdue.sent();
         }
         if self.tx_oldest != self.tx_next
             && clock::counts_to_us(now.saturating_sub(self.tx_moved)) > TX_LIMIT_US
         {
-            return Err("TX descriptor never reported DD");
+            let has_link = mmio_read32(self.mmio, STATUS) & STATUS_LU != 0;
+            if self.overdue.expired(has_link) == Verdict::Broken {
+                return Err("TX descriptor never reported DD");
+            }
+            self.tx_moved = now;
         }
         Ok((self.tx_next + 1) % N_DESC != self.tx_oldest)
     }
