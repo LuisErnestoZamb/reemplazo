@@ -20,6 +20,7 @@ use crate::BOOT_REPORT_LEN;
 pub enum MediaKey {
     BrightnessDown,
     BrightnessUp,
+    Eject,
     Mute,
     VolumeDown,
     VolumeUp,
