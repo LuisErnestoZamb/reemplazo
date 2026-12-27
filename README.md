@@ -54,7 +54,7 @@ All in Rust:
 | `git-pack/`, `git-pktline/`, `git-store/` | Packfile v2 decode/encode, pkt-line, local git object store |
 | `ssh-wire/`, `aiwire/`, `editorbuf/`, `fontkit/`, `fdtable/`, `mmpolicy/` | Protocol, editor, font, descriptor, and memory-policy crates |
 | `iso/`, `tools/` | Bootable ISO assembly; Docker image with grub + xorriso + qemu |
-| `docs/` | Roadmap and subsystem design/verification records |
+| `docs/syscall-abi.md` | The syscall table (checked by `cargo xtask check`) |
 
 Ring-3 applications and `userlib` live in the sibling `userland` repository;
 `xtask` resolves them via a gitignored `vendor/userland` copy.
@@ -91,14 +91,14 @@ timings, mock services, and `KEYBOARD_OK`'s HMP `sendkey` proof are in `AGENTS.m
 to prove block/FAT/GPT I/O, offline and network install, and that the installed
 disk boots on its own via GRUB I1b. `cargo xtask smoke-ssh` runs two QEMUs plus
 the tools image's real OpenSSH client against our ring-3 sshd. Marker-level details
-are in `AGENTS.md` and [`docs/installer.md`](docs/installer.md).
+are in `AGENTS.md` and in the installer issue ([#81](https://github.com/LuisErnestoZamb/reemplazo/issues/81)).
 
 ## Roadmap
 
-The living cross-system plan is [`docs/roadmap.md`](docs/roadmap.md). Completing
-MacBook2,1 remains the priority; q35 ([issue #21](https://github.com/LuisErnestoZamb/reemplazo/issues/21)),
-UEFI x86-64, and AArch64 are additive portability milestones, with SMP deferred.
-See `AGENTS.md` for the agent briefs, decisions ledger, and verification matrix.
+Open work lives in the GitHub issues. Completing MacBook2,1 remains the priority;
+q35 ([issue #21](https://github.com/LuisErnestoZamb/reemplazo/issues/21)),
+UEFI x86-64 and AArch64 ([issue #22](https://github.com/LuisErnestoZamb/reemplazo/issues/22)) are additive
+portability milestones, with SMP deferred. `AGENTS.md` holds the rules and the decisions still binding.
 
 ## Status
 
@@ -119,7 +119,7 @@ over Debian, gated on explicit operator confirmation
 ([issue #19](https://github.com/LuisErnestoZamb/reemplazo/issues/19)); real
 GitHub/AI credentials, published netinstall payload, and full push protocol
 ([issue #20](https://github.com/LuisErnestoZamb/reemplazo/issues/20));
-and the portability milestones in `docs/roadmap.md`.
+and the portability milestones ([issue #79](https://github.com/LuisErnestoZamb/reemplazo/issues/79)).
 
 ## License
 
