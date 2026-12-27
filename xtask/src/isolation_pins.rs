@@ -79,6 +79,17 @@ mod tests {
         let refuse = "if !driver_work::is_desktop(sched::current_pid()) {";
         let refused = index_of(read, refuse, "sys_steplog_read");
         assert!(refused < index_of(read, "validated_slice_mut(", "sys_steplog_read"));
+        // So are the power, the SSH service and the kernel's log.
+        let syscall = code("kernel/src/userland/syscall.rs");
+        let machine = block_after(&syscall, "fn dispatch_machine(", "syscall.rs");
+        let refuse = "if !super::driver_work::is_desktop(super::sched::current_pid()) {";
+        let refused = index_of(machine, refuse, "dispatch_machine");
+        for call in ["sys_power_off()", "sys_sshd_state(", "sys_kernel_log_read("] {
+            assert!(refused < index_of(machine, call, "dispatch_machine"));
+        }
+        let off = block_after(&syscall, "fn sys_power_off(", "syscall.rs");
+        let settled = index_of(off, "storage::settle()", "sys_power_off");
+        assert!(settled < index_of(off, "power::power_off", "sys_power_off"));
         let may = block_after(&work, "fn may_send(", "driver_work.rs");
         index_of(may, "!is_drivers(to) || is_desktop(from)", "may_send");
         let may = block_after(&work, "fn may_cover(", "driver_work.rs");

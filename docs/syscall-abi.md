@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–85)
+# Userland syscall ABI (live, numbers 0–88)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 80 ratified numbers spanning `0..=85`, all with handlers.
+whole live surface is the 83 ratified numbers spanning `0..=88`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -22,7 +22,7 @@ Number 58 and range `62..=66` remain reserved.
   the version in a manifest line (`name abi-version len`). The kernel refuses the
   whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
   loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
-  `0..=85`.
+  `0..=88`.
 
 ## 1. Mechanism
 
@@ -93,6 +93,7 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → driver_info::sys_driver_info        (78)
           → steplog::sys_steplog_read           (84)
           → driver_work::dispatch               (82, 83, 85)
+          → syscall::dispatch_machine           (86, 87, 88)
           → ENOSYS (-38)
 ```
 
@@ -102,7 +103,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 80 ratified numbers. Number 58 and range `62..=66` remain
+The table lists the 83 ratified numbers. Number 58 and range `62..=66` remain
 reserved. "Failure"
 lists the errno values the handler can actually return.
 
@@ -188,6 +189,9 @@ lists the errno values the handler can actually return.
 | 83 | `driver_answer` | `location: u64, revision: u64, yes: u64` | `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 84 | `steplog_read` | `out: *mut u8, len: u64` | bytes written, `0` when nothing was done yet | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 85 | `driver_retry` | — | `0` | `-11` `EAGAIN`, `-13` `EPERM` |
+| 86 | `power_off` | — | never returns: the machine is off | `-5` `EIO`, `-13` `EPERM` |
+| 87 | `sshd_state` | `op: u64, out: u64` | `op` 0: `0` stopped, `1` running, `2` not installed; `op` 1 and 2: `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM`, `-14` `ENOENT` |
+| 88 | `kernel_log_read` | `seq: u64, buf: *mut u8, len: u64` | bytes written (whole records), `0` when no line is newer | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -506,6 +510,30 @@ the table above records.
   says when. `0` means that it was woken, not that anything went well. `EAGAIN`:
   that process does not exist, because there was nothing to look for or nothing that
   another try could change (after a 401 only a new sign-in helps).
+- **86 `power_off`, 87 `sshd_state` and 88 `kernel_log_read`** are for the desktop
+  alone too, checked in one place (`syscall::dispatch_machine`) before anything else.
+  86 writes the files as a restart does (`storage::settle`) and turns the machine
+  off (`kernel/src/power.rs`): state S5 in the PM1 control registers of the FADT,
+  with the sleep types of the DSDT's `_S5_`. Only on a virtual machine, and if that
+  did not work, it tries the emulators' ports `0x604` and `0xB004`. The serial port
+  says which one it is before each try. It never restarts the machine: if it is
+  still on, the answer is `EIO`.
+  87 is about the SSH service beside the desktop (`kernel/src/sshd/ring3.rs`). `op` 0
+  asks, 1 starts it and 2 stops it with the connection it has; both are `0` also
+  when there was nothing to do. `out` is not used yet and must be 0, else `EINVAL`.
+  `ENOENT`, or `2` to the question: this boot did not bring the service (`sshd3`), its
+  keys (`sshd`) and a network, as no image for people does. `EAGAIN`: it is still
+  finishing a remote command, or there is no process or memory for it. Its port
+  stays closed to every other program while it is stopped, and the next boot starts it
+  again: the choice is not stored.
+  88 writes the lines that went to the serial port after number `seq`, oldest first
+  (`kernel/src/klog.rs`). The first line of the boot is number 1, so 0 asks for all.
+  Each is one record: its number (`u64`, little endian), the length of its text (`u8`)
+  and the text in UTF-8 without the line feed, cut at 160 bytes. Only whole records
+  are written, at most 4096 bytes in one call, so a reader calls again until the
+  answer is 0. Fewer than 169 bytes of buffer are `EINVAL`. The kernel keeps the
+  newest 16 KiB, and a gap in the numbers means that the lines between are gone.
+  Unlike 29 it needs no disk and never waits.
 
 - **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the
   ring-3 face of the kernel-owned 4 KiB selection buffer
@@ -567,8 +595,8 @@ the table above records.
   a ring-0 service, so a CPL3 process could never read `/HOST.BIN` itself. The
   boot's staged `ServerConfig` — `host_seed ‖ authorized ed25519 public key`,
   64 bytes — is copied into the caller's buffer **once**, and only for the PID
-  the kernel started as that server (`SERVICE_PID`); the kernel copy is zeroed by the
-  transfer. Every other caller, every boot that staged no keys, and every
+  the kernel started as that server (`SERVICE_PID`); the staged copy is zeroed by the
+  transfer. A server that 87 starts again gets the keys of the boot module, also once. Every other caller, every boot that staged no keys, and every
   second call get `EPERM`; a `len` other than exactly 64 is `EINVAL`. The
   buffer must be user-writable (`validate_write`), else `EFAULT`. A service that
   cannot stage keys listens but refuses every session — it never serves with a
@@ -595,13 +623,13 @@ the table above records.
 | --- | --- | --- | --- |
 | `-1` | `EINVAL` | `kernel/src/userland/syscall.rs` | the request itself is malformed |
 | `-2` | `EFAULT` | `kernel/src/userland/syscall.rs` | the request names something that cannot exist in this address space |
-| `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`); it stays in memory and is tried again with the next change — or the disk did not give a program's file (`spawn_path`) |
+| `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`); it stays in memory and is tried again with the next change — or the disk did not give a program's file (`spawn_path`), or the machine did not go off (`power_off`) |
 | `-7` | `E2BIG` | `kernel/src/userland/syscall.rs` | the program is larger than the limits (`spawn_path`) |
 | `-8` | `ENOEXEC` | `kernel/src/userland/syscall.rs` | the file is not a valid ELF program (`spawn_path`) |
 | `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired, or the process table is full (`spawn_path`) |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
-| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`) |
+| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
 | `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
 
@@ -705,7 +733,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 80 handled numbers spanning `0..=85` (58 and `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 83 handled numbers spanning `0..=88` (58 and `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
@@ -730,7 +758,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=85` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=88` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

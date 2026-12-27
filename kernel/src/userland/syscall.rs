@@ -104,6 +104,16 @@ pub const NR_SSHD_EXEC: u64 = 80;
 /// `kernel/src/steplog.rs`.
 pub const NR_STEPLOG_READ: u64 = 84;
 
+// --- The computer itself (ABI 86–88, issues #72 and #73): desktop only -----
+/// `power_off()`: it only returns, with an errno, if the machine stays on.
+pub const NR_POWER_OFF: u64 = 86;
+/// `sshd_state(op, out) -> state | 0`: ask about the SSH service, start it or
+/// stop it, in `kernel/src/sshd/ring3.rs`.
+pub const NR_SSHD_STATE: u64 = 87;
+/// `kernel_log_read(seq, buf, len) -> bytes`: the newer lines of the kernel's
+/// log, in `kernel/src/klog.rs`.
+pub const NR_KERNEL_LOG_READ: u64 = 88;
+
 // --- Driver info syscall (ABI 78, driver list for ring-3 desktop) ---------
 /// `driver_info(out: *mut u8, len: u64, count_out: *mut u64) -> i64`: copy the
 /// kernel's detected driver table into `out`. Returns the number of bytes
@@ -312,7 +322,8 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
                 } else if n == NR_STEPLOG_READ {
                     Some(crate::steplog::sys_steplog_read(frame.rdi, frame.rsi))
                 } else {
-                    super::driver_work::dispatch(n, [frame.rdi, frame.rsi, frame.rdx])
+                    let args = [frame.rdi, frame.rsi, frame.rdx];
+                    super::driver_work::dispatch(n, args).or_else(|| dispatch_machine(n, args))
                 }
             })
             .unwrap_or(ENOSYS),
@@ -337,6 +348,30 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
         selftest();
     }
     (ret, next)
+}
+
+/// Dispatch 86 to 88, which are the desktop's alone. `None` means "not mine".
+#[inline(never)] // a row of the stack budget gate
+fn dispatch_machine(nr: u64, args: [u64; 3]) -> Option<i64> {
+    if !matches!(nr, NR_POWER_OFF | NR_SSHD_STATE | NR_KERNEL_LOG_READ) {
+        return None;
+    }
+    if !super::driver_work::is_desktop(super::sched::current_pid()) {
+        return Some(EPERM);
+    }
+    Some(match nr {
+        NR_POWER_OFF => sys_power_off(),
+        NR_SSHD_STATE => crate::sshd::sys_sshd_state(args[0], args[1]),
+        _ => crate::klog::sys_kernel_log_read(args[0], args[1], args[2]),
+    })
+}
+
+/// `power_off`: the files go to the disk first, as before a restart. It
+/// returns only if the machine is still on.
+fn sys_power_off() -> i64 {
+    super::storage::settle();
+    super::turn::alone(crate::power::power_off);
+    EIO
 }
 
 /// `write`: validate the user buffer, then mirror the bytes to the serial

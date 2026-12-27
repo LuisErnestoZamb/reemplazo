@@ -197,6 +197,20 @@ impl View {
         self.size().1 - CONTENT_MARGIN - STEPS_HEIGHT
     }
 
+    /// What is above that panel, or all of the content while it says nothing:
+    /// left, top, width and height.
+    pub(super) fn free(&self) -> (i32, i32, i32, i32) {
+        let (width, height) = self.size();
+        let bottom = if self.steps.is_empty() {
+            height - CONTENT_MARGIN
+        } else {
+            self.steps_top() - STEPS_GAP
+        };
+        let height = bottom - CHROME_HEIGHT;
+        let width = width - 2 * CONTENT_MARGIN;
+        (CONTENT_MARGIN, CHROME_HEIGHT, width, height)
+    }
+
     /// The panel says what the kernel told, line by line, and offers to try
     /// again while something in sight failed.
     fn check_steps(&self) -> Result<(), String> {
@@ -589,6 +603,38 @@ pub(super) fn testapp(view: &View, notes: &str, status: Option<&str>) -> Result<
     line(0, "Test program", INK, TITLE_PX)?;
     line(2, notes, INK, BODY_PX)?;
     status.map_or(Ok(()), |status| line(4, status, INK_MUTED, BODY_PX))
+}
+
+/// At least `count` of the last serial `lines` are in the log of the settings,
+/// whose first row is at `(x, y)`.
+pub(super) fn kernel_log(
+    view: &View,
+    (x, y): (i32, i32),
+    lines: &[String],
+    count: usize,
+) -> Result<(), String> {
+    const ROWS: i32 = 20;
+    // Narrower than the narrowest window, so that none of them is cut.
+    let texts = lines.iter().map(|line| line.trim_end());
+    let texts = texts.filter(|text| !text.is_empty() && measure(text, CAPTION_PX) < 500);
+    let texts: Vec<_> = texts.rev().take(2 * ROWS as usize).collect();
+    let is_there = |row: &i32| {
+        texts.iter().any(|text| {
+            let line = Line {
+                x,
+                y: y + row * LINE_HEIGHT,
+                text,
+                ink: INK_MUTED,
+                ground: CONTENT_BG,
+                size: CAPTION_PX,
+            };
+            view.text(line).is_ok()
+        })
+    };
+    match (0..ROWS).filter(is_there).count() {
+        found if found >= count => Ok(()),
+        found => Err(format!("{found} lines of the kernel's log, not {count}")),
+    }
 }
 
 /// Where DRIVERS writes its row `at`, and the ground under it.

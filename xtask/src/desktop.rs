@@ -12,6 +12,7 @@ mod pointer;
 pub(crate) mod remote;
 mod screen;
 mod stalls;
+mod system;
 pub(crate) mod video;
 use std::process::ChildStdin;
 use user_gpui::tab_strip::{Hit, Layout, Menu};
@@ -719,6 +720,9 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
         if label == many::LABEL {
             many::less_memory(&mut invocation.1)?;
         }
+        if label == system::LABEL {
+            system::may_restart(&mut invocation.1)?;
+        }
         let port = monitor_port(root);
         let drive = |observer: &mut Observer, monitor_dir: &str| {
             if !observer.wait_boot(Instant::now() + BOOT_TIMEOUT) {
@@ -742,6 +746,10 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
         eprintln!("desktoptest: FAIL — {e}");
         return false;
     }
+    if let Err(e) = started(system::LABEL, &LANE_PROGRAMS, &system::power_off) {
+        eprintln!("desktoptest: FAIL — {}: {e}", system::LABEL);
+        return false;
+    }
     println!("desktoptest: one program after another: passed; now as many as the memory can hold");
     let names = many::names();
     if !build::iso_desktop_with_copies(root, names) {
@@ -752,7 +760,7 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
         return false;
     }
     println!(
-        "desktoptest: PASS — nothing starts by itself; programs open, switch, save, crash and close alone, and give all their memory back"
+        "desktoptest: PASS — nothing starts by itself; programs open, switch, save, crash and close alone, and give all their memory back; the kernel's log is on the screen, and the computer goes off after a yes"
     );
     true
 }

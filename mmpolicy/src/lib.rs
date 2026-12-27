@@ -145,10 +145,12 @@ pub const MAX_SURFACE_SPAN_BYTES: u64 = 4096 * PAGE_SIZE;
 /// and `docs/syscall-abi.md` by the host `abi` guard.
 pub const ABI_VERSION: u32 = 1;
 
+pub mod acpi;
 pub mod apps;
 pub mod cable;
 pub mod drivers;
 pub mod installer;
+pub mod klog;
 pub mod latency;
 pub mod priority;
 pub mod rgb;
