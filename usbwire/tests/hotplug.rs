@@ -2,7 +2,8 @@
 
 use usbwire::Error;
 use usbwire::hotplug::{
-    Identify, Identity, Kind, Next, PortEvent, PortWatch, SETTLE_TICKS, TRIES, hid_setup,
+    Identify, Identity, Kind, Next, PortEvent, PortWatch, SETTLE_TICKS, TRIES, device_left,
+    hid_setup,
 };
 
 fn device(class: u8) -> Vec<u8> {
@@ -183,4 +184,18 @@ fn the_three_requests_of_a_boot_device() {
             [0x21, 0x0A, 0, 0, 2, 0, 0, 0],
         ]
     );
+}
+
+/// The kernel asks this about a failed transfer, and `sample` about the port:
+/// a failure is forgiven only if the next look says that the device left.
+#[test]
+fn a_failure_is_forgiven_only_when_the_device_left() {
+    assert!(
+        !device_left(true, false),
+        "a device that is there is at fault"
+    );
+    for (connected, changed) in [(true, false), (true, true), (false, false), (false, true)] {
+        let left = PortWatch::in_use().sample(connected, changed, 1) == Some(PortEvent::Left);
+        assert_eq!(device_left(connected, changed), left);
+    }
 }
