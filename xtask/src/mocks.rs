@@ -1,7 +1,7 @@
 use super::*;
 
 // ---------------------------------------------------------------------------
-// A3 chat mock (docs/ai-client.md §7, row A3): the guest posts to
+// A3 chat mock: the guest posts to
 // 10.0.2.2:8099; libslirp maps that onto QEMU's *host* loopback
 // (`sotranslate_out4` in libslirp: guest→gateway connects connect to
 // 127.0.0.1 of the machine QEMU runs on). QEMU runs inside the
@@ -83,8 +83,7 @@ pub(crate) fn write_chat_mock(iso_dir: &Path) -> std::io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// G6 push mock (docs/git-ssh-deps.md §A.4 row G6; milestone G5 in the
-// plan): a **static** receive-pack responder. The advertisement is a
+// G6 push mock (milestone G5): a **static** receive-pack responder. The advertisement is a
 // canned smart-HTTP reply, the POST answer is the v0 `report-status`
 // every git client expects, and the received request bytes are appended
 // to `/iso/push-capture.bin` for the host-side pack check that runs
@@ -162,11 +161,10 @@ pub(crate) fn write_push_mock(iso_dir: &Path) -> std::io::Result<()> {
 
 /// Build the I2 payload the guest fetches with its own stack:
 /// stage the **actual built kernel** (`target/x86_64-unknown-none/
-/// release/kernel` — the system payload of docs/installer.md §6.1)
+/// release/kernel` — the system payload)
 /// plus `README.TXT`, pack both into `payload.tar` with the host's
 /// `tar --format ustar` (the format `install::parse_tar` walks — its
-/// header bytes were pinned against exactly this tool, see
-/// docs/installer.md §8.4), and wrap the tar in a canned
+/// header bytes were pinned against exactly this tool), and wrap the tar in a canned
 /// `HTTP/1.1 200` response (`payload-http.txt`) that the
 /// in-container `nc` responder on `:8080` serves verbatim — the chat
 /// mock's pattern with a real body. Called from [`qemu_invocation`]

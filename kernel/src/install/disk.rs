@@ -6,8 +6,8 @@ use super::*;
 use crate::userland::apps;
 use mmpolicy::apps::MAX_PATH;
 
-/// p1 starts at 1 MiB and spans 1 MiB — docs/installer.md §3.2's
-/// `bios_grub` row (1 MiB holds `core.img` ≈172 KB with margin; the
+/// p1 starts at 1 MiB and spans 1 MiB — the
+/// `bios_grub` partition (1 MiB holds `core.img` ≈172 KB with margin; the
 /// GRUB manual asks for ≥31 KiB, 1 MiB recommended).
 const P1_FIRST_LBA: u64 = 2048;
 const P1_LAST_LBA: u64 = 4095;
@@ -310,7 +310,7 @@ pub(super) fn prepare_target(target: Option<&ata::Disk>) -> Option<&ata::Disk> {
 /// this one path, so `INST_OK` and `NETINST_OK` assert identical disk
 /// work (including an identical, bootable GRUB installation).
 pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], payloads: &Payloads) {
-    // --- Step 1: GPT (docs/installer.md §3.2) ---
+    // --- Step 1: GPT ---
     let total = u64::from(target.sectors());
     let Some(p2_last) = p2_last_lba(total) else {
         fatal_msg("target cannot hold the p1+p2 layout");
@@ -516,8 +516,7 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
 }
 
 /// Write GRUB's `boot.img` + `core.img` onto the freshly installed
-/// target, replicating `grub-bios-setup`'s BIOS-on-GPT sequence
-/// (docs/installer.md §4/§8.6):
+/// target, replicating `grub-bios-setup`'s BIOS-on-GPT sequence:
 ///
 /// 1. **`core.img` → p1 (`bios_grub`, LBA 2048), whole.** The first
 ///    sector is GRUB's `diskboot`; its block list is *recomputed* here
@@ -539,8 +538,9 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
 ///    asserts the device, not our intent.
 ///
 /// The installed `core.img` embeds an early config that searches for
-/// `/KERNEL.ELF` and boots it with `multiboot2` (§8.6 documents the
-/// exact config), so p2 needs no `/boot/grub` directory at all.
+/// `/KERNEL.ELF` and boots it with `multiboot2` (the
+/// configs are `GRUB_EARLY_CFG` and `DESKTOP_EARLY_CFG` in
+/// `xtask/src/build.rs`), so p2 needs no `/boot/grub` directory at all.
 fn install_grub(target: &ata::Disk, payloads: &Payloads) {
     let Some((boot, core)) = payloads.grub() else {
         fatal_msg("grubpayload module missing (ISO built without GRUB artifacts?)");

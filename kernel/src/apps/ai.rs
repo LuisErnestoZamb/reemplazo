@@ -1,4 +1,4 @@
-//! Milestones A3/A4 (docs/ai-client.md §3, §6, §7): the AI chat client —
+//! Milestones A3/A4: the AI chat client —
 //! OpenAI-compatible `POST /v1/chat/completions`.
 //!
 //! - Wire types live in the `aiwire` crate (serde/serde_json request +
@@ -32,8 +32,7 @@
 //!   length. Caveat, the S3 (`keyfile.rs`) precedent: the shell line
 //!   discipline **echoes what is typed**, so an `ai key <token>` line
 //!   remains visible on the console and in the shell's line buffer
-//!   until overwritten; there is no no-echo input mode yet
-//!   (documented in docs/ai-client.md §7 A4).
+//!   until overwritten; there is no no-echo input mode yet.
 //! - Mock reachability: the smoke runs QEMU inside the
 //!   `reemplazo-tools` container, so `10.0.2.2:8099` from the guest
 //!   is libslirp's host-loopback translation (`sotranslate_out4`:
@@ -51,7 +50,7 @@
 //!   like every other builtin; [`run_endpoint`] is its TLS/streaming
 //!   pane. [`stream_cmd`] (`ai stream <message>`) is the keyless SSE
 //!   demo against the in-container mock.
-//! - A5 (docs/ai-client.md §7): [`one_shot`] is the sanitized exchange
+//! - A5: [`one_shot`] is the sanitized exchange
 //!   all three callers share (the two builtins and A5's `AI_EDIT_OK`
 //!   proof in `apps::editor`), [`apply_cmd`] is the `ai apply` builtin —
 //!   quote the editor's retained document, exchange, insert the reply
@@ -107,7 +106,7 @@ const HOST: &str = "10.0.2.2:8099";
 /// internet, inside the unchanged `AI_CHAT_OK` proof.
 const MOCK_SSE_PORT: u16 = 8098;
 const MOCK_SSE_HOST: &str = "10.0.2.2:8098";
-/// OpenAI-compatible path (docs/ai-client.md §6).
+/// OpenAI-compatible path.
 const PATH: &str = "/v1/chat/completions";
 /// Local port of the chat connection (TIME-WAIT: every sequential
 /// connection owns a port — 49152 plain, 49160 robots-TLS, 49161 git,
@@ -531,7 +530,7 @@ fn session_wait() {
 /// streaming path as the boot proof, against the in-container mock
 /// (`10.0.2.2:8098`), rendered live in the pane. It exists so the SSE
 /// transport can be demonstrated manually without credentials or
-/// internet (docs/ai-client.md §7 A4).
+/// internet.
 pub fn stream_cmd(stack: &mut Stack, args: &str) {
     let message = args.trim();
     if message.is_empty() {

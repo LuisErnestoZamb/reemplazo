@@ -6,8 +6,9 @@
 //! offered into a partition of its own, and checks it (`driver_wire`). One that
 //! passes every check becomes the stored driver at once, without a question to
 //! the person, and one that does not is refused. A build that the person
-//! declined stays declined until they take that back. Nothing here loads a
-//! driver: that is issue #46.
+//! declined stays declined until they take that back. What the disk had when the
+//! boot began is started from here too, in the module [`trial`]; what is stored
+//! later starts with the next boot.
 //!
 //! While it uses the network nobody else does (`bigstack::on_big_stack` holds it), for as long
 //! as one request takes: [`FETCH_MS`], in most cases.
@@ -39,6 +40,8 @@ use super::turn::{self, Operation};
 use super::{launch, sched, socket, spawn, storage, userptr};
 use crate::tls::{PostEvent, ReadFlow};
 use crate::{account, ata, bigstack, clock, drivers, netstack, pci, pit, session, steplog};
+
+pub(crate) mod trial;
 
 /// `driver_work(out: *mut u8, len: u64) -> bytes written` (82).
 pub const NR_DRIVER_WORK: u64 = 82;
@@ -120,18 +123,20 @@ impl Place {
         Some(Place { part, table })
     }
 
-    fn check(&self, file: File, device: PciId, purpose: Purpose) -> Result<store::Checked, Reason> {
-        if account::DRIVER_KEYS.is_empty() {
-            return Err(Reason::NoKey);
-        }
+    /// Run `f` with what a package for `device` is checked against.
+    fn with_context<R>(
+        &self,
+        device: PciId,
+        purpose: Purpose,
+        f: impl FnOnce(&Context<'_>) -> R,
+    ) -> R {
         let context = Context {
             keys: account::DRIVER_KEYS,
             // There is no list of revoked ones yet; `Table::decide` refuses
             // what is new as soon as the service has one.
             revoked_keys: &[],
             revoked_builds: &[],
-            // Nothing is loaded yet, so nothing has failed.
-            set_aside: &[],
+            set_aside: &self.table.set_aside(),
             installed: &self.table.installed(),
             arch: ARCH,
             driver_abi: DRIVER_ABI,
@@ -139,9 +144,18 @@ impl Place {
             purpose,
         };
         // The signature takes tens of milliseconds without a pause. Outside
-        // `Part::read`, which shuts the timer out, this only computes on its
+        // `Part::read`, which shuts the timer out, `f` only computes on its
         // own memory.
-        crate::power::wide_open(|| store::check(&self.part, file, &context))
+        crate::power::wide_open(|| f(&context))
+    }
+
+    fn check(&self, file: File, device: PciId, purpose: Purpose) -> Result<store::Checked, Reason> {
+        if account::DRIVER_KEYS.is_empty() {
+            return Err(Reason::NoKey);
+        }
+        self.with_context(device, purpose, |context| {
+            store::check(&self.part, file, context)
+        })
     }
 }
 
@@ -185,11 +199,13 @@ pub(super) fn spawn() {
         .filter(|dev| drivers::is_missing(dev))
         .filter_map(|dev| {
             let at = dev.location;
-            Some(([at.bus, at.device, at.function], drivers::service_id(dev)?))
+            let location = [at.bus, at.device, at.function];
+            Some((location, drivers::service_id(dev)?, *dev))
         })
         .take(MAX_DEVICES)
         .collect();
-    let ids: Vec<_> = devices.iter().map(|&(_, id)| id).collect();
+    let ids: Vec<_> = devices.iter().map(|&(_, id, _)| id).collect();
+    let pci = devices.iter().map(|&(_, _, dev)| dev).collect();
     let agreed = !ids.is_empty() && session::choice(&ids) == Some(Choice::Sent);
     let place = Place::find();
     let stored = |place: &Place| !place.table.entries().is_empty();
@@ -199,7 +215,7 @@ pub(super) fn spawn() {
     let network = NETWORK.load(Relaxed);
     let (state, reason) = search(agreed, network);
     shared(|rows| {
-        for (location, device) in devices {
+        for (location, device, _) in devices {
             rows.push(location, device, state, reason);
         }
     });
@@ -211,7 +227,9 @@ pub(super) fn spawn() {
     };
     let work = Work {
         ids,
+        pci,
         place,
+        trials: trial::Trials::default(),
         agreed,
         schedule: (agreed && network).then(|| Schedule::not_before(first)),
         not_again: Vec::new(),
@@ -303,7 +321,10 @@ struct Job {
 struct Work {
     /// What the rows are about, in the same order.
     ids: Vec<PciId>,
+    pci: Vec<pci::Device>,
     place: Option<Place>,
+    /// The stored drivers that run, or wait for it.
+    trials: trial::Trials,
     /// The person sent the list.
     agreed: bool,
     /// `None` without a list to send or a card to send it with.
@@ -323,9 +344,12 @@ impl Work {
     #[inline(never)] // a row of the stack budget gate
     fn go_on(&mut self) {
         if self.place.is_some() {
+            self.deep(Work::judge, false);
             self.deep(Work::check_stored, false);
+            self.deep(Work::plan_and_start, false);
         }
         loop {
+            self.mind_the_trial();
             self.answer = shared(Rows::take_answer);
             if self.answer.is_some() {
                 self.deep(Work::obey, false);
@@ -337,6 +361,10 @@ impl Work {
             }
             let due = self.schedule.and_then(|schedule| schedule.due_ms());
             let now = clock::now_ms();
+            let minute = self.trials.due_ms();
+            if minute.is_some_and(|minute| minute <= now) {
+                continue;
+            }
             if due.is_some_and(|due| due <= now) {
                 self.ask_and_fetch();
                 continue;
@@ -346,14 +374,15 @@ impl Work {
                 matches!(row.state, State::Waiting | State::Declined)
                     || (can_retry && row.may_go_better())
             };
-            if due.is_none() && !shared(|rows| rows.all().iter().any(asks)) {
+            let next = due.into_iter().chain(minute).min();
+            if next.is_none() && !shared(|rows| rows.all().iter().any(asks)) {
                 return;
             }
             // `sys_driver_answer` and `sys_driver_retry` end this sleep. Nothing
             // of theirs came since the look above: nobody else has run.
             turn::pause(
-                match due {
-                    Some(due) => pit::ticks() + (due - now) * pit::HZ / 1000 + 1,
+                match next {
+                    Some(next) => pit::ticks() + (next - now) * pit::HZ / 1000 + 1,
                     None => u64::MAX,
                 },
                 Wake::Event,
@@ -436,10 +465,12 @@ impl Work {
                 store::State::Stored | store::State::Previous => State::Stored,
                 store::State::Waiting => State::Waiting,
                 store::State::Declined => State::Declined,
+                store::State::SetAside => State::Refused,
             };
             // A checked package only waits when the disk did not store it.
             row.reason = match entry.state {
                 store::State::Waiting => Reason::Disk,
+                store::State::SetAside => Reason::SetAside,
                 _ => Reason::None,
             };
             row.experimental = entry.experimental;
@@ -497,6 +528,12 @@ impl Work {
                 for (row, &id) in self.ids.iter().enumerate() {
                     match place.check(file, id, purpose) {
                         Ok(checked) if (&checked.name, checked.build) == (&name, build) => {
+                            self.trials.fits.push(store::Fit {
+                                device: row,
+                                name: name.clone(),
+                                build,
+                                exact: checked.exact,
+                            });
                             good = Some(checked);
                             shown.push((row, name.clone(), build, Reason::None));
                         }
@@ -531,17 +568,18 @@ impl Work {
                 }
             }
         }
-        let declined = |at: usize| {
+        // Neither has a file, only what was decided about it.
+        let decided = |at: usize| {
             let table = &self.place.as_ref()?.table;
             let device = self.ids.get(at)?.to_bytes();
             let mut entries = table.entries().iter();
-            let entry =
-                entries.find(|e| e.state == store::State::Declined && e.device == device)?;
+            let is_one = |state| matches!(state, store::State::Declined | store::State::SetAside);
+            let entry = entries.find(|e| is_one(e.state) && e.device == device)?;
             Some((entry.name.clone(), entry.build))
         };
         for at in 0..self.ids.len() {
             if !shared(|rows| rows.all()[at].is_kept())
-                && let Some((name, build)) = declined(at)
+                && let Some((name, build)) = decided(at)
             {
                 self.show(at, &name, build);
             }
@@ -630,6 +668,7 @@ impl Work {
             while useless < FETCHES {
                 let before = written(self);
                 self.deep(Work::fetch, true);
+                self.mind_the_trial();
                 if self.jobs.first().is_none_or(|job| job.size == 0) {
                     break;
                 }
@@ -828,7 +867,7 @@ impl Work {
             return;
         };
         let purpose = match entry.state {
-            store::State::Declined => return self.show(at, name, build),
+            store::State::Declined | store::State::SetAside => return self.show(at, name, build),
             store::State::Waiting => Purpose::Install,
             store::State::Stored | store::State::Previous => Purpose::Start,
         };

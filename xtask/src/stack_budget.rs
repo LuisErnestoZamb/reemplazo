@@ -132,6 +132,12 @@ const DISPATCH_SSHD: &str = "kernel::sshd::ring3::dispatch_sshd3";
 const SSHD_EXEC: &str = "kernel::sshd::ring3::sys_sshd_exec";
 /// The desktop turns the machine off, or starts and stops the SSH service.
 const DISPATCH_MACHINE: &str = "kernel::userland::syscall::dispatch_machine";
+/// Before it goes off, the driver that was on trial is proven.
+const CLEAN_END: &str = "kernel::userland::driver_work::trial::clean_end";
+const TABLE_MOUNT: &str =
+    "<driver_wire::store::Table>::mount::<kernel::userland::driver_work::Part>";
+const TABLE_DECODE: &str = "driver_wire::store::decode";
+const SHA256: &str = "sha2::sha256::compress256";
 const SSHD_STATE: &str = "kernel::sshd::ring3::sys_sshd_state";
 const SSHD_START: &str = "kernel::sshd::ring3::start";
 const SSHD_SPAWN: &str = "kernel::sshd::ring3::spawn";
@@ -746,6 +752,17 @@ const CHAINS: &[ChainSpec] = &[
             PAUSE_FOR_OTHERS,
             INTERRUPT_DISPATCH,
             TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "trial-power-off",
+        entry: Entry::Syscall,
+        tail: &[
+            DISPATCH_MACHINE,
+            CLEAN_END,
+            TABLE_MOUNT,
+            TABLE_DECODE,
+            SHA256,
         ],
     },
 ];

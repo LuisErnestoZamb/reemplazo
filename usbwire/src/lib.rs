@@ -1,5 +1,5 @@
 //! Pure USB descriptor + HID boot-keyboard wire logic — the codec half
-//! of the UHCI/HID keyboard milestone (docs/hardware.md §2.7 step 7).
+//! of the UHCI/HID keyboard milestone.
 //!
 //! This crate holds everything about USB enumeration and boot-keyboard
 //! input that can be decided without touching hardware: device and
@@ -42,12 +42,11 @@
 //!   [`usage_to_set1`] (0x04='A' … 0x63=Keypad ., 0xE0..0xE7 = LCtrl
 //!   … RGui), and the modifier-byte bit order used by
 //!   [`BootReport::modifiers`].
-//! - **Scan code set 1**: the repo's own `docs/hardware.md` §2.4 (which
-//!   cites OSDev "Scan Code Set 1") — every set-1 make code this crate
-//!   emits appears in that table or its "Extended (E0) keys" list
+//! - **Scan code set 1**: OSDev "Scan Code Set 1" — every set-1 make
+//!   code this crate emits appears in its table or its "Extended (E0) keys" list
 //!   (`E0 47` Home … `E0 53` Delete, `E0 1C` keypad Enter, `E0 35`
 //!   keypad /, `E0 1D` RCtrl, `E0 38` RAlt, `E0 5B` LWin, `E0 5C`
-//!   RWin). Break = make OR 0x80 (§2.4).
+//!   RWin). Break = make OR 0x80.
 //! - **QEMU v10.0.0** `hw/usb/dev-hid.c`: the reference boot-keyboard
 //!   shape the tests are built from — interface class 3 / subclass 1
 //!   (boot) / protocol 1 (keyboard), HID descriptor with a 63-byte
@@ -69,6 +68,7 @@
 #![forbid(unsafe_code)]
 
 pub mod geyser;
+pub mod hotplug;
 pub mod special;
 
 #[cfg(test)]
@@ -949,13 +949,13 @@ pub fn parse_boot_mouse(buf: &[u8]) -> Result<BootMouseReport, Error> {
 }
 
 // ---------------------------------------------------------------------------
-// HID usage → scan code set 1 (HID Usage Tables 1.21 §10 + docs/hardware.md §2.4)
+// HID usage → scan code set 1 (HID Usage Tables 1.21 §10 + OSDev "Scan Code Set 1")
 // ---------------------------------------------------------------------------
 
 /// One set-1 make/break code: `code` is the make code; the break code
-/// is `code | 0x80` (docs/hardware.md §2.4). `extended` means the
+/// is `code | 0x80`. `extended` means the
 /// sequence is prefixed with `E0` (both make `E0 code` and break
-/// `E0 (code|0x80)` — §2.4 "Extended (E0) keys").
+/// `E0 (code|0x80)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Set1 {
     /// The set-1 make code (never has bit 7 set).
@@ -986,7 +986,7 @@ impl Set1 {
 
 /// Translate one non-modifier keyboard usage ID (HID Usage Tables 1.21
 /// §10, Keyboard/Keypad page 0x07) into its scan-code-set-1 make code
-/// (docs/hardware.md §2.4, which cites OSDev "Scan Code Set 1").
+/// (OSDev "Scan Code Set 1").
 ///
 /// Returns `None` for every usage we do not map — usage `0x00`
 /// (no-event), the error codes 0x01..=0x03 (handled as phantom by
@@ -998,7 +998,7 @@ impl Set1 {
 pub fn usage_to_set1(usage: u8) -> Option<Set1> {
     let (code, extended) = match usage {
         // --- Letters: HID 0x04..0x1D = A..Z, positional set-1 codes
-        // (docs/hardware.md §2.4 table: a=0x1E … z=0x2C).
+        // (OSDev "Scan Code Set 1": a=0x1E … z=0x2C).
         0x04 => (0x1E, false), // A
         0x05 => (0x30, false), // B
         0x06 => (0x2E, false), // C
@@ -1036,7 +1036,7 @@ pub fn usage_to_set1(usage: u8) -> Option<Set1> {
         0x25 => (0x09, false), // 8
         0x26 => (0x0A, false), // 9
         0x27 => (0x0B, false), // 0
-        // --- Controls and punctuation (§2.4 table).
+        // --- Controls and punctuation (OSDev table).
         0x28 => (0x1C, false), // Enter (main)
         0x29 => (0x01, false), // Esc
         0x2A => (0x0E, false), // Backspace
@@ -1054,7 +1054,7 @@ pub fn usage_to_set1(usage: u8) -> Option<Set1> {
         0x36 => (0x33, false), // ,
         0x37 => (0x34, false), // .
         0x38 => (0x35, false), // /
-        // --- Locks and function keys (§2.4).
+        // --- Locks and function keys (OSDev table).
         0x39 => (0x3A, false), // CapsLock
         0x3A => (0x3B, false), // F1
         0x3B => (0x3C, false), // F2
@@ -1068,8 +1068,8 @@ pub fn usage_to_set1(usage: u8) -> Option<Set1> {
         0x43 => (0x44, false), // F10
         // 0x44 F13 in some tables? — HID 1.21 §10: 0x44 = F13 is wrong;
         // 0x44 is F11? No: 0x3A..0x45 = F1..F12 (HUT §10), so:
-        0x44 => (0x57, false), // F11 (§2.4: 0x57 F11)
-        0x45 => (0x58, false), // F12 (§2.4: 0x58 F12)
+        0x44 => (0x57, false), // F11 (set 1: 0x57 F11)
+        0x45 => (0x58, false), // F12 (set 1: 0x58 F12)
         // 0x46 PrintScreen and 0x48 Pause are multi-byte set-1
         // sequences (E0 2A E0 37 / E1 …): deliberately dropped.
         0x47 => (0x46, false), // ScrollLock
@@ -1083,10 +1083,10 @@ pub fn usage_to_set1(usage: u8) -> Option<Set1> {
         0x50 => (0x4B, true),  // Left     → E0 4B
         0x51 => (0x50, true),  // Down     → E0 50
         0x52 => (0x48, true),  // Up       → E0 48
-        // --- Keypad (§2.4 "0x47..0x53 keypad 7..9,4..6,1..3,0,.").
-        0x53 => (0x45, false), // NumLock (§2.4: 0x45 NumLock)
-        0x54 => (0x35, true),  // keypad / → E0 35 (§2.4 extended list)
-        0x55 => (0x37, false), // keypad * (§2.4: 0x37 keypad *)
+        // --- Keypad (OSDev "0x47..0x53 keypad 7..9,4..6,1..3,0,.").
+        0x53 => (0x45, false), // NumLock (set 1: 0x45 NumLock)
+        0x54 => (0x35, true),  // keypad / → E0 35 (E0 list)
+        0x55 => (0x37, false), // keypad * (set 1: 0x37 keypad *)
         0x56 => (0x4A, false), // keypad -
         0x57 => (0x4E, false), // keypad +
         0x58 => (0x1C, true),  // keypad Enter → E0 1C
@@ -1102,14 +1102,14 @@ pub fn usage_to_set1(usage: u8) -> Option<Set1> {
         0x62 => (0x52, false), // keypad 0
         0x63 => (0x53, false), // keypad .
         // 0x64 and above (power, keypad =, F13..F24, media keys, …):
-        // not in docs/hardware.md §2.4 — dropped, never guessed.
+        // not in the table this mapping was taken from — dropped, never guessed.
         _ => return None,
     };
     Some(Set1 { code, extended })
 }
 
 /// Translate a modifier usage ID (0xE0..0xE7, HID Usage Tables §10)
-/// into its set-1 code (docs/hardware.md §2.4 extended list: `E0 1D`
+/// into its set-1 code (E0 list: `E0 1D`
 /// RCtrl, `E0 38` RAlt, `E0 5B` LWin, `E0 5C` RWin; base codes for
 /// LCtrl 0x1D, LShift 0x2A, LAlt 0x38, RShift 0x36).
 ///
@@ -1122,11 +1122,11 @@ pub fn modifier_to_set1(usage: u8) -> Option<Set1> {
         0xE0 => (0x1D, false), // LeftCtrl
         0xE1 => (0x2A, false), // LeftShift
         0xE2 => (0x38, false), // LeftAlt
-        0xE3 => (0x5B, true),  // LeftGui  → E0 5B (§2.4: E0 5B LWin)
+        0xE3 => (0x5B, true),  // LeftGui  → E0 5B (E0 list: LWin)
         0xE4 => (0x1D, true),  // RightCtrl → E0 1D
         0xE5 => (0x36, false), // RightShift
         0xE6 => (0x38, true),  // RightAlt → E0 38
-        0xE7 => (0x5C, true),  // RightGui → E0 5C (§2.4: E0 5C RWin)
+        0xE7 => (0x5C, true),  // RightGui → E0 5C (E0 list: RWin)
         _ => return None,
     };
     Some(Set1 { code, extended })

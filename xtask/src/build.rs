@@ -392,6 +392,8 @@ pub(crate) fn check(root: &Path) -> bool {
                 "-p",
                 "aiwire",
                 "-p",
+                "driver-load",
+                "-p",
                 "driver-wire",
                 "-p",
                 "git-pktline",
@@ -483,6 +485,8 @@ pub(crate) fn check(root: &Path) -> bool {
                 "-p",
                 "aiwire",
                 "-p",
+                "driver-load",
+                "-p",
                 "driver-wire",
                 "-p",
                 "git-pktline",
@@ -521,6 +525,7 @@ pub(crate) fn check(root: &Path) -> bool {
             ],
         )
         && check_ring3_builds(root)
+        && driver_module::check(root)
         && build_kernel(root)
         && stdhello_test::kernel_isa_scan(root)
         && stack_budget::release_stack_budget(root)
@@ -802,7 +807,7 @@ fn stage_net_module(elf: &Path, iso_root: &Path, cfg_path: &Path) -> bool {
 }
 
 /// The early config embedded **inside `core.img`** (`grub-mkimage -c`)
-/// — this is what boots the *installed* disk (§4, §8.6):
+/// — this is what boots the *installed* disk:
 ///
 /// - `search --no-floppy --file /KERNEL.ELF --set=root` finds the FAT16
 ///   partition by content, so the installed system does not depend on
@@ -837,7 +842,7 @@ boot
 ";
 
 /// Build the I1b artifacts in the tools image, the exact commands
-/// `grub-install` would use to obtain them (docs/installer.md §8.6):
+/// `grub-install` would use to obtain them:
 ///
 /// - `grub-mkimage -O i386-pc` builds `core.img` for the BIOS platform
 ///   with the boot-critical modules only (`biosdisk` to read the disk,
@@ -848,8 +853,8 @@ boot
 ///   the early config embedded;
 /// - `boot.img` is copied verbatim from `grub-pc-bin`
 ///   (`/usr/lib/grub/i386-pc/boot.img`, 512 B); the *installer* patches
-///   its LBA field and partition table later (§8.6) — the artifact on
-///   the ISO is the pristine one;
+///   its LBA field and partition table later (the kernel's
+///   `install_grub`) — the artifact on the ISO is the pristine one;
 /// - both are concatenated as `grubpayload.bin` = `boot.img ‖ core.img`
 ///   (the documented module layout; the kernel splits at 512 B). The
 ///   1 MiB check is the `bios_grub` bound: a `core.img` that no longer

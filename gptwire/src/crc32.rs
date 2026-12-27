@@ -10,8 +10,7 @@
 //! Why bitwise instead of a 256-entry table: the largest thing this
 //! ever checksums is the 16 KiB entry array (131072 bit iterations —
 //! microseconds), and a table would be 1 KiB of `.rodata` in the kernel
-//! for no measurable gain on a Core2. `docs/installer.md` §3.2 already
-//! budgets this as "~20-line table-driven CRC32" glue.
+//! for no measurable gain on a Core2.
 
 /// Streaming CRC-32: [`update`](Crc32::update) any number of chunks,
 /// then [`finish`](Crc32::finish) once.

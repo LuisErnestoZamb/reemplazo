@@ -68,6 +68,13 @@ pub(super) fn power_off(desk: &mut Desk<'_>) -> Result<(), String> {
         return Err("the computer goes off without a yes".into());
     }
 
+    let how = say_yes(desk)?;
+    println!("{LABEL}: the machine is off, and QEMU ended: {how}");
+    Ok(())
+}
+
+/// Turn the machine off. Returns what the kernel said about how.
+pub(super) fn say_yes(desk: &mut Desk<'_>) -> Result<String, String> {
     let mark = desk.mark();
     click_square(desk)?;
     click_row(desk, POWER_OFF)?;
@@ -85,8 +92,7 @@ pub(super) fn power_off(desk: &mut Desk<'_>) -> Result<(), String> {
     if last.map(|line| line.trim_end()) != Some(&how) {
         return Err(format!("the first try, {how:?}, was not enough: {last:?}"));
     }
-    println!("{LABEL}: the machine is off, and QEMU ended: {how}");
-    Ok(())
+    Ok(how)
 }
 
 /// QEMU closed its output.

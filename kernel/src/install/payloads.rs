@@ -8,7 +8,7 @@ use super::*;
 use crate::bootinfo::{BootInfo, ModuleKind};
 use core::sync::atomic::AtomicBool;
 
-// --- I1b: GRUB boot code on the target (docs/installer.md §4, §8.6) -----
+// --- I1b: GRUB boot code on the target -----
 
 /// `boot.img` is one 512-byte MBR sector by construction (GRUB's
 /// `grub-bios-setup` refuses any other size).
@@ -34,7 +34,7 @@ const GRUB_MODULE_NAME: ModuleKind = ModuleKind::GrubPayload;
 const KERNEL_MODULE_NAME: ModuleKind = ModuleKind::KernelPayload;
 
 /// Captured `grubpayload` module: `boot.img` then `core.img` (the split
-/// is the first [`GRUB_BOOT_BYTES`], §8.6 documents the layout).
+/// is the first [`GRUB_BOOT_BYTES`]).
 /// Single-use statics, written **once** by [`capture_modules`] before
 /// `memory::init` and only read afterwards — the `DOWNLOAD`/`VERIFY`
 /// idiom.

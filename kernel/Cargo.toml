@@ -36,44 +36,47 @@ fontkit = { path = "../fontkit" }
 # plan): MIT, `no_std` with default features off (basic latin only — the
 # console is ASCII). No runtime allocation.
 font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
-# pkt-line codec + upload-pack advertisement parser (G1 of
-# docs/git-ssh-deps.md): from-scratch under dependency-policy
+# pkt-line codec + upload-pack advertisement parser (G1):
+# from-scratch under dependency-policy
 # exception (a) — `gix-packetline` is std-only; rationale and the
 # adversarial test suite live in the crate's docs.
 git-pktline = { path = "../git-pktline" }
-# Packfile v2 decoder (G3a of docs/git-ssh-deps.md §A.4): from-scratch
+# Packfile v2 decoder (G3a): from-scratch
 # under dependency-policy exception (a) — `gix-pack` is std-only; the
 # format review and adversarial suite live in the crate's docs. G3's
 # `git fetch` decodes the upload-pack reply with it.
 git-pack = { path = "../git-pack" }
-# Local object store formats (G4/G5 of docs/git-ssh-deps.md §A.4):
+# Local object store formats (G4/G5):
 # loose-object encode/decode (sha1 + miniz_oxide, both reviewed in G3a),
 # tree/commit/index/refs writers — `no_std`, forbid(unsafe_code), no
 # dependency beyond those two crates. The kernel writes the fetched
 # repo's `.git` and one local commit with it; adversarial suite in
 # `git-store/tests/hostile.rs`.
 git-store = { path = "../git-store" }
-# SSH wire codec (S1/S2 of docs/git-ssh-deps.md §B): from-scratch
+# SSH wire codec (S1/S2): from-scratch
 # under dependency-policy exception (a) — `russh` is std-only with an
 # advisory history, `ssh-protocol` is a WIP facade; rationale and the
 # adversarial test suite live in the crate's docs.
 ssh-wire = { path = "../ssh-wire" }
-# Editor gap buffer (A2 of docs/ai-client.md §5): from-scratch under
+# Editor gap buffer (A2): from-scratch under
 # dependency-policy exceptions (a)+(b) — no maintained no_std rope exists
 # (ropey is std-only, verified in source) and a flat buffer is less
 # memory + trivially forbid(unsafe_code) at our bounds; rationale and the
 # adversarial suite (UTF-8 boundary refusals, gap compaction, line-index
 # oracle, undo/redo) live in the crate's docs.
 editorbuf = { path = "../editorbuf" }
-# Chat API wire types (A3 of docs/ai-client.md §2): serde/serde_json
+# Chat API wire types (A3): serde/serde_json
 # request/response/SSE codecs — the reviewed JSON adoptation, official
 # no_std + `alloc` (docs.rs/serde_json), RustSec-clean, `default-features
 # = false` so no std enters ring 0. Rationale and the adversarial suite
 # (exact serialization, truncated/malformed JSON, SSE split torture)
 # live in the crate's docs; review recorded in the A3 commit.
 aiwire = { path = "../aiwire" }
+# Checks a driver's module and keeps count of what it holds (drivers#15);
+# `driver_host` does the rest.
+driver-load = { path = "../driver-load" }
 driver-wire = { path = "../driver-wire" }
-# AHCI (SATA) wire logic (docs/hardware.md "AHCI"): HBA/port register
+# AHCI (SATA) wire logic : HBA/port register
 # map, PxIS/PxTFD decode, Register H2D FIS, command-header/table/PRDT
 # layouts and IDENTIFY decoding — the MacBook's ICH7 disk path. Written
 # from scratch under dependency-policy exception (a): no maintained
@@ -104,7 +107,7 @@ sky2-wire = { path = "../sky2-wire" }
 # default-features off) for its WPA key-wrap path — same dependency-policy
 # exception as the kernel's other RustCrypto crates.
 ath-wire = { git = "https://github.com/LuisErnestoZamb/ar5418-wire.git", rev = "55a86a1b9109504ac3d7766a8a09207e76ab2d2c" }
-# SSH key exchange (S2, docs/git-ssh-deps.md §B.1): audited dalek
+# SSH key exchange (S2): audited dalek
 # crates for X25519/Ed25519, `default-features = false` (no getrandom,
 # no serde, no alloc — `static_secrets` only). Review recorded in the
 # S2 commit: x25519-dalek 3.0.0 + ed25519-dalek 3.0.0 are RustSec-clean
@@ -129,13 +132,13 @@ multiboot2 = { version = "0.28", default-features = false }
 # `fat/tests/hostile.rs`. Adopted as a from-scratch reader under
 # dependency-policy exception (a) — the `fatfs` no_std probe failed
 # (its `core_io` backend's build script rejects modern rustc); the
-# recorded evaluation is `docs/installer.md` §5/§9.1 plus the FS1 commit.
+# evaluation is recorded in the FS1 commit.
 fat = { path = "../fat" }
-# GPT reader/writer (installer I1 — docs/installer.md §2(3)/§3.2):
+# GPT reader/writer (installer I1):
 # from-scratch under dependency-policy exception (a) — "the OS
 # partitions itself … it is the only option" (no sfdisk anywhere, and
 # no maintained no_std GPT crate was adopted for a zero-dep,
-# `forbid(unsafe_code)` parser+writer); CRC32 is the documented §3.2
+# `forbid(unsafe_code)` parser+writer); CRC32 is
 # protocol glue. Rationale and the adversarial suite (bad CRC,
 # absurd entry counts, backup mismatch, overlap, MBR garbage) live in
 # the crate's docs.
@@ -254,7 +257,7 @@ pc-keyboard = "0.9.0"
 # adversarially host-tested in `usbwire/tests/hostile.rs`.
 usbwire = { path = "../usbwire" }
 
-# TUI screen layer (A1 of docs/ai-client.md §4): official no_std —
+# TUI screen layer (A1): official no_std —
 # `default-features = false` drops crossterm/serde/std backends; we
 # supply a custom Backend over the VGA text buffer. PROBE.
 ratatui = { version = "0.30", default-features = false }
@@ -283,9 +286,9 @@ embedded-io = { version = "0.7", default-features = false }
 rand_chacha = { version = "0.9", default-features = false }
 rand_core = { version = "0.9", default-features = false }
 
-# URL parsing/resolution (B1 of docs/browser.md §3): ADOPTED after the
+# URL parsing/resolution (B1): ADOPTED after the
 # build probe (cross-builds clean for x86_64-unknown-none). The config
-# docs/browser.md §3 guessed — `default-features = false, features =
+# first guessed — `default-features = false, features =
 # ["alloc"]` — does not resolve: url 2.5.9 has no `alloc` feature (its
 # own lib.rs still advertises one; stale docs). `alloc` support is
 # unconditional (`#![no_std]` + `extern crate alloc` at the top of
@@ -296,11 +299,11 @@ rand_core = { version = "0.9", default-features = false }
 # RustSec-clean (cargo audit), review in the B1 commit.
 url = { version = "2", default-features = false }
 
-# TCP/IP stack (evaluated in docs/smoltcp-eval.md: ADOPT with
+# TCP/IP stack (evaluated: ADOPT with
 # conditions — 0BSD, zero RustSec advisories, no_std/no-alloc verified
 # for x86_64-unknown-none, and a disassembly sweep of its 147812
 # instructions found 0 AVX/SSE4/SSSE3/popcnt, safe on the Core2).
-# Feature set is the doc's §1.2 minimum: Ethernet+ARP, IPv4, DHCP,
+# Feature set is the minimum: Ethernet+ARP, IPv4, DHCP,
 # DNS, TCP (+ Reno congestion control — cubic is f64-based), ICMP
 # echo. Deliberately off: std/alloc, IPv6, UDP socket (DHCP/DNS emit
 # their own UDP), fragmentation, raw/mdns sockets.

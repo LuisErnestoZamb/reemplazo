@@ -1087,10 +1087,30 @@ mod appletouch_pins {
             "exactly one init call site: the composite claim"
         );
         let bring_up = live_block_after(&usb, "fn bring_up(", "usb.rs");
+        let scan = live_block_after(&usb, "fn scan_ports(", "usb.rs");
         assert!(
-            bring_up.contains("claim_trackpad("),
+            bring_up.contains("scan_ports(") && scan.contains("claim_trackpad("),
             "the claim (and its init) runs inside bring_up"
         );
+        // The definition and that one call.
+        assert_eq!(usb.matches("scan_ports(").count(), 2);
+        assert_eq!(usb.matches("claim_trackpad(").count(), 2);
+        // What runs with the system up never waits for a device.
+        let hotplug = code("kernel/src/usb/hotplug.rs");
+        for waits in [
+            "scan_ports(",
+            "claim_trackpad(",
+            "geyser_init(",
+            "control_write(",
+            "control_in(",
+            "control_out(",
+            "run_specs(",
+            "wait_ticks(",
+            "stop_controller(",
+            "poll_interrupt_sync(",
+        ] {
+            assert!(!hotplug.contains(waits), "{waits} waits for the device");
+        }
         let pump = live_block_after(&usb, "fn pump(", "usb.rs");
         assert!(
             !pump.contains("control_write") && !pump.contains("geyser_init"),

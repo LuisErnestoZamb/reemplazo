@@ -292,8 +292,8 @@ impl Request {
             .ok_or(format!("not the login expected, on {}", self.path))
     }
 
-    /// The devices of a list, sent with `credential` and in the format of
-    /// `docs/driver-protocol.md` to the last byte.
+    /// The devices of a list, sent with `credential` and in the protocol's
+    /// format to the last byte.
     pub(crate) fn is_list(&self, credential: &str) -> Result<Vec<PciId>, String> {
         if self.path != "/drivers" || !self.has(credential) {
             return Err(format!("not a list with the credential, on {}", self.path));

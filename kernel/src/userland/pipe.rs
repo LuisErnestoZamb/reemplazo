@@ -1,5 +1,5 @@
 //! Anonymous pipes (D-15 syscall **60**, `pipe_create`) — the `std::process`
-//! stdio-piping primitive (`docs/std-port-plan.md` §S3).
+//! stdio-piping primitive.
 //!
 //! **Additive by design**, exactly like `fs.rs`: the module owns its own
 //! bounded table and exposes one entry point, [`dispatch_pipe`], chained
@@ -23,10 +23,10 @@
 //!
 //! # Inheritance (S3) — the settled shape, and the flagged choice
 //!
-//! §S3's acceptance is a ring-3 child *whose output is piped*: parent creates
+//! The acceptance here is a ring-3 child *whose output is piped*: parent creates
 //! the pipe, spawns the child, child writes, parent reads. The spawn ABI is
-//! `spawn_path(path, argv)` — **no fd-map argument** — and the plan does not
-//! settle whether fds pass as spawn args or by inheritance. **FLAG: this slice
+//! `spawn_path(path, argv)` — **no fd-map argument** — and nothing
+//! else settles whether fds pass as spawn args or by inheritance. **FLAG: this slice
 //! takes the inheritance-by-ownership shape**, the minimal one that makes the
 //! S3 flow work without touching the spawn ABI:
 //!

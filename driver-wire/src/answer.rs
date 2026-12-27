@@ -1,4 +1,4 @@
-//! What the service says about each device (§ 2). It is a hint: nothing in it
+//! What the service says about each device. It is a hint: nothing in it
 //! is signed, and only [`crate::package`] decides what may be installed.
 
 use alloc::string::String;

@@ -595,7 +595,69 @@ fn inside(x: i32, y: i32, text: &str, ink: u32, ground: u32, size: u8) -> Line<'
     }
 }
 
-/// TESTAPP with this first line of `/NOTES.TXT`, and `status` when it matters.
+/// The buttons of the question about a folder, from left to right.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Button {
+    Once,
+    Always,
+    No,
+}
+
+const BUTTONS: [(Button, &str); 3] = [
+    (Button::Once, "Permitir una vez"),
+    (Button::Always, "Permitir siempre"),
+    (Button::No, "No"),
+];
+
+impl View {
+    /// Where the question about a folder is: 480x140 in the middle of the place
+    /// for a program's window.
+    fn question_at(&self) -> (i32, i32) {
+        let height = self.steps_top() - STEPS_GAP - CHROME_HEIGHT;
+        let x = (self.size().0 - 480) / 2;
+        (x, CHROME_HEIGHT + (height - 140) / 2)
+    }
+
+    /// Left end and top of a button of 138x32.
+    fn button_at(&self, button: Button) -> (i32, i32) {
+        let (x, y) = self.question_at();
+        (x + 20 + button as i32 * (138 + 12), y + 56)
+    }
+
+    /// A point on it.
+    pub(super) fn button(&self, button: Button) -> (i32, i32) {
+        let (x, y) = self.button_at(button);
+        (x + 69, y + 16)
+    }
+}
+
+/// The desktop asks whether TESTAPP may use the documents, and Enter would press
+/// `selected`.
+pub(super) fn question(view: &View, selected: Button) -> Result<(), String> {
+    let (x, y) = view.question_at();
+    let line = |y, text, ink, size| Line {
+        x: x + 20,
+        y,
+        text,
+        ink,
+        ground: MENU_BG,
+        size,
+    };
+    let text = "¿Permitir a Testapp acceder a Documentos?";
+    view.text(line(y + 18, text, INK, TITLE_PX))?;
+    let note = "Permitir siempre: pendiente del registro de configuración";
+    view.text(line(y + 104, note, INK_MUTED, CAPTION_PX))?;
+    for (button, title) in BUTTONS {
+        let (left, top) = view.button_at(button);
+        let lit = view.check(&[(left + 3, top + 3, ACCENT)]).is_ok();
+        if lit != (button == selected) {
+            return Err(format!("{title:?} is marked: {lit}"));
+        }
+    }
+    Ok(())
+}
+
+/// TESTAPP with this first line of its `NOTES.TXT`, and `status` when it matters.
 pub(super) fn testapp(view: &View, notes: &str, status: Option<&str>) -> Result<(), String> {
     let row = |row: i32| widgets::PAD + row * LINE_HEIGHT;
     let line =

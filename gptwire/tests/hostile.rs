@@ -730,7 +730,7 @@ fn guid_debug_is_canonical_text() {
         0x49,
     ]);
     assert_eq!(format!("{guid:?}"), "21686148-6449-6e6f-744e-656564454649");
-    // Which is exactly docs/installer.md §3.2's bios_grub GUID — the
+    // Which is exactly the `bios_grub` GUID of the installer's p1 — the
     // constant's byte order is pinned by this test.
     assert_eq!(TYPE_BIOS_GRUB, guid);
 }

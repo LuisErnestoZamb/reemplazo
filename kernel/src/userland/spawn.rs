@@ -669,7 +669,7 @@ fn with_elf_buf<R>(f: impl FnOnce(&mut [u8; vfs::FILE_CAP]) -> R) -> Option<R> {
 /// only read after the answer; if that fails, the process ends with the errno
 /// ([`launch`]). Each refusal has its own
 /// errno, so that the desktop can say what is wrong; `EPERM` is only for a path
-/// that leaves the volume.
+/// that leaves the volume or a file that the caller may not use.
 fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
     let spawned = spawn_path(path_ptr, path_len, argv_ptr, argv_len);
     spawned.map_or_else(|errno| errno, i64::from)
@@ -712,6 +712,7 @@ fn spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> Res
         return start(raw, argv, slot, parent);
     }
 
+    super::access::check(path)?;
     let file_slot = vfs::lookup(path).map_err(|_| ENOENT)?;
     // The scratch is only busy while another spawn uses it.
     with_elf_buf(|raw| {

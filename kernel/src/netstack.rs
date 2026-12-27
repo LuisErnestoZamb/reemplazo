@@ -1,8 +1,7 @@
 //! smoltcp integration: the NIC behind `phy::Device` ([`Nic`] — the
 //! e1000 in QEMU, the sky2 on the real MacBook), the static storage
 //! the stack lives in, and the `Stack` the boot chain and the shell
-//! drive. The evaluation, verified facts and migration plan live in
-//! `docs/smoltcp-eval.md`.
+//! drive.
 //!
 //! Boot phases mirror the smoke's marker order exactly (all16
 //! markers keep their meaning — only producers moved):
@@ -45,7 +44,7 @@ pub use crate::sky2::LinkState;
 
 /// Deadline for every boot/shell network operation: DHCP10 s, DNS10 s,
 /// TCP10 s (smoltcp retransmits inside the window — spin counts are
-/// gone, see docs/smoltcp-eval.md §6).
+/// gone).
 pub const OP_DEADLINE_MS: u64 = 10_000;
 /// Time between two DHCP attempts after nobody answered one.
 const DHCP_RETRY_MS: u64 = 30_000;
@@ -70,7 +69,7 @@ pub const FRAME: usize = 1514;
 /// `mac()`, transmit, receive and (for `netinfo`) link state, so this
 /// enum is the whole abstraction — each arm owns its driver plus the
 /// ARP-reply sniff state, which is shared behaviour of the RX path
-/// (docs/smoltcp-eval.md §9: the boot chain prints `NET_OK` when the
+/// (the boot chain prints `NET_OK` when the
 /// gateway's ARP reply is seen on the wire, because smoltcp's
 /// neighbor cache is private but the driver sees every frame).
 pub enum Nic {
@@ -727,7 +726,7 @@ pub struct Stack {
 impl Stack {
     /// Wrap the initialized NIC (`Nic::e1000` in QEMU, `Nic::sky2`
     /// on the MacBook). `random_seed` is **mandatory**
-    /// (risk R1 of docs/smoltcp-eval.md): smoltcp draws TCP ISNs,
+    /// (smoltcp has no entropy of its own): it draws TCP ISNs,
     /// source ports and DHCP transaction ids from an sPCG32 seeded
     /// here — default 0 would be a per-boot-constant ISN stream, a
     /// regression against the CSPRNG defense in `entropy.rs`.
@@ -867,7 +866,7 @@ impl Stack {
         ] {
             // With `socket-tcp-reno` enabled Reno is already the
             // default; setting it documents the choice (cubic is f64
-            // and deliberately off — docs/smoltcp-eval.md §1.2).
+            // and deliberately off).
             sockets
                 .get_mut::<tcp::Socket>(handle)
                 .set_congestion_control(tcp::CongestionControl::Reno);
@@ -950,7 +949,7 @@ impl Stack {
     }
 
     /// Run one stack iteration: ingress, egress, timers. Every phase
-    /// loops on this (docs/smoltcp-eval.md §4-M2). The netlog pump
+    /// loops on this. The netlog pump
     /// runs last — one bool test unless `netlog_listen` armed it — and
     /// the screenshot pump right after it, likewise inert until an
     /// authenticated exec armed the one-shot port (packet 46).
@@ -964,8 +963,7 @@ impl Stack {
 
     /// Static addressing for the pre-DHCP phase: the smoke's
     /// NET_OK/PING_OK have always used slirp's guest address, and DHCP
-    /// sources 0.0.0.0 regardless, so the DISCOVER is unaffected
-    /// (docs/smoltcp-eval.md §7).
+    /// sources 0.0.0.0 regardless, so the DISCOVER is unaffected.
     pub fn set_static_ipv4(&mut self) {
         self.set_static_ipv4_at(SLIRP_GUEST_IP, 24, SLIRP_GATEWAY);
     }

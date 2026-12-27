@@ -91,8 +91,8 @@ pub(crate) const DISK_BOOT_MARKERS: [&str; 9] = [
 /// `git-pack`, compared object-for-object against the `.git` on
 /// `disk.img`, and finally handed to real `git index-pack
 /// --strict`/`cat-file`/`ls-tree`. Then [`verify_installed_image`]
-/// re-checks `target.img` **on the host** — docs/installer.md §7.3's
-/// "assert after QEMU exits": GPT parsed independently of the running
+/// re-checks `target.img` **on the host**,
+/// after QEMU exits: GPT parsed independently of the running
 /// kernel, layout checked, and the installed `/KERNEL.ELF` compared
 /// byte-for-byte against the **built kernel binary** (ground truth on
 /// the host — a corrupted download fails here even though the guest
@@ -427,8 +427,8 @@ pub(crate) fn boot_assert_disk(
     drive_vm(root, label, markers, timeout, false, invocation)
 }
 /// `cargo xtask smoke-netinstall-real` — host-side **preflight** for the
-/// real HTTPS payload source used by `install::netprove_https`
-/// (docs/installer.md §8.8). It is deliberately NOT a QEMU smoke: the
+/// real HTTPS payload source used by `install::netprove_https`.
+/// It is deliberately NOT a QEMU smoke: the
 /// kernel entry point is opt-in (the shell/hardware integrator wires
 /// it), so this command only proves the endpoint's *current* shape with
 /// the exact headers the kernel will send — status 200, raw media type,

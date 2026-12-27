@@ -26,7 +26,7 @@
 //!
 //! `disks` lists the detected drives with their wipe-marker state;
 //! `install <device> yes` / `netinstall <device> yes` run the guided
-//! installer (docs/installer.md §7.1) against a **wipe-marked** disk
+//! installer against a **wipe-marked** disk
 //! only — device line first, explicit `yes` second, the marker check
 //! always (see [`guided_cmd`]; `crate::install` holds the flow both
 //! share with the boot proofs).
@@ -492,7 +492,7 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
                 }
             }
         }
-        // Guided installer (docs/installer.md §7.1): a read-only
+        // Guided installer: a read-only
         // inventory, then the two write paths — same flow, same
         // fail-closed rules (see `guided_cmd`).
         "disks" => match rest.strip_prefix("check") {
@@ -530,7 +530,7 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Guided installer builtins (docs/installer.md §7.1): `disks`,
+// Guided installer builtins: `disks`,
 // `install <device> yes`, `netinstall <device> yes`
 // ---------------------------------------------------------------------------
 
@@ -719,7 +719,7 @@ fn print_disk(cmd: &str, id: &str, disk: &ata::Disk, marker: Marker) {
 }
 
 /// Shared front half of `install` / `netinstall`
-/// (docs/installer.md §7.1): parse `<device> [yes]`, resolve the
+/// parse `<device> [yes]`, resolve the
 /// device, show its line, and refuse — **before any write** —
 /// everything that is not a confirmed, wipe-marked target. Only then
 /// does the real install run (`install::guided_install` or

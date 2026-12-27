@@ -337,6 +337,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-load"
+version = "0.1.0"
+
+[[package]]
 name = "driver-wire"
 version = "0.1.0"
 dependencies = [
@@ -842,6 +846,7 @@ dependencies = [
  "aiwire",
  "ath-wire",
  "ctr",
+ "driver-load",
  "driver-wire",
  "ed25519-dalek",
  "editorbuf",
@@ -1683,6 +1688,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "aiwire",
+ "driver-load",
  "driver-wire",
  "ed25519-dalek",
  "fat",

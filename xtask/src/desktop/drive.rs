@@ -1,6 +1,7 @@
 //! A running desktop in the hands of a lane: every action a person can take,
 //! each followed by a look at the panel for exactly what it must cause.
 
+pub(super) use super::screen::Button;
 use super::screen::{self, OpenMenu, Shown, View};
 use super::system::Settings;
 use super::*;
@@ -180,6 +181,47 @@ impl<'a> Desk<'a> {
             shown.check(view)?;
             screen::testapp(view, notes, status)
         })
+    }
+
+    /// Press `key`, and TESTAPP says exactly `line`.
+    pub(super) fn says(&mut self, key: &str, line: &str) -> Result<(), String> {
+        let mark = self.mark();
+        self.key(key)?;
+        let first = line.split_inclusive(' ').take(2).collect::<String>();
+        match self.line(mark, &first)? {
+            said if said.trim_end() == line => Ok(()),
+            said => Err(format!("{key}: {said:?}, not {line:?}")),
+        }
+    }
+
+    /// The question about the documents is on the screen, and nothing of TESTAPP.
+    pub(super) fn question(&mut self, step: &str, selected: Button) -> Result<(), String> {
+        let shown = self.shown.clone();
+        self.wait(step, |view| {
+            shown.check(view)?;
+            screen::question(view, selected)
+        })
+    }
+
+    pub(super) fn press_button(&mut self, button: Button) -> Result<(), String> {
+        let at = self.view()?.button(button);
+        self.click_at(at)
+    }
+
+    /// TESTAPP, in the active tab, asks for the documents.
+    pub(super) fn ask_for_documents(&mut self, step: &str) -> Result<(), String> {
+        let mark = self.mark();
+        self.key("shift-8")?;
+        self.line(mark, "desktop: TESTAPP asks for Documentos")?;
+        self.question(step, Button::No)
+    }
+
+    /// And the person says yes, with the keys.
+    pub(super) fn allow_documents(&mut self) -> Result<(), String> {
+        self.ask_for_documents("asks-for-documents")?;
+        self.key("left")?;
+        self.question("yes-is-marked", Button::Once)?;
+        self.says("ret", "testapp: folder /DOC errno=0")
     }
 
     /// DRIVERS is in the active tab and says `state` about the device at `location`

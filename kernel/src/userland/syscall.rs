@@ -25,6 +25,7 @@ use crate::idt::Frame;
 
 use mmpolicy::priority::Wake;
 
+use super::access::{NR_FS_GRANT, NR_FS_REVOKE};
 use super::userptr;
 
 // Keep ALLOC_P0 inside the assigned dispatch surface; mod.rs remains owned by
@@ -350,10 +351,13 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
     (ret, next)
 }
 
-/// Dispatch 86 to 88, which are the desktop's alone. `None` means "not mine".
+/// Dispatch 86 to 90, which are the desktop's alone. `None` means "not mine".
 #[inline(never)] // a row of the stack budget gate
 fn dispatch_machine(nr: u64, args: [u64; 3]) -> Option<i64> {
-    if !matches!(nr, NR_POWER_OFF | NR_SSHD_STATE | NR_KERNEL_LOG_READ) {
+    if !matches!(
+        nr,
+        NR_POWER_OFF | NR_SSHD_STATE | NR_KERNEL_LOG_READ | NR_FS_GRANT | NR_FS_REVOKE
+    ) {
         return None;
     }
     if !super::driver_work::is_desktop(super::sched::current_pid()) {
@@ -362,7 +366,8 @@ fn dispatch_machine(nr: u64, args: [u64; 3]) -> Option<i64> {
     Some(match nr {
         NR_POWER_OFF => sys_power_off(),
         NR_SSHD_STATE => crate::sshd::sys_sshd_state(args[0], args[1]),
-        _ => crate::klog::sys_kernel_log_read(args[0], args[1], args[2]),
+        NR_KERNEL_LOG_READ => crate::klog::sys_kernel_log_read(args[0], args[1], args[2]),
+        _ => super::access::sys_change(nr, args[0], args[1], args[2]),
     })
 }
 
@@ -370,7 +375,10 @@ fn dispatch_machine(nr: u64, args: [u64; 3]) -> Option<i64> {
 /// returns only if the machine is still on.
 fn sys_power_off() -> i64 {
     super::storage::settle();
-    super::turn::alone(crate::power::power_off);
+    super::turn::alone(|| {
+        super::driver_work::trial::clean_end();
+        crate::power::power_off();
+    });
     EIO
 }
 

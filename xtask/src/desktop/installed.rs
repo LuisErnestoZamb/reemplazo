@@ -55,7 +55,8 @@ struct Case {
     files: &'static str,
     /// Then a key for TESTAPP, and what it says it did.
     command: Option<(&'static str, &'static str)>,
-    /// The files left on the disk, besides TESTAPP's: paths and contents.
+    /// What is left on the disk, besides the seeds and TESTAPP's own files:
+    /// paths and contents.
     left: &'static [(&'static str, &'static str)],
 }
 
@@ -70,11 +71,8 @@ const CASES: [Case; 3] = [
         stalls: Some(stalls::TYPED),
         files: "files: 0 loaded from ide0, 0 damaged copies",
         // One file takes the name of another.
-        command: Some(("up", "testapp: renamed /HELLO.TXT to /DOC/README.TXT")),
-        left: &[
-            ("/DOC", ""),
-            ("/DOC/README.TXT", "hello from the userland volume\n"),
-        ],
+        command: Some(("up", RENAMED)),
+        left: &[("/DOC", ""), ("/DOC/README.TXT", HELLO_LINE)],
     },
     Case {
         label: "installed-no-cable",
@@ -84,7 +82,7 @@ const CASES: [Case; 3] = [
         dhcp: Some("dhcp: no answer"),
         types: "two-",
         stalls: None,
-        files: "files: 3 loaded from ide0, 0 damaged copies",
+        files: "files: 7 loaded from ide0, 0 damaged copies",
         command: Some(("down", "testapp: deleted /DOC/README.TXT")),
         left: &[("/DOC", "")],
     },
@@ -96,12 +94,18 @@ const CASES: [Case; 3] = [
         dhcp: None,
         types: "three-",
         stalls: None,
-        files: "files: 2 loaded from ide0, 1 damaged copies",
+        files: "files: 6 loaded from ide0, 1 damaged copies",
         command: None,
         left: &[("/DOC", "")],
     },
 ];
-const NOTES: &str = "/NOTES.TXT";
+const NOTES: &str = "/APP/TESTAPP/NOTES.TXT";
+/// What the kernel puts on a new volume. No program may use them.
+const SEEDS: [(&str, &str); 2] = [
+    ("/HELLO.TXT", HELLO_LINE),
+    ("/NOTES.TXT", "reemplazo user editor\n"),
+];
+const HELLO_LINE: &str = "hello from the userland volume\n";
 
 pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
     count_instructions();
@@ -157,6 +161,8 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
             let mut want: std::collections::BTreeMap<_, _> = case
                 .left
                 .iter()
+                .chain(&SEEDS)
+                .chain(&[("/APP", ""), ("/APP/TESTAPP", "")])
                 .map(|(path, data)| (path.to_string(), data.as_bytes().to_vec()))
                 .collect();
             want.insert(NOTES.into(), notes.clone().into_bytes());
@@ -687,6 +693,7 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
             return Err("TESTAPP calls a file on the disk temporary".into());
         }
         if let Some((key, done)) = case.command {
+            desk.allow_documents()?;
             let mark = desk.mark();
             desk.key(key)?;
             let said = desk.line(mark, done)?;

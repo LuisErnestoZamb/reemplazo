@@ -1,11 +1,12 @@
 //! 8259A dual PIC: remap IRQs off the CPU exception vectors and mask
-//! everything except IRQ0 (the PIT timer).
+//! everything except IRQ0 (the PIT timer), and later the lines of the devices
+//! that a loaded driver takes interrupts from (`driver_host`).
 //!
 //! GRUB leaves the PIC at its power-on offsets (IRQ0 → vector 8), which
 //! collides with #DF. Remap to 32..=47 per the standard sequence
 //! (OSDev / Intel 8259A datasheet).
 
-use crate::port::outb;
+use crate::port::{inb, outb};
 
 const PIC_MASTER_CMD: u16 = 0x20;
 const PIC_MASTER_DATA: u16 = 0x21;
@@ -46,5 +47,26 @@ pub fn eoi(irq: u8) {
             outb(PIC_SLAVE_CMD, 0x20);
         }
         outb(PIC_MASTER_CMD, 0x20);
+    }
+}
+
+/// Let hardware IRQ `irq` (0..=15) through, or keep it out. Those of the slave
+/// also need the cascade, which then stays open: it brings nothing by itself.
+/// With interrupts off, because it reads the mask and writes it back.
+pub fn set_masked(irq: u8, masked: bool) {
+    const CASCADE: u8 = 1 << 2;
+    let (port, bit) = match irq {
+        0..8 => (PIC_MASTER_DATA, 1 << irq),
+        _ => (PIC_SLAVE_DATA, 1 << (irq & 7)),
+    };
+    // SAFETY: outside an initialization the data ports are the masks, which
+    // read back as written. Whoever opens a line has a handler for it in
+    // `idt.rs`, and all the vectors have a stub.
+    unsafe {
+        let mask = inb(port);
+        outb(port, if masked { mask | bit } else { mask & !bit });
+        if irq >= 8 && !masked {
+            outb(PIC_MASTER_DATA, inb(PIC_MASTER_DATA) & !CASCADE);
+        }
     }
 }

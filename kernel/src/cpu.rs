@@ -39,7 +39,7 @@ pub fn virtual_machine() -> bool {
 /// `cpuid` always exists in 64-bit mode and is unprivileged. EBX is
 /// reserved by LLVM, so it is saved on the stack around the instruction
 /// and the SMC-free value moved into a compiler-chosen output register.
-fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
     // SAFETY: `cpuid` is unprivileged on x86-64 and touches no memory;
     // the push/pop of RBX is balanced (no `nostack` option is claimed).

@@ -35,9 +35,8 @@
 //! another non-read `State::Exited` mention could still evade the scan. The
 //! durable fix is to move `Process`/`State` into `sched.rs`, or to make
 //! `Process::state` private to `process.rs` with its write path in
-//! `sched.rs`, so the compiler enforces the ownership boundary. That
-//! follow-up is recorded in
-//! `docs/agent-briefs/10-ual4b-f3-remediation.md` §9.4.
+//! `sched.rs`, so the compiler enforces the ownership boundary. That is
+//! a possible follow-up.
 
 #[cfg(test)]
 mod tests {

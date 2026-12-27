@@ -36,7 +36,7 @@ pub const MAX_PATH: usize = 4095;
 /// One file-like entry of the checked-out tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathEntry<'a> {
-    /// Slash-separated relative path (`docs/hardware.md`).
+    /// Slash-separated relative path (for example `kernel/src/main.rs`).
     pub path: &'a [u8],
     /// The entry's mode (blob, executable, symlink or gitlink; never a
     /// subtree).
