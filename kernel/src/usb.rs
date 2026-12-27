@@ -2577,12 +2577,12 @@ pub fn is_dead() -> bool {
 /// something to be reading the keyboard, which is what polls the device.
 ///
 /// Volume and mute are recognised but do nothing: there is no audio driver
-/// yet (issue #33, phase E).
+/// yet (issue #33, phase E). Eject waits for the ATAPI command (phase C).
 fn media_key(key: MediaKey) {
     match key {
         MediaKey::BrightnessDown => crate::display::change_brightness(false),
         MediaKey::BrightnessUp => crate::display::change_brightness(true),
-        MediaKey::Mute | MediaKey::VolumeDown | MediaKey::VolumeUp => {}
+        MediaKey::Eject | MediaKey::Mute | MediaKey::VolumeDown | MediaKey::VolumeUp => {}
     }
 }
 
