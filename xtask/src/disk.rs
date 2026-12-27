@@ -409,8 +409,65 @@ impl gptwire::Device for MemImage {
         buf.copy_from_slice(&data[offset as usize..offset as usize + buf.len()]);
         Ok(())
     }
-    // `write_at` keeps the trait's default ReadOnly refusal: the host
-    // verifier only ever reads `target.img`.
+
+    /// Only for the image: the verifiers have a copy of what is on the disk.
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<(), gptwire::Error> {
+        sector_range_ok(offset, buf.len(), self.len()).map_err(|_| gptwire::Error::OutOfRange)?;
+        let at = offset as usize;
+        self.0.borrow_mut()[at..at + buf.len()].copy_from_slice(buf);
+        Ok(())
+    }
+}
+
+/// A disk with a Debian, small, but with the partitions and the hybrid boot
+/// sector of the MacBook2,1's, after `tools/files-partition.sh`: the end of the
+/// swap is the files' partition, still full of what was swapped out. Returns
+/// the image and that partition's bytes.
+pub(crate) fn debian_image() -> Result<(Vec<u8>, std::ops::Range<usize>), gptwire::Error> {
+    const SWAP: u64 = 100_352;
+    let end = DISK_IMAGE_BYTES / 512 - 2048;
+    let files = end - u64::from(filestore::PARTITION_SECTORS);
+    let linux = |first: u8| {
+        gptwire::Guid::from_bytes([
+            first, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47,
+            0x7D, 0xE4,
+        ])
+    };
+    let part =
+        |number: u8, kind, first, last| gptwire::Partition::new(kind, linux(number), first, last);
+    let swap_type = gptwire::Guid::from_bytes([
+        0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F,
+        0x4F,
+    ]);
+    let image = MemImage::from_vec(
+        (0..DISK_IMAGE_BYTES as usize)
+            .map(|at| (at % 251) as u8 + 1)
+            .collect(),
+    );
+    let parts = [
+        part(1, gptwire::TYPE_BIOS_GRUB, 2048, 4095),
+        part(2, linux(0xAF), 4096, SWAP - 1),
+        part(3, swap_type, SWAP, files - 1),
+        part(4, filestore::PARTITION_TYPE, files, end - 1),
+    ];
+    gptwire::write(&image, linux(0), &parts)?;
+    let mut bytes = image.0.into_inner();
+    // The boot sector's own table still has the swap as it was.
+    for (at, (active, kind, first, count)) in [
+        (0, 0xEE, 1, 4095),
+        (0x80, 0x83, 4096, SWAP - 4096),
+        (0, 0x82, SWAP, end - SWAP),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = &mut bytes[446 + 16 * at..][..16];
+        entry[0] = active;
+        entry[4] = kind;
+        entry[8..12].copy_from_slice(&(first as u32).to_le_bytes());
+        entry[12..].copy_from_slice(&(count as u32).to_le_bytes());
+    }
+    Ok((bytes, files as usize * 512..end as usize * 512))
 }
 
 /// One partition (a byte window) of a [`MemImage`], as a read-only

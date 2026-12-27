@@ -56,7 +56,7 @@ pub enum State {
     Stored = 1,
     /// The one used before it, in case the new one does not work (§ 4, Trial).
     Previous = 2,
-    /// Checked, and nobody approved it yet.
+    /// Checked, and not stored yet.
     Waiting = 3,
     /// The person said no. There is no file.
     Declined = 4,
@@ -222,8 +222,8 @@ impl Table {
         Next::Download
     }
 
-    /// A newer build waits for the person, who may still say yes to it. A
-    /// damaged one cannot be answered, so it holds nothing back.
+    /// A newer build waits to be stored. A damaged one never will be, so it
+    /// holds nothing back.
     fn newer_waits(&self, name: &str, build: u64) -> bool {
         self.entries.iter().any(|entry| {
             entry.state == State::Waiting && !entry.bad && entry.name == name && entry.build > build
@@ -263,8 +263,8 @@ impl Table {
         self.gap(len).ok_or(Reason::NoRoom)
     }
 
-    /// A checked package, whose file is already safe on the disk, waits for the
-    /// person. It replaces an older one of the same name that waited, or that
+    /// A checked package, whose file is already safe on the disk, waits for
+    /// [`Table::store_checked`]. It replaces an older one of the same name that waited, or that
     /// was declined, and never a newer one that waits.
     pub fn add(
         &mut self,
@@ -296,8 +296,23 @@ impl Table {
         })
     }
 
-    /// The person said yes: this write makes it the stored one. Only the very
-    /// package they were shown, and only while it waits for that.
+    /// Store every package that waits and passed the checks of this boot. No
+    /// one is asked. What was declined or is damaged stays as it is, and one
+    /// that the disk does not take goes on waiting.
+    pub fn store_checked(&mut self, disk: &impl Disk) -> Result<(), Reason> {
+        let good = |entry: &Entry| {
+            let package = entry.package.filter(|_| !entry.bad)?;
+            (entry.state == State::Waiting).then(|| (entry.name.clone(), entry.build, package))
+        };
+        let waiting: Vec<_> = self.entries.iter().filter_map(good).collect();
+        for (name, build, package) in waiting {
+            self.approve(disk, &name, build, &package)?;
+        }
+        Ok(())
+    }
+
+    /// This write makes it the stored one. Only the very package that was
+    /// checked, or shown to the person, and only while it waits for that.
     pub fn approve(
         &mut self,
         disk: &impl Disk,
@@ -811,7 +826,70 @@ pub(crate) mod tests {
         }
     }
 
-    /// Build 9 waits, and the service offers 8: the person still gets 9.
+    #[test]
+    fn a_checked_package_is_stored_without_a_question() {
+        let disk = Ram::new(SECTORS);
+        let mut table = Table::mount(&disk, SECTORS).unwrap();
+        table.add(&disk, &of("hda", 7), AUDIO, file(FIRST)).unwrap();
+        table.store_checked(&disk).unwrap();
+        table
+            .add(&disk, &of("hda", 8), AUDIO, file(FIRST + 2))
+            .unwrap();
+        table
+            .add(&disk, &of("nic", 1), AUDIO, file(FIRST + 4))
+            .unwrap();
+        table.store_checked(&disk).unwrap();
+        let after = [
+            ("hda", 7, State::Previous),
+            ("hda", 8, State::Stored),
+            ("nic", 1, State::Stored),
+        ];
+        assert_eq!(states(&table), after);
+        assert_eq!(states(&Table::mount(&disk, SECTORS).unwrap()), after);
+        // With nothing that waits, it does not write.
+        disk.left.set(0);
+        assert_eq!(table.store_checked(&disk), Ok(()));
+    }
+
+    #[test]
+    fn only_what_passed_the_checks_of_this_boot_is_stored() {
+        let disk = Ram::new(SECTORS);
+        let mut table = Table::mount(&disk, SECTORS).unwrap();
+        table.add(&disk, &of("hda", 7), AUDIO, file(FIRST)).unwrap();
+        let waits = [("hda", 7, State::Waiting)];
+        // Not checked since the disk was mounted, and then refused.
+        let mut table = Table::mount(&disk, SECTORS).unwrap();
+        table.store_checked(&disk).unwrap();
+        assert_eq!(states(&table), waits);
+        table.mark(0, None);
+        table.store_checked(&disk).unwrap();
+        assert_eq!(states(&table), waits);
+        assert!(table.installed().is_empty());
+        // The disk fails: it waits, and the next try stores it.
+        table.mark(0, Some(&of("hda", 7)));
+        disk.left.set(0);
+        assert_eq!(table.store_checked(&disk), Err(Reason::Disk));
+        assert_eq!(states(&table), waits);
+        disk.left.set(usize::MAX);
+        table.store_checked(&disk).unwrap();
+        assert_eq!(states(&table), [("hda", 7, State::Stored)]);
+    }
+
+    #[test]
+    fn a_declined_build_is_not_stored_until_the_person_takes_it_back() {
+        let disk = Ram::new(SECTORS);
+        let mut table = Table::mount(&disk, SECTORS).unwrap();
+        table.add(&disk, &of("hda", 7), AUDIO, file(FIRST)).unwrap();
+        table.decline(&disk, "hda", 7).unwrap();
+        table.store_checked(&disk).unwrap();
+        assert_eq!(states(&table), [("hda", 7, State::Declined)]);
+        table.reconsider(&disk, "hda", 7).unwrap();
+        table.add(&disk, &of("hda", 7), AUDIO, file(FIRST)).unwrap();
+        table.store_checked(&disk).unwrap();
+        assert_eq!(states(&table), [("hda", 7, State::Stored)]);
+    }
+
+    /// Build 9 waits, and the service offers 8: 9 stays.
     #[test]
     fn an_older_build_does_not_replace_one_that_waits() {
         let disk = Ram::new(SECTORS);

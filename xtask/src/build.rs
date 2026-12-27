@@ -75,6 +75,10 @@ fn userland_src(root: &Path) -> Option<PathBuf> {
 /// `user/hello` belongs to the root workspace while every standalone crate
 /// must use its own crate-local target directory.
 fn run_ring3_build(root: &Path, crate_dir: &str, target_dir: &Path) -> bool {
+    run_ring3_build_with(root, crate_dir, target_dir, &[])
+}
+
+fn run_ring3_build_with(root: &Path, crate_dir: &str, target_dir: &Path, more: &[&str]) -> bool {
     // Prefer the resolved userland root (vendor copy / sibling repo, D-56).
     // Fall back to the in-tree layout for scratch/temp roots used by tests.
     let manifest = if let Some(uroot) = userland_src(root) {
@@ -98,6 +102,7 @@ fn run_ring3_build(root: &Path, crate_dir: &str, target_dir: &Path) -> bool {
         .args(["build", "--manifest-path"])
         .arg(&manifest)
         .args(["--release", "--target", "x86_64-unknown-none"])
+        .args(more)
         .env("RUSTFLAGS", RING3_RUSTFLAGS)
         .env("CARGO_TARGET_DIR", target_dir)
         .current_dir(root)
@@ -419,6 +424,8 @@ pub(crate) fn check(root: &Path) -> bool {
                 "-p",
                 "filestore",
                 "-p",
+                "ide-wire",
+                "-p",
                 "git-store",
                 "--all-targets",
                 "--",
@@ -507,6 +514,8 @@ pub(crate) fn check(root: &Path) -> bool {
                 "gptwire",
                 "-p",
                 "filestore",
+                "-p",
+                "ide-wire",
                 "-p",
                 "git-store",
             ],
@@ -892,8 +901,13 @@ type ImageProgram = (&'static str, &'static str, &'static str);
 const USER_PROGRAMS: &[ImageProgram] = &[("DRIVERS", "drivers", "user-drivers")];
 const LANE_PROGRAMS: &[ImageProgram] = &[
     ("DRIVERS", "drivers", "user-drivers"),
+    // The same one, under a name that the desktop's menu does not leave out.
+    ("DEVICES", "drivers", "user-drivers"),
     ("TESTAPP", "testapp", "user-testapp"),
 ];
+const TESTAPP: usize = 2;
+/// What a desktop with the feature `lane-drivers` says when it starts.
+const LISTS_DRIVERS: &str = "lane: the menu lists DRIVERS";
 
 fn iso_desktop_with(root: &Path, programs: &[ImageProgram]) -> bool {
     iso_inner_ex(
@@ -908,6 +922,31 @@ fn iso_desktop_with(root: &Path, programs: &[ImageProgram]) -> bool {
         false,
         false,
     )
+}
+
+/// The lanes' desktop ISO with more programs: for each of the menu's `titles`
+/// that it has not, a copy of TESTAPP.
+pub(crate) fn iso_desktop_with_copies(root: &Path, titles: &[&str]) -> bool {
+    let Some(uroot) = userland_src(root) else {
+        return false;
+    };
+    let mut elves = Vec::new();
+    for (_, dir, binary) in LANE_PROGRAMS {
+        let target = uroot.join("user").join(dir).join("target");
+        let Some(elf) = build_ring3(root, dir, binary, &target) else {
+            return false;
+        };
+        elves.push(elf);
+    }
+    let names: Vec<_> = titles.iter().map(|title| title.to_uppercase()).collect();
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let own = LANE_PROGRAMS.iter().position(|(own, ..)| own == name);
+            (name.as_str(), elves[own.unwrap_or(TESTAPP)].as_path())
+        })
+        .collect();
+    super::apps::stage(root, &files) && repack_iso(root)
 }
 
 /// Build `programs` and put them into the ISO's tree, before it is packed.
@@ -953,7 +992,36 @@ pub(crate) fn iso_user_with_lane_programs(root: &Path) -> bool {
     stage_programs(root, LANE_PROGRAMS) && repack_iso(root)
 }
 
-/// The image for people has its programs, and nothing of the lanes' one.
+/// The same for `smoke-drivers`: with a desktop that lists DRIVERS, and without
+/// DEVICES. It is built apart, so the desktop for people stays as it is.
+pub(crate) fn iso_user_with_drivers_tab(root: &Path) -> bool {
+    let target = root.join("target/lane-drivers");
+    if !run_ring3_build_with(root, "desktop", &target, &["--features", "lane-drivers"]) {
+        return false;
+    }
+    let elf = ring3_elf_path(&target, "user-desktop");
+    if verify_ring3_elf("desktop", &elf).is_none() {
+        return false;
+    }
+    let staged = std::fs::read(&elf).and_then(|bytes| {
+        let has = bytes
+            .windows(LISTS_DRIVERS.len())
+            .any(|w| w == LISTS_DRIVERS.as_bytes());
+        if !has {
+            return Err(std::io::Error::other(
+                "cargo left the desktop for people there",
+            ));
+        }
+        std::fs::write(root.join("target/iso-root/boot/desktop.elf"), bytes)
+    });
+    if let Err(e) = staged {
+        eprintln!("xtask: the desktop that lists DRIVERS: {e}");
+        return false;
+    }
+    stage_programs(root, &[LANE_PROGRAMS[0], LANE_PROGRAMS[TESTAPP]]) && repack_iso(root)
+}
+
+/// The image for people has its programs, and nothing of the lanes' ones.
 fn only_user_programs(iso: &[u8]) -> Result<(), String> {
     let has = |text: &str| iso.windows(text.len()).any(|w| w == text.as_bytes());
     for &(name, ..) in USER_PROGRAMS {
@@ -961,9 +1029,11 @@ fn only_user_programs(iso: &[u8]) -> Result<(), String> {
             return Err(format!("{name}.ELF is not in the user ISO"));
         }
     }
-    for test in ["TESTAPP.ELF", "testapp: "] {
+    for test in ["TESTAPP.ELF", "testapp: ", "DEVICES.ELF", LISTS_DRIVERS] {
         if has(test) {
-            return Err(format!("the user ISO has the lanes' program ({test:?})"));
+            return Err(format!(
+                "the user ISO has something of the lanes' ({test:?})"
+            ));
         }
     }
     Ok(())
@@ -1680,6 +1750,9 @@ mod tests {
         assert!(only_user_programs(b"....").is_err());
         assert!(only_user_programs(b"DRIVERS.ELF TESTAPP.ELF").is_err());
         assert!(only_user_programs(b"DRIVERS.ELF testapp: saved").is_err());
+        assert!(only_user_programs(b"DRIVERS.ELF DEVICES.ELF").is_err());
+        assert!(only_user_programs(format!("DRIVERS.ELF {LISTS_DRIVERS}").as_bytes()).is_err());
+        assert_eq!(LANE_PROGRAMS[TESTAPP].0, "TESTAPP");
         // The words the check looks for are the ones the program has.
         let source = std::fs::read_to_string(
             userland_src(crate::repo_root().as_path())
@@ -1687,6 +1760,12 @@ mod tests {
                 .join("user/testapp/src/main.rs"),
         );
         assert!(source.expect("testapp").contains("\"testapp: "));
+        let desktop = std::fs::read_to_string(
+            userland_src(crate::repo_root().as_path())
+                .expect("the userland tree")
+                .join("user/desktop/src/main.rs"),
+        );
+        assert!(desktop.expect("desktop").contains(LISTS_DRIVERS));
         let body = include_str!("build.rs");
         let body = &body[body.find("pub(crate) fn iso_user(").expect("iso_user")..];
         let at = |text: &str| body.find(text).expect(text);

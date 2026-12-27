@@ -143,7 +143,7 @@ fn a_full_catalog_fits_the_promised_buffer() {
     for n in 0..MAX_APPS {
         catalog.insert(name(&format!("PROGRA{n:02}")), n).unwrap();
     }
-    assert_eq!(catalog.list(&mut [0; LIST_CAP]), Some(144));
+    assert_eq!(catalog.list(&mut [0; LIST_CAP]), Some(MAX_APPS * 9));
     assert_eq!(
         catalog.insert(name("PROGRA00"), 0),
         Err(CatalogError::Duplicate)
@@ -238,5 +238,5 @@ fn the_directory_counts_its_own_two_entries() {
     // A sector holds 16 entries.
     assert_eq!(clusters(14), Some(1));
     assert_eq!(clusters(15), Some(2));
-    assert_eq!(clusters(MAX_APPS), Some(2));
+    assert_eq!(clusters(MAX_APPS), Some(5));
 }

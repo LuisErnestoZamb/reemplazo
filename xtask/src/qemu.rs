@@ -2,6 +2,7 @@ use super::mocks::{
     mock_loop, spawn_chat_mock, write_chat_mock, write_payload_mock, write_push_mock,
 };
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Standard QEMU arguments for booting `iso` headless with the serial
 /// destination `serial` and an optional `hostfwd` rule.
@@ -84,11 +85,40 @@ fn qemu_device_args(serial: &str, monitor: &str, hostfwd: Option<(&str, u16, u16
     qemu_device_args_fw(serial, monitor, &rules)
 }
 
+static COUNT_INSTRUCTIONS: AtomicBool = AtomicBool::new(false);
+/// From now on the machine's clocks count its instructions, 4 ns each: a lane
+/// that measures latency would otherwise measure when this computer stops the
+/// emulator, up to 44 ms on an idle one. At 250 million instructions a second it
+/// is slower than any computer this system is for, and slower than QEMU's own
+/// speed here. What a device takes inside one instruction is not counted.
+pub(crate) fn count_instructions() {
+    COUNT_INSTRUCTIONS.store(true, Relaxed);
+}
+
+/// `f` with the machine's usual clocks, for a boot that waits for GRUB's menu to
+/// go on alone: GRUB's countdown takes minutes when instructions are the clock.
+/// Nothing that measures latency may be inside.
+pub(crate) fn with_usual_clocks<R>(f: impl FnOnce() -> R) -> R {
+    let counted = COUNT_INSTRUCTIONS.swap(false, Relaxed);
+    let result = f();
+    COUNT_INSTRUCTIONS.store(counted, Relaxed);
+    result
+}
+
+/// QEMU's arguments for [`count_instructions`].
+pub(crate) fn instruction_clock() -> Vec<String> {
+    if !COUNT_INSTRUCTIONS.load(Relaxed) {
+        return Vec::new();
+    }
+    vec!["-icount".into(), "shift=2,sleep=on,align=off".into()]
+}
+
 /// [`qemu_device_args`] with **any number of** `hostfwd` rules, all
 /// on the same slirp netdev — QEMU takes them comma-separated
 /// (`user,id=net0,hostfwd=…,hostfwd=…`). Empty slice = no forwards.
 fn qemu_device_args_fw(serial: &str, monitor: &str, hostfwds: &[(&str, u16, u16)]) -> Vec<String> {
-    let args = vec![
+    let mut args = instruction_clock();
+    args.extend(vec![
         "-serial".into(),
         serial.into(),
         "-monitor".into(),
@@ -125,7 +155,7 @@ fn qemu_device_args_fw(serial: &str, monitor: &str, hostfwds: &[(&str, u16, u16)
         "-usb".into(),
         "-device".into(),
         "usb-kbd".into(),
-    ];
+    ]);
     args
 }
 

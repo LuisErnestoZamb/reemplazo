@@ -1217,8 +1217,8 @@ mod tests {
     /// match the live inbox owner / live PID.
     #[test]
     fn userlib_ipc_handle_encodes_slot_and_generation() {
-        // Kernel `src/userland/process.rs`: MAX_PROCS = 8, PID_SLOT_BITS = 8.
-        const MAX_PROCS: u64 = 8;
+        // Kernel `src/userland/process.rs`: MAX_PROCS = 64, PID_SLOT_BITS = 8.
+        const MAX_PROCS: u64 = 64;
         const SLOT_BITS: u32 = 8;
         assert_eq!(userlib::PID_SLOT_BITS, SLOT_BITS);
         for generation in 0..8u32 {

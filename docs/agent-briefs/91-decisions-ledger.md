@@ -670,6 +670,10 @@ x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
 - **Amended again 2026-12-25 (operator):** a licence needs two values, its email
   and its code. The form asks for both, and the service has to refuse a code sent
   with the email of another licence.
+- **Amended 2026-12-26 (operator):** the list of devices without a driver is now
+  sent automatically after the sign-in, with no yes/no question; this replaces
+  the "only after a yes" above. The screen still shows what is sent, and a list
+  that does not arrive still does not close the way to the tabs.
 
 ## D-64 — few tokens: a model review only where a mistake is costly (operator, 2026-12-24)
 

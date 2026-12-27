@@ -74,6 +74,11 @@ const FAT_READ_BYTES: &str = "fat::read_bytes::<kernel::install::disk::Part>";
 const DISK_READ: &str = "<kernel::ata::Disk>::read_sectors";
 /// The MacBook's disk.
 const PCI_IDE_READ: &str = "<kernel::ata_pci::PciIde>::read_sectors";
+const PCI_IDE_WRITE: &str = "<kernel::ata_pci::PciIde>::write_sectors";
+const IDE_TRANSFER: &str = "<ide_wire::Disk<kernel::ata_pci::Ports>>::transfer";
+const IDE_DMA: &str = "<ide_wire::Disk<kernel::ata_pci::Ports>>::dma";
+const IDE_PORT: &str = "<ide_wire::Disk<kernel::ata_pci::Ports>>::port";
+const IDE_RECOVER: &str = "<ide_wire::Disk<kernel::ata_pci::Ports>>::recover";
 const AHCI_COMMAND: &str = "<kernel::ahci::AhciDisk>::one_command";
 const AHCI_PROGRAM: &str = "<kernel::ahci::AhciDisk>::program";
 const TERMINATE: &str = "kernel::userland::spawn::terminate";
@@ -112,6 +117,7 @@ const AHCI_WRITE: &str = "<kernel::ahci::AhciDisk>::write_sectors";
 /// kernel again on the same stack, and the rest is on the timer's. A tick let
 /// in by `power::window` goes the same way.
 const PAUSE_FOR_OTHERS: &str = "kernel::userland::turn::pause_for_others";
+const REST: &str = "kernel::userland::turn::rest";
 const PAUSE: &str = "kernel::userland::turn::pause";
 const SETTLE: &str = "kernel::userland::storage::settle";
 const SEND_THE_REST: &str = "kernel::userland::net::send_the_rest";
@@ -132,17 +138,14 @@ const DRIVER_LOOP: &str = "<kernel::userland::driver_work::Work>::go_on";
 const DRIVER_DEEP: &str = "<kernel::userland::driver_work::Work>::deep";
 const TLS_OPEN: &str = "kernel::tls::tls_open_soft";
 const TLS_WORKER: &str = "kernel::userland::net::tls_worker";
+/// It gives back the memory and the threads of a process that ends.
+const PUBLISH_EXITED: &str = "kernel::userland::sched::publish_exited";
 const THREAD_DISPATCH: &str = "kernel::userland::thread::dispatch_thread";
 const THREAD_CREATE: &str = "kernel::userland::sched::with_current_process::<i64, kernel::userland::thread::sys_create::{closure#0}>";
-const THREAD_JOIN: &str = "kernel::userland::sched::with_current_process::<(i64, *mut kernel::idt::Frame), kernel::userland::thread::sys_join::{closure#0}>";
-const THREAD_WAIT: &str = "kernel::userland::sched::with_current_process::<kernel::userland::thread::WaitStep, kernel::userland::thread::sys_futex_wait::{closure#0}>";
-const THREAD_EXIT: &str = "kernel::userland::sched::with_current_process::<kernel::userland::thread::ExitOutcome, kernel::userland::thread::exit_current::{closure#0}>";
-const THREAD_TLS: &str = "kernel::userland::sched::with_current_process::<i64, kernel::userland::thread::sys_tls_set::{closure#0}>";
-const THREAD_SWITCH: &str = "kernel::userland::thread::switch_to_ready";
-const THREAD_ENSURE: &str = "kernel::userland::thread::ensure_main";
-const THREAD_FREE: &str = "kernel::userland::thread::free_index";
-const THREAD_RELEASE: &str = "kernel::userland::thread::release_pid";
-const THREAD_RETIRE: &str = "kernel::userland::thread::retire_stack";
+const THREAD_NEW_STACK: &str = "kernel::userland::thread::new_stack";
+const THREAD_JOIN: &str = "kernel::userland::thread::sys_join";
+const THREAD_WAIT: &str = "kernel::userland::thread::futex_sleep";
+const THREAD_END: &str = "<kernel::userland::thread::Thread>::end";
 const PROCESS_EXIT: &str = "kernel::userland::process_exit";
 /// The kernel's `#[global_allocator]` entry (`__rust_alloc`, defined in this
 /// crate). The release inliner has folded this shim into its callers twice:
@@ -264,7 +267,9 @@ const CHAINS: &[ChainSpec] = &[
             FAT_READ_BYTES,
             DISK_READ,
             PCI_IDE_READ,
-            SHARE,
+            IDE_TRANSFER,
+            IDE_RECOVER,
+            PAUSE_FOR_OTHERS,
             INTERRUPT_DISPATCH,
             TICK_STACK,
         ],
@@ -300,7 +305,7 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "app-fail",
         entry: Entry::Loader,
-        tail: &[TERMINATE, SCHED_EXIT, TEARDOWN],
+        tail: &[TERMINATE, SCHED_EXIT, PUBLISH_EXITED, TEARDOWN],
     },
     ChainSpec {
         name: "save-close",
@@ -470,17 +475,17 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "teardown-exit",
         entry: Entry::Exit,
-        tail: &[PROCESS_EXIT, EXIT_CURRENT, TEARDOWN],
+        tail: &[PROCESS_EXIT, EXIT_CURRENT, PUBLISH_EXITED, TEARDOWN],
     },
     ChainSpec {
         name: "teardown-fault",
         entry: Entry::Irq,
-        tail: &[FAULT_HOOK, TERMINATE, SCHED_EXIT, TEARDOWN],
+        tail: &[FAULT_HOOK, TERMINATE, SCHED_EXIT, PUBLISH_EXITED, TEARDOWN],
     },
     ChainSpec {
         name: "teardown-kill",
         entry: Entry::Syscall,
-        tail: &[SPAWN, TERMINATE, SCHED_EXIT, TEARDOWN],
+        tail: &[SPAWN, TERMINATE, SCHED_EXIT, PUBLISH_EXITED, TEARDOWN],
     },
     ChainSpec {
         name: "schedule",
@@ -530,7 +535,7 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "thread-create",
         entry: Entry::Syscall,
-        tail: &[THREAD_DISPATCH, THREAD_CREATE, THREAD_ENSURE, THREAD_FREE],
+        tail: &[THREAD_DISPATCH, THREAD_CREATE, THREAD_NEW_STACK],
     },
     ChainSpec {
         name: "thread-alloc",
@@ -538,35 +543,72 @@ const CHAINS: &[ChainSpec] = &[
         tail: &[
             THREAD_DISPATCH,
             THREAD_CREATE,
+            THREAD_NEW_STACK,
             RUST_ALLOC,
             HEAP_ALLOCATE,
             HOLE_ALLOCATE,
         ],
     },
     ChainSpec {
+        name: "sleep",
+        entry: Entry::Syscall,
+        tail: &[PAUSE, INTERRUPT_DISPATCH, TICK_STACK],
+    },
+    ChainSpec {
+        name: "surface-new",
+        entry: Entry::Syscall,
+        tail: &[GFX_SURFACE, REST, PAUSE, INTERRUPT_DISPATCH, TICK_STACK],
+    },
+    ChainSpec {
         name: "thread-join",
         entry: Entry::Syscall,
-        tail: &[THREAD_DISPATCH, THREAD_JOIN, THREAD_SWITCH],
+        tail: &[
+            THREAD_DISPATCH,
+            THREAD_JOIN,
+            PAUSE,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
     },
     ChainSpec {
         name: "thread-wait",
         entry: Entry::Syscall,
-        tail: &[THREAD_DISPATCH, THREAD_WAIT, THREAD_SWITCH],
+        tail: &[
+            THREAD_DISPATCH,
+            THREAD_WAIT,
+            PAUSE,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
     },
     ChainSpec {
         name: "thread-exit",
         entry: Entry::Syscall,
-        tail: &[THREAD_DISPATCH, THREAD_EXIT, THREAD_SWITCH],
+        tail: &[
+            THREAD_DISPATCH,
+            SCHEDULE,
+            RESUME_CONTEXT,
+            INSTALL_CONTEXT,
+            PUBLISH,
+            INITIALIZE,
+            INSERT_FIXED,
+        ],
     },
     ChainSpec {
         name: "thread-last-exit",
         entry: Entry::Syscall,
-        tail: &[THREAD_DISPATCH, PROCESS_EXIT, EXIT_CURRENT, TEARDOWN],
+        tail: &[
+            THREAD_DISPATCH,
+            PROCESS_EXIT,
+            EXIT_CURRENT,
+            PUBLISH_EXITED,
+            TEARDOWN,
+        ],
     },
     ChainSpec {
         name: "thread-tls",
         entry: Entry::Syscall,
-        tail: &[THREAD_DISPATCH, THREAD_TLS, THREAD_ENSURE, THREAD_FREE],
+        tail: &[THREAD_DISPATCH],
     },
     ChainSpec {
         name: "thread-teardown",
@@ -575,8 +617,8 @@ const CHAINS: &[ChainSpec] = &[
             THREAD_DISPATCH,
             PROCESS_EXIT,
             EXIT_CURRENT,
-            THREAD_RELEASE,
-            THREAD_RETIRE,
+            PUBLISH_EXITED,
+            THREAD_END,
         ],
     },
     ChainSpec {
@@ -653,7 +695,7 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "drivers-end",
         entry: Entry::Drivers,
-        tail: &[TERMINATE, SCHED_EXIT, TEARDOWN],
+        tail: &[TERMINATE, SCHED_EXIT, PUBLISH_EXITED, TEARDOWN],
     },
     ChainSpec {
         name: "exec-to-switch",
@@ -995,6 +1037,87 @@ fn declared_entry_hop(from: &str, to: &str) -> bool {
         || enters_again(from, to)
 }
 
+/// A row that saves a file goes down to the AHCI driver. The same on the
+/// MacBook's disk, by each way that ends in a wait.
+fn on_the_other_disk(tail: &[&'static str]) -> Vec<Vec<&'static str>> {
+    const AHCI: [&str; 3] = [AHCI_WRITE, AHCI_COMMAND, AHCI_PROGRAM];
+    let Some(at) = tail.windows(AHCI.len()).position(|part| part == AHCI) else {
+        return Vec::new();
+    };
+    [IDE_DMA, IDE_PORT, IDE_RECOVER]
+        .into_iter()
+        .map(|last| {
+            let mut other = tail.to_vec();
+            other.splice(at..at + AHCI.len(), [PCI_IDE_WRITE, IDE_TRANSFER, last]);
+            other
+        })
+        .collect()
+}
+
+/// The bytes of one chain, whose every hop must be in the binary.
+fn measure(
+    tables: &Tables,
+    entry: usize,
+    spec: &ChainSpec,
+    tail: &[&'static str],
+) -> Result<Row, String> {
+    let mut path: Vec<&'static str> = spec.entry.prefix().to_vec();
+    path.extend_from_slice(tail);
+    // Which path entries did rustc fold into their caller? Only the
+    // allocator shim folds, and only on the positive evidence of
+    // [`alloc_shim_folded`] — see its docs for the property.
+    let folded: Vec<bool> = path
+        .iter()
+        .enumerate()
+        .map(|(index, name)| index > 0 && alloc_shim_folded(tables, path[index - 1], name))
+        .collect();
+    let mut frames = Vec::new();
+    let mut bytes = match spec.entry {
+        Entry::Loader | Entry::Saver | Entry::Drivers => LOADER_BYTES,
+        _ => entry + ENTRY_ALIGN_SLACK,
+    };
+    for (index, name) in path.iter().enumerate() {
+        if folded[index] {
+            // The shim's reservation lives inside the caller's measured
+            // frame; the row walks the binary's real path without it.
+            continue;
+        }
+        let function = resolve(tables, name)?;
+        frames.push((*name, function.frame));
+        let Some(next) = path.get(index + 1).copied() else {
+            continue;
+        };
+        if enters_again(name, next) {
+            bytes += entry + ENTRY_ALIGN_SLACK;
+        }
+        if folded[index + 1] || declared_entry_hop(name, next) || function.callees.contains(next) {
+            continue;
+        }
+        if next == RUST_ALLOC {
+            return Err(format!(
+                "chain `{}`: `{name}` does not call `{next}` in the release kernel, \
+                 and no inlined-shim evidence (a direct `{HEAP_ALLOCATE}` call from \
+                 `{name}`) replaces it",
+                spec.name
+            ));
+        }
+        return Err(format!(
+            "chain `{}`: `{name}` does not call `{next}` in the release kernel",
+            spec.name
+        ));
+    }
+    bytes += frames.iter().map(|(_, frame)| *frame).sum::<usize>();
+    // One return address per edge beyond the ISR's own call; a folded
+    // hop is one call the binary no longer makes.
+    bytes +=
+        RETURN_ADDRESS_BYTES * (path.len() - 1 - folded.iter().filter(|folded| **folded).count());
+    Ok(Row {
+        name: spec.name,
+        bytes,
+        frames,
+    })
+}
+
 /// Measure every row against a threshold. `cargo xtask check` passes the
 /// STOP-6 threshold; the host tests pass their own to prove a mutation flips
 /// the verdict.
@@ -1008,64 +1131,15 @@ fn evaluate_with_threshold(text: &str, threshold: usize) -> Result<BudgetReport,
 
     let mut rows = Vec::new();
     for spec in CHAINS {
-        let mut path: Vec<&'static str> = spec.entry.prefix().to_vec();
-        path.extend_from_slice(spec.tail);
-        // Which path entries did rustc fold into their caller? Only the
-        // allocator shim folds, and only on the positive evidence of
-        // [`alloc_shim_folded`] — see its docs for the property.
-        let folded: Vec<bool> = path
-            .iter()
-            .enumerate()
-            .map(|(index, name)| index > 0 && alloc_shim_folded(&tables, path[index - 1], name))
-            .collect();
-        let mut frames = Vec::new();
-        let mut bytes = match spec.entry {
-            Entry::Loader | Entry::Saver | Entry::Drivers => LOADER_BYTES,
-            _ => entry + ENTRY_ALIGN_SLACK,
-        };
-        for (index, name) in path.iter().enumerate() {
-            if folded[index] {
-                // The shim's reservation lives inside the caller's measured
-                // frame; the row walks the binary's real path without it.
-                continue;
+        let mut row = measure(&tables, entry, spec, spec.tail)?;
+        // The worst of the disks is the one that counts.
+        for tail in on_the_other_disk(spec.tail) {
+            let other = measure(&tables, entry, spec, &tail)?;
+            if other.bytes > row.bytes {
+                row = other;
             }
-            let function = resolve(&tables, name)?;
-            frames.push((*name, function.frame));
-            let Some(next) = path.get(index + 1).copied() else {
-                continue;
-            };
-            if enters_again(name, next) {
-                bytes += entry + ENTRY_ALIGN_SLACK;
-            }
-            if folded[index + 1]
-                || declared_entry_hop(name, next)
-                || function.callees.contains(next)
-            {
-                continue;
-            }
-            if next == RUST_ALLOC {
-                return Err(format!(
-                    "chain `{}`: `{name}` does not call `{next}` in the release kernel, \
-                     and no inlined-shim evidence (a direct `{HEAP_ALLOCATE}` call from \
-                     `{name}`) replaces it",
-                    spec.name
-                ));
-            }
-            return Err(format!(
-                "chain `{}`: `{name}` does not call `{next}` in the release kernel",
-                spec.name
-            ));
         }
-        bytes += frames.iter().map(|(_, frame)| *frame).sum::<usize>();
-        // One return address per edge beyond the ISR's own call; a folded
-        // hop is one call the binary no longer makes.
-        bytes += RETURN_ADDRESS_BYTES
-            * (path.len() - 1 - folded.iter().filter(|folded| **folded).count());
-        rows.push(Row {
-            name: spec.name,
-            bytes,
-            frames,
-        });
+        rows.push(row);
     }
 
     // The TLS handshake must be unreachable from every per-PID entry without
@@ -1267,7 +1341,7 @@ mod tests {
     /// `dropped` removes one edge, `extra` adds edges/functions on top.
     struct Fixture<'a> {
         dispatch_inner_frame: usize,
-        /// `THREAD_CREATE`'s frame — the caller the alloc-shim fold grows.
+        /// `THREAD_NEW_STACK`'s frame — the caller the alloc-shim fold grows.
         alloc_caller_frame: usize,
         dropped: Option<(&'a str, &'a str)>,
         extra_edges: &'a [(&'a str, &'a str)],
@@ -1313,19 +1387,19 @@ mod tests {
                 },
             ];
             let mut edges: Vec<(&str, &str)> = vec![(TLS_WORKER, TLS_OPEN)];
+            let mut paths = Vec::new();
             for spec in CHAINS {
-                let mut path = spec.entry.prefix().to_vec();
-                path.extend_from_slice(spec.tail);
+                for tail in [vec![spec.tail.to_vec()], on_the_other_disk(spec.tail)].concat() {
+                    paths.push([spec.entry.prefix(), &tail].concat());
+                }
+            }
+            for path in &paths {
                 for pair in path.windows(2) {
                     edges.push((pair[0], pair[1]));
                 }
             }
             edges.extend_from_slice(self.extra_edges);
-            let names = CHAINS.iter().flat_map(|spec| {
-                let mut path = spec.entry.prefix().to_vec();
-                path.extend_from_slice(spec.tail);
-                path
-            });
+            let names = paths.into_iter().flatten();
             let mut seen: BTreeSet<&str> = [ISR_COMMON, ISR_SYSCALL_STUB, TLS_WORKER, TLS_OPEN]
                 .into_iter()
                 .collect();
@@ -1340,7 +1414,7 @@ mod tests {
                     .collect();
                 let sub = if name == DISPATCH_INNER {
                     self.dispatch_inner_frame
-                } else if name == THREAD_CREATE {
+                } else if name == THREAD_NEW_STACK {
                     self.alloc_caller_frame
                 } else {
                     100
@@ -1490,8 +1564,8 @@ mod tests {
         // while the direct heap call appeared — the fold's evidence.
         let fixture = Fixture {
             alloc_caller_frame: 180,
-            dropped: Some((THREAD_CREATE, RUST_ALLOC)),
-            extra_edges: &[(THREAD_CREATE, HEAP_ALLOCATE)],
+            dropped: Some((THREAD_NEW_STACK, RUST_ALLOC)),
+            extra_edges: &[(THREAD_NEW_STACK, HEAP_ALLOCATE)],
             ..Fixture::baseline()
         };
         let report = evaluate(&fixture.text())
@@ -1502,12 +1576,12 @@ mod tests {
             .find(|row| row.name == "thread-alloc")
             .expect("thread-alloc row");
         // The binary's real path: prefix (3 frames) + THREAD_DISPATCH +
-        // THREAD_CREATE (shim inside) + HEAP_ALLOCATE + HOLE_ALLOCATE —
-        // 7 measured frames, 6 real calls.
-        let frames: usize = [440, 100, 100, 100, 180, 100, 100].iter().sum();
+        // THREAD_CREATE + THREAD_NEW_STACK (shim inside) + HEAP_ALLOCATE +
+        // HOLE_ALLOCATE — 8 measured frames, 7 real calls.
+        let frames: usize = [440, 100, 100, 100, 100, 180, 100, 100].iter().sum();
         assert_eq!(
             row.bytes,
-            report.entry + ENTRY_ALIGN_SLACK + frames + RETURN_ADDRESS_BYTES * 6,
+            report.entry + ENTRY_ALIGN_SLACK + frames + RETURN_ADDRESS_BYTES * 7,
             "the folded row must be the binary's real path, not a guess"
         );
         // The reservation moved, the walk did not get shorter: the path
@@ -1524,7 +1598,7 @@ mod tests {
     #[test]
     fn a_missing_alloc_shim_edge_without_evidence_is_refused() {
         let fixture = Fixture {
-            dropped: Some((THREAD_CREATE, RUST_ALLOC)),
+            dropped: Some((THREAD_NEW_STACK, RUST_ALLOC)),
             ..Fixture::baseline()
         };
         let error = evaluate(&fixture.text()).expect_err("no shim edge and no evidence");

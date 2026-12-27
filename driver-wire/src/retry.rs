@@ -40,6 +40,9 @@ pub enum Reply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
     due_ms: Option<u64>,
+    /// Nobody may ask before this, the person included: the service said so.
+    /// `None` when asking again cannot help.
+    floor_ms: Option<u64>,
     failures: u32,
 }
 
@@ -48,6 +51,7 @@ impl Schedule {
     pub const fn new() -> Self {
         Schedule {
             due_ms: Some(0),
+            floor_ms: Some(0),
             failures: 0,
         }
     }
@@ -56,6 +60,7 @@ impl Schedule {
     pub const fn not_before(ms: u64) -> Self {
         Schedule {
             due_ms: Some(ms),
+            floor_ms: Some(ms),
             failures: 0,
         }
     }
@@ -75,7 +80,29 @@ impl Schedule {
         self.due_ms.is_none()
     }
 
+    /// Would the person's wish to try again lead to another question?
+    pub fn can_hurry(&self) -> bool {
+        self.floor_ms.is_some()
+    }
+
+    /// The person wants it tried again now: skip the waits that this system
+    /// chose, and none that the service asked for. `false` when it cannot help.
+    pub fn hurry(&mut self, now_ms: u64) -> bool {
+        if let Some(floor) = self.floor_ms {
+            self.due_ms = Some(floor.max(now_ms));
+        }
+        self.can_hurry()
+    }
+
     pub fn replied(&mut self, reply: Reply, now_ms: u64) {
+        let after = |wait_s: u32| now_ms.saturating_add(u64::from(wait_s) * 1000);
+        self.floor_ms = match reply {
+            Reply::SignIn | Reply::Refused => None,
+            Reply::Settled => Some(after(1)),
+            Reply::Preparing { retry_after }
+            | Reply::TooMany { retry_after }
+            | Reply::Failed { retry_after } => Some(after(retry_after.unwrap_or(0).max(1))),
+        };
         let wait_s = match reply {
             Reply::Settled | Reply::SignIn | Reply::Refused => {
                 self.due_ms = None;
@@ -92,8 +119,7 @@ impl Schedule {
             }
         };
         // A zero would mean asking without a pause.
-        let wait_ms = u64::from(wait_s.max(1)) * 1000;
-        self.due_ms = Some(now_ms.saturating_add(wait_ms));
+        self.due_ms = Some(after(wait_s.max(1)));
     }
 }
 
@@ -161,6 +187,48 @@ mod tests {
             schedule.replied(failed, 0);
         }
         assert!(schedule.may_ask(3_600_000));
+    }
+
+    #[test]
+    fn the_person_skips_our_waits_and_not_the_services() {
+        let mut schedule = Schedule::new();
+        let failed = Reply::Failed { retry_after: None };
+        for _ in 0..5 {
+            schedule.replied(failed, 0);
+        }
+        assert!(!schedule.may_ask(5000));
+        assert!(schedule.hurry(5000) && schedule.may_ask(5000));
+        // It still failed as often as it did.
+        schedule.replied(failed, 5000);
+        assert!(!schedule.may_ask(5000 + 1_920_000 - 1));
+
+        for reply in [
+            Reply::TooMany {
+                retry_after: Some(90),
+            },
+            Reply::Failed {
+                retry_after: Some(90),
+            },
+            Reply::Preparing {
+                retry_after: Some(90),
+            },
+        ] {
+            schedule.replied(reply, 0);
+            assert!(schedule.hurry(10));
+            assert_eq!(schedule.due_ms(), Some(90_000));
+        }
+        // What an earlier boot was told is not known.
+        let mut first = Schedule::not_before(70);
+        assert!(first.hurry(10) && !first.may_ask(69));
+
+        schedule.replied(Reply::Settled, 0);
+        assert!(schedule.is_over() && schedule.hurry(2000));
+        assert!(schedule.may_ask(2000));
+        for useless in [Reply::SignIn, Reply::Refused] {
+            schedule.replied(useless, 0);
+            assert!(!schedule.can_hurry() && !schedule.hurry(2000));
+            assert!(schedule.is_over());
+        }
     }
 
     #[test]

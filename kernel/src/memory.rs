@@ -11,7 +11,7 @@
 //!   identity-maps the first 4 GiB (regions beyond that are ignored).
 
 use crate::bootinfo::BootInfo;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Frame size in bytes (x86-64 standard page).
 pub const FRAME_SIZE: u64 = 4096;
@@ -133,8 +133,15 @@ fn set_frame(n: u64, used: bool) {
         word.fetch_or(mask, Ordering::Relaxed);
     } else {
         word.fetch_and(!mask, Ordering::Relaxed);
+        FIRST_FREE.fetch_min((n / 64) as usize, Ordering::Relaxed);
     }
 }
+
+/// The word of [`BITMAP`] where [`alloc`] starts to look. Without it each frame
+/// would cost a walk over all the memory in use, and a window has a thousand.
+/// It only saves time: `alloc` looks at the words before it too before it gives
+/// up, so nothing has to keep the two in step.
+static FIRST_FREE: AtomicUsize = AtomicUsize::new(0);
 
 fn is_used(n: u64) -> bool {
     match BITMAP.get((n / 64) as usize) {
@@ -145,7 +152,9 @@ fn is_used(n: u64) -> bool {
 
 /// Hand out the lowest free frame. `None` when memory is exhausted.
 pub fn alloc() -> Option<Frame> {
-    for (wi, word) in BITMAP.iter().enumerate() {
+    let first = FIRST_FREE.load(Ordering::Relaxed).min(BITMAP.len());
+    for wi in (first..BITMAP.len()).chain(0..first) {
+        let word = &BITMAP[wi];
         let mut current = word.load(Ordering::Relaxed);
         loop {
             if current == u64::MAX {
@@ -156,7 +165,10 @@ pub fn alloc() -> Option<Frame> {
             // Relaxed: single boot core + interrupts; CAS guarantees the
             // bit is claimed exactly once either way.
             match word.compare_exchange_weak(current, new, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return Some(Frame((wi as u64) * 64 + u64::from(bit))),
+                Ok(_) => {
+                    FIRST_FREE.store(wi, Ordering::Relaxed);
+                    return Some(Frame((wi as u64) * 64 + u64::from(bit)));
+                }
                 Err(actual) => current = actual, // raced (or spurious), retry
             }
         }

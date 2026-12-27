@@ -69,6 +69,7 @@ mod shell;
 mod sky2;
 mod ssh;
 mod sshd;
+mod steplog;
 mod thermal;
 mod tick_stack;
 mod tls;

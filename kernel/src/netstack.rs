@@ -24,6 +24,8 @@ use crate::sky2::Sky2;
 use crate::userland::turn;
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use mmpolicy::priority::Wake;
 use net::http;
 use net::{SLIRP_GATEWAY, SLIRP_GUEST_IP};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
@@ -389,6 +391,8 @@ const BUSY_POLLS: u32 = 1024;
 /// A system call is sleeping in the middle of using the stack. Other programs
 /// may be running, and must not touch it.
 static WAITING: AtomicBool = AtomicBool::new(false);
+/// The thread that [`in_use`] is about.
+static HOLDER: AtomicU64 = AtomicU64::new(0);
 
 /// One step of a loop that polls the stack until something arrives. `idle`
 /// counts the polls since there was progress.
@@ -403,13 +407,14 @@ pub(crate) fn wait_for_network(idle: &mut u32) {
         core::hint::spin_loop();
         return;
     }
+    HOLDER.store(turn::this_thread(), Ordering::Relaxed);
     WAITING.store(true, Ordering::Relaxed);
     if *idle < BUSY_POLLS {
         // All of them together can take longer than the others should wait.
         turn::share();
         core::hint::spin_loop();
     } else if turn::may_share() {
-        turn::pause(crate::pit::ticks() + 1);
+        turn::pause(crate::pit::ticks() + 1, Wake::Event);
     } else {
         // SAFETY: interrupts are only off here inside a system call, long after
         // the timer was armed. No scheduler borrow is live in a network wait,
@@ -464,7 +469,7 @@ pub(crate) fn wait_until_free() -> bool {
         if !turn::may_share() || turn::dying() {
             return false;
         }
-        turn::pause(crate::pit::ticks() + 1);
+        turn::wait_for(HOLDER.load(Ordering::Relaxed));
     }
     true
 }
@@ -475,6 +480,9 @@ static HELD: AtomicBool = AtomicBool::new(false);
 /// Keep the timer and the other programs off the stack while a system call has
 /// it for longer than its own network waits.
 pub(crate) fn hold(on: bool) {
+    if on {
+        HOLDER.store(turn::this_thread(), Ordering::Relaxed);
+    }
     HELD.store(on, Ordering::Relaxed);
 }
 
@@ -496,7 +504,7 @@ const RX_BUFFER: usize = 16 * 1024;
 /// Everything the stack lives in, `const`-constructible for a
 /// `static mut` (the same idiom as the TLS record buffers).
 pub struct Storage {
-    pub slots: [SocketStorage<'static>; 15],
+    pub slots: [SocketStorage<'static>; 16],
     /// First connection (the plain-HTTP proof).
     pub tcp_rx: [u8; RX_BUFFER],
     pub tcp_tx: [u8; 4096],
@@ -551,6 +559,10 @@ pub struct Storage {
     /// disarmed after one transfer. Normal boots never listen on it.
     pub tcp12_rx: [u8; RX_BUFFER],
     pub tcp12_tx: [u8; 4096],
+    /// The server socket that waits for the next connection
+    /// ([`Stack::next_handle`]).
+    pub tcp13_rx: [u8; RX_BUFFER],
+    pub tcp13_tx: [u8; 4096],
     pub icmp_rx_pkts: [icmp::PacketMetadata; 1],
     pub icmp_rx: [u8; 256],
     pub icmp_tx_pkts: [icmp::PacketMetadata; 1],
@@ -594,7 +606,7 @@ impl IcmpBuffers {
 impl Storage {
     pub const fn new() -> Self {
         Storage {
-            slots: [SocketStorage::EMPTY; 15],
+            slots: [SocketStorage::EMPTY; 16],
             tcp_rx: [0; RX_BUFFER],
             tcp_tx: [0; 4096],
             tcp2_rx: [0; RX_BUFFER],
@@ -619,6 +631,8 @@ impl Storage {
             tcp11_tx: [0; 4096],
             tcp12_rx: [0; RX_BUFFER],
             tcp12_tx: [0; 4096],
+            tcp13_rx: [0; RX_BUFFER],
+            tcp13_tx: [0; 4096],
             icmp_rx_pkts: [icmp::PacketMetadata::EMPTY; 1],
             icmp_rx: [0; 256],
             icmp_tx_pkts: [icmp::PacketMetadata::EMPTY; 1],
@@ -659,6 +673,9 @@ pub struct Stack {
     /// The one server socket of the socket system calls: `Closed` until
     /// `sock_bind` puts it in `Listen`.
     pub listen_handle: SocketHandle,
+    /// Takes the next connection while that one is busy with its own. The next
+    /// `sock_bind` exchanges them, so the port is never without a listener.
+    pub next_handle: SocketHandle,
     /// netlog listener (serial over TCP, :2224): a socket that stays
     /// `Closed` until [`Stack::netlog_listen`] puts it in `Listen` —
     /// which only the hardware bring-up mode does.
@@ -744,6 +761,8 @@ impl Stack {
             tcp11_tx,
             tcp12_rx,
             tcp12_tx,
+            tcp13_rx,
+            tcp13_tx,
             icmp_rx_pkts,
             icmp_rx,
             icmp_tx_pkts,
@@ -803,6 +822,10 @@ impl Stack {
         let listen_handle = sockets.add(tcp::Socket::new(
             tcp::SocketBuffer::new(&mut tcp10_rx[..]),
             tcp::SocketBuffer::new(&mut tcp10_tx[..]),
+        ));
+        let next_handle = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut tcp13_rx[..]),
+            tcp::SocketBuffer::new(&mut tcp13_tx[..]),
         ));
         // netlog (serial over TCP): same closed-until-listen shape as
         // the sshd listener, one buffer pair more. Deliberately **not**
@@ -867,6 +890,7 @@ impl Stack {
             tcp8_handle,
             tcp9_handle,
             listen_handle,
+            next_handle,
             netlog_handle,
             netlog_enabled: false,
             netlog_streaming: false,

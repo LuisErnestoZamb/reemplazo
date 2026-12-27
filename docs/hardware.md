@@ -948,7 +948,11 @@ cross-checked against QEMU 10.0.13's `hw/ide/ahci.c`
   (64 MiB) at port 1.
 - **The real machine** does not use AHCI: its disk log (2026-12-24)
   shows the controller as `8086:27c4`, class `01h/01h`, prog-if `8Fh` —
-  IDE mode with PCI-assigned ports. `kernel/src/ata_pci.rs` drives it;
+  IDE mode with PCI-assigned ports. `kernel/src/ata_pci.rs` drives it, with
+  the commands, retries and bus-master DMA (BAR4) of the `ide-wire` crate:
+  polled, 64 KiB per DMA command, and sector by sector over the data port
+  where there is no DMA or it fails. `disks check pci-ide<n> [write]`, also
+  over ssh, says which one is in use, the speed and the errors;
   `ata.rs` (ports 0x1F0/0x3F6) cannot reach it. The AHCI sequence below
   has only run in QEMU.
 
@@ -1130,6 +1134,21 @@ marker en LBA0 del disco destino (offset 62 del sector, sin tocar BPB ni `55 AA`
 Ese paso destruye la tabla de particiones actual de Debian y solo debe hacerse
 cuando el operador esté delante de la máquina y haya decidido reemplazar Debian.
 No está automatizado a propósito.
+
+### Guardar sin instalar
+
+El sistema guarda los archivos y la sesión en la primera partición de 3 MiB o más con
+el tipo de `filestore::PARTITION_TYPE`, aunque el disco sea el de Debian.
+`tools/files-partition.sh` la saca del final de la swap, desde Debian y con la swap
+apagada. Sin `--apply` solo enseña la tabla de antes y la de después. Con `--drivers`
+crea también la de los drivers (64 MiB); sin ella no se guarda ninguno.
+
+- Solo acepta el disco de este MacBook, con las tres particiones de arriba y la zona
+  del registro (`REEMPLAZO-LOG-v1`). Guarda la GPT anterior e imprime cómo volver atrás.
+- La swap conserva número, GUID y UUID, así que `fstab` no cambia. El sector de
+  arranque queda igual, y su tabla híbrida sigue dando a la swap el tamaño de antes.
+- El primer arranque deja vacía esa partición solo si ninguna de sus 66 cabeceras es
+  de `filestore` y todas se leen; si una lo es, no borra nada.
 
 ## Nota de diagnóstico: watchdog del bring-up (2026-11-22)
 

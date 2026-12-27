@@ -351,7 +351,7 @@ pub(crate) fn run_sessions(container: &str, serial: &Path) -> bool {
         eprintln!("smoke-ssh: FAIL — the sshd went deaf after dropped connections");
         return false;
     }
-    if !run_failure_banner(container, &port) {
+    if !run_failure_banner(container, &port) || !run_no_gap(container, &port) {
         return false;
     }
     println!(
@@ -359,6 +359,44 @@ pub(crate) fn run_sessions(container: &str, serial: &Path) -> bool {
          {seen} dropped connections survived"
     );
     true
+}
+
+/// The port always listens: right after a bare connection, and right after a
+/// session, the first try of a client is served. One that comes while another
+/// is connected waits for its turn.
+fn run_no_gap(container: &str, port: &str) -> bool {
+    let bare = |script: &str| {
+        let script = format!("timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}; {script}'");
+        let mut command = Command::new("docker");
+        command.args(["exec", container, "sh", "-c", &script]);
+        command
+    };
+    let served = |when: &str| {
+        let out = docker_ssh_command(container, port, INTEROP_COMMAND).output();
+        let ok = out.as_ref().is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains(INTEROP_TOKEN)
+        });
+        if !ok {
+            eprintln!("smoke-ssh: FAIL — the first try {when} was not served: {out:?}");
+        }
+        ok
+    };
+    for _ in 0..5 {
+        let probed = bare("true").status().is_ok_and(|status| status.success());
+        if !probed || !served("after a bare connection") || !served("after a session") {
+            return false;
+        }
+    }
+    let Ok(mut silent) = bare("sleep 3").spawn() else {
+        return false;
+    };
+    std::thread::sleep(Duration::from_secs(1));
+    let waited = served("beside a silent connection");
+    let hung_up = silent.wait().is_ok_and(|status| status.success());
+    if waited && hung_up {
+        println!("smoke-ssh: no gap PASS — ten first tries served, and one that had to wait");
+    }
+    waited && hung_up
 }
 
 /// Hang up in the middle of a handshake, then require that the next client is
@@ -1732,6 +1770,15 @@ mod tests {
             "only a socket that can still connect answers EAGAIN"
         );
         assert!(accept.contains("CONNECTED_TIMEOUT_SECS"));
+        // smoltcp gives a connection to either of the two sockets.
+        assert!(
+            index_of(accept, "take_connected(stack);", "sys_accept")
+                < index_of(
+                    accept,
+                    "store_handle(index, stack.listen_handle)",
+                    "sys_accept"
+                )
+        );
         let close = block_after(&socket, "pub fn sys_close(", "socket.rs");
         let abort = index_of(close, ".abort();", "sys_close");
         assert!(
@@ -1744,11 +1791,24 @@ mod tests {
             send[queued..].contains("stack.poll();"),
             "the last chunk is offered to the wire before returning"
         );
-        let bind = block_after(&socket, "pub fn sys_bind(", "socket.rs");
+        let again = block_after(&socket, "fn listen_again(", "socket.rs");
         assert!(
-            index_of(bind, "set_timeout(", "sys_bind") < index_of(bind, "sock.listen(", "sys_bind"),
-            "a half-open peer cannot hold the listener"
+            index_of(again, "set_timeout(", "listen_again")
+                < index_of(again, "sock.listen(", "listen_again"),
+            "a half-open peer cannot hold a listener"
         );
+        // Every listener is made there, and the last step always makes one.
+        assert_eq!(socket.matches(".listen(").count(), 1);
+        let listen = block_after(&socket, "fn listen(", "socket.rs");
+        assert!(
+            listen
+                .trim_end()
+                .ends_with("listen_again(stack, stack.next_handle, port)"),
+            "somebody listens while a connection is served"
+        );
+        let net = code("kernel/src/userland/net.rs");
+        let abort = block_after(&net, "fn abort_leftovers(", "net.rs");
+        assert!(abort.contains("[stack.listen_handle, stack.next_handle]"));
         let sshd = code("user/sshd/src/main.rs");
         let main = block_after(&sshd, "fn main(", "user/sshd");
         assert!(

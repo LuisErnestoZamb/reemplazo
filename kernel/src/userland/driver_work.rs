@@ -2,10 +2,12 @@
 //!
 //! It is a process that never leaves the kernel, with its own stack, so its
 //! waits let everybody else run (issue #65). It asks the service about the
-//! list the person agreed to send, and about no other, downloads what is
-//! offered into a partition of its own, checks it (`driver_wire`), and then
-//! waits for the person, whom the Drivers program asks. A yes makes it the
-//! stored driver. Nothing here loads one: that is issue #46.
+//! list that the account console sent, and about no other, downloads what is
+//! offered into a partition of its own, and checks it (`driver_wire`). One that
+//! passes every check becomes the stored driver at once, without a question to
+//! the person, and one that does not is refused. A build that the person
+//! declined stays declined until they take that back. Nothing here loads a
+//! driver: that is issue #46.
 //!
 //! While it uses the network nobody else does (`bigstack::on_big_stack` holds it), for as long
 //! as one request takes: [`FETCH_MS`], in most cases.
@@ -28,18 +30,22 @@ use driver_wire::{ARCH, DRIVER_ABI};
 use filestore::SECTOR;
 use mmpolicy::apps::Name;
 use mmpolicy::drivers::{MAX_RECORDS, RECORD_BYTES, Reason, State, search};
+use mmpolicy::priority::{Level, Wake};
 use mmpolicy::setup::Outcome;
+use mmpolicy::steps::{Kind, Step, Task};
 
 use super::syscall::{EAGAIN, EINVAL, EPERM};
 use super::turn::{self, Operation};
 use super::{launch, sched, socket, spawn, storage, userptr};
 use crate::tls::{PostEvent, ReadFlow};
-use crate::{account, ata, bigstack, clock, drivers, netstack, pci, pit, session};
+use crate::{account, ata, bigstack, clock, drivers, netstack, pci, pit, session, steplog};
 
 /// `driver_work(out: *mut u8, len: u64) -> bytes written` (82).
 pub const NR_DRIVER_WORK: u64 = 82;
 /// `driver_answer(location: u64, revision: u64, yes: u64) -> 0` (83).
 pub const NR_DRIVER_ANSWER: u64 = 83;
+/// `driver_retry() -> 0` (85).
+pub const NR_DRIVER_RETRY: u64 = 85;
 
 /// The longest one request for a package may take, so that the others get the
 /// network in between: the next one asks for the rest.
@@ -220,6 +226,7 @@ pub(super) fn spawn() {
         serial_println!("drivers: no process slot to look for them");
         return;
     };
+    sched::set_level(pid, Level::Background);
     if !spawn::adopt(pid) {
         // Nothing has run it yet, so it can be ended here.
         let _ = spawn::terminate(pid, 1);
@@ -227,6 +234,38 @@ pub(super) fn spawn() {
         return;
     }
     PID.store(pid, Relaxed);
+    if agreed && network {
+        say_wait(first);
+    }
+}
+
+/// The service is asked again at `due_ms`.
+fn say_wait(due_ms: u64) {
+    let wait_s = due_ms.saturating_sub(clock::now_ms()).div_ceil(1000);
+    // A download may have taken longer than the wait: then it asks at once.
+    if wait_s > 0 {
+        steplog::push(Step::Retry(u32::try_from(wait_s).unwrap_or(u32::MAX)));
+    }
+}
+
+fn kind(device: PciId) -> Kind {
+    Kind {
+        class: device.class,
+        subclass: device.subclass,
+    }
+}
+
+/// What the person is told when a row becomes this. The steps in between are
+/// told where they are done.
+fn news(row: &Row) -> Option<Step> {
+    let kind = kind(row.device);
+    match (row.state, row.reason) {
+        (State::Stored, _) => Some(Step::Stored(kind, row.build)),
+        (State::Refused, reason) => Some(Step::Refused(kind, reason)),
+        (State::Waiting, Reason::Disk) => Some(Step::NotStored(kind)),
+        (State::Unsupported, _) => Some(Step::Unsupported(kind)),
+        _ => None,
+    }
 }
 
 struct WorkCell(UnsafeCell<Option<Box<Work>>>);
@@ -274,7 +313,8 @@ struct Work {
     /// A download that was cut, to go on with.
     partial: Option<(String, u64, Download)>,
     jobs: Vec<Job>,
-    /// A download of this round did not arrive whole.
+    /// Something of this round has to be tried again: a download that did not
+    /// arrive whole, or a checked package that the disk did not store.
     cut: bool,
     answer: Option<Answer>,
 }
@@ -292,22 +332,49 @@ impl Work {
                 // Others ran meanwhile, and may have left another one.
                 continue;
             }
+            if shared(Rows::take_retry) {
+                self.try_again();
+            }
             let due = self.schedule.and_then(|schedule| schedule.due_ms());
             let now = clock::now_ms();
             if due.is_some_and(|due| due <= now) {
                 self.ask_and_fetch();
                 continue;
             }
-            let asks = |row: &Row| matches!(row.state, State::Waiting | State::Declined);
+            let can_retry = self.schedule.is_some_and(|schedule| schedule.can_hurry());
+            let asks = |row: &Row| {
+                matches!(row.state, State::Waiting | State::Declined)
+                    || (can_retry && row.may_go_better())
+            };
             if due.is_none() && !shared(|rows| rows.all().iter().any(asks)) {
                 return;
             }
-            // `sys_driver_answer` ends this sleep. An answer that came since
-            // the look above cannot be: nobody else has run.
-            turn::pause(match due {
-                Some(due) => pit::ticks() + (due - now) * pit::HZ / 1000 + 1,
-                None => u64::MAX,
-            });
+            // `sys_driver_answer` and `sys_driver_retry` end this sleep. Nothing
+            // of theirs came since the look above: nobody else has run.
+            turn::pause(
+                match due {
+                    Some(due) => pit::ticks() + (due - now) * pit::HZ / 1000 + 1,
+                    None => u64::MAX,
+                },
+                Wake::Event,
+            );
+        }
+    }
+
+    /// The person wants what failed tried again: ask now, or as soon as the
+    /// service allows, and download again what was refused.
+    fn try_again(&mut self) {
+        let now = clock::now_ms();
+        let Some(schedule) = self.schedule.as_mut().filter(|s| s.can_hurry()) else {
+            serial_println!("drivers: trying again cannot help");
+            return;
+        };
+        schedule.hurry(now);
+        let due = schedule.due_ms();
+        self.not_again.clear();
+        serial_println!("drivers: trying again");
+        if let Some(due) = due {
+            say_wait(due);
         }
     }
 
@@ -321,7 +388,7 @@ impl Work {
             || (network && super::net::tls_busy())
             || !bigstack::try_acquire_busy()
         {
-            turn::pause(pit::ticks() + 5);
+            turn::pause(pit::ticks() + 5, Wake::Event);
         }
         // SAFETY: the latch is held, and nobody else writes the order. The
         // pointer is good until the worker returned, because `self` stays
@@ -333,10 +400,12 @@ impl Work {
         let _ = bigstack::on_big_stack();
     }
 
-    /// Change a row, and say it on the serial port.
-    fn change(&self, at: usize, change: impl FnOnce(&mut Row)) {
+    /// Change a row, and say it on the serial port and to the person. `false`
+    /// when it already was like that.
+    fn change(&self, at: usize, change: impl FnOnce(&mut Row)) -> bool {
         shared(|rows| {
-            if let Some(row) = rows.change(at, change) {
+            let changed = rows.change(at, change);
+            if let Some(row) = changed {
                 let [bus, device, function] = row.location;
                 serial_println!(
                     "drivers: {bus:02x}:{device:02x}.{function} {:?} {:?} {} {}",
@@ -345,8 +414,12 @@ impl Work {
                     row.name,
                     row.build
                 );
+                if let Some(step) = news(row) {
+                    steplog::push(step);
+                }
             }
-        });
+            changed.is_some()
+        })
     }
 
     /// Show the state of a build that is on the disk, or was declined.
@@ -364,12 +437,37 @@ impl Work {
                 store::State::Waiting => State::Waiting,
                 store::State::Declined => State::Declined,
             };
-            row.reason = Reason::None;
+            // A checked package only waits when the disk did not store it.
+            row.reason = match entry.state {
+                store::State::Waiting => Reason::Disk,
+                _ => Reason::None,
+            };
             row.experimental = entry.experimental;
             row.name = entry.name.clone();
             row.build = entry.build;
             row.package = entry.package;
         });
+    }
+
+    /// Every package that passed its checks becomes the stored one. If the disk
+    /// does not take it, it waits, and the next round or boot tries again.
+    fn store_checked(&mut self) {
+        let Some(place) = &mut self.place else {
+            return;
+        };
+        if let Err(reason) = place.table.store_checked(&place.part) {
+            serial_println!("drivers: a checked driver was not stored: {reason:?}");
+            self.cut = true;
+        }
+        for at in 0..self.ids.len() {
+            let waiting = shared(|rows| {
+                let row = &rows.all()[at];
+                (row.state == State::Waiting).then(|| (row.name.clone(), row.build))
+            });
+            if let Some((name, build)) = waiting {
+                self.show(at, &name, build);
+            }
+        }
     }
 
     /// The packages of earlier boots pass the same checks again. One that does
@@ -419,15 +517,18 @@ impl Work {
                 place.table.mark(at, good.as_ref());
             }
         }
+        self.store_checked();
         for (row, name, build, reason) in shown {
             match reason {
                 Reason::None => self.show(row, &name, build),
-                _ => self.change(row, |row| {
-                    if !row.is_kept() {
-                        (row.state, row.reason) = (State::Refused, reason);
-                        (row.name, row.build) = (name, build);
-                    }
-                }),
+                _ => {
+                    self.change(row, |row| {
+                        if !row.is_kept() {
+                            (row.state, row.reason) = (State::Refused, reason);
+                            (row.name, row.build) = (name, build);
+                        }
+                    });
+                }
             }
         }
         let declined = |at: usize| {
@@ -535,12 +636,15 @@ impl Work {
                 if written(self) <= before {
                     useless += 1;
                 }
-                turn::pause(pit::ticks() + pit::HZ);
+                turn::pause(pit::ticks() + pit::HZ, Wake::Event);
             }
             // Whatever is left of it waits for the next round.
             let job = self.jobs.remove(0);
             if job.size != 0 {
                 self.cut = true;
+                if let Some(&at) = job.rows.first() {
+                    steplog::push(Step::Cut(kind(self.ids[at])));
+                }
                 for &at in &job.rows {
                     self.change(at, |row| {
                         if !row.is_kept() {
@@ -557,6 +661,9 @@ impl Work {
         {
             schedule.replied(Reply::Failed { retry_after: None }, clock::now_ms());
         }
+        if let Some(due) = self.schedule.and_then(|schedule| schedule.due_ms()) {
+            say_wait(due);
+        }
     }
 
     fn ask(&mut self) {
@@ -568,21 +675,30 @@ impl Work {
                 .unwrap_or(Err(Outcome::Rejected))
         });
         let now = clock::now_ms();
-        let reply = match asked.unwrap_or(Err(Outcome::NoCard)) {
+        let asked = asked.unwrap_or(Err(Outcome::NoCard));
+        if let Err(outcome) = &asked {
+            steplog::push(Step::Failed(Task::Drivers, *outcome));
+        }
+        let reply = match asked {
             Ok((body, retry_after)) => match answer::parse(&body, &self.ids) {
                 Ok(answer) => {
-                    let mut preparing = false;
+                    let mut preparing = 0;
                     for (row, status) in answer.devices.iter().enumerate() {
-                        preparing |= matches!(status, Status::Preparing);
+                        preparing += usize::from(matches!(status, Status::Preparing));
                         self.hear(row, status, answer.revocations);
                     }
-                    if preparing {
+                    if preparing > 0 {
+                        steplog::push(Step::Preparing(preparing));
                         Reply::Preparing { retry_after }
                     } else {
                         Reply::Settled
                     }
                 }
-                Err(_) => self.no_answer(Reason::Service, Reply::Failed { retry_after }),
+                Err(_) => {
+                    let useless = Outcome::ServerError(200);
+                    steplog::push(Step::Failed(Task::Drivers, useless));
+                    self.no_answer(Reason::Service, Reply::Failed { retry_after })
+                }
             },
             Err(Outcome::Rejected) => self.no_answer(Reason::SignIn, Reply::SignIn),
             Err(Outcome::ServerError(400 | 413)) => self.no_answer(Reason::Service, Reply::Refused),
@@ -650,8 +766,13 @@ impl Work {
             }
         };
         match next {
-            Next::Refuse(reason) => self.refuse(at, offer.name, offer.build, reason),
-            Next::Here(_) => {
+            Next::Refuse(reason) => {
+                self.refuse(at, offer.name, offer.build, reason);
+            }
+            Next::Here(state) => {
+                if state == store::State::Waiting {
+                    self.store_checked();
+                }
                 // Another device may have asked for it.
                 let is_shown = shared(|rows| rows.all()[at].is(offer.name, offer.build));
                 if !is_shown {
@@ -687,15 +808,15 @@ impl Work {
     }
 
     /// A device whose driver stays, although a newer one is refused, keeps
-    /// showing it.
-    fn refuse(&self, at: usize, name: &str, build: u64, reason: Reason) {
+    /// showing it. `false` when nothing changed for the person.
+    fn refuse(&self, at: usize, name: &str, build: u64, reason: Reason) -> bool {
         serial_println!("drivers: {name} {build} refused: {reason:?}");
         self.change(at, |row| {
             if !row.is_kept() {
                 (row.state, row.reason) = (State::Refused, reason);
                 (row.name, row.build) = (name.into(), build);
             }
-        });
+        })
     }
 
     /// Is the build on the disk also for this device?
@@ -713,7 +834,9 @@ impl Work {
         };
         match place.check(entry.file(), self.ids[at], purpose) {
             Ok(_) => self.show(at, name, build),
-            Err(reason) => self.refuse(at, name, build, reason),
+            Err(reason) => {
+                self.refuse(at, name, build, reason);
+            }
         }
     }
 
@@ -725,6 +848,10 @@ impl Work {
         };
         let (rows, name) = (job.rows.clone(), job.name.clone());
         let (build, size) = (job.build, job.size);
+        let what = rows.first().map(|&at| kind(self.ids[at]));
+        if let Some(what) = what {
+            steplog::push(Step::Downloading(what, build));
+        }
         let result = self.fetch_file(&rows, &name, build, size);
         let result = match result {
             Ok(None) => return, // cut
@@ -733,8 +860,14 @@ impl Work {
         };
         self.partial = None;
         if let Err(reason) = result {
+            let mut told = false;
             for at in rows {
-                self.refuse(at, &name, build, reason);
+                told |= self.refuse(at, &name, build, reason);
+            }
+            // A device that keeps an older driver shows that one, and the person
+            // saw this one being downloaded.
+            if let (false, Some(what)) = (told, what) {
+                steplog::push(Step::Refused(what, reason));
             }
             if reason != Reason::SignIn {
                 self.not_again.push((name, build, reason));
@@ -837,9 +970,10 @@ impl Work {
         }
     }
 
-    /// Check a file that just arrived. A good one waits for the person. The
-    /// devices it was offered for are asked about it one by one.
+    /// Check a file that just arrived, and store a good one. Then it is checked
+    /// for each of the devices it was offered for.
     fn take(&mut self, rows: &[usize], name: &str, build: u64, file: File) -> Result<(), Reason> {
+        steplog::push(Step::Checking);
         for &at in rows {
             self.change(at, |row| {
                 if !row.is_kept() {
@@ -865,6 +999,7 @@ impl Work {
             return Err(Reason::Other);
         }
         place.table.add(&place.part, &checked, device, file)?;
+        self.store_checked();
         // An older build that waited is gone, whatever device it was for.
         let mut for_it = rows.to_vec();
         for at in 0..self.ids.len() {
@@ -913,7 +1048,7 @@ fn worker() {
 /// The process that nobody started: the desktop, when there is one. It alone
 /// reads the keyboard. What the kernel starts beside it has a parent
 /// (`spawn::adopt`), so none of that passes for it.
-fn is_desktop(pid: u32) -> bool {
+pub(crate) fn is_desktop(pid: u32) -> bool {
     mmpolicy::drivers::is_desktop(pid, spawn::has_parent(pid), sched::is_alive(pid))
 }
 
@@ -923,7 +1058,8 @@ fn is_drivers(pid: u32) -> bool {
     Name::new(b"DRIVERS").is_some_and(|name| launch::runs(pid, &name))
 }
 
-/// The one that asks the person: the desktop started it.
+/// The one that shows the list to the person and takes their answers: the
+/// desktop started it.
 fn asks_the_person(pid: u32) -> bool {
     is_drivers(pid) && spawn::parent(pid).is_some_and(is_desktop)
 }
@@ -982,12 +1118,27 @@ fn sys_driver_answer(location: u64, revision: u64, yes: u64) -> i64 {
     0
 }
 
-/// Dispatch 82 and 83. `None` means "not mine".
+/// The desktop shows the steps, and this is its button for when one failed.
+fn sys_driver_retry() -> i64 {
+    if !is_desktop(sched::current_pid()) {
+        return EPERM;
+    }
+    let pid = PID.load(Relaxed);
+    if pid == 0 {
+        return EAGAIN;
+    }
+    shared(Rows::ask_retry);
+    sched::wake(pid);
+    0
+}
+
+/// Dispatch 82, 83 and 85. `None` means "not mine".
 #[inline(never)]
 pub(super) fn dispatch(nr: u64, args: [u64; 3]) -> Option<i64> {
     match nr {
         NR_DRIVER_WORK => Some(sys_driver_work(args[0], args[1])),
         NR_DRIVER_ANSWER => Some(sys_driver_answer(args[0], args[1], args[2])),
+        NR_DRIVER_RETRY => Some(sys_driver_retry()),
         _ => None,
     }
 }
