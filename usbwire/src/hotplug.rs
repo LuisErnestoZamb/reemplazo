@@ -31,6 +31,13 @@ enum PortState {
     Present,
 }
 
+/// Is the device that was in use on a port gone? A changed connection says so
+/// even if there is a device: it is another one, or the same without its
+/// address. A transfer that fails then is no fault of the device.
+pub const fn device_left(connected: bool, changed: bool) -> bool {
+    !connected || changed
+}
+
 /// One port, looked at now and then.
 #[derive(Debug, Clone, Copy)]
 pub struct PortWatch {
@@ -63,7 +70,7 @@ impl PortWatch {
             until: now.saturating_add(SETTLE_TICKS),
         };
         match self.state {
-            PortState::Present if !connected || changed => {
+            PortState::Present if device_left(connected, changed) => {
                 *self = Self::new();
                 Some(PortEvent::Left)
             }

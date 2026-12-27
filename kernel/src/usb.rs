@@ -170,7 +170,7 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 use pci::Device;
-use usbwire::hotplug::{PortWatch, setup};
+use usbwire::hotplug::{PortWatch, device_left, setup};
 use usbwire::special::{MediaKey, SpecialKeys};
 use usbwire::{
     BootKeyboard, BootMouse, Translator, find_boot_keyboard, find_boot_mouse, parse_boot_mouse,
@@ -2217,7 +2217,14 @@ impl UsbKbd {
 
     /// Count a failed [`Self::pump`]. The next one starts a new transfer, so a
     /// glitch costs one report; only a device that keeps failing is given up.
+    /// One that was unplugged did not fail: the next look at its port, a few
+    /// ticks away, takes it out of use ([`hotplug`]).
     fn note_failure(&mut self) {
+        let status = reg_read(self.io, PORTSC1 + 2 * self.port);
+        // All ones: the controller itself does not answer, which is a fault.
+        if status != u16::MAX && device_left(status & PORT_CCS != 0, status & PORT_CSC != 0) {
+            return;
+        }
         self.failures += 1;
         self.dead = self.failures >= MAX_FAILURES;
     }
