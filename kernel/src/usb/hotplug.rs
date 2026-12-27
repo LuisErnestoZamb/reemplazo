@@ -10,8 +10,8 @@
 //! pointer is put to use if there is none; for the others no driver exists.
 //!
 //! Limits: UHCI ports only, so nothing behind a hub, nor on a port that the
-//! firmware gave to EHCI. The MacBook's trackpad is only claimed by the boot,
-//! because its set-up waits.
+//! firmware gave to EHCI. The MacBook's trackpad and a keyboard's consumer
+//! control are only claimed by the boot, because their set-up waits.
 
 use super::*;
 use usbwire::hotplug::{Identify, Identity, Kind, Next, PortEvent, hid_setup};
@@ -288,11 +288,12 @@ impl Watch {
     fn left(&mut self, index: usize, port: u16) {
         let Controller { io, location, .. } = self.controllers[index];
         serial_println!("usb: {location} port {port}: disconnected");
-        // SAFETY: as in `put_to_use`: no other reference to either exists now.
-        let (keyboard, pointer) = unsafe {
+        // SAFETY: as in `put_to_use`: no other reference to any of them exists now.
+        let (keyboard, pointer, consumer) = unsafe {
             (
                 (*core::ptr::addr_of_mut!(KBD)).as_mut(),
                 &mut *core::ptr::addr_of_mut!(POINTER),
+                &mut *core::ptr::addr_of_mut!(CONSUMER),
             )
         };
         if let Some(keyboard) = keyboard.filter(|pipe| pipe.is_on(io, port)) {
@@ -310,6 +311,10 @@ impl Watch {
             });
             pipe.retire();
             self.give_back(index, pipe);
+        }
+        if let Some(mut consumer) = consumer.take_if(|consumer| consumer.pipe.is_on(io, port)) {
+            consumer.pipe.retire();
+            self.give_back(index, consumer.pipe);
         }
         self.rest(index);
     }
