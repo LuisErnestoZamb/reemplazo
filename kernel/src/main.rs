@@ -90,11 +90,13 @@ mod display;
 mod drivers;
 mod ehci;
 mod fb;
+mod klog;
 mod netlog;
 mod netstack;
 
 use bootinfo::{BootInfo, FramebufferKind, ModuleKind};
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 core::arch::global_asm!(include_str!("entry.S"), options(att_syntax));
 
@@ -104,6 +106,20 @@ core::arch::global_asm!(include_str!("entry.S"), options(att_syntax));
 /// module frames are not reserved in the multiboot2 memory map.
 const SSHD_MODULE_CAP: usize = 128;
 static mut SSHD_MODULE: [u8; SSHD_MODULE_CAP] = [0; SSHD_MODULE_CAP];
+/// How much of it this boot brought.
+static SSHD_MODULE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// The keys of the `sshd` module, to start the service again after the person
+/// stopped it. `None` when this boot brought none.
+pub(crate) fn sshd_config() -> Option<crate::keyfile::ServerConfig> {
+    let len = SSHD_MODULE_LEN.load(Ordering::Relaxed);
+    // SAFETY: `SSHD_MODULE` is written once by `capture_sshd_module`, before
+    // the allocator exists, and `len` is what it wrote, or 0; single core, only
+    // read since.
+    let raw =
+        unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(SSHD_MODULE) as *const u8, len) };
+    crate::keyfile::module_config(raw)
+}
 
 fn capture_sshd_module(info: &BootInfo) -> Option<usize> {
     let module = info.modules.find(ModuleKind::Sshd)?;
@@ -126,6 +142,7 @@ fn capture_sshd_module(info: &BootInfo) -> Option<usize> {
     // ranges disjoint and overflow-free. The destination is this module's
     // single-use static and interrupts are off here.
     unsafe { core::ptr::copy_nonoverlapping(start as *const u8, dst, len) };
+    SSHD_MODULE_LEN.store(len, Ordering::Relaxed);
     Some(len)
 }
 

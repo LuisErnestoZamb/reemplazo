@@ -2,6 +2,7 @@
 //! each followed by a look at the panel for exactly what it must cause.
 
 use super::screen::{self, OpenMenu, Shown, View};
+use super::system::Settings;
 use super::*;
 
 /// Longest wait for a program to open: the shell's own limit is 5 s, and the
@@ -230,6 +231,37 @@ impl<'a> Desk<'a> {
     fn hover(&mut self) {
         let (x, y) = self.pointer;
         self.shown.hover = self.shown.layout(self.size.0).hit(x, y);
+    }
+
+    pub(super) fn width(&self) -> i32 {
+        self.size.0
+    }
+
+    pub(super) fn click_at(&mut self, at: (i32, i32)) -> Result<(), String> {
+        self.point(at)?;
+        click(&mut self.hmp)
+    }
+
+    /// Press the button on something that turns the computer off. QEMU may be
+    /// gone before it answers, so the serial port says whether it worked.
+    pub(super) fn press_last(&mut self, at: (i32, i32)) -> Result<(), String> {
+        self.point(at)?;
+        let _ = self.button(1);
+        Ok(())
+    }
+
+    /// Where the settings window is.
+    pub(super) fn settings(&mut self) -> Result<Settings, String> {
+        self.view().map(|view| Settings::new(view.free()))
+    }
+
+    /// The settings show at least `count` lines of the kernel's log.
+    pub(super) fn kernel_log(&mut self, step: &str, count: usize) -> Result<(), String> {
+        self.observer.drain();
+        let lines = self.observer.lines.clone();
+        self.wait(step, |view| {
+            screen::kernel_log(view, Settings::new(view.free()).log(), &lines, count)
+        })
     }
 
     /// Leave the pointer where no text and no control is.

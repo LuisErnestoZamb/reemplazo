@@ -130,6 +130,11 @@ const MAP_SURFACE: &str = "kernel::userland::syscall::mm::map_surface";
 const DISPATCH_NET: &str = "kernel::userland::net::dispatch_net";
 const DISPATCH_SSHD: &str = "kernel::sshd::ring3::dispatch_sshd3";
 const SSHD_EXEC: &str = "kernel::sshd::ring3::sys_sshd_exec";
+/// The desktop turns the machine off, or starts and stops the SSH service.
+const DISPATCH_MACHINE: &str = "kernel::userland::syscall::dispatch_machine";
+const SSHD_STATE: &str = "kernel::sshd::ring3::sys_sshd_state";
+const SSHD_START: &str = "kernel::sshd::ring3::start";
+const SSHD_SPAWN: &str = "kernel::sshd::ring3::spawn";
 const ON_BIG_STACK: &str = "kernel::bigstack::on_big_stack";
 const HASH_RANGE: &str = "kernel::bigstack::hash_range";
 /// The process that looks for drivers (issue #44).
@@ -701,6 +706,47 @@ const CHAINS: &[ChainSpec] = &[
         name: "exec-to-switch",
         entry: Entry::Syscall,
         tail: &[DISPATCH_SSHD, SSHD_EXEC, ON_BIG_STACK],
+    },
+    ChainSpec {
+        name: "sshd-start",
+        entry: Entry::Syscall,
+        tail: &[
+            DISPATCH_MACHINE,
+            SSHD_STATE,
+            SSHD_START,
+            SSHD_SPAWN,
+            LOAD,
+            ELF_PARSE,
+        ],
+    },
+    ChainSpec {
+        name: "sshd-stop",
+        entry: Entry::Syscall,
+        tail: &[
+            DISPATCH_MACHINE,
+            SSHD_STATE,
+            TERMINATE,
+            REAP_ORPHANS,
+            REAP,
+            RELEASE,
+        ],
+    },
+    ChainSpec {
+        name: "save-power-off",
+        entry: Entry::Syscall,
+        tail: &[
+            DISPATCH_MACHINE,
+            SETTLE,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
     },
 ];
 

@@ -110,7 +110,7 @@ pub(crate) fn smoke_desktop_ssh(root: &Path) -> bool {
     }
     if passed {
         println!(
-            "{LABEL}: PASS — ssh with the key at the sign-in and beside the desktop, no code in a picture, a command or the netlog, tabs open during a remote command, and a remote restart"
+            "{LABEL}: PASS — ssh with the key at the sign-in and beside the desktop, no code in a picture, a command or the netlog, tabs open during a remote command, the switch in the settings, and a remote restart"
         );
     }
     passed
@@ -466,6 +466,12 @@ fn beside_the_desktop(place: Place<'_>, observer: &mut Observer) -> Result<(), S
     picture(place, &desk)?;
     // One picture for each command that asks for it.
     silent(container, &[SHOT_PORT, NETLOG_PORT])?;
+    // The person switches the server off, and nobody gets in until it is on.
+    system::switch_ssh(
+        &mut desk,
+        || silent(container, &[SSHD_HOST_PORT]),
+        || says(container, "echo ON_AGAIN", 0, &["ON_AGAIN"]),
+    )?;
     let permille = idle_cpu(container)?;
     println!("{LABEL}: at rest it uses {permille} thousandths of a core");
     if permille > IDLE_CPU_PERMILLE_MAX {

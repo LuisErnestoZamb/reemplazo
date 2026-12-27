@@ -1,4 +1,5 @@
-//! Machine reset for the hardware bring-up path.
+//! Machine reset for the hardware bring-up path, and power off
+//! ([`power_off`]) for the person at the desktop.
 //!
 //! The real MacBook has no serial port: if the OS cannot bring its NIC
 //! up, the only recovery channel is a reboot back to whatever the
@@ -8,6 +9,8 @@
 //! legacy pulse last — the 8042 reset line does not exist on the real
 //! MacBook (the boot ring reports "no i8042 controller, status reads
 //! 0xFF"), so issuing it first silently froze the machine (session #6).
+
+use mmpolicy::acpi::{SoftOff, sleep_command};
 
 use crate::port;
 
@@ -353,7 +356,7 @@ fn sdt_header(addr: usize) -> Option<([u8; 4], usize)> {
         read_u8_phys(addr + 3),
     ];
     let len = read_u32_phys(addr + 4) as usize;
-    if !(36..=0x2_0000).contains(&len) {
+    if !(36..=0x10_0000).contains(&len) {
         return None;
     }
     if addr.checked_add(len).is_none() || addr + len > 0x1_0000_0000 {
@@ -570,4 +573,122 @@ pub fn reboot() -> ! {
 
     // (d) Triple fault — resets by construction.
     try_triple_fault()
+}
+
+// ---------------------------------------------------------------------
+// Power off (issue #72): the ACPI state S5. Never the reset path: a machine
+// that does not go off stays on, and the caller hears it.
+// ---------------------------------------------------------------------
+
+/// `SCI_EN` of a PM1 control register: the machine is in ACPI mode.
+const SCI_EN: u16 = 1;
+/// The control registers of emulators, for one whose tables cannot be read:
+/// QEMU's PIIX4 and ICH9, and Bochs and old QEMU. Both take 0 as S5.
+const EMULATOR_PORTS: [u16; 2] = [0x604, 0xB004];
+
+/// Turn the machine off. It only returns if that did not work. The caller has
+/// put the files on the disk.
+pub fn power_off() {
+    serial_println!("power: off requested");
+    crate::logdisk::flush();
+    match find_fadt().and_then(soft_off) {
+        Some((ports, state)) => {
+            for (name, port, sleep_type) in [("PM1a", ports.a, state.a), ("PM1b", ports.b, state.b)]
+            {
+                if port != 0 {
+                    serial_println!(
+                        "power: off via ACPI S5 ({name} {port:#06x}, SLP_TYP {sleep_type})"
+                    );
+                    sleep(port, sleep_type);
+                }
+            }
+            wait_ms(1_000);
+            serial_println!("power: ACPI S5 did not take");
+        }
+        None => serial_println!("power: no S5 in the ACPI tables"),
+    }
+    // On a real computer nobody knows what is at these ports.
+    if !crate::cpu::virtual_machine() {
+        return;
+    }
+    for port in EMULATOR_PORTS {
+        serial_println!("power: off via the emulator's port {port:#06x}");
+        // SAFETY: under a hypervisor this is a power control register or
+        // nothing, and no driver of this kernel uses either port.
+        unsafe { port::outw(port, sleep_command(0, 0)) };
+        wait_ms(1_000);
+    }
+    serial_println!("power: the machine is still on");
+}
+
+/// The PM1 control registers; `b` is 0 on a machine without a second one.
+struct Pm1 {
+    a: u16,
+    b: u16,
+}
+
+/// Where and what to write for S5, by the FADT at `fadt` and its DSDT. It
+/// switches the machine to ACPI mode, which has these registers.
+fn soft_off(fadt: usize) -> Option<(Pm1, SoftOff)> {
+    let len = read_u32_phys(fadt + 4) as usize;
+    // Up to `PM1b_CNT_BLK`.
+    if len < 72 {
+        return None;
+    }
+    let ports = Pm1 {
+        a: u16::try_from(read_u32_phys(fadt + 64)).ok()?,
+        b: u16::try_from(read_u32_phys(fadt + 68)).ok()?,
+    };
+    if ports.a == 0 {
+        return None;
+    }
+    // `X_DSDT` counts where there is one.
+    let wide = if len >= 148 {
+        read_u64_phys(fadt + 140) as usize
+    } else {
+        0
+    };
+    let dsdt = match wide {
+        0 => read_u32_phys(fadt + 40) as usize,
+        wide => wide,
+    };
+    let (signature, len) = sdt_header(dsdt)?;
+    if &signature != b"DSDT" {
+        return None;
+    }
+    // SAFETY: `sdt_header` found a table of `len` bytes with a right checksum,
+    // all of it in the identity-mapped first 4 GiB. It is the firmware's, and
+    // nobody writes it.
+    let aml = unsafe { core::slice::from_raw_parts((dsdt + 36) as *const u8, len - 36) };
+    let state = SoftOff::find(aml)?;
+    let command = u16::try_from(read_u32_phys(fadt + 48)).unwrap_or(0);
+    enter_acpi_mode(ports.a, command, read_u8_phys(fadt + 52));
+    Some((ports, state))
+}
+
+/// Ask the firmware for ACPI mode at its `SMI_CMD` port, unless it is on.
+fn enter_acpi_mode(control: u16, command: u16, enable: u8) {
+    // SAFETY: `control` is the FADT's PM1a control register, 16 bits wide;
+    // reading it changes nothing.
+    let is_on = || unsafe { port::inw(control) } & SCI_EN != 0;
+    if is_on() || command == 0 || enable == 0 {
+        return;
+    }
+    // SAFETY: the FADT gives this port and value for exactly this. The
+    // interrupt that comes with ACPI mode stays masked at the PIC.
+    unsafe { port::outb(command, enable) };
+    for _ in 0..100 {
+        if is_on() {
+            return;
+        }
+        wait_ms(10);
+    }
+    serial_println!("power: the firmware did not switch to ACPI mode");
+}
+
+fn sleep(control: u16, sleep_type: u8) {
+    // SAFETY: `control` is a PM1 control register of the FADT, 16 bits wide,
+    // and only this code uses it. The value is the firmware's for S5, which is
+    // what the caller wants, and leaves the other bits alone.
+    unsafe { port::outw(control, sleep_command(port::inw(control), sleep_type)) };
 }
