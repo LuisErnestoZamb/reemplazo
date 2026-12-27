@@ -28,6 +28,8 @@
 //!           page-backed allocator in ring 3 (exact errnos, no address
 //!           reuse, EFAULT holes), twice with identical results, then the
 //!           unchanged `smoke`
+//!   stdsrc  run the std port preparer twice (userland checkout) and require
+//!           the same patched rust-src tree and digest both times (issue #78)
 //!
 //! Backends: grub-mkrescue always runs in the `reemplazo-tools` container
 //! (no native macOS build). QEMU prefers a host `qemu-system-x86_64` and
@@ -82,6 +84,7 @@ mod qemu;
 mod socket_pins;
 mod stack_budget;
 mod stdhello_test;
+mod stdsrc;
 mod surface_release_pins;
 mod ual6_pins;
 mod userland_guard;
@@ -121,7 +124,7 @@ const TOOLS_IMAGE: &str = "reemplazo-tools";
 
 /// The user-facing subcommand list; the usage line and the dispatch `match`
 /// below must agree (pinned by `usage_lists_every_dispatch_word`).
-const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-desktop-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|smoke-desktop-install|smoke-drivers|videotest|wmtest|stdhello-test|provisionlog|readlog|logtest>";
+const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-desktop-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|smoke-desktop-install|smoke-drivers|videotest|wmtest|stdhello-test|stdsrc|provisionlog|readlog|logtest>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -148,6 +151,7 @@ fn main() {
         "videotest" => desktop::video::videotest(&root),
         "wmtest" => wmtest::wmtest(&root),
         "stdhello-test" => stdhello_test::stdhello_test(&root),
+        "stdsrc" => stdsrc::stdsrc(&root),
         "iso" => iso(&root),
         "iso-user" => build::iso_user(&root),
         "smoke" => lane_smoke::smoke(&root),
@@ -233,6 +237,7 @@ mod tests {
             "videotest",
             "wmtest",
             "stdhello-test",
+            "stdsrc",
             "provisionlog",
             "readlog",
             "logtest",
