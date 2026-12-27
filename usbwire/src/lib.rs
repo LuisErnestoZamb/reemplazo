@@ -770,8 +770,9 @@ pub struct HidPointer {
 ///
 /// Unlike [`find_boot_keyboard`] this walk is *tolerant*: any interface
 /// class other than HID (3) is skipped, endpoints are not validated,
-/// and a HID descriptor whose declared length is absurd keeps the
-/// interface with a zero length rather than failing the walk.
+/// and a HID descriptor that is malformed, or that declares no usable
+/// report length, keeps the interface with a zero length rather than
+/// failing the walk.
 pub fn find_hid_interfaces(buf: &[u8], out: &mut [HidPointer]) -> Result<usize, Error> {
     if buf.len() < 9 || buf[0] != 9 || buf[1] != DT_CONFIG {
         return Err(Error::Malformed);
@@ -809,12 +810,9 @@ pub fn find_hid_interfaces(buf: &[u8], out: &mut [HidPointer]) -> Result<usize, 
             DT_INTERFACE => iface = None,
             DT_HID if b_length >= 6 => {
                 if let Some((number, protocol)) = iface {
-                    let declared = u16::from_le_bytes([desc[4], desc[5]]);
-                    let declared = if declared <= MAX_REPORT_DESCRIPTOR_LEN {
-                        declared
-                    } else {
-                        0
-                    };
+                    // Tolerant: a descriptor that parse_hid refuses keeps
+                    // the interface, with a zero length.
+                    let declared = parse_hid(desc).map_or(0, |hid| hid.report_descriptor_length);
                     if written < out.len() {
                         out[written] = HidPointer {
                             interface_number: number,
@@ -1284,6 +1282,46 @@ impl Translator {
 impl Default for Translator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod hid_interfaces_tests {
+    use super::*;
+
+    /// Walk a configuration with one HID interface that carries `hid`.
+    fn report_length(hid: &[u8]) -> u16 {
+        let total = (9 + 9 + hid.len()) as u8;
+        let mut cfg = std::vec![9, DT_CONFIG, total, 0, 1, 1, 0, 0xA0, 50];
+        cfg.extend_from_slice(&[9, DT_INTERFACE, 0, 0, 1, 0x03, 0x01, 2, 0]);
+        cfg.extend_from_slice(hid);
+        let mut out = [HidPointer {
+            interface_number: 0xFF,
+            protocol: 0xFF,
+            report_descriptor_length: 0xFFFF,
+        }; 2];
+        assert_eq!(find_hid_interfaces(&cfg, &mut out), Ok(1));
+        assert_eq!((out[0].interface_number, out[0].protocol), (0, 2));
+        out[0].report_descriptor_length
+    }
+
+    #[test]
+    fn the_report_length_comes_from_the_report_entry() {
+        // bCountryCode 0, bNumDescriptors 1, report entry of 0x0021 bytes.
+        let hid = [9, DT_HID, 0x11, 0x01, 0x00, 0x01, DT_REPORT, 0x21, 0x00];
+        assert_eq!(report_length(&hid), 33);
+    }
+
+    #[test]
+    fn an_unusable_report_length_is_zero_and_keeps_the_interface() {
+        // Above MAX_REPORT_DESCRIPTOR_LEN (1025).
+        let absurd = [9, DT_HID, 0x11, 0x01, 0, 1, DT_REPORT, 0x01, 0x04];
+        assert_eq!(report_length(&absurd), 0);
+        // Only a physical descriptor (0x23), no report entry.
+        let no_report = [9, DT_HID, 0x11, 0x01, 0, 1, 0x23, 0x21, 0x00];
+        assert_eq!(report_length(&no_report), 0);
+        // No entries at all.
+        assert_eq!(report_length(&[6, DT_HID, 0x11, 0x01, 0, 0]), 0);
     }
 }
 
