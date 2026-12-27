@@ -13,11 +13,11 @@
 //!
 //! **Scope — documented, deliberate limits:**
 //!
-//! - **Boot protocol only.** The HID *report descriptor* is never
-//!   parsed (its declared length is validated and carried, not
+//! - **Boot protocol only for keyboards and mice.** Their HID *report
+//!   descriptor* is never parsed (its declared length is validated and carried, not
 //!   consumed): the boot interface fixes the report at 8 bytes —
 //!   modifier byte, reserved byte, six usage-ID slots (HID 1.11 §7.1).
-//!   A full report-descriptor parser is a later milestone.
+//!   Only consumer-control interfaces have theirs read ([`consumer`]).
 //! - **One configuration descriptor buffer** at a time, bounded by the
 //!   caller's slice; no `alloc`.
 //! - **US-layout-oriented translation**: every usage this crate emits a
@@ -67,6 +67,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod consumer;
 pub mod geyser;
 pub mod hotplug;
 pub mod special;
@@ -104,6 +105,9 @@ pub enum Error {
     /// The boot-keyboard interface has no interrupt-IN endpoint (zero
     /// endpoints, or endpoints that are interrupt-OUT / bulk / control).
     NoInterruptIn,
+    /// A report descriptor without any media key that has an action
+    /// ([`consumer::ConsumerKeys::parse`]).
+    NoMediaKeys,
     /// The caller's output slice is smaller than the worst-case
     /// translation of one report (see [`Translator::MAX_BYTES`]); the
     /// translator's state is left **unchanged** so a retry with a big
