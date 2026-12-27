@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–88)
+# Userland syscall ABI (live, numbers 0–90)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 83 ratified numbers spanning `0..=88`, all with handlers.
+whole live surface is the 85 ratified numbers spanning `0..=90`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -22,7 +22,7 @@ Number 58 and range `62..=66` remain reserved.
   the version in a manifest line (`name abi-version len`). The kernel refuses the
   whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
   loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
-  `0..=88`.
+  `0..=90`.
 
 ## 1. Mechanism
 
@@ -93,7 +93,7 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → driver_info::sys_driver_info        (78)
           → steplog::sys_steplog_read           (84)
           → driver_work::dispatch               (82, 83, 85)
-          → syscall::dispatch_machine           (86, 87, 88)
+          → syscall::dispatch_machine           (86 … 90)
           → ENOSYS (-38)
 ```
 
@@ -103,7 +103,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 83 ratified numbers. Number 58 and range `62..=66` remain
+The table lists the 85 ratified numbers. Number 58 and range `62..=66` remain
 reserved. "Failure"
 lists the errno values the handler can actually return.
 
@@ -192,6 +192,8 @@ lists the errno values the handler can actually return.
 | 86 | `power_off` | — | never returns: the machine is off | `-5` `EIO`, `-13` `EPERM` |
 | 87 | `sshd_state` | `op: u64, out: u64` | `op` 0: `0` stopped, `1` running, `2` not installed; `op` 1 and 2: `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM`, `-14` `ENOENT` |
 | 88 | `kernel_log_read` | `seq: u64, buf: *mut u8, len: u64` | bytes written (whole records), `0` when no line is newer | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 89 | `fs_grant` | `pid: u64, root: *const u8, root_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
+| 90 | `fs_revoke` | `pid: u64, root: *const u8, root_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -229,7 +231,8 @@ the table above records.
 - **10 `open`** accepts only the known flag bits (`O_RDONLY`/`O_WRONLY`/`O_RDWR`,
   `O_CREAT`, `O_TRUNC`, `O_APPEND`); an unknown bit is refused with `EINVAL`. A
   path that tries to escape the volume returns `EPERM`
-  (`kernel/src/userland/vfs.rs::validate_path`).
+  (`kernel/src/userland/vfs.rs::validate_path`), and so does one that the
+  process may not use (89).
 - **16 `dns_resolve`** resolves an IPv4 literal locally and only resolves a named
   host that is on the pinned-root whitelist (`github.com`, `api.github.com`);
   anything else is `EPERM`. A named lookup that fails is `EAGAIN`.
@@ -534,6 +537,24 @@ the table above records.
   answer is 0. Fewer than 169 bytes of buffer are `EINVAL`. The kernel keeps the
   newest 16 KiB, and a gap in the numbers means that the lines between are gone.
   Unlike 29 it needs no disk and never waits.
+- **89 `fs_grant` and 90 `fs_revoke`** are for the desktop alone too, checked in the
+  same place. A program has no file when it starts, whoever starts it. 89 lets the
+  living process `pid` use `root` and all below it until it ends; 90 takes back exactly
+  that. The policy is `mmpolicy::access`: a root is an absolute path of at most 64
+  bytes with one way to write it (no empty component, `.`, `..` or slash at the
+  end, and not `/` alone), else `EINVAL`, and it never allows a sibling that starts
+  with the same letters. A process has at most 8, and one more is `ENOMEM`. Giving
+  one again is `0`; taking one that is not there is `EINVAL`.
+  `open`, `fs_unlink`, `fs_rename` (both paths) and `spawn_path` of a file on
+  the volume answer `EPERM` for every other path, before they look whether it exists
+  (`kernel/src/userland/access.rs`). An open descriptor keeps working after a
+  90, and `readdir` and `stat` take descriptors. A process that nobody started, as the
+  desktop, may use every file.
+  The desktop gives each program `/APP/<NAME>` as soon as 57 answers, and a program
+  that the desktop starts waits up to 2 s for it before its first instruction. The
+  kernel makes that directory with the first file in it. Any other folder needs the
+  person's yes in the desktop's question, which a program asks for with a message
+  (`user/app/src/protocol.rs`), and lasts until the program ends.
 
 - **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the
   ring-3 face of the kernel-owned 4 KiB selection buffer
@@ -733,14 +754,14 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 83 handled numbers spanning `0..=88` (58 and `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 85 handled numbers spanning `0..=90` (58 and `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
 | `SYSCALL_OK` gate "to be wired by the integrator" | wired: `kernel/src/userland/syscall.rs::selftest` runs from the first dispatch and prints `SYSCALL_OK` | code |
 | "milestone 1 is cooperative; the preemptive tick is milestone 2" | the scheduler is preemptive (hito 2 landed) | code |
 
-`docs/userland.md` described the hito-1 surface (four syscalls, a four-value
+The first userland milestone described the hito-1 surface (four syscalls, a four-value
 errno table). That table is kept as the hito-1 record and now carries a pointer to
 this document for the live surface.
 
@@ -758,7 +779,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=88` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=90` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |
