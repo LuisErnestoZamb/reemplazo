@@ -492,7 +492,7 @@ pub(super) struct Program {
 
 /// A process that starts in the kernel, at `work`, with interrupts off and
 /// PID0's page table, and turns into a program with [`become_program`].
-pub(super) fn spawn_in_kernel(work: extern "C" fn() -> !) -> Option<u32> {
+pub(crate) fn spawn_in_kernel(work: extern "C" fn() -> !) -> Option<u32> {
     let cr3 = {
         let _guard = IrqGuard::lock();
         sched_mut().idle().cr3_phys
@@ -1246,7 +1246,7 @@ pub(super) fn take_back() {
 }
 
 /// Set the level of a process that the kernel starts.
-pub(super) fn set_level(pid: u32, level: Level) {
+pub(crate) fn set_level(pid: u32, level: Level) {
     with_process(pid, |p| p.level = level);
 }
 

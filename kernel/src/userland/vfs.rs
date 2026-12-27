@@ -18,6 +18,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
+use mmpolicy::access;
+
 use super::syscall::{EINVAL, EPERM};
 
 /// Longest accepted path, including the leading `/` (ABI cap).
@@ -309,7 +311,7 @@ pub fn finish_restore(new: bool) {
     if new {
         init();
     } else if !INIT.swap(true, Ordering::Relaxed) && find(b"/DOC").is_none() {
-        // Nothing can create a directory, and the editor lists this one.
+        // No program can create a directory, and the editor lists this one.
         seed(b"/DOC", Kind::Dir, b"");
     }
 }
@@ -351,11 +353,30 @@ pub fn lookup(path: &[u8]) -> Result<usize, i64> {
 }
 
 /// Create a new file slot. Only `Open(O_CREAT)` reaches this; the parent
-/// must be an existing directory (or the volume root). A path whose
-/// parent is a file is refused with `EPERM`.
+/// must be an existing directory (or the volume root), or that of a program's
+/// own files. A path whose parent is a file is refused with `EPERM`.
 pub fn create(path: &[u8]) -> Result<usize, i64> {
     init();
     validate_path(path)?;
+    make_app_root(path)?;
+    make(path, Kind::File)
+}
+
+/// Make the directory `/APP/<NAME>` with the first file that goes into it, and
+/// not before: each one takes a slot, and most programs keep no file.
+fn make_app_root(path: &[u8]) -> Result<(), i64> {
+    let Some(root) = access::app_root(path) else {
+        return Ok(());
+    };
+    for dir in [access::APP_DIR, root] {
+        if find(dir).is_none() {
+            make(dir, Kind::Dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn make(path: &[u8], kind: Kind) -> Result<usize, i64> {
     if find(path).is_some() {
         return Err(EINVAL);
     }
@@ -371,7 +392,7 @@ pub fn create(path: &[u8]) -> Result<usize, i64> {
     for slot in SLOTS.iter() {
         if slot.used.load(Ordering::Relaxed) == 0 {
             slot.store_path(path);
-            slot.kind.store(Kind::File as u8, Ordering::Relaxed);
+            slot.kind.store(kind as u8, Ordering::Relaxed);
             slot.len.store(0, Ordering::Relaxed);
             slot.used.store(1, Ordering::Relaxed);
             return find(path).ok_or(EINVAL);
@@ -466,6 +487,7 @@ pub fn rename(old: &[u8], new: &[u8]) -> Result<(), i64> {
     if old == new {
         return Ok(());
     }
+    make_app_root(new)?;
     if let Some(slash) = new.iter().rposition(|byte| *byte == b'/')
         && slash > 0
     {

@@ -6,6 +6,8 @@ use mmpolicy::latency::Breach;
 
 pub(crate) mod downloads;
 mod drive;
+pub(crate) mod driver_load;
+mod hotplug;
 pub(crate) mod installed;
 pub(crate) mod many;
 mod pointer;
@@ -13,6 +15,7 @@ pub(crate) mod remote;
 mod screen;
 mod stalls;
 mod system;
+pub(crate) mod trial;
 pub(crate) mod video;
 use std::process::ChildStdin;
 use user_gpui::tab_strip::{Hit, Layout, Menu};
@@ -723,6 +726,9 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
         if label == system::LABEL {
             system::may_restart(&mut invocation.1)?;
         }
+        if label == hotplug::LABEL {
+            hotplug::only_usb(&mut invocation.1)?;
+        }
         let port = monitor_port(root);
         let drive = |observer: &mut Observer, monitor_dir: &str| {
             if !observer.wait_boot(Instant::now() + BOOT_TIMEOUT) {
@@ -748,6 +754,10 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
     }
     if let Err(e) = started(system::LABEL, &LANE_PROGRAMS, &system::power_off) {
         eprintln!("desktoptest: FAIL — {}: {e}", system::LABEL);
+        return false;
+    }
+    if let Err(e) = started(hotplug::LABEL, &LANE_PROGRAMS, &hotplug::interactions) {
+        eprintln!("desktoptest: FAIL — {}: {e}", hotplug::LABEL);
         return false;
     }
     println!("desktoptest: one program after another: passed; now as many as the memory can hold");
@@ -776,11 +786,12 @@ const USER_IMAGE_PROGRAMS: usize = USER_PROGRAMS.len() + 1;
 /// The row and the tab of that program.
 const DRIVERS: usize = 0;
 const TESTAPP: usize = 1;
-/// The first line the kernel puts in `/NOTES.TXT`.
+/// The first line of a new file of TESTAPP.
 const NOTES_LINE: &str = "reemplazo user editor";
-const SAVED: &str = "testapp: saved /NOTES.TXT readback=ok";
-const SHORTENED: &str = "testapp: shortened /NOTES.TXT readback=ok";
+const SAVED: &str = "testapp: saved /APP/TESTAPP/NOTES.TXT readback=ok";
+const SHORTENED: &str = "testapp: shortened /APP/TESTAPP/NOTES.TXT readback=ok";
 const TEMPORARY: &str = "testapp: files are only in memory";
+const RENAMED: &str = "testapp: renamed /APP/TESTAPP/HELLO.TXT to /DOC/README.TXT";
 const SILENT: &str = "Testapp no respondía y se ha cerrado.";
 const CRASHED: &str = "Testapp ha fallado y se ha cerrado.";
 /// How often each program is opened and closed, and the menu.
@@ -988,6 +999,14 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
         ));
     }
     desk.look("home-after-computing")?;
+    let returned = own_files_only(desk, &typed)?;
+    if returned.free != free[TESTAPP] {
+        return Err(format!(
+            "after the questions {} frames are free, not {}",
+            returned.free, free[TESTAPP]
+        ));
+    }
+    desk.look("home-after-questions")?;
 
     desk.observer.drain();
     let count = |wanted: &str| {
@@ -1007,6 +1026,60 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
         }
     }
     desk.observer.check_latency("desktoptest")
+}
+
+/// TESTAPP can use its own files alone, and the documents only while it runs and
+/// after the person says yes in the desktop's question. From the home screen and
+/// back to it.
+fn own_files_only(desk: &mut drive::Desk<'_>, notes: &str) -> Result<drive::Returned, String> {
+    let refused = |desk: &mut drive::Desk<'_>, doc: i32| {
+        desk.says(
+            "shift-9",
+            &format!(
+                "testapp: outside read=-13 doc={doc} create=-13 unlink=-13 rename=-13 \
+                 spawn=-13 roots=-13"
+            ),
+        )
+    };
+    let up_refused = format!("{RENAMED} errno=-13");
+    desk.open_digit(TESTAPP)?;
+    desk.park()?;
+    desk.testapp("own-files", notes, Some(""))?;
+    refused(desk, -13)?;
+    desk.says("up", &up_refused)?;
+    // There is no folder for the downloads on this volume.
+    desk.says("shift-0", "testapp: folder errno=-14")?;
+
+    desk.ask_for_documents("asks")?;
+    desk.says("ret", "testapp: folder errno=-13")?;
+    desk.testapp("after-no", notes, Some("testapp: folder errno=-13"))?;
+    refused(desk, -13)?;
+
+    // What cannot be allowed yet does nothing, and neither do letters.
+    desk.ask_for_documents("asks-again")?;
+    let mark = desk.mark();
+    desk.press_button(drive::Button::Always)?;
+    desk.observer.type_byte(b'1')?;
+    desk.park()?;
+    desk.question("still-asks", drive::Button::No)?;
+    if desk.has_line(mark, "testapp: folder") {
+        return Err("the question was answered without the person".into());
+    }
+    desk.press_button(drive::Button::Once)?;
+    desk.line(mark, "testapp: folder /DOC errno=0")?;
+    desk.park()?;
+    desk.testapp("after-yes", notes, Some("testapp: folder /DOC errno=0"))?;
+    refused(desk, 0)?;
+    desk.says("up", RENAMED)?;
+    desk.close_tab(0)?;
+
+    // The yes was for that time.
+    desk.open_digit(TESTAPP)?;
+    desk.park()?;
+    desk.testapp("own-files-again", notes, Some(""))?;
+    refused(desk, -13)?;
+    desk.says("up", &up_refused)?;
+    desk.close_tab(0)
 }
 
 /// While TESTAPP computes for twelve seconds and answers nobody, the pointer

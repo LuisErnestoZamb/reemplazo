@@ -280,7 +280,7 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
     desk.testapp("typed-for-left-open", &all, Some(""))?;
     let mark = desk.mark();
     desk.key("home")?;
-    desk.line(mark, "testapp: left open /NOTES.TXT")?;
+    desk.line(mark, "testapp: left open /APP/TESTAPP/NOTES.TXT")?;
     throttle(desk, SLOW_WRITES)?;
     let mark = desk.mark();
     desk.leave_tab_nearby(1)?;

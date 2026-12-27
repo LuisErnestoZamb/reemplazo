@@ -15,6 +15,7 @@
 // allow once both call sites exist.
 #![allow(dead_code)]
 
+pub mod access;
 pub mod apps;
 pub mod clip;
 pub mod console;

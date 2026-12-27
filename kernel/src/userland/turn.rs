@@ -137,7 +137,7 @@ pub(crate) fn from_boot() -> bool {
 
 /// The end of a process that never was in ring 3: run the others, on this stack
 /// until then. The caller has terminated it.
-pub(super) fn leave() -> ! {
+pub(crate) fn leave() -> ! {
     loop {
         if sched::somebody_is_due() {
             // SAFETY: as in `give_way`. The process is dead, so the scheduler

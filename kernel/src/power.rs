@@ -101,8 +101,8 @@ pub(crate) fn idle() {
 /// # Safety
 /// The caller must be running in ring 0 on an `int 0x80` kernel stack after
 /// the IDT/PIC/PIT have been armed, with IF=0 and no live scheduler borrow or
-/// IRQ-shared lock. Only IRQ0 is unmasked; its handler does not reschedule a
-/// ring-0 frame. The outer syscall frame stays above the nested IRQ frames on
+/// IRQ-shared lock. Only IRQ0 and the lines of loaded drivers are unmasked;
+/// their handlers do not reschedule a ring-0 frame. The outer syscall frame stays above the nested IRQ frames on
 /// the same kernel stack and is never exposed to the IRQ handler.
 pub(crate) unsafe fn idle_syscall() {
     // The park is the metric's unit: one `sti; hlt; cli` spends at most one
@@ -158,8 +158,8 @@ pub(crate) fn window() {
     LAST.store(now, Ordering::Relaxed);
     crate::latency::open();
     // SAFETY: programs run, so the IDT, the PIC and the timer are set up, and
-    // only IRQ0 is unmasked. Its handler does not switch away from a ring-0
-    // frame and returns here; `cli` restores what the caller had. `sti` takes
+    // only IRQ0 and the lines of loaded drivers are unmasked. Their handlers do
+    // not switch away from a ring-0 frame and return here; `cli` restores what the caller had. `sti` takes
     // effect after the next instruction, hence the `nop`.
     unsafe { core::arch::asm!("sti", "nop", "cli", options(nostack)) };
     crate::latency::closed();
@@ -203,8 +203,9 @@ static WIDE_OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 fn let_in() {
     crate::latency::open();
     // SAFETY: only `wide_open` and `shut` call this, with programs running, so
-    // the IDT, the PIC and the timer are set up and only IRQ0 is unmasked. Its
-    // handler does not switch away from a ring-0 frame.
+    // the IDT, the PIC and the timer are set up, and only IRQ0 and the lines of
+    // loaded drivers are unmasked. Their handlers do not switch away from a
+    // ring-0 frame.
     unsafe { core::arch::asm!("sti", options(nostack)) };
 }
 

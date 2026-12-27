@@ -1,7 +1,7 @@
 //! Polled i8042 (PS/2) keyboard driver — the QEMU input path — plus
 //! the USB fallback for machines without one.
 //!
-//! # The MacBook reality (docs/hardware.md §2.1)
+//! # The MacBook reality
 //!
 //! The target's built-in keyboard is **USB HID, not PS/2**: it attaches
 //! to UHCI `00:1d.0` as Apple `05ac:021a/021b` ("Apple Internal Keyboard
@@ -10,7 +10,7 @@
 //! therefore serves the **QEMU path** — QEMU's `pc` machine always
 //! exposes an i8042 at ports `0x60`/`0x64`. On the MacBook, [`init`]
 //! fails soft: every wait is bounded, nothing panics, and input comes
-//! from the **UHCI + HID** driver instead (`crate::usb`, §2.7 step 7):
+//! from the **UHCI + HID** driver instead (`crate::usb`):
 //! [`poll_decoded`] reads the i8042 first and *also* drains the USB
 //! driver's translated set-1 byte stream, feeding the *same*
 //! `pc-keyboard` decoder — one decoder, one consumer, whichever wire
@@ -33,23 +33,23 @@
 //! nothing to type through. Because dispatch is unicast, one keystroke
 //! can only ever arrive via **one** of the two wires — draining both
 //! cannot double-type. On the real MacBook there is no i8042 at all
-//! (§2.1), so only the USB path exists there.
+//! so only the USB path exists there.
 //!
-//! # Scope (hardware.md §2.7 steps 2–3 — polled first, no IRQ)
+//! # Scope (polled first, no IRQ)
 //!
 //! - **Polled**: the shell loop calls [`next_char`] whenever the serial
 //!   UART has nothing to read. IRQ1 (vector 33) stays masked and no
-//!   interrupt handler exists yet — that is step 4 (§2.5), later.
+//!   interrupt handler exists yet — that is a later step.
 //! - Bring-up performs the read/modify/write of the controller config
-//!   byte from §2.3: set **bit 6 (KCC/translation)** so the wire
+//!   byte: set **bit 6 (KCC/translation)** so the wire
 //!   protocol is deterministic **scan code set 1** regardless of what
-//!   SeaBIOS/GRUB left behind (§2.2), set **bit 0 (IRQ1)** so the later
+//!   SeaBIOS/GRUB left behind, set **bit 0 (IRQ1)** so the later
 //!   handler has a configured source, clear **bit 1 (IRQ12)** and keep
 //!   the interfaces enabled. Aux (mouse) bytes are forwarded to
 //!   `crate::mouse` (which discards them until its opt-in WM mode initializes
 //!   AUX); IRQ12 never fires because the PIC masks it.
 //! - Command **`0xFE` is never sent** — QEMU treats it as a VM reset
-//!   request (§2.3).
+//!   request.
 //! - Decoding — make/break, sticky `E0` prefixes, Shift (both keys) and
 //!   CapsLock state, US layout — is the `pc-keyboard` crate
 //!   (`ScancodeSet1` + `Us104Key`), evaluated in
@@ -67,7 +67,7 @@ use pc_keyboard::{DecodedKey, HandleControl, PS2Keyboard, ScancodeSet1};
 const DATA_PORT: u16 = 0x60; // read: output buffer; write: data byte
 const STATUS_PORT: u16 = 0x64; // read: status register; write: command register
 
-// Status register bits (QEMU `KBD_STAT_*`, hardware.md §2.3).
+// Status register bits (QEMU `KBD_STAT_*`).
 const OBF: u8 = 0x01; // output buffer full — the poll bit
 const IBF: u8 = 0x02; // input buffer full — controller busy
 const AUX_OBF: u8 = 0x20; // pending byte is from the mouse channel
@@ -117,10 +117,10 @@ static AVAILABLE: AtomicBool = AtomicBool::new(false);
 static mut DECODER: PS2Keyboard<Us104Key, ScancodeSet1> =
     PS2Keyboard::new(ScancodeSet1::new(), Us104Key, HandleControl::Ignore);
 
-/// i8042 bring-up (hardware.md §2.3): bounded probe, flush, config
+/// i8042 bring-up: bounded probe, flush, config
 /// byte read/modify/write (IRQ1 + translation), interface enable,
 /// keyboard scan-enable. On failure it prints why and leaves the
-/// keyboard unavailable: the MacBook's expected outcome (§2.1), never
+/// keyboard unavailable: the MacBook's expected outcome, never
 /// a panic — the smoke test then fails on the missing `KEYBOARD_OK`.
 pub fn init() {
     match configure() {
@@ -252,7 +252,7 @@ pub(crate) fn waiting() -> bool {
 }
 
 /// One PS/2 byte → decoded key: controller check, AUX forwarding, or one
-/// keyboard scancode from port `0x60` (reading it also clears OBF, §2.2).
+/// keyboard scancode from port `0x60` (reading it also clears OBF).
 fn poll_ps2() -> Option<DecodedKey> {
     let st = status();
     if st & OBF == 0 {
@@ -275,9 +275,9 @@ fn poll_ps2() -> Option<DecodedKey> {
     decoder.process_keyevent(event)
 }
 
-/// The full §2.3 sequence, with every wait bounded.
+/// The full bring-up sequence, with every wait bounded.
 fn configure() -> Result<(), &'static str> {
-    // No controller? On the MacBook the ports float to 0xFF (§2.1).
+    // No controller? On the MacBook the ports float to 0xFF.
     if status() == 0xFF {
         return Err("status reads 0xFF");
     }
@@ -287,7 +287,7 @@ fn configure() -> Result<(), &'static str> {
     flush();
 
     // Read the config byte instead of assuming either firmware state —
-    // SeaBIOS/GRUB may have left translation on or off (§2.2 caveat).
+    // SeaBIOS/GRUB may have left translation on or off.
     if !send_cmd(CMD_READ_CFG) {
         return Err("read-config command not accepted");
     }
@@ -296,8 +296,8 @@ fn configure() -> Result<(), &'static str> {
     }
     let mut cfg = read_data();
 
-    // §2.3 step 3: IRQ1 + translation on; IRQ12 off; interfaces on.
-    // On QEMU this flips the byte stream to set 1 (§2.2).
+    // IRQ1 + translation on; IRQ12 off; interfaces on.
+    // On QEMU this flips the byte stream to set 1.
     cfg |= CFG_KBD_INT | CFG_TRANSLATE;
     cfg &= !(CFG_MOUSE_INT | CFG_KBD_DISABLE | CFG_MOUSE_DISABLE);
 
@@ -308,7 +308,7 @@ fn configure() -> Result<(), &'static str> {
         return Err("keyboard interface not enableable");
     }
 
-    // Belt and braces (§2.3 step 5): tell the keyboard to enable
+    // Belt and braces (last step): tell the keyboard to enable
     // scanning. QEMU's keyboard already scans, so a missing 0xFA ACK is
     // non-fatal — we bound the wait and move on.
     if write_data(KBD_ENABLE_SCAN) {
@@ -381,14 +381,14 @@ pub(crate) fn read_data() -> u8 {
 }
 
 /// Send a controller command to 0x64, waiting for IBF to clear first
-/// (§2.3 step 1 — a write while IBF is set is dropped by the chip).
+/// (a write while IBF is set is dropped by the chip).
 pub(crate) fn send_cmd(cmd: u8) -> bool {
     if !wait_ibf_clear() {
         return false;
     }
     // SAFETY: contract of this helper — caller established a live
     // controller via `configure`'s probe; `out` to 0x64 is the
-    // documented command interface. Never used for 0xFE (§2.3).
+    // documented command interface. Never used for 0xFE.
     unsafe { outb(STATUS_PORT, cmd) };
     true
 }
@@ -403,7 +403,7 @@ pub(crate) fn write_data(val: u8) -> bool {
     true
 }
 
-/// Drain whatever sits in the output buffer (§2.3 step 2), bounded.
+/// Drain whatever sits in the output buffer , bounded.
 /// This runs before mouse initialization, so stale AUX bytes are discarded;
 /// after initialization the normal poll above forwards them instead.
 fn flush() {

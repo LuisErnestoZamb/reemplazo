@@ -1,5 +1,5 @@
-//! `git ls-remote` over smart HTTP — milestone G2 of
-//! docs/git-ssh-deps.md: TLS to `github.com`, GET the
+//! `git ls-remote` over smart HTTP — milestone G2:
+//! TLS to `github.com`, GET the
 //! `git-upload-pack` advertisement of our public repo, parse it with
 //! the `git-pktline` crate, print the refs — the smoke test's
 //! `GIT_LSREMOTE_OK`. The chosen start oid (`HEAD`, else

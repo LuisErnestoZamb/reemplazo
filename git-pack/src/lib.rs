@@ -1,17 +1,16 @@
 //! git **packfile v2** decoding: the pure-protocol half of `git fetch`
-//! (milestone G3a of `docs/git-ssh-deps.md` §A.4 — the index-pack
+//! (milestone G3a — the index-pack
 //! offset table, delta resolution and `.idx` write of G3 build on this).
 //!
-//! # Why from scratch (dependency policy exception (a), docs §A.1.3)
+//! # Why from scratch (dependency policy exception (a))
 //!
 //! The only maintained pack implementation, `gix-pack`, is std-only
 //! (pulls `gix-tempfile`/`parking_lot`); no `no_std` pack codec exists
 //! on crates.io. The format is fully specified by git's pack-format
 //! page, so this crate implements it as a bounded, checked parser with
 //! adversarial tests — exactly the shape the project's parser rule
-//! demands. The two primitives it needs come from the reviewed crates
-//! of docs/git-ssh-deps.md §A.1 (dependency probes recorded in the
-//! G3a commit):
+//! demands. The two primitives it needs come from reviewed crates
+//! (dependency probes recorded in the G3a commit):
 //!
 //! - **`sha1` 0.11** (`default-features = false`) — object ids and the
 //!   pack trailer. `#![no_std]` unconditionally; verified building for
@@ -33,12 +32,10 @@
 //!   must match the bytes before it (fail-closed, checked before any
 //!   object is trusted). **Writing** is the additive [`write`] module
 //!   (G6 push): pack v2 of **full (non-delta) objects**, which
-//!   `receive-pack` accepts; delta *encoding* is explicitly deferred
-//!   (docs/git-ssh-deps.md §A.3 item 4).
+//!   `receive-pack` accepts; delta *encoding* is explicitly deferred.
 //! - **Thin packs are refused** ([`Error::ThinPack`]): a `REF_DELTA`
 //!   whose base is not an object of *this* pack is out of scope for v1
-//!   (per docs/git-ssh-deps.md fetch notes — the server is asked for a
-//!   full pack); it is reported, never guessed at.
+//!   (the server is asked for a full pack); it is reported, never guessed at.
 //! - **Caps** ([`Limits`]): 16 MiB per object, 256 MiB of decompressed
 //!   output in total, delta chains ≤ 50 deep, and an object count that
 //!   cannot exceed what the input size can hold (≥ 9 bytes/object floor:

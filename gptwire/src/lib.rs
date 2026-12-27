@@ -1,15 +1,14 @@
 //! GPT (GUID Partition Table) reader + writer — the installer's
-//! partition-table layer (docs/installer.md §2(3), §3.2, §4, milestone
-//! `INST_OK`).
+//! partition-table layer (milestone `INST_OK`).
 //!
 //! # Why this crate exists (dependency-policy exception (a))
 //!
-//! docs/installer.md §2(3) fixes the design: *partitioning/formatting is
+//! The design: *partitioning/formatting is
 //! implemented in the installer itself — "the OS partitions itself" is
 //! not a shortcut, it is the only option* (no `sfdisk`/`gdisk` in the
-//! tools image, nothing on the target but our own kernel), and §3.2
-//! budgets the CRC32 as "~20-line table-driven CRC32 — we have no CRC32
-//! today". So: from-scratch, `#![no_std]`, `#![forbid(unsafe_code)]`,
+//! tools image, nothing on the target but our own kernel), and the CRC32
+//! is a few lines of glue we had nowhere else. So:
+//! from-scratch, `#![no_std]`, `#![forbid(unsafe_code)]`,
 //! zero dependencies — pure byte arithmetic over a [`Device`] the
 //! caller supplies, which is exactly what makes it host-testable
 //! (`tests/hostile.rs` feeds crafted in-memory images, including ones
@@ -224,14 +223,14 @@ impl Guid {
 }
 
 /// `Microsoft basic data partition` — `EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`
-/// (the type docs/installer.md §3.2 gives p2; the GUID is the standard
+/// (the type the installer gives p2; the GUID is the standard
 /// one, confirmed against Microsoft's `PARTITION_BASIC_DATA_GUID`).
 pub const TYPE_BASIC_DATA: Guid = Guid([
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
 ]);
 
 /// `BIOS boot partition` — `21686148-6449-6E6F-744E-656564454649`
-/// (docs/installer.md §3.2's p1; GRUB's `grub-bios-setup` writes
+/// (the installer's p1; GRUB's `grub-bios-setup` writes
 /// `core.img` into exactly this type of partition per the GRUB manual
 /// §BIOS installation).
 pub const TYPE_BIOS_GRUB: Guid = Guid([
@@ -746,7 +745,7 @@ fn build_header(buf: &mut [u8; SECTOR as usize], spec: HeaderSpec) {
 /// the partition the computer starts from, marked active.
 ///
 /// The MacBook2,1 starts Debian from a table of this shape; whether it starts
-/// this system from ours is untried (docs/hardware.md, Fase C). GPT readers
+/// this system from ours is untried. GPT readers
 /// still see the `0xEE` record. `None` when the numbers do not fit an MBR.
 pub fn hybrid_records(first_lba: u64, last_lba: u64, mbr_type: u8) -> Option<[u8; 64]> {
     let first = u32::try_from(first_lba).ok().filter(|first| *first >= 2)?;

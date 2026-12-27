@@ -10,8 +10,9 @@
 //! the person's place, and is refused. Then the service does not know the credential any
 //! more, the search ends, and its place among the processes is free again. The
 //! next boot has no network and still has the driver, and the last one finds it
-//! damaged on the disk. In no boot is a driver said to work: nothing loads one
-//! yet.
+//! damaged on the disk. In no boot is a driver said to work: what the service
+//! gives is no module, and the system does not start it (`smoke-trial` has real
+//! ones).
 //!
 //! What the kernel lets DRIVERS alone see and do can only be tried with DRIVERS
 //! in a tab, and the desktop for people does not list it. So this lane's image
@@ -152,6 +153,10 @@ impl Lane<'_> {
             let sound = sound(&desk.observer.lines)?;
             let line = format!("drivers: {sound} {line}");
             desk.observer.wait_line(&line, Instant::now() + STEP)?;
+            if state == STORED {
+                let not_started = "drivers: hda 8 is not started: ";
+                desk.wait_line(0, not_started, STEP)?;
+            }
             desk.driver_state("state", &sound, state, None)?;
             // Nothing waits for the service.
             let over = "drivers: nothing more to look for";

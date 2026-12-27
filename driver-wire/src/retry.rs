@@ -1,4 +1,4 @@
-//! When the service may be asked again (§ 2): not before it says, and with
+//! When the service may be asked again: not before it says, and with
 //! growing waits when it does not answer.
 
 /// The wait when the service names none, and the first one after a failure.

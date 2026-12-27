@@ -14,8 +14,7 @@ pub const NOT_USTAR: &str = "payload is not a ustar archive";
 
 /// Parse a POSIX **ustar** archive in place, filling `files` with
 /// slices of `archive`. Bounded and validated per header (the values
-/// below were pinned against real `bsdtar --format ustar` output, see
-/// docs/installer.md §8.4):
+/// below were pinned against real `bsdtar --format ustar` output):
 ///
 /// - a full 512-byte header must be inside the buffer, an all-zero
 ///   block ends the archive,

@@ -213,6 +213,20 @@ pub(crate) fn alloc_for_program(layout: Layout) -> Option<NonNull<u8>> {
     heap.allocate_first_fit(layout).ok()
 }
 
+/// Give back what [`alloc_for_program`] gave, with the same size and alignment.
+/// For a loaded driver's memory: `driver_load::resources` keeps those numbers.
+pub(crate) fn free_for_program(at: usize, size: usize, align: usize) {
+    let (Some(memory), Ok(layout)) = (
+        NonNull::new(at as *mut u8),
+        Layout::from_size_align(size, align),
+    ) else {
+        return;
+    };
+    // SAFETY: the ledger entry was made from an allocation of exactly this
+    // layout, and is taken out of it once, before this call.
+    unsafe { ALLOCATOR.lock().deallocate(memory, layout) };
+}
+
 #[global_allocator]
 static ALLOCATOR: IrqCell = IrqCell::empty();
 

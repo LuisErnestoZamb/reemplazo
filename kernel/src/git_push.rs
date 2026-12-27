@@ -1,5 +1,5 @@
 //! `git push` over smart HTTP — milestone **G5** of the agent plan
-//! (docs/git-ssh-deps.md §A.4 row **G6**, `GIT_PUSH_OK`).
+//! (`GIT_PUSH_OK`).
 //!
 //! # What it does
 //!
@@ -43,7 +43,7 @@
 //! host-side validation that runs after QEMU exits (the pack is decoded
 //! with `git-pack` and with real host `git`; see xtask). Real GitHub
 //! needs credentials and a real certificate path, so that push stays
-//! pending (docs/git-ssh-deps.md §A.4).
+//! pending.
 //!
 //! # Bounds
 //!

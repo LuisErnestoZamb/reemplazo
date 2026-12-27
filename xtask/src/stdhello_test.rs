@@ -685,7 +685,7 @@ struct Scan {
 /// The gate runs **before** the artifact is read (fail closed): the
 /// `rep bsf`/`rep bsr` alias allowance below exists only because
 /// [`target_cfg_gate`] proved the toolchain enabled no post-v1 feature.
-fn scan_isa(root: &Path, elf: &Path) -> Result<String, String> {
+pub(crate) fn scan_isa(root: &Path, elf: &Path) -> Result<String, String> {
     let gate = target_cfg_gate(root)?;
     let disassembly = disassemble(elf)?;
     let scan = scan_disassembly(&disassembly, &gate)?;

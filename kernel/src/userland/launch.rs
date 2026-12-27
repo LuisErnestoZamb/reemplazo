@@ -13,7 +13,7 @@ use mmpolicy::apps::{MAX_PATH, Name};
 
 use super::spawn::{self, ARGV_STRINGS_CAP};
 use super::syscall::EFAULT;
-use super::{apps, sched, slots, turn};
+use super::{access, apps, sched, slots, turn};
 
 /// What a process has to load.
 #[derive(Clone, Copy)]
@@ -97,6 +97,7 @@ fn program(pid: u32) -> Result<sched::Program, i64> {
     let operation = turn::Operation::begin();
     let file = apps::open(&order.name)?;
     let read = clock.elapsed();
+    access::wait_for_roots(pid, order.parent);
     if turn::dying() {
         return Err(0);
     }

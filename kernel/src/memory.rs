@@ -183,6 +183,38 @@ pub fn free(frame: Frame) {
     set_frame(frame.0, false);
 }
 
+/// Hand out `count` frames in one piece, the lowest there are, and say where
+/// they start. They go back one by one, with [`free`]. With interrupts off: the
+/// search and the claim are two steps.
+pub fn alloc_contiguous(count: u64) -> Option<u64> {
+    if count == 0 {
+        return None;
+    }
+    let (mut start, mut len) = (0, 0);
+    let mut frame = 0;
+    while frame < TOTAL_FRAMES {
+        if frame % 64 == 0 && BITMAP[(frame / 64) as usize].load(Ordering::Relaxed) == u64::MAX {
+            len = 0;
+            frame += 64;
+            continue;
+        }
+        if is_used(frame) {
+            len = 0;
+        } else {
+            if len == 0 {
+                start = frame;
+            }
+            len += 1;
+            if len == count {
+                (start..=frame).for_each(|n| set_frame(n, true));
+                return Some(start * FRAME_SIZE);
+            }
+        }
+        frame += 1;
+    }
+    None
+}
+
 /// Number of frames currently free (cross-checked against [`alloc`] in
 /// [`selftest`]). The shell's `meminfo` builtin reports it.
 pub fn free_count() -> u64 {

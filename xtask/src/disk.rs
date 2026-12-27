@@ -68,7 +68,7 @@ const SOURCE_STAMP: fat::Stamp = fat::Stamp {
 // shared `gptwire` crate, only the numeric layout is re-stated here —
 // the same duplication pattern as the probe magics above, and this
 // test is exactly what catches the two sides drifting apart.)
-const P1_FIRST_LBA: u64 = 2048; // bios_grub: 1 MiB @ 1 MiB (§3.2)
+const P1_FIRST_LBA: u64 = 2048; // bios_grub: 1 MiB @ 1 MiB
 const P1_LAST_LBA: u64 = 4095;
 const P2_FIRST_LBA: u64 = 4096; // data partition: rest of the disk
 
@@ -493,8 +493,8 @@ impl fat::BlockDevice for PartSlice<'_> {
     }
 }
 
-/// G6 host-side proof of the **pushed pack** (docs/git-ssh-deps.md §A.4
-/// row G6). The in-container mock captured the bytes the guest actually
+/// G6 host-side proof of the **pushed pack**. The in-container mock captured
+/// the bytes the guest actually
 /// uploaded (`push-capture.bin`); this function:
 ///
 /// 1. frames the captured HTTP request (`POST /git-receive-pack`,
@@ -1019,7 +1019,7 @@ fn installed_programs<D: fat::BlockDevice>(
 }
 
 /// Host-side verification of `target.img` after the VM passed —
-/// docs/installer.md §7.3's "assert after QEMU exits". Parses the
+/// asserted after QEMU exits. Parses the
 /// GPT with `gptwire` (independent of the kernel process that wrote
 /// it — a different process, and the kernel's own write already had
 /// to survive `gptwire::read` *inside the guest* first), checks the
@@ -1190,7 +1190,8 @@ pub(crate) fn old_start(path: &Path) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// The files' partition of an installed image, for `filestore`.
+/// The files' partition of an installed image, for `filestore`, or the one for
+/// drivers.
 pub(crate) struct FilesPart {
     path: std::path::PathBuf,
     first: u64,
@@ -1198,18 +1199,28 @@ pub(crate) struct FilesPart {
 
 impl FilesPart {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        Self::find(path, filestore::PARTITION_TYPE.to_bytes()).map(|(part, _)| part)
+    }
+
+    /// The partition for drivers, and its sectors, for `driver_wire::store`.
+    pub(crate) fn drivers(path: &Path) -> Result<(Self, u32), String> {
+        Self::find(path, driver_wire::store::PARTITION_TYPE)
+    }
+
+    fn find(path: &Path, kind: [u8; 16]) -> Result<(Self, u32), String> {
         let data =
             std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let gpt = gptwire::read(&MemImage::from_vec(data)).map_err(|e| format!("GPT: {e:?}"))?;
         let part = gpt
             .partitions()
             .iter()
-            .find(|p| p.type_guid == filestore::PARTITION_TYPE)
-            .ok_or("no partition for the files")?;
-        Ok(Self {
-            path: path.into(),
-            first: part.first_lba,
-        })
+            .find(|p| p.type_guid.to_bytes() == kind)
+            .ok_or("the disk has no such partition")?;
+        let sectors = u32::try_from(part.last_lba - part.first_lba + 1)
+            .map_err(|_| "the partition is too large")?;
+        let first = part.first_lba;
+        let path = path.into();
+        Ok((Self { path, first }, sectors))
     }
 
     fn at(&self, sector: u32) -> std::io::Result<std::fs::File> {
@@ -1293,8 +1304,8 @@ impl filestore::Disk for FilesPart {
     }
 }
 
-/// Host-side proof of I1b's **bootability bytes** (docs/installer.md
-/// §8.6): rebuild what the kernel's `install_grub` must have written
+/// Host-side proof of I1b's **bootability bytes**:
+/// rebuild what the kernel's `install_grub` must have written
 /// from the ISO-build artifacts (`target/iso-root/boot/grubpayload.bin`
 /// = `boot.img ‖ core.img`, produced by `grub-mkimage` in the tools
 /// image) and compare it with the image on disk:

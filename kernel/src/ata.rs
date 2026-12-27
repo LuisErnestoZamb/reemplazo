@@ -1,5 +1,5 @@
 //! PIO-mode ATA block driver for the legacy primary channel — the
-//! installer's storage foundation (docs/installer.md, milestone `BLK_OK`).
+//! installer's storage foundation (milestone `BLK_OK`).
 //!
 //! Scope and documented limits:
 //!
@@ -80,7 +80,7 @@ const MAGIC: &[u8] = b"reemplazo-disk-v1";
 /// a disk that carries this marker (fail-closed — an unmarked second disk is
 /// ignored, never wiped). Only on the install screen can a person allow
 /// another disk, with two typed words (D-62). The shell's `install <id>`
-/// (docs/installer.md §7.1) checks this same marker before it writes.
+/// checks this same marker before it writes.
 ///
 /// It doubles as the text the shell prints when it *refuses* an
 /// unmarked disk ([`TARGET_MARKER_TEXT`]) — one literal, so the
@@ -376,7 +376,7 @@ pub(crate) fn probe() -> Option<Drive> {
 
 /// Both units on the primary channel that answer `IDENTIFY`, in unit
 /// order — the read-only inventory behind the shell's `disks`/`install`
-/// builtins (docs/installer.md §7.1). Unlike [`probe`]/[`probe_target`]
+/// builtins. Unlike [`probe`]/[`probe_target`]
 /// this neither prints nor filters on LBA0: an unmarked disk belongs in
 /// the *listing* (it just can never be installed onto — the marker
 /// check is the caller's, via [`has_magic`]/[`has_target_magic`]).

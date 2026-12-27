@@ -1,6 +1,5 @@
 //! git **tree** and **commit** object parsing — the object formats a
-//! fetch's root commit is walked through (`G3`, docs/git-ssh-deps.md
-//! §A.4).
+//! fetch's root commit is walked through (`G3`).
 //!
 //! Additive companion to the pack decoder: the pack crate already owns
 //! every hostile-input parser (see the crate root), and the kernel that

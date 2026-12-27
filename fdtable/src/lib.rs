@@ -11,7 +11,7 @@
 //!
 //! An end carries at most [`MAX_END_OWNERS`] owners: the process that created
 //! the pipe, plus the one child it handed the end to at spawn time
-//! (`docs/std-port-plan.md` §S3). [`NO_OWNER`] (`u32::MAX`) means *nobody*.
+//! . [`NO_OWNER`] (`u32::MAX`) means *nobody*.
 //!
 //! | transition | result |
 //! |---|---|

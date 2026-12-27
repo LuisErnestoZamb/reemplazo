@@ -14,7 +14,8 @@ pub enum State {
     /// Checked, but the disk did not store it yet. The system tries again, and
     /// so does a yes of the person.
     Waiting = 5,
-    /// On the disk, checked in this boot, and not loaded (issue #46).
+    /// On the disk, and checked in this boot. Whether it runs is in the answer of
+    /// `driver_info`.
     Stored = 6,
     /// Not used, for the record's reason.
     Refused = 7,

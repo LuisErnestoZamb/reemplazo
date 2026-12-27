@@ -84,7 +84,12 @@ mod tests {
         let machine = block_after(&syscall, "fn dispatch_machine(", "syscall.rs");
         let refuse = "if !super::driver_work::is_desktop(super::sched::current_pid()) {";
         let refused = index_of(machine, refuse, "dispatch_machine");
-        for call in ["sys_power_off()", "sys_sshd_state(", "sys_kernel_log_read("] {
+        for call in [
+            "sys_power_off()",
+            "sys_sshd_state(",
+            "sys_kernel_log_read(",
+            "access::sys_change(",
+        ] {
             assert!(refused < index_of(machine, call, "dispatch_machine"));
         }
         let off = block_after(&syscall, "fn sys_power_off(", "syscall.rs");
@@ -113,6 +118,38 @@ mod tests {
         let launch = code("kernel/src/userland/launch.rs");
         let start = block_after(&launch, "fn start(", "launch.rs");
         index_of(start, "launch.name = Some(name)", "start");
+    }
+
+    /// A program is refused before it can learn whether the file exists.
+    #[test]
+    fn a_program_uses_only_the_files_it_was_given() {
+        let fs = code("kernel/src/userland/fs.rs");
+        for (call, check) in [
+            ("fn sys_open(", "access::check(bytes)"),
+            ("fn sys_unlink(", "access::check(path)"),
+            ("fn sys_rename(", "access::check(old).and_then("),
+        ] {
+            let body = block_after(&fs, call, "fs.rs");
+            assert!(index_of(body, check, call) < index_of(body, "vfs::check_parent(", call));
+        }
+        let rename = block_after(&fs, "fn sys_rename(", "fs.rs");
+        index_of(rename, "access::check_new(new)", "sys_rename");
+        let create = block_after(&fs, "fn create(", "fs.rs");
+        index_of(create, "access::check_new(path)?;", "create");
+        let release = block_after(&fs, "fn release_pid(", "fs.rs");
+        index_of(release, "access::release_pid(pid);", "release_pid");
+        let spawn = code("kernel/src/userland/spawn.rs");
+        let path = block_after(&spawn, "fn spawn_path(", "spawn.rs");
+        let check = index_of(path, "access::check(path)?;", "spawn_path");
+        assert!(check < index_of(path, "vfs::lookup(", "spawn_path"));
+        let access = code("kernel/src/userland/access.rs");
+        let check = block_after(&access, "fn check(", "access.rs");
+        index_of(check, "is_desktop(pid) ||", "check");
+        index_of(check, "unwrap_or(false)", "check");
+        let launch = code("kernel/src/userland/launch.rs");
+        let program = block_after(&launch, "fn program(", "launch.rs");
+        let wait = index_of(program, "access::wait_for_roots(", "program");
+        assert!(wait < index_of(program, "turn::dying()", "program"));
     }
 
     #[test]

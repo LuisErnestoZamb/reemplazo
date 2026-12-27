@@ -18,8 +18,9 @@
 //! process even though this file cannot touch `Process.fds` directly.
 //!
 //! Errnos are the ABI's existing set — `EINVAL` for a bad path/fd/flags,
-//! `EFAULT` for a refused user buffer, `EPERM` for a path escape or a
-//! permission violation, `ENOSYS` for an unowned number.
+//! `EFAULT` for a refused user buffer, `EPERM` for a path escape, a path that
+//! the process may not use ([`access`]) or a permission violation, `ENOSYS` for
+//! an unowned number.
 
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
@@ -28,7 +29,7 @@ use super::sched::current_pid;
 use super::slots;
 use super::syscall::{EINVAL, EIO, EPERM};
 use super::userptr;
-use super::{storage, vfs};
+use super::{access, storage, vfs};
 
 // --- Stable syscall numbers (mirrored in `userlib`) ----------------------
 /// `open(path: *const u8, len: u64, flags: u64) -> fd`
@@ -142,6 +143,11 @@ fn writable(flags: u16) -> bool {
     access == O_WRONLY || access == O_RDWR
 }
 
+fn create(path: &[u8]) -> Result<usize, i64> {
+    access::check_new(path)?;
+    vfs::create(path)
+}
+
 #[inline(never)]
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     if flags & !FLAG_MASK != 0 || flags & 3 == 3 {
@@ -154,12 +160,16 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
         Ok(b) => b,
         Err(e) => return e,
     };
+    // First, so that the answer does not tell what exists.
+    if let Err(e) = access::check(bytes) {
+        return e;
+    }
     if let Err(e) = vfs::check_parent(bytes) {
         return e;
     }
     let slot = match vfs::lookup(bytes) {
         Ok(s) => s,
-        Err(EINVAL) if flags & O_CREAT != 0 => match vfs::create(bytes) {
+        Err(EINVAL) if flags & O_CREAT != 0 => match create(bytes) {
             Ok(s) => {
                 storage::forget_name(s);
                 s
@@ -364,6 +374,9 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> i64 {
         Ok(bytes) => bytes,
         Err(errno) => return errno,
     };
+    if let Err(errno) = access::check(path) {
+        return errno;
+    }
     if let Err(errno) = vfs::check_parent(path) {
         return errno;
     }
@@ -397,6 +410,9 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> i64 {
         Ok(bytes) => bytes,
         Err(errno) => return errno,
     };
+    if let Err(errno) = access::check(old).and_then(|()| access::check_new(new)) {
+        return errno;
+    }
     if let Err(errno) = vfs::check_parent(old) {
         return errno;
     }
@@ -427,6 +443,7 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> i64 {
     }
 }
 
+/// `fd` names a directory that [`sys_open`] let this process open.
 #[inline(never)]
 fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
     let Some(entry) = find_fd(fd, current_pid()) else {
@@ -494,6 +511,7 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
 /// Uses slot-based indexing (decoded from PID) to match entries created
 /// during sys_open.
 pub fn release_pid(pid: u32) -> bool {
+    access::release_pid(pid);
     let wrote = has_unsaved(pid);
     for entry in open_files(pid) {
         entry.used.store(0, Ordering::Relaxed);

@@ -25,11 +25,12 @@ pub(crate) fn nic_is_off() {
     NIC.store(0, Ordering::Relaxed);
 }
 
-/// True only for a device a driver in this kernel brought up in this boot.
+/// True only for a device that a driver brought up in this boot, one in this
+/// kernel or one that was loaded.
 /// The AR5418 is not here: its identity probe is not a working driver (#27).
 pub(crate) fn covers(dev: &pci::Device) -> bool {
     let id = u32::from(dev.vendor_id) << 16 | u32::from(dev.device_id);
-    id == NIC.load(Ordering::Relaxed)
+    id == NIC.load(Ordering::Relaxed) || crate::driver_host::drives(dev.location)
 }
 
 /// True for a device this kernel cannot drive. Bridges and performance

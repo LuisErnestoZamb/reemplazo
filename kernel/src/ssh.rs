@@ -1,4 +1,4 @@
-//! SSH milestones S2+S3 (+ S5's harness client) (docs/git-ssh-deps.md §B.4): full key exchange
+//! SSH milestones S2+S3 (+ S5's harness client): full key exchange
 //! over **one** TCP connection against `github.com:22` — banners →
 //! `SSH_MSG_KEXINIT` negotiation (the smoke's `SSH_KEXINIT_OK`, at
 //! the same point as S1) → `curve25519-sha256` KEX → `ssh-ed25519`
@@ -15,14 +15,14 @@
 //!
 //! All wire parsing/encoding lives in the `ssh-wire` crate
 //! (from-scratch under dependency-policy exception (a) — justified in
-//! docs/git-ssh-deps.md §B.2 and in that crate's docs; zero
+//! that crate's docs; zero
 //! dependencies for its shipped code, adversarially tested on the
 //! host). This module drives the fourth TCP socket through the same
 //! fail-closed, every-loop-bounded pattern as `netstack::plain_get_smoke`,
 //! and implements [`ssh_wire::PacketProtector`] over audited
 //! primitives only — SHA-256, HMAC-SHA256, AES-CTR, X25519, Ed25519
 //! come from `sha2`/`hmac`/`aes`+`ctr`/`x25519-dalek`/`ed25519-dalek`
-//! (§B.1, reviewed in the S2 commit); the KDF, mpint encoding, packet
+//! (reviewed in the S2 commit); the KDF, mpint encoding, packet
 //! framing and MAC composition are RFC glue, never hand-rolled crypto.
 //!
 //! Protocol shape (RFC4253 §8/§7.2/§6, RFC8731 §3, RFC8308):
@@ -219,8 +219,8 @@ pub fn auth_cmd(stack: &mut Stack, seed: [u8; 32]) {
     session(stack, &ep, AuthKey::Seed(seed), false, Job::AuthOnly);
 }
 
-/// The SSH server proof harness' client (docs/git-ssh-deps.md §B.4 row
-/// S5): connect to the peer VM's sshd at the slirp gateway
+/// The SSH server proof harness' client (S5):
+/// connect to the peer VM's sshd at the slirp gateway
 /// (`10.0.2.2:2222` — QEMU's `hostfwd` on the container loopback
 /// forwards it to the server VM's guest :2222), authenticate with the
 /// key on this VM's disk, `exec echo SSHD_EXEC_OK` and print the
@@ -398,8 +398,7 @@ enum HostKey {
     /// proved possession of the private half), the key and its
     /// fingerprint are printed so the operator sees what was trusted,
     /// and nothing is persisted. A `known_hosts` file plus the
-    /// "host key changed!" warning needs the filesystem milestone —
-    /// see docs/git-ssh-deps.md §B.4 row S5.
+    /// "host key changed!" warning needs the filesystem milestone.
     Tofu,
 }
 
@@ -616,7 +615,7 @@ fn session(stack: &mut Stack, ep: &Endpoint, keys: AuthKey, markers: bool, job: 
     // 4. The server's KEXINIT: accumulate (smoltcp hands us whatever
     //    is ready), validate framing on every step, hash I_S, then
     //    intersect per RFC4253 §7.1 — refuse to continue unless every
-    //    §B.3 must-have was agreed (`FATAL`, never "continue anyway").
+    //    must-have was agreed (`FATAL`, never "continue anyway").
     let (s, e, consumed) = recv_plain(stack, handle, rx, &mut got, ssh_wire::BLOCK_SIZE);
     let negotiated = {
         let Some(payload) = rx.get(s..e) else {
@@ -683,7 +682,7 @@ fn session(stack: &mut Stack, ep: &Endpoint, keys: AuthKey, markers: bool, job: 
     // 5. SSH_MSG_KEXDH_INIT: a fresh X25519 keypair per connection
     //    from the boot CSPRNG (32 bytes = 8 draws — never
     //    `random_from_rng`, which would drag in rand_core feature/
-    //    version juggling; docs §B.1).
+    //    version juggling).
     let mut priv_bytes = [0u8; 32];
     for chunk in priv_bytes.chunks_mut(4) {
         chunk.copy_from_slice(&crate::entropy::boot_entropy().to_le_bytes());
