@@ -239,6 +239,7 @@ fn poll_decoded() -> Option<DecodedKey> {
     // one translated set-1 byte into the same decoder — `usbwire` did
     // the usage→set-1 translation, `pc-keyboard` still owns decoding.
     crate::usb::poll();
+    crate::usb::poll_consumer();
     let byte = crate::usb::next_scancode()?;
     // SAFETY: see the function docs — one consumer at a time.
     let decoder = unsafe { &mut *core::ptr::addr_of_mut!(DECODER) };

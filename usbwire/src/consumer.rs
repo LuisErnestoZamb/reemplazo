@@ -13,7 +13,10 @@
 //! Tables §15 (Consumer page).
 
 use crate::special::MediaKey;
-use crate::{Error, MAX_REPORT_DESCRIPTOR_LEN};
+use crate::{
+    EndpointDescriptor, Error, HidPointer, MAX_REPORT_DESCRIPTOR_LEN, find_hid_interfaces,
+    find_plain_hid_endpoint,
+};
 
 /// Usage page 0x0C, usage 0x01, as one 32-bit usage.
 const CONSUMER_CONTROL: u32 = 0x000C_0001;
@@ -36,6 +39,45 @@ const MAX_REPORT_IDS: usize = 16;
 const MAX_USAGE_RANGES: usize = 64;
 const MAX_PUSHES: usize = 4;
 const MAX_COLLECTION_DEPTH: u8 = 16;
+
+/// How many interfaces of one device are looked at.
+pub const MAX_CANDIDATES: usize = 4;
+
+/// An interface that may be a consumer control. Only its report descriptor
+/// tells: [`ConsumerKeys::parse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Candidate {
+    pub interface_number: u8,
+    pub endpoint: EndpointDescriptor,
+    /// Never 0 and at most [`MAX_REPORT_DESCRIPTOR_LEN`].
+    pub report_descriptor_length: u16,
+}
+
+/// The HID interfaces of a configuration that have no boot protocol, a usable
+/// endpoint and a report descriptor. A configuration that breaks a rule has
+/// none.
+pub fn candidates(config: &[u8]) -> [Option<Candidate>; MAX_CANDIDATES] {
+    let mut interfaces = [HidPointer {
+        interface_number: 0,
+        protocol: 0,
+        report_descriptor_length: 0,
+    }; MAX_CANDIDATES];
+    let mut found = [None; MAX_CANDIDATES];
+    let count = find_hid_interfaces(config, &mut interfaces).unwrap_or(0);
+    for (slot, interface) in found.iter_mut().zip(&interfaces[..count]) {
+        if interface.protocol != 0 || interface.report_descriptor_length == 0 {
+            continue;
+        }
+        *slot = find_plain_hid_endpoint(config, interface.interface_number)
+            .ok()
+            .map(|endpoint| Candidate {
+                interface_number: interface.interface_number,
+                endpoint,
+                report_descriptor_length: interface.report_descriptor_length,
+            });
+    }
+    found
+}
 
 /// One input field with at least one media key.
 #[derive(Clone, Copy)]
@@ -438,6 +480,70 @@ mod tests {
         0x15, 0x00, 0x26, 0x3C, 0x02, 0x19, 0x00, 0x2A, 0x3C, 0x02, // 0..=0x23C
         0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xC0,
     ];
+
+    /// The shape issue #33 gives for `05ac:021b`: keyboard, trackpad,
+    /// consumer control. `(protocol, packet size, report descriptor length)`
+    /// for each interface; the lengths are made up.
+    const APPLE: [(u8, u8, u8); 3] = [(1, 10, 75), (2, 64, 52), (0, 1, 23)];
+
+    fn configuration(interfaces: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut config = std::vec![9, 2, 0, 0, interfaces.len() as u8, 1, 0, 0xA0, 50];
+        for (n, (protocol, packet, report)) in interfaces.iter().enumerate() {
+            let n = n as u8;
+            config.extend([9, 4, n, 0, 1, 3, u8::from(*protocol != 0), *protocol, 0]);
+            config.extend([9, 0x21, 0x11, 1, 0, 1, 0x22, *report, 0]);
+            config.extend([7, 5, 0x81 + n, 3, *packet, 0, 10]);
+        }
+        config[2] = config.len() as u8;
+        config
+    }
+
+    #[test]
+    fn only_the_interface_without_boot_protocol_is_a_candidate() {
+        let config = configuration(&APPLE);
+        let found: Vec<_> = candidates(&config).into_iter().flatten().collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].interface_number, 2);
+        assert_eq!(found[0].endpoint.address, 0x83);
+        assert_eq!(found[0].endpoint.max_packet_size, 1);
+        assert_eq!(found[0].report_descriptor_length, 23);
+        // Asking for one that has a boot protocol finds nothing.
+        for n in [0, 1, 3] {
+            assert_eq!(
+                find_plain_hid_endpoint(&config, n),
+                Err(Error::NoInterruptIn)
+            );
+        }
+        // A keyboard alone, as QEMU's.
+        assert_eq!(
+            candidates(&configuration(&APPLE[..1])),
+            [None; MAX_CANDIDATES]
+        );
+    }
+
+    #[test]
+    fn a_broken_interface_is_no_candidate() {
+        let good = configuration(&APPLE);
+        let last = good.len() - 25; // the third interface
+        for (at, value) in [
+            (last + 3, 1),       // another alternate setting
+            (last + 4, 2),       // an endpoint that is not there
+            (last + 5, 0xFF),    // not HID
+            (last + 9 + 7, 0),   // no report descriptor
+            (last + 18 + 2, 3),  // OUT
+            (last + 18 + 3, 2),  // bulk
+            (last + 18 + 4, 0),  // empty packets
+            (last + 18 + 4, 65), // larger than full speed allows
+            (last + 18 + 6, 0),  // no interval
+        ] {
+            let mut config = good.clone();
+            config[at] = value;
+            assert_eq!(candidates(&config), [None; MAX_CANDIDATES], "{at} {value}");
+        }
+        for cut in 0..good.len() {
+            assert_eq!(candidates(&good[..cut]), [None; MAX_CANDIDATES]);
+        }
+    }
 
     fn wrap(body: &[u8]) -> Vec<u8> {
         let mut desc = EJECT[..6].to_vec();
