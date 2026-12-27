@@ -381,6 +381,20 @@ pub fn find_geyser_trackpad(buf: &[u8], interface_number: u8) -> Result<GeyserTr
     }
 }
 
+/// The interrupt-IN endpoint of a HID interface **without** boot protocol
+/// (class 3, protocol 0, alternate setting 0) with this `bInterfaceNumber`.
+/// The framing and endpoint rules are [`find_boot_mouse`]'s. A configuration
+/// without such an interface is [`Error::NoInterruptIn`].
+pub fn find_plain_hid_endpoint(
+    buf: &[u8],
+    interface_number: u8,
+) -> Result<EndpointDescriptor, Error> {
+    match find_interface(buf, Target::Hid(interface_number))? {
+        Selected::Hid(0, endpoint) => Ok(endpoint),
+        _ => Err(Error::NoInterruptIn),
+    }
+}
+
 /// Which interface one configuration walk selects.
 #[derive(Clone, Copy)]
 enum Target {
@@ -388,6 +402,8 @@ enum Target {
     Boot(u8),
     /// The geyser 3/4 trackpad interface with this `bInterfaceNumber`.
     GeyserTrackpad(u8),
+    /// The HID interface with this `bInterfaceNumber`, whatever its protocol.
+    Hid(u8),
 }
 
 /// What one walk selected.
@@ -395,6 +411,8 @@ enum Selected {
     Keyboard(BootKeyboard),
     Mouse(BootMouse),
     Trackpad(GeyserTrackpad),
+    /// Its protocol and its endpoint.
+    Hid(u8, EndpointDescriptor),
 }
 
 /// The shared descriptor walk: exactly one of the public finders, selected by
@@ -511,6 +529,7 @@ fn find_interface(buf: &[u8], target: Target) -> Result<Selected, Error> {
         Target::Boot(2) => Error::NotBootMouse,
         Target::Boot(_) => Error::NotBootKeyboard,
         Target::GeyserTrackpad(_) => Error::NotGeyserTrackpad,
+        Target::Hid(_) => Error::NoInterruptIn,
     })
 }
 
@@ -578,6 +597,7 @@ impl CurIface {
             Target::GeyserTrackpad(number) => {
                 self.class == 0x03 && self.protocol == 2 && self.number == number
             }
+            Target::Hid(number) => self.class == 0x03 && self.number == number,
         }
     }
 
@@ -587,6 +607,10 @@ impl CurIface {
             Target::Boot(2) => self.finish_mouse(config_value).map(Selected::Mouse),
             Target::Boot(_) => self.finish_keyboard(config_value).map(Selected::Keyboard),
             Target::GeyserTrackpad(_) => self.finish_geyser(config_value).map(Selected::Trackpad),
+            // Nothing in the checks of a mouse is about its protocol.
+            Target::Hid(_) => self
+                .finish_mouse(config_value)
+                .map(|found| Selected::Hid(self.protocol, found.endpoint)),
         }
     }
 

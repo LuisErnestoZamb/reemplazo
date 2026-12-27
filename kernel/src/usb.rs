@@ -15,10 +15,16 @@
 //!   The wait for a frame, which the timer tick may need, goes by the TSC.
 //!   With IF=1 the tick deadline requires a live IRQ0; with IF=0 the
 //!   iteration cap bounds the spin even though the PIT cannot advance.
-//! - **Boot keyboard only.** HID *report descriptors* are declared in
-//!   the config but never fetched or parsed (`usbwire` carries their
-//!   length only) — the boot interface fixes the report at 8 bytes
+//! - **Boot keyboard only.** The keyboard's own HID *report descriptor* is
+//!   declared in the config but never fetched or parsed (`usbwire` carries
+//!   its length only) — the boot interface fixes the report at 8 bytes
 //!   (HID 1.11 §7.1).
+//! - **The keyboard's consumer control is one more pipe** (issue #33, phase
+//!   B): an interface without boot protocol, whose report descriptor says
+//!   where its media keys are ([`usbwire::consumer`]). [`claim_consumer`]
+//!   reads it through that pipe's own arena, once the keyboard works. If
+//!   anything fails there is no such pipe, and the keyboard goes on. Only the
+//!   boot looks for it, not [`hotplug`].
 //! - **The Apple trackpad is a second, vendor-specific pipe (packet 47).**
 //!   Interface 1 of the `05ac:021a..021c` composite (class 3 / protocol 2,
 //!   the face `atp_table` claims) is Apple's geyser 3/4 raw-sensor protocol,
@@ -170,6 +176,7 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 use pci::Device;
+use usbwire::consumer::{self, ConsumerKeys};
 use usbwire::hotplug::{PortWatch, device_left, setup};
 use usbwire::special::{MediaKey, SpecialKeys};
 use usbwire::{
@@ -270,8 +277,9 @@ const PORT_PR: u16 = 0x0200; // Port Reset (QEMU UHCI_PORT_RESET = 1 << 9)
 /// on port 2.
 const UHCI_PORTS: u16 = 2;
 /// HID pipes of one controller. A device takes one, the MacBook's keyboard with
-/// its trackpad two, so a new device on the other port always finds one.
-const PIPES: usize = 3;
+/// its trackpad and its consumer control three, so a new device on the other
+/// port always finds one.
+const PIPES: usize = 4;
 
 // --- Transfer structures (Linux uhci-hcd.h; QEMU uhci_read_td) ------------
 const LINK_TERM: u32 = 0x0001; // terminate (bit 0)
@@ -389,6 +397,10 @@ static mut KBD: Option<Box<UsbKbd>> = None;
 /// The live USB HID pointer pipe (the same controller, a second chained
 /// QH). Same ownership contract as [`KBD`].
 static mut POINTER: Option<Box<UsbKbd>> = None;
+
+/// The keyboard's consumer control, if it has one. Same ownership contract as
+/// [`KBD`].
+static mut CONSUMER: Option<Consumer> = None;
 
 mod hotplug;
 
@@ -622,6 +634,8 @@ enum Role {
     /// The Apple geyser 3/4 trackpad: a 64-byte raw-sensor protocol, not a
     /// HID boot mouse (packet 47).
     Trackpad,
+    /// Media keys, laid out as the interface's report descriptor says.
+    Consumer,
 }
 
 /// One completed interrupt report, sized and validated by the pipe's role
@@ -634,7 +648,12 @@ enum Report {
     Pointer([u8; usbwire::BOOT_MOUSE_REPORT_LEN + 1]),
     /// A geyser 3/4 raw sensor report (exactly `usbwire::geyser::DATALEN`).
     Trackpad([u8; usbwire::geyser::DATALEN]),
+    /// A consumer-control report: the first `last_report_len` bytes.
+    Consumer([u8; CONSUMER_REPORT_MAX]),
 }
+
+/// A full-speed interrupt packet (USB 2.0 §5.7.3).
+const CONSUMER_REPORT_MAX: usize = 64;
 
 struct UsbKbd {
     io: u16,
@@ -722,6 +741,25 @@ enum EnumErr {
 struct Found {
     keyboard: Option<Box<UsbKbd>>,
     pointer: Option<Box<UsbKbd>>,
+    /// Interfaces of the keyboard that may be a consumer control. They are
+    /// asked once the keyboard is in use.
+    consumer: Option<ConsumerOffer>,
+}
+
+/// Where a consumer control may be: the keyboard's place on the bus, and its
+/// interfaces.
+struct ConsumerOffer {
+    port: u16,
+    addr: u8,
+    maxpkt0: u8,
+    low_speed: bool,
+    candidates: [Option<consumer::Candidate>; consumer::MAX_CANDIDATES],
+}
+
+/// A consumer control in use.
+struct Consumer {
+    pipe: Box<UsbKbd>,
+    keys: ConsumerKeys,
 }
 
 impl Found {
@@ -740,6 +778,8 @@ enum Classified {
         /// `05ac:021a..021c` and only when the descriptor walk confirms
         /// interface 1 (packet 47). `None` on every other device.
         trackpad: Option<usbwire::GeyserTrackpad>,
+        /// From the configuration descriptor only: nothing was asked yet.
+        candidates: [Option<consumer::Candidate>; consumer::MAX_CANDIDATES],
     },
     Pointer {
         vid: u16,
@@ -1065,6 +1105,7 @@ fn scan_ports(controller: &mut Controller) -> Found {
                 pid,
                 boot,
                 trackpad,
+                candidates,
             }) => {
                 serial_println!(
                     "usb: boot keyboard {vid:#04x}:{pid:#04x} iface {}, ep {:#04x}",
@@ -1087,6 +1128,16 @@ fn scan_ports(controller: &mut Controller) -> Found {
                     (device_addr, device_maxpkt0, device_low_speed),
                 );
                 found.keyboard = pipes[idx].take();
+                found.consumer = candidates
+                    .iter()
+                    .any(Option::is_some)
+                    .then_some(ConsumerOffer {
+                        port,
+                        addr: device_addr,
+                        maxpkt0: device_maxpkt0,
+                        low_speed: device_low_speed,
+                        candidates,
+                    });
                 controller.ports[usize::from(port)] = PortWatch::in_use();
                 // Claim interface 1 on the other free pipe, if any. The init
                 // runs here — on that pipe's own arena and before any
@@ -1186,6 +1237,69 @@ fn claim_trackpad(
             None
         }
     }
+}
+
+/// Put the keyboard's consumer control to use, on a pipe that is free.
+///
+/// Called when the scan is over and the keyboard has answered on its own pipe,
+/// which has nothing in flight. The report descriptor is read through the new
+/// pipe's arena, before any interrupt TD exists on it, as [`claim_trackpad`]
+/// does. Every transfer has a bound. A refusal costs one line; a transfer that
+/// fails also ends the search, so that a device in trouble is not asked again.
+fn claim_consumer(pipes: &mut [Option<Box<UsbKbd>>], offer: &ConsumerOffer) -> Option<Consumer> {
+    let Some(slot) = pipes.iter().position(Option::is_some) else {
+        serial_println!("usb: consumer control skipped (no free HID pipe)");
+        return None;
+    };
+    let mut pipe = pipes[slot].take()?;
+    pipe.port = offer.port;
+    pipe.addr = offer.addr;
+    pipe.maxpkt0 = offer.maxpkt0;
+    pipe.low_speed = offer.low_speed;
+    pipe.role = Role::Consumer;
+    pipe.int_toggle = false; // DATA0 at endpoint enable (USB 2.0 §5.6.3)
+    for candidate in offer.candidates.iter().flatten() {
+        let number = candidate.interface_number;
+        let length = usize::from(candidate.report_descriptor_length);
+        let mut descriptor = [0u8; DATA_BUF_LEN];
+        let Some(descriptor) = descriptor.get_mut(..length) else {
+            serial_println!("usb: iface {number} skipped (report descriptor of {length} bytes)");
+            continue;
+        };
+        // GET_DESCRIPTOR(report) goes to the interface (HID 1.11 §7.1.1).
+        let request = setup(
+            0x81,
+            0x06,
+            0x2200,
+            u16::from(number),
+            candidate.report_descriptor_length,
+        );
+        match pipe.control_in(&request, descriptor) {
+            Ok(got) if got == length => {}
+            Ok(got) => {
+                serial_println!("usb: iface {number} skipped ({got} of {length} bytes)");
+                continue;
+            }
+            Err(why) => {
+                serial_println!("usb: iface {number} did not say what it is ({why})");
+                break;
+            }
+        }
+        match ConsumerKeys::parse(descriptor) {
+            Ok(keys) => {
+                pipe.endpoint = candidate.endpoint;
+                serial_println!(
+                    "usb: consumer control iface {number} ep {:#04x} maxpkt {}",
+                    candidate.endpoint.address,
+                    candidate.endpoint.max_packet_size
+                );
+                return Some(Consumer { pipe, keys });
+            }
+            Err(why) => serial_println!("usb: iface {number} is no consumer control ({why:?})"),
+        }
+    }
+    pipes[slot] = Some(pipe);
+    None
 }
 
 /// Full enumeration + configuration of one HID device (the port is already
@@ -1314,6 +1428,7 @@ fn classify(kbd: &mut UsbKbd, address: u8) -> Result<Classified, EnumErr> {
                 pid: dd.product_id,
                 boot,
                 trackpad,
+                candidates: consumer::candidates(&cfg[..total]),
             });
         }
         Err(usbwire::Error::NotBootKeyboard) => None,
@@ -2058,6 +2173,26 @@ impl UsbKbd {
                 // No `0xF5` line here: at 200 Hz it would hammer the disk.
                 Ok(Some(Report::Trackpad(report)))
             }
+            Role::Consumer => {
+                // As for the trackpad: the transfer used the toggle up.
+                self.int_toggle = !self.int_toggle;
+                self.last_report_len = got;
+                let mut report = [0u8; CONSUMER_REPORT_MAX];
+                if got > report.len() {
+                    return Err("consumer report longer than a packet");
+                }
+                // SAFETY: `got <= 64`, the size of `report`, and ARENA_DATA + 64
+                // is inside the arena frame; the inactive TD plus unlink order
+                // the DMA writes before this read.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.arena.add(ARENA_DATA),
+                        report.as_mut_ptr(),
+                        got,
+                    );
+                }
+                Ok(Some(Report::Consumer(report)))
+            }
         }
     }
 
@@ -2294,6 +2429,8 @@ impl UsbKbd {
                 Ok(None) => Ok(()),
                 Err(_) => Err("malformed geyser report"),
             },
+            // `Consumer::pump` reads that pipe; it never comes here.
+            Report::Consumer(_) => Err("consumer report on another pipe"),
         }
     }
 
@@ -2306,6 +2443,32 @@ impl UsbKbd {
         if !accepted {
             serial_println!("usb: pointer report dropped (mouse queue full)");
         }
+        Ok(())
+    }
+}
+
+impl Consumer {
+    /// Poll once and carry out the keys that went down. It does not wait for
+    /// the device.
+    fn pump(&mut self) -> Result<(), &'static str> {
+        let Some(report) = self.pipe.poll_interrupt()? else {
+            if self.pipe.int_nak_seen {
+                self.pipe.failures = 0;
+            }
+            return Ok(()); // no key changed
+        };
+        let Report::Consumer(raw) = report else {
+            return Err("another report on the consumer pipe");
+        };
+        let length = self.pipe.last_report_len.min(raw.len());
+        let keys = self
+            .keys
+            .decode(&raw[..length])
+            .map_err(|_| "malformed consumer report")?;
+        for key in keys.into_iter().flatten() {
+            consumer_key(key);
+        }
+        self.pipe.failures = 0;
         Ok(())
     }
 }
@@ -2522,6 +2685,15 @@ pub fn init(scan: &Scan) {
                     serial_println!("USB_MOUSE_OK");
                     in_use = true;
                 }
+                // Last, when the keyboard has proved to work and is in use:
+                // whatever this device answers now, the boot goes on.
+                if let Some(offer) = found.consumer
+                    && let Some(controller) = controllers.last_mut()
+                {
+                    let consumer = claim_consumer(&mut controller.pipes, &offer);
+                    // SAFETY: as `KBD` above — single-threaded boot path.
+                    unsafe { *core::ptr::addr_of_mut!(CONSUMER) = consumer };
+                }
                 // Healthy controller, no HID device: try the next UHCI.
             }
             Err(why) => {
@@ -2616,6 +2788,24 @@ pub fn poll() {
     }
 }
 
+/// Pump one step of the keyboard's consumer control, next to [`poll`]. One that
+/// keeps failing is given up with one line; the keyboard is another pipe and
+/// goes on.
+pub fn poll_consumer() {
+    // SAFETY: one consumer at a time (see `KBD`); `addr_of_mut!` avoids a
+    // direct reference to the `static mut`.
+    let consumer = unsafe { (*core::ptr::addr_of_mut!(CONSUMER)).as_mut() };
+    let Some(consumer) = consumer.filter(|consumer| !consumer.pipe.dead) else {
+        return;
+    };
+    if let Err(why) = consumer.pump() {
+        consumer.pipe.note_failure();
+        if consumer.pipe.dead {
+            serial_println!("usb: consumer control disabled ({why})");
+        }
+    }
+}
+
 /// One-shot hardware diagnostic: poll the keyboard's interrupt pipe
 /// `iters` times and report `(available, dead, nak, complete, first_error,
 /// first_scancode)`. Distinguishes the three hardware realities — no
@@ -2699,6 +2889,23 @@ fn media_key(key: MediaKey) {
         MediaKey::BrightnessDown => crate::display::change_brightness(false),
         MediaKey::BrightnessUp => crate::display::change_brightness(true),
         MediaKey::Eject | MediaKey::Mute | MediaKey::VolumeDown | MediaKey::VolumeUp => {}
+    }
+}
+
+/// A key of the consumer control. None has an action yet, only a line: eject
+/// waits for the ATAPI command (issue #33, phase C), and volume and mute for an
+/// audio driver (phase E). Brightness from here is not tried on any keyboard;
+/// the MacBook's comes through [`media_key`].
+fn consumer_key(key: MediaKey) {
+    match key {
+        MediaKey::Eject => {
+            serial_println!("usb: consumer eject (no ATAPI path yet, phase C)");
+        }
+        MediaKey::BrightnessDown
+        | MediaKey::BrightnessUp
+        | MediaKey::Mute
+        | MediaKey::VolumeDown
+        | MediaKey::VolumeUp => serial_println!("usb: consumer {key:?} (no action yet)"),
     }
 }
 
