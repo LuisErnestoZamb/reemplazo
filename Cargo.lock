@@ -747,6 +747,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ide-wire"
+version = "0.1.0"
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -856,6 +860,7 @@ dependencies = [
  "gma950",
  "gptwire",
  "hmac",
+ "ide-wire",
  "linked_list_allocator",
  "log",
  "mbi",

@@ -71,6 +71,110 @@ pub(super) fn sleeping_program(desk: &mut Desk<'_>) -> Result<Returned, String> 
     Ok(returned)
 }
 
+/// Two threads of TESTAPP wait in the kernel, one for the clock and one for the
+/// network, while the first one computes, reads keys and paints (issue #66).
+/// Then 50 programs whose four threads all wait are ended, and the last time
+/// TESTAPP itself, with its two. `notes` is the first line of its file.
+pub(super) fn waiting_threads(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, String> {
+    const COMPUTED: &str = "testapp: computed beside 2 threads";
+    const SLEPT: &str = "testapp: thread slept errno=0";
+    const CONNECT: &str = "testapp: thread connect errno=-";
+    const ENDED: &str = "testapp: ended 50 with waiting threads errno=0";
+    desk.open_digit(TESTAPP)?;
+    desk.park()?;
+    desk.testapp("before-threads", notes, Some(""))?;
+    let mark = desk.mark();
+    desk.key("shift-4")?;
+    desk.line(mark, COMPUTED)?;
+    video::keys(&mut desk.hmp, "awake")?;
+    let typed = format!("awake{notes}");
+    desk.testapp("beside-threads", &typed, Some(COMPUTED))?;
+    for wait in [SLEPT, CONNECT] {
+        still_waits(desk, "threads", mark, wait)?;
+    }
+    desk.line(mark, SLEPT)?;
+    desk.line(mark, CONNECT)?;
+    desk.key("shift-4")?;
+    desk.line(mark, "testapp: joined 11 12")?;
+
+    let mark = desk.mark();
+    desk.key("shift-5")?;
+    desk.wait_line(mark, "testapp: ended ", Duration::from_secs(60))?;
+    desk.line(mark, ENDED)?;
+    desk.testapp("after-waiters", &typed, Some(ENDED))?;
+    desk.all_returned(mark, 50)?;
+
+    let mark = desk.mark();
+    desk.key("shift-4")?;
+    desk.line(mark, COMPUTED)?;
+    let returned = desk.close_tab(0)?;
+    still_waits(desk, "end-with-threads", mark, SLEPT)?;
+    Ok(returned)
+}
+
+/// Every program computes and never stops: four hidden ones, and TESTAPP, which
+/// is in the active tab and does it in a second thread (issue #67). The pointer,
+/// the menu and the keys answer as when nobody does, and the hidden programs
+/// advance too.
+pub(super) fn everybody_computes(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, String> {
+    /// More than at rest, for the pointer, three keys and what they repaint.
+    const MORE: Duration = Duration::from_millis(400);
+    const HIDDEN: usize = 4;
+    desk.open_digit(TESTAPP)?;
+    desk.point_plus()?;
+    desk.look("before-computing")?;
+    let round = |desk: &mut Desk<'_>, step: &str, mark: usize| {
+        let start = Instant::now();
+        others_go_on(desk, step, mark, "testapp: stopped")?;
+        Ok::<_, String>(start.elapsed())
+    };
+    let mark = desk.mark();
+    let rest = (0..3).try_fold(Duration::ZERO, |worst, _| {
+        round(desk, "nobody-computes", mark).map(|took| worst.max(took))
+    })?;
+    desk.key("shift-7")?;
+    desk.line(mark, "testapp: 4 programs and a thread compute")?;
+    std::thread::sleep(Duration::from_secs(2));
+    let mut busy = Duration::ZERO;
+    for _ in 0..5 {
+        busy = busy.max(round(desk, "all-compute", mark)?);
+    }
+    println!(
+        "desktoptest: the pointer, the menu and its keys: at rest {} ms, with all computing {} ms",
+        rest.as_millis(),
+        busy.as_millis()
+    );
+    if busy > rest + MORE {
+        return Err("the desktop is slower while programs compute".into());
+    }
+    video::keys(&mut desk.hmp, "typed")?;
+    let typed = format!("typed{notes}");
+    let status = "testapp: 4 programs and a thread compute";
+    desk.testapp("typed-all-computing", &typed, Some(status))?;
+    // Each of them says so whenever it has done as much work again.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        desk.observer.drain();
+        let mut advanced = std::collections::BTreeMap::new();
+        for line in &desk.observer.lines[mark..] {
+            if let Some(who) = line.strip_prefix("testapp: computes ") {
+                *advanced.entry(who.trim_end().to_string()).or_insert(0) += 1;
+            }
+        }
+        if advanced.len() == HIDDEN + 1 && advanced.values().all(|times| *times >= 3) {
+            println!("desktoptest: work done by each: {advanced:?}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("somebody does not advance: {advanced:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    desk.key("shift-7")?;
+    desk.line(mark, "testapp: stopped 5")?;
+    desk.close_tab(0)
+}
+
 fn throttle(desk: &mut Desk<'_>, bytes: &str) -> Result<(), String> {
     let command = format!("block_set_io_throttle ide0-hd0 {bytes} 0 0 0");
     let answer = desk.hmp.command(&command).map_err(|e| e.to_string())?;

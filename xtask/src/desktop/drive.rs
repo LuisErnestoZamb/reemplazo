@@ -8,6 +8,9 @@ use super::*;
 /// clock of an emulated machine is not the host's.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Most rows of the menu.
+const MENU_ROWS: usize = 16;
+
 /// What the kernel said about the memory of a program that ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Returned {
@@ -15,20 +18,24 @@ pub(super) struct Returned {
     pub(super) freed: u32,
     pub(super) kept: u32,
     pub(super) free: u32,
+    /// Bytes of the kernel's heap that are taken.
+    pub(super) heap: u32,
 }
 
 impl Returned {
-    /// From `apps: pid 2 gave back 60 frames, 0 kept, 50000 free`.
+    /// From `apps: pid 2 gave back 60 frames, 0 kept, 50000 free, heap 9000`.
     fn parse(line: &str) -> Option<Self> {
         let rest = line.trim_end().strip_prefix("apps: pid ")?;
         let (pid, rest) = rest.split_once(" gave back ")?;
         let (freed, rest) = rest.split_once(" frames, ")?;
-        let (kept, free) = rest.strip_suffix(" free")?.split_once(" kept, ")?;
+        let (kept, rest) = rest.split_once(" kept, ")?;
+        let (free, heap) = rest.split_once(" free, heap ")?;
         Some(Self {
             pid: pid.parse().ok()?,
             freed: freed.parse().ok()?,
             kept: kept.parse().ok()?,
             free: free.parse().ok()?,
+            heap: heap.parse().ok()?,
         })
     }
 }
@@ -118,6 +125,7 @@ impl<'a> Desk<'a> {
         Ok(View {
             frame,
             tolerance: self.bench.tolerance,
+            steps: screen::steps(&self.observer.lines),
         })
     }
 
@@ -173,7 +181,7 @@ impl<'a> Desk<'a> {
         })
     }
 
-    /// DRIVERS, in the active tab, says `state` about the device at `location`
+    /// DRIVERS is in the active tab and says `state` about the device at `location`
     /// (as the serial port writes it), and its status bar starts with `bar`, or
     /// asks nothing.
     pub(super) fn driver_state(
@@ -188,7 +196,9 @@ impl<'a> Desk<'a> {
             .iter()
             .position(|(at, _)| at.eq_ignore_ascii_case(location))
             .ok_or(format!("no device at {location}"))?;
+        let shown = self.shown.clone();
         self.wait(step, |view| {
+            shown.check(view)?;
             screen::driver_state(view, row, state, bar, devices.len())
         })
     }
@@ -245,8 +255,17 @@ impl<'a> Desk<'a> {
 
     /// Wait for a serial line after `mark` that starts with `wanted`.
     pub(super) fn line(&mut self, mark: usize, wanted: &str) -> Result<String, String> {
+        self.wait_line(mark, wanted, OPEN_TIMEOUT)
+    }
+
+    pub(super) fn wait_line(
+        &mut self,
+        mark: usize,
+        wanted: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
         self.observer
-            .wait_after(mark, wanted, Instant::now() + OPEN_TIMEOUT)
+            .wait_after(mark, wanted, Instant::now() + timeout)
     }
 
     fn name(&self, row: usize) -> (&'static str, String) {
@@ -280,17 +299,57 @@ impl<'a> Desk<'a> {
         self.look(step)
     }
 
-    /// The menu when it opens: the active program's row is marked.
+    /// The menu when it opens: the active program's row is marked, on its page.
     fn menu(&self) -> OpenMenu {
         let active = self.shown.active.map(|index| self.shown.tabs[index]);
-        let rows = self.bench.programs;
-        OpenMenu {
-            rows: rows.to_vec(),
-            selected: rows
-                .iter()
-                .position(|name| Some(*name) == active)
-                .unwrap_or(0),
+        let mut programs = self.bench.programs.iter();
+        let at = programs.position(|name| Some(*name) == active).unwrap_or(0);
+        let mut rows = self.bench.programs.to_vec();
+        let mut selected = at;
+        if rows.len() > MENU_ROWS {
+            let page = MENU_ROWS - 1;
+            rows = rows.chunks(page).nth(at / page).unwrap_or(&[]).to_vec();
+            rows.push(screen::MORE);
+            selected = at % page;
         }
+        OpenMenu { rows, selected }
+    }
+
+    /// Click the menu's last row, which shows the next page.
+    pub(super) fn next_page(&mut self) -> Result<(), String> {
+        let menu = self.shown.menu.as_ref().ok_or("the menu is closed")?;
+        let last = menu.rows.len() - 1;
+        if menu.rows[last] != screen::MORE {
+            return Err("the menu has one page".into());
+        }
+        let first = menu.rows[0];
+        let pages: Vec<_> = self.bench.programs.chunks(MENU_ROWS - 1).collect();
+        let page = pages.iter().position(|page| page[0] == first);
+        let next = (page.ok_or("an unknown page")? + 1) % pages.len();
+        let mut rows = pages[next].to_vec();
+        rows.push(screen::MORE);
+        self.travel_to_row(last)?;
+        self.quick_click()?;
+        // The pointer marks the row it is on, if the new page has one there.
+        let selected = if last < rows.len() { last } else { 0 };
+        self.shown.menu = Some(OpenMenu { rows, selected });
+        Ok(())
+    }
+
+    fn travel_to_row(&mut self, row: usize) -> Result<(), String> {
+        let place = self.shown.menu_place(self.size.0);
+        let origin = place.ok_or("the menu is closed")?.rows()[row].origin;
+        // Left of the texts, which the pointer must not cover.
+        self.travel_to((origin.x.0 + 10, origin.y.0 + 16))
+    }
+
+    /// A click that takes no longer than a person's.
+    fn quick_click(&mut self) -> Result<(), String> {
+        self.button(1)?;
+        std::thread::sleep(Duration::from_millis(60));
+        self.button(0)?;
+        std::thread::sleep(Duration::from_millis(60));
+        Ok(())
     }
 
     /// Point at a row, and click it. The answer is how long the program took,
@@ -364,6 +423,96 @@ impl<'a> Desk<'a> {
         self.returned(mark)
     }
 
+    /// Go to the tab `index` as a person does: with the arrows until it is in
+    /// sight, and then with its own click.
+    pub(super) fn go_to_tab(&mut self, index: usize) -> Result<(), String> {
+        loop {
+            let layout = self.shown.layout(self.size.0);
+            if layout.tab(index).is_some() {
+                break;
+            }
+            let mut arrows = layout.arrows();
+            let nearer = |to: usize| {
+                let active = self.shown.active.unwrap_or(0);
+                to.abs_diff(index) < active.abs_diff(index)
+            };
+            let (to, _) = arrows.find(|(to, _)| nearer(*to)).ok_or("no arrow")?;
+            self.click_strip(Hit::Page(to), to)?;
+        }
+        self.click_strip(Hit::Tab(index), index)
+    }
+
+    fn click_strip(&mut self, target: Hit, index: usize) -> Result<(), String> {
+        self.travel_to(self.shown.target(self.size.0, target))?;
+        self.quick_click()?;
+        self.shown.active = Some(index);
+        self.shown.notice = None;
+        self.hover();
+        Ok(())
+    }
+
+    /// Open the program `index` of a menu with pages. False when the system
+    /// refused it with `notice`, for `errno`.
+    pub(super) fn open_of_many(
+        &mut self,
+        index: usize,
+        errno: i64,
+        notice: &'static str,
+    ) -> Result<bool, String> {
+        let title = self.bench.programs[index];
+        let name = title.to_uppercase();
+        self.back_to_plus()?;
+        self.quick_click()?;
+        self.shown.notice = None;
+        self.shown.menu = Some(self.menu());
+        let row = loop {
+            let menu = self.shown.menu.as_ref().ok_or("the menu is closed")?;
+            match menu.rows.iter().position(|row| *row == title) {
+                Some(row) => break row,
+                None => self.next_page()?,
+            }
+        };
+        self.travel_to_row(row)?;
+        let (mark, before) = (self.mark(), self.shown.active);
+        self.quick_click()?;
+        self.opened(title);
+        let deadline = Instant::now() + OPEN_TIMEOUT;
+        loop {
+            if self.has_line(mark, &format!("desktop: opened {name}")) {
+                return Ok(true);
+            }
+            if self.has_line(mark, &format!("desktop: cannot open {name} errno={errno}")) {
+                self.shown.tabs.pop();
+                self.shown.active = before;
+                self.shown.notice = Some(notice);
+                self.hover();
+                return Ok(false);
+            }
+            if self.observer.fatal || Instant::now() >= deadline {
+                return Err(format!("{name} neither opened nor was refused"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// On the home screen, `rounds` times: open the program `row` and close it,
+    /// as fast as the clicks are seen.
+    pub(super) fn open_and_close(&mut self, row: usize, rounds: usize) -> Result<(), String> {
+        let (_, name) = self.name(row);
+        for _ in 0..rounds {
+            let mark = self.mark();
+            self.open_digit(row)?;
+            let close = self.shown.target(self.size.0, Hit::Close(0));
+            if self.pointer != close {
+                self.travel_to(close)?;
+            }
+            self.quick_click()?;
+            self.line(mark, &format!("desktop: closed {name}"))?;
+            self.removed(0);
+        }
+        Ok(())
+    }
+
     /// Go to the plus from wherever the pointer is.
     pub(super) fn back_to_plus(&mut self) -> Result<(), String> {
         self.travel_to(self.shown.target(self.size.0, Hit::Plus))
@@ -403,6 +552,34 @@ impl<'a> Desk<'a> {
             self.removed(index);
         }
         self.shown.notice = Some(notice);
+    }
+
+    /// `count` programs ended after `mark`, and each one, from the second on,
+    /// left the same memory free. The first may leave tables that the next use.
+    pub(super) fn all_returned(&mut self, mark: usize, count: usize) -> Result<(), String> {
+        self.observer.drain();
+        let all: Vec<_> = self.observer.lines[mark..]
+            .iter()
+            .filter_map(|line| Returned::parse(line))
+            .collect();
+        let same = |one: &Returned| one.kept == 0 && one.free == all[1].free;
+        if all.len() != count || !all[1..].iter().all(same) {
+            return Err(format!("{count} programs ended, and gave back {all:?}"));
+        }
+        Ok(())
+    }
+
+    /// The last program that ended left as much memory as `before`, and as
+    /// much of the kernel's heap.
+    pub(super) fn free_again(&mut self, before: Returned) -> Result<(), String> {
+        self.observer.drain();
+        let mut lines = self.observer.lines.iter().rev();
+        let last = lines.find_map(|line| Returned::parse(line));
+        let same = |last: &Returned| (last.free, last.heap) == (before.free, before.heap);
+        if !last.as_ref().is_some_and(same) {
+            return Err(format!("{last:?} is not like {before:?}"));
+        }
+        Ok(())
     }
 
     /// The one program whose memory came back after `mark`.
@@ -458,10 +635,7 @@ impl<'a> Desk<'a> {
     /// Click a row of the open menu, going there straight from the plus. The
     /// new tab is expected at once.
     pub(super) fn click_row_nearby(&mut self, row: usize) -> Result<(), String> {
-        let place = self.shown.menu_place(self.size.0);
-        let origin = place.ok_or("the menu is closed")?.rows()[row].origin;
-        let (x, y) = self.pointer;
-        self.travel((origin.x.0 + 30 - x, origin.y.0 + 16 - y))?;
+        self.travel_to_row(row)?;
         click(&mut self.hmp)?;
         self.opened(self.bench.programs[row]);
         Ok(())
@@ -636,12 +810,13 @@ mod tests {
 
     #[test]
     fn the_kernels_line_about_returned_memory_is_read_whole() {
-        let line = "apps: pid 258 gave back 61 frames, 0 kept, 51234 free";
+        let line = "apps: pid 258 gave back 61 frames, 0 kept, 51234 free, heap 98304";
         let returned = Returned {
             pid: 258,
             freed: 61,
             kept: 0,
             free: 51234,
+            heap: 98304,
         };
         assert_eq!(Returned::parse(line), Some(returned));
         assert_eq!(
@@ -650,7 +825,9 @@ mod tests {
         );
         // The kernel still says it with these words.
         let spawn = include_str!("../../../kernel/src/userland/spawn.rs");
-        assert!(spawn.contains("\"apps: pid {pid} gave back {} frames, {} kept, {} free\""));
+        assert!(
+            spawn.contains("\"apps: pid {pid} gave back {} frames, {} kept, {} free, heap {}\"")
+        );
     }
 
     #[test]

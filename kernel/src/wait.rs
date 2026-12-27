@@ -55,6 +55,10 @@ impl Wait {
 
     /// May the caller look once more? After the time is up it may, once: the
     /// machine itself may have stood still since the last look.
+    ///
+    /// Always inlined: the stack budget gate's chains go from the drivers
+    /// straight to [`turn::pause_for_others`].
+    #[inline(always)]
     pub(crate) fn again(&mut self) -> bool {
         if self.over {
             return false;

@@ -1,7 +1,7 @@
 //! Hito 6 — bounded, per-process IPC (syscalls 25..=27).
 //!
-//! The kernel keeps ownership of the channel storage: every live PCB gets one
-//! fixed-size inbox, so there is no heap, no dynamic queue and no pointer the
+//! The kernel keeps ownership of the channel storage: every process gets one
+//! fixed-size inbox with its PCB, so there is no dynamic queue and no pointer the
 //! user can forge into kernel memory. A process never sees a table index — it
 //! sends to an **opaque handle** derived from the target pid
 //! ([`handle`]) and can only receive from its own inbox.
@@ -28,6 +28,7 @@ use super::driver_work;
 use super::process::{MAX_PROCS, PID_GENERATION_MAX, decode_pid, encode_pid};
 use super::sched;
 use super::sched::current_pid;
+use super::slots;
 use super::syscall::{EINVAL, EPERM};
 use super::userptr;
 
@@ -39,7 +40,7 @@ pub const NR_IPC_RECV: u64 = 26;
 /// `IpcClose() -> i64`
 pub const NR_IPC_CLOSE: u64 = 27;
 
-/// Hard cap per inbox. Four KiB total per process, statically allocated.
+/// Hard cap per inbox.
 pub const IPC_CAP: usize = 4 * 1024;
 /// Chunk used when copying into atomic bytes: keeps the kernel stack small.
 const COPY_CHUNK: usize = 64;
@@ -54,25 +55,14 @@ const IPC_TAG: u64 = 0x5000_0000;
 /// `owner_generation` records which PID generation owns the open inbox. It
 /// prevents a stale handle (same slot, older generation) from aliasing a
 /// recycled slot's inbox after the original process exited.
-struct Inbox {
+///
+/// It is part of its process's block (`slots.rs`), whose zeros close it.
+pub(super) struct Inbox {
     open: AtomicU8,
     owner_generation: AtomicU32,
     len: AtomicUsize,
     data: [AtomicU8; IPC_CAP],
 }
-
-impl Inbox {
-    const fn new() -> Self {
-        Self {
-            open: AtomicU8::new(0),
-            owner_generation: AtomicU32::new(0),
-            len: AtomicUsize::new(0),
-            data: [const { AtomicU8::new(0) }; IPC_CAP],
-        }
-    }
-}
-
-static INBOXES: [Inbox; MAX_PROCS] = [const { Inbox::new() }; MAX_PROCS];
 
 /// Opaque handle for `pid`. Encodes the slot *and* the PID generation so a
 /// stale handle cannot alias a recycled slot (same class of bug fixed by the
@@ -118,7 +108,7 @@ fn decode(handle: u64) -> Option<(usize, u32)> {
 fn open_current() -> Option<&'static Inbox> {
     let (slot_decoded, generation) = decode_pid(current_pid());
     let slot = usize::try_from(slot_decoded).ok()?;
-    let box_ = INBOXES.get(slot)?;
+    let box_ = slots::inbox(slot)?;
     // A recycled slot may carry a closed inbox from a previous generation.
     // Reset ownership/length when opening for a (possibly new) generation.
     if box_.open.load(Ordering::Relaxed) == 0
@@ -154,7 +144,7 @@ fn sys_send(target: u64, buf: u64, len: u64) -> i64 {
     // open or write a recycled slot's inbox. When opening a closed inbox we
     // require the target PID to be live *with this generation*; when the inbox
     // is already open we require the recorded owner generation to match.
-    let box_ = match INBOXES.get(slot) {
+    let box_ = match slots::inbox(slot) {
         Some(b) if b.open.load(Ordering::Relaxed) == 0 => {
             let pid = encode_pid(slot as u32, generation);
             if !sched::process_is_live(pid) {
@@ -190,6 +180,7 @@ fn sys_send(target: u64, buf: u64, len: u64) -> i64 {
     // Publish the new length only after every byte is in place so a reader on
     // the same core can never observe a half-written message.
     box_.len.store(used + bytes.len(), Ordering::Release);
+    sched::wake(encode_pid(slot as u32, generation));
     bytes.len() as i64
 }
 
@@ -265,7 +256,7 @@ pub fn release_pid(pid: u32) {
         Ok(s) => s,
         Err(_) => return,
     };
-    if let Some(box_) = INBOXES.get(slot) {
+    if let Some(box_) = slots::inbox(slot) {
         // Only clear if this inbox belongs to the terminating generation.
         // A stale release must not clobber a recycled slot's live inbox.
         let open = box_.open.load(Ordering::Acquire);

@@ -1348,7 +1348,7 @@ fn text() -> &'static str {
             ),
             (
                 "sys_create",
-                "!entry.used&&surface_handle_generation_is_usable(entry.generation)",
+                "entry.surface.is_none()&&surface_handle_generation_is_usable(entry.generation)",
             ),
         ] {
             let at = find_sub(&chars, 0, &format!("fn {function}"))

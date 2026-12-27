@@ -5,13 +5,14 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum State {
-    /// Nobody asked for one: the person did not send the list, or said no.
+    /// Nobody asked for one: the list was not sent.
     NotAsked = 0,
     Searching = 1,
     Preparing = 2,
     Downloading = 3,
     Checking = 4,
-    /// Checked, and nothing more happens until the person says yes or no.
+    /// Checked, but the disk did not store it yet. The system tries again, and
+    /// so does a yes of the person.
     Waiting = 5,
     /// On the disk, checked in this boot, and not loaded (issue #46).
     Stored = 6,
@@ -79,7 +80,7 @@ const STATES: [State; 10] = [
     State::Declined,
 ];
 
-const REASONS: [Reason; 20] = [
+pub(crate) const REASONS: [Reason; 20] = [
     Reason::None,
     Reason::NoAnswer,
     Reason::SignIn,

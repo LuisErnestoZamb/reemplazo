@@ -1,6 +1,6 @@
 //! The account console. It opens before the desktop on a system nobody has
-//! signed in to (issue #35), or with devices without a driver that the user was
-//! not asked about yet. It is also all a machine shows when its screen cannot
+//! signed in to (issue #35), or with devices without a driver that the service
+//! was not told about yet. It is also all a machine shows when its screen cannot
 //! hold the graphical desktop (issue #34).
 //!
 //! In that last case it shows on a text screen, and on a graphics screen `fb`
@@ -8,8 +8,9 @@
 //! nothing shows.
 //!
 //! It takes the account's email and code, exchanges them with the service, and
-//! offers to send the list of devices without a driver. Only the sign-in is
-//! mandatory: nothing about the list keeps anybody out of the desktop.
+//! then sends the list of devices without a driver, without asking (operator,
+//! ledger D-63). It shows what it sends. Only the sign-in is mandatory:
+//! nothing about the list keeps anybody out of the desktop.
 //!
 //! What is typed goes straight into the text cells and never through
 //! `serial_println!`, which also feeds the serial port, the persistent log and
@@ -26,13 +27,15 @@ use core::fmt::Write as _;
 use driver_wire::record::Choice;
 use driver_wire::request::{MAX_DEVICES, PciId};
 use mmpolicy::setup::{
-    Form, Input, List, ListAction, ListInput, ListStep, Outcome, Problem, Screen, Step, tail,
+    Form, Input, List, ListAction, ListInput, ListStep, Outcome, Problem, Screen, Step, is_retry,
+    tail,
 };
+use mmpolicy::steps::{Kind, Mark, Step as Doing, Task};
 
 use crate::keyboard::Key;
 use crate::netstack::{self, Stack};
 use crate::userland::{socket, turn};
-use crate::{account, clock, drivers, keyboard, pci, session, vga};
+use crate::{account, clock, drivers, keyboard, pci, session, steplog, vga};
 
 pub(crate) const NORMAL: u8 = 0x07;
 pub(crate) const BRIGHT: u8 = 0x0F;
@@ -41,6 +44,10 @@ pub(crate) const BAD: u8 = 0x0C;
 
 /// First row of the device list.
 const LIST_ROW: usize = 13;
+/// Steps shown of what the system is doing, above the key help.
+const STEPS: usize = 6;
+/// Rows that the steps take, with their title and an empty one below.
+const STEP_ROWS: usize = STEPS + 2;
 /// The longest that one request may take. Each step has its own limit, but a
 /// bad network can use up several.
 const ATTEMPT_MS: u64 = 60_000;
@@ -89,7 +96,8 @@ pub(crate) fn is_needed(stack: Option<&Stack>) -> bool {
     !session::exists() || (stack.is_some_and(|stack| stack.dev.has_link()) && is_list_new())
 }
 
-/// Are there devices to send that the user did not decide about?
+/// Are there devices to send? Not when exactly these were sent already, or when
+/// somebody said no to them on an older system, which asked.
 fn is_list_new() -> bool {
     let sendable = Missing::find().sendable;
     !sendable.is_empty() && session::choice(&sendable).is_none()
@@ -116,8 +124,8 @@ pub(crate) fn run(network: bool, desktop: bool) {
                 let signed_in = sign_in(network, desktop);
                 Screen::after_sign_in(signed_in, network && is_list_new())
             }
-            Screen::List if network => Screen::after_list(offer_list()),
-            // Nothing is asked about the list without a network.
+            Screen::List if network => Screen::after_list(send_list()),
+            // Nothing can be sent without a network.
             Screen::List | Screen::Leave => {
                 if desktop {
                     wait_for_services();
@@ -197,6 +205,9 @@ fn sign_in(network: bool, desktop: bool) -> bool {
             _ => continue,
         };
         let send = form.apply(input, clock::now_ms());
+        if send {
+            steplog::push(Doing::SigningIn);
+        }
         draw(&form, network, desktop, optional);
         if !send {
             continue;
@@ -207,6 +218,10 @@ fn sign_in(network: bool, desktop: bool) -> bool {
             Outcome::NoCard
         };
         serial_println!("setup: sign-in {outcome:?}");
+        steplog::push(match outcome {
+            Outcome::Accepted => Doing::SignedIn,
+            _ => Doing::Failed(Task::SignIn, outcome),
+        });
         form.finish(outcome, clock::now_ms());
         draw(&form, network, desktop, optional);
         if form.step == Step::Done {
@@ -236,36 +251,21 @@ fn rest(network: bool) {
     }
 }
 
-/// Show the list and send it if the user says so. `true` when they want to
-/// sign in again first.
-fn offer_list() -> bool {
+/// Show the list and send it at once: no key is needed, not even to go on once
+/// it arrived. `true` when the user wants to sign in again first.
+fn send_list() -> bool {
     let missing = Missing::find();
     let mut list = List::new();
     let mut top = 0;
     vga::clear_screen();
-    serial_println!("setup: {} devices to confirm", missing.sendable.len());
+    serial_println!("setup: {} devices to send", missing.sendable.len());
+    let mut action = ListAction::Send;
     loop {
-        top = draw_list(&list, &missing, top, false);
-        vga::idle_flush();
-        let input = match wait_key() {
-            Key::Up => {
-                top = top.saturating_sub(1);
-                continue;
-            }
-            Key::Down => {
-                top += 1;
-                continue;
-            }
-            Key::Char('s' | 'S') => ListInput::Yes,
-            Key::Char('n' | 'N') => ListInput::No,
-            Key::Enter => ListInput::Enter,
-            Key::Esc => ListInput::Escape,
-            _ => ListInput::Other,
-        };
-        match list.apply(input, clock::now_ms()) {
+        match action {
             ListAction::Nothing => {}
             ListAction::Send => {
-                draw_list(&list, &missing, top, true);
+                steplog::push(Doing::SendingList);
+                draw_list(&list, &missing, top);
                 let outcome = ask(|stack| {
                     session::with(|session| {
                         account::send_list(stack, session.credential, &missing.sendable)
@@ -276,17 +276,36 @@ fn offer_list() -> bool {
                     session::choose(Choice::Sent, &missing.sendable);
                 }
                 serial_println!("setup: list {outcome:?}");
-                list.finish(outcome, clock::now_ms());
-            }
-            ListAction::Decline => {
-                wait_for_services();
-                session::choose(Choice::Declined, &missing.sendable);
-                serial_println!("setup: list declined");
-                return false;
+                steplog::push(match outcome {
+                    Outcome::Accepted => Doing::ListSent(missing.sendable.len()),
+                    _ => Doing::Failed(Task::List, outcome),
+                });
+                if list.finish(outcome, clock::now_ms()) == ListAction::Leave {
+                    return false;
+                }
             }
             ListAction::Leave => return false,
             ListAction::SignIn => return true,
         }
+        top = draw_list(&list, &missing, top);
+        vga::idle_flush();
+        let input = match wait_key() {
+            Key::Up => {
+                top = top.saturating_sub(1);
+                action = ListAction::Nothing;
+                continue;
+            }
+            Key::Down => {
+                top += 1;
+                action = ListAction::Nothing;
+                continue;
+            }
+            Key::Enter => ListInput::Retry,
+            Key::Char(c) if is_retry(c) => ListInput::Retry,
+            Key::Esc => ListInput::Escape,
+            _ => ListInput::Other,
+        };
+        action = list.apply(input, clock::now_ms());
     }
 }
 
@@ -381,6 +400,7 @@ fn draw(form: &Form, network: bool, desktop: bool, optional: bool) {
         );
     }
     devices(cols, rows);
+    draw_steps(cols, rows);
     let escape = if optional {
         "seguir sin cambiarla"
     } else {
@@ -388,7 +408,7 @@ fn draw(form: &Form, network: bool, desktop: bool, optional: bool) {
     };
     let keys = match form.step {
         Step::Ready if form.problem.is_none() => format_args!("Esc: cancelar"),
-        Step::Ready => format_args!("Enter: reintentar   Retroceso: corregir   Esc: {escape}"),
+        Step::Ready => format_args!("R: reintentar   Retroceso: corregir   Esc: {escape}"),
         Step::Done => format_args!("Enter: continuar"),
         Step::Code if form.code.as_bytes().is_empty() => {
             format_args!("Enter: continuar   Retroceso: volver al correo   Esc: {escape}")
@@ -480,17 +500,17 @@ impl Missing {
     }
 }
 
-/// Draw the question, with the list from `top` on. Returns the `top` it used,
-/// which never leaves empty rows at the end.
-fn draw_list(list: &List, missing: &Missing, top: usize, sending: bool) -> usize {
-    let Some((_, rows)) = vga::dims() else {
+/// Draw the list from `top` on, and how sending it goes. Returns the `top` it
+/// used, which never leaves empty rows at the end.
+fn draw_list(list: &List, missing: &Missing, top: usize) -> usize {
+    let Some((cols, rows)) = vga::dims() else {
         return 0;
     };
     line(1, BRIGHT, "reemplazo - dispositivos sin driver");
     line(
         3,
         NORMAL,
-        "Se puede enviar esta lista a tu cuenta para pedir los drivers que faltan.",
+        "Esta lista se envia a tu cuenta para pedir los drivers que faltan.",
     );
     line(
         4,
@@ -504,7 +524,8 @@ fn draw_list(list: &List, missing: &Missing, top: usize, sending: bool) -> usize
         "  Tipo            Modelo     Fabricante del equipo  Clase     Revision",
     );
     // Below it: how many there are, what is not sent, a message and the keys.
-    let room = rows.saturating_sub(FIRST + 7).max(1);
+    // Below that, the steps.
+    let room = rows.saturating_sub(FIRST + 6 + STEP_ROWS).max(1);
     let top = top.min(missing.all.len().saturating_sub(room));
     for at in 0..room {
         let y = FIRST + at;
@@ -564,26 +585,49 @@ fn draw_list(list: &List, missing: &Missing, top: usize, sending: bool) -> usize
         ),
     );
     match (list.wait_s, list.step) {
-        _ if sending => line(y + 3, NORMAL, "Enviando la lista..."),
         (Some(seconds), _) => wait_line(y + 3, seconds),
-        (None, ListStep::Ask) => line(y + 3, BRIGHT, "Enviar la lista?"),
-        (None, ListStep::Sent) => line(
-            y + 3,
-            GOOD,
-            "Lista enviada. Preparar un driver puede tardar.",
-        ),
+        (None, ListStep::Sending) => line(y + 3, NORMAL, "Enviando la lista..."),
         (None, ListStep::Failed(outcome)) => outcome_line(y + 3, outcome, LIST_WORDS),
         (None, ListStep::SignInAgain) => outcome_line(y + 3, Outcome::Rejected, LIST_WORDS),
     }
     let keys = match list.step {
-        _ if sending => "Esc: cancelar",
-        ListStep::Ask => "S: enviarla   N o Esc: no enviarla",
-        ListStep::Sent => "Enter: continuar",
-        ListStep::Failed(_) => "Enter: reintentar   Esc: seguir sin enviarla",
-        ListStep::SignInAgain => "Enter: iniciar sesion   Esc: seguir sin enviarla",
+        ListStep::Sending => "Esc: cancelar",
+        ListStep::Failed(_) => "R: reintentar   Esc: seguir sin enviarla",
+        ListStep::SignInAgain => {
+            "R: reintentar, con otro inicio de sesion   Esc: seguir sin enviarla"
+        }
     };
+    draw_steps(cols, rows);
     line(rows.saturating_sub(1), NORMAL, keys);
     top
+}
+
+/// What the system is doing and what it did last, the newest at the bottom.
+fn draw_steps(cols: usize, rows: usize) {
+    // The last row is the key help's.
+    let title = rows.saturating_sub(1 + STEP_ROWS);
+    line(title, BRIGHT, "Que esta haciendo el sistema:");
+    let mut y = title + 1;
+    steplog::last(STEPS, |mark, step| {
+        let mut row = Row::at(1, y, NORMAL);
+        row.attr = match mark {
+            Mark::Running => BRIGHT,
+            Mark::Past => NORMAL,
+            Mark::Done => GOOD,
+            Mark::Error => BAD,
+        };
+        let _ = write!(row, "{:<8} ", mark.word());
+        if mark != Mark::Running {
+            row.attr = NORMAL;
+        }
+        let _ = write!(row, "{step}");
+        row.finish(cols);
+        y += 1;
+    });
+    while y <= title + STEPS {
+        line(y, NORMAL, "");
+        y += 1;
+    }
 }
 
 /// Is there a wired card this kernel has a driver for?
@@ -619,13 +663,13 @@ fn missing() -> impl Iterator<Item = &'static ::pci::Device> {
         .filter(|dev| drivers::is_missing(dev))
 }
 
-/// The devices without a driver, as many as fit above the key help.
+/// The devices without a driver, as many as fit above the steps.
 fn devices(cols: usize, rows: usize) {
     let count = missing().count();
     let mut row = Row::at(1, LIST_ROW - 1, NORMAL);
     let _ = write!(row, "Dispositivos sin driver: {count}");
     row.finish(cols);
-    let room = rows.saturating_sub(LIST_ROW + 2);
+    let room = rows.saturating_sub(LIST_ROW + 1 + STEP_ROWS);
     // When they do not all fit, the last row says how many are left out.
     let shown = if count > room {
         room.saturating_sub(1)
@@ -650,16 +694,9 @@ fn devices(cols: usize, rows: usize) {
     }
 }
 
-fn kind(dev: &::pci::Device) -> &'static str {
-    match (dev.class, dev.subclass) {
-        (0x01, _) => "Disco",
-        (0x02, 0x00) => "Red",
-        (0x02, _) | (0x0D, _) => "Red inalambrica",
-        (0x03, _) => "Video",
-        (0x04, _) => "Audio",
-        (0x0C, 0x00) => "FireWire",
-        (0x0C, 0x03) => "USB",
-        (0x0C, 0x05) => "SMBus",
-        _ => "Otro",
+fn kind(dev: &::pci::Device) -> Kind {
+    Kind {
+        class: dev.class,
+        subclass: dev.subclass,
     }
 }

@@ -212,13 +212,20 @@ pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64) -> i
     if let Err(errno) = userptr::validate_write(out, EXEC_OUT_CAP) {
         return errno;
     }
+    if let Err(errno) = userptr::validate_read(cmd, cmd_len as usize) {
+        return errno;
+    }
+    // The command uses the network stack, and a TLS handshake the deep one.
+    let _operation = crate::userland::turn::Operation::begin();
+    if !crate::netstack::wait_until_free() {
+        return EAGAIN;
+    }
+    // Only now: others may have run while it waited.
     let command = match userptr::validated_slice(cmd, cmd_len as usize) {
         Ok(bytes) => bytes,
         Err(errno) => return errno,
     };
-    // The command uses the network stack, and a TLS handshake the deep one.
-    let _operation = crate::userland::turn::Operation::begin();
-    if !crate::netstack::wait_until_free() || !crate::bigstack::try_acquire_busy() {
+    if !crate::bigstack::try_acquire_busy() {
         return EAGAIN;
     }
     {

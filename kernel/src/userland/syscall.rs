@@ -23,6 +23,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::idt::Frame;
 
+use mmpolicy::priority::Wake;
+
 use super::userptr;
 
 // Keep ALLOC_P0 inside the assigned dispatch surface; mod.rs remains owned by
@@ -36,7 +38,7 @@ pub(in crate::userland) mod mm;
 // D5b's std-only capabilities stay in one feature module; the shared
 // userland/mod.rs registration surface remains untouched.
 #[path = "d5b.rs"]
-mod d5b;
+pub(in crate::userland) mod d5b;
 
 // --- Stable syscall numbers (mirrored in `userlib`) ----------------------
 /// `write(fd: u64, buf: *const u8, len: u64) -> i64`
@@ -98,6 +100,9 @@ pub const NR_SSHD_KEYS: u64 = 77;
 /// remote command for the ring-3 sshd. Handler and policy in
 /// `kernel/src/sshd/ring3.rs`.
 pub const NR_SSHD_EXEC: u64 = 80;
+/// `steplog_read(out: *mut u8, len: u64) -> bytes written` (84), in
+/// `kernel/src/steplog.rs`.
+pub const NR_STEPLOG_READ: u64 = 84;
 
 // --- Driver info syscall (ABI 78, driver list for ring-3 desktop) ---------
 /// `driver_info(out: *mut u8, len: u64, count_out: *mut u64) -> i64`: copy the
@@ -304,6 +309,8 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
                     let len = frame.rsi;
                     let count_out_ptr = frame.rdx;
                     Some(driver_info::sys_driver_info(out_ptr, len, count_out_ptr))
+                } else if n == NR_STEPLOG_READ {
+                    Some(crate::steplog::sys_steplog_read(frame.rdi, frame.rsi))
                 } else {
                     super::driver_work::dispatch(n, [frame.rdi, frame.rsi, frame.rdx])
                 }
@@ -375,19 +382,6 @@ fn sys_exit(code: i64) -> i64 {
     crate::halt()
 }
 
-/// Per-PCB tick of the last `yield`, indexed by slot. The generation is not
-/// part of the index: a recycled slot starts a new process whose first yield
-/// sees whatever tick the previous occupant left. If that is the *current*
-/// tick, `should_park_yield` is true and the new process parks on its first
-/// yield — the skew makes parking **more** likely, not less (the opposite of
-/// what an earlier comment claimed, corrected by layer-A F3). The bound is a
-/// single ≤10 ms park on the process's own unswitched context, so it cannot
-/// starve a peer; clearing the slot on exit would only make the first yield
-/// hand off. A matching entry is only ever read immediately after the same
-/// process ran.
-static LAST_YIELD_TICK: [AtomicU64; super::process::MAX_PROCS] =
-    [const { AtomicU64::new(0) }; super::process::MAX_PROCS];
-
 /// `yield`: hand the CPU to the next runnable process through the same
 /// scheduler entry point used by the tick (`sched::yield_current`). The
 /// returned frame is the one the `int 0x80` hook must resume; `dispatch`
@@ -395,32 +389,20 @@ static LAST_YIELD_TICK: [AtomicU64; super::process::MAX_PROCS] =
 ///
 /// The D-38 idle policy widened to ring-3 (D-49, packet §7 answer 1): a lone
 /// poller already parked; now a **repeat yield inside one PIT tick** also
-/// parks, so two poll loops (the shell and the Demo tab) cannot ping-pong at
-/// full speed. The park is after `yield_current` returned — no `IrqGuard`,
-/// no `sched_mut()` borrow live — and `idle_syscall` is `sti; hlt; cli`, so
-/// IRQ0 always ends it. The returned `next` frame was snapshotted by
-/// `resume_context` before the park and remains valid: no peer can run while
-/// this context holds the CPU.
+/// sleeps until the next tick, so two poll loops (the shell and the Demo tab)
+/// cannot ping-pong at full speed. Whoever else can run does so meanwhile, and
+/// otherwise the processor halts. A message ends the sleep sooner.
 fn sys_yield(frame: *mut Frame) -> *mut Frame {
     crate::services::report_timer();
     let now = crate::pit::ticks();
-    let pid = super::sched::current_pid();
-    let (slot, _generation) = super::process::decode_pid(pid);
-    // `swap` records this yield before the decision so the *next* same-tick
-    // yield sees `last == now`. `decode_pid` masks 8 bits, so a slot can
-    // exceed MAX_PROCS; `get` guards the index fail-closed and an absent cell
-    // behaves like a first yield (never parks).
-    let last = match LAST_YIELD_TICK.get(slot as usize) {
-        Some(cell) => cell.swap(now, Ordering::Relaxed),
-        None => now, // out-of-range slot: treat as a first yield (no park)
-    };
-    // A same-tick repeat yield must **not** hand off: skipping the switch is
-    // what makes the park below legal. `yield_current` -> `resume_context`
-    // installs the peer's CR3, `current_pid` and FPU *before* returning, while
-    // this kernel RSP is still the caller's; parking after such a switch would
-    // spend the tick in a half-switched context (layer-A F1). A coalesced
-    // yield therefore parks on its own context and lets the peer run on the
-    // next tick.
+    // This yield counts for the next one, whatever becomes of it.
+    let last =
+        super::sched::with_current_thread(|thread| core::mem::replace(&mut thread.last_yield, now));
+    // A same-tick repeat yield must **not** hand off: `yield_current` ->
+    // `resume_context` installs the peer's CR3, `current_pid` and FPU *before*
+    // returning, while this kernel RSP is still the caller's; sleeping after
+    // such a switch would happen in a half-switched context (layer-A F1). It
+    // sleeps instead, which lets the others run in its own way.
     let next = if mmpolicy::yield_should_switch(last, now) {
         super::sched::yield_current(frame)
     } else {
@@ -432,17 +414,11 @@ fn sys_yield(frame: *mut Frame) -> *mut Frame {
     // (the policy states the same rule and is host-tested).
     let switched = next != frame;
     if mmpolicy::may_park_yield(switched) {
-        // No peer was runnable, or this yield was coalesced: sleep until IRQ0
-        // instead of burning a core. The context is the caller's own, so the
-        // park cannot run in the peer's address space.
-        // SAFETY: this is the int 0x80 path, entered with IF=0 after the IDT,
-        // PIC and PIT were armed. Nothing was switched out: `yield_current`
-        // either was not called (coalesced) or returned this same frame, so
-        // its guard and scheduler borrows are gone and CR3/`current_pid`/FPU
-        // are still this process's. IRQ0 sees a ring-0 nested frame and
-        // cannot preempt or mutate the outer user syscall frame.
-        // `idle_syscall` restores IF=0 on return.
-        unsafe { crate::power::idle_syscall() };
+        // No peer was more urgent, or this yield was coalesced. Nothing was
+        // switched out: `yield_current` either was not called or returned this
+        // same frame, so CR3, `current_pid` and FPU are still this process's,
+        // and this is a system call like any other that waits.
+        super::turn::pause(now + 1, Wake::Clock);
     }
     next
 }
@@ -479,7 +455,10 @@ fn sys_clock_sleep(deadline_ns: i64) -> i64 {
     while crate::clock::now_ns() < deadline_ns {
         let left_ms = (deadline_ns - crate::clock::now_ns()).max(0) as u64 / 1_000_000;
         // Rounded up: the loop looks at the clock again.
-        super::turn::pause(crate::pit::ticks() + left_ms * crate::pit::HZ / 1000 + 1);
+        super::turn::pause(
+            crate::pit::ticks() + left_ms * crate::pit::HZ / 1000 + 1,
+            Wake::Clock,
+        );
     }
     0
 }

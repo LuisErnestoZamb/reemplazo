@@ -4,7 +4,7 @@ How a running system obtains a driver it does not have, without a reboot. This
 file is the contract between the OS, the driver service and the `drivers`
 repository. Implemented so far: the system signs in and sends the request of § 1
 for PCI devices (#35), and then asks again in the background, downloads, checks
-(§ 4, steps 1 to 6), asks the person and stores (#44). No driver is loaded yet
+(§ 4, steps 1 to 6) and stores without asking (#44). No driver is loaded yet
 (#46), and there is no release key: a system for people refuses every package
 and downloads none.
 
@@ -65,10 +65,10 @@ not covered installs the same package from a USB stick (§ Offline).
 ```
 
 At most 32 devices and 16 KiB. Hardware ids only: never serial numbers, MAC
-addresses or anything typed by the user. The OS shows the list first and sends it
-only after a yes; it remembers the answer and asks again when the list changes
-(#35). For now only PCI devices are sent, each with all of its fields: one
-invalid device, or an empty list, makes the whole request a `400`.
+addresses or anything typed by the user. The OS sends the list by itself after the
+sign-in, without a question, and shows what it sends (D-63); it remembers that,
+and sends it again when the list changes (#35). For now only PCI devices are
+sent, each with all of its fields: one invalid device, or an empty list, makes the whole request a `400`.
 
 The bearer credential comes from `POST /login` with
 `{"email":"…","enrollment_code":"…"}`, which have to belong to the same
@@ -110,7 +110,8 @@ signed manifest. `revocations` is the number of the newest revocation list
 Until § 5 is implemented it has none, and installs nothing if there is one.
 
 Errors: `400` malformed, `401` sign in again, `413` too large, `429` with
-`Retry-After`, `5xx` retry with growing waits. An error never removes a driver.
+`Retry-After`, `5xx` retry with growing waits. The person can skip those waits, and
+never a `Retry-After`. An error never removes a driver.
 
 ## 3. Package
 
@@ -168,14 +169,15 @@ The place is a partition of its own, the fourth one that the installer makes (8
 MiB, or 64 MiB on a disk of 4 GiB or more). It starts
 with two copies of a table, written in turn with a number and a hash, and then
 come the packages as they arrived. The table says which build of each driver is
-stored, was stored before, waits for the person or was declined
+stored, was stored before, waits to be stored or was declined
 (`driver-wire/src/store.rs`). A disk installed before this has no such
 partition, and the Drivers tab says so.
 
-**The person.** A package that passed waits until the person says yes or no in
-the Drivers tab, which shows its name, build and channel. The yes stores the very
-package that was shown, and nothing else. A declined build is not downloaded
-again, and an older one never replaces a newer one that waits.
+**The person.** A package that passed every check is stored at once, an
+experimental one too: nobody is asked. If the disk does not take it, it waits,
+and the system tries again in a later round or boot. A build that the person
+declined before this was so is not downloaded again until they take that back,
+and an older one never replaces a newer one that waits.
 
 **One owner per device.** Exact ids win over a class match. A device that already
 has a working driver, built in or not, is not handed to another without asking.

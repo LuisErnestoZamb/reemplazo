@@ -81,6 +81,9 @@ driver-wire = { path = "../driver-wire" }
 # truth (cross-checked against QEMU's hw/ide/ahci.c), zero deps,
 # forbid(unsafe_code), adversarially host-tested (ahci-wire/tests).
 ahci-wire = { path = "../ahci-wire" }
+# Commands, retries and bus-master DMA of a disk in IDE mode (the MacBook's);
+# the ports and the memory stay in kernel/src/ata_pci.rs.
+ide-wire = { path = "../ide-wire" }
 # sky2 wire logic (Marvell 88E8053 — the MacBook's NIC): descriptor
 # and status-ring layouts, SMI/MDIO encoding, PHY/MAC validation and
 # the bring-up register-value composition. From-scratch under

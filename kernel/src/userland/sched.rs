@@ -1,65 +1,37 @@
-//! Round-robin scheduler — milestone 2: cooperative switches on
-//! `Yield`/`Exit` **plus** a preemptive PIT tick gated by [`SCHED_ACTIVE`] /
-//! [`PREEMPT_USER_ONLY`].
+//! The scheduler: it picks among the threads of all processes (issue #66), by
+//! the rules of `mmpolicy::priority` (issue #67): the desktop and the program
+//! that the person sees first, and whoever was woken before whoever computes.
 //!
 //! The tick never performs the switch from inside the IRQ handler. It
 //! accounts the quantum, latches [`NEED_RESCHED`] and *returns the frame to
 //! resume*; `isr_common` switches `rsp` to that frame in its asm epilogue,
 //! after the Rust handler has returned. That is the safe point: no nested IRQ,
-//! no `sti` from an interrupt context.
+//! no `sti` from an interrupt context. A thread inside a system call is only
+//! switched where it asks for that (`turn.rs`).
 //!
-//! # Ownership contract (read before editing)
+//! PCB slots are recycled when a process is fully reaped. The PID carries a
+//! generation (`process.rs`), so a stale one finds nothing.
 //!
-//! `entry.S`, `idt.rs`, `interrupts.S`, `pit.rs`, GDT6/TSS, the `int 0x80`
-//! stub and the `idt::Frame` layout belong to **m-privilege**, not us. We
-//! use `idt::Frame` only as an opaque pointer type: `schedule()` stores and
-//! returns frame pointers without reading a single field in milestone 1.
-//! That is what makes this module compile before/while m-privilege changes
-//! the layout to include `user_rsp`/`user_ss`.
-//!
-//! m-privilege's `isr_common` returns the frame pointer to restore in `rax`.
-//! Our part of that handshake is [`schedule`]: save the incoming frame into
-//! the current PCB, pick the next `Ready` process, install `TSS.RSP0`, load
-//! CR3, and return the next PCB's frame. The syscall handler calls it for
-//! `Yield`/`Exit`; the IRQ0 handler calls [`on_tick`], which **never
-//! switches** (no recursion from IRQ context, PID0 is never preempted).
-//!
-//! # PCB Slot Recycling (Slice A)
-//!
-//! PCBs are recycled when a process is fully reaped. The PID encoding uses
-//! a generation counter in the upper 24 bits to prevent stale references
-//! from misdelivering. See `process.rs` for the encode/decode helpers.
-//!
-//! # File ownership contract
-//!
-//! This module owns `sched.rs`. Other modules that need to check if a PID
-//! is alive must use `process_is_live()` which validates both slot and
-//! generation.
+//! The table is protected by interrupts being off, on the one processor: every
+//! access goes through [`sched_mut`] under an [`IrqGuard`].
 
-// Milestone 2 lands these entry points in stages: `on_tick`/`schedule` are
-// wired by m-privilege, `spawn`/`block`/`install_frame` by the ELF and
-// syscall milestones. Keep the blueprint's whole surface visible under
-// `-D warnings` instead of hiding it behind `cfg`.
 #![allow(dead_code)]
 
 use crate::idt::Frame as InterruptFrame;
 use crate::memory::USER_STACK_SIZE;
 use crate::userland::process::{
-    KERNEL_STACK_SIZE, MAX_FDS, MAX_FREE_FRAMES, MAX_PROCS, Process, State, decode_pid, encode_pid,
+    MAX_FREE_FRAMES, MAX_PROCS, PID_GENERATION_MAX, Process, State, decode_pid, encode_pid,
 };
+use crate::userland::slots::Owned;
 use crate::userland::syscall::mm::{self, LoaderLayout};
+use crate::userland::syscall::{EAGAIN, ENOMEM};
+use crate::userland::thread::{FRAME_SLOT_SIZE, Thread, ThreadState};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use mmpolicy::priority::{self, Choice, Claim, Level, Share, Wake};
 
-/// PIT is 100 Hz ([`crate::pit::HZ`]); 10 ticks = 100 ms quantum.
-const QUANTUM_TICKS: u32 = 2;
-
-/// Reserved bytes at the top of a kernel stack for its initial/idle frame.
-/// The reserve is 16-byte aligned and covers the complete 176-byte CPL3
-/// `InterruptFrame`, including `user_rsp`/`user_ss`.
-const FRAME_SLOT_SIZE: u64 = 192;
-const _: () = assert!(core::mem::size_of::<InterruptFrame>() <= FRAME_SLOT_SIZE as usize);
-const _: () = assert!(FRAME_SLOT_SIZE < KERNEL_STACK_SIZE as u64);
+/// How many ticks of 10 ms a thread that computes keeps the processor.
+pub(super) const QUANTUM_TICKS: u32 = priority::QUANTUM;
 
 /// Conventional flat 64-bit user selectors. **m-privilege owns the GDT** —
 /// if its user selectors differ, change these two constants there or here;
@@ -96,48 +68,38 @@ pub(crate) fn reboot_on_exit() {
     REBOOT_ON_EXIT.store(true, Ordering::Release);
 }
 
-const STACK_GUARD_WORDS: usize = 8;
-const STACK_GUARD_MAGIC: u64 = 0x4b53_5441_434b_4755; // "KSTACKGU"
-
-/// 16-byte aligned backing store: `iretq` and SysV both want alignment.
-#[repr(align(16))]
-struct KernelStack {
-    guard: [u64; STACK_GUARD_WORDS],
-    bytes: [u8; KERNEL_STACK_SIZE],
-}
-
-impl KernelStack {
-    const fn new() -> Self {
-        Self {
-            guard: [STACK_GUARD_MAGIC; STACK_GUARD_WORDS],
-            bytes: [0; KERNEL_STACK_SIZE],
-        }
-    }
-}
-
-static mut KERNEL_STACKS: [KernelStack; MAX_PROCS] = [const { KernelStack::new() }; MAX_PROCS];
-
-/// All scheduler state. PID0 is slot 0 and is `Running` after [`reset`].
+/// All scheduler state. PID0 is slot 0 and its thread runs after [`reset`].
 struct Scheduler {
-    procs: [Process; MAX_PROCS],
-    /// Ring of pids; a slot stays in the ring while `Ready`/`Running`/
-    /// `Blocked`/`Exited` and is skipped by the picker unless `Ready`.
-    queue: [u32; MAX_PROCS],
-    len: usize,
-    head: usize,
+    procs: [Option<Owned>; MAX_PROCS],
+    /// By slot, that of the next process in it.
+    generations: [u32; MAX_PROCS],
     current_pid: u32,
-    next_pid: u32,
+    /// How often a thread has left the processor.
+    turns: u64,
+    /// Since when the current thread has it, in `clock`'s counts.
+    since: u64,
+    /// The tick of the last choice for age.
+    granted_at: u64,
+    /// The program whose window the person sees, and the one that the desktop
+    /// opened last, until any window is seen. 0: none.
+    shown: u32,
+    opening: u32,
 }
+
+/// A thread that can run: the slot of its process and its tid.
+type Pick = (usize, u32);
 
 impl Scheduler {
     const fn new() -> Self {
         Self {
-            procs: [const { Process::empty() }; MAX_PROCS],
-            queue: [0; MAX_PROCS],
-            len: 0,
-            head: 0,
+            procs: [const { None }; MAX_PROCS],
+            generations: [0; MAX_PROCS],
             current_pid: 0,
-            next_pid: 1,
+            turns: 0,
+            since: 0,
+            granted_at: 0,
+            shown: 0,
+            opening: 0,
         }
     }
 
@@ -146,10 +108,7 @@ impl Scheduler {
     /// This is the fail-closed check: no generation match means no access.
     fn proc(&self, pid: u32) -> Option<&Process> {
         let (slot, generation) = decode_pid(pid);
-        if slot >= MAX_PROCS as u32 {
-            return None;
-        }
-        let p = self.procs.get(slot as usize)?;
+        let p = self.procs.get(slot as usize)?.as_ref()?;
         if p.generation != generation {
             return None;
         }
@@ -158,99 +117,99 @@ impl Scheduler {
 
     fn proc_mut(&mut self, pid: u32) -> Option<&mut Process> {
         let (slot, generation) = decode_pid(pid);
-        if slot >= MAX_PROCS as u32 {
-            return None;
-        }
-        let p = self.procs.get_mut(slot as usize)?;
+        let p = self.procs.get_mut(slot as usize)?.as_mut()?;
         if p.generation != generation {
             return None;
         }
         Some(p)
     }
 
-    /// Position of `pid` in the live prefix of the ring.
-    fn queue_index(&self, pid: u32) -> Option<usize> {
-        self.queue.get(..self.len)?.iter().position(|&p| p == pid)
+    fn next_turn(&mut self) -> u64 {
+        self.turns += 1;
+        self.turns
     }
 
-    /// Drop ring entries that can never be picked again: a pid whose PCB is
-    /// gone (stale generation), `Unused` (reaped) or `Exited` (tombstone).
-    /// `Blocked` entries stay in the ring: `unblock` makes them `Ready`
-    /// without re-enqueueing, so dropping one would strand the process.
-    ///
-    /// `head` is remapped onto the same logical entry, so the round-robin
-    /// order across a compaction is unchanged. Called only before an append
-    /// would overflow the fixed ring; the picker never compacts.
-    fn compact_queue(&mut self) {
-        let mut kept = 0usize;
-        let mut head = 0usize;
-        for read in 0..self.len {
-            if read == self.head {
-                // The first surviving entry at/after the old head is the new
-                // head; if none survives, the modulo below wraps to 0.
-                head = kept;
-            }
-            let pid = self.queue[read];
-            let live = match self.proc(pid) {
-                Some(p) => p.state != State::Exited && p.state != State::Unused,
-                None => false,
-            };
-            if live {
-                self.queue[kept] = pid;
-                kept += 1;
-            }
-        }
-        self.len = kept;
-        self.head = if kept == 0 { 0 } else { head % kept };
+    fn alive(&self) -> impl Iterator<Item = &Process> {
+        let processes = self.procs.iter().flatten().map(|owned| &**owned);
+        processes.filter(|process| process.is_alive())
     }
 
-    /// Scan at most `len` entries starting at `from`, wrapping. `len == 0`
-    /// is handled before any modulo, so no division by zero is possible.
-    fn next_ready(&self, from: usize) -> Option<usize> {
-        if self.len == 0 || self.len > MAX_PROCS {
-            return None;
+    /// Those of all processes that are not running and have not ended.
+    fn waiting(&self) -> impl Iterator<Item = &Thread> {
+        let threads = self
+            .alive()
+            .flat_map(|process| process.threads.iter().flatten());
+        threads.filter(|thread| thread.state == ThreadState::Ready)
+    }
+
+    /// Its own level, or that of the desktop while the person looks at it.
+    fn level(&self, process: &Process) -> Level {
+        if process.pid != 0 && [self.shown, self.opening].contains(&process.pid) {
+            Level::Front
+        } else {
+            process.level
         }
+    }
+
+    /// The threads that could go on now, without the current one.
+    fn claims(&self) -> impl Iterator<Item = Claim<Pick>> {
         let now = crate::pit::ticks();
-        for k in 0..self.len {
-            let idx = (from + k) % self.len;
-            let pid = self.queue[idx];
-            if let Some(p) = self.proc(pid)
-                && p.state == State::Ready
-                && p.wake_tick <= now
-                && super::thread::has_ready(p)
-            {
-                return Some(idx);
-            }
-        }
-        None
+        self.alive().flat_map(move |process| {
+            let level = self.level(process);
+            let threads = process.threads.iter().flatten();
+            threads
+                .filter(move |thread| thread.state == ThreadState::Ready && thread.wake_tick <= now)
+                .map(move |thread| Claim {
+                    who: (process.slot as usize, thread.tid),
+                    rank: thread.share.rank(level),
+                    // Many threads do not give a process more turns.
+                    turn: (process.turn, thread.turn),
+                    waited: thread.share.waited(thread.wake_tick, now),
+                })
+        })
     }
 
-    /// Is a system call that was parked due to go on? It waited for the
-    /// machine or for a person, so it does not wait for a quantum as well.
-    fn sleeper_is_due(&self) -> bool {
-        let now = crate::pit::ticks();
-        self.procs
-            .iter()
-            .any(|p| p.state == State::Ready && (1..=now).contains(&p.wake_tick))
+    fn next_ready(&self) -> Option<Choice<Pick>> {
+        priority::pick(crate::pit::ticks(), self.granted_at, self.claims())
+    }
+
+    /// The current thread's share, and the level of its process.
+    fn current_share(&mut self) -> Option<(Level, &mut Share)> {
+        let level = self.level(self.proc(self.current_pid)?);
+        let thread = self.proc_mut(self.current_pid)?.active_mut()?;
+        Some((level, &mut thread.share))
+    }
+
+    /// Charge the current thread with the time since it got the processor.
+    fn account(&mut self) {
+        let now = crate::clock::counter();
+        let us = crate::clock::counts_to_us(now.saturating_sub(self.since));
+        self.since = now;
+        if let Some((_, share)) = self.current_share() {
+            share.ran(us, crate::pit::ticks());
+        }
     }
 
     /// Will a parked system call go on by itself?
     fn has_sleeper(&self) -> bool {
-        self.procs
-            .iter()
-            .any(|p| p.state == State::Ready && p.wake_tick != 0)
+        self.waiting()
+            .any(|thread| (1..u64::MAX).contains(&thread.wake_tick))
     }
 
-    /// Find a free slot for spawning. Returns the slot index if available.
-    /// Recycled slots (previously Exited then recycled to Unused) and
-    /// never-used slots are both valid.
+    /// A slot without a process, or with one that has ended, but not PID0's.
     fn find_free_slot(&self) -> Option<usize> {
-        for (i, p) in self.procs.iter().enumerate() {
-            if (p.state == State::Unused || p.state == State::Exited) && i > 0 {
-                return Some(i);
-            }
+        (1..MAX_PROCS).find(|&slot| {
+            self.generations[slot] <= PID_GENERATION_MAX
+                && self.procs[slot].as_ref().is_none_or(|p| !p.is_alive())
+        })
+    }
+
+    /// PID0.
+    fn idle(&mut self) -> &mut Process {
+        match &mut self.procs[0] {
+            Some(process) => process,
+            None => fatal("there is no idle process"),
         }
-        None
     }
 }
 
@@ -294,31 +253,13 @@ fn sched_mut() -> &'static mut Scheduler {
     unsafe { &mut *core::ptr::addr_of_mut!(SCHED) }
 }
 
-/// First usable byte of a process's kernel stack. The 64-byte low-water
-/// canary immediately below it detects downward overflow before it can
-/// silently scribble over the preceding process's stack.
-fn kernel_stack_base(slot: usize) -> u64 {
-    // SAFETY: `slot` is always a pid from our own bounded table; reading the
-    // address of a static array element creates no reference to its bytes.
-    unsafe { core::ptr::addr_of!(KERNEL_STACKS[slot].bytes) as u64 }
-}
-
-/// Top (one-past-end) of a process's 16 KiB kernel stack.
-fn kernel_stack_top(slot: usize) -> u64 {
-    kernel_stack_base(slot) + KERNEL_STACK_SIZE as u64
-}
-
 /// The stack top the loader must use for a freshly spawned PID's first
-/// `RSP0`. No second physical-frame stack allocation exists: the synthetic
-/// frame, later syscall frames and every context switch share this address.
-///
-/// # PID encoding
-/// The PID is encoded as (generation << 8) | slot. This function extracts
-/// the slot to index the static kernel stack array.
+/// `RSP0`: the synthetic frame, later syscall frames and every context switch
+/// share this address.
 pub fn stack_top_for_pid(pid: u32) -> Option<u64> {
-    let (slot, _generation) = decode_pid(pid);
-    let slot = usize::try_from(slot).ok()?;
-    (slot < MAX_PROCS).then(|| kernel_stack_top(slot))
+    let _guard = IrqGuard::lock();
+    let active = sched_mut().proc(pid)?.active()?;
+    Some(active.stack.top())
 }
 
 /// The page table of a live process.
@@ -327,25 +268,15 @@ pub(crate) fn cr3_for_pid(pid: u32) -> Option<u64> {
     sched_mut().proc(pid).map(|process| process.cr3_phys)
 }
 
-/// Every stack's low-water canary must survive each interrupt. This is a
-/// software guard, not a substitute for adequate sizing: the boot page tables
-/// use 2 MiB identity mappings, so a per-4-KiB unmapped guard page is not yet
-/// available below these statically reserved stacks.
+/// The stack in use must not have overflowed. `schedule` looks at the one it
+/// leaves, so together every stack is looked at after each interrupt on it.
 pub fn check_stack_guards() {
-    // SAFETY: interrupt dispatch holds IF=0 on the single core, so no
-    // scheduler writer can race these reads. The volatile loads still see
-    // corruption caused by an overflowing stack, never an optimized-away copy.
-    let stacks = unsafe { &*core::ptr::addr_of!(KERNEL_STACKS) };
-    for (slot, stack) in stacks.iter().enumerate() {
-        for (word, canary) in stack.guard.iter().enumerate() {
-            // SAFETY: each pointer names a live canary inside the static stack
-            // array, within its compile-time bounds.
-            let got = unsafe { core::ptr::read_volatile(canary) };
-            if got != STACK_GUARD_MAGIC {
-                serial_println!("FATAL: sched: kernel stack canary pid={slot} word={word}");
-                crate::halt();
-            }
-        }
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    if let Some(process) = s.proc(s.current_pid)
+        && let Some(thread) = process.active()
+    {
+        thread.stack.check_guard(process.pid);
     }
 }
 
@@ -399,20 +330,23 @@ pub(super) fn current_bounds() -> Option<LoaderLayout> {
     loader_layout(s.proc(pid)?)
 }
 
-/// Install `pid`'s kernel stack / page table as the current hardware
-/// context. Called inside `schedule` with IF=0.
+/// Install the kernel stack of `pid`'s active thread and its page table as the
+/// current hardware context. Called inside `schedule` with IF=0.
 #[inline(never)] // a row of the stack budget gate
 fn install_context(s: &Scheduler, pid: u32) {
     let Some(p) = s.proc(pid) else {
         return;
     };
-    // Use the TSS owner's direct writer on every switch. Skipping this update
-    // based on a second, independently parsed GDT description left `RSP0`
-    // pointing at another PID's stack and required the old parking workaround.
-    crate::idt::set_tss_rsp0(super::thread::incoming_stack(p));
-    // SAFETY: loading CR3 in ring 0 is always legal. The value comes from
-    // a PCB captured from our own page table (or the ELF loader).
-    unsafe { core::arch::asm!("mov cr3, {}", in(reg) p.cr3_phys, options(nostack)) };
+    let Some(thread) = p.active() else {
+        return;
+    };
+    crate::idt::set_tss_rsp0(thread.stack.top());
+    // Between two threads of a process the TLB stays as it is.
+    if read_cr3() != p.cr3_phys {
+        // SAFETY: loading CR3 in ring 0 is always legal. The value comes from
+        // a PCB captured from our own page table (or the ELF loader).
+        unsafe { core::arch::asm!("mov cr3, {}", in(reg) p.cr3_phys, options(nostack)) };
+    }
     publish_vm(p);
 }
 
@@ -447,34 +381,27 @@ unsafe fn build_user_frame(frame: *mut c_void, entry: u64, user_stack: u64) {
     }
 }
 
-/// Reset to a clean single-context state: PID0 `Running`, empty queue,
-/// current CR3 captured. Also used by [`prove`] to leave no residue.
+/// Reset to a clean single-context state: PID0 running, nobody else, current
+/// CR3 captured. Also used by [`prove`] to leave no residue.
 /// PID0 uses encoded PID 0 (slot 0, generation 0).
 fn reset() {
     let _guard = IrqGuard::lock();
-    super::thread::reset();
     let cr3 = read_cr3();
     let s = sched_mut();
-    // Initialize all processes to empty (Unused state)
-    s.procs = [const { Process::empty() }; MAX_PROCS];
-    // Set up PID0: slot 0, generation 0 -> encoded PID 0
-    let top = kernel_stack_top(0);
-    s.procs[0] = Process::new(0, cr3, top, 0, 0);
-    s.procs[0].state = State::Running;
-    s.procs[0].slot = 0;
-    s.procs[0].generation = 0;
-    s.procs[0].pid = encode_pid(0, 0);
-    s.procs[0].saved_context = core::ptr::null_mut();
-    // Seed PID0's FPU image from the live hardware state so every later
-    // `fxrstor` has a valid (masked-exception) image.
-    // SAFETY: `fpu.0` is 16-byte aligned and 512 writable bytes inside a
-    // static PCB; single core, IF=0 (guard held), ring 0.
-    unsafe { crate::idt::fxsave(s.procs[0].fpu.0.as_mut_ptr()) };
-    s.queue = [0; MAX_PROCS];
-    s.len = 1;
-    s.head = 0;
+    for place in &mut s.procs {
+        if let Some(process) = place {
+            process.end_threads(|_| true);
+        }
+        *place = None;
+    }
+    s.generations = [0; MAX_PROCS];
+    let Some(mut thread) = Thread::new(0, QUANTUM_TICKS) else {
+        fatal("no memory for the first kernel stack");
+    };
+    thread.state = ThreadState::Running;
+    s.procs[0] = Owned::new(Process::new(encode_pid(0, 0), cr3, 0, 0));
+    s.idle().threads[0] = Some(thread);
     s.current_pid = 0;
-    s.next_pid = 1;
     NEED_RESCHED.store(false, Ordering::Release);
 
     // Restore hardware state to PID0 as well (the proof may have written
@@ -498,15 +425,15 @@ pub fn init() {
     set_active(true);
 }
 
-/// Create a `Ready` process with a default user stack value. See
+/// Create a process that can run, with a default user stack value. See
 /// [`spawn_with_stack`] for the full form.
 pub fn spawn(entry: u64, cr3_phys: u64) -> Option<u32> {
     spawn_with_stack(entry, cr3_phys, 0)
 }
 
 /// Allocate a PCB and synthesize its first frame on its own kernel stack.
-/// Returns `None` when the table is full or pids are exhausted — never
-/// panics. The caller must have prepared `cr3_phys` (the ELF-loader
+/// Returns `None` when the table is full or there is no memory, and then
+/// nothing is left of it — never panics. The caller must have prepared `cr3_phys` (the ELF-loader
 /// milestone) and `user_stack_top`.
 ///
 /// PCB slots are recycled when a process is fully reaped. The PID encoding
@@ -516,80 +443,44 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     let s = sched_mut();
 
     // Find a free slot for spawning (excluding PID0).
-    // The queue is not compacted on reap (RR indices stay stable); it is
-    // compacted only when it is full, right before an append (see below).
     let slot = s.find_free_slot()?;
 
-    // Get the current generation for this slot, increment for new allocation
-    let existing = &s.procs[slot];
-    // Check for usable slot: Unused (never used or recycled) or Exited (reaped)
-    // For never-used slots (generation == 0): keep generation 0, PID = slot
-    // For recycled/reaped slots: increment generation to prevent stale PID issues
-    let new_generation = if existing.state == State::Unused && existing.generation == 0 {
-        // First use of this slot, generation stays 0
-        0
-    } else if existing.state == State::Unused && existing.generation > 0 {
-        // Recycled slot (previously used, then recycled via reap_pcb)
-        existing.generation.wrapping_add(1)
-    } else if existing.state == State::Exited {
-        // Exited slot being reused (no PCB recycle yet) - bump generation
-        existing.generation.wrapping_add(1)
-    } else {
-        // Slot is in use or in unexpected state
-        return None;
-    };
-
-    let encoded_pid = encode_pid(slot as u32, new_generation);
-    if slot == 0 {
-        // Slot 0 is PID0, should not be allocated to a user process
-        return None;
-    }
-
-    let top = kernel_stack_top(slot);
-    // Keep the whole initial frame inside the reserved slot. Placing it only
-    // 16 B below the stack top once left `user_rsp`/`user_ss` above the old
-    // allocation, so `iretq` read garbage and #GP'd.
-    let frame = (top - FRAME_SLOT_SIZE) as *mut c_void;
-    // SAFETY: `top` is the 16-byte-aligned end of this PID's 16 KiB static
-    // stack and FRAME_SLOT_SIZE covers the complete InterruptFrame, so every
-    // written field stays inside this process's own usable stack bytes.
-    unsafe { build_user_frame(frame, entry, user_stack_top) };
-    let mut p = Process::new(encoded_pid, cr3_phys, top, entry, user_stack_top);
-    p.slot = slot as u32;
-    p.generation = new_generation;
+    let encoded_pid = encode_pid(slot as u32, s.generations[slot]);
+    // One that ended and nobody has reaped loses its place.
+    s.procs[slot] = None;
+    let process = Process::new(encoded_pid, cr3_phys, entry, user_stack_top);
+    let mut process = Owned::new(process)?;
+    let mut thread = Thread::new(0, QUANTUM_TICKS)?;
+    let frame = thread.stack.first_frame();
+    // SAFETY: the slot reserved at the top of a new stack that nobody runs on;
+    // it covers the complete InterruptFrame.
+    unsafe { build_user_frame(frame.cast(), entry, user_stack_top) };
+    thread.frame = frame;
+    // Last in turn, as whoever has just run.
+    thread.turn = s.next_turn();
+    process.turn = thread.turn;
+    process.threads[0] = Some(thread);
     // Derive the initial brk and the coarse mapping envelope from the pages
     // the ELF loader actually mapped. Synthetic scheduler-proof processes
     // have no user stack or mappings and therefore retain the fail-closed
     // zero bounds; real boot/spawn processes use the same loader walk.
     if let Some((map_base, brk_end)) = crate::memory::user_load_bounds(cr3_phys, user_stack_top) {
-        p.user_map_base = map_base;
-        p.brk_end = brk_end;
+        process.user_map_base = map_base;
+        process.brk_end = brk_end;
     }
-    p.saved_context = frame;
-    p.quantum_left = QUANTUM_TICKS;
-    // Give the fresh PCB a valid FPU image (the outgoing kernel state) so
-    // its first `fxrstor` cannot load an all-zero MXCSR with exceptions
-    // unmasked.
-    // SAFETY: `p.fpu.0` is 16-byte aligned and 512 writable bytes inside a
-    // static PCB; single core, IF=0 (guard held), ring 0.
-    unsafe { crate::idt::fxsave(p.fpu.0.as_mut_ptr()) };
-    // The ring is fixed at MAX_PROCS and is never compacted on reap (RR
-    // indices are preserved), so repeated spawn/reap churn fills it with
-    // dead entries. Compact them before appending; if the ring is still
-    // full of live entries, refuse the spawn instead of indexing past it.
-    // `get_mut` is the only writer, so an out-of-bounds append is
-    // structurally impossible and a full ring is an error, never a panic.
-    if s.len >= MAX_PROCS {
-        s.compact_queue();
-    }
-    let Some(entry) = s.queue.get_mut(s.len) else {
-        serial_println!("sched: spawn refused: pid ring full");
-        return None;
-    };
-    s.procs[slot] = p;
-    *entry = encoded_pid;
-    s.len += 1;
+    s.procs[slot] = Some(process);
+    s.generations[slot] += 1;
     Some(encoded_pid)
+}
+
+/// Why [`spawn_with_stack`] has just answered `None`.
+pub(super) fn spawn_errno() -> i64 {
+    let _guard = IrqGuard::lock();
+    if sched_mut().find_free_slot().is_some() {
+        ENOMEM
+    } else {
+        EAGAIN
+    }
 }
 
 /// What a process needs to enter ring 3 for the first time.
@@ -604,7 +495,7 @@ pub(super) struct Program {
 pub(super) fn spawn_in_kernel(work: extern "C" fn() -> !) -> Option<u32> {
     let cr3 = {
         let _guard = IrqGuard::lock();
-        sched_mut().procs[0].cr3_phys
+        sched_mut().idle().cr3_phys
     };
     let pid = spawn_with_stack(work as usize as u64, cr3, 0)?;
     let _guard = IrqGuard::lock();
@@ -619,20 +510,20 @@ pub(super) fn divert(pid: u32, work: extern "C" fn() -> !) -> bool {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
     let running = s.current_pid == pid;
-    let Some(p) = s.proc_mut(pid).filter(|p| {
-        !running && p.pid != 0 && p.is_allocated() && p.state != State::Exited && p.operations == 0
-    }) else {
+    let Some(p) = s
+        .proc_mut(pid)
+        .filter(|p| !running && p.pid != 0 && p.is_alive() && !p.in_operation())
+    else {
         return false;
     };
-    super::thread::release_pid(pid);
-    p.threaded = false;
+    let Some(thread) = p.threads.iter_mut().find_map(Option::take) else {
+        return false;
+    };
+    p.end_threads(|_| true);
+    p.threads[0] = Some(thread.again(QUANTUM_TICKS));
     p.active_tid = 0;
-    p.next_tid = 1;
-    p.fs_base = 0;
-    p.wake_tick = 0;
     p.kill_pending = true;
     start_in_kernel(p, work);
-    p.state = State::Ready;
     true
 }
 
@@ -640,8 +531,11 @@ pub(super) fn divert(pid: u32, work: extern "C" fn() -> !) -> bool {
 fn start_in_kernel(p: &mut Process, work: extern "C" fn() -> !) {
     // Not the program's yet, or no longer.
     p.user_entry = 0;
-    let frame = (p.kernel_stack_top - FRAME_SLOT_SIZE) as *mut InterruptFrame;
-    p.saved_context = frame.cast::<c_void>();
+    let Some(thread) = p.active_mut() else {
+        fatal("a process without a thread cannot start");
+    };
+    let frame = thread.stack.first_frame();
+    thread.frame = frame;
     // SAFETY: the slot is the top of the process's own stack, as large as a
     // frame, and nothing runs on that stack: the process is not the current
     // one, and whatever it left there is given up (`spawn_in_kernel` has just
@@ -676,10 +570,12 @@ pub(super) fn become_program(program: Program) -> ! {
         p.user_map_base = base;
         p.brk_end = end;
     }
-    p.quantum_left = QUANTUM_TICKS;
-    let frame = (p.kernel_stack_top - FRAME_SLOT_SIZE) as *mut c_void;
-    p.saved_context = frame;
-    let fpu = p.fpu.0.as_ptr();
+    let Some(thread) = p.active_mut() else {
+        fatal("a process that loads itself has no thread");
+    };
+    thread.quantum_left = QUANTUM_TICKS;
+    let frame: *mut c_void = thread.stack.first_frame().cast();
+    let fpu = thread.stack.fpu();
     // SAFETY: the slot is above everything this process ever put on its stack
     // (`spawn_in_kernel`), and as large as a frame.
     // The program's registers start at zero.
@@ -714,21 +610,15 @@ pub(super) fn become_program(program: Program) -> ! {
 /// `mm::teardown_pid` runs first, then the tombstone is published. The
 /// tombstone is what `sched::process_is_live` observes and therefore what the
 /// surface registry's lazy prune keys on. The drain is unconditional and
-/// idempotent, so an unmapped or out-of-range pid is safe. The PCB table is
-/// dense: only an allocated slot may be tombstoned, while an unused slot stays
-/// free even when its index names a valid pid.
+/// idempotent, so an unmapped, unknown or out-of-range pid is safe.
 fn publish_exited(s: &mut Scheduler, pid: u32) {
-    // Thread stacks detach before the process mapping drain. Their actual
-    // heap frees are deferred to syscall context (never this possible IRQ path).
-    super::thread::release_pid(pid);
+    // Not one of its threads runs again. The stack that this call may be on
+    // stays until somebody else runs.
+    if let Some(p) = s.proc_mut(pid) {
+        p.end_threads(|_| true);
+    }
     mm::teardown_pid(pid);
-    if let Some(p) = s.proc_mut(pid)
-        && p.is_allocated()
-    {
-        p.threaded = false;
-        p.active_tid = 0;
-        p.next_tid = 1;
-        p.fs_base = 0;
+    if let Some(p) = s.proc_mut(pid) {
         p.state = State::Exited;
     }
 }
@@ -751,9 +641,7 @@ fn publish_exited(s: &mut Scheduler, pid: u32) {
 pub fn exit(pid: u32) -> bool {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
-    let live = s
-        .proc(pid)
-        .is_some_and(|p| p.is_allocated() && p.state != State::Exited);
+    let live = s.proc(pid).is_some_and(Process::is_alive);
     if !live {
         return false;
     }
@@ -765,9 +653,9 @@ pub fn exit(pid: u32) -> bool {
     true
 }
 
-/// Recycle a PCB slot after the process has been fully reaped.
-/// Called by spawn::reap() after the child record has been consumed.
-/// This allows the slot to be reused by a future spawn.
+/// Give back everything that the kernel kept for a process that was reaped.
+/// Called by spawn::reap() after the child record has been consumed. The slot
+/// is free then, for a process of the next generation.
 ///
 /// # Fail-closed behavior
 /// A PID from a stale reference (wrong generation) is refused without effect.
@@ -775,192 +663,128 @@ pub fn reap_pcb(pid: u32) {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
     // proc() validates the generation, so a stale PID is safely rejected
-    if let Some(p) = s.proc_mut(pid)
-        && p.state == State::Exited
-    {
-        // Reset to Unused state, ready for recycling with new generation
-        p.fds = [-1; MAX_FDS];
-        p.frame_count = 0;
-        p.frames = [0; MAX_FREE_FRAMES];
-        p.saved_context = core::ptr::null_mut();
-        p.user_map_base = 0;
-        p.brk_end = 0;
-        p.owns_console = false;
-        p.quantum_left = 0;
-        p.fs_base = 0;
-        p.threaded = false;
-        p.active_tid = 0;
-        p.next_tid = 1;
-        p.wake_tick = 0;
-        p.operations = 0;
-        p.kill_pending = false;
-        // Increment generation for next allocation from this slot
-        let new_generation = p.generation.wrapping_add(1);
-        p.generation = new_generation;
-        p.state = State::Unused;
-        // Note: the queue entry is not removed here — RR queue indices stay
-        // stable; `compact_queue` drops dead entries the next time the ring
-        // is full. The picker skips non-Ready states meanwhile.
+    if s.proc(pid).is_some_and(|p| p.state == State::Exited) {
+        s.procs[decode_pid(pid).0 as usize] = None;
     }
 }
 
-/// Cooperative block/unblock (reserved for wait/sleep syscalls).
-pub fn block(pid: u32) -> bool {
+/// Replace the frame at which a process goes on, for [`prove`].
+fn install_frame(pid: u32, frame: *mut InterruptFrame) -> bool {
     let _guard = IrqGuard::lock();
-    let s = sched_mut();
-    match s.proc_mut(pid) {
-        Some(p) if matches!(p.state, State::Running | State::Ready) => {
-            p.state = State::Blocked;
-            true
-        }
-        _ => false,
-    }
+    let thread = sched_mut().proc_mut(pid).and_then(Process::active_mut);
+    thread.map(|thread| thread.frame = frame).is_some()
 }
 
-pub fn unblock(pid: u32) -> bool {
-    let _guard = IrqGuard::lock();
-    let s = sched_mut();
-    match s.proc_mut(pid) {
-        Some(p) if p.state == State::Blocked => {
-            p.state = State::Ready;
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Replace a process's saved frame from outside — used by the ELF loader
-/// once it has built a CPL3 frame with m-privilege's real layout.
-pub fn install_frame(pid: u32, frame: *mut c_void) -> bool {
-    let _guard = IrqGuard::lock();
-    let s = sched_mut();
-    match s.proc_mut(pid) {
-        Some(p) if p.is_allocated() => {
-            p.saved_context = frame;
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Install the ring-3 process at `next_idx` as the running context and
-/// return the interrupt frame `isr_common` must resume.
+/// Install the thread `next` as the running context and return the interrupt
+/// frame `isr_common` must resume.
 ///
 /// This is the **whole** switch body, shared by [`schedule`] and
 /// [`on_user_fault`] so a fault resume can never drift from an ordinary
 /// switch: `TSS.RSP0` + CR3, the incoming x87/XMM/MXCSR image, the user
-/// FS/GS clear, the per-target bookkeeping and the frame snapshot taken
-/// while the `IrqGuard` still holds IF=0. Caller must hold the guard.
+/// FS/GS bases and the frame snapshot taken while the `IrqGuard` still holds
+/// IF=0. Caller must hold the guard.
 ///
 /// `None` means the target's saved frame is missing (an invariant break for
-/// a `Ready` process); the caller decides its own fallback.
+/// a ready thread); the caller decides its own fallback.
 #[inline(never)] // a row of the stack budget gate
-fn resume_context(s: &mut Scheduler, next_idx: usize) -> Option<*mut InterruptFrame> {
-    let next_pid = *s.queue.get(next_idx)?;
-    {
-        let process = s.proc_mut(next_pid)?;
-        if !super::thread::activate(process) {
-            return None;
-        }
-        process.state = State::Running;
+fn resume_context(s: &mut Scheduler, next: Choice<Pick>) -> Option<*mut InterruptFrame> {
+    let (slot, tid) = next.who;
+    let process = s.procs.get_mut(slot)?.as_mut()?;
+    let pid = process.pid;
+    process.active_tid = tid;
+    let user = process.user_entry != 0;
+    let thread = process.active_mut()?;
+    if thread.frame.is_null() {
+        return None;
     }
-    s.head = if s.len == 0 {
-        0
-    } else {
-        (next_idx + 1) % s.len
-    };
-    s.current_pid = next_pid;
-    install_context(s, next_pid);
-    // Restore the selected thread's x87/XMM/MXCSR image.
-    // SAFETY: activate synchronized this aligned image from a TCB seeded by a
-    // matching fxsave; single core, IF=0, ring 0.
-    if let Some(p) = s.proc(next_pid) {
-        unsafe { crate::idt::fxrstor(p.fpu.0.as_ptr()) };
+    thread.state = ThreadState::Running;
+    if next.granted {
+        thread.share.grant();
+        s.granted_at = crate::pit::ticks();
     }
-    // iretq does not restore FS/GS. The selected TCB is the TLS source of
-    // truth; a kernel/PID0 resume always writes zero instead.
-    let fs_base = s
-        .proc(next_pid)
-        .filter(|p| p.user_entry != 0)
-        .map(super::thread::incoming_fs)
-        .unwrap_or(0);
+    let (frame, fpu) = (thread.frame, thread.stack.fpu());
+    // iretq does not restore FS/GS. The thread is the TLS source of truth; a
+    // kernel/PID0 resume always writes zero instead.
+    let fs_base = if user { thread.fs_base } else { 0 };
+    s.current_pid = pid;
+    s.since = crate::clock::counter();
+    install_context(s, pid);
+    // SAFETY: the image was seeded by `fxsave` when the stack was made, and is
+    // aligned and live with it; single core, IF=0, ring 0.
+    unsafe { crate::idt::fxrstor(fpu) };
     crate::idt::set_fs_base(fs_base);
     crate::idt::clear_gs();
 
     SWITCHES.fetch_add(1, Ordering::Relaxed);
     NEED_RESCHED.store(false, Ordering::Release);
-
-    match s.proc(next_pid) {
-        Some(p) if !p.saved_context.is_null() => Some(p.saved_context.cast::<InterruptFrame>()),
-        _ => None,
-    }
+    Some(frame)
 }
 
-/// After the current process died with nobody ready: a peer whose threads all
-/// sleep on a timeout, or whose system call is parked, becomes ready on a later
-/// tick, so wait for it. `None` when nobody will wake by itself.
+/// After the current thread ended with nobody ready: one that sleeps for a
+/// while, or whose system call is parked, becomes ready on a later tick, so
+/// wait for it. `None` when nobody will wake by itself.
 ///
 /// The caller holds IF=0 and no scheduler borrow it uses afterwards.
-fn wait_for_timed_peer() -> Option<usize> {
-    while super::thread::has_timed_wait() || sched_mut().has_sleeper() {
-        // SAFETY: the current process is dead, so this runs in its int 0x80 or
+fn wait_for_timed_peer() -> Option<Choice<Pick>> {
+    while sched_mut().has_sleeper() {
+        // SAFETY: the current thread is dead, so this runs in its int 0x80 or
         // CPL3-fault gate with IF=0, on its kernel stack, which stays allocated
-        // until another process runs. IRQ0 only marks threads ready: it never
-        // switches away from a ring-0 frame.
+        // until another thread runs. IRQ0 never switches away from a ring-0
+        // frame.
         unsafe { crate::power::idle_syscall() };
-        if let Some(index) = sched_mut().next_ready(0) {
-            return Some(index);
+        if let Some(next) = sched_mut().next_ready() {
+            return Some(next);
         }
     }
     None
 }
 
 /// The core cooperative switch. Returns the frame pointer that
-/// `isr_common` (m-privilege) must restore:
+/// `isr_common` must restore:
 ///
-/// 1. save `frame` into the current PCB (and demote `Running` → `Ready`);
-/// 2. pick the next `Ready` pid in RR order (skipping PID0's idle slot
-///    only if it is the sole candidate — PID0 is a normal ready context
-///    when the shell resumes);
+/// 1. save `frame` into the current thread, which can run again unless it
+///    ended;
+/// 2. pick the next one, which may be this one again;
 /// 3. install its `TSS.RSP0` + CR3 (via [`resume_context`]);
-/// 4. return its saved frame. With no other runnable process we return
+/// 4. return its saved frame. With no other thread that can run we return
 ///    the original frame, i.e. the current context simply continues.
 #[inline(never)] // a row of the stack budget gate
 pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
     let old_pid = s.current_pid;
+    let turn = s.next_turn();
+    s.account();
 
     // Without one the process ended and even its slot is free: `dead` below.
     if let Some(p) = s.proc_mut(old_pid) {
-        p.saved_context = frame.cast::<c_void>();
-        super::thread::save_active_frame(p, frame);
-        if p.state == State::Running {
-            p.state = State::Ready;
+        p.turn = turn;
+        if let Some(thread) = p.active_mut() {
+            thread.stack.check_guard(old_pid);
+            thread.frame = frame;
+            thread.turn = turn;
+            thread.share.leaves(crate::pit::ticks());
+            if thread.state == ThreadState::Running {
+                thread.state = ThreadState::Ready;
+            }
+            // SAFETY: the image is 16-byte aligned and lives with the stack;
+            // single core, IF=0, ring 0 (fxsave writes only that buffer and
+            // reads live FPU state).
+            unsafe { crate::idt::fxsave(thread.stack.fpu()) };
         }
-        // Save x87/XMM/MXCSR into the outgoing PCB and selected TCB.
-        // SAFETY: `fpu.0` is a 16-byte-aligned 512-byte buffer in the
-        // static PCB array; single core, IF=0, ring 0 (fxsave writes
-        // only that buffer and reads live FPU state).
-        unsafe { crate::idt::fxsave(p.fpu.0.as_mut_ptr()) };
-        super::thread::save_active_fpu(p);
-        super::thread::deactivate(p);
     }
 
-    // The demoted current process is `Ready` too, so start the scan at the
-    // slot *after* it — otherwise RR would immediately re-pick itself.
-    if let Some(cur_idx) = s.queue_index(old_pid) {
-        s.head = (cur_idx + 1) % s.len.max(1);
-    }
-
-    let mut next_idx = s.next_ready(s.head).or_else(|| s.next_ready(0));
-    crate::latency::scheduled(next_idx.is_some_and(|index| s.queue[index] != old_pid));
-    let dead = s.proc(old_pid).is_none_or(|p| p.state == State::Exited);
-    if next_idx.is_none() && dead {
-        next_idx = wait_for_timed_peer();
+    let mut next = s.next_ready();
+    let old = s.proc(old_pid).map(|p| (p.slot as usize, p.active_tid));
+    crate::latency::scheduled(next.is_some_and(|next| Some(next.who) != old));
+    let dead = s
+        .proc(old_pid)
+        .is_none_or(|p| !p.active().is_some_and(|thread| !thread.has_ended()));
+    if next.is_none() && dead {
+        next = wait_for_timed_peer();
     }
     let s = sched_mut();
-    let Some(next_idx) = next_idx else {
+    let Some(next) = next else {
         // Nobody else to run: resume the current context, unless it is dead.
         if dead {
             if REBOOT_ON_EXIT.load(Ordering::Acquire) {
@@ -968,18 +792,15 @@ pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
             }
             fatal("the last runnable process exited");
         }
-        if let Some(p) = s.proc_mut(old_pid) {
-            p.state = State::Running;
+        if let Some(thread) = s.proc_mut(old_pid).and_then(Process::active_mut) {
+            thread.state = ThreadState::Running;
         }
         return frame;
     };
 
-    // Snapshot the destination frame while the guard still holds IF=0.
-    // Re-reading `p.saved_context` after the guard drops let a PIT tick
-    // overwrite it with an IRQ frame, corrupting the resumed GPRs (hito 5
-    // race: socket handle overwritten with "zo: mock" bytes). `resume_context`
-    // does that snapshot before returning.
-    resume_context(s, next_idx).unwrap_or(frame)
+    // `resume_context` reads the destination frame while the guard still holds
+    // IF=0: after it drops, a PIT tick could overwrite it.
+    resume_context(s, next).unwrap_or(frame)
 }
 
 /// First-resume frame of a freshly spawned process (used by the boot
@@ -991,21 +812,20 @@ pub fn schedule(frame: *mut InterruptFrame) -> *mut InterruptFrame {
 pub fn first_frame(pid: u32) -> Option<*mut InterruptFrame> {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
-    let frame = s
-        .proc(pid)
-        .filter(|p| !p.saved_context.is_null())?
-        .saved_context;
     s.current_pid = pid;
-    if let Some(p) = s.proc_mut(pid) {
-        p.state = State::Running;
-        p.quantum_left = QUANTUM_TICKS;
+    let thread = s.proc_mut(pid)?.active_mut()?;
+    if thread.frame.is_null() {
+        return None;
     }
+    thread.state = ThreadState::Running;
+    thread.quantum_left = QUANTUM_TICKS;
+    let frame = thread.frame;
     if let Some(p) = s.proc(pid) {
         // `enter_user` loads CR3 directly rather than going through
         // `install_context`, so the first syscall needs this publication too.
         publish_vm(p);
     }
-    Some(frame.cast::<InterruptFrame>())
+    Some(frame)
 }
 
 /// Syscall entry for `Yield`: same switch, current stays runnable.
@@ -1013,16 +833,7 @@ pub fn first_frame(pid: u32) -> Option<*mut InterruptFrame> {
 // calling `schedule` directly.
 #[inline(always)]
 pub fn yield_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    let next = {
-        let _guard = IrqGuard::lock();
-        let s = sched_mut();
-        let pid = s.current_pid;
-        match s.proc_mut(pid) {
-            Some(process) => super::thread::yield_thread(process, frame),
-            None => frame,
-        }
-    };
-    schedule(next)
+    schedule(frame)
 }
 
 /// Syscall entry for `Exit`: mark the current process dead, prove hito 2
@@ -1060,7 +871,7 @@ pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         };
         // PID0's resume slot is reused by `enter_user` for the fault proof;
         // preserve the original frame and its rip first.
-        (pid, cr3, entry, stack, s.procs[0].saved_context)
+        (pid, cr3, entry, stack, idle_frame(s))
     };
     let _ = (pid, frame); // the exiting frame stays on its own kernel stack
 
@@ -1100,21 +911,9 @@ pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         Some(f) => f,
         None => fatal("fault proof: no frame"),
     };
-    // Decode the PID to get the slot for kernel stack indexing.
-    // The PID is encoded as (generation << 8) | slot.
-    let slot = match usize::try_from(decode_pid(fault_pid).0) {
-        Ok(i) if i < MAX_PROCS => i,
-        _ => fatal("fault proof: bad pid"),
+    let Some(stack_top) = stack_top_for_pid(fault_pid) else {
+        fatal("fault proof: no stack");
     };
-    {
-        let _guard = IrqGuard::lock();
-        let s = sched_mut();
-        s.current_pid = fault_pid;
-        if let Some(p) = s.proc_mut(fault_pid) {
-            p.state = State::Running;
-            p.quantum_left = QUANTUM_TICKS;
-        }
-    }
     // SAFETY: the frame was synthesized by `spawn_with_stack`; `user_cr3`
     // and the kernel stack come from the staged ELF's own PCB. Interrupts
     // are masked by the int 0x80 gate and this call never returns.
@@ -1122,7 +921,7 @@ pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         enter_user(
             fault_frame,
             user_cr3,
-            kernel_stack_top(slot),
+            stack_top,
             fault_proof_resume as *const () as u64,
         )
     }
@@ -1152,13 +951,11 @@ fn prove_rr(user_cr3: u64, user_entry: u64, user_stack: u64) -> (u32, u32, *mut 
         let _guard = IrqGuard::lock();
         let s = sched_mut();
         s.current_pid = a;
-        if let Some(p) = s.proc_mut(a) {
-            p.state = State::Running;
-            p.quantum_left = QUANTUM_TICKS;
-        }
-        if let Some(p) = s.proc_mut(b) {
-            p.state = State::Ready;
-            p.quantum_left = QUANTUM_TICKS;
+        for (pid, state) in [(a, ThreadState::Running), (b, ThreadState::Ready)] {
+            if let Some(thread) = s.proc_mut(pid).and_then(Process::active_mut) {
+                thread.state = state;
+                thread.quantum_left = QUANTUM_TICKS;
+            }
         }
     }
 
@@ -1206,24 +1003,28 @@ fn prove_yield(from_frame: *mut InterruptFrame, expected: u32) {
 fn finish_proofs() {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
-    let mut pids = [0u32; MAX_PROCS];
-    let mut count = 0usize;
-    for p in &s.procs {
-        if p.pid != 0 && p.is_allocated() {
-            pids[count] = p.pid;
-            count += 1;
+    for slot in 1..MAX_PROCS {
+        if let Some(pid) = s.procs[slot].as_ref().map(|process| process.pid) {
+            publish_exited(s, pid);
         }
     }
-    for pid in pids.into_iter().take(count) {
-        publish_exited(s, pid);
-    }
+    make_idle_current(s);
+}
+
+/// PID0 runs again: its page table and `RSP0` are loaded.
+fn make_idle_current(s: &mut Scheduler) {
     s.current_pid = 0;
-    if let Some(p) = s.proc_mut(0) {
-        p.state = State::Running;
-    }
+    s.idle()
+        .with_active(|thread| thread.state = ThreadState::Running);
     NEED_RESCHED.store(false, Ordering::Release);
     install_context(s, 0);
     crate::idt::clear_fs_gs();
+}
+
+/// Where PID0 goes on; null when it has no such place.
+fn idle_frame(s: &mut Scheduler) -> *mut c_void {
+    let thread = s.idle().active();
+    thread.map_or(core::ptr::null_mut(), |thread| thread.frame.cast())
 }
 
 /// Kernel resume point after the proof process takes its CPL3 #PF.
@@ -1233,14 +1034,8 @@ extern "C" fn fault_proof_resume() -> ! {
     let frame = {
         let _guard = IrqGuard::lock();
         let s = sched_mut();
-        s.current_pid = 0;
-        if let Some(p) = s.proc_mut(0) {
-            p.state = State::Running;
-        }
-        NEED_RESCHED.store(false, Ordering::Release);
-        install_context(s, 0);
-        crate::idt::clear_fs_gs(); // kernel CR3 + RSP0 back
-        s.procs[0].saved_context
+        make_idle_current(s);
+        idle_frame(s)
     };
     if frame.is_null() {
         fatal("fault resume: no idle frame");
@@ -1271,17 +1066,14 @@ fn leave_for_idle_resume() -> ! {
     let stack = {
         let _guard = IrqGuard::lock();
         let s = sched_mut();
-        s.current_pid = 0;
-        if let Some(p) = s.proc_mut(0) {
-            p.state = State::Running;
-        }
-        NEED_RESCHED.store(false, Ordering::Release);
-        install_context(s, 0); // kernel CR3 + RSP0 back
-        crate::idt::clear_fs_gs();
-        s.procs[0].kernel_stack_top
+        make_idle_current(s);
+        s.idle().active().map(|thread| thread.stack.top())
     };
-    // SAFETY: `stack` is the 16-byte aligned top of slot 0's static 16 KiB
-    // kernel stack, identity-mapped in the CR3 just loaded. Nothing live is on
+    let Some(stack) = stack else {
+        fatal("the idle process has no stack");
+    };
+    // SAFETY: `stack` is the 16-byte aligned top of PID0's 16 KiB kernel
+    // stack, identity-mapped in the CR3 just loaded. Nothing live is on
     // it: the boot path runs on the boot stack, and PID0's idle frame there is
     // never resumed after this. The function never returns, so the abandoned
     // stack is not used again. `call` leaves RSP as SysV wants it at entry,
@@ -1338,36 +1130,37 @@ pub fn on_tick(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         if pid == 0 || !SCHED_ACTIVE.load(Ordering::Acquire) {
             return frame;
         }
-        let Some(p) = s.proc_mut(pid) else {
-            return frame;
-        };
         // `PREEMPT_USER_ONLY` is true means PID0 is untouchable (already
         // covered by `pid == 0`). Exposed so the policy can be widened
         // without touching this function.
         let _ = PREEMPT_USER_ONLY.load(Ordering::Acquire);
-        p.saved_context = frame.cast::<c_void>();
-        super::thread::save_active_frame(p, frame);
-        if p.quantum_left > 0 {
-            p.quantum_left -= 1;
-        }
-        if p.quantum_left == 0 {
-            p.quantum_left = QUANTUM_TICKS;
-            NEED_RESCHED.store(true, Ordering::Release);
-        }
-        if s.sleeper_is_due() {
-            NEED_RESCHED.store(true, Ordering::Release);
-        }
-        let Some(p) = s.proc_mut(pid) else {
-            return frame;
-        };
-        // D-33: a ring-3 thread quantum expires at the same safe returned-frame
-        // point as process preemption. A ring-0 syscall is never abandoned.
-        super::thread::preempt(p, frame)
+        charge(s);
+        frame
     };
-    // Safe point: `take_resched_frame` runs the real process switch once the
+    // Safe point: `take_resched_frame` runs the real switch once the
     // scheduler borrow and the IF=0 guard are gone. The returned frame is
     // installed by the asm epilogue, not by this IRQ handler.
     take_resched_frame(next).unwrap_or(next)
+}
+
+/// The current thread had one more tick. [`take_resched_frame`] switches when
+/// that was the last of its quantum, or for somebody more urgent.
+fn charge(s: &mut Scheduler) {
+    let Some(thread) = s.proc_mut(s.current_pid).and_then(Process::active_mut) else {
+        return;
+    };
+    thread.quantum_left = thread.quantum_left.saturating_sub(1);
+    let over = thread.quantum_left == 0;
+    if over {
+        thread.quantum_left = QUANTUM_TICKS;
+        thread.share.quantum_over();
+    }
+    let current = s.current_share().map(|(level, share)| (level, *share));
+    let better = current
+        .is_some_and(|(level, share)| s.claims().any(|other| share.yields_to(level, other.rank)));
+    if over || better {
+        NEED_RESCHED.store(true, Ordering::Release);
+    }
 }
 
 /// A tick inside a system call. It never switches there, but the program had
@@ -1377,18 +1170,9 @@ pub fn on_tick(frame: *mut InterruptFrame) -> *mut InterruptFrame {
 pub(crate) fn charge_tick() {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
-    let due = s.sleeper_is_due();
-    let pid = s.current_pid;
-    let Some(p) = s.proc_mut(pid).filter(|p| p.pid != 0) else {
-        return;
-    };
-    p.quantum_left = p.quantum_left.saturating_sub(1);
-    if p.quantum_left == 0 {
-        p.quantum_left = QUANTUM_TICKS;
-    } else if !due {
-        return;
+    if s.current_pid != 0 {
+        charge(s);
     }
-    NEED_RESCHED.store(true, Ordering::Release);
 }
 
 /// `f` on the process `pid`, or `T::default()` when there is none.
@@ -1397,51 +1181,169 @@ fn with_process<T: Default>(pid: u32, f: impl FnOnce(&mut Process) -> T) -> T {
     sched_mut().proc_mut(pid).map(f).unwrap_or_default()
 }
 
+/// `f` on the current thread, or `T::default()` when there is none.
+pub(super) fn with_current_thread<T: Default>(f: impl FnOnce(&mut Thread) -> T) -> T {
+    with_process(current_pid(), |p| p.with_active(f))
+}
+
+/// The current thread, as a number that no other one ever has.
+pub(super) fn current_thread() -> u64 {
+    let pid = current_pid();
+    (u64::from(pid) << 32) | with_process(pid, |p| u64::from(p.active_tid))
+}
+
 /// What `userland/turn.rs` asks: is this a program's system call, which can be
 /// parked and resumed?
 pub(super) fn can_park() -> bool {
     SCHED_ACTIVE.load(Ordering::Acquire)
-        && with_process(current_pid(), |p| p.pid != 0 && p.state == State::Running)
+        && current_pid() != 0
+        && with_current_thread(|thread| thread.state == ThreadState::Running)
 }
 
-/// Not to be picked before tick `tick`; 0: any time.
-pub(super) fn sleep_until(tick: u64) {
-    with_process(current_pid(), |p| p.wake_tick = tick);
+/// The current thread is not to be picked before tick `tick`, and goes on
+/// because of `wake`. [`awake`] ends this.
+pub(super) fn sleep_until(tick: u64, wake: Wake) {
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    s.account();
+    if let Some(thread) = s.proc_mut(s.current_pid).and_then(Process::active_mut) {
+        thread.wake_tick = tick;
+        thread.share.sleeps(wake);
+    }
 }
 
-/// Has the current process's sleep ended?
+pub(super) fn awake() {
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    // It may have slept without anybody else to run.
+    s.since = crate::clock::counter();
+    if let Some(thread) = s.proc_mut(s.current_pid).and_then(Process::active_mut) {
+        thread.wake_tick = 0;
+    }
+}
+
+/// The current thread waits for something that `owner` has
+/// ([`current_thread`]), which until then is as urgent as it.
+pub(super) fn lend(owner: u64) {
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    let Some(level) = s.current_share().map(|(level, share)| share.level(level)) else {
+        return;
+    };
+    let (pid, tid) = ((owner >> 32) as u32, owner as u32);
+    if let Some(process) = s.proc_mut(pid)
+        && let Some(thread) = process.threads.iter_mut().flatten().find(|t| t.tid == tid)
+        // The end of the operation takes it back; nothing else would for sure.
+        && thread.operations > 0
+    {
+        thread.share.lend(level);
+    }
+}
+
+/// The current thread has nothing any more that others wait for.
+pub(super) fn take_back() {
+    with_current_thread(|thread| thread.share.take_back());
+}
+
+/// Set the level of a process that the kernel starts.
+pub(super) fn set_level(pid: u32, level: Level) {
+    with_process(pid, |p| p.level = level);
+}
+
+pub(super) fn level(pid: u32) -> Option<Level> {
+    let _guard = IrqGuard::lock();
+    sched_mut().proc(pid).map(|p| p.level)
+}
+
+/// The person sees the window of `pid` now, or of no program (0).
+pub(super) fn set_shown(pid: u32) {
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
+    s.shown = pid;
+    if pid != 0 {
+        s.opening = 0;
+    }
+}
+
+/// The person opened `pid`, and waits for its window.
+pub(super) fn set_opening(pid: u32) {
+    let _guard = IrqGuard::lock();
+    sched_mut().opening = pid;
+}
+
+/// Has the current thread's sleep ended?
 pub(super) fn is_due() -> bool {
-    with_process(current_pid(), |p| p.wake_tick <= crate::pit::ticks())
+    with_current_thread(|thread| thread.wake_tick <= crate::pit::ticks())
 }
 
-/// End the sleep of `pid`: what it waits for may be there. Also from the tick.
+/// End the sleeps of `pid`: what one of its threads waits for may be there, and
+/// each looks again at what it waits for. Also from the tick.
 pub(super) fn wake(pid: u32) {
-    // Not 0, so that the next tick still sees a sleeper that is due.
-    with_process(pid, |p| p.wake_tick = p.wake_tick.min(1));
+    with_process(pid, |p| {
+        p.threads.iter_mut().flatten().for_each(Thread::wake);
+    });
 }
 
-/// Can anybody but the current process run now?
+/// Can anybody but the current thread run now?
 pub(super) fn somebody_is_due() -> bool {
     let _guard = IrqGuard::lock();
-    sched_mut().next_ready(0).is_some()
+    sched_mut().next_ready().is_some()
 }
 
-pub(super) fn enter_operation(pid: u32) {
-    with_process(pid, |p| p.operations += 1);
+pub(super) fn enter_operation() {
+    with_current_thread(|thread| thread.operations += 1);
 }
 
-pub(super) fn leave_operation(pid: u32) {
-    with_process(pid, |p| p.operations = p.operations.saturating_sub(1));
+pub(super) fn leave_operation() {
+    with_current_thread(|thread| {
+        thread.operations = thread.operations.saturating_sub(1);
+        if thread.operations == 0 {
+            thread.share.take_back();
+        }
+    });
 }
 
+/// Is the current thread in the middle of an operation?
+pub(super) fn may_share() -> bool {
+    with_current_thread(|thread| thread.operations > 0)
+}
+
+/// Is any thread of `pid`?
 pub(super) fn in_operation(pid: u32) -> bool {
-    with_process(pid, |p| p.operations > 0)
+    with_process(pid, |p| p.in_operation())
 }
 
-/// End `pid` when its operation is over, which it hurries.
-pub(super) fn kill_later(pid: u32) {
-    with_process(pid, |p| p.kill_pending = true);
-    wake(pid);
+/// End `pid`, some of whose threads are in the middle of an operation, when
+/// those are out. They hurry; the others end now.
+pub(super) fn kill_later(pid: u32, code: i64) {
+    with_process(pid, |p| {
+        p.kill_pending = true;
+        p.end_code.get_or_insert(code);
+        p.end_threads(|thread| thread.operations == 0);
+        p.threads.iter_mut().flatten().for_each(Thread::wake);
+    });
+}
+
+/// The current process ends with `code`, by its current thread, and its other
+/// threads with it. `true` if some of them are in the middle of an operation:
+/// then only this thread has ended, and the last one of them ends the process.
+pub(super) fn leave_to_siblings(code: i64) -> bool {
+    let pid = current_pid();
+    let left = with_process(pid, |p| {
+        let me = p.active_tid;
+        p.end_code.get_or_insert(code);
+        p.end_threads(|thread| thread.tid != me && thread.operations == 0);
+        p.live_threads().any(|thread| thread.tid != me)
+    });
+    if left {
+        kill_later(pid, code);
+    }
+    left
+}
+
+/// What the current process ends with: the code of whoever ended it first.
+pub(super) fn end_code(code: i64) -> i64 {
+    with_process(current_pid(), |p| p.end_code).unwrap_or(code)
 }
 
 pub(super) fn kill_pending(pid: u32) -> bool {
@@ -1452,13 +1354,12 @@ pub(super) fn kill_pending(pid: u32) -> bool {
 /// holds?
 pub(super) fn is_ending(f: impl Fn(u32) -> bool) -> bool {
     let _guard = IrqGuard::lock();
-    let ending = |p: &Process| p.is_allocated() && p.state != State::Exited && p.kill_pending;
-    sched_mut().procs.iter().any(|p| ending(p) && f(p.pid))
+    sched_mut().alive().any(|p| p.kill_pending && f(p.pid))
 }
 
 /// Is `pid` a process that has not ended?
 pub(super) fn is_alive(pid: u32) -> bool {
-    with_process(pid, |p| p.is_allocated() && p.state != State::Exited)
+    with_process(pid, |p| p.is_alive())
 }
 
 /// Milestone-2 safe point: when the tick latched a reschedule, perform the
@@ -1522,9 +1423,7 @@ pub fn record_errno(errno: i64) {
 /// use this predicate for its lazy dead-owner prune without racing that drain.
 pub(crate) fn process_is_live(pid: u32) -> bool {
     let _guard = IrqGuard::lock();
-    sched_mut()
-        .proc(pid)
-        .is_some_and(|process| process.is_allocated() && process.state != State::Exited)
+    sched_mut().proc(pid).is_some_and(Process::is_alive)
 }
 
 pub fn switch_count() -> u64 {
@@ -1539,12 +1438,6 @@ pub fn prove() {
     reset();
     let before = SWITCHES.load(Ordering::Relaxed);
 
-    // Two opaque frame regions, carved from the test processes' own kernel
-    // stacks. No `idt::Frame` field is read — layout-independent by design.
-    let frame_idle = (kernel_stack_top(0) - 32) as *mut c_void;
-    let frame_a = (kernel_stack_top(1) - 32) as *mut c_void;
-    let frame_b = (kernel_stack_top(2) - 32) as *mut c_void;
-
     let pid_a = match spawn(0x1000, read_cr3()) {
         Some(pid) => pid,
         None => fatal("spawn A refused"),
@@ -1553,25 +1446,22 @@ pub fn prove() {
         Some(pid) => pid,
         None => fatal("spawn B refused"),
     };
+    // Opaque frame regions, carved from the processes' own kernel stacks. No
+    // `idt::Frame` field is read.
+    let frame = |pid| match stack_top_for_pid(pid) {
+        Some(top) => (top - 32) as *mut InterruptFrame,
+        None => fatal("a process has no stack"),
+    };
+    let (frame_idle, frame_a, frame_b) = (frame(0), frame(pid_a), frame(pid_b));
     if !install_frame(pid_a, frame_a) || !install_frame(pid_b, frame_b) {
         fatal("install_frame refused");
     }
-    {
-        let _guard = IrqGuard::lock();
-        let s = sched_mut();
-        if let Some(p) = s.proc_mut(0) {
-            p.saved_context = frame_idle;
-        }
-    }
 
     // PID0 → A → B → PID0: three switches, more than the required two.
-    let r1 = schedule(frame_idle.cast::<InterruptFrame>());
-    let r2 = schedule(frame_a.cast::<InterruptFrame>());
-    let r3 = schedule(frame_b.cast::<InterruptFrame>());
-    if r1 != frame_a.cast::<InterruptFrame>()
-        || r2 != frame_b.cast::<InterruptFrame>()
-        || r3 != frame_idle.cast::<InterruptFrame>()
-    {
+    let r1 = schedule(frame_idle);
+    let r2 = schedule(frame_a);
+    let r3 = schedule(frame_b);
+    if r1 != frame_a || r2 != frame_b || r3 != frame_idle {
         fatal("RR returned the wrong frame");
     }
     if SWITCHES.load(Ordering::Relaxed).saturating_sub(before) < 2 {
@@ -1582,34 +1472,23 @@ pub fn prove() {
     }
 
     reset();
-    prove_queue_capacity();
+    prove_slots_come_back();
     reset();
     serial_println!("SCHED_OK"); // machine-checked by `cargo xtask smoke`
 }
 
-/// Capacity pin (F-top-1): the pid ring is fixed at `MAX_PROCS` and is never
-/// compacted on reap (RR indices stay stable), so a shell that opens and
-/// closes tabs accumulates dead entries until an append would index past the
-/// array. Seven spawn/exit/reap cycles fill the ring; the eighth spawn must
-/// compact the dead entries and succeed. Before compaction this exact
-/// sequence panicked on `queue[MAX_PROCS]` and halted the machine.
-fn prove_queue_capacity() {
-    for _ in 0..(MAX_PROCS - 1) {
+/// A slot that was reaped can be used again: more processes than there are
+/// slots, one after another.
+fn prove_slots_come_back() {
+    for _ in 0..=MAX_PROCS {
         let Some(pid) = spawn(0x3000, read_cr3()) else {
-            fatal("queue proof: spawn refused below capacity");
+            fatal("slot proof: spawn refused");
         };
         if !exit(pid) {
-            fatal("queue proof: exit refused");
+            fatal("slot proof: exit refused");
         }
         reap_pcb(pid);
     }
-    let Some(pid) = spawn(0x4000, read_cr3()) else {
-        fatal("queue proof: spawn refused at capacity");
-    };
-    if !exit(pid) {
-        fatal("queue proof: exit refused");
-    }
-    reap_pcb(pid);
 }
 
 /// A CPL3 #PF/#GP kills the offending process.
@@ -1648,15 +1527,12 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
             }
             p.frames = [0; MAX_FREE_FRAMES];
             p.frame_count = 0;
-            p.saved_context = core::ptr::null_mut();
         }
         // `fault_hook` already terminated the process (tombstone, console and
         // waitable record); keep this branch for any direct caller and make
         // the double termination idempotent. The loader frames above are
         // freed by this function only, so they are never skipped.
-        if s.proc(pid)
-            .is_some_and(|p| p.is_allocated() && p.state != State::Exited)
-        {
+        if s.proc(pid).is_some_and(Process::is_alive) {
             // The helper drains the mmap frames while the faulting process's
             // CR3 is still loaded, invalidating every cleared mapping before
             // the tombstone.
@@ -1671,18 +1547,13 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
         // slot and can only pick `Ready` states, so the tombstoned PCB is
         // never resumed.
         let resumed = {
-            let start = s
-                .queue_index(pid)
-                .map_or(0, |index| (index + 1) % s.len.max(1));
-            let mut candidate = s.next_ready(start).or_else(|| s.next_ready(0));
+            let mut candidate = s.next_ready();
             if candidate.is_none() && super::spawn::has_parent(pid) {
                 candidate = wait_for_timed_peer();
             }
             let s = sched_mut();
             match mmpolicy::fault_resume(super::spawn::has_parent(pid), candidate.is_some()) {
-                mmpolicy::FaultResume::Ready => {
-                    candidate.and_then(|index| resume_context(s, index))
-                }
+                mmpolicy::FaultResume::Ready => candidate.and_then(|next| resume_context(s, next)),
                 mmpolicy::FaultResume::Idle => None,
             }
         };
@@ -1724,7 +1595,10 @@ pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFr
 pub fn save_idle_frame(rip: u64) {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
-    let frame = s.procs[0].kernel_stack_top.saturating_sub(FRAME_SLOT_SIZE) as *mut InterruptFrame;
+    let Some(thread) = s.idle().active_mut() else {
+        fatal("the idle process has no stack");
+    };
+    let frame = thread.stack.first_frame();
     // SAFETY: the frame lies inside PID0's 16 KiB kernel stack; all fields
     // are written within its actual layout. Slots beyond `rip`/`cs` are
     // zeroed so iretq ignores them (CS RPL=0 -> no RSP/SS pop).
@@ -1740,8 +1614,8 @@ pub fn save_idle_frame(rip: u64) {
             0x08,
         );
     }
-    s.procs[0].saved_context = frame.cast::<c_void>();
-    crate::idt::set_tss_rsp0(s.procs[0].kernel_stack_top);
+    thread.frame = frame;
+    crate::idt::set_tss_rsp0(thread.stack.top());
 }
 
 /// Enter a freshly spawned user process for the first time (milestone 1).
@@ -1769,7 +1643,7 @@ pub unsafe fn enter_user(
     // this pinned toolchain, so the caller passes it explicitly.
     save_idle_frame(resume_rip);
     crate::idt::set_tss_rsp0(rsp0);
-    let fs_base = with_current_process(|process| super::thread::incoming_fs(process)).unwrap_or(0);
+    let fs_base = with_current_thread(|thread| thread.fs_base);
     crate::idt::set_fs_base(fs_base);
     crate::idt::clear_gs();
     // SAFETY: single-core boot, IF masked by the first instruction; the frame and

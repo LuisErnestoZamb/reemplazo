@@ -15,6 +15,8 @@ use crate::gfx::input::{EVENT_QUEUE_CAP, Event, EventQueue};
 use crate::keyboard::Key;
 use crate::mouse::{MouseButtons, MouseEvent};
 
+use mmpolicy::priority::Wake;
+
 use super::syscall::EINVAL;
 use super::userptr;
 use super::{console, sched, turn};
@@ -369,10 +371,12 @@ fn sys_wait_event(buf: u64, len: u64, timeout_ms: u64) -> i64 {
         if crate::clock::now_ms() >= deadline {
             return 0;
         }
-        // An event ends it sooner. `next_record`'s borrows are over, and the
-        // mapping at `buf` stays: only this process changes its own, and all
-        // of it sleeps here.
-        turn::pause(crate::pit::ticks() + LOOK_TICKS);
+        // An event ends it sooner. `next_record`'s borrows are over.
+        turn::pause(crate::pit::ticks() + LOOK_TICKS, Wake::Event);
+        // Another thread of the program may have unmapped it meanwhile.
+        if let Err(errno) = userptr::validate_write(buf, EVENT_RECORD_LEN) {
+            return errno;
+        }
     }
 }
 
