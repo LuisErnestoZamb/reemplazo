@@ -1,7 +1,8 @@
 //! What the person is told about each device, and the one answer they gave
 //! that was not obeyed yet. An answer is about exactly what was on the screen:
 //! it names the revision of the row, which is another one as soon as the row
-//! is about something else, another package of the same build included.
+//! is about something else, another package of the same build included. Beside
+//! it, whether the person asked to try again what failed.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -32,6 +33,11 @@ impl Row {
     /// not take that away.
     pub fn is_kept(&self) -> bool {
         matches!(self.state, State::Stored | State::Waiting)
+    }
+
+    /// It was refused for something that another try may not find again.
+    pub fn may_go_better(&self) -> bool {
+        self.state == State::Refused && !matches!(self.reason, Reason::NoKey | Reason::NoPlace)
     }
 
     /// It is about this driver.
@@ -66,6 +72,7 @@ pub struct Answer {
 pub struct Rows {
     rows: Vec<Row>,
     answer: Option<Answer>,
+    retry: bool,
     /// The last revision given to any row. None is given twice.
     last: u64,
 }
@@ -75,6 +82,7 @@ impl Rows {
         Rows {
             rows: Vec::new(),
             answer: None,
+            retry: false,
             last: 0,
         }
     }
@@ -156,6 +164,15 @@ impl Rows {
         self.answer.take()
     }
 
+    /// The person wants to try again. Asking twice before it is taken is once.
+    pub fn ask_retry(&mut self) {
+        self.retry = true;
+    }
+
+    pub fn take_retry(&mut self) -> bool {
+        core::mem::take(&mut self.retry)
+    }
+
     /// The row an answer is about, unless it changed since the answer came.
     pub fn answered(&self, answer: &Answer) -> Option<&Row> {
         let row = self.rows.get(answer.row)?;
@@ -232,6 +249,34 @@ mod tests {
         assert!(!rows.answer(WORD, seen, false), "one at a time");
         let answer = rows.take_answer().unwrap();
         assert!(answer.yes && rows.answered(&answer).unwrap().is("hda", 7));
+    }
+
+    #[test]
+    fn a_wish_to_try_again_is_taken_once() {
+        let (mut rows, seen) = asking();
+        assert!(!rows.take_retry());
+        rows.ask_retry();
+        rows.ask_retry();
+        assert!(rows.answer(WORD, seen, true), "the answer is apart");
+        assert!(rows.take_retry());
+        assert!(!rows.take_retry());
+        assert!(rows.take_answer().is_some());
+    }
+
+    #[test]
+    fn only_a_refusal_that_may_change_is_tried_again() {
+        let (mut rows, _) = asking();
+        assert!(!rows.all()[0].may_go_better());
+        rows.change(0, |row| row.state = State::Refused);
+        for (reason, may) in [
+            (Reason::Signature, true),
+            (Reason::Size, true),
+            (Reason::NoKey, false),
+            (Reason::NoPlace, false),
+        ] {
+            rows.change(0, |row| row.reason = reason);
+            assert_eq!(rows.all()[0].may_go_better(), may, "{reason:?}");
+        }
     }
 
     #[test]

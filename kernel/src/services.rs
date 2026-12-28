@@ -62,8 +62,9 @@ pub(crate) fn keep_moving(stack: &mut Stack) {
     STACK_PTR.store(stack as *mut Stack as u64, Ordering::Relaxed);
 }
 
-/// Say once that the timer moves the network, beside a remote service. Called
-/// when a program yields: the timer must not print into the middle of a line.
+/// Say once that the timer moves the network, beside a remote service, and what
+/// loaded drivers said. Called when a program yields: neither the timer nor an
+/// interrupt may print into the middle of a line.
 pub(crate) fn report_timer() {
     if beside_desktop()
         && TIMER_STEPS.load(Ordering::Relaxed) >= TIMER_MARKER_AT
@@ -71,6 +72,7 @@ pub(crate) fn report_timer() {
     {
         serial_println!("SERVICES_TIMER_OK");
     }
+    crate::driver_host::report();
 }
 
 /// One bounded step of the network in the timer's interrupt: what arrived, what

@@ -1,7 +1,7 @@
 //! The signed-in session (issue #35).
 //!
 //! What the account service granted: its access token, never the code the user
-//! typed. With it goes what the user chose about the list of devices. It is
+//! typed. With it goes which list of devices was sent. It is
 //! kept in memory and, when the machine has a place for files, on the disk,
 //! where no program can read it. The disk is not encrypted: whoever has the
 //! machine can read it there (operator's decision, ledger D-63).
@@ -68,12 +68,12 @@ pub(crate) fn keep(access_token: &str, expires_in: Option<u64>) -> Option<()> {
     Some(())
 }
 
-/// What the user chose about exactly these devices, if they did.
+/// Whether exactly these devices were sent, or declined on an older system.
 pub(crate) fn choice(devices: &[PciId]) -> Option<Choice> {
     with(|record| record.choice(devices)).flatten()
 }
 
-/// Remember it, so that no other boot asks about them.
+/// Remember it, so that no other boot sends them again.
 pub(crate) fn choose(choice: Choice, devices: &[PciId]) {
     let changed =
         with(|record| record::write(record.expires, record.credential, Some((choice, devices))));

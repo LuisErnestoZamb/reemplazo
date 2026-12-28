@@ -32,6 +32,10 @@ pub const LOG_LBA_FROM_END: u32 = 940;
 /// Region size including the header sector. Stops at base+899 =
 /// 234441607, still before the backup GPT.
 pub const LOG_SECTORS: u32 = 900;
+/// The last ones, where no record goes: [`check_writing`] uses them.
+const CHECK_SECTORS: u32 = 8;
+/// Records that fit.
+const RECORDS: u32 = LOG_SECTORS - 1 - CHECK_SECTORS;
 /// ASCII label bytes in one record.
 const LABEL_LEN: usize = 112;
 
@@ -144,7 +148,7 @@ pub fn early(code: u8) {
 pub fn init(disk: &ata::Disk) -> bool {
     // SAFETY: single-core boot; no IRQ handler touches these statics.
     unsafe { DISK = disk };
-    let bound = init_sectors(disk.sectors(), disk.transport());
+    let bound = init_sectors(disk);
     if !bound {
         // SAFETY: as above. The caller is free to drop a refused disk.
         unsafe { DISK = core::ptr::null() };
@@ -177,9 +181,9 @@ pub fn replace_handle(mut disks: impl Iterator<Item = &'static ata::Disk>) {
 /// Enable logging only when the region carries the provisioning magic.
 /// A failed read or missing magic leaves the module inert: no sector is
 /// ever written.
-fn init_sectors(sectors: u32, transport: &'static str) -> bool {
+fn init_sectors(disk: &ata::Disk) -> bool {
     unsafe { PROBES += 1 };
-    let Some(base) = sectors.checked_sub(LOG_LBA_FROM_END) else {
+    let Some(base) = disk.sectors().checked_sub(LOG_LBA_FROM_END) else {
         unsafe { LAST_FAIL = 1 };
         return false;
     };
@@ -192,7 +196,7 @@ fn init_sectors(sectors: u32, transport: &'static str) -> bool {
         unsafe { LAST_FAIL = 3 };
         return false;
     }
-    if !region_is_unpartitioned(sectors, base) {
+    if !region_is_unpartitioned(disk, base) {
         unsafe { LAST_FAIL = 4 };
         serial_println!("log: a partition covers the log region — logging off");
         return false;
@@ -202,7 +206,7 @@ fn init_sectors(sectors: u32, transport: &'static str) -> bool {
         SEQ = 0;
         BOOT_NONCE = (crate::entropy::boot_entropy() ^ crate::clock::now_ms() as u32) as u16;
     }
-    serial_println!("log: provisioned at LBA {base} on {transport}");
+    serial_println!("log: provisioned at LBA {base} on {}", disk.transport());
     log(0x01, b"log ready");
     // SAFETY: see the single-core contract above.
     unsafe {
@@ -220,38 +224,13 @@ fn init_sectors(sectors: u32, transport: &'static str) -> bool {
     true
 }
 
-/// Read-only view of the bound disk for the GPT parser.
-struct LogDev(u32);
-
-impl gptwire::Device for LogDev {
-    fn size_bytes(&self) -> u64 {
-        u64::from(self.0) * 512
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), gptwire::Error> {
-        if !offset.is_multiple_of(512) || !buf.len().is_multiple_of(512) {
-            return Err(gptwire::Error::OutOfRange);
-        }
-        for (i, chunk) in buf.as_chunks_mut::<512>().0.iter_mut().enumerate() {
-            let lba = u32::try_from(offset / 512 + i as u64)
-                .ok()
-                .filter(|lba| *lba < self.0)
-                .ok_or(gptwire::Error::OutOfRange)?;
-            if !read_at(lba, chunk) {
-                return Err(gptwire::Error::Read);
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Whether no partition reaches into the log region. The magic alone cannot
 /// tell: it survives a partition that later grew over it, and logging would
 /// then overwrite that partition's files.
-fn region_is_unpartitioned(sectors: u32, base: u32) -> bool {
+fn region_is_unpartitioned(disk: &ata::Disk, base: u32) -> bool {
     let end = base + LOG_SECTORS - 1;
     let mut mbr = [0u8; 512];
-    if !read_at(0, &mut mbr) {
+    if !disk.read_sectors(0, &mut mbr) {
         return false;
     }
     if mbr[510..] != [0x55, 0xAA] {
@@ -259,7 +238,7 @@ fn region_is_unpartitioned(sectors: u32, base: u32) -> bool {
     }
     let mut entries = mbr[446..510].as_chunks::<16>().0.iter();
     if entries.clone().any(|entry| entry[4] == 0xEE) {
-        return gptwire::read(&LogDev(sectors)).is_ok_and(|gpt| {
+        return gptwire::read(&crate::install::GptDev(disk)).is_ok_and(|gpt| {
             gpt.partitions()
                 .iter()
                 .all(|p| p.last_lba < u64::from(base) || p.first_lba > u64::from(end))
@@ -277,6 +256,47 @@ fn region_is_unpartitioned(sectors: u32, base: u32) -> bool {
         let (first, count) = (word(8), word(12));
         entry[4] == 0 || first + count <= u64::from(base) || first > u64::from(end)
     })
+}
+
+/// Write something else on the last sectors of `disk`'s log region, read it
+/// back, and restore them. It writes nowhere else, and nothing at all without
+/// the region's header.
+pub fn check_writing(disk: &ata::Disk) -> Result<(), &'static str> {
+    const BYTES: usize = CHECK_SECTORS as usize * 512;
+    let base = disk
+        .sectors()
+        .checked_sub(LOG_LBA_FROM_END)
+        .ok_or("the disk is too small for a log region")?;
+    let mut old = alloc::vec![0u8; BYTES];
+    if !disk.read_sectors(base, &mut old[..512]) {
+        return Err("the log region cannot be read");
+    }
+    if old[..16] != *HEADER_MAGIC || !region_is_unpartitioned(disk, base) {
+        return Err("no log region on this disk, nothing was written");
+    }
+    let first = base + LOG_SECTORS - CHECK_SECTORS;
+    if !disk.read_sectors(first, &mut old) {
+        return Err("the log region cannot be read");
+    }
+    // Different from the old one in every byte, and between sectors.
+    let new: alloc::vec::Vec<u8> = (old.iter().enumerate())
+        .map(|(at, byte)| byte ^ (1 + (at / 512 + at % 251) as u8 % 255))
+        .collect();
+    let mut seen = alloc::vec![0u8; BYTES];
+    let mut put = |data: &[u8]| {
+        disk.write_sectors(first, data)
+            && disk.flush()
+            && disk.read_sectors(first, &mut seen)
+            && seen == data
+    };
+    let written = put(&new);
+    if !put(&old) {
+        return Err("the last sectors of the log region were not restored");
+    }
+    if !written {
+        return Err("the disk did not keep what was written");
+    }
+    Ok(())
 }
 
 /// Push the last records out of the drive's cache. The reset at 0xCF9 cuts
@@ -378,7 +398,7 @@ pub fn log(code: u8, label: &[u8]) {
         return;
     };
     let seq = unsafe { SEQ };
-    if seq >= LOG_SECTORS - 1 {
+    if seq >= RECORDS {
         return;
     }
     let mut buf = [0u8; 512];
@@ -397,13 +417,19 @@ pub fn log(code: u8, label: &[u8]) {
             SEQ += 1;
             UNFLUSHED = true;
         }
+    } else {
+        // The driver has tried everything, and nobody runs meanwhile: a disk
+        // that fails must not cost that again for the next record.
+        // SAFETY: as above.
+        unsafe { ENABLED = false };
+        serial_println!("log: the disk did not take a record — logging off");
     }
 }
 
 /// Read record `seq` into `out` (caller passes 512 bytes). Returns false
 /// when the log is off, the index is out of range or the disk read fails.
 pub fn read(seq: u32, out: &mut [u8; 512]) -> bool {
-    if !unsafe { ENABLED } || seq >= LOG_SECTORS - 1 {
+    if !unsafe { ENABLED } || seq >= RECORDS {
         return false;
     }
     let Some(base) = log_base() else {

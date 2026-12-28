@@ -352,6 +352,7 @@ fn cr2() -> u64 {
 extern "C" fn timer_work() {
     crate::userland::gfx_event::tick();
     crate::services::tick_timer();
+    crate::driver_host::tick();
 }
 
 /// The scheduler's work for a parked system call, on the timer's stack: the
@@ -466,8 +467,12 @@ pub extern "C" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
             Some(crate::pit::on_tick(frame))
         }
         vector @ 33..=47 => {
-            serial_println!("EXC: unexpected IRQ {vector} (all but IRQ0 masked)");
-            crate::pic::eoi((vector - 32) as u8);
+            let line = (vector - 32) as u8;
+            // The device stops asking before the line is free again.
+            if !crate::driver_host::interrupt(line) {
+                serial_println!("EXC: unexpected IRQ {vector} (no driver has its line)");
+            }
+            crate::pic::eoi(line);
             None
         }
         128 => {

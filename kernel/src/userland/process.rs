@@ -1,17 +1,10 @@
 //! Process control blocks for the userland milestone.
 //!
-//! Fixed capacity, static-backed, **no heap**: the array lives in
-//! `sched.rs` and is only ever mutated inside an IF=0 critical section.
-//! This module deliberately contains no global state and no `unsafe` — it
-//! only defines the record type and its constructors, so m-privilege's
-//! frame/TSS work and the scheduler's queue work stay independent.
-//!
-//! The field set follows the architect's blueprint (PID, state, CR3,
-//! frames to free, kernel stack, saved context, brk, fds, console
-//! ownership). Two extra fields are required by the scheduler itself:
-//! `quantum_left` (RR accounting) and `user_stack_top` (the stack a fresh
-//! CPL3 frame is synthesized with). Neither changes the ABI — no PCB is
-//! ever read by assembly.
+//! The table lives in `sched.rs` and is only ever mutated inside an IF=0
+//! critical section. This module contains no global state and no `unsafe`: it
+//! only defines the record type and its constructors. What runs is a thread
+//! (`thread.rs`); the process has what its threads share. No PCB is ever read
+//! by assembly.
 //!
 //! # PID encoding (Slice A: slot recycling with generation)
 //!
@@ -21,36 +14,24 @@
 //! generation and is refused with EINVAL (ESRCH not in ABI).
 //!
 //! **Generation masking:** The generation counter is masked to 24 bits at encode time.
-//! The scheduler's own counter is wider and does not wrap there: past 24 bits no PID
-//! matches the slot any more, so its processes stop being found (fail closed, never
-//! an alias). Each reuse adds two, so that takes about 8 million spawns in one slot,
-//! far more than the system expects. Slots are indexed by slot number (lower 8
-//! bits of PID), with generation stored alongside for ownership validation.
+//! The scheduler counts them by slot and uses no slot past 24 bits again (fail closed,
+//! never an alias), which takes 16 million spawns in that slot. Slots are indexed by
+//! slot number (lower 8 bits of PID), with generation stored alongside for ownership
+//! validation.
 //
 // Several fields become live only in milestone 2 (ELF loader, syscalls,
 // preemption). Keep them documented in place instead of hiding them behind
 // `cfg` so the blueprint's shape stays visible.
 #![allow(dead_code)]
 
-use core::ffi::c_void;
+use super::thread::{MAX_THREADS_PER_PROC, Thread};
+use mmpolicy::priority::Level;
 
-/// Hard cap on concurrent processes. Eight 16 KiB kernel stacks = 128 KiB of
-/// static RAM (plus 64 canary bytes each) — bounded deliberately for the
-/// 2.9 GB DDR2 target while leaving room for nested network/syscall frames.
-pub const MAX_PROCS: usize = 8;
+/// Hard cap on concurrent processes, the idle one included. What a process
+/// needs is allocated with it (`slots.rs`), so memory is usually the limit.
+pub const MAX_PROCS: usize = 64;
 
-/// 16-byte-aligned `fxsave`/`fxrstor` image, stored per PCB.
-///
-/// Merom is x86-64-v1 but still executes SSE/XMM (the ISA ceiling is SSSE3),
-/// so x87 + XMM + MXCSR must be saved/restored on every context switch.
-/// `fxsave` requires a 16-byte-aligned 512-byte destination; wrapping the
-/// array in an aligned `Copy` struct makes that property part of the type and
-/// survives the static `[Process; MAX_PROCS]` backing store.
-#[repr(align(16))]
-#[derive(Clone, Copy)]
-pub struct FpuState(pub [u8; crate::idt::FXSAVE_SIZE]);
-
-/// Usable bytes in each per-process kernel stack, used as `TSS.RSP0` on
+/// Usable bytes in each thread's kernel stack, used as `TSS.RSP0` on
 /// switch-in. This is the single sizing authority for the backing store,
 /// initial frames and every later scheduler/loader transition.
 ///
@@ -66,9 +47,9 @@ pub const MAX_FDS: usize = 16;
 /// loader / mm milestone).
 pub const MAX_FREE_FRAMES: usize = 16;
 
-/// Number of PCB slots (8 slots, slot index fits in 3 bits but we use 8 for
-/// headroom and alignment with MAX_PROCS).
+/// Bits of the slot index in a PID and in an IPC handle.
 pub const PID_SLOT_BITS: u32 = 8;
+const _: () = assert!(MAX_PROCS <= 1 << PID_SLOT_BITS);
 const PID_GENERATION_BITS: u32 = 24;
 /// Largest generation a PID can carry. A decoder that reads a generation from
 /// a wider field must refuse anything above it: [`encode_pid`] would mask the
@@ -105,23 +86,18 @@ pub fn pid_slot(pid: u32) -> Option<usize> {
 
 /// PCB lifecycle.
 ///
-/// `Unused` is a free slot (never queued); `Blocked` is skipped by the RR
-/// picker without removing the entry from the queue. `Exited` is a
-/// tombstone — slots are recycled with a generation counter to prevent
-/// stale PID references from misdelivering.
+/// `Exited` is a tombstone, until the process is reaped or its slot is needed.
+/// Slots are recycled with a generation counter to prevent stale PID references
+/// from misdelivering.
+/// Which of its threads can run is theirs to say.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
-    Unused,
-    Ready,
-    Running,
-    Blocked,
+    Alive,
     Exited,
 }
 
 /// One process. Never crosses an assembly boundary, so no `repr(C)` is
-/// needed; `saved_context` is opaque to us (its layout belongs to
-/// m-privilege's `idt::Frame`).
-#[derive(Clone, Copy)]
+/// needed.
 pub struct Process {
     /// Encoded PID: lower 8 bits = slot index, upper 24 bits = generation.
     /// This allows slot recycling with generation checks to prevent stale
@@ -142,14 +118,6 @@ pub struct Process {
     pub frames: [u64; MAX_FREE_FRAMES],
     pub frame_count: usize,
 
-    /// `TSS.RSP0` written by `sched::schedule` on switch-in.
-    pub kernel_stack_top: u64,
-
-    /// Opaque pointer to the interrupt frame to restore on switch-in.
-    /// Stored/returned without inspection in milestone 1 — that is what
-    /// keeps us independent of m-privilege's evolving `Frame` layout.
-    pub saved_context: *mut c_void,
-
     /// ELF `e_entry` (0 for PID0).
     pub user_entry: u64,
     /// Top of the initial user stack, used when synthesizing the first
@@ -163,8 +131,7 @@ pub struct Process {
 
     /// Negative means free. Filled in by the syscall milestone.
     pub fds: [i32; MAX_FDS],
-    /// False when the PCB was last reset to Empty. The kernel shell
-    /// uses this to avoid interfering with user processes.
+    /// The kernel shell uses this to avoid interfering with user processes.
     pub owns_console: bool,
 
     /// Last syscall errno, captured before `exit_current`. Negative on error,
@@ -176,88 +143,38 @@ pub struct Process {
     /// Used for diagnostic prints. 0 means no exit recorded.
     pub exit_code: i64,
 
-    /// PIT ticks left before RR preemption (milestone 2 only).
-    pub quantum_left: u32,
-
-    /// x87/XMM/MXCSR image, saved on switch-out and restored on switch-in.
-    /// Initialized from a live `fxsave` at spawn/reset so `fxrstor` never
-    /// sees an all-zero (unmasked-exception) image.
-    pub fpu: FpuState,
-
-    /// Main context's user TLS base. Spawned threads keep theirs in the TCB.
-    pub fs_base: u64,
-    /// Whether the bounded TCB table represents this process's contexts.
-    pub threaded: bool,
-    /// Currently selected process-local tid (main is tid 0).
+    /// Its contexts, in no order. A thread that ended stays until it is joined.
+    pub(crate) threads: [Option<Thread>; MAX_THREADS_PER_PROC],
+    /// The one that runs, or ran last.
     pub active_tid: u32,
-    /// Next monotonically increasing process-local tid; never reused.
+    /// Never used again within the process.
     pub next_tid: u32,
+    /// When one of them last left the processor, in `sched`'s count of turns.
+    pub turn: u64,
 
-    /// Parked in a system call until this tick; 0 when it is not
-    /// (`userland/turn.rs`).
-    pub wake_tick: u64,
-    /// Operations in progress that must end before the process may.
-    pub operations: u32,
-    /// It was killed in the middle of one.
+    /// It was ended while threads of it were in the middle of an operation: no
+    /// program code of it runs any more, and the last one out ends it.
     pub kill_pending: bool,
+    /// With this code, which is that of whoever ended it first.
+    pub end_code: Option<i64>,
+    /// How urgent it is when the person does not look at it. The kernel sets it
+    /// and no system call does.
+    pub level: Level,
 }
 
 impl Process {
-    /// Const zero-value for the static table. `-1` marks every fd free
-    /// (0 would silently alias stdin).
-    pub const fn empty() -> Self {
-        Self {
-            pid: 0,
-            slot: 0,
-            generation: 0,
-            state: State::Unused,
-            cr3_phys: 0,
-            frames: [0; MAX_FREE_FRAMES],
-            frame_count: 0,
-            kernel_stack_top: 0,
-            saved_context: core::ptr::null_mut(),
-            user_entry: 0,
-            user_stack_top: 0,
-            user_map_base: 0,
-            brk_end: 0,
-            fds: [-1; MAX_FDS],
-            owns_console: false,
-            last_errno: 0,
-            exit_code: 0,
-            quantum_left: 0,
-            fpu: FpuState([0; crate::idt::FXSAVE_SIZE]),
-            fs_base: 0,
-            threaded: false,
-            active_tid: 0,
-            next_tid: 1,
-            wake_tick: 0,
-            operations: 0,
-            kill_pending: false,
-        }
-    }
-
-    /// Allocate a slot as `Ready`. The scheduler owns the frame and the
-    /// kernel stack; callers only supply the address of the synthesized
-    /// frame via `sched::install_frame`.
-    pub const fn new(
-        pid: u32,
-        cr3_phys: u64,
-        kernel_stack_top: u64,
-        user_entry: u64,
-        user_stack_top: u64,
-    ) -> Self {
+    /// Alive, and without threads yet.
+    pub const fn new(pid: u32, cr3_phys: u64, user_entry: u64, user_stack_top: u64) -> Self {
         let slot = pid & ((1u32 << PID_SLOT_BITS) - 1);
         let generation = pid >> PID_SLOT_BITS;
         Self {
             pid,
             slot,
             generation,
-            state: State::Ready,
+            state: State::Alive,
             cr3_phys,
             frames: [0; MAX_FREE_FRAMES],
             frame_count: 0,
-            kernel_stack_top,
-            saved_context: core::ptr::null_mut(),
             user_entry,
             user_stack_top,
             user_map_base: 0,
@@ -266,21 +183,55 @@ impl Process {
             owns_console: false,
             last_errno: 0,
             exit_code: 0,
-            quantum_left: 0,
-            fpu: FpuState([0; crate::idt::FXSAVE_SIZE]),
-            fs_base: 0,
-            threaded: false,
+            threads: [const { None }; MAX_THREADS_PER_PROC],
             active_tid: 0,
             next_tid: 1,
-            wake_tick: 0,
-            operations: 0,
+            turn: 0,
             kill_pending: false,
+            end_code: None,
+            level: Level::Normal,
         }
     }
 
-    /// True if this slot holds a live process (anything but `Unused`).
-    pub const fn is_allocated(&self) -> bool {
-        !matches!(self.state, State::Unused)
+    pub(crate) fn is_alive(&self) -> bool {
+        self.state == State::Alive
+    }
+
+    pub(crate) fn live_threads(&self) -> impl Iterator<Item = &Thread> {
+        let threads = self.threads.iter().flatten();
+        threads.filter(|thread| !thread.has_ended())
+    }
+
+    pub(crate) fn in_operation(&self) -> bool {
+        self.live_threads().any(|thread| thread.operations > 0)
+    }
+
+    /// The thread that runs, or ran last.
+    pub(crate) fn active(&self) -> Option<&Thread> {
+        let mut threads = self.threads.iter().flatten();
+        threads.find(|thread| thread.tid == self.active_tid)
+    }
+
+    pub(crate) fn active_mut(&mut self) -> Option<&mut Thread> {
+        let tid = self.active_tid;
+        let mut threads = self.threads.iter_mut().flatten();
+        threads.find(|thread| thread.tid == tid)
+    }
+
+    pub(crate) fn with_active<T: Default>(&mut self, f: impl FnOnce(&mut Thread) -> T) -> T {
+        self.active_mut().map(f).unwrap_or_default()
+    }
+
+    /// End those of its threads for which `which` holds. Never in an interrupt
+    /// handler.
+    pub(crate) fn end_threads(&mut self, which: impl Fn(&Thread) -> bool) {
+        for place in &mut self.threads {
+            if place.as_ref().is_some_and(&which)
+                && let Some(thread) = place.take()
+            {
+                thread.end();
+            }
+        }
     }
 
     /// Returns the encoded PID for this process.

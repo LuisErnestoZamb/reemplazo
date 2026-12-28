@@ -1,5 +1,5 @@
 //! Pure USB descriptor + HID boot-keyboard wire logic — the codec half
-//! of the UHCI/HID keyboard milestone (docs/hardware.md §2.7 step 7).
+//! of the UHCI/HID keyboard milestone.
 //!
 //! This crate holds everything about USB enumeration and boot-keyboard
 //! input that can be decided without touching hardware: device and
@@ -13,11 +13,11 @@
 //!
 //! **Scope — documented, deliberate limits:**
 //!
-//! - **Boot protocol only.** The HID *report descriptor* is never
-//!   parsed (its declared length is validated and carried, not
+//! - **Boot protocol only for keyboards and mice.** Their HID *report
+//!   descriptor* is never parsed (its declared length is validated and carried, not
 //!   consumed): the boot interface fixes the report at 8 bytes —
 //!   modifier byte, reserved byte, six usage-ID slots (HID 1.11 §7.1).
-//!   A full report-descriptor parser is a later milestone.
+//!   Only consumer-control interfaces have theirs read ([`consumer`]).
 //! - **One configuration descriptor buffer** at a time, bounded by the
 //!   caller's slice; no `alloc`.
 //! - **US-layout-oriented translation**: every usage this crate emits a
@@ -42,12 +42,11 @@
 //!   [`usage_to_set1`] (0x04='A' … 0x63=Keypad ., 0xE0..0xE7 = LCtrl
 //!   … RGui), and the modifier-byte bit order used by
 //!   [`BootReport::modifiers`].
-//! - **Scan code set 1**: the repo's own `docs/hardware.md` §2.4 (which
-//!   cites OSDev "Scan Code Set 1") — every set-1 make code this crate
-//!   emits appears in that table or its "Extended (E0) keys" list
+//! - **Scan code set 1**: OSDev "Scan Code Set 1" — every set-1 make
+//!   code this crate emits appears in its table or its "Extended (E0) keys" list
 //!   (`E0 47` Home … `E0 53` Delete, `E0 1C` keypad Enter, `E0 35`
 //!   keypad /, `E0 1D` RCtrl, `E0 38` RAlt, `E0 5B` LWin, `E0 5C`
-//!   RWin). Break = make OR 0x80 (§2.4).
+//!   RWin). Break = make OR 0x80.
 //! - **QEMU v10.0.0** `hw/usb/dev-hid.c`: the reference boot-keyboard
 //!   shape the tests are built from — interface class 3 / subclass 1
 //!   (boot) / protocol 1 (keyboard), HID descriptor with a 63-byte
@@ -68,7 +67,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod consumer;
 pub mod geyser;
+pub mod hotplug;
 pub mod special;
 
 #[cfg(test)]
@@ -104,6 +105,9 @@ pub enum Error {
     /// The boot-keyboard interface has no interrupt-IN endpoint (zero
     /// endpoints, or endpoints that are interrupt-OUT / bulk / control).
     NoInterruptIn,
+    /// A report descriptor without any media key that has an action
+    /// ([`consumer::ConsumerKeys::parse`]).
+    NoMediaKeys,
     /// The caller's output slice is smaller than the worst-case
     /// translation of one report (see [`Translator::MAX_BYTES`]); the
     /// translator's state is left **unchanged** so a retry with a big
@@ -377,6 +381,20 @@ pub fn find_geyser_trackpad(buf: &[u8], interface_number: u8) -> Result<GeyserTr
     }
 }
 
+/// The interrupt-IN endpoint of a HID interface **without** boot protocol
+/// (class 3, protocol 0, alternate setting 0) with this `bInterfaceNumber`.
+/// The framing and endpoint rules are [`find_boot_mouse`]'s. A configuration
+/// without such an interface is [`Error::NoInterruptIn`].
+pub fn find_plain_hid_endpoint(
+    buf: &[u8],
+    interface_number: u8,
+) -> Result<EndpointDescriptor, Error> {
+    match find_interface(buf, Target::Hid(interface_number))? {
+        Selected::Hid(0, endpoint) => Ok(endpoint),
+        _ => Err(Error::NoInterruptIn),
+    }
+}
+
 /// Which interface one configuration walk selects.
 #[derive(Clone, Copy)]
 enum Target {
@@ -384,6 +402,8 @@ enum Target {
     Boot(u8),
     /// The geyser 3/4 trackpad interface with this `bInterfaceNumber`.
     GeyserTrackpad(u8),
+    /// The HID interface with this `bInterfaceNumber`, whatever its protocol.
+    Hid(u8),
 }
 
 /// What one walk selected.
@@ -391,6 +411,8 @@ enum Selected {
     Keyboard(BootKeyboard),
     Mouse(BootMouse),
     Trackpad(GeyserTrackpad),
+    /// Its protocol and its endpoint.
+    Hid(u8, EndpointDescriptor),
 }
 
 /// The shared descriptor walk: exactly one of the public finders, selected by
@@ -507,6 +529,7 @@ fn find_interface(buf: &[u8], target: Target) -> Result<Selected, Error> {
         Target::Boot(2) => Error::NotBootMouse,
         Target::Boot(_) => Error::NotBootKeyboard,
         Target::GeyserTrackpad(_) => Error::NotGeyserTrackpad,
+        Target::Hid(_) => Error::NoInterruptIn,
     })
 }
 
@@ -574,6 +597,7 @@ impl CurIface {
             Target::GeyserTrackpad(number) => {
                 self.class == 0x03 && self.protocol == 2 && self.number == number
             }
+            Target::Hid(number) => self.class == 0x03 && self.number == number,
         }
     }
 
@@ -583,6 +607,10 @@ impl CurIface {
             Target::Boot(2) => self.finish_mouse(config_value).map(Selected::Mouse),
             Target::Boot(_) => self.finish_keyboard(config_value).map(Selected::Keyboard),
             Target::GeyserTrackpad(_) => self.finish_geyser(config_value).map(Selected::Trackpad),
+            // Nothing in the checks of a mouse is about its protocol.
+            Target::Hid(_) => self
+                .finish_mouse(config_value)
+                .map(|found| Selected::Hid(self.protocol, found.endpoint)),
         }
     }
 
@@ -770,8 +798,9 @@ pub struct HidPointer {
 ///
 /// Unlike [`find_boot_keyboard`] this walk is *tolerant*: any interface
 /// class other than HID (3) is skipped, endpoints are not validated,
-/// and a HID descriptor whose declared length is absurd keeps the
-/// interface with a zero length rather than failing the walk.
+/// and a HID descriptor that is malformed, or that declares no usable
+/// report length, keeps the interface with a zero length rather than
+/// failing the walk.
 pub fn find_hid_interfaces(buf: &[u8], out: &mut [HidPointer]) -> Result<usize, Error> {
     if buf.len() < 9 || buf[0] != 9 || buf[1] != DT_CONFIG {
         return Err(Error::Malformed);
@@ -809,12 +838,9 @@ pub fn find_hid_interfaces(buf: &[u8], out: &mut [HidPointer]) -> Result<usize, 
             DT_INTERFACE => iface = None,
             DT_HID if b_length >= 6 => {
                 if let Some((number, protocol)) = iface {
-                    let declared = u16::from_le_bytes([desc[4], desc[5]]);
-                    let declared = if declared <= MAX_REPORT_DESCRIPTOR_LEN {
-                        declared
-                    } else {
-                        0
-                    };
+                    // Tolerant: a descriptor that parse_hid refuses keeps
+                    // the interface, with a zero length.
+                    let declared = parse_hid(desc).map_or(0, |hid| hid.report_descriptor_length);
                     if written < out.len() {
                         out[written] = HidPointer {
                             interface_number: number,
@@ -949,13 +975,13 @@ pub fn parse_boot_mouse(buf: &[u8]) -> Result<BootMouseReport, Error> {
 }
 
 // ---------------------------------------------------------------------------
-// HID usage → scan code set 1 (HID Usage Tables 1.21 §10 + docs/hardware.md §2.4)
+// HID usage → scan code set 1 (HID Usage Tables 1.21 §10 + OSDev "Scan Code Set 1")
 // ---------------------------------------------------------------------------
 
 /// One set-1 make/break code: `code` is the make code; the break code
-/// is `code | 0x80` (docs/hardware.md §2.4). `extended` means the
+/// is `code | 0x80`. `extended` means the
 /// sequence is prefixed with `E0` (both make `E0 code` and break
-/// `E0 (code|0x80)` — §2.4 "Extended (E0) keys").
+/// `E0 (code|0x80)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Set1 {
     /// The set-1 make code (never has bit 7 set).
@@ -986,7 +1012,7 @@ impl Set1 {
 
 /// Translate one non-modifier keyboard usage ID (HID Usage Tables 1.21
 /// §10, Keyboard/Keypad page 0x07) into its scan-code-set-1 make code
-/// (docs/hardware.md §2.4, which cites OSDev "Scan Code Set 1").
+/// (OSDev "Scan Code Set 1").
 ///
 /// Returns `None` for every usage we do not map — usage `0x00`
 /// (no-event), the error codes 0x01..=0x03 (handled as phantom by
@@ -998,7 +1024,7 @@ impl Set1 {
 pub fn usage_to_set1(usage: u8) -> Option<Set1> {
     let (code, extended) = match usage {
         // --- Letters: HID 0x04..0x1D = A..Z, positional set-1 codes
-        // (docs/hardware.md §2.4 table: a=0x1E … z=0x2C).
+        // (OSDev "Scan Code Set 1": a=0x1E … z=0x2C).
         0x04 => (0x1E, false), // A
         0x05 => (0x30, false), // B
         0x06 => (0x2E, false), // C
@@ -1036,7 +1062,7 @@ pub fn usage_to_set1(usage: u8) -> Option<Set1> {
         0x25 => (0x09, false), // 8
         0x26 => (0x0A, false), // 9
         0x27 => (0x0B, false), // 0
-        // --- Controls and punctuation (§2.4 table).
+        // --- Controls and punctuation (OSDev table).
         0x28 => (0x1C, false), // Enter (main)
         0x29 => (0x01, false), // Esc
         0x2A => (0x0E, false), // Backspace
@@ -1054,7 +1080,7 @@ pub fn usage_to_set1(usage: u8) -> Option<Set1> {
         0x36 => (0x33, false), // ,
         0x37 => (0x34, false), // .
         0x38 => (0x35, false), // /
-        // --- Locks and function keys (§2.4).
+        // --- Locks and function keys (OSDev table).
         0x39 => (0x3A, false), // CapsLock
         0x3A => (0x3B, false), // F1
         0x3B => (0x3C, false), // F2
@@ -1068,8 +1094,8 @@ pub fn usage_to_set1(usage: u8) -> Option<Set1> {
         0x43 => (0x44, false), // F10
         // 0x44 F13 in some tables? — HID 1.21 §10: 0x44 = F13 is wrong;
         // 0x44 is F11? No: 0x3A..0x45 = F1..F12 (HUT §10), so:
-        0x44 => (0x57, false), // F11 (§2.4: 0x57 F11)
-        0x45 => (0x58, false), // F12 (§2.4: 0x58 F12)
+        0x44 => (0x57, false), // F11 (set 1: 0x57 F11)
+        0x45 => (0x58, false), // F12 (set 1: 0x58 F12)
         // 0x46 PrintScreen and 0x48 Pause are multi-byte set-1
         // sequences (E0 2A E0 37 / E1 …): deliberately dropped.
         0x47 => (0x46, false), // ScrollLock
@@ -1083,10 +1109,10 @@ pub fn usage_to_set1(usage: u8) -> Option<Set1> {
         0x50 => (0x4B, true),  // Left     → E0 4B
         0x51 => (0x50, true),  // Down     → E0 50
         0x52 => (0x48, true),  // Up       → E0 48
-        // --- Keypad (§2.4 "0x47..0x53 keypad 7..9,4..6,1..3,0,.").
-        0x53 => (0x45, false), // NumLock (§2.4: 0x45 NumLock)
-        0x54 => (0x35, true),  // keypad / → E0 35 (§2.4 extended list)
-        0x55 => (0x37, false), // keypad * (§2.4: 0x37 keypad *)
+        // --- Keypad (OSDev "0x47..0x53 keypad 7..9,4..6,1..3,0,.").
+        0x53 => (0x45, false), // NumLock (set 1: 0x45 NumLock)
+        0x54 => (0x35, true),  // keypad / → E0 35 (E0 list)
+        0x55 => (0x37, false), // keypad * (set 1: 0x37 keypad *)
         0x56 => (0x4A, false), // keypad -
         0x57 => (0x4E, false), // keypad +
         0x58 => (0x1C, true),  // keypad Enter → E0 1C
@@ -1102,14 +1128,14 @@ pub fn usage_to_set1(usage: u8) -> Option<Set1> {
         0x62 => (0x52, false), // keypad 0
         0x63 => (0x53, false), // keypad .
         // 0x64 and above (power, keypad =, F13..F24, media keys, …):
-        // not in docs/hardware.md §2.4 — dropped, never guessed.
+        // not in the table this mapping was taken from — dropped, never guessed.
         _ => return None,
     };
     Some(Set1 { code, extended })
 }
 
 /// Translate a modifier usage ID (0xE0..0xE7, HID Usage Tables §10)
-/// into its set-1 code (docs/hardware.md §2.4 extended list: `E0 1D`
+/// into its set-1 code (E0 list: `E0 1D`
 /// RCtrl, `E0 38` RAlt, `E0 5B` LWin, `E0 5C` RWin; base codes for
 /// LCtrl 0x1D, LShift 0x2A, LAlt 0x38, RShift 0x36).
 ///
@@ -1122,11 +1148,11 @@ pub fn modifier_to_set1(usage: u8) -> Option<Set1> {
         0xE0 => (0x1D, false), // LeftCtrl
         0xE1 => (0x2A, false), // LeftShift
         0xE2 => (0x38, false), // LeftAlt
-        0xE3 => (0x5B, true),  // LeftGui  → E0 5B (§2.4: E0 5B LWin)
+        0xE3 => (0x5B, true),  // LeftGui  → E0 5B (E0 list: LWin)
         0xE4 => (0x1D, true),  // RightCtrl → E0 1D
         0xE5 => (0x36, false), // RightShift
         0xE6 => (0x38, true),  // RightAlt → E0 38
-        0xE7 => (0x5C, true),  // RightGui → E0 5C (§2.4: E0 5C RWin)
+        0xE7 => (0x5C, true),  // RightGui → E0 5C (E0 list: RWin)
         _ => return None,
     };
     Some(Set1 { code, extended })
@@ -1284,6 +1310,46 @@ impl Translator {
 impl Default for Translator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod hid_interfaces_tests {
+    use super::*;
+
+    /// Walk a configuration with one HID interface that carries `hid`.
+    fn report_length(hid: &[u8]) -> u16 {
+        let total = (9 + 9 + hid.len()) as u8;
+        let mut cfg = std::vec![9, DT_CONFIG, total, 0, 1, 1, 0, 0xA0, 50];
+        cfg.extend_from_slice(&[9, DT_INTERFACE, 0, 0, 1, 0x03, 0x01, 2, 0]);
+        cfg.extend_from_slice(hid);
+        let mut out = [HidPointer {
+            interface_number: 0xFF,
+            protocol: 0xFF,
+            report_descriptor_length: 0xFFFF,
+        }; 2];
+        assert_eq!(find_hid_interfaces(&cfg, &mut out), Ok(1));
+        assert_eq!((out[0].interface_number, out[0].protocol), (0, 2));
+        out[0].report_descriptor_length
+    }
+
+    #[test]
+    fn the_report_length_comes_from_the_report_entry() {
+        // bCountryCode 0, bNumDescriptors 1, report entry of 0x0021 bytes.
+        let hid = [9, DT_HID, 0x11, 0x01, 0x00, 0x01, DT_REPORT, 0x21, 0x00];
+        assert_eq!(report_length(&hid), 33);
+    }
+
+    #[test]
+    fn an_unusable_report_length_is_zero_and_keeps_the_interface() {
+        // Above MAX_REPORT_DESCRIPTOR_LEN (1025).
+        let absurd = [9, DT_HID, 0x11, 0x01, 0, 1, DT_REPORT, 0x01, 0x04];
+        assert_eq!(report_length(&absurd), 0);
+        // Only a physical descriptor (0x23), no report entry.
+        let no_report = [9, DT_HID, 0x11, 0x01, 0, 1, 0x23, 0x21, 0x00];
+        assert_eq!(report_length(&no_report), 0);
+        // No entries at all.
+        assert_eq!(report_length(&[6, DT_HID, 0x11, 0x01, 0, 0]), 0);
     }
 }
 

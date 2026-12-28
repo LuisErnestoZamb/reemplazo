@@ -1,5 +1,5 @@
 //! What the system keeps of an account: the credential, and which list of
-//! devices the person already sent or declined, so that no boot asks twice.
+//! devices was already sent, so that no boot sends it twice.
 //!
 //! ```text
 //! expires u64 | credential | 0 | version | choice | 12 bytes per device
@@ -21,6 +21,7 @@ const VERSION: u8 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Sent = 1,
+    /// Only older systems asked and wrote it. It still holds for that list.
     Declined = 2,
 }
 
@@ -63,7 +64,7 @@ pub fn granted(expires: u64, credential: &str) -> Option<Vec<u8>> {
 }
 
 /// `None` when there is no usable credential in it. A choice that cannot be
-/// read is only asked again.
+/// read only means that the list is sent again.
 pub fn read(bytes: &[u8]) -> Option<Record<'_>> {
     let (expires, rest) = bytes.split_first_chunk::<HEADER>()?;
     let end = rest.iter().position(|&b| b == END).unwrap_or(rest.len());

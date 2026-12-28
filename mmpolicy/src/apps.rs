@@ -5,7 +5,7 @@
 //! valid, their order and the bytes `app_list` returns.
 
 /// Most programs the store holds.
-pub const MAX_APPS: usize = 16;
+pub const MAX_APPS: usize = 64;
 /// Largest program file.
 pub const APP_FILE_CAP: usize = 2 * 1024 * 1024;
 /// Largest `apps` boot module: the most programs of the largest size, with a

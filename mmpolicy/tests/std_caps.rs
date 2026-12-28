@@ -623,38 +623,41 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         "pub const NR_TLS_SET: u64 = 55;",
         "pub const NR_FUTEX_WAIT: u64 = 56;",
         "pub const NR_FUTEX_WAKE: u64 = 57;",
-        "crate::idt::set_fs_base(next_fs);",
     ] {
         assert!(
             kernel_thread.contains(required),
             "D6 thread/TLS contract is missing: {required}"
         );
     }
-    // D6 F2: a finite futex wait with no sibling must hand the CPU to another
-    // ready process before it idles in-syscall (a caller-supplied seconds-long
-    // timeout used to stall every other process).
-    let futex_idle_arm = kernel_thread
-        .split("Some(WaitStep::Idle) | None =>")
+    let resume = kernel_sched
+        .split("fn resume_context(")
         .nth(1)
-        .expect("the futex idle arm");
-    let futex_yield = futex_idle_arm
-        .find("sched::yield_current(frame)")
-        .expect("a finite futex wait with no sibling must yield to another process");
-    let futex_idle = futex_idle_arm
-        .find("idle_syscall()")
-        .expect("the bounded idle fallback");
+        .expect("resume_context");
     assert!(
-        futex_yield < futex_idle,
-        "yield before idling ({futex_yield} < {futex_idle}): a ready process must run"
+        resume.contains("crate::idt::set_fs_base(fs_base);"),
+        "every switch loads the TLS base of the thread that goes on"
     );
-    assert!(
-        futex_idle_arm[futex_yield..].contains("return (0, next);"),
-        "the yielded wait returns 0 (spurious wake) and the next frame"
+    // D6 F2, issue #66: `join` and `futex_wait` sleep like any other system
+    // call, so whoever else can run does. The thread code never halts the
+    // processor nor switches by itself, except when a thread ends.
+    assert_eq!(
+        count(kernel_thread, "turn::pause("),
+        2,
+        "join and futex_wait"
     );
-    assert!(
-        kernel_sched.contains("super::thread::preempt(p, frame)"),
-        "the PIT path must offer the current CPL3 frame to thread preemption"
-    );
+    assert_eq!(count(kernel_thread, "sched::schedule("), 1, "thread_exit");
+    for forbidden in ["idle_syscall(", "yield_current("] {
+        assert_eq!(count(kernel_thread, forbidden), 0, "{forbidden}");
+    }
+    let tick = kernel_sched
+        .split("pub fn on_tick(")
+        .nth(1)
+        .expect("on_tick");
+    let charge = tick.find("charge(s);").expect("a tick uses up the quantum");
+    let switch = tick
+        .find("take_resched_frame(next)")
+        .expect("the PIT path must offer the current CPL3 frame to the scheduler");
+    assert!(charge < switch);
     assert!(
         kernel_sched.contains("RFLAGS_IF | 0x2"),
         "the initial CPL3 frame must be interruptible or PIT preemption is vacuous"
@@ -821,10 +824,10 @@ fn d6_four_thread_std_demand_stays_inside_the_ratified_page_cap() {
     );
     const { assert!(STD_LOADER_PAGES + 4 * 16 + STD_PEAK_ANONYMOUS <= MAX_LIVE_PAGES) };
 
-    // The kernel-side bound is equally explicit: 32 total TCBs, at most three
-    // heap stacks per process, and 16 KiB per stack = at most 384 KiB live.
-    const MAX_PROCS: usize = 8;
-    const MAX_DYNAMIC_THREAD_STACKS: usize = MAX_PROCS * 3;
+    // The kernel-side bound is equally explicit: 256 total TCBs, each with a
+    // heap stack of 16 KiB = at most 4 MiB live, a quarter of the heap.
+    const MAX_PROCS: usize = 64;
+    const MAX_DYNAMIC_THREAD_STACKS: usize = MAX_PROCS * THREADS_PER_PROCESS;
     const KERNEL_STACK_BYTES: usize = 16 * 1024;
     const HEAP_BYTES: usize = 16 * 1024 * 1024;
     const { assert!(MAX_DYNAMIC_THREAD_STACKS * KERNEL_STACK_BYTES <= HEAP_BYTES / 4) };

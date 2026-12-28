@@ -13,8 +13,8 @@
 //! the *exact rustc commit hash* to a config table —
 //! `mappings.iter().find(...).expect("Unknown compiler version, upgrade
 //! core_io?")` panics on Rust 1.98.1, so the crate cannot build for the
-//! kernel target at all. `fatfs`'s own docs are the citation `docs/
-//! installer.md` §5/§9.1 already carries for this evaluation; no other
+//! kernel target at all. `fatfs`'s own docs are the citation for this
+//! evaluation; no other
 //! maintained `no_std` FAT reader was adopted because the milestone's
 //! dependency policy admits **no new crates besides `fatfs`**.
 //!
@@ -109,8 +109,7 @@ mod dir;
 /// The formatter (mkfs): [`format::format_fat16`] derives the FAT16
 /// geometry from the device size and writes boot sector + FATs + root,
 /// self-checked against this crate's own reader — shared by xtask's
-/// `write_disk_image` and the kernel's installer (docs/installer.md
-/// §8.1 → §8.3).
+/// `write_disk_image` and the kernel's installer.
 pub mod format;
 /// FS3's directory + long-name half: mkdir, nested paths, LFN writes and
 /// the alias rules live here.

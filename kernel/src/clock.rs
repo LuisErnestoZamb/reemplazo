@@ -63,8 +63,11 @@ pub fn us_to_counts(us: u64) -> u64 {
 pub fn calibrate() {
     const PERIOD: u16 = 11_932; // 10 ms at 1.193182 MHz
     const PERIOD_US: u64 = 10_000;
-    /// A read of the port takes about 1 us, so this is ten periods.
-    const POLLS: u32 = 100_000;
+    /// Ten periods of the fastest counter: enough for any, and an end if the
+    /// timer never answers.
+    const LIMIT: u64 = 10 * PERIOD_US * FASTEST;
+    /// The end if the counter does not move either.
+    const POLLS: u32 = 50_000_000;
     let mut best = u64::MAX;
     for _ in 0..3 {
         // SAFETY: the PC's fixed ports of the timer (0x42, 0x43) and of its
@@ -78,8 +81,14 @@ pub fn calibrate() {
             outb(0x42, (PERIOD >> 8) as u8);
             outb(0x61, gate | 0x01);
             let start = counter();
-            let done = (0..POLLS).any(|_| inb(0x61) & 0x20 != 0);
-            let counts = counter().wrapping_sub(start);
+            let mut counts = 0;
+            let done = (0..POLLS)
+                .map_while(|_| {
+                    let done = inb(0x61) & 0x20 != 0;
+                    counts = counter().wrapping_sub(start);
+                    (counts < LIMIT).then_some(done)
+                })
+                .any(|done| done);
             outb(0x61, gate);
             done.then_some(counts)
         };

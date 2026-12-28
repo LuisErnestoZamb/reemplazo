@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–83)
+# Userland syscall ABI (live, numbers 0–90)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 78 ratified numbers spanning `0..=83`, all with handlers.
+whole live surface is the 85 ratified numbers spanning `0..=90`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -22,7 +22,7 @@ Number 58 and range `62..=66` remain reserved.
   the version in a manifest line (`name abi-version len`). The kernel refuses the
   whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
   loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
-  `0..=83`.
+  `0..=90`.
 
 ## 1. Mechanism
 
@@ -91,7 +91,9 @@ chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → socket::dispatch_socket             (67…73)
           → sshd::ring3::dispatch_sshd3         (77, 80)
           → driver_info::sys_driver_info        (78)
-          → driver_work::dispatch               (82, 83)
+          → steplog::sys_steplog_read           (84)
+          → driver_work::dispatch               (82, 83, 85)
+          → syscall::dispatch_machine           (86 … 90)
           → ENOSYS (-38)
 ```
 
@@ -101,7 +103,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 76 ratified numbers. Number 58 and range `62..=66` remain
+The table lists the 85 ratified numbers. Number 58 and range `62..=66` remain
 reserved. "Failure"
 lists the errno values the handler can actually return.
 
@@ -185,6 +187,13 @@ lists the errno values the handler can actually return.
 | 81 | `app_list` | `out: *mut u8, len: u64` | bytes written, `0` when there are no programs | `-1` `EINVAL`, `-2` `EFAULT` |
 | 82 | `driver_work` | `out: *mut u8, len: u64` | bytes written (multiple of 120), `0` when no driver is looked for | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 83 | `driver_answer` | `location: u64, revision: u64, yes: u64` | `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 84 | `steplog_read` | `out: *mut u8, len: u64` | bytes written, `0` when nothing was done yet | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 85 | `driver_retry` | — | `0` | `-11` `EAGAIN`, `-13` `EPERM` |
+| 86 | `power_off` | — | never returns: the machine is off | `-5` `EIO`, `-13` `EPERM` |
+| 87 | `sshd_state` | `op: u64, out: u64` | `op` 0: `0` stopped, `1` running, `2` not installed; `op` 1 and 2: `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM`, `-14` `ENOENT` |
+| 88 | `kernel_log_read` | `seq: u64, buf: *mut u8, len: u64` | bytes written (whole records), `0` when no line is newer | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 89 | `fs_grant` | `pid: u64, root: *const u8, root_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
+| 90 | `fs_revoke` | `pid: u64, root: *const u8, root_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -222,7 +231,8 @@ the table above records.
 - **10 `open`** accepts only the known flag bits (`O_RDONLY`/`O_WRONLY`/`O_RDWR`,
   `O_CREAT`, `O_TRUNC`, `O_APPEND`); an unknown bit is refused with `EINVAL`. A
   path that tries to escape the volume returns `EPERM`
-  (`kernel/src/userland/vfs.rs::validate_path`).
+  (`kernel/src/userland/vfs.rs::validate_path`), and so does one that the
+  process may not use (89).
 - **16 `dns_resolve`** resolves an IPv4 literal locally and only resolves a named
   host that is on the pinned-root whitelist (`github.com`, `api.github.com`);
   anything else is `EPERM`. A named lookup that fails is `EAGAIN`.
@@ -237,8 +247,10 @@ the table above records.
   TLS it drops what was not sent, and so does a program that ends without it.
 - **System calls that wait** (`clock_sleep`, `gfx_wait_event`, the disk behind
   `close`, `fs_unlink`, `fs_rename` and `log_read`, `sock_close` with TLS, and `dns_resolve`, `sock_connect`,
-  `tls_upgrade`) stop only the process that made them; the others run meanwhile
-  (`kernel/src/userland/turn.rs`). One process at a time uses the network that
+  `tls_upgrade`) stop only the thread that made them; the other threads of the
+  program and the other processes run meanwhile (`kernel/src/userland/turn.rs`).
+  Buffers are validated again after a wait, since a sibling can unmap them:
+  `EFAULT` then. One thread at a time uses the network that
   way: `sock_send` and the other calls that do not wait answer `EAGAIN` until it
   is done, and the calls that do wait take their turn.
 - **22 `spawn`** resolves only the one registered executable, `/GIT.ELF`
@@ -262,7 +274,12 @@ the table above records.
   over the inbox cap, and `EFAULT` for a bad user buffer; `ipc_recv` returns `EINVAL` for a
   length over the cap, `EFAULT` for a bad buffer, and `EPERM` when the caller's inbox is
   closed; `ipc_close` can fail only with `EPERM`. A full inbox is refused, never truncated,
-  and `ipc_recv` is non-blocking — it returns `0` when the inbox is empty.
+  and `ipc_recv` is non-blocking — it returns `0` when the inbox is empty. A
+  message wakes a receiver that sleeps in `yield`.
+- **2 `yield`** gives the processor to whoever the kernel's levels put first
+  (`mmpolicy::priority`). A second one within the same 10 ms tick sleeps until
+  the next tick, also while others run, so a loop around it does not keep the
+  processor.
 - **30 `key_read`** has exactly one failure mode: `EPERM`, when another process owns the
   console input queue (`kernel/src/userland/console.rs:99-109`, `:253-274`). It returns `0`
   when no key event is waiting and a non-negative event code otherwise.
@@ -276,8 +293,8 @@ the table above records.
   `0x00RRGGBB` little-endian representation. Dimensions are nonzero and capped at
   1280×800 (1000 pages). A process may own two surfaces and at most 1128
   surface pages (created but unmapped frames included), a full screen and 128
-  pages more; globally the registry holds at most ten surfaces and 7896
-  frames (30.8 MiB, allocated only while a surface lives). The addresses of a
+  pages more; for all processes together the limit is the memory
+  (`ENOMEM`). The addresses of a
   process's surfaces are never used again: all it ever maps has to fit in 4096
   pages, so a surface that comes and goes should be mapped once and kept. These caps are independent of ALLOC_P0's 64-page anonymous budget,
   although every mapped surface consumes one of the same 16 VMA slots.
@@ -345,7 +362,7 @@ the table above records.
   `turn::pause`, which lets the other processes run, or sleeps until the next
   PIT IRQ when there are none. The clock has a real resolution of **10 ms** (100 Hz),
   so a timeout below 10 ms returns after the next tick and other timeouts may
-  overshoot by one tick. The other threads of the waiting process do not run.
+  overshoot by one tick. The other threads of the process go on.
 - **42–44 `clock_*`** share two explicit time bases. `clock_monotonic` returns
   `pit::ticks() * 10_000_000`: nanosecond units since boot with the PIT's
   **10 ms** resolution, saturated at `i64::MAX` rather than wrapping negative.
@@ -355,8 +372,8 @@ the table above records.
   an **absolute deadline in the monotonic clock's units and epoch**, not a
   duration. A past deadline returns `0` immediately, a negative deadline or one
   more than **60 seconds** beyond the current reading is `EINVAL`, and a live
-  deadline is reached without an early return. The process is
-  parked inside the call (`kernel/src/userland/turn.rs`), the others run
+  deadline is reached without an early return. The thread is
+  parked inside the call (`kernel/src/userland/turn.rs`), everything else runs
   meanwhile, and the processor halts between PIT ticks when none can.
 - **45 `random_bytes`** fills exactly `len` bytes from the same seeded ChaCha12
   CSPRNG used by the kernel's network/TLS paths, in four-byte draws with a hard
@@ -403,39 +420,31 @@ the table above records.
 - **53 `thread_join`** accepts only a tid in the calling process, refuses self
   and already-reaped/unknown tids, and validates all **eight** bytes of the
   `i64` output before consuming any status. An exited target is reaped once.
-  A live target parks the caller without a timeout when a runnable sibling
-  exists; target exit writes the code, wakes the waiter, and completes the
-  reap. A failed output write leaves an exited target joinable. Reaping
-  detaches the target kernel stack; its actual heap free occurs at a later
-  non-IRQ thread syscall, never on the still-running outgoing stack.
-- **54 `thread_exit`** marks only the calling context exited and wakes its join
-  waiters. If other contexts remain, a ready sibling is resumed; if this was
-  the last live context, the exact `NR_EXIT` parent/waitpid/marker path runs.
-  Process death detaches every remaining TCB stack before the mapping drain.
+  For a live target the caller waits inside the call, and it is `EINVAL` when no
+  sibling can ever go on (all of them wait for each other). A failed output
+  write leaves an exited target joinable.
+- **54 `thread_exit`** ends only the calling thread and frees its kernel stack
+  as soon as the processor is off it. If it was the last one, the process ends
+  with that code (the exact `NR_EXIT` path). When a process ends, its threads
+  that wait end with it; one in the middle of a disk or network operation
+  finishes or abandons that first.
 - **55 `tls_set`** validates then immediately writes `IA32_FS_BASE` and records
   the base in the selected TCB (or the PCB's main context). Rejection changes
   neither the MSR nor the TCB. Every thread/process resume restores the
   selected context's base with `wrmsr`; every kernel/PID0 resume writes zero.
   GS is cleared independently and remains unused by the kernel.
-- **52–57 scheduling model** is preemptive for ring-3 threads (D-33): each TCB
-  has a 100 ms quantum and the PIT can return a ready sibling's saved CPL3
-  frame through the existing interrupt-epilogue handshake. The ring-0 gate is
-  deliberate — a tick never abandons a syscall while kernel borrows are live.
-  Yield, join, futex park, and exit also switch at syscall boundaries. Process
-  CR3/RR remains in the PCB scheduler; thread switches never mix another
-  thread's frame, RSP0, FPU image, or FS base.
+- **52–57 scheduling model** is preemptive for ring-3 threads (D-33). The
+  scheduler chooses a thread, not a process, and each program gets one turn
+  however many threads it has. The tick switches only from ring 3 (the gate is
+  deliberate: a tick never abandons a syscall while kernel borrows are live);
+  inside a call a thread gives way at the points that `turn.rs` marks.
 - **56 `futex_wait`** validates and reads the four-byte user word. A value
   different from `expected` returns `0` immediately. Otherwise the calling TCB
-  parks by user virtual address in this process. `futex_wake` and a value
+  waits by user virtual address in this process. `futex_wake` and a value
   mismatch return `0`; `timeout_ns == 0` means no deadline, and expiry returns
-  `EAGAIN`. Deadlines use the saturating `clock::now_ns()` epoch. The PIT scans
-  bounded waiter state even on ring-0 ticks. An indefinite wait with no
-  runnable sibling is `EINVAL` (the no-progress rule), never a permanent park.
-  A finite wait with no runnable sibling first yields the CPU to any other
-  ready process at the syscall boundary, returning `0` (a spurious wake the
-  caller must re-check against the word); only when no process is ready does
-  it sleep on its own ring-0 syscall context until a sibling becomes ready or
-  the deadline expires.
+  `EAGAIN`. Deadlines use the saturating `clock::now_ns()` epoch. An indefinite
+  wait when no sibling can ever go on is `EINVAL` (the no-progress rule), never
+  a permanent park.
 - **57 `futex_wake`** validates the four-byte address, then wakes at most
   `count` same-process waiters by virtual-address identity and returns the
   actual number. `count == 0` is `EINVAL`; `u32::MAX` wakes all. It never reads
@@ -468,9 +477,11 @@ the table above records.
   after the call answered (`kernel/src/userland/launch.rs`), so that a slow disk
   does not stop the caller: only `ENOENT`, `E2BIG` for the file's size and
   `EAGAIN` come from the call, and the others are that process's exit code. `EPERM` is only for a path that leaves the volume.
+  `EAGAIN` means that all 64 places for processes are taken (one is the
+  kernel's), and `ENOMEM` that there is no memory for one more.
   Number 22 keeps its own answers (`EPERM` for a full table, `EINVAL` for the rest).
 - **81 `app_list`** writes the names of the store's programs in order, each
-  followed by a line feed and without `.ELF`. There are at most 16, so 144 bytes
+  followed by a line feed and without `.ELF`. There are at most 64, so 576 bytes
   are always enough; a buffer that is too small is `EINVAL` and stays untouched.
 - **82 `driver_work` and 83 `driver_answer`** (issue #44) are for the process that
   loaded `/APPS/DRIVERS.ELF` from the store, which no program can write, and that
@@ -486,6 +497,64 @@ the table above records.
   soon as the record is about something else, a package with the same name and
   build included; then it is `EAGAIN` and nothing happens. The answer is obeyed later, on the
   process of `kernel/src/userland/driver_work.rs`, and 82 shows it.
+- **84 `steplog_read` and 85 `driver_retry`** are for the desktop alone, the process
+  with no parent; every other one, the Drivers program included, gets `EPERM`.
+  84 writes what the system did last for the person (`kernel/src/steplog.rs`):
+  signing in, sending the list, getting drivers. There is one line for each step, newest
+  last, as the account console shows it: the mark in eight columns (`en curso`,
+  `listo`, `error`, or blank for a step whose result is in a later line), a space,
+  ASCII text and a line feed. It keeps 16 steps. The newest lines that fit are
+  written, none is cut, and `mmpolicy::steps::LOG_BYTES` (1536) bytes hold them all;
+  fewer than `LINE_BYTES` (96) are `EINVAL`. No line has an email, code or
+  credential. It does not wait, so a program that shows it live reads it again.
+  85 has the process of `driver_work.rs` ask the service again now and download again
+  what it refused in this boot. It skips the growing waits after a failure, and not
+  a wait that the service asked for: then it asks as soon as that ends, and 84
+  says when. `0` means that it was woken, not that anything went well. `EAGAIN`:
+  that process does not exist, because there was nothing to look for or nothing that
+  another try could change (after a 401 only a new sign-in helps).
+- **86 `power_off`, 87 `sshd_state` and 88 `kernel_log_read`** are for the desktop
+  alone too, checked in one place (`syscall::dispatch_machine`) before anything else.
+  86 writes the files as a restart does (`storage::settle`) and turns the machine
+  off (`kernel/src/power.rs`): state S5 in the PM1 control registers of the FADT,
+  with the sleep types of the DSDT's `_S5_`. Only on a virtual machine, and if that
+  did not work, it tries the emulators' ports `0x604` and `0xB004`. The serial port
+  says which one it is before each try. It never restarts the machine: if it is
+  still on, the answer is `EIO`.
+  87 is about the SSH service beside the desktop (`kernel/src/sshd/ring3.rs`). `op` 0
+  asks, 1 starts it and 2 stops it with the connection it has; both are `0` also
+  when there was nothing to do. `out` is not used yet and must be 0, else `EINVAL`.
+  `ENOENT`, or `2` to the question: this boot did not bring the service (`sshd3`), its
+  keys (`sshd`) and a network, as no image for people does. `EAGAIN`: it is still
+  finishing a remote command, or there is no process or memory for it. Its port
+  stays closed to every other program while it is stopped, and the next boot starts it
+  again: the choice is not stored.
+  88 writes the lines that went to the serial port after number `seq`, oldest first
+  (`kernel/src/klog.rs`). The first line of the boot is number 1, so 0 asks for all.
+  Each is one record: its number (`u64`, little endian), the length of its text (`u8`)
+  and the text in UTF-8 without the line feed, cut at 160 bytes. Only whole records
+  are written, at most 4096 bytes in one call, so a reader calls again until the
+  answer is 0. Fewer than 169 bytes of buffer are `EINVAL`. The kernel keeps the
+  newest 16 KiB, and a gap in the numbers means that the lines between are gone.
+  Unlike 29 it needs no disk and never waits.
+- **89 `fs_grant` and 90 `fs_revoke`** are for the desktop alone too, checked in the
+  same place. A program has no file when it starts, whoever starts it. 89 lets the
+  living process `pid` use `root` and all below it until it ends; 90 takes back exactly
+  that. The policy is `mmpolicy::access`: a root is an absolute path of at most 64
+  bytes with one way to write it (no empty component, `.`, `..` or slash at the
+  end, and not `/` alone), else `EINVAL`, and it never allows a sibling that starts
+  with the same letters. A process has at most 8, and one more is `ENOMEM`. Giving
+  one again is `0`; taking one that is not there is `EINVAL`.
+  `open`, `fs_unlink`, `fs_rename` (both paths) and `spawn_path` of a file on
+  the volume answer `EPERM` for every other path, before they look whether it exists
+  (`kernel/src/userland/access.rs`). An open descriptor keeps working after a
+  90, and `readdir` and `stat` take descriptors. A process that nobody started, as the
+  desktop, may use every file.
+  The desktop gives each program `/APP/<NAME>` as soon as 57 answers, and a program
+  that the desktop starts waits up to 2 s for it before its first instruction. The
+  kernel makes that directory with the first file in it. Any other folder needs the
+  person's yes in the desktop's question, which a program asks for with a message
+  (`user/app/src/protocol.rs`), and lasts until the program ends.
 
 - **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the
   ring-3 face of the kernel-owned 4 KiB selection buffer
@@ -519,9 +588,11 @@ the table above records.
   process may open the socket, also while it is closed between two connections.
 
   Handles are tagged `0x8002_0000 | (generation << 32) | index`, with the index
-  matching the process's PID slot (0–7 for `MAX_PROCS = 8`). Each process gets
-  exactly one server-mode socket handle; the first slice implements a sequential
-  accept model where one connection slot per handle is supported.
+  always 0: the stack has one server socket for all processes, and a handle is
+  good only for the process that opened it. One connection is served at a time;
+  one more can wait meanwhile, and the owner gets it when it closes the first,
+  opens and binds again. The port listens all the time from the first
+  `sock_bind` until that process ends.
 
   **`sock_bind`** (67) validates the handle and attempts to bind the shared
   `listen_handle` to the specified port. Per ABI, `port` is passed as a **value**
@@ -545,8 +616,8 @@ the table above records.
   a ring-0 service, so a CPL3 process could never read `/HOST.BIN` itself. The
   boot's staged `ServerConfig` — `host_seed ‖ authorized ed25519 public key`,
   64 bytes — is copied into the caller's buffer **once**, and only for the PID
-  the kernel started as that server (`SERVICE_PID`); the kernel copy is zeroed by the
-  transfer. Every other caller, every boot that staged no keys, and every
+  the kernel started as that server (`SERVICE_PID`); the staged copy is zeroed by the
+  transfer. A server that 87 starts again gets the keys of the boot module, also once. Every other caller, every boot that staged no keys, and every
   second call get `EPERM`; a `len` other than exactly 64 is `EINVAL`. The
   buffer must be user-writable (`validate_write`), else `EFAULT`. A service that
   cannot stage keys listens but refuses every session — it never serves with a
@@ -573,13 +644,13 @@ the table above records.
 | --- | --- | --- | --- |
 | `-1` | `EINVAL` | `kernel/src/userland/syscall.rs` | the request itself is malformed |
 | `-2` | `EFAULT` | `kernel/src/userland/syscall.rs` | the request names something that cannot exist in this address space |
-| `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`); it stays in memory and is tried again with the next change — or the disk did not give a program's file (`spawn_path`) |
+| `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`); it stays in memory and is tried again with the next change — or the disk did not give a program's file (`spawn_path`), or the machine did not go off (`power_off`) |
 | `-7` | `E2BIG` | `kernel/src/userland/syscall.rs` | the program is larger than the limits (`spawn_path`) |
 | `-8` | `ENOEXEC` | `kernel/src/userland/syscall.rs` | the file is not a valid ELF program (`spawn_path`) |
 | `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired, or the process table is full (`spawn_path`) |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
-| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`) |
+| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
 | `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
 
@@ -683,14 +754,14 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 78 handled numbers spanning `0..=83` (58 and `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 85 handled numbers spanning `0..=90` (58 and `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -38 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
 | `SYSCALL_OK` gate "to be wired by the integrator" | wired: `kernel/src/userland/syscall.rs::selftest` runs from the first dispatch and prints `SYSCALL_OK` | code |
 | "milestone 1 is cooperative; the preemptive tick is milestone 2" | the scheduler is preemptive (hito 2 landed) | code |
 
-`docs/userland.md` described the hito-1 surface (four syscalls, a four-value
+The first userland milestone described the hito-1 surface (four syscalls, a four-value
 errno table). That table is kept as the hito-1 record and now carries a pointer to
 this document for the live surface.
 
@@ -708,7 +779,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=83` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=90` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

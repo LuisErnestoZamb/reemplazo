@@ -1,6 +1,6 @@
 //! Adversarial inputs for the `multiboot2` parser the kernel hands its
 //! boot information to — the ported suite of the removed `bootinfo`
-//! crate (docs/small-swaps-eval.md §4), adapted to this crate's *pointer*
+//! crate, adapted to this crate's *pointer*
 //! API.
 //!
 //! Every buffer here is 8-aligned and owns **≥ the declared

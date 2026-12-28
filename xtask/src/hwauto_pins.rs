@@ -308,7 +308,9 @@ mod tests {
         }
         let ring3 = code("kernel/src/sshd/ring3.rs");
         let beside = block_after(&ring3, "fn start_beside_desktop(", "ring3.rs");
-        assert!(beside.contains("spawn::adopt(pid)"));
+        assert!(beside.contains("start(cfg)"));
+        let start = block_after(&ring3, "fn start(cfg", "ring3.rs");
+        assert!(start.contains("if !processes::adopt(pid) {"));
         let owner = block_after(&ring3, "fn may_listen(", "ring3.rs");
         assert!(owner.contains("service == NO_PID || service == pid"));
         let run = block_after(&ring3, "pub(crate) fn run(", "ring3.rs");

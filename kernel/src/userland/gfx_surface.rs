@@ -7,16 +7,21 @@
 //! 4 GiB identity map, so the same mechanism works under an arbitrary CR3.
 //!
 //! The anonymous ALLOC_P0 budget is unchanged. A process owns at most two
-//! surfaces and 1128 surface pages (a full screen and a menu); globally there
-//! are ten surfaces and 7896 frames, at most 30.8 MiB, allocated only while a
-//! surface lives. Surface VMAs share the existing
+//! surfaces and 1128 surface pages (a full screen and a menu). Every process may
+//! have that many at once: the machine's memory is what limits them all
+//! together, and `ENOMEM` says so. An entry of the registry and its frames exist
+//! only while its surface lives. Surface VMAs share the existing
 //! 16-slot list but charge mmpolicy's separate surface-page counter.
 
+use core::alloc::Layout;
 use core::cell::UnsafeCell;
+use core::ops::{Deref, DerefMut};
+use core::ptr::NonNull;
 
 use mmpolicy::{
     MAX_LIVE_SURFACES, MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_PROCESS, PAGE_SIZE,
-    surface_handle_decode, surface_handle_encode, surface_handle_generation_is_usable,
+    SURFACE_HANDLE_INDEX_MASK, surface_handle_decode, surface_handle_encode,
+    surface_handle_generation_is_usable,
 };
 
 use crate::gfx::Surface as GfxSurface;
@@ -26,7 +31,7 @@ use super::process::MAX_PROCS;
 use super::sched;
 use super::syscall::mm;
 use super::syscall::{EINVAL, ENOENT, ENOMEM, EPERM};
-use super::userptr;
+use super::{turn, userptr};
 
 // --- Stable syscall numbers (mirrored in `userlib`) -----------------------
 /// `gfx_surface_create(width: u64, height: u64) -> handle` (33).
@@ -45,24 +50,18 @@ pub const NR_GFX_FRAMEBUFFER_SIZE: u64 = 79;
 const MAX_WIDTH: u64 = 1280;
 const MAX_HEIGHT: u64 = 800;
 const BYTES_PER_PIXEL: u64 = 4;
-/// The shell's two and one for each program it can open, with some to spare.
-/// An entry costs about 8 KB of static memory. The entries are shared: unlike
-/// the pages below, a process is not sure to find one free.
-const MAX_SURFACES: usize = 10;
 /// Every process but the idle one at its own limit, so that no process can
-/// take from another the pages it may have. This is about pages only.
-const MAX_SURFACE_PAGES_GLOBAL: usize = (MAX_PROCS - 1) * MAX_SURFACE_PAGES_PER_PROCESS;
+/// take from another what it may have.
+const MAX_SURFACES: usize = (MAX_PROCS - 1) * MAX_LIVE_SURFACES;
 
 const _: () = assert!(MAX_WIDTH * MAX_HEIGHT * BYTES_PER_PIXEL == 1000 * PAGE_SIZE);
 const _: () = assert!(MAX_SURFACE_PAGES_PER_MAPPING == 1000);
-const _: () = assert!(MAX_SURFACE_PAGES_GLOBAL == 7896);
+const _: () = assert!(MAX_SURFACES <= SURFACE_HANDLE_INDEX_MASK as usize);
 
-/// One registry slot. Zero physical addresses are unused slots; every live
+/// One live surface. Zero physical addresses are unused slots; every live
 /// prefix entry was returned by memory::alloc_zeroed and is below 4 GiB.
 pub(in crate::userland) struct Surface {
-    used: bool,
     owner: u32,
-    generation: u32,
     pub(in crate::userland) width: u64,
     pub(in crate::userland) height: u64,
     pub(in crate::userland) pixel_len: u64,
@@ -72,32 +71,71 @@ pub(in crate::userland) struct Surface {
     pub(in crate::userland) frames: [u64; MAX_SURFACE_PAGES_PER_MAPPING],
 }
 
-impl Surface {
-    const fn empty() -> Self {
-        Self {
-            used: false,
-            owner: u32::MAX,
-            generation: 0,
-            width: 0,
-            height: 0,
-            pixel_len: 0,
-            pages: 0,
-            mapped: false,
-            mapped_base: 0,
-            frames: [0; MAX_SURFACE_PAGES_PER_MAPPING],
-        }
+/// A [`Surface`] in the heap: about 8 KB, most of them its frames.
+struct Owned(NonNull<Surface>);
+
+impl Owned {
+    /// Without an owner or frames yet. `None` without memory.
+    fn new() -> Option<Self> {
+        let surface = crate::heap::alloc_for_program(Layout::new::<Surface>())?.cast();
+        // SAFETY: a new allocation of this layout, and all zeros is a `Surface`:
+        // it has only numbers and a `bool`.
+        unsafe { core::ptr::write_bytes::<Surface>(surface.as_ptr(), 0, 1) };
+        Some(Self(surface))
     }
 }
 
+impl Deref for Owned {
+    type Target = Surface;
+
+    fn deref(&self) -> &Surface {
+        // SAFETY: allocated and filled by `new`, and only `self` reaches it.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl DerefMut for Owned {
+    fn deref_mut(&mut self) -> &mut Surface {
+        // SAFETY: as in `deref`.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for Owned {
+    /// With its frames. Never in an interrupt handler (the heap's rule).
+    fn drop(&mut self) {
+        release_frames(self);
+        // SAFETY: allocated by `new` with this layout, and gone after this.
+        unsafe { alloc::alloc::dealloc(self.0.as_ptr().cast(), Layout::new::<Surface>()) };
+    }
+}
+
+/// One registry slot. Its generation outlives its surfaces.
+struct Entry {
+    surface: Option<Owned>,
+    generation: u32,
+}
+
 struct RegistryState {
-    entries: [Surface; MAX_SURFACES],
+    entries: [Entry; MAX_SURFACES],
 }
 
 impl RegistryState {
     const fn new() -> Self {
         Self {
-            entries: [const { Surface::empty() }; MAX_SURFACES],
+            entries: [const {
+                Entry {
+                    surface: None,
+                    generation: 0,
+                }
+            }; MAX_SURFACES],
         }
+    }
+
+    fn live(&self) -> impl Iterator<Item = &Surface> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.surface.as_deref())
     }
 }
 
@@ -146,23 +184,24 @@ impl Drop for IrqGuard {
 
 /// Validate tag/index/generation first, then distinguish a live foreign handle
 /// (EPERM) from a malformed or stale one (EINVAL).
-fn find(state: &RegistryState, handle: i64, pid: u32) -> Result<usize, i64> {
+fn find(state: &mut RegistryState, handle: i64, pid: u32) -> Result<&mut Entry, i64> {
     let Some((index, generation)) = surface_handle_decode(handle) else {
         return Err(EINVAL);
     };
-    let Some(entry) = state.entries.get(index) else {
+    let Some(entry) = state.entries.get_mut(index) else {
         return Err(EINVAL);
     };
-    if !entry.used || entry.generation != generation {
+    if entry.generation != generation {
         return Err(EINVAL);
     }
-    if entry.owner != pid {
+    let owner = entry.surface.as_ref().ok_or(EINVAL)?.owner;
+    if owner != pid {
         return Err(EPERM);
     }
-    Ok(index)
+    Ok(entry)
 }
 
-/// Free one slot's frame prefix. Invalid physical records are left allocated
+/// Free a surface's frame prefix. Invalid physical records are left allocated
 /// rather than guessed at; the public constructors can never create one.
 fn release_frames(entry: &mut Surface) {
     let pages = entry.pages.min(MAX_SURFACE_PAGES_PER_MAPPING);
@@ -177,23 +216,15 @@ fn release_frames(entry: &mut Surface) {
     entry.pages = 0;
 }
 
-/// Retire a live handle and its frames exactly once. Marking the slot unused
-/// and advancing the generation before releasing frames makes every old handle
-/// fail closed even when a later create reuses this slot. Saturation never
-/// wraps; crossing the positive-generation cap makes the slot unusable forever.
-fn retire(entry: &mut Surface) {
-    if !entry.used {
-        return;
+/// Retire a live handle and its frames exactly once. Advancing the generation
+/// before releasing frames makes every old handle fail closed even when a later
+/// create reuses this slot. Saturation never wraps; crossing the
+/// positive-generation cap makes the slot unusable forever.
+fn retire(entry: &mut Entry) {
+    if let Some(surface) = entry.surface.take() {
+        entry.generation = entry.generation.saturating_add(1);
+        drop(surface);
     }
-    entry.used = false;
-    entry.generation = entry.generation.saturating_add(1);
-    entry.owner = u32::MAX;
-    entry.width = 0;
-    entry.height = 0;
-    entry.pixel_len = 0;
-    entry.mapped = false;
-    entry.mapped_base = 0;
-    release_frames(entry);
 }
 
 /// Reclaim surfaces whose owner died. Every termination path, including
@@ -203,7 +234,8 @@ fn retire(entry: &mut Surface) {
 /// issue syscalls. Pids are never re-issued.
 fn prune_dead(state: &mut RegistryState) {
     for entry in &mut state.entries {
-        if entry.used && !sched::process_is_live(entry.owner) {
+        let owner = entry.surface.as_ref().map(|surface| surface.owner);
+        if owner.is_some_and(|owner| !sched::process_is_live(owner)) {
             retire(entry);
         }
     }
@@ -230,108 +262,90 @@ pub(in crate::userland) fn with_surface<R>(
         if pid == 0 {
             return Err(EPERM);
         }
-        let index = find(state, handle, pid)?;
-        let entry = state.entries.get(index).ok_or(EINVAL)?;
-        Ok(f(entry))
+        let surface = find(state, handle, pid)?.surface.as_ref().ok_or(EINVAL)?;
+        Ok(f(surface))
     })
 }
 
-fn live_pages(state: &RegistryState) -> usize {
-    state
-        .entries
-        .iter()
-        .filter(|entry| entry.used)
-        .fold(0usize, |total, entry| total.saturating_add(entry.pages))
-}
-
 fn owner_surfaces(state: &RegistryState, pid: u32) -> usize {
-    state
-        .entries
-        .iter()
-        .filter(|entry| entry.used && entry.owner == pid)
-        .count()
+    state.live().filter(|surface| surface.owner == pid).count()
 }
 
 fn owner_pages(state: &RegistryState, pid: u32) -> usize {
     state
-        .entries
-        .iter()
-        .filter(|entry| entry.used && entry.owner == pid)
-        .fold(0usize, |total, entry| total.saturating_add(entry.pages))
+        .live()
+        .filter(|surface| surface.owner == pid)
+        .fold(0usize, |total, surface| total.saturating_add(surface.pages))
 }
 
 fn sys_create(width: u64, height: u64) -> i64 {
-    let irq = IrqGuard::new();
-    irq.with_state(|state| {
+    let pid = sched::current_pid();
+    if pid == 0 {
+        return EPERM;
+    }
+    if width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT {
+        return EINVAL;
+    }
+    let Some(pixel_len) = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL))
+    else {
+        return EINVAL;
+    };
+    let pages = pixel_len.div_ceil(PAGE_SIZE) as usize;
+    if pages == 0 || pages > MAX_SURFACE_PAGES_PER_MAPPING {
+        return EINVAL;
+    }
+    let free_slot = |state: &mut RegistryState| {
         prune_dead(state);
-        let pid = sched::current_pid();
-        if pid == 0 {
-            return EPERM;
-        }
-        if width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT {
-            return EINVAL;
-        }
-        let Some(pixel_len) = width
-            .checked_mul(height)
-            .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL))
-        else {
-            return EINVAL;
-        };
-        let Some(mapped_len) = pixel_len
-            .checked_add(PAGE_SIZE - 1)
-            .map(|len| len / PAGE_SIZE * PAGE_SIZE)
-        else {
-            return EINVAL;
-        };
-        let pages = (mapped_len / PAGE_SIZE) as usize;
-        if pages == 0 || pages > MAX_SURFACE_PAGES_PER_MAPPING {
-            return EINVAL;
-        }
         if owner_surfaces(state, pid) >= MAX_LIVE_SURFACES
             || owner_pages(state, pid).saturating_add(pages) > MAX_SURFACE_PAGES_PER_PROCESS
-            || live_pages(state).saturating_add(pages) > MAX_SURFACE_PAGES_GLOBAL
         {
-            return ENOMEM;
+            return None;
         }
-        let Some(index) = state
-            .entries
-            .iter()
-            .position(|entry| !entry.used && surface_handle_generation_is_usable(entry.generation))
-        else {
-            // Full slots and permanently generation-exhausted slots are both
-            // resource exhaustion; neither may produce a wrapped handle.
-            return ENOMEM;
-        };
-        // The selection above proves this encoding usable. Compute it before
-        // allocation as a second fail-closed check, with no published slot or
-        // allocated frames to roll back if the registry invariant is broken.
-        let Some(handle) = surface_handle_encode(index, state.entries[index].generation) else {
-            return ENOMEM;
-        };
+        // Full slots and permanently generation-exhausted slots are both
+        // resource exhaustion; neither may produce a wrapped handle.
+        state.entries.iter().position(|entry| {
+            entry.surface.is_none() && surface_handle_generation_is_usable(entry.generation)
+        })
+    };
+    if IrqGuard::new().with_state(free_slot).is_none() {
+        return ENOMEM;
+    }
 
-        // Allocate directly into an unpublished slot. Failure frees exactly
-        // this prefix and leaves the slot's generation and every other entry
-        // unchanged, so no partially constructed handle can escape.
+    // Fill it before it is published. A failure drops it, with exactly the
+    // frames it got, and leaves the registry unchanged, so no partially
+    // constructed handle can escape. Clearing a screen takes milliseconds, so
+    // others get in; nobody else knows this surface, and a program that is
+    // ended meanwhile ends when the call is over (`Operation`).
+    let operation = turn::Operation::begin();
+    let Some(mut surface) = Owned::new() else {
+        return ENOMEM;
+    };
+    for page in 0..pages {
+        turn::rest();
+        let Some(frame) = memory::alloc_zeroed() else {
+            return ENOMEM;
+        };
+        surface.frames[page] = frame.start_phys();
+        surface.pages += 1;
+    }
+    surface.owner = pid;
+    surface.width = width;
+    surface.height = height;
+    surface.pixel_len = pixel_len;
+    drop(operation);
+
+    // Another thread of the program may have made one too: look again.
+    IrqGuard::new().with_state(|state| {
+        let Some(index) = free_slot(state) else {
+            return ENOMEM;
+        };
         let entry = &mut state.entries[index];
-        for slot in entry.frames.iter_mut().take(pages) {
-            match memory::alloc_zeroed() {
-                Some(frame) => {
-                    *slot = frame.start_phys();
-                    entry.pages += 1;
-                }
-                None => {
-                    release_frames(entry);
-                    return ENOMEM;
-                }
-            }
-        }
-        entry.used = true;
-        entry.owner = pid;
-        entry.width = width;
-        entry.height = height;
-        entry.pixel_len = pixel_len;
-        entry.mapped = false;
-        entry.mapped_base = 0;
+        let Some(handle) = surface_handle_encode(index, entry.generation) else {
+            return ENOMEM;
+        };
+        entry.surface = Some(surface);
         handle
     })
 }
@@ -344,18 +358,20 @@ fn sys_map(handle: i64) -> i64 {
         if pid == 0 {
             return EPERM;
         }
-        let index = match find(state, handle, pid) {
-            Ok(index) => index,
+        let entry = match find(state, handle, pid) {
+            Ok(entry) => entry,
             Err(errno) => return errno,
         };
-        let entry = &mut state.entries[index];
-        if entry.mapped || entry.pages == 0 {
+        let Some(surface) = &mut entry.surface else {
+            return EINVAL;
+        };
+        if surface.mapped || surface.pages == 0 {
             return EINVAL;
         }
-        match mm::map_surface(pid, &entry.frames[..entry.pages]) {
+        match mm::map_surface(pid, &surface.frames[..surface.pages]) {
             Ok(base) => {
-                entry.mapped = true;
-                entry.mapped_base = base;
+                surface.mapped = true;
+                surface.mapped_base = base;
                 base as i64
             }
             Err(errno) => errno,
@@ -529,11 +545,13 @@ fn sys_read(handle: i64, offset: u64, buf: u64, len: u64) -> i64 {
             return EINVAL;
         }
         let len = len as usize;
-        let index = match find(state, handle, pid) {
-            Ok(index) => index,
+        let entry = match find(state, handle, pid) {
+            Ok(entry) => entry,
             Err(errno) => return errno,
         };
-        let entry = &state.entries[index];
+        let Some(entry) = &entry.surface else {
+            return EINVAL;
+        };
         if offset
             .checked_add(len as u64)
             .is_none_or(|end| end > entry.pixel_len)
@@ -578,12 +596,14 @@ fn sys_unmap(handle: i64) -> i64 {
         if pid == 0 {
             return EPERM;
         }
-        let index = match find(state, handle, pid) {
-            Ok(index) => index,
+        let entry = match find(state, handle, pid) {
+            Ok(entry) => entry,
             Err(errno) => return errno,
         };
-        let entry = &mut state.entries[index];
-        if !entry.mapped {
+        let Some(surface) = &mut entry.surface else {
+            return EINVAL;
+        };
+        if !surface.mapped {
             // A surface that was created but never mapped holds a registry slot,
             // its frames and the page budgets, and no other operation can release
             // it. Retire it here so the owner has exactly one release path.
@@ -592,7 +612,7 @@ fn sys_unmap(handle: i64) -> i64 {
         }
         // mm clears and invalidates every captured PTE before this registry
         // free. On any refusal it changes nothing, so the handle remains live.
-        match mm::unmap_surface(pid, entry.mapped_base, &entry.frames[..entry.pages]) {
+        match mm::unmap_surface(pid, surface.mapped_base, &surface.frames[..surface.pages]) {
             Ok(()) => {
                 retire(entry);
                 0

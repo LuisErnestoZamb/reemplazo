@@ -1,4 +1,5 @@
-//! Whether a driver package can be trusted (§ 3, and § 4 steps 1 to 6).
+//! Whether a driver package can be trusted: its format, then the checks before
+//! it is stored.
 //!
 //! The keys and what is installed or revoked come from the caller. Step 7, the
 //! checks on the ELF, belongs to whoever loads it (#46): a [`Package`] is
@@ -305,7 +306,8 @@ impl ModuleHash {
     }
 }
 
-/// Check `file` in the order of § 4, stopping at the first failure.
+/// Check `file` (header and lengths, signature, target, match, revocation and
+/// build, module hash, ELF) in that order, stopping at the first failure.
 pub fn verify<'a>(file: &'a [u8], context: &Context<'_>) -> Result<Package<'a>, Refusal> {
     let head = verify_head(file, file.len(), context)?;
     let module = file.get(head.module_at..).ok_or(Refusal::Length)?;

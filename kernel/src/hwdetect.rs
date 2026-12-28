@@ -74,7 +74,7 @@ const PLATFORM_NOTES: &[&str] = &[
     "platform: applesmc fan + coretemp DTS (thermal telemetry read)",
     "platform: HDA audio needs a driver",
     "platform: AR5418 a/bgn wifi: Stage A (PCI identity + AR_SREV) present; F1 (reset+EEPROM+MAC+bands) pending ar5418-wire #27",
-    "platform: SuperDrive ATAPI boots ISOs (no driver)",
+    "platform: SuperDrive ATAPI boots ISOs (eject only, no reads)",
     "platform: Bluetooth present, disabled",
 ];
 
