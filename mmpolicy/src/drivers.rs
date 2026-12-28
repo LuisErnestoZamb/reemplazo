@@ -79,7 +79,7 @@ const STATES: [State; 10] = [
     State::Declined,
 ];
 
-const REASONS: [Reason; 20] = [
+pub(crate) const REASONS: [Reason; 20] = [
     Reason::None,
     Reason::NoAnswer,
     Reason::SignIn,
