@@ -187,8 +187,8 @@ lists the errno values the handler can actually return.
 | 81 | `app_list` | `out: *mut u8, len: u64` | bytes written, `0` when there are no programs | `-1` `EINVAL`, `-2` `EFAULT` |
 | 82 | `driver_work` | `out: *mut u8, len: u64` | bytes written (multiple of 120), `0` when no driver is looked for | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 83 | `driver_answer` | `location: u64, revision: u64, yes: u64` | `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
-| 84 | `steplog_read` | `out: *mut u8, len: u64` | bytes written, `0` when nothing was done yet | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 85 | `driver_retry` | — | `0` | `-11` `EAGAIN`, `-13` `EPERM` |
+| 84 | `steplog_read` | `out: *mut u8, len: u64` | bytes written: whole lines, each at most 96 bytes with its line feed (`LINE_BYTES`); desktop only | `-1` `EINVAL` (`len` below one line), `-2` `EFAULT`, `-13` `EPERM` |
+| 85 | `driver_retry` | `()` | `0`: the Drivers worker is woken to try again what was refused or failed. It does not download a driver that is already kept (`Stored`), so a refused newer version of a kept driver is not retried | `-11` `EAGAIN` when no worker waits for a try (none is looking for drivers, or it has ended), `-13` `EPERM` |
 | 86 | `power_off` | — | never returns: the machine is off | `-5` `EIO`, `-13` `EPERM` |
 | 87 | `sshd_state` | `op: u64, out: u64` | `op` 0: `0` stopped, `1` running, `2` not installed; `op` 1 and 2: `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM`, `-14` `ENOENT` |
 | 88 | `kernel_log_read` | `seq: u64, buf: *mut u8, len: u64` | bytes written (whole records), `0` when no line is newer | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |

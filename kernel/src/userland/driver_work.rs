@@ -281,6 +281,7 @@ fn news(row: &Row) -> Option<Step> {
         (State::Stored, _) => Some(Step::Stored(kind, row.build)),
         (State::Refused, reason) => Some(Step::Refused(kind, reason)),
         (State::Waiting, Reason::Disk) => Some(Step::NotStored(kind)),
+        (State::Waiting, Reason::None) => Some(Step::Asked(kind, row.build)),
         (State::Unsupported, _) => Some(Step::Unsupported(kind)),
         _ => None,
     }
@@ -370,10 +371,7 @@ impl Work {
                 continue;
             }
             let can_retry = self.schedule.is_some_and(|schedule| schedule.can_hurry());
-            let asks = |row: &Row| {
-                matches!(row.state, State::Waiting | State::Declined)
-                    || (can_retry && row.may_go_better())
-            };
+            let asks = |row: &Row| row.is_asked(can_retry);
             let next = due.into_iter().chain(minute).min();
             if next.is_none() && !shared(|rows| rows.all().iter().any(asks)) {
                 return;

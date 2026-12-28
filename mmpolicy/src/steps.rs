@@ -72,7 +72,10 @@ pub enum Step {
     Checking,
     /// On the disk. Nothing loads it yet (issue #46).
     Stored(Kind, u64),
-    /// It passed every check and the disk did not take it: it is tried again.
+    /// Checked, and it waits for the person to say yes or no. This closes the
+    /// check, so that no line is still "running" while the person decides.
+    Asked(Kind, u64),
+    /// It passed every check and the disk did not take it: it waits for the person.
     NotStored(Kind),
     /// Not used, for this reason.
     Refused(Kind, Reason),
@@ -110,7 +113,7 @@ impl Step {
             | Step::Retry(_)
             | Step::Downloading(..)
             | Step::Checking => Mark::Running,
-            Step::SignedIn | Step::ListSent(_) | Step::Stored(..) => Mark::Done,
+            Step::SignedIn | Step::ListSent(_) | Step::Stored(..) | Step::Asked(..) => Mark::Done,
             Step::Failed(..)
             | Step::Cut(_)
             | Step::NotStored(_)
@@ -149,7 +152,10 @@ impl fmt::Display for Step {
             Step::Cut(kind) => write!(f, "Descarga sin terminar: {kind}. Sigue mas tarde"),
             Step::Checking => f.write_str("Comprobando la firma..."),
             Step::Stored(kind, build) => write!(f, "Guardado: {kind} (version {build})"),
-            Step::NotStored(kind) => write!(f, "Sin guardar: {kind}, el disco fallo. Se reintenta"),
+            Step::Asked(kind, build) => {
+                write!(f, "Comprobado, falta tu decision: {kind} (version {build})")
+            }
+            Step::NotStored(kind) => write!(f, "Sin guardar: {kind}, el disco fallo"),
             Step::Refused(kind, reason) => write!(f, "Rechazado: {kind}, {}", why(reason)),
             Step::Unsupported(kind) => write!(f, "No habra driver para {kind}"),
         }
@@ -501,6 +507,7 @@ mod tests {
             Step::Cut(WIFI),
             Step::Checking,
             Step::Stored(WIFI, 999_999_999),
+            Step::Asked(WIFI, 999_999_999),
             Step::NotStored(WIFI),
             Step::Unsupported(WIFI),
         ];
@@ -514,6 +521,19 @@ mod tests {
             assert!(line.len() <= LINE_MAX, "{} {line}", line.len());
             assert!(line.bytes().all(|b| matches!(b, b' '..=b'~')), "{line}");
         }
+    }
+
+    #[test]
+    fn a_checked_package_that_waits_closes_its_check() {
+        let mut steps = Steps::new();
+        assert!(steps.push(Step::Checking));
+        assert!(steps.push(Step::Asked(AUDIO, 8)));
+        let lines = texts(&steps, 2);
+        assert!(lines[0].starts_with('|'), "the check is over: {}", lines[0]);
+        assert_eq!(
+            lines[1],
+            "listo|Comprobado, falta tu decision: Audio (version 8)"
+        );
     }
 
     #[test]
