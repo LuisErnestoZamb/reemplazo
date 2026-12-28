@@ -11,7 +11,7 @@
 
 use super::drive::{Bench, Desk};
 use super::installed::unmarked_disk;
-use super::screen::View;
+use super::screen::{self, View};
 use super::video::{Console, Place, boot};
 use super::*;
 use crate::account_mock::{self, GOOD, OLD_CREDENTIAL, TYPED};
@@ -25,10 +25,15 @@ const FIXED: &str = "10.0.2.15";
 const LEASED: &str = "10.0.2.30";
 /// In the container. The ISO's tree is no place for a private key.
 const KEY: &str = "/tmp/lane_key";
-/// Of one core, in thousandths: a machine that only polls stays far above.
-const IDLE_CPU_PERMILLE_MAX: u32 = 100;
+/// Of one core, in thousandths: a machine that only polls stays far above. It
+/// was 100 with QEMU's usual clocks; counting instructions costs QEMU 1.6 times
+/// as much for the same rest (131 for 80).
+const IDLE_CPU_PERMILLE_MAX: u32 = 160;
 /// Nobody has this address, so a `ping` waits for all its time.
 const NOBODY: &str = "10.0.2.77";
+
+/// Bytes of the log's region on a disk of 64 MiB (`kernel/src/logdisk.rs`).
+const LOG_REGION: std::ops::Range<usize> = (131_072 - 940) * 512..(131_072 - 40) * 512;
 
 const KEYS_LINE: &str = "    module2 /boot/sshd.bin sshd\n";
 const SERVICE_LINE: &str = "    module2 /boot/sshd3.elf sshd3\n";
@@ -60,6 +65,7 @@ const CASES: [Case; 3] = [
 ];
 
 pub(crate) fn smoke_desktop_ssh(root: &Path) -> bool {
+    crate::qemu::count_instructions();
     if !build::iso_desktop(root) || !account_mock::stage_lane_kernel(root) {
         return false;
     }
@@ -104,7 +110,7 @@ pub(crate) fn smoke_desktop_ssh(root: &Path) -> bool {
     }
     if passed {
         println!(
-            "{LABEL}: PASS — ssh with the key at the sign-in and beside the desktop, no code in a picture, a command or the netlog, tabs open during a remote command, and a remote restart"
+            "{LABEL}: PASS — ssh with the key at the sign-in and beside the desktop, no code in a picture, a command or the netlog, tabs open during a remote command, the switch in the settings, and a remote restart"
         );
     }
     passed
@@ -165,12 +171,20 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
     let disk = iso_dir.join("disk.img");
     let before = unmarked_disk(100_000);
     std::fs::write(&disk, &before).map_err(|e| format!("cannot write the disk: {e}"))?;
+    // As the MacBook's: on the channel of its driver, with the log's region.
+    let logged = iso_dir.join("log.img");
+    let mut with_region = before.clone();
+    with_region[LOG_REGION.start..][..16].copy_from_slice(b"REEMPLAZO-LOG-v1");
+    let empty = iso_dir.join("blank0.img");
+    std::fs::write(&logged, &with_region)
+        .and_then(|()| std::fs::write(&empty, vec![0; 1 << 20]))
+        .map_err(|e| format!("cannot write the disks: {e}"))?;
     let ports = [SSHD_HOST_PORT, SHOT_PORT, NETLOG_PORT].map(|port| ("0.0.0.0", port, port));
     let (program, args, named, mock) = crate::qemu::qemu_invocation_fw(
         root,
         &iso_dir.join("os.iso"),
         &container,
-        &[&disk],
+        &[&disk, &empty, &logged],
         &[],
         &ports,
     )
@@ -204,6 +218,11 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
     let _ = std::fs::remove_file(&disk);
     if after != before {
         return Err("something was written on a disk that is not the system's".into());
+    }
+    let mut after = std::fs::read(&logged).map_err(|e| format!("cannot read the disk: {e}"))?;
+    after[LOG_REGION].copy_from_slice(&with_region[LOG_REGION]);
+    if after != with_region {
+        return Err("something was written outside the log's region".into());
     }
     Ok(())
 }
@@ -398,13 +417,16 @@ fn beside_the_desktop(place: Place<'_>, observer: &mut Observer) -> Result<(), S
     let refused = "not while the sign-in is on the screen";
     says(container, "screenshot", 2, &[refused])?;
     refusals(container)?;
+    // Without the log's region the check only reads.
+    let only_reads = ["no log region on this disk, nothing was written"];
+    says(container, "disks check ide0 write", 0, &only_reads)?;
     silent(container, &[SHOT_PORT, NETLOG_PORT])?;
-    console.granted(GOOD, false)?;
-    // Still this console: it asks about the list. The lease did not take the
+    console.granted(GOOD)?;
+    // Still this console: it warns about the session. The lease did not take the
     // address away that everybody uses here.
     says(container, "screenshot", 2, &[refused])?;
     says(container, "sh netinfo", 0, &[LEASED])?;
-    console.decline_list_with_escape()?;
+    console.go_on_without_the_list()?;
     let observer = console.leave();
 
     let bench = Bench {
@@ -417,6 +439,12 @@ fn beside_the_desktop(place: Place<'_>, observer: &mut Observer) -> Result<(), S
     };
     let mut desk = video::tabs(bench, observer)?;
     refusals(container)?;
+    let checked = [
+        " MiB/s",
+        "pci-ide3 written, read back and restored",
+        "pci-ide3 Dma, 0 errors, 0 retries, 0 resets",
+    ];
+    says(container, "disks check pci-ide3 write", 0, &checked)?;
     let mark = desk.mark();
     during_a_ping(
         container,
@@ -438,6 +466,12 @@ fn beside_the_desktop(place: Place<'_>, observer: &mut Observer) -> Result<(), S
     picture(place, &desk)?;
     // One picture for each command that asks for it.
     silent(container, &[SHOT_PORT, NETLOG_PORT])?;
+    // The person switches the server off, and nobody gets in until it is on.
+    system::switch_ssh(
+        &mut desk,
+        || silent(container, &[SSHD_HOST_PORT]),
+        || says(container, "echo ON_AGAIN", 0, &["ON_AGAIN"]),
+    )?;
     let permille = idle_cpu(container)?;
     println!("{LABEL}: at rest it uses {permille} thousandths of a core");
     if permille > IDLE_CPU_PERMILLE_MAX {
@@ -462,6 +496,7 @@ fn picture(place: Place<'_>, desk: &Desk<'_>) -> Result<(), String> {
     let view = View {
         frame,
         tolerance: 0,
+        steps: screen::steps(&desk.observer.lines),
     };
     desk.shown
         .check(&view)
@@ -637,7 +672,7 @@ mod tests {
 
         let socket = code("kernel/src/userland/socket.rs");
         let bind = block_after(&socket, "pub fn sys_bind(", "socket.rs");
-        let listening = index_of(bind, "sock.listen(port)", "sys_bind");
+        let listening = index_of(bind, "if !listen(stack, port) {", "sys_bind");
         assert!(listening < index_of(bind, "stack.online()", "sys_bind"));
     }
 

@@ -7,7 +7,7 @@ use super::*;
 /// Payload URL — plain HTTP on the slirp gateway: xtask's in-container
 /// `nc` responder listens on the *container's* loopback `:8080`
 /// (guest→`10.0.2.2:8080` lands there, exactly like the chat mock on
-/// `:8099`; docs §7.2). IP taken from `net::SLIRP_GATEWAY`, never
+/// `:8099`). IP taken from `net::SLIRP_GATEWAY`, never
 /// re-typed by hand.
 const PAYLOAD_PORT: u16 = 8080;
 const PAYLOAD_PATH: &str = "/payload.tar";
@@ -77,8 +77,8 @@ pub(crate) fn netprove(stack: &mut Stack, target: Option<&ata::Disk>, payloads: 
 }
 
 /// The fallible core of the network install — [`netprove`] above and
-/// the shell's `netinstall <device> yes` builtin (docs/installer.md
-/// §7.1) run exactly this: capacity + module pre-flight (soft `Err`,
+/// the shell's `netinstall <device> yes` builtin run exactly this:
+/// capacity + module pre-flight (soft `Err`,
 /// nothing written), then the `payload.tar` download over our own
 /// stack, the ustar walk, and the same [`install_payload`] as `INST_OK`
 /// and the guided `install`. [`netprove`] wraps it with `FATAL:` +

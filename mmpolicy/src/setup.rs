@@ -1,6 +1,6 @@
 //! The account console's two screens (issues #34 and #35): the form that takes
-//! the email and the enrollment code, and the question about the list of devices. This is
-//! what they decide alone: no drawing, no hardware and no network.
+//! the email and the enrollment code, and the list of devices, which goes without a
+//! question. This is what they decide alone: no drawing, no hardware and no network.
 
 /// RFC 5321's limit for an address.
 pub const EMAIL_MAX: usize = 254;
@@ -256,6 +256,11 @@ impl Wait {
     }
 }
 
+/// The key that tries again what failed, as Enter does.
+pub const fn is_retry(c: char) -> bool {
+    matches!(c, 'r' | 'R')
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
     Char(char),
@@ -312,9 +317,14 @@ impl Form {
     /// through [`Form::finish`].
     ///
     /// Enter accepts the email, sends both after the code, and repeats a sign-in
-    /// that failed on the way. Backspace goes back to correct the code, and from
+    /// that failed on the way, as R does. Backspace goes back to correct the code, and from
     /// an empty code to the email.
     pub fn apply(&mut self, input: Input, now_ms: u64) -> bool {
+        let input = match (self.step, input) {
+            // Nothing is typed here, so it is not a letter of the code.
+            (Step::Ready, Input::Char(c)) if is_retry(c) => Input::Enter,
+            _ => input,
+        };
         let problem = self.problem.take();
         match (self.step, input) {
             (Step::Email, Input::Char(c)) => {
@@ -423,19 +433,16 @@ impl Screen {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListInput {
-    Yes,
-    No,
-    Enter,
+    /// R or Enter.
+    Retry,
     Escape,
     Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListStep {
-    /// Waiting for a yes or a no.
-    Ask,
-    /// The service took it.
-    Sent,
+    /// On its way, from the first moment: nobody is asked.
+    Sending,
     /// It did not get there; it can be tried again.
     Failed(Outcome),
     /// The service does not know the saved credential any more.
@@ -447,15 +454,14 @@ pub enum ListAction {
     Nothing,
     /// Send it and report back through [`List::finish`].
     Send,
-    /// Remember the no, and go on.
-    Decline,
-    /// Go on. The question comes back another day if nothing was sent.
+    /// Go on. Another boot sends it if this one did not.
     Leave,
     SignIn,
 }
 
-/// Whether to send the list of devices without a driver. Every step has a key
-/// that goes on without it.
+/// Sending the list of devices without a driver, which starts by itself. Once it
+/// arrived nothing waits for a key. If it does not arrive, there is one to try
+/// again and one to go on without it.
 pub struct List {
     pub step: ListStep,
     /// Seconds the person still has to wait to try again, if they tried.
@@ -466,7 +472,7 @@ pub struct List {
 impl List {
     pub const fn new() -> Self {
         List {
-            step: ListStep::Ask,
+            step: ListStep::Sending,
             wait_s: None,
             wait: Wait::NONE,
         }
@@ -475,31 +481,30 @@ impl List {
     pub fn apply(&mut self, input: ListInput, now_ms: u64) -> ListAction {
         self.wait_s = None;
         match (self.step, input) {
-            (ListStep::Ask, ListInput::Yes) => ListAction::Send,
-            // Enter is no answer: it may have been meant for the last screen.
-            (ListStep::Ask, ListInput::No | ListInput::Escape) => ListAction::Decline,
-            (ListStep::Sent, ListInput::Enter | ListInput::Escape) => ListAction::Leave,
-            (ListStep::Failed(_), ListInput::Enter) => {
+            (ListStep::Failed(_), ListInput::Retry) => {
                 self.wait_s = self.wait.left(now_ms);
                 if self.wait_s.is_some() {
                     ListAction::Nothing
                 } else {
+                    self.step = ListStep::Sending;
                     ListAction::Send
                 }
             }
-            (ListStep::SignInAgain, ListInput::Enter) => ListAction::SignIn,
+            (ListStep::SignInAgain, ListInput::Retry) => ListAction::SignIn,
             (ListStep::Failed(_) | ListStep::SignInAgain, ListInput::Escape) => ListAction::Leave,
             _ => ListAction::Nothing,
         }
     }
 
-    pub fn finish(&mut self, outcome: Outcome, now_ms: u64) {
+    /// Record how it went. The answer is what to do without waiting for a key.
+    pub fn finish(&mut self, outcome: Outcome, now_ms: u64) -> ListAction {
         self.wait = Wait::after(outcome, now_ms);
         self.step = match outcome {
-            Outcome::Accepted => ListStep::Sent,
+            Outcome::Accepted => return ListAction::Leave,
             Outcome::Rejected => ListStep::SignInAgain,
             _ => ListStep::Failed(outcome),
         };
+        ListAction::Nothing
     }
 }
 
@@ -669,6 +674,26 @@ mod tests {
     }
 
     #[test]
+    fn r_tries_a_failed_sign_in_again_and_is_a_letter_of_a_code() {
+        let mut form = ready("RRR234");
+        assert_eq!(form.code.as_bytes(), b"RRR234");
+        for key in ['r', 'R'] {
+            form.finish(Outcome::NoAnswer, 0);
+            assert!(form.apply(Input::Char(key), 0));
+            assert_eq!((form.step, form.problem), (Step::Ready, None));
+            assert_eq!(form.code.as_bytes(), b"RRR234");
+        }
+        // Not before the service allows it.
+        form.finish(Outcome::TooMany(60), 0);
+        assert!(!form.apply(Input::Char('r'), 59_000));
+        assert_eq!(form.problem, Some(Problem::Wait(1)));
+        // A refused code is not worth another try: this starts the next one.
+        form.finish(Outcome::Rejected, 0);
+        assert!(!form.apply(Input::Char('r'), 0));
+        assert_eq!(form.code.as_bytes(), b"R");
+    }
+
+    #[test]
     fn too_many_attempts_wait_as_long_as_the_service_says() {
         let mut form = ready("ABC234");
         form.finish(Outcome::TooMany(60), 5_000);
@@ -728,17 +753,16 @@ mod tests {
     }
 
     #[test]
-    fn leaving_the_sign_in_after_a_401_leaves_the_list_undecided() {
+    fn leaving_the_sign_in_after_a_401_leaves_the_list_unsent() {
         assert_eq!(Screen::first(false, true), Screen::SignIn);
         assert_eq!(Screen::first(true, true), Screen::List);
         assert_eq!(Screen::first(true, false), Screen::Leave);
 
         let mut list = List::new();
-        assert_eq!(list.apply(ListInput::Yes, 0), ListAction::Send);
         list.finish(Outcome::Rejected, 0);
-        assert_eq!(list.apply(ListInput::Enter, 0), ListAction::SignIn);
+        assert_eq!(list.apply(ListInput::Retry, 0), ListAction::SignIn);
         assert_eq!(Screen::after_list(true), Screen::SignIn);
-        // Escape there: no second question that another Escape would decline.
+        // Escape there: the list is not tried once more with the same session.
         assert_eq!(Screen::after_sign_in(false, true), Screen::Leave);
         // With a new session it can be sent.
         assert_eq!(Screen::after_sign_in(true, true), Screen::List);
@@ -747,25 +771,20 @@ mod tests {
     }
 
     #[test]
-    fn the_list_goes_only_after_a_yes() {
+    fn the_list_goes_without_a_question() {
         let mut list = List::new();
-        for input in [ListInput::Enter, ListInput::Other] {
+        assert_eq!(list.step, ListStep::Sending);
+        // No key is an answer while it is on its way.
+        for input in [ListInput::Retry, ListInput::Escape, ListInput::Other] {
             assert_eq!(list.apply(input, 0), ListAction::Nothing);
         }
-        for input in [ListInput::No, ListInput::Escape] {
-            assert_eq!(List::new().apply(input, 0), ListAction::Decline);
-        }
-        assert_eq!(list.apply(ListInput::Yes, 0), ListAction::Send);
-        list.finish(Outcome::Accepted, 0);
-        assert_eq!(list.step, ListStep::Sent);
-        assert_eq!(list.apply(ListInput::Yes, 0), ListAction::Nothing);
-        assert_eq!(list.apply(ListInput::Enter, 0), ListAction::Leave);
+        // Nor to go on once it arrived.
+        assert_eq!(list.finish(Outcome::Accepted, 0), ListAction::Leave);
     }
 
     #[test]
     fn nothing_about_the_list_keeps_anybody_out() {
         for outcome in [
-            Outcome::Accepted,
             Outcome::Rejected,
             Outcome::TooMany(60),
             Outcome::Unavailable(60),
@@ -778,7 +797,8 @@ mod tests {
             Outcome::Cancelled,
         ] {
             let mut list = List::new();
-            list.finish(outcome, 0);
+            assert_eq!(list.finish(outcome, 0), ListAction::Nothing);
+            assert_eq!(list.apply(ListInput::Other, 0), ListAction::Nothing);
             assert_eq!(list.apply(ListInput::Escape, 0), ListAction::Leave);
         }
     }
@@ -787,13 +807,14 @@ mod tests {
     fn a_failed_list_is_tried_again_and_not_before_the_wait() {
         let mut list = List::new();
         list.finish(Outcome::NoAnswer, 0);
-        assert_eq!(list.apply(ListInput::Enter, 0), ListAction::Send);
+        assert_eq!(list.apply(ListInput::Retry, 0), ListAction::Send);
+        assert_eq!(list.step, ListStep::Sending);
         list.finish(Outcome::TooMany(60), 0);
-        assert_eq!(list.apply(ListInput::Enter, 59_001), ListAction::Nothing);
+        assert_eq!(list.apply(ListInput::Retry, 59_001), ListAction::Nothing);
         assert_eq!(list.wait_s, Some(1));
-        assert_eq!(list.apply(ListInput::Enter, 60_000), ListAction::Send);
+        assert_eq!(list.apply(ListInput::Retry, 60_000), ListAction::Send);
         assert_eq!(list.wait_s, None);
         list.finish(Outcome::Rejected, 0);
-        assert_eq!(list.apply(ListInput::Enter, 0), ListAction::SignIn);
+        assert_eq!(list.apply(ListInput::Retry, 0), ListAction::SignIn);
     }
 }

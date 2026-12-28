@@ -20,7 +20,7 @@
 //! checked.
 //!
 //! Transport: a thin [`Stream`] over one smoltcp `TcpSocket`
-//! (docs/smoltcp-eval.md §11) — every call pumps the stack and honors
+//! — every call pumps the stack and honors
 //! a per-operation deadline; smoltcp owns retransmission, reassembly,
 //! windows and Reno congestion control, so the old stash/wait_ack
 //! machinery is gone. The response body is bounded by [`READ_CAP`] for
@@ -128,7 +128,7 @@ impl TlsClock for RtcClock {
 }
 
 /// `embedded_io` transport over one smoltcp `TcpSocket`
-/// (docs/smoltcp-eval.md §11): every call pumps the stack once per
+/// every call pumps the stack once per
 /// loop iteration and honors a per-operation deadline. smoltcp owns
 /// retransmission, reassembly, windows and Reno congestion control —
 /// no stash, no ACK-wait, no retransmit bookkeeping here.

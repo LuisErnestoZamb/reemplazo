@@ -1,0 +1,21 @@
+# A driver as `drivers#15` loads it: apart from the kernel's workspace, because
+# it is compiled position-independent (xtask/src/driver_module.rs).
+[workspace]
+
+[package]
+name = "driver-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+# Takes one of everything and then says that it could not start.
+fails-to-start = []
+# Never comes back from its start, which stops the machine.
+hangs = []
+
+[dependencies]
+driver-load = { path = "../driver-load" }
+
+[profile.release]
+panic = "abort"

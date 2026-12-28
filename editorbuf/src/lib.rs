@@ -1,10 +1,10 @@
-//! In-memory editor buffer for milestone A2 (docs/ai-client.md §5, §7):
+//! In-memory editor buffer for milestone A2:
 //! a **gap buffer over `Vec<u8>`** with a line index and a bounded
 //! undo/redo history. Zero dependencies, `forbid(unsafe_code)`.
 //!
 //! # Why from scratch — dependency-policy exceptions (a) and (b)
 //!
-//! Recorded in docs/ai-client.md §5: no known maintained `no_std` rope
+//! No known maintained `no_std` rope
 //! exists — `ropey` is std-only (verified in its published source),
 //! `crop` is std-ecosystem, the `sp-ropey` fork is abandoned — which is
 //! exception (a); and for our actual workload (source files bounded to
@@ -66,7 +66,7 @@ use alloc::vec::Vec;
 /// Hard cap on buffer contents: 1 MiB per buffer. The kernel heap is
 /// 16 MiB (`kernel/src/heap.rs`) and hosts two ratatui frame buffers
 /// plus the network chain, so an editor buffer gets an explicit bound
-/// (docs/ai-client.md §8 "Bounded memory").
+/// (memory is bounded).
 pub const MAX_BYTES: usize = 1 << 20;
 
 /// Undo stack cap in entries (the "last N operations" bound).

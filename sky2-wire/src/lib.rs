@@ -1,5 +1,5 @@
 //! Pure wire/register logic for the Marvell 88E8053 ("Yukon-2 EC")
-//! sky2 driver — the MacBook2,1 NIC (AGENTS.md, docs/hardware.md §1).
+//! sky2 driver — the MacBook2,1 NIC (AGENTS.md).
 //!
 //! This crate holds everything about the chip that can be decided
 //! without touching hardware: list-element (descriptor) layouts and
@@ -19,7 +19,7 @@
 //! - Measured facts about the real machine (2026-11-21, SSH from the
 //!   running Debian install): PCI `11ab:4362` rev 22 = Yukon-2 EC
 //!   revision 2, EEPROM MAC `00:19:e3:39:f4:a2`, link 1000 Mbps full
-//!   duplex with flow control — `docs/hardware.md` §1.1.
+//!   duplex with flow control.
 //!
 //! Dependency-policy note (recorded in the commit): this is
 //! protocol/driver glue over documented hardware, not cryptography, so
@@ -393,7 +393,7 @@ pub fn flow_control(advert: u16, lpa: u16, link: ResolvedLink) -> FlowControl {
 /// `flow_mode = FC_BOTH`, sky2.c:4619 → `copper_fc_adv[FC_BOTH] =
 /// PHY_M_AN_PC | PHY_M_AN_ASP`, sky2.c:273-277, applied at
 /// sky2.c:459-461). This is what makes the measured "1000 FD + flow
-/// control" link (docs/hardware.md §1.1) the expected outcome.
+/// control" link the expected outcome.
 pub const fn phy_advertisement() -> u16 {
     // PHY_AN_CSMA (sky2.h:1242) | PHY_M_AN_100_FD/100_HD/10_FD/10_HD
     // (sky2.h:1271-1274) | PHY_M_AN_PC | PHY_M_AN_ASP (sky2.h:1268-1269).
@@ -976,7 +976,7 @@ mod tests {
 
     #[test]
     fn mac_valid_is_the_measured_address() {
-        // docs/hardware.md §1.1 — the real MacBook EEPROM MAC.
+        // The real MacBook EEPROM MAC (measured).
         let mac = [0x00, 0x19, 0xe3, 0x39, 0xf4, 0xa2];
         assert!(mac_is_sane(&mac));
         assert!(!locally_administered(&mac)); // globally assigned
@@ -1001,7 +1001,7 @@ mod tests {
 
     #[test]
     fn link_resolved_1000_full() {
-        // Measured link: 1000 Mbps full duplex (docs/hardware.md §1.1).
+        // Measured link: 1000 Mbps full duplex.
         let phystat = 0xac00; // 1000 | full duplex | resolved | link up
         assert_eq!(
             resolve_link(phystat),

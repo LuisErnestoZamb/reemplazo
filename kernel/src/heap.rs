@@ -28,6 +28,8 @@
 //! allocation of N bytes failed"), which reaches this kernel's
 //! `#[panic_handler]` — `PANIC: …` on the serial console — and halts.
 //! There is no OOM recovery: a failed allocation is fatal by design.
+//! What programs can ask for goes through [`alloc_for_program`] instead, which
+//! refuses while there is still room for the kernel's own needs.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -191,6 +193,38 @@ unsafe impl GlobalAlloc for IrqCell {
             self.lock().deallocate(NonNull::new_unchecked(ptr), layout);
         }
     }
+}
+
+/// Bytes of the heap that are taken.
+pub(crate) fn used() -> usize {
+    ALLOCATOR.lock().used()
+}
+
+/// What programs leave free for the kernel, which cannot go on without memory.
+const KERNEL_RESERVE: usize = 4 << 20;
+
+/// Memory for what a program asked for. `None` instead of the end of the
+/// kernel when there is little left. Give it back with `dealloc`.
+pub(crate) fn alloc_for_program(layout: Layout) -> Option<NonNull<u8>> {
+    let mut heap = ALLOCATOR.lock();
+    if heap.free() < KERNEL_RESERVE.saturating_add(layout.size()) {
+        return None;
+    }
+    heap.allocate_first_fit(layout).ok()
+}
+
+/// Give back what [`alloc_for_program`] gave, with the same size and alignment.
+/// For a loaded driver's memory: `driver_load::resources` keeps those numbers.
+pub(crate) fn free_for_program(at: usize, size: usize, align: usize) {
+    let (Some(memory), Ok(layout)) = (
+        NonNull::new(at as *mut u8),
+        Layout::from_size_align(size, align),
+    ) else {
+        return;
+    };
+    // SAFETY: the ledger entry was made from an allocation of exactly this
+    // layout, and is taken out of it once, before this call.
+    unsafe { ALLOCATOR.lock().deallocate(memory, layout) };
 }
 
 #[global_allocator]

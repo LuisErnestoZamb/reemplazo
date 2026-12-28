@@ -35,9 +35,9 @@ mod tests {
         index_of(schedule, "wait_for_timed_peer()", "schedule");
         let fault = block_after(&sched, "pub fn on_user_fault(", "sched.rs");
         index_of(fault, "wait_for_timed_peer()", "on_user_fault");
-        let none = block_after(schedule, "let Some(next_idx) = next_idx else {", "schedule");
+        let none = block_after(schedule, "let Some(next) = next else {", "schedule");
         let refuse = index_of(none, "if dead {", "schedule");
-        assert!(refuse < index_of(none, "p.state = State::Running", "schedule"));
+        assert!(refuse < index_of(none, "thread.state = ThreadState::Running", "schedule"));
     }
 
     #[test]
@@ -69,6 +69,32 @@ mod tests {
             let refuse = "if !asks_the_person(sched::current_pid()) {";
             assert!(index_of(body, refuse, call) < index_of(body, "shared(", call));
         }
+        // The steps and the button to try again are the desktop's.
+        let retry = block_after(&work, "fn sys_driver_retry(", "driver_work.rs");
+        let refuse = "if !is_desktop(sched::current_pid()) {";
+        let refused = index_of(retry, refuse, "sys_driver_retry");
+        assert!(refused < index_of(retry, "shared(Rows::ask_retry)", "sys_driver_retry"));
+        let steps = code("kernel/src/steplog.rs");
+        let read = block_after(&steps, "fn sys_steplog_read(", "steplog.rs");
+        let refuse = "if !driver_work::is_desktop(sched::current_pid()) {";
+        let refused = index_of(read, refuse, "sys_steplog_read");
+        assert!(refused < index_of(read, "validated_slice_mut(", "sys_steplog_read"));
+        // So are the power, the SSH service and the kernel's log.
+        let syscall = code("kernel/src/userland/syscall.rs");
+        let machine = block_after(&syscall, "fn dispatch_machine(", "syscall.rs");
+        let refuse = "if !super::driver_work::is_desktop(super::sched::current_pid()) {";
+        let refused = index_of(machine, refuse, "dispatch_machine");
+        for call in [
+            "sys_power_off()",
+            "sys_sshd_state(",
+            "sys_kernel_log_read(",
+            "access::sys_change(",
+        ] {
+            assert!(refused < index_of(machine, call, "dispatch_machine"));
+        }
+        let off = block_after(&syscall, "fn sys_power_off(", "syscall.rs");
+        let settled = index_of(off, "storage::settle()", "sys_power_off");
+        assert!(settled < index_of(off, "power::power_off", "sys_power_off"));
         let may = block_after(&work, "fn may_send(", "driver_work.rs");
         index_of(may, "!is_drivers(to) || is_desktop(from)", "may_send");
         let may = block_after(&work, "fn may_cover(", "driver_work.rs");
@@ -81,7 +107,7 @@ mod tests {
         let ipc = code("kernel/src/userland/ipc.rs");
         let send = block_after(&ipc, "fn sys_send(", "ipc.rs");
         let refuse = index_of(send, "!driver_work::may_send(current_pid(),", "sys_send");
-        assert!(refuse < index_of(send, "INBOXES", "sys_send"));
+        assert!(refuse < index_of(send, "slots::inbox(slot)", "sys_send"));
 
         let window = code("kernel/src/userland/gfx_window.rs");
         let create = block_after(&window, "fn sys_create(", "gfx_window.rs");
@@ -91,7 +117,39 @@ mod tests {
         // Its name counts from its first moment, not once it is loaded.
         let launch = code("kernel/src/userland/launch.rs");
         let start = block_after(&launch, "fn start(", "launch.rs");
-        index_of(start, "= Some((pid, name))", "start");
+        index_of(start, "launch.name = Some(name)", "start");
+    }
+
+    /// A program is refused before it can learn whether the file exists.
+    #[test]
+    fn a_program_uses_only_the_files_it_was_given() {
+        let fs = code("kernel/src/userland/fs.rs");
+        for (call, check) in [
+            ("fn sys_open(", "access::check(bytes)"),
+            ("fn sys_unlink(", "access::check(path)"),
+            ("fn sys_rename(", "access::check(old).and_then("),
+        ] {
+            let body = block_after(&fs, call, "fs.rs");
+            assert!(index_of(body, check, call) < index_of(body, "vfs::check_parent(", call));
+        }
+        let rename = block_after(&fs, "fn sys_rename(", "fs.rs");
+        index_of(rename, "access::check_new(new)", "sys_rename");
+        let create = block_after(&fs, "fn create(", "fs.rs");
+        index_of(create, "access::check_new(path)?;", "create");
+        let release = block_after(&fs, "fn release_pid(", "fs.rs");
+        index_of(release, "access::release_pid(pid);", "release_pid");
+        let spawn = code("kernel/src/userland/spawn.rs");
+        let path = block_after(&spawn, "fn spawn_path(", "spawn.rs");
+        let check = index_of(path, "access::check(path)?;", "spawn_path");
+        assert!(check < index_of(path, "vfs::lookup(", "spawn_path"));
+        let access = code("kernel/src/userland/access.rs");
+        let check = block_after(&access, "fn check(", "access.rs");
+        index_of(check, "is_desktop(pid) ||", "check");
+        index_of(check, "unwrap_or(false)", "check");
+        let launch = code("kernel/src/userland/launch.rs");
+        let program = block_after(&launch, "fn program(", "launch.rs");
+        let wait = index_of(program, "access::wait_for_roots(", "program");
+        assert!(wait < index_of(program, "turn::dying()", "program"));
     }
 
     #[test]
@@ -107,7 +165,20 @@ mod tests {
         assert!(shared < index_of(hear, "self.jobs.push(Job {", "hear"));
         let take = block_after(&work, "fn take(", "driver_work.rs");
         let add = index_of(take, "place.table.add(", "take");
-        assert!(add < index_of(take, "self.serve(at, name, build)", "take"));
+        let store = index_of(take, "self.store_checked();", "take");
+        assert!(index_of(take, "place.check(", "take") < add && add < store);
+        assert!(store < index_of(take, "self.serve(at, name, build)", "take"));
+        // Without a question, and only through what the checks said.
+        let stored = block_after(&work, "fn check_stored(", "driver_work.rs");
+        let mark = index_of(
+            stored,
+            "place.table.mark(at, good.as_ref())",
+            "check_stored",
+        );
+        assert!(mark < index_of(stored, "self.store_checked();", "check_stored"));
+        // Only the person declines a build.
+        assert_eq!(work.matches("table.decline(").count(), 1);
+        index_of(obey, "table.decline(part, &name, build)", "obey");
     }
 
     #[test]
@@ -188,7 +259,12 @@ mod tests {
         // And whoever lost its slot does not keep the processor.
         let sched = code("kernel/src/userland/sched.rs");
         let schedule = block_after(&sched, "pub fn schedule(", "sched.rs");
-        index_of(schedule, "s.proc(old_pid).is_none_or(", "schedule");
+        let dead: String = schedule.split_whitespace().collect();
+        index_of(
+            dead,
+            "letdead=s.proc(old_pid).is_none_or(|p|!p.active().is_some_and(|thread|!thread.has_ended()));",
+            "schedule",
+        );
         for caller in ["fn terminate(", "fn sys_waitpid(", "fn sys_wait_any("] {
             let body = block_after(&spawn, caller, "spawn.rs");
             index_of(body, "reap_orphans()", caller);
@@ -239,14 +315,63 @@ mod tests {
     fn closing_a_tls_connection_sends_what_was_accepted() {
         let net = code("kernel/src/userland/net.rs");
         let close = block_after(&net, "fn sys_close(", "net.rs");
-        assert!(
-            index_of(close, "send_the_rest()", "sys_close")
-                < index_of(close, "drop_session()", "sys_close")
-        );
+        let refused = "if let Err(errno) = send_the_rest(handle) {";
+        let sent = index_of(close, refused, "sys_close");
+        let dropped = index_of(close, "drop_session()", "sys_close");
+        assert!(sent < dropped);
+        assert!(block_after(close, refused, "sys_close").contains("return errno;"));
         let rest = block_after(&net, "fn send_the_rest(", "net.rs");
+        // Another thread of the program may be inside the session, or have
+        // closed it. Neither may end with the session dropped here.
+        let network = block_after(rest, "if !crate::netstack::wait_until_free() {", "net.rs");
+        assert!(network.contains("return Err(EAGAIN);"));
+        let gone = block_after(rest, "if find(handle, current_pid()).is_none() {", "net.rs");
+        assert!(gone.contains("return Err(EINVAL);"));
+        let borrowed = index_of(rest, "SESSION.0.get()", "send_the_rest");
+        assert!(index_of(rest, "is_none() {", "send_the_rest") < borrowed);
+        // The other two: a process whose operations are over, and a session
+        // that got no handle.
+        assert_eq!(net.matches("drop_session();").count(), 3);
         for part in ["Operation::begin()", "conn.flush()", "is_late(deadline)"] {
             index_of(rest, part, "send_the_rest");
         }
+    }
+
+    /// Whoever has the port next gets no connection made for a dead server, and
+    /// no socket is touched beside a TLS session, which has the stack.
+    #[test]
+    fn a_dead_server_leaves_no_socket_listening() {
+        let socket = code("kernel/src/userland/socket.rs");
+        let release = block_after(&socket, "pub fn release_pid(", "socket.rs");
+        index_of(release, "net::abort(super::net::LISTENER)", "release_pid");
+        let net = code("kernel/src/userland/net.rs");
+        let abort = block_after(&net, "fn abort(", "net.rs");
+        let noted = index_of(abort, "LEFTOVERS.fetch_or(bit", "abort");
+        let free = "if !crate::netstack::in_use() && !tls_busy() {";
+        assert!(noted < index_of(abort, free, "abort"));
+        assert!(block_after(abort, free, "abort").contains("with_stack(abort_leftovers)"));
+        let both = block_after(&net, "fn abort_leftovers(", "net.rs");
+        index_of(
+            both,
+            "[stack.listen_handle, stack.next_handle]",
+            "abort_leftovers",
+        );
+    }
+
+    /// A lent level goes back when the operation of the holder is over, so only
+    /// a thread in one gets it.
+    #[test]
+    fn a_level_is_lent_only_to_who_gives_it_back() {
+        let sched = code("kernel/src/userland/sched.rs");
+        let lend = block_after(&sched, "pub(super) fn lend(", "sched.rs");
+        let busy = index_of(lend, "thread.operations > 0", "lend");
+        assert!(busy < index_of(lend, "share.lend(level)", "lend"));
+        let leave = block_after(&sched, "pub(super) fn leave_operation(", "sched.rs");
+        index_of(leave, "share.take_back()", "leave_operation");
+        let netstack = code("kernel/src/netstack.rs");
+        let hold = block_after(&netstack, "pub(crate) fn hold(", "netstack.rs");
+        assert!(block_after(hold, "if on {", "hold").contains("HOLDER.store("));
+        assert_eq!(hold.matches("HOLDER.store(").count(), 1);
     }
 
     #[test]

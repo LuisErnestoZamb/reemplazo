@@ -107,6 +107,8 @@ impl fmt::Write for SerialPort {
         // `s` (LF only): the CRLF mapping below is a wire detail of
         // the UART, not part of the log text.
         crate::netlog::push(s.as_bytes());
+        // The same, line by line, for the desktop.
+        crate::klog::push(s);
         for byte in s.bytes() {
             if byte == b'\n' {
                 self.write_byte(b'\r');

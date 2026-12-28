@@ -16,7 +16,13 @@
 //! `account_mock`, and the next boots enter with the saved session and ask
 //! nothing, also without a network. No lane signs in to the real service: the
 //! disk of the user ISO gets a session in the format of an older system
-//! instead. All say no to the list of devices; `smoke-drivers` sends it.
+//! instead. The list of devices goes by itself after each sign-in, and what
+//! comes after that is for `smoke-drivers`.
+//!
+//! Between the two installs, the ISO is tried twice on a machine with a Debian
+//! that has only made room for the files: they and the session stay there, and
+//! nothing else on that disk changes. It is on the channel that the MacBook's
+//! driver takes (`kernel/src/ata_pci.rs`).
 //!
 //! QEMU's card does not report its cable to the driver, so "cable out" here is
 //! a network where nobody answers; only the sky2 shows a missing link.
@@ -24,10 +30,14 @@
 use super::drive::{Bench, Desk};
 use super::video::{Console, Place, TEXT_WINDOW, boot, expect_text, keys, tabs};
 use super::*;
-use crate::account_mock::{self, GOOD, OLD_CREDENTIAL, SECOND, TYPED};
+use driver_wire::record::{self, Choice};
+
+use crate::account_mock::{self, GOOD, OLD_CREDENTIAL, SECOND, TYPED, VGA};
 use crate::disk::{FilesPart, old_start, verify_installed_image, write_target_image};
 use crate::lane_common::{monitor_port, monitor_port_n};
-use crate::qemu::{qemu_invocation, qemu_invocation_disk};
+use crate::qemu::{
+    Invocation, count_instructions, qemu_invocation, qemu_invocation_disk, with_usual_clocks,
+};
 
 struct Case {
     label: &'static str,
@@ -45,7 +55,8 @@ struct Case {
     files: &'static str,
     /// Then a key for TESTAPP, and what it says it did.
     command: Option<(&'static str, &'static str)>,
-    /// The files left on the disk, besides TESTAPP's: paths and contents.
+    /// What is left on the disk, besides the seeds and TESTAPP's own files:
+    /// paths and contents.
     left: &'static [(&'static str, &'static str)],
 }
 
@@ -60,11 +71,8 @@ const CASES: [Case; 3] = [
         stalls: Some(stalls::TYPED),
         files: "files: 0 loaded from ide0, 0 damaged copies",
         // One file takes the name of another.
-        command: Some(("up", "testapp: renamed /HELLO.TXT to /DOC/README.TXT")),
-        left: &[
-            ("/DOC", ""),
-            ("/DOC/README.TXT", "hello from the userland volume\n"),
-        ],
+        command: Some(("up", RENAMED)),
+        left: &[("/DOC", ""), ("/DOC/README.TXT", HELLO_LINE)],
     },
     Case {
         label: "installed-no-cable",
@@ -74,7 +82,7 @@ const CASES: [Case; 3] = [
         dhcp: Some("dhcp: no answer"),
         types: "two-",
         stalls: None,
-        files: "files: 3 loaded from ide0, 0 damaged copies",
+        files: "files: 7 loaded from ide0, 0 damaged copies",
         command: Some(("down", "testapp: deleted /DOC/README.TXT")),
         left: &[("/DOC", "")],
     },
@@ -86,14 +94,21 @@ const CASES: [Case; 3] = [
         dhcp: None,
         types: "three-",
         stalls: None,
-        files: "files: 2 loaded from ide0, 1 damaged copies",
+        files: "files: 6 loaded from ide0, 1 damaged copies",
         command: None,
         left: &[("/DOC", "")],
     },
 ];
-const NOTES: &str = "/NOTES.TXT";
+const NOTES: &str = "/APP/TESTAPP/NOTES.TXT";
+/// What the kernel puts on a new volume. No program may use them.
+const SEEDS: [(&str, &str); 2] = [
+    ("/HELLO.TXT", HELLO_LINE),
+    ("/NOTES.TXT", "reemplazo user editor\n"),
+];
+const HELLO_LINE: &str = "hello from the userland volume\n";
 
 pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
+    count_instructions();
     if !build::iso_user(root) {
         return false;
     }
@@ -119,6 +134,11 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
     if !build::iso_user_with_lane_programs(root) {
         return false;
     }
+    if let Err(e) = beside_debian(root, &iso_dir) {
+        eprintln!("smoke-desktop-install: FAIL — beside a Debian: {e}");
+        return false;
+    }
+    println!("smoke-desktop-install: files and session beside a Debian: passed");
     if let Err(e) = install(root, &iso_dir, &other, &target, false) {
         eprintln!("smoke-desktop-install: FAIL — install screen, unmarked disk: {e}");
         return false;
@@ -141,11 +161,22 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
             let mut want: std::collections::BTreeMap<_, _> = case
                 .left
                 .iter()
+                .chain(&SEEDS)
+                .chain(&[("/APP", ""), ("/APP/TESTAPP", "")])
                 .map(|(path, data)| (path.to_string(), data.as_bytes().to_vec()))
                 .collect();
             want.insert(NOTES.into(), notes.clone().into_bytes());
             if files != want {
                 return Err(format!("the files on the disk are {files:?}"));
+            }
+            if case.signs_in {
+                if list_choice(&part) != Some(Choice::Sent) {
+                    return Err("the disk forgot that the list was sent".into());
+                }
+                // Else the next boots would ask for drivers a minute after they
+                // start, in the middle of what they measure. An older system's
+                // no keeps them quiet.
+                set_choice(&part, account_mock::credential(), Choice::Declined)?;
             }
             if i + 2 == CASES.len() {
                 part.cut_save(NOTES)?;
@@ -175,10 +206,20 @@ pub(super) fn unmarked_disk(sectors: u32) -> Vec<u8> {
     disk
 }
 
+/// What the disk remembers about the list of devices.
+fn list_choice(part: &FilesPart) -> Option<Choice> {
+    record::read(&part.session()?)?.choice(&[VGA])
+}
+
+/// Make the disk's session one with `choice` about the list of devices.
+fn set_choice(part: &FilesPart, credential: &str, choice: Choice) -> Result<(), String> {
+    part.save_session(&record::write(0, credential, Some((choice, &[VGA]))))
+}
+
 /// The disk keeps this credential.
 pub(super) fn has_session(part: &FilesPart, credential: &str) -> Result<(), String> {
     let kept = part.session().ok_or("the session is not on the disk")?;
-    let kept = driver_wire::record::read(&kept).ok_or("the session cannot be read")?;
+    let kept = record::read(&kept).ok_or("the session cannot be read")?;
     (kept.credential == credential)
         .then_some(())
         .ok_or("the disk has another session".into())
@@ -197,7 +238,8 @@ fn try_it(
     let before = read();
     let label = if network { "try" } else { "try-offline" };
     let container = vm_container(root, "smoke-desktop-install");
-    let invocation = qemu_invocation(root, &iso_dir.join("os.iso"), &container, disks, &[])
+    let iso = iso_dir.join("os.iso");
+    let invocation = with_usual_clocks(|| qemu_invocation(root, &iso, &container, disks, &[]))
         .ok_or("cannot prepare QEMU")?;
     let cells_at = vga_text_address(root)?;
     boot(
@@ -237,7 +279,7 @@ fn try_with_account(
     write_target_image(target).map_err(|e| format!("cannot write a disk: {e}"))?;
     try_it(root, iso_dir, &[other, target], true, |place, observer| {
         let mut console = Console::open(place, observer)?;
-        console.sign_in(GOOD, false)?;
+        console.sign_in(GOOD)?;
         console.sign_in_again(SECOND)?;
         console.abandon_sign_in()?;
         // QEMU's monitor takes one client at a time, and `tabs` is the next.
@@ -245,6 +287,109 @@ fn try_with_account(
         let bench = user_bench(place.port, iso_dir, place.monitor_dir, "try");
         tabs(bench, observer).map(drop)
     })
+}
+
+/// Two starts from the ISO with room for the files on a disk of Debian's: the
+/// first makes a store of it, and the second finds what the first one saved.
+fn beside_debian(root: &Path, iso_dir: &Path) -> Result<(), String> {
+    let small = ["blank0.img", "blank1.img"].map(|name| iso_dir.join(name));
+    for path in &small {
+        std::fs::write(path, vec![0; 1 << 20]).map_err(|e| e.to_string())?;
+    }
+    // QEMU puts the third disk beside the CD, on the second channel.
+    let debian = iso_dir.join("debian.img");
+    let (before, files) = crate::disk::debian_image().map_err(|e| format!("{e:?}"))?;
+    std::fs::write(&debian, &before).map_err(|e| e.to_string())?;
+    let container = vm_container(root, "smoke-desktop-install");
+    let cells_at = vga_text_address(root)?;
+    let port = monitor_port(root);
+    let mut notes = NOTES_LINE.to_string();
+    for (label, new, types) in [
+        ("debian-first", true, "un-"),
+        ("debian-again", false, "dos-"),
+    ] {
+        let disks = [small[0].as_path(), small[1].as_path(), debian.as_path()];
+        let iso = iso_dir.join("os.iso");
+        let invocation =
+            qemu_invocation(root, &iso, &container, &disks, &[]).ok_or("cannot prepare QEMU")?;
+        let drive = |observer: &mut Observer, monitor_dir: &str| {
+            // Under the instruction clock GRUB's countdown never ends, so the
+            // first entry is chosen at once, as the install path does.
+            let mut hmp = Hmp::connect_to(port, Instant::now() + BOOT_TIMEOUT)
+                .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
+            expect_text(
+                &mut hmp,
+                TEXT_WINDOW,
+                iso_dir,
+                monitor_dir,
+                "install.bin",
+                &["Probar reemplazo"],
+            )?;
+            hmp.key("ret").map_err(|e| format!("sendkey ret: {e}"))?;
+            // QEMU's monitor takes one client at a time, and the console or
+            // `tabs` is the next.
+            drop(hmp);
+            if new {
+                let place = Place {
+                    root,
+                    container: &container,
+                    port,
+                    iso_dir,
+                    monitor_dir,
+                    cells_at,
+                };
+                let mut console = Console::open(place, observer)?;
+                console.sign_in_and_list(GOOD)?;
+            }
+            let bench = Bench {
+                programs: &LANE_PROGRAMS,
+                ..user_bench(port, iso_dir, monitor_dir, label)
+            };
+            let mut desk = tabs(bench, observer)?;
+            let made = "files: the partition on pci-ide3 was new, now it is empty";
+            if desk.has_line(0, made) != new {
+                return Err(format!("made a new store: {}", !new));
+            }
+            if !new {
+                desk.line(0, "session: restored")?;
+                asked_nothing(desk.observer)?;
+            }
+            desk.open_menu("menu")?;
+            desk.open_row(TESTAPP)?;
+            desk.testapp("before", &notes, Some(""))?;
+            keys(&mut desk.hmp, types)?;
+            let typed = format!("{types}{notes}");
+            desk.testapp("typed", &typed, Some(""))?;
+            let mark = desk.mark();
+            desk.key("ret")?;
+            desk.line(mark, SAVED)?;
+            desk.observer.check_latency(label)
+        };
+        boot(root, iso_dir, label, true, invocation, drive).map_err(|e| format!("{label}: {e}"))?;
+        notes.insert_str(0, types);
+        let part = FilesPart::open(&debian)?;
+        has_session(&part, account_mock::credential())?;
+        if list_choice(&part) != Some(Choice::Sent) {
+            return Err(format!("{label}: the disk forgot that the list was sent"));
+        }
+        let kept = part.files().remove(NOTES);
+        if kept.as_deref() != Some(format!("{notes}\n").as_bytes()) {
+            return Err(format!("{label}: the disk has {kept:?}"));
+        }
+        let after = std::fs::read(&debian).map_err(|e| e.to_string())?;
+        if after[..files.start] != before[..files.start]
+            || after[files.end..] != before[files.end..]
+        {
+            return Err(format!("{label}: it wrote outside the partition"));
+        }
+        if small
+            .iter()
+            .any(|path| std::fs::read(path).ok() != Some(vec![0; 1 << 20]))
+        {
+            return Err(format!("{label}: it wrote on another disk"));
+        }
+    }
+    Ok(())
 }
 
 /// Install through the screen, as a person does.
@@ -374,7 +519,8 @@ pub(super) fn install(
     Ok(())
 }
 
-/// The desktop of the user ISO, which lists only the programs for people.
+/// The desktop of the user ISO. Its menu is empty: DRIVERS, the only program
+/// there, is not one that a person opens.
 pub(super) fn user_bench<'a>(
     port: u16,
     iso_dir: &'a Path,
@@ -391,20 +537,36 @@ pub(super) fn user_bench<'a>(
     }
 }
 
-/// Start the disk that the user ISO installed, twice, and open its program.
-/// This is the kernel for people, so it must not use the network: the session
-/// is already there, and it says no to the list.
+/// The same invocation with the guest cut off from the outside (`restrict=on`):
+/// the kernel for people sends its list to the real service, and a test must
+/// never let it. `None` when there was no network to cut.
+fn restricted((prog, mut args, container, mock): Invocation) -> Option<Invocation> {
+    const NET: &str = "user,id=net0";
+    let net = args.iter_mut().find(|arg| arg.starts_with(NET))?;
+    net.insert_str(NET.len(), ",restrict=on");
+    Some((prog, args, container, mock))
+}
+
+/// Start the disk that the user ISO installed, twice, and open its menu.
+/// This is the kernel for people, with a session already there. The first boot
+/// tries to send the list by itself, reaches nobody and goes on, with nothing
+/// changed on the disk. The second has a no of an older system, which asked: it
+/// must not even use the network.
 fn run_user(root: &Path, iso_dir: &Path, disk: &Path) -> Result<(), String> {
-    let old = driver_wire::record::write(1_800_000_000, OLD_CREDENTIAL, None);
+    let old = record::write(1_800_000_000, OLD_CREDENTIAL, None);
     FilesPart::open(disk)?.save_session(&old)?;
     let container = vm_container(root, "smoke-desktop-install");
     let port = monitor_port_n(root, 2);
     let cells_at = vga_text_address(root)?;
-    for (label, asks) in [("installed-user", true), ("installed-user-again", false)] {
-        let invocation =
-            qemu_invocation_disk(root, iso_dir, &container, disk).ok_or("cannot prepare QEMU")?;
+    for (label, sends) in [("installed-user", true), ("installed-user-again", false)] {
+        if !sends {
+            set_choice(&FilesPart::open(disk)?, OLD_CREDENTIAL, Choice::Declined)?;
+        }
+        let invocation = qemu_invocation_disk(root, iso_dir, &container, disk)
+            .and_then(restricted)
+            .ok_or("cannot prepare QEMU without a way out")?;
         let drive = |observer: &mut Observer, monitor_dir: &str| {
-            if asks {
+            if sends {
                 let place = Place {
                     root,
                     container: &container,
@@ -413,22 +575,27 @@ fn run_user(root: &Path, iso_dir: &Path, disk: &Path) -> Result<(), String> {
                     monitor_dir,
                     cells_at,
                 };
-                Console::open(place, observer)?.decline_list()?;
-                observer.wait_line("session: saved", Instant::now())?;
+                Console::open(place, observer)?.list_finds_nobody()?;
             }
             let desk = tabs(user_bench(port, iso_dir, monitor_dir, label), observer)?;
             let observer = desk.observer;
             observer.wait_line("session: restored", Instant::now())?;
-            if !asks {
+            if !sends {
                 asked_nothing(observer)?;
+                if observer.lines.iter().any(|line| line.starts_with("dhcp: ")) {
+                    return Err("it used the network after a no to the list".into());
+                }
             }
-            if observer.lines.iter().any(|line| line.starts_with("dhcp: ")) {
-                return Err("the image for people used the network".into());
-            }
-            from_the_disk(observer, USER_PROGRAMS.len())
+            from_the_disk(observer, USER_IMAGE_PROGRAMS)
         };
         boot(root, iso_dir, label, true, invocation, drive).map_err(|e| format!("{label}: {e}"))?;
-        has_session(&FilesPart::open(disk)?, OLD_CREDENTIAL)?;
+        let part = FilesPart::open(disk)?;
+        has_session(&part, OLD_CREDENTIAL)?;
+        if list_choice(&part) != (!sends).then_some(Choice::Declined) {
+            return Err(format!(
+                "{label}: the disk has another answer about the list"
+            ));
+        }
     }
     Ok(())
 }
@@ -490,16 +657,14 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
                 cells_at,
             };
             let mut console = Console::open(place, observer)?;
-            console.sign_in(GOOD, true)?;
-            // Else the machine would ask for drivers in the middle of this.
-            console.decline_list()?;
+            console.sign_in_and_list(GOOD)?;
         }
         let bench = Bench {
             programs: &LANE_PROGRAMS,
             ..user_bench(port, iso_dir, monitor_dir, case.label)
         };
         let mut desk: Desk<'_> = tabs(bench, observer)?;
-        from_the_disk(desk.observer, LANE_PROGRAMS.len())?;
+        from_the_disk(desk.observer, LANE_IMAGE_PROGRAMS)?;
         if !case.signs_in {
             desk.observer
                 .wait_line("session: restored", Instant::now())?;
@@ -528,6 +693,7 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
             return Err("TESTAPP calls a file on the disk temporary".into());
         }
         if let Some((key, done)) = case.command {
+            desk.allow_documents()?;
             let mark = desk.mark();
             desk.key(key)?;
             let said = desk.line(mark, done)?;

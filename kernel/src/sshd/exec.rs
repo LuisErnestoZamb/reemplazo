@@ -245,7 +245,10 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
         // to the loader's next entry (the one-shot GRUB cycle).
         serial_println!("sshd: reboot requested over ssh");
         crate::userland::storage::settle();
-        turn::alone(|| crate::power::reboot());
+        turn::alone(|| {
+            crate::userland::driver_work::trial::clean_end();
+            crate::power::reboot()
+        });
     }
     (put(out, UNKNOWN), 127)
 }

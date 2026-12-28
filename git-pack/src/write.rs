@@ -1,8 +1,8 @@
 //! Packfile v2 **encoding** — the `git push` half of the git milestones
-//! (docs/git-ssh-deps.md §A.4 row G6, landed here as milestone **G5**:
+//! (milestone **G5**:
 //! "pack writer + receive-pack client, proven against a mock server").
 //!
-//! # Why no deltas (the documented policy of §A.3 item 4)
+//! # Why no deltas (delta encoding is deferred)
 //!
 //! A pack of **full (non-delta) objects** is legal and is accepted by
 //! `git receive-pack`: deltas are an encoding optimization, not part of
@@ -41,7 +41,7 @@
 //!
 //! No hand-rolled hashing or compression: object ids and the pack trailer
 //! come from `sha1` 0.11, deflate from `miniz_oxide` 0.9 — the two crates
-//! reviewed for the decoder (docs/git-ssh-deps.md §A.1). Compression
+//! reviewed for the decoder. Compression
 //! level 1 (`Z_BEST_SPEED`) mirrors git's `pack.compression` default on
 //! the 5400 rpm target: the ratio difference at level 6 is noise next to
 //! PIO/upload latency.

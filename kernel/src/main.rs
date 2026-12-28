@@ -69,6 +69,7 @@ mod shell;
 mod sky2;
 mod ssh;
 mod sshd;
+mod steplog;
 mod thermal;
 mod tick_stack;
 mod tls;
@@ -77,7 +78,7 @@ mod userland;
 mod vga;
 mod wait;
 
-// The network chain runs on smoltcp (docs/smoltcp-eval.md — M2):
+// The network chain runs on smoltcp (M2):
 // e1000 is the phy::Device, the old per-protocol drivers are gone.
 #[allow(dead_code)]
 // ABI 74–76 (`userland/clip.rs`) wraps set/get/clear; `len`/`is_empty` still have no consumer.
@@ -86,14 +87,18 @@ mod clock;
 mod console;
 mod cpu;
 mod display;
+mod driver_host;
 mod drivers;
 mod ehci;
 mod fb;
+mod klog;
 mod netlog;
 mod netstack;
+mod optical;
 
 use bootinfo::{BootInfo, FramebufferKind, ModuleKind};
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 core::arch::global_asm!(include_str!("entry.S"), options(att_syntax));
 
@@ -103,6 +108,20 @@ core::arch::global_asm!(include_str!("entry.S"), options(att_syntax));
 /// module frames are not reserved in the multiboot2 memory map.
 const SSHD_MODULE_CAP: usize = 128;
 static mut SSHD_MODULE: [u8; SSHD_MODULE_CAP] = [0; SSHD_MODULE_CAP];
+/// How much of it this boot brought.
+static SSHD_MODULE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// The keys of the `sshd` module, to start the service again after the person
+/// stopped it. `None` when this boot brought none.
+pub(crate) fn sshd_config() -> Option<crate::keyfile::ServerConfig> {
+    let len = SSHD_MODULE_LEN.load(Ordering::Relaxed);
+    // SAFETY: `SSHD_MODULE` is written once by `capture_sshd_module`, before
+    // the allocator exists, and `len` is what it wrote, or 0; single core, only
+    // read since.
+    let raw =
+        unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(SSHD_MODULE) as *const u8, len) };
+    crate::keyfile::module_config(raw)
+}
 
 fn capture_sshd_module(info: &BootInfo) -> Option<usize> {
     let module = info.modules.find(ModuleKind::Sshd)?;
@@ -125,6 +144,7 @@ fn capture_sshd_module(info: &BootInfo) -> Option<usize> {
     // ranges disjoint and overflow-free. The destination is this module's
     // single-use static and interrupts are off here.
     unsafe { core::ptr::copy_nonoverlapping(start as *const u8, dst, len) };
+    SSHD_MODULE_LEN.store(len, Ordering::Relaxed);
     Some(len)
 }
 
@@ -252,6 +272,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     memory::init(&boot);
     memory::selftest(&boot); // MEM_OK
     crate::userland::apps::capture(&boot);
+    #[cfg(feature = "lane-account")]
+    crate::driver_host::proof::capture(&boot);
     heap::init(); // carve a contiguous run, init the global heap
     heap::prove_alloc(); // ALLOC_OK — before the network chain
 
@@ -312,6 +334,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // xtask added `-usb -device usb-kbd` — the marker chain there is
     // untouched); `FATAL: usb:` + halt when one is present but broken.
     crate::usb::init(scan);
+    crate::optical::init(scan); // silent; the eject key looks for the drive
     crate::logdisk::early(0x14); // PCI scan + USB done
     // Installer milestone BLK_OK: prints only when a drive on the legacy
     // primary channel answers IDENTIFY *and* LBA0 carries the installer
@@ -483,7 +506,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         && let Some(disk) = source_disk.as_ref()
     {
         crate::fs::prove(disk); // FAT_OK + FS_WRITE_OK — or `FATAL: fs:` + halt
-        // Installer I1 (docs/installer.md §8.3): GPT + format p2 +
+        // Installer I1: GPT + format p2 +
         // payload copy + byte-exact re-read → INST_OK. Silent when no
         // *marked* target disk is attached (single-disk and diskless
         // boots print nothing extra); with one, every failure is
@@ -491,7 +514,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         crate::install::prove(disk, target_disk.as_ref(), &payloads);
     }
 
-    // S5 (docs/git-ssh-deps.md §B.4 row S5): the two key-file reads ran
+    // S5: the two key-file reads ran
     // above, before the IDE drive entered the block enum.
 
     if let Some(secret_len) = sshd_len {
@@ -514,8 +537,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     }
     let mut stack = nic.map(|dev| {
         // Two draws: smoltcp's random_seed feeds its sPCG32 (TCP ISNs,
-        // source ports, DHCP xids) — R1, non-negotiable
-        // (docs/smoltcp-eval.md §5).
+        // source ports, DHCP xids) — non-negotiable.
         let seed = (u64::from(crate::entropy::boot_entropy()) << 32)
             | u64::from(crate::entropy::boot_entropy());
         netstack::Stack::new(dev, seed)
@@ -887,7 +909,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // walk (GIT_FETCH_OK), then — only with a disk attached — the
         // FAT16 checkout + re-mount read-back (GIT_CHECKOUT_OK).
         git_fetch::fetch(stack, github_ip, head, source_disk.as_ref());
-        // G6 push (docs/git-ssh-deps.md §A.4): only with an IDE
+        // G6 push: only with an IDE
         // source disk — the push sends the local commit G5 wrote into
         // `.git` (its trees and blobs, read back from the volume), so
         // without a store there is nothing to push and the diskless
@@ -966,7 +988,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         crate::install::urepo_fetch_run(stack, Some(source));
     }
 
-    // I2 network installer (docs/installer.md §8.4): fetch
+    // I2 network installer: fetch
     // `payload.tar` over our own stack (smoltcp + `net::http`, the
     // in-container responder on 10.0.2.2:8080), walk the ustar
     // headers, install onto the marked target, read back byte-exact →

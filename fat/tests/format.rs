@@ -97,8 +97,8 @@ fn geometry_64mib_superfloppy() {
 
 #[test]
 fn geometry_partition_sized_slice() {
-    // The installer's p2 on a 64 MiB target (126943 sectors — see
-    // docs/installer.md §3.2's layout): spc=2, inside the window.
+    // The installer's p2 on a 64 MiB target (126943 sectors — p1
+    // is 1 MiB at 1 MiB, p2 takes the rest): spc=2, inside the window.
     let geo = geometry(126_943).expect("p2 is FAT16");
     assert_eq!(geo.sectors_per_cluster, 2);
     assert_eq!(geo.fat_sectors, 248);

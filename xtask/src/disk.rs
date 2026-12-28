@@ -68,7 +68,7 @@ const SOURCE_STAMP: fat::Stamp = fat::Stamp {
 // shared `gptwire` crate, only the numeric layout is re-stated here —
 // the same duplication pattern as the probe magics above, and this
 // test is exactly what catches the two sides drifting apart.)
-const P1_FIRST_LBA: u64 = 2048; // bios_grub: 1 MiB @ 1 MiB (§3.2)
+const P1_FIRST_LBA: u64 = 2048; // bios_grub: 1 MiB @ 1 MiB
 const P1_LAST_LBA: u64 = 4095;
 const P2_FIRST_LBA: u64 = 4096; // data partition: rest of the disk
 
@@ -409,8 +409,65 @@ impl gptwire::Device for MemImage {
         buf.copy_from_slice(&data[offset as usize..offset as usize + buf.len()]);
         Ok(())
     }
-    // `write_at` keeps the trait's default ReadOnly refusal: the host
-    // verifier only ever reads `target.img`.
+
+    /// Only for the image: the verifiers have a copy of what is on the disk.
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<(), gptwire::Error> {
+        sector_range_ok(offset, buf.len(), self.len()).map_err(|_| gptwire::Error::OutOfRange)?;
+        let at = offset as usize;
+        self.0.borrow_mut()[at..at + buf.len()].copy_from_slice(buf);
+        Ok(())
+    }
+}
+
+/// A disk with a Debian, small, but with the partitions and the hybrid boot
+/// sector of the MacBook2,1's, after `tools/files-partition.sh`: the end of the
+/// swap is the files' partition, still full of what was swapped out. Returns
+/// the image and that partition's bytes.
+pub(crate) fn debian_image() -> Result<(Vec<u8>, std::ops::Range<usize>), gptwire::Error> {
+    const SWAP: u64 = 100_352;
+    let end = DISK_IMAGE_BYTES / 512 - 2048;
+    let files = end - u64::from(filestore::PARTITION_SECTORS);
+    let linux = |first: u8| {
+        gptwire::Guid::from_bytes([
+            first, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47,
+            0x7D, 0xE4,
+        ])
+    };
+    let part =
+        |number: u8, kind, first, last| gptwire::Partition::new(kind, linux(number), first, last);
+    let swap_type = gptwire::Guid::from_bytes([
+        0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F,
+        0x4F,
+    ]);
+    let image = MemImage::from_vec(
+        (0..DISK_IMAGE_BYTES as usize)
+            .map(|at| (at % 251) as u8 + 1)
+            .collect(),
+    );
+    let parts = [
+        part(1, gptwire::TYPE_BIOS_GRUB, 2048, 4095),
+        part(2, linux(0xAF), 4096, SWAP - 1),
+        part(3, swap_type, SWAP, files - 1),
+        part(4, filestore::PARTITION_TYPE, files, end - 1),
+    ];
+    gptwire::write(&image, linux(0), &parts)?;
+    let mut bytes = image.0.into_inner();
+    // The boot sector's own table still has the swap as it was.
+    for (at, (active, kind, first, count)) in [
+        (0, 0xEE, 1, 4095),
+        (0x80, 0x83, 4096, SWAP - 4096),
+        (0, 0x82, SWAP, end - SWAP),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = &mut bytes[446 + 16 * at..][..16];
+        entry[0] = active;
+        entry[4] = kind;
+        entry[8..12].copy_from_slice(&(first as u32).to_le_bytes());
+        entry[12..].copy_from_slice(&(count as u32).to_le_bytes());
+    }
+    Ok((bytes, files as usize * 512..end as usize * 512))
 }
 
 /// One partition (a byte window) of a [`MemImage`], as a read-only
@@ -436,8 +493,8 @@ impl fat::BlockDevice for PartSlice<'_> {
     }
 }
 
-/// G6 host-side proof of the **pushed pack** (docs/git-ssh-deps.md §A.4
-/// row G6). The in-container mock captured the bytes the guest actually
+/// G6 host-side proof of the **pushed pack**. The in-container mock captured
+/// the bytes the guest actually
 /// uploaded (`push-capture.bin`); this function:
 ///
 /// 1. frames the captured HTTP request (`POST /git-receive-pack`,
@@ -962,7 +1019,7 @@ fn installed_programs<D: fat::BlockDevice>(
 }
 
 /// Host-side verification of `target.img` after the VM passed —
-/// docs/installer.md §7.3's "assert after QEMU exits". Parses the
+/// asserted after QEMU exits. Parses the
 /// GPT with `gptwire` (independent of the kernel process that wrote
 /// it — a different process, and the kernel's own write already had
 /// to survive `gptwire::read` *inside the guest* first), checks the
@@ -1133,7 +1190,8 @@ pub(crate) fn old_start(path: &Path) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// The files' partition of an installed image, for `filestore`.
+/// The files' partition of an installed image, for `filestore`, or the one for
+/// drivers.
 pub(crate) struct FilesPart {
     path: std::path::PathBuf,
     first: u64,
@@ -1141,18 +1199,28 @@ pub(crate) struct FilesPart {
 
 impl FilesPart {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        Self::find(path, filestore::PARTITION_TYPE.to_bytes()).map(|(part, _)| part)
+    }
+
+    /// The partition for drivers, and its sectors, for `driver_wire::store`.
+    pub(crate) fn drivers(path: &Path) -> Result<(Self, u32), String> {
+        Self::find(path, driver_wire::store::PARTITION_TYPE)
+    }
+
+    fn find(path: &Path, kind: [u8; 16]) -> Result<(Self, u32), String> {
         let data =
             std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let gpt = gptwire::read(&MemImage::from_vec(data)).map_err(|e| format!("GPT: {e:?}"))?;
         let part = gpt
             .partitions()
             .iter()
-            .find(|p| p.type_guid == filestore::PARTITION_TYPE)
-            .ok_or("no partition for the files")?;
-        Ok(Self {
-            path: path.into(),
-            first: part.first_lba,
-        })
+            .find(|p| p.type_guid.to_bytes() == kind)
+            .ok_or("the disk has no such partition")?;
+        let sectors = u32::try_from(part.last_lba - part.first_lba + 1)
+            .map_err(|_| "the partition is too large")?;
+        let first = part.first_lba;
+        let path = path.into();
+        Ok((Self { path, first }, sectors))
     }
 
     fn at(&self, sector: u32) -> std::io::Result<std::fs::File> {
@@ -1236,8 +1304,8 @@ impl filestore::Disk for FilesPart {
     }
 }
 
-/// Host-side proof of I1b's **bootability bytes** (docs/installer.md
-/// §8.6): rebuild what the kernel's `install_grub` must have written
+/// Host-side proof of I1b's **bootability bytes**:
+/// rebuild what the kernel's `install_grub` must have written
 /// from the ISO-build artifacts (`target/iso-root/boot/grubpayload.bin`
 /// = `boot.img ‖ core.img`, produced by `grub-mkimage` in the tools
 /// image) and compare it with the image on disk:

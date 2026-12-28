@@ -23,8 +23,8 @@ const SANITIZE_CAP: usize = 512;
 /// user before it reaches the pane or the serial log — the `git.rs`
 /// sanitizing rule: graphic ASCII and space pass, everything else
 /// (controls, CRLF, non-ASCII → no log-injection, no surprise glyphs)
-/// becomes `?`. UTF-8 display is a documented later refinement
-/// (docs/ai-client.md §8). Bounded by [`SANITIZE_CAP`].
+/// becomes `?`. UTF-8 display is a documented later refinement.
+/// Bounded by [`SANITIZE_CAP`].
 pub(super) fn sanitize_text(text: &str) -> String {
     sanitize_bounded(text, SANITIZE_CAP)
 }

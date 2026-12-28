@@ -87,8 +87,8 @@ const _: () = assert!(memory::FRAME_SIZE as usize == ahci_wire::FRAME_BYTES);
 /// device has to re-establish the PHY link, which is not the same event
 /// as the HBA's own CR/FR transitions (§10.6.1). A slow device (the
 /// MacBook's 5400 rpm disk waking from PARK) may take far longer than
-/// QEMU's instant model, and real ICH7 silicon is still unvalidated
-/// (`docs/hardware.md` §4), so the budget errs long rather than mistaking
+/// QEMU's instant model, and real ICH7 silicon is still unvalidated,
+/// so the budget errs long rather than mistaking
 /// a slow disk for an empty port.
 const LINK_US: u64 = 5_000_000;
 
@@ -840,7 +840,7 @@ pub(crate) fn probe_target(scan: &Scan, source_port: Option<u8>) -> Option<AhciD
 
 /// Every implemented port that answers `IDENTIFY` as an ATA disk, in
 /// port order — the read-only inventory behind the shell's
-/// `disks`/`install` builtins (docs/installer.md §7.1). Prints nothing
+/// `disks`/`install` builtins. Prints nothing
 /// beyond [`controller`]'s own refusal lines (only when a controller
 /// exists but cannot be used).
 ///

@@ -114,8 +114,8 @@ pub(crate) enum Permit<'a> {
     Shown(&'a [u8; SHOWN_BYTES]),
 }
 
-/// The guided shell `install <device> yes` builtin (docs/installer.md
-/// §7.1): the *same* [`install_payload`] the boot proofs run — GPT →
+/// The guided shell `install <device> yes` builtin:
+/// the *same* [`install_payload`] the boot proofs run — GPT →
 /// format p2 → copy → byte-exact re-read → GRUB last — reached through
 /// a fail-soft pre-flight instead of `FATAL:` + halt:
 ///

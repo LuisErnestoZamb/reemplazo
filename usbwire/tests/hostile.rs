@@ -521,7 +521,7 @@ fn duplicate_slots_produce_one_make_one_break() {
 #[test]
 fn e0_extended_arrow_mapping() {
     let mut t = Translator::new();
-    // HID 0x52 = Up Arrow → set-1 E0 48 (docs/hardware.md §2.4).
+    // HID 0x52 = Up Arrow → set-1 E0 48.
     let up = report(0, [0x52, 0, 0, 0, 0, 0]).unwrap();
     assert_eq!(emit(&mut t, &up), vec![0xE0, 0x48]);
     let none = report(0, [0, 0, 0, 0, 0, 0]).unwrap();
@@ -604,8 +604,7 @@ fn max_bytes_bound_holds_for_full_chord() {
 // ---------------------------------------------------------------------------
 
 /// Independent expected set-1 make codes for the printable range,
-/// transcribed from `docs/hardware.md` §2.4 (which cites OSDev's
-/// Scan Code Set 1 table). Kept separate from `usage_to_set1` so a
+/// transcribed from OSDev's Scan Code Set 1 table. Kept separate from `usage_to_set1` so a
 /// typo cannot cancel itself out.
 const EXPECTED_PRINTABLE: &[(u8, u8)] = &[
     // HID usage → set-1 make code
@@ -669,7 +668,7 @@ fn printable_range_round_trips_make_and_break() {
         let s = usage_to_set1(usage).unwrap_or_else(|| panic!("usage {usage:#04x} mapped"));
         assert_eq!(s.code, make, "usage {usage:#04x}");
         assert!(!s.extended, "usage {usage:#04x} is a base code");
-        // Break = make | 0x80 (docs/hardware.md §2.4).
+        // Break = make | 0x80.
         let (buf, n) = s.break_bytes();
         assert_eq!(buf[0], make | 0x80);
         assert_eq!(n, 1);
@@ -690,7 +689,7 @@ fn printable_range_round_trips_make_and_break() {
 
 #[test]
 fn extended_range_maps_to_the_e0_list() {
-    // docs/hardware.md §2.4 "Extended (E0) keys" + keypad/lock rows.
+    // The "Extended (E0) keys" plus the keypad/lock rows.
     let expected: &[(u8, Set1)] = &[
         (
             0x49,

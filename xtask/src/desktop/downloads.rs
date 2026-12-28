@@ -2,16 +2,21 @@
 //! (issue #44).
 //!
 //! The user ISO with the lanes' kernel and programs is installed, and the disk
-//! starts alone on a machine with a sound card that nobody drives. The person
-//! sends the list of devices, and `driver_service` says "preparing", and then
+//! starts alone on a machine with a sound card that nobody drives. The list
+//! of devices goes as soon as the person signed in, and `driver_service` says "preparing", and then
 //! offers one driver after another: one with a wrong signature, one of another
-//! size, one whose download is cut and that the person declines, one that they
-//! take, and an older one. While the question is open TESTAPP tries to answer
-//! it instead of the person. Then the service does not know the credential any
+//! size, one whose download is cut, an experimental one, and an older one. The
+//! good ones are stored without a key of the person. TESTAPP tries to answer in
+//! the person's place, and is refused. Then the service does not know the credential any
 //! more, the search ends, and its place among the processes is free again. The
 //! next boot has no network and still has the driver, and the last one finds it
-//! damaged on the disk. In no boot is a driver said to work: nothing loads one
-//! yet.
+//! damaged on the disk. In no boot is a driver said to work: what the service
+//! gives is no module, and the system does not start it (`smoke-trial` has real
+//! ones).
+//!
+//! What the kernel lets DRIVERS alone see and do can only be tried with DRIVERS
+//! in a tab, and the desktop for people does not list it. So this lane's image
+//! has the same desktop built with the feature `lane-drivers`, which does.
 
 use super::drive::{Bench, Desk};
 use super::installed::{has_session, install, user_bench};
@@ -21,18 +26,19 @@ use crate::account_mock::{self, GOOD};
 use crate::disk::FilesPart;
 use crate::driver_service::{Fault, Offer, Service};
 use crate::lane_common::monitor_port_n;
-use crate::qemu::{Invocation, qemu_invocation_disk};
+use crate::qemu::{Invocation, count_instructions, qemu_invocation_disk};
 
 const LANE: &str = "smoke-drivers";
 /// QEMU's sound card, as the kernel's list of devices has it.
 const SOUND: &str = "8086:2668";
-/// The question and the answer, a download and its check.
+/// A question to the service, a download and its check.
 const STEP: Duration = Duration::from_secs(90);
 
 pub(crate) fn smoke_drivers(root: &Path) -> bool {
+    count_instructions();
     if !build::iso_user(root)
         || !build::iso_with_lane_kernel(root)
-        || !build::iso_user_with_lane_programs(root)
+        || !build::iso_user_with_drivers_tab(root)
     {
         return false;
     }
@@ -65,22 +71,29 @@ pub(crate) fn smoke_drivers(root: &Path) -> bool {
         }
         println!("{LANE}: {name}: passed");
     }
-    println!("{LANE}: PASS — a driver comes, is checked, and stays only if the person says so");
+    println!("{LANE}: PASS — a driver comes, is checked, and is stored without a question");
     true
 }
 
 const STORED: &str = "hda 8 (experimental): stored, not loaded";
 
-/// As [`user_bench`], with the lanes' programs.
+/// What the menu of the lane's own desktop lists. The one for people leaves
+/// DRIVERS out.
+const PROGRAMS: [&str; 2] = ["Drivers", "Testapp"];
+
+/// As [`user_bench`], with the lane's programs.
 fn bench<'a>(port: u16, iso_dir: &'a Path, monitor_dir: &'a str, label: &'a str) -> Bench<'a> {
     Bench {
-        programs: &LANE_PROGRAMS,
+        programs: &PROGRAMS,
         ..user_bench(port, iso_dir, monitor_dir, label)
     }
 }
 
 /// What the desktop says without a place for one more process.
 const NO_PLACE: &str = "No se puede abrir Drivers: hay demasiados programas abiertos. Cierra uno.";
+
+/// Places for processes in the kernel, PID0's included.
+const PLACES: usize = 64;
 
 struct Lane<'a> {
     root: &'a Path,
@@ -113,9 +126,8 @@ impl Lane<'_> {
                 cells_at,
             };
             let mut console = Console::open(place, observer)?;
-            console.sign_in(GOOD, true)?;
-            let service = Service::start(account_mock::listen(root, &container, 200)?)?;
-            console.send_devices(2)?;
+            let service = Service::start(console.sign_in_on_disk(GOOD, 200)?)?;
+            console.list_taken(2)?;
             drop(console);
             let desk = tabs(bench(port, iso_dir, monitor_dir, label), observer)?;
             let sound = sound(&desk.observer.lines)?;
@@ -141,8 +153,12 @@ impl Lane<'_> {
             let sound = sound(&desk.observer.lines)?;
             let line = format!("drivers: {sound} {line}");
             desk.observer.wait_line(&line, Instant::now() + STEP)?;
+            if state == STORED {
+                let not_started = "drivers: hda 8 is not started: ";
+                desk.wait_line(0, not_started, STEP)?;
+            }
             desk.driver_state("state", &sound, state, None)?;
-            // Nothing waits for the person or the service.
+            // Nothing waits for the service.
             let over = "drivers: nothing more to look for";
             desk.observer.wait_line(over, Instant::now() + STEP)
         };
@@ -175,6 +191,20 @@ impl Story<'_> {
             .observer
             .wait_after(mark, &line, deadline)
             .map(drop)
+    }
+
+    /// The kernel told the person each of `wanted` after `mark`, in this order.
+    fn steps(&mut self, mark: usize, wanted: &[&str]) -> Result<(), String> {
+        let mut from = mark;
+        for step in wanted {
+            let line = format!("step: {step}");
+            let deadline = Instant::now() + STEP;
+            self.desk.observer.wait_after(from, &line, deadline)?;
+            let lines = &self.desk.observer.lines;
+            let at = lines[from..].iter().position(|l| l.starts_with(&line));
+            from += at.ok_or(format!("{line:?} is not a line of its own"))? + 1;
+        }
+        Ok(())
     }
 
     fn screen(&mut self, step: &str, state: &str, bar: Option<&str>) -> Result<(), String> {
@@ -221,6 +251,15 @@ impl Story<'_> {
 
         let mark = self.offer(5, "stable", Fault::Signature)?;
         self.kernel(mark, "Refused Signature hda 5")?;
+        self.steps(
+            mark,
+            &[
+                "[en curso] Descargando el driver de Audio (version 5)...",
+                "[en curso] Comprobando la firma...",
+                "[error] Rechazado: Audio, la firma no es valida",
+                "[en curso] Esperando al servicio, nuevo intento en ",
+            ],
+        )?;
         self.screen("signature", "refused: its signature is wrong", None)?;
         // It is offered again and again, and downloaded once.
         self.two_lists()?;
@@ -231,36 +270,30 @@ impl Story<'_> {
         self.screen("size", "refused: its size is wrong", None)?;
 
         let mark = self.offer(7, "stable", Fault::Cut)?;
-        self.kernel(mark, "Waiting None hda 7")?;
+        self.kernel(mark, "Stored None hda 7")?;
         // After the cut it only asked for the rest.
         let fetched = self.service.fetched(7)?;
         if !matches!(fetched[..], [0, from] if from > 0) {
             return Err(format!("after a cut it asked from {fetched:?}"));
         }
-        let question = "Store the driver hda, build 7, channel stable?   Y: yes   N: no";
-        self.screen("question", "waiting for your approval", Some(question))?;
-        let mark = self.desk.mark();
-        self.desk.key("n")?;
-        self.kernel(mark, "Declined None hda 7")?;
-        self.screen(
-            "declined",
-            "hda 7: declined",
-            Some("You declined hda, build 7."),
-        )?;
+        self.screen("stored-first", "hda 7: stored, not loaded", None)?;
         self.two_lists()?;
         if self.service.fetched(7)?.len() != fetched.len() {
-            return Err("it downloaded again what the person declined".into());
+            return Err("it downloaded again what it has".into());
         }
 
         let mark = self.offer(8, "experimental", Fault::None)?;
-        self.kernel(mark, "Waiting None hda 8")?;
-        let question = "Store the driver hda, build 8, EXPERIMENTAL: nobody has seen it work on this device?   Y: yes   N: no";
-        self.screen("experimental", "waiting for your approval", Some(question))?;
-        self.attack(question)?;
-        let mark = self.desk.mark();
-        self.desk.key("y")?;
         self.kernel(mark, "Stored None hda 8")?;
+        self.steps(
+            mark,
+            &[
+                "[en curso] Descargando el driver de Audio (version 8)...",
+                "[en curso] Comprobando la firma...",
+                "[listo] Guardado: Audio (version 8)",
+            ],
+        )?;
         self.screen("stored", STORED, None)?;
+        self.attack()?;
 
         let mark = self.offer(4, "stable", Fault::None)?;
         self.desk.observer.wait_after(
@@ -298,27 +331,27 @@ impl Story<'_> {
         self.full_table()
     }
 
-    /// With the question of build 8 open, TESTAPP does what it can to approve
-    /// it, first from its tab and then from behind the question.
-    fn attack(&mut self, question: &str) -> Result<(), String> {
+    /// TESTAPP does what it can to answer in the person's place, first from its
+    /// tab and then from behind DRIVERS.
+    fn attack(&mut self) -> Result<(), String> {
         self.desk.open_menu("menu-attack")?;
         self.desk.open_row(TESTAPP)?;
         let mark = self.desk.mark();
         self.desk.observer.type_byte(b'!')?;
         // Three take messages: the desktop, the search and TESTAPP itself. The
         // open DRIVERS does not, nor does one that TESTAPP starts. A window is
-        // refused only above the question.
+        // refused only above DRIVERS.
         let refused = "testapp: attack work=-13 answer=-13 child=-13 live=3";
         self.desk.line(mark, &format!("{refused} window=0"))?;
         // The search still has its place: PID0, the desktop, it, and two tabs.
-        self.places(3)?;
+        self.places(PLACES - 5)?;
         let mark = self.desk.mark();
         self.desk.click_tab(DRIVERS)?;
         self.desk.line(mark, &format!("{refused} window=-13"))?;
         std::thread::sleep(Duration::from_secs(3));
-        self.screen("after-attack", "waiting for your approval", Some(question))?;
+        self.screen("after-attack", STORED, None)?;
         if self.desk.has_line(mark, "drivers: ") {
-            return Err("the search went on without the person".into());
+            return Err("the attack changed a driver".into());
         }
         self.desk.close_tab(TESTAPP).map(drop)
     }
@@ -353,10 +386,10 @@ impl Story<'_> {
         self.desk.open_menu("menu-full")?;
         self.desk.open_row(TESTAPP)?;
         self.desk.close_tab(DRIVERS)?;
-        self.fill(5)?;
+        self.fill(PLACES - 3)?;
         self.desk.open_refused(DRIVERS, NO_PLACE)?;
         self.desk.look("no-place")?;
-        self.empty(5)?;
+        self.empty(PLACES - 3)?;
         self.desk.open_menu("menu-place-again")?;
         self.desk.open_row(DRIVERS)?;
         self.screen("place-again", STORED, None)

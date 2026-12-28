@@ -13,6 +13,8 @@ use filestore::{
     Buffer, Kind, PARTITION_SECTORS, PARTITION_TYPE, Pending, RECORD_BYTES, SECTOR, Store,
 };
 
+use mmpolicy::priority::Wake;
+
 use super::turn::{self, Lock, Operation};
 use super::{fs, sched, vfs};
 use crate::ata;
@@ -27,6 +29,8 @@ impl filestore::Disk for Part<'_> {
         self.disk.read_sectors(self.first + sector, out)
     }
 
+    // Always, so that the stack gate sees the driver behind it.
+    #[inline(always)]
     fn write(&self, sector: u32, data: &[u8]) -> bool {
         self.disk.write_sectors(self.first + sector, data)
     }
@@ -88,7 +92,7 @@ pub(crate) fn settle() {
             serial_println!("files: restarting although a save has not ended");
             return;
         }
-        turn::pause(crate::pit::ticks() + 1);
+        turn::pause(crate::pit::ticks() + 1, Wake::Event);
     }
     commit(None);
 }
@@ -145,6 +149,15 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
         serial_println!("files: no disk to keep them on, they are temporary");
         return;
     };
+    // Made out of a piece of another partition, and never used: its type says
+    // that it is for this, and `is_foreign` that it holds nothing of ours.
+    if filestore::is_foreign(&part) {
+        if !Store::format(&part) {
+            serial_println!("files: {id} did not take an empty store, they are temporary");
+            return;
+        }
+        serial_println!("files: the partition on {id} was new, now it is empty");
+    }
     let Ok(mut buf) = Box::<Buffer>::try_from(alloc::vec![0u8; RECORD_BYTES].into_boxed_slice())
     else {
         return;

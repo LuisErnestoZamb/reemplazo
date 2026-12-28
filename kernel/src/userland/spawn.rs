@@ -256,10 +256,11 @@ fn reap(child: &Child) -> Option<i64> {
         match memory::free_user_space(root, image_end) {
             // The lane that opens and closes a program compares this count.
             Some(released) if child.from_store.load(Ordering::Relaxed) => serial_println!(
-                "apps: pid {pid} gave back {} frames, {} kept, {} free",
+                "apps: pid {pid} gave back {} frames, {} kept, {} free, heap {}",
                 released.freed,
                 released.kept,
-                memory::free_count()
+                memory::free_count(),
+                crate::heap::used()
             ),
             Some(released) if released.kept == 0 => {}
             _ => serial_println!("spawn: process {pid} did not give back all its memory"),
@@ -272,8 +273,8 @@ fn reap(child: &Child) -> Option<i64> {
 /// then make its child record waitable. The PCB and the address space stay
 /// until [`reap`].
 ///
-/// A process that another one ends in the middle of an operation finishes that
-/// first, because its stack is what releases the disk or the network. One that
+/// A process that another one ends while threads of it are in the middle of an
+/// operation finishes that first, because its stack is what releases the disk or the network. One that
 /// leaves files to save does that itself, in the kernel
 /// ([`launch::save_and_end`]): the one that ends it does not wait for the disk.
 /// `true` in both cases as well, and its record becomes waitable later.
@@ -284,7 +285,7 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     }
     let own = pid == current_pid();
     if !own && sched::in_operation(pid) {
-        sched::kill_later(pid);
+        sched::kill_later(pid, code);
         return true;
     }
     if !own && super::fs::has_unsaved(pid) && sched::divert(pid, launch::save_and_end) {
@@ -361,7 +362,7 @@ enum Spawned {
     Pid(u32),
     /// `write_argv` failed: the child's frames must be freed.
     Fault,
-    /// The PCB table was full: the child's frames must be freed.
+    /// The PCB table was full, or there was no memory: the child's frames must be freed.
     NoPcb,
 }
 
@@ -418,7 +419,7 @@ fn start(raw: &[u8], argv: &[u8], slot: usize, parent: u32) -> Result<u32, i64> 
         }
         Some(Spawned::NoPcb) => {
             super::load::destroy_loaded();
-            Err(EAGAIN)
+            Err(sched::spawn_errno())
         }
         // Unreachable behind the successful `load` above; failing closed
         // costs nothing and keeps the scratch bookkeeping honest.
@@ -668,7 +669,7 @@ fn with_elf_buf<R>(f: impl FnOnce(&mut [u8; vfs::FILE_CAP]) -> R) -> Option<R> {
 /// only read after the answer; if that fails, the process ends with the errno
 /// ([`launch`]). Each refusal has its own
 /// errno, so that the desktop can say what is wrong; `EPERM` is only for a path
-/// that leaves the volume.
+/// that leaves the volume or a file that the caller may not use.
 fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
     let spawned = spawn_path(path_ptr, path_len, argv_ptr, argv_len);
     spawned.map_or_else(|errno| errno, i64::from)
@@ -690,9 +691,12 @@ fn spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> Res
         if !argv_fits(argv) {
             return Err(EFAULT);
         }
-        let pid = launch::start(name, argv, parent).ok_or(EAGAIN)?;
+        let pid = launch::start(name, argv, parent).ok_or_else(sched::spawn_errno)?;
         commit_child(slot, pid, parent);
         CHILDREN[slot].from_store.store(true, Ordering::Relaxed);
+        if super::driver_work::is_desktop(parent) {
+            sched::set_opening(pid);
+        }
         return Ok(pid);
     }
 
@@ -708,6 +712,7 @@ fn spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> Res
         return start(raw, argv, slot, parent);
     }
 
+    super::access::check(path)?;
     let file_slot = vfs::lookup(path).map_err(|_| ENOENT)?;
     // The scratch is only busy while another spawn uses it.
     with_elf_buf(|raw| {
