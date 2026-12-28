@@ -151,6 +151,7 @@ pub mod apps;
 pub mod cable;
 pub mod drivers;
 pub mod installer;
+pub mod keys;
 pub mod klog;
 pub mod latency;
 pub mod priority;

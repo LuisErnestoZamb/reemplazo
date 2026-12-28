@@ -45,7 +45,8 @@ pub const NR_VGA_PEEK: u64 = 9;
 /// waiting (poll again + Yield). Encoding: `1..=0x7F` the ASCII byte
 /// (`0x0D` Enter, `0x08` Backspace, `0x09` Tab, `0x1B` Esc, `0x7F`
 /// Delete), `0x80..=0x87` the extended keys (Up, Down, Left, Right,
-/// Home, End, PageUp, PageDown). Mirrored in `userlib`.
+/// Home, End, PageUp, PageDown) and `0x88..=0x8F` the same with Shift. A letter
+/// with Ctrl is its control code (`mmpolicy::keys`). Mirrored in `userlib`.
 ///
 /// Deliberately **outside** `Read`'s line discipline: a full-screen
 /// editor needs raw keystrokes — no echo, no line assembly — and it
@@ -272,7 +273,7 @@ fn sys_key_read() -> i64 {
             _ => 0,
         };
     }
-    match crate::keyboard::next_event() {
+    match crate::keyboard::next_program_event() {
         Some(event) => encode_key(event).map_or(0, i64::from),
         None => 0,
     }
@@ -299,6 +300,8 @@ pub(in crate::userland) fn encode_key(key: crate::keyboard::Key) -> Option<u32> 
         Key::End => KEY_EXT_BASE + 5,
         Key::PageUp => KEY_EXT_BASE + 6,
         Key::PageDown => KEY_EXT_BASE + 7,
+        Key::Ctrl(code) => i64::from(code),
+        Key::Select(motion) => mmpolicy::keys::select(motion),
     };
     Some(code as u32)
 }
