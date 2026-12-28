@@ -5,3 +5,6 @@ __pycache__/
 # D-56: ring-3 source lives in the sibling userland repo; this is the
 # auto-synced local copy (never committed).
 /vendor/userland/
+.env
+.mcp.json
+.mcp.json.swp
