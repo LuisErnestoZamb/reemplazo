@@ -119,7 +119,7 @@ lists the errno values the handler can actually return.
 | 7 | `vga_clear` | — | `0` | `-13` `EPERM` |
 | 8 | `vga_flush` | — | `0` | `-13` `EPERM` |
 | 9 | `vga_peek` | `x: u64, y: u64` | `glyph \| (attr << 8)` | `-1` `EINVAL`, `-13` `EPERM` |
-| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM`, `-14` `ENOENT` |
 | 11 | `close` (fs) | `fd: u64` | `0` | `-1` `EINVAL`, `-5` `EIO` |
 | 12 | `fs_read` | `fd: u64, buf: *mut u8, len: u64` | bytes read | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 13 | `fs_write` | `fd: u64, buf: *const u8, len: u64` | bytes written | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
@@ -157,8 +157,8 @@ lists the errno values the handler can actually return.
 | 45 | `random_bytes` | `buf: *mut u8, len: u64` | bytes written (`len`) | `-1` `EINVAL`, `-2` `EFAULT` |
 | 46 | `seek` | `fd: u64, offset: i64, whence: u64` | new offset | `-1` `EINVAL` |
 | 47 | `truncate` | `fd: u64, len: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
-| 48 | `fs_unlink` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM` |
-| 49 | `fs_rename` | `old: *const u8, old_len: u64, new: *const u8, new_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM` |
+| 48 | `fs_unlink` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT` |
+| 49 | `fs_rename` | `old: *const u8, old_len: u64, new: *const u8, new_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT` |
 | 50 | `proc_args` | `out: *mut u8, out_len: u64` | serialized record length | `-1` `EINVAL`, `-2` `EFAULT` |
 | 51 | `mem_map_aligned` | `len: u64, align: u64, flags: u64` | aligned mapping address | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 52 | `thread_create` | `entry: u64, arg: u64, stack_top: u64, tls: u64` | positive process-local tid | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
@@ -232,7 +232,9 @@ the table above records.
   `O_CREAT`, `O_TRUNC`, `O_APPEND`); an unknown bit is refused with `EINVAL`. A
   path that tries to escape the volume returns `EPERM`
   (`kernel/src/userland/vfs.rs::validate_path`), and so does one that the
-  process may not use (89).
+  process may not use (89). A name that is not there, without `O_CREAT`, or a
+  parent directory that is not there, is `ENOENT`, which `std` reads as
+  `io::ErrorKind::NotFound`.
 - **16 `dns_resolve`** resolves an IPv4 literal locally and only resolves a named
   host that is on the pinned-root whitelist (`github.com`, `api.github.com`);
   anything else is `EPERM`. A named lookup that fails is `EAGAIN`.
@@ -650,7 +652,7 @@ the table above records.
 | `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired, or the process table is full (`spawn_path`) |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
-| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
+| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no such file or parent directory (`open`, `fs_unlink`, `fs_rename`), or no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
 | `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
 

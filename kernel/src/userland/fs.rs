@@ -28,7 +28,7 @@ use super::driver_work::is_desktop;
 use super::process::{MAX_FDS, MAX_PROCS, decode_pid};
 use super::sched::current_pid;
 use super::slots;
-use super::syscall::{EINVAL, EIO, EPERM};
+use super::syscall::{EINVAL, EIO, ENOENT, EPERM};
 use super::userptr;
 use super::{access, storage, vfs};
 
@@ -215,7 +215,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     }
     let slot = match vfs::lookup(bytes) {
         Ok(s) => s,
-        Err(EINVAL) if flags & O_CREAT != 0 => match create(bytes) {
+        Err(ENOENT) if flags & O_CREAT != 0 => match create(bytes) {
             Ok(s) => {
                 storage::forget_name(s);
                 s
