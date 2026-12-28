@@ -99,6 +99,10 @@ pub const NR_SSHD_KEYS: u64 = 77;
 /// `kernel/src/sshd/ring3.rs`.
 pub const NR_SSHD_EXEC: u64 = 80;
 
+/// `steplog_read(out: *mut u8, len: u64) -> bytes written` (84), for the
+/// desktop only, in `kernel/src/steplog.rs`.
+pub const NR_STEPLOG_READ: u64 = 84;
+
 // --- Driver info syscall (ABI 78, driver list for ring-3 desktop) ---------
 /// `driver_info(out: *mut u8, len: u64, count_out: *mut u64) -> i64`: copy the
 /// kernel's detected driver table into `out`. Returns the number of bytes
@@ -304,6 +308,8 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
                     let len = frame.rsi;
                     let count_out_ptr = frame.rdx;
                     Some(driver_info::sys_driver_info(out_ptr, len, count_out_ptr))
+                } else if n == NR_STEPLOG_READ {
+                    Some(crate::steplog::sys_steplog_read(frame.rdi, frame.rsi))
                 } else {
                     super::driver_work::dispatch(n, [frame.rdi, frame.rsi, frame.rdx])
                 }

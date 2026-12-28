@@ -28,11 +28,12 @@ use driver_wire::request::{MAX_DEVICES, PciId};
 use mmpolicy::setup::{
     Form, Input, List, ListAction, ListInput, ListStep, Outcome, Problem, Screen, Step, tail,
 };
+use mmpolicy::steps::{Step as Doing, Task};
 
 use crate::keyboard::Key;
 use crate::netstack::{self, Stack};
 use crate::userland::{socket, turn};
-use crate::{account, clock, drivers, keyboard, pci, session, vga};
+use crate::{account, clock, drivers, keyboard, pci, session, steplog, vga};
 
 pub(crate) const NORMAL: u8 = 0x07;
 pub(crate) const BRIGHT: u8 = 0x0F;
@@ -201,12 +202,17 @@ fn sign_in(network: bool, desktop: bool) -> bool {
         if !send {
             continue;
         }
+        steplog::push(Doing::SigningIn);
         let outcome = if network {
             ask(|stack| account::login(stack, form.email.as_bytes(), form.code.as_bytes()))
         } else {
             Outcome::NoCard
         };
         serial_println!("setup: sign-in {outcome:?}");
+        steplog::push(match outcome {
+            Outcome::Accepted => Doing::SignedIn,
+            _ => Doing::Failed(Task::SignIn, outcome),
+        });
         form.finish(outcome, clock::now_ms());
         draw(&form, network, desktop, optional);
         if form.step == Step::Done {
@@ -265,6 +271,7 @@ fn offer_list() -> bool {
         match list.apply(input, clock::now_ms()) {
             ListAction::Nothing => {}
             ListAction::Send => {
+                steplog::push(Doing::SendingList);
                 draw_list(&list, &missing, top, true);
                 let outcome = ask(|stack| {
                     session::with(|session| {
@@ -276,6 +283,10 @@ fn offer_list() -> bool {
                     session::choose(Choice::Sent, &missing.sendable);
                 }
                 serial_println!("setup: list {outcome:?}");
+                steplog::push(match outcome {
+                    Outcome::Accepted => Doing::ListSent(missing.sendable.len()),
+                    _ => Doing::Failed(Task::List, outcome),
+                });
                 list.finish(outcome, clock::now_ms());
             }
             ListAction::Decline => {
