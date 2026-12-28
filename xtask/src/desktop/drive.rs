@@ -477,9 +477,7 @@ impl<'a> Desk<'a> {
 
     /// The Tab key left the active tab for the next one.
     pub(super) fn next_tab(&mut self) {
-        let count = self.shown.tabs.len();
-        self.shown.active = self.shown.active.map(|index| (index + 1) % count);
-        self.shown.notice = None;
+        self.shown.next_tab(self.size.0, self.pointer);
     }
 
     /// Click a tab's x. The answer is the memory that came back.
