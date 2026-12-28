@@ -281,7 +281,6 @@ fn news(row: &Row) -> Option<Step> {
         (State::Stored, _) => Some(Step::Stored(kind, row.build)),
         (State::Refused, reason) => Some(Step::Refused(kind, reason)),
         (State::Waiting, Reason::Disk) => Some(Step::NotStored(kind)),
-        (State::Waiting, Reason::None) => Some(Step::Asked(kind, row.build)),
         (State::Unsupported, _) => Some(Step::Unsupported(kind)),
         _ => None,
     }
