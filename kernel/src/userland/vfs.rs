@@ -548,11 +548,20 @@ pub fn readdir(dir: usize, out: &mut [u8]) -> Result<usize, i64> {
         return Err(EINVAL);
     }
     let (prefix, plen) = SLOTS[dir].load_path();
-    let prefix = &prefix[..plen];
+    list(&prefix[..plen], Some(dir), out)
+}
+
+/// The volume root has no slot (`/` is not a valid entry path); its children
+/// are the names directly under it.
+pub fn readdir_root(out: &mut [u8]) -> Result<usize, i64> {
+    list(b"/", None, out)
+}
+
+fn list(prefix: &[u8], skip: Option<usize>, out: &mut [u8]) -> Result<usize, i64> {
     let cap = (out.len() / DIRENT_LEN).min(MAX_FILES);
     let mut used = 0usize;
     for (idx, slot) in SLOTS.iter().enumerate() {
-        if idx == dir || slot.used.load(Ordering::Relaxed) == 0 {
+        if Some(idx) == skip || slot.used.load(Ordering::Relaxed) == 0 {
             continue;
         }
         let (path, n) = slot.load_path();
