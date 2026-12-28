@@ -17,6 +17,7 @@
 extern crate std;
 
 pub mod http;
+pub mod trust;
 
 /// QEMU user-net (slirp) guest address — the DHCP smoke asserts the
 /// lease hands out exactly this.

@@ -269,8 +269,11 @@ ratatui = { version = "0.30", default-features = false }
 # features → no ring/aws-lc). No hand-rolled crypto.
 # `p256` verifies the github.com leaf (P-256 key); `p384` verifies the
 # Sectigo/USERTrust intermediates, which are signed ecdsa-with-SHA384
-# over secp384r1 issuer keys.
-embedded-tls = { git = "https://github.com/embassy-rs/embedded-tls", rev = "63c59a1f5dbc4605a85553dac015526f8f88ff4d", default-features = false, features = ["webpki", "p256", "p384", "log"] }
+# over secp384r1 issuer keys. `rsa` verifies ISRG Root X1's signature on
+# Let's Encrypt's intermediates: without it that root matches no chain. Only
+# public-key operations run, so RUSTSEC-2023-0071 (private-key timing) does
+# not apply.
+embedded-tls = { git = "https://github.com/embassy-rs/embedded-tls", rev = "63c59a1f5dbc4605a85553dac015526f8f88ff4d", default-features = false, features = ["webpki", "p256", "p384", "rsa", "log"] }
 log = { version = "0.4", default-features = false }
 embassy-crypto = { git = "https://github.com/embassy-rs/embassy", rev = "822a76ea91f2c0885c6eb0c65fe91181e31133e1" }
 embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy", rev = "822a76ea91f2c0885c6eb0c65fe91181e31133e1", features = [

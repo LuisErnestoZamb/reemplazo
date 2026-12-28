@@ -72,6 +72,9 @@ const FLAG_MASK: u64 = ACCESS_MASK | O_CREAT | O_TRUNC | O_APPEND;
 /// Fds are tagged so a random integer (including 0/1/2 from the console
 /// ABI) can never alias a volume descriptor.
 const FD_TAG: u64 = 0x4000_0000;
+// The descriptors of every process, one after another, end before the IPC
+// handles, which are the next tag.
+const _: () = assert!(FD_TAG + (MAX_PROCS * MAX_FDS) as u64 <= super::ipc::IPC_TAG);
 
 /// One entry in the kernel-owned open file table, a part of each process's
 /// block (`slots.rs`), whose zeros close them all. Nothing here is ever exposed

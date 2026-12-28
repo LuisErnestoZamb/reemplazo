@@ -95,7 +95,7 @@
 //! ## I2b: the real HTTPS source (opt-in)
 //!
 //! [`netprove_https`] is a **separate, fallible** entry point for real
-//! hardware: same DNS → TCP → TLS 1.3 (pinned USERTrust ECC root) →
+//! hardware: same DNS → TCP → TLS 1.3 (pinned roots) →
 //! HTTP → ustar → [`install_payload`] chain as the mock, but the
 //! payload comes from GitHub over our own stack. It is *not* called by
 //! the boot chain — `netprove` (the mock, `NETINST_OK`) stays the CI
@@ -168,8 +168,7 @@ pub(crate) use payloads::{Payloads, capture_modules, captured};
 /// [`netprove_https`]: GitHub's *contents* API with the raw media type.
 /// Verified live 2026-11-22: `200`,
 /// `Content-Type: application/vnd.github.raw`, `Content-Length` set and
-/// **no redirect** — the only shape whose chain terminates at our
-/// single pinned USERTrust ECC root. `?ref=main` is required: without
+/// **no redirect**, from a host whose chain ends in a pinned root. `?ref=main` is required: without
 /// it the API answers 404 for this repository (verified live).
 ///
 /// A `payload.tar` file must actually be published at that path before
@@ -239,7 +238,7 @@ struct Endpoint {
 }
 
 /// Hosts we may talk to on the real path. `api.github.com` terminates at
-/// the pinned USERTrust ECC root (verified live); `github.com` is needed
+/// a pinned root (verified live); `github.com` is needed
 /// only to *detect* the release-asset redirect and refuse it by name;
 /// `objects.githubusercontent.com` is allowed for a future host whose
 /// chain the pinned verifier accepts. Never an arbitrary `Location`.
@@ -254,9 +253,8 @@ fn host_allowed(host: &str) -> bool {
 
 /// Host check with a dedicated, actionable message for the one host a
 /// GitHub release asset always redirects to. Its chain ends at ISRG Root
-/// X1, which our single-anchor verifier refuses —
-/// a second root is a separate milestone, so we refuse *before* opening
-/// a connection we know cannot authenticate.
+/// X1, which is pinned, but installing from there is not proven yet, so it
+/// stays off the allowlist and is refused *before* opening a connection.
 // Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn check_host(host: &str) -> Result<(), String> {
@@ -266,7 +264,7 @@ fn check_host(host: &str) -> Result<(), String> {
     if host == "release-assets.githubusercontent.com" {
         return Err(String::from(
             "release assets redirect to release-assets.githubusercontent.com, \
-             whose ISRG Root X1 chain the pinned verifier rejects — publish \
+             which is not on the HTTPS allowlist — publish \
              payload.tar in the repo and use the contents endpoint",
         ));
     }
@@ -521,7 +519,7 @@ fn https_get(
         if raw.starts_with(b"https://release-assets.githubusercontent.com/") {
             return Err(String::from(
                 "release assets redirect to release-assets.githubusercontent.com, \
-                 whose ISRG Root X1 chain the pinned verifier rejects — publish \
+                 which is not on the HTTPS allowlist — publish \
                  payload.tar in the repo and use the contents endpoint",
             ));
         }
