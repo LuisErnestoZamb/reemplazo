@@ -26,6 +26,7 @@
 
 use super::thread::{MAX_THREADS_PER_PROC, Thread};
 use mmpolicy::priority::Level;
+use mmpolicy::threads::Standing;
 
 /// Hard cap on concurrent processes, the idle one included. What a process
 /// needs is allocated with it (`slots.rs`), so memory is usually the limit.
@@ -200,6 +201,10 @@ impl Process {
     pub(crate) fn live_threads(&self) -> impl Iterator<Item = &Thread> {
         let threads = self.threads.iter().flatten();
         threads.filter(|thread| !thread.has_ended())
+    }
+
+    pub(crate) fn standings(&self) -> impl Iterator<Item = Standing> {
+        self.threads.iter().flatten().map(Thread::standing)
     }
 
     pub(crate) fn in_operation(&self) -> bool {

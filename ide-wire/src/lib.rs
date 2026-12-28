@@ -645,6 +645,7 @@ impl<I: Io> Disk<'_, I> {
         Ok(())
     }
 
+    #[inline(always)] // the stack budget gate's chain waits in `port`
     fn after_command(&self, drq: u8) -> Result<(), Failure> {
         let mut wait = self.io.patience();
         loop {

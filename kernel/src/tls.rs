@@ -9,11 +9,11 @@
 //! `embassy-crypto` (AES-128-GCM, SHA-256, HMAC-SHA256, P-256/P-384
 //! ECDH/ECDSA), each audited — the review is recorded in the commit.
 //!
-//! Trust model: the chain must terminate at the pinned
-//! `USERTrust ECC Certification Authority` root (`usertrust_ecc_ca.der`,
-//! SHA-256 `4ff460d5…`), verified against `openssl verify` when this
-//! landed. Certificate dates come from the CMOS RTC ([`RtcClock`]): when
-//! the clock is unavailable the check degrades to "dates not verified"
+//! Trust model: the chain must terminate at a root pinned for the host
+//! ([`trust_anchors`]): `ISRG Root X1` or `USERTrust ECC Certification
+//! Authority`, and for the account's host its own root alone. Certificate
+//! dates come from the CMOS RTC ([`RtcClock`]): when the clock is
+//! unavailable the check degrades to "dates not verified"
 //! (embedded-tls still enforces that the chain's validity periods
 //! overlap), and the smoke test's `RTC_OK` marker guarantees the clock
 //! itself keeps working. Hostname, chain, signatures and EKU are always
@@ -39,6 +39,7 @@ use embedded_tls::blocking::{
 };
 use embedded_tls::webpki::CertVerifier;
 use net::http::{self, ResponseParser};
+use net::trust::next_root;
 use smoltcp::iface::{Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::wire::Ipv4Address;
@@ -47,13 +48,20 @@ use smoltcp::wire::Ipv4Address;
 /// sha256 = 4ff460d54b9c86dabfbcfc5712e0400d2bed3fbc4d4fbdaa86e06adcd2a9ad7a
 const ROOT_CA: &[u8] = include_bytes!("usertrust_ecc_ca.der");
 
-/// The one root a host's chain must end in. Adding a root for one host does
-/// not make it trusted for the others.
-fn trust_anchor(host: &str) -> &'static [u8] {
+/// Pinned trust anchor: ISRG Root X1 (DER), where the Let's Encrypt chains
+/// that GitHub serves now end. Its key is RSA.
+/// sha256 = 96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6
+const ISRG_ROOT_X1: &[u8] = include_bytes!("isrg_root_x1.der");
+
+/// The roots a host's chain may end in: the first to try, and the rest in
+/// order. The account's host keeps the one root it needs; the roots of the
+/// other hosts are not trusted for it, nor its root for them. ISRG goes first
+/// because GitHub's chain ends there now: no handshake is wasted.
+fn trust_anchors(host: &str) -> (&'static [u8], &'static [&'static [u8]]) {
     if host == crate::account::HOST {
-        crate::account::ROOT_CA
+        (crate::account::ROOT_CA, &[])
     } else {
-        ROOT_CA
+        (ISRG_ROOT_X1, &[ROOT_CA])
     }
 }
 
@@ -239,8 +247,118 @@ impl Write for Stream<'_> {
     }
 }
 
+/// Connect the socket of `stream` to `ip:443`, dropping what it had before.
+fn connect(stream: &mut Stream<'_>, ip: Ipv4Address, local_port: u16) -> Result<(), &'static str> {
+    // A previous attempt may have died mid-handshake: reset the socket so
+    // `connect` can own it (`connect` refuses an open socket).
+    if stream.tcp().is_open() {
+        stream.tcp().abort();
+        stream.pump();
+    }
+    if stream
+        .socks
+        .get_mut::<tcp::Socket>(stream.handle)
+        .connect(stream.iface.context(), (ip, 443u16), local_port)
+        .is_err()
+    {
+        return Err("tcp connect rejected");
+    }
+    let deadline = clock::now_ms() + OP_DEADLINE_MS;
+    let mut idle = 0;
+    loop {
+        stream.pump();
+        match stream.tcp().state() {
+            tcp::State::Established => return Ok(()),
+            tcp::State::Closed => return Err("connection refused or reset"),
+            _ => {}
+        }
+        if is_late(deadline) {
+            stream.tcp().abort();
+            stream.pump();
+            return Err("tcp connect timeout");
+        }
+        wait_for_network(&mut idle);
+    }
+}
+
+/// One handshake over a connected `stream`, for a chain that ends in `root`.
+/// A failure gives the stream back with its connection reset.
+fn handshake<'a>(
+    stream: Stream<'a>,
+    host: &str,
+    root: &[u8],
+) -> Result<Connection<'a>, (TlsError, Stream<'a>)> {
+    // SAFETY: single-use record buffers (see `READ_STORAGE`), taken through raw
+    // pointers to avoid `static_mut_refs`. Sessions are sequential on the
+    // single core, IRQ0 never touches the buffers, and the session of an
+    // earlier root was consumed by `close` below before the next one starts.
+    let read_buf = unsafe { &mut *addr_of_mut!(READ_STORAGE) };
+    // SAFETY: as for `read_buf`; the two statics do not overlap.
+    let write_buf = unsafe { &mut *addr_of_mut!(WRITE_STORAGE) };
+    let mut tls: Connection<'a> = TlsConnection::new(stream, read_buf, write_buf);
+
+    let verifier: CertVerifier<'_, Aes128GcmSha256, RtcClock, CERT_SIZE> =
+        CertVerifier::new(Certificate::X509(root));
+    let config = TlsConfig::new().with_server_name(host);
+    // The certificates take tens of milliseconds, and the library has no place in
+    // them for a pause. The timer may come only while the stack is held, or it
+    // would use it too; the transport shuts it out again.
+    let open = || tls.open(TlsContext::new(&config, verifier));
+    let opened = if crate::netstack::in_use() {
+        crate::power::wide_open(open)
+    } else {
+        open()
+    };
+    let Err(why) = opened else {
+        return Ok(tls);
+    };
+    // Recycle the transport: close is best-effort (a failed handshake has
+    // nothing to notify), then RST so no TIME-WAIT holds the port.
+    let mut stream = match tls.close() {
+        Ok(stream) => stream,
+        Err((stream, _)) => stream,
+    };
+    stream.tcp().abort();
+    stream.pump();
+    Err((why, stream))
+}
+
+/// Why [`handshake_any`] gave up.
+enum Failed {
+    /// No connection for the next root.
+    Connect(&'static str),
+    /// The last handshake tried.
+    Handshake(TlsError),
+}
+
+/// Try the roots pinned for `host` in order over a connected `stream`, with a
+/// new connection for each. Only a refused certificate moves on to the next
+/// root, so a server that does not answer is waited for once.
+fn handshake_any<'a>(
+    mut stream: Stream<'a>,
+    ip: Ipv4Address,
+    host: &str,
+    local_port: u16,
+) -> Result<Connection<'a>, Failed> {
+    let (mut root, mut rest) = trust_anchors(host);
+    loop {
+        let (why, back) = match handshake(stream, host, root) {
+            Ok(tls) => return Ok(tls),
+            Err(failed) => failed,
+        };
+        let refused = matches!(why, TlsError::InvalidCertificate);
+        let Some(next) = next_root(refused, rest) else {
+            return Err(Failed::Handshake(why));
+        };
+        (root, rest) = next;
+        serial_println!("tls: chain refused, trying the next pinned root");
+        stream = back;
+        connect(&mut stream, ip, local_port).map_err(Failed::Connect)?;
+    }
+}
+
 /// Open a TLS 1.3 connection to `ip:443` from `local_port` on socket
-/// `handle` and complete the handshake against the pinned root —
+/// `handle` and complete the handshake against a pinned root —
 /// shared by [`https_smoke`] and the `git ls-remote` fetch. The
 /// returned connection borrows the stack and the static record
 /// buffers until [`tls_fetch`] consumes it (sequential connections:
@@ -286,21 +404,15 @@ pub(crate) fn tls_open<'a>(
         handle,
     };
 
-    // SAFETY: single-use buffers (see `READ_STORAGE`); taken as `&mut`
-    // through raw pointers to avoid `static_mut_refs` on a shared name.
-    let read_buf = unsafe { &mut *addr_of_mut!(READ_STORAGE) };
-    let write_buf = unsafe { &mut *addr_of_mut!(WRITE_STORAGE) };
-    let mut tls: TlsConnection<'a, Stream<'a>, Aes128GcmSha256> =
-        TlsConnection::new(stream, read_buf, write_buf);
-
-    let verifier: CertVerifier<'_, Aes128GcmSha256, RtcClock, CERT_SIZE> =
-        CertVerifier::new(Certificate::X509(ROOT_CA));
-    let config = TlsConfig::new().with_server_name(host);
-    if let Err(e) = tls.open(TlsContext::new(&config, verifier)) {
-        serial_println!("FATAL: tls: handshake failed: {e:?}");
-        crate::halt();
-    }
-    serial_println!("tls: handshake ok (TLS 1.3, pinned USERTrust ECC root)");
+    let tls = match handshake_any(stream, ip, host, local_port) {
+        Ok(tls) => tls,
+        Err(Failed::Connect(why)) => fatal(why),
+        Err(Failed::Handshake(e)) => {
+            serial_println!("FATAL: tls: handshake failed: {e:?}");
+            crate::halt();
+        }
+    };
+    serial_println!("tls: handshake ok (TLS 1.3, pinned root)");
     tls
 }
 
@@ -450,14 +562,13 @@ pub(crate) type Connection<'a> = TlsConnection<'a, Stream<'a>, Aes128GcmSha256>;
 /// which is right for every boot proof (a broken TLS chain must stop
 /// the smoke loudly) but wrong for a shell builtin, where the contract
 /// is "print/render one error and return to the prompt"
-/// (`shell.rs`). This entry therefore duplicates the connect +
-/// handshake sequence and returns every failure as `Err`, aborting the
+/// (`shell.rs`). This entry returns every failure as `Err`, aborting the
 /// TCP socket on the way out so the next attempt finds a connectable
-/// socket. The boot paths are untouched and byte-identical.
+/// socket.
 ///
-/// Trust: the one root [`trust_anchor`] pins for the host, and the same
+/// Trust: the roots [`trust_anchors`] pins for the host, and the same
 /// hostname/chain/EKU checks. An endpoint whose chain ends anywhere else
-/// (Let's Encrypt, Amazon, …) fails closed with an error, not a fallback.
+/// (Amazon, …) fails closed with an error.
 pub(crate) fn tls_open_soft<'a>(
     stack: &'a mut Stack,
     handle: SocketHandle,
@@ -465,83 +576,28 @@ pub(crate) fn tls_open_soft<'a>(
     host: &str,
     local_port: u16,
 ) -> Result<TlsConnection<'a, Stream<'a>, Aes128GcmSha256>, &'static str> {
-    // A previous user attempt may have died mid-handshake: reset the
-    // socket so `connect` can own it (`connect` refuses an open socket).
-    if stack.sockets.get::<tcp::Socket>(handle).is_open() {
-        stack.sockets.get_mut::<tcp::Socket>(handle).abort();
-        stack.poll();
-    }
-    {
-        let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
-        if sock
-            .connect(stack.iface.context(), (ip, 443u16), local_port)
-            .is_err()
-        {
-            return Err("tcp connect rejected");
-        }
-    }
-    let deadline = clock::now_ms() + OP_DEADLINE_MS;
-    let mut idle = 0;
-    loop {
-        stack.poll();
-        match stack.sockets.get::<tcp::Socket>(handle).state() {
-            tcp::State::Established => break,
-            tcp::State::Closed => return Err("connection refused or reset"),
-            _ => {}
-        }
-        if is_late(deadline) {
-            stack.sockets.get_mut::<tcp::Socket>(handle).abort();
-            stack.poll();
-            return Err("tcp connect timeout");
-        }
-        wait_for_network(&mut idle);
-    }
-
     let Stack {
         iface,
         dev,
         sockets,
         ..
     } = stack;
-    let stream = Stream {
+    let mut stream = Stream {
         iface,
         dev,
         socks: sockets,
         handle,
     };
-    // SAFETY: the same single-use record buffers as `tls_open` —
-    // sequential TLS sessions on the single core, IRQ0 never touches
-    // them (module SAFETY note above `READ_STORAGE`).
-    let read_buf = unsafe { &mut *addr_of_mut!(READ_STORAGE) };
-    let write_buf = unsafe { &mut *addr_of_mut!(WRITE_STORAGE) };
-    let mut tls: TlsConnection<'a, Stream<'a>, Aes128GcmSha256> =
-        TlsConnection::new(stream, read_buf, write_buf);
-
-    let verifier: CertVerifier<'_, Aes128GcmSha256, RtcClock, CERT_SIZE> =
-        CertVerifier::new(Certificate::X509(trust_anchor(host)));
-    let config = TlsConfig::new().with_server_name(host);
-    // The certificates take tens of milliseconds, and the library has no place in
-    // them for a pause. The timer may come only while the stack is held, or it
-    // would use it too; the transport shuts it out again.
-    let open = || tls.open(TlsContext::new(&config, verifier));
-    let opened = if crate::netstack::in_use() {
-        crate::power::wide_open(open)
-    } else {
-        open()
+    connect(&mut stream, ip, local_port)?;
+    let tls = match handshake_any(stream, ip, host, local_port) {
+        Ok(tls) => tls,
+        Err(Failed::Connect(why)) => return Err(why),
+        Err(Failed::Handshake(e)) => {
+            // Never a halt on the user path.
+            serial_println!("tls: soft handshake failed: {e:?}");
+            return Err("TLS handshake failed (endpoint chain vs the root pinned for it)");
+        }
     };
-    if let Err(e) = opened {
-        // Never a halt on the user path. Recycle the transport: close
-        // is best-effort (a failed handshake has nothing to notify),
-        // then RST so no TIME-WAIT holds the port.
-        serial_println!("tls: soft handshake failed: {e:?}");
-        let mut stream = match tls.close() {
-            Ok(stream) => stream,
-            Err((stream, _)) => stream,
-        };
-        stream.tcp().abort();
-        stream.pump();
-        return Err("TLS handshake failed (endpoint chain vs the root pinned for it)");
-    }
     serial_println!("tls: handshake ok (TLS 1.3, pinned root)");
     Ok(tls)
 }

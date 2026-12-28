@@ -292,6 +292,6 @@ pub(super) fn config_summary() {
         );
     }
     serial_println!(
-        "ai: trust: pinned USERTrust ECC root only (other chains fail closed until the multi-root store)"
+        "ai: trust: pinned roots only, ISRG Root X1 and USERTrust ECC (other chains fail closed)"
     );
 }
