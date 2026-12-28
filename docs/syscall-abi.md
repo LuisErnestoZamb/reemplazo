@@ -185,8 +185,8 @@ lists the errno values the handler can actually return.
 | 81 | `app_list` | `out: *mut u8, len: u64` | bytes written, `0` when there are no programs | `-1` `EINVAL`, `-2` `EFAULT` |
 | 82 | `driver_work` | `out: *mut u8, len: u64` | bytes written (multiple of 120), `0` when no driver is looked for | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 83 | `driver_answer` | `location: u64, revision: u64, yes: u64` | `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
-| 84 | `steplog_read` | `out: *mut u8, len: u64` | bytes written (whole lines of 96), desktop only | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 85 | `driver_retry` | `()` | `0` | `-11` `EAGAIN`, `-13` `EPERM` |
+| 84 | `steplog_read` | `out: *mut u8, len: u64` | bytes written: whole lines, each at most 96 bytes with its line feed (`LINE_BYTES`); desktop only | `-1` `EINVAL` (`len` below one line), `-2` `EFAULT`, `-13` `EPERM` |
+| 85 | `driver_retry` | `()` | `0`: the Drivers worker is woken to try again what was refused or failed. It does not download a driver that is already kept (`Stored`), so a refused newer version of a kept driver is not retried | `-11` `EAGAIN` when no worker waits for a try (none is looking for drivers, or it has ended), `-13` `EPERM` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
