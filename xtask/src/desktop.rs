@@ -973,7 +973,7 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
     desk.observer.check_latency("desktoptest")
 }
 
-/// While TESTAPP computes for five seconds and answers nobody, the pointer
+/// While TESTAPP computes for thirty seconds and answers nobody, the pointer
 /// moves, the menu opens and so does the tab of another program. From the home
 /// screen to a tab with DRIVERS alone. The answer is whether the shell ended
 /// TESTAPP: it does if two seconds go by without an answer, and how much was

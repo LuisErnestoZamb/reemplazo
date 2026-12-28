@@ -707,3 +707,19 @@ x86-64-v1 baseline, D-9 and D-35 (Debian is not replaced without confirmation).
   60 ms without input. A breach passes only if the emulator's host was measured to
   stop at least as long in that boot, and never twice for one cause.
 - Threads of one program still wait for each other; no shipped program has them.
+
+## D-67 — the kernel first; drivers come from the service (operator, 2026-12-25)
+
+- The work here is the kernel and the basic programs: nothing freezes, and threads,
+  locks and priorities work as in a modern system. Issues #66 (threads that wait),
+  #67 (priorities), #68 (more than 8 processes) and #69 (second core), in that order.
+- **SMP is approved** (#69), which amends the note in D-60. It lands in stages that
+  each leave the system working.
+- Drivers for one device are made by the Cloudflare service, and their issues live in
+  `LuisErnestoZamb/drivers`. The image carries only what is needed to start, install
+  and reach that service: screen, keyboard, disk and wired network. After what the
+  MacBook2,1 needs, generic ones: NVMe, xHCI, and Realtek and Intel network cards.
+
+## D-68 — the model roster: Haiku first, Sonnet next, Opus for a persistent bug (operator, 2026-12-26)
+
+**Amends** D-59. Routine work (edits, commands, lanes, mechanical changes) runs on Haiku. Other delegated work runs on Sonnet. Opus is used for code generation (operator update, 2026-12-26) and for a bug that persists after Sonnet's attempt; the commit message says so. The second-model review of D-64 and the rule that a model never reviews its own work are dropped: no review by another model is required or recorded.
