@@ -304,7 +304,8 @@ impl Work {
                 self.ask_and_fetch();
                 continue;
             }
-            let asks = |row: &Row| matches!(row.state, State::Waiting | State::Declined);
+            let can_retry = self.schedule.is_some_and(|schedule| schedule.can_hurry());
+            let asks = |row: &Row| row.is_asked(can_retry);
             if due.is_none() && !shared(|rows| rows.all().iter().any(asks)) {
                 return;
             }
@@ -504,7 +505,7 @@ impl Work {
             _ => return,
         };
         if done.is_err() {
-            // As it was, and it can be answered again.
+            // As it was: the row still waits, and the person may answer again.
             serial_println!("drivers: the disk did not take the answer about {name} {build}");
             self.each_with(&name, build, |row| row.reason = Reason::Disk);
             return;

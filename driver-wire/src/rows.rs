@@ -40,6 +40,13 @@ impl Row {
         self.state == State::Refused && !matches!(self.reason, Reason::NoKey | Reason::NoPlace)
     }
 
+    /// The person is asked about it, or another try may go better and the
+    /// service allows one (`can_retry`). The worker stays while a row is asked.
+    pub fn is_asked(&self, can_retry: bool) -> bool {
+        matches!(self.state, State::Waiting | State::Declined)
+            || (can_retry && self.may_go_better())
+    }
+
     /// It is about this driver.
     pub fn is(&self, name: &str, build: u64) -> bool {
         self.name == name && self.build == build
@@ -277,6 +284,21 @@ mod tests {
             rows.change(0, |row| row.reason = reason);
             assert_eq!(rows.all()[0].may_go_better(), may, "{reason:?}");
         }
+    }
+
+    #[test]
+    fn a_refusal_that_may_change_keeps_the_worker_only_when_retry_is_allowed() {
+        let (mut rows, _) = asking();
+        rows.change(0, |row| {
+            row.state = State::Refused;
+            row.reason = Reason::Signature;
+        });
+        assert!(rows.all()[0].is_asked(true));
+        assert!(!rows.all()[0].is_asked(false));
+        rows.change(0, |row| row.reason = Reason::NoKey);
+        assert!(!rows.all()[0].is_asked(true));
+        rows.change(0, |row| row.state = State::Waiting);
+        assert!(rows.all()[0].is_asked(false));
     }
 
     #[test]
