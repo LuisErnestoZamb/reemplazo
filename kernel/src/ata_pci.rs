@@ -143,6 +143,7 @@ impl PciIde {
     /// Run `f`, and say on the serial port why it failed.
     #[inline(always)]
     fn checked(&self, f: impl FnOnce(&ide_wire::Disk<'static, Ports>) -> bool) -> bool {
+        crate::optical::finish_on(self.ports.command);
         let disk = self.wire();
         let was_down = disk.health.is_down();
         let done = f(&disk);
@@ -209,8 +210,9 @@ fn memory() -> Option<&'static Memory> {
     }
 }
 
-/// The machine's I/O ports, for the channels [`probe_all`] found.
-struct Ports;
+/// The machine's I/O ports, for the channels [`probe_all`] and
+/// [`crate::optical`] found.
+pub(crate) struct Ports;
 
 impl Patience for Wait {
     fn again(&mut self) -> bool {
@@ -230,6 +232,17 @@ impl Io for Ports {
     fn out8(&self, port: u16, value: u8) {
         // SAFETY: as in `in8`.
         unsafe { outb(port, value) }
+    }
+
+    fn in16(&self, port: u16) -> u16 {
+        // SAFETY: as in `in8`; the data port is 16 bits wide, and the drive
+        // has said that it has data for us.
+        unsafe { inw(port) }
+    }
+
+    fn out16(&self, port: u16, value: u16) {
+        // SAFETY: as in `in16`; the drive waits for a packet.
+        unsafe { outw(port, value) }
     }
 
     fn out32(&self, port: u16, value: u32) {
@@ -334,6 +347,7 @@ fn identify(ports: IdeChannel, master: Option<u16>, unit: u8, index: u8) -> Opti
         index,
         model: [b' '; 40],
     };
+    crate::optical::finish_on(ports.command);
     let (command, control) = (u32::from(ports.command), u32::from(ports.control));
     let wire = disk.wire();
     // Whatever the firmware left there.

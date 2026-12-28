@@ -232,6 +232,14 @@ impl<'a> Io for &'a Machine {
         }
     }
 
+    fn in16(&self, port: u16) -> u16 {
+        panic!("a disk moves whole sectors, not a word of port {port:#x}")
+    }
+
+    fn out16(&self, port: u16, _: u16) {
+        panic!("a disk moves whole sectors, not a word of port {port:#x}")
+    }
+
     fn out32(&self, port: u16, value: u32) {
         assert_eq!(port, MASTER + BM_TABLE);
         assert_eq!(

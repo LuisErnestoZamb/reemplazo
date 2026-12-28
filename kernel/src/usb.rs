@@ -2883,24 +2883,23 @@ pub fn is_dead() -> bool {
 /// something to be reading the keyboard, which is what polls the device.
 ///
 /// Volume and mute are recognised but do nothing: there is no audio driver
-/// yet (issue #33, phase E). Eject waits for the ATAPI command (phase C).
+/// yet (issue #33, phase E).
 fn media_key(key: MediaKey) {
     match key {
         MediaKey::BrightnessDown => crate::display::change_brightness(false),
         MediaKey::BrightnessUp => crate::display::change_brightness(true),
-        MediaKey::Eject | MediaKey::Mute | MediaKey::VolumeDown | MediaKey::VolumeUp => {}
+        MediaKey::Eject => crate::optical::eject(),
+        MediaKey::Mute | MediaKey::VolumeDown | MediaKey::VolumeUp => {}
     }
 }
 
-/// A key of the consumer control. None has an action yet, only a line: eject
-/// waits for the ATAPI command (issue #33, phase C), and volume and mute for an
-/// audio driver (phase E). Brightness from here is not tried on any keyboard;
-/// the MacBook's comes through [`media_key`].
+/// A key of the consumer control. Eject works; the others have no action yet,
+/// only a line: volume and mute wait for an audio driver (issue #33,
+/// phase E). Brightness from here is not tried on any keyboard; the MacBook's
+/// comes through [`media_key`].
 fn consumer_key(key: MediaKey) {
     match key {
-        MediaKey::Eject => {
-            serial_println!("usb: consumer eject (no ATAPI path yet, phase C)");
-        }
+        MediaKey::Eject => crate::optical::eject(),
         MediaKey::BrightnessDown
         | MediaKey::BrightnessUp
         | MediaKey::Mute

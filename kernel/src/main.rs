@@ -94,6 +94,7 @@ mod fb;
 mod klog;
 mod netlog;
 mod netstack;
+mod optical;
 
 use bootinfo::{BootInfo, FramebufferKind, ModuleKind};
 use core::panic::PanicInfo;
@@ -333,6 +334,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // xtask added `-usb -device usb-kbd` — the marker chain there is
     // untouched); `FATAL: usb:` + halt when one is present but broken.
     crate::usb::init(scan);
+    crate::optical::init(scan); // silent; the eject key looks for the drive
     crate::logdisk::early(0x14); // PCI scan + USB done
     // Installer milestone BLK_OK: prints only when a drive on the legacy
     // primary channel answers IDENTIFY *and* LBA0 carries the installer

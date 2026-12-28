@@ -6,11 +6,15 @@
 //! [`CHUNK_SECTORS`] per command; what DMA does not bring is asked for again
 //! sector by sector over the data port, which needs nothing but the disk.
 //!
+//! [`optical`] ejects a CD or DVD drive, which takes other commands.
+//!
 //! Sources: ATA/ATAPI-7 for the commands, "Programming Interface for Bus
 //! Master IDE Controller" 1.0 for the DMA registers. LBA28: 128 GiB.
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+pub mod optical;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
@@ -102,6 +106,8 @@ pub trait Io {
 
     fn in8(&self, port: u16) -> u8;
     fn out8(&self, port: u16, value: u8);
+    fn in16(&self, port: u16) -> u16;
+    fn out16(&self, port: u16, value: u16);
     fn out32(&self, port: u16, value: u32);
     fn sector_in(&self, port: u16, out: &mut [u8; SECTOR]);
     fn sector_out(&self, port: u16, data: &[u8; SECTOR]);
