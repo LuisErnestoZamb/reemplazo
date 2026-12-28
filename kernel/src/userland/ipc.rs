@@ -25,7 +25,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use super::driver_work;
-use super::process::{MAX_PROCS, PID_GENERATION_MAX, decode_pid, encode_pid};
+use super::process::{MAX_PROCS, PID_GENERATION_MAX, PID_SLOT_BITS, decode_pid, encode_pid};
 use super::sched;
 use super::sched::current_pid;
 use super::slots;
@@ -46,7 +46,11 @@ pub const IPC_CAP: usize = 4 * 1024;
 const COPY_CHUNK: usize = 64;
 /// Tag that makes a handle unmistakably an IPC handle (console fds start at
 /// 0, volume fds at `0x4000_0000`, so no other subsystem can alias one).
-const IPC_TAG: u64 = 0x5000_0000;
+pub(super) const IPC_TAG: u64 = 0x5000_0000;
+/// The bits of a handle that hold the slot; the tag has the rest of the low 32.
+const SLOT_MASK: u64 = 0xFF;
+const _: () = assert!(SLOT_MASK == (1 << PID_SLOT_BITS) - 1 && IPC_TAG & SLOT_MASK == 0);
+const _: () = assert!(MAX_PROCS as u64 - 1 <= SLOT_MASK);
 
 /// One inbox. `open == 0` means "no such channel": every operation on it
 /// fails, and a closed inbox can never be reopened by user code (the only
@@ -92,7 +96,7 @@ fn decode(handle: u64) -> Option<(usize, u32)> {
     if handle & 0xFFFF_FF00 != IPC_TAG {
         return None;
     }
-    let slot = (handle & 0xFF) as usize;
+    let slot = (handle & SLOT_MASK) as usize;
     let generation = (handle >> 32) as u32;
     if slot == 0 || slot >= MAX_PROCS || generation > PID_GENERATION_MAX {
         return None;
