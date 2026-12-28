@@ -7,7 +7,7 @@
 //! ([`crate::git_fetch::fetch`]).
 //!
 //! TLS trust, framing and shutdown all come from [`crate::tls`]
-//! (pinned USERTrust root, RFC 9112 body framer); the pkt-line state
+//! (pinned roots, RFC 9112 body framer); the pkt-line state
 //! machine is `git-pktline` (from-scratch under dependency-policy
 //! exception (a), justified and adversarially tested in its docs).
 //! This module only assembles the request, asserts the endpoint's

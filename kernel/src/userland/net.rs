@@ -199,8 +199,7 @@ const TLS_LOCAL_PORT_BASE: u16 = LOCAL_PORT_BASE + LOCAL_PORT_SPAN;
 const POOL_PLAIN: usize = 4;
 const POOL_LEN: usize = POOL_PLAIN + 1;
 
-/// Hosts whose chains terminate at the pinned USERTrust ECC root already
-/// used by `tls.rs`. Nothing else may be handed to an embedded-tls
+/// Hosts whose chains end in a root that `tls.rs` pins for them. Nothing else may be handed to an embedded-tls
 /// handshake: a user-supplied hostname cannot widen the trust anchor.
 const TLS_HOSTS: &[&str] = &["github.com", "api.github.com"];
 

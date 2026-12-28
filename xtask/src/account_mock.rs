@@ -591,6 +591,39 @@ mod tests {
         assert!(!kernel[..kernel.find("\n}\n").expect("its end")].contains("features"));
     }
 
+    /// The roots in the kernel are the files whose hash `tls.rs` states, tried
+    /// in that order, and the account's host has only its own. ISRG Root X1
+    /// signs with RSA, so without `rsa` it would match no chain.
+    #[test]
+    fn the_pinned_roots_are_the_documented_ones() {
+        use sha2::{Digest, Sha256};
+        let root = repo_root();
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).expect(path);
+        let tls = read("kernel/src/tls.rs");
+        for (name, file) in [
+            ("ROOT_CA", "usertrust_ecc_ca.der"),
+            ("ISRG_ROOT_X1", "isrg_root_x1.der"),
+        ] {
+            let der = std::fs::read(root.join("kernel/src").join(file)).expect(file);
+            let hash: String = Sha256::digest(der)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let pin =
+                format!("/// sha256 = {hash}\nconst {name}: &[u8] = include_bytes!(\"{file}\");");
+            assert_eq!(tls.matches(&pin).count(), 1, "{file}");
+        }
+        assert_eq!(tls.matches("include_bytes!").count(), 2);
+        assert!(tls.contains("(crate::account::ROOT_CA, &[])"));
+        assert!(tls.contains("(ISRG_ROOT_X1, &[ROOT_CA])"));
+        let manifest = read("kernel/Cargo.toml");
+        let line = manifest
+            .lines()
+            .find(|line| line.starts_with("embedded-tls = "))
+            .expect("embedded-tls");
+        assert!(line.contains("\"rsa\""));
+    }
+
     #[test]
     fn a_request_is_read_once_it_is_whole() {
         let body = login_json(GOOD);
