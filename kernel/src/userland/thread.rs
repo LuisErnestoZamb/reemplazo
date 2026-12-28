@@ -15,6 +15,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use mmpolicy::priority::{Share, Wake};
+use mmpolicy::threads::{self, Standing};
 
 use super::process::{KERNEL_STACK_SIZE, Process};
 use super::syscall::{EAGAIN, EINVAL, ENOSYS};
@@ -225,6 +226,15 @@ impl Thread {
         matches!(self.state, ThreadState::Ended(_))
     }
 
+    pub(crate) fn standing(&self) -> Standing {
+        Standing {
+            tid: self.tid,
+            operations: self.operations,
+            ended: self.has_ended(),
+            needs_sibling: self.needs_sibling,
+        }
+    }
+
     fn exit_code(&self) -> i64 {
         match self.state {
             ThreadState::Ended(code) => code,
@@ -307,12 +317,8 @@ fn sys_create(entry: u64, arg: u64, stack_top: u64, tls: u64) -> i64 {
     .unwrap_or(EINVAL)
 }
 
-/// Can anybody but `me` go on without `me`? A thread that sleeps for a while,
-/// or waits for a device, can.
 fn sibling_can_go_on(process: &Process, me: u32) -> bool {
-    process
-        .live_threads()
-        .any(|thread| thread.tid != me && !thread.needs_sibling)
+    threads::others_can_go_on(process.standings(), me)
 }
 
 enum Join {
@@ -461,7 +467,7 @@ fn sys_futex_wake(uaddr: u64, count: u32) -> i64 {
 fn sys_exit(frame: *mut Frame, code: i64) -> *mut Frame {
     let others = sched::with_current_process(|process| {
         let me = process.active_tid;
-        if !process.live_threads().any(|thread| thread.tid != me) {
+        if !threads::others_live(process.standings(), me) {
             return false;
         }
         process.with_active(|thread| thread.state = ThreadState::Ended(code));

@@ -156,9 +156,11 @@ pub mod latency;
 pub mod priority;
 pub mod rgb;
 pub mod setup;
+pub mod sockets;
 pub mod steps;
 pub mod teardown;
 pub mod theme;
+pub mod threads;
 pub mod urepo;
 pub mod ustar;
 

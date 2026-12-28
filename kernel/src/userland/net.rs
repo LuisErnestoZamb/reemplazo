@@ -43,6 +43,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use embedded_tls::blocking::Aes128GcmSha256;
+use mmpolicy::sockets::{Refused, Sockets};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use smoltcp::wire::Ipv4Address;
@@ -203,10 +204,6 @@ const POOL_LEN: usize = POOL_PLAIN + 1;
 /// handshake: a user-supplied hostname cannot widen the trust anchor.
 const TLS_HOSTS: &[&str] = &["github.com", "api.github.com"];
 
-/// Sockets are tagged so a console fd, a volume fd or a random integer can
-/// never alias a network handle.
-const SOCK_TAG: u64 = 0x8000_0000;
-
 // --- Kernel stack registry ------------------------------------------------
 static STACK_PTR: AtomicU64 = AtomicU64::new(0);
 
@@ -320,15 +317,13 @@ pub(super) fn enter(waits: bool) -> Option<Option<Operation>> {
 }
 
 // --- Handle table ---------------------------------------------------------
-/// The state of one plain socket of the pool: entry `i` is about `POOL[i]`, so
-/// no two processes ever use the same one. System calls change it with
-/// interrupts off, on the one processor.
-struct Socket {
-    state: AtomicU8,
-    /// Whose it is, unless it is [`FREE`].
-    pid: AtomicU32,
-    /// Changes whenever this entry is given back.
-    generation: AtomicU32,
+/// Entry `i` is about `POOL[i]`, so no two processes ever use the same one, nor
+/// do two threads that connect at once. System calls change it with interrupts
+/// off, on the one processor.
+static SOCKS: Sockets<POOL_PLAIN> = Sockets::new();
+
+/// What else the kernel keeps for each of them.
+struct Peer {
     /// Remote address, retained so `TlsUpgrade` can reconnect to the same
     /// peer on the dedicated TLS pool socket.
     ip: AtomicU32,
@@ -336,37 +331,17 @@ struct Socket {
     tls: AtomicU8,
 }
 
-const FREE: u8 = 0;
-/// Its process waits for the peer, and has no handle yet.
-const CONNECTING: u8 = 1;
-const OPEN: u8 = 2;
-
-impl Socket {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(FREE),
-            pid: AtomicU32::new(u32::MAX),
-            generation: AtomicU32::new(0),
-            ip: AtomicU32::new(0),
-            tls: AtomicU8::new(0),
-        }
+static PEERS: [Peer; POOL_PLAIN] = [const {
+    Peer {
+        ip: AtomicU32::new(0),
+        tls: AtomicU8::new(0),
     }
-}
-
-static SOCKS: [Socket; POOL_PLAIN] = [const { Socket::new() }; POOL_PLAIN];
+}; POOL_PLAIN];
 
 /// Give the entry back. No handle to it is valid after this.
 fn retire(index: usize) {
-    let entry = &SOCKS[index];
-    entry.state.store(FREE, Ordering::Relaxed);
-    entry.tls.store(0, Ordering::Relaxed);
-    entry.generation.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Keep the existing tag and low index bits; the upper 32 bits carry the
-/// generation, so a closed numeric handle cannot name its replacement.
-fn encode(index: usize, generation: u32) -> i64 {
-    (SOCK_TAG | ((generation as u64) << 32) | index as u64) as i64
+    PEERS[index].tls.store(0, Ordering::Relaxed);
+    SOCKS.retire(index);
 }
 
 /// Reusing one local port for every generation can make a quick page-to-page
@@ -380,42 +355,16 @@ fn connection_port(base: u16, index: usize, generation: u32) -> u16 {
 }
 
 fn find(handle: i64, pid: u32) -> Option<usize> {
-    let h = handle as u64;
-    if h & SOCK_TAG == 0 {
-        return None;
-    }
-    let index = (h & (SOCK_TAG - 1)) as usize;
-    let generation = (h >> 32) as u32;
-    let entry = SOCKS.get(index)?;
-    if entry.state.load(Ordering::Relaxed) != OPEN
-        || entry.pid.load(Ordering::Relaxed) != pid
-        || entry.generation.load(Ordering::Relaxed) != generation
-    {
-        return None;
-    }
-    Some(index)
+    SOCKS.find(handle, pid)
 }
 
 /// Take a free socket for `pid`. [`retire`] gives it back, also after a failed
-/// connect. Single-core, IF=0 syscall dispatch makes the check/store sequence
-/// indivisible.
+/// connect.
 fn claim(pid: u32) -> Result<usize, i64> {
-    if pid == 0 {
-        return Err(EPERM);
-    }
-    let of = |entry: &Socket, state| entry.state.load(Ordering::Relaxed) == state;
-    let mine = |entry: &&Socket| of(entry, OPEN) && entry.pid.load(Ordering::Relaxed) == pid;
-    if SOCKS.iter().filter(mine).count() == POOL_PLAIN {
-        return Err(EPERM); // it has as many as a process may have
-    }
-    // Without one, every socket has a live owner.
-    let index = SOCKS
-        .iter()
-        .position(|entry| of(entry, FREE))
-        .ok_or(EAGAIN)?;
-    SOCKS[index].pid.store(pid, Ordering::Relaxed);
-    SOCKS[index].state.store(CONNECTING, Ordering::Relaxed);
-    Ok(index)
+    SOCKS.claim(pid).map_err(|refused| match refused {
+        Refused::Kernel | Refused::HasAll => EPERM,
+        Refused::Busy => EAGAIN,
+    })
 }
 
 // --- TLS session ----------------------------------------------------------
@@ -539,9 +488,7 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
         retire(index);
         return EPERM; // integrator did not register the stack
     };
-    let entry = &SOCKS[index];
-    let generation = entry.generation.load(Ordering::Relaxed);
-    let local_port = connection_port(LOCAL_PORT_BASE, index, generation);
+    let local_port = connection_port(LOCAL_PORT_BASE, index, SOCKS.generation(index));
     let connected = with_stack(|stack| {
         if !stack.online() {
             return false;
@@ -584,11 +531,10 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
         retire(index);
         return EAGAIN;
     }
-    entry
+    PEERS[index]
         .ip
         .store(u32::from_be_bytes(octets), Ordering::Relaxed);
-    entry.state.store(OPEN, Ordering::Relaxed);
-    encode(index, generation)
+    SOCKS.open(index)
 }
 
 fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
@@ -599,7 +545,7 @@ fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
     let Some(index) = find(handle, pid) else {
         return EINVAL;
     };
-    let entry = &SOCKS[index];
+    let entry = &PEERS[index];
     if entry.tls.load(Ordering::Relaxed) != 0 {
         let bytes = match userptr::validated_slice(buf, len as usize) {
             Ok(b) => b,
@@ -652,7 +598,7 @@ fn sys_recv(handle: i64, buf: u64, len: u64) -> i64 {
     let Some(index) = find(handle, pid) else {
         return EINVAL;
     };
-    let entry = &SOCKS[index];
+    let entry = &PEERS[index];
     if len == 0 {
         return 0;
     }
@@ -764,7 +710,7 @@ fn sys_close(handle: i64) -> i64 {
     let Some(index) = find(handle, pid) else {
         return EINVAL;
     };
-    let entry = &SOCKS[index];
+    let entry = &PEERS[index];
     if entry.tls.load(Ordering::Relaxed) != 0 {
         if let Err(errno) = send_the_rest(handle) {
             return errno;
@@ -804,7 +750,7 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
         // uses EPERM (-13).
         return EPERM;
     }
-    let entry = &SOCKS[index];
+    let entry = &PEERS[index];
     let ip_packed = entry.ip.load(Ordering::Relaxed);
     let Some(handle_plain) = pool_handle(index) else {
         return EINVAL;
@@ -817,11 +763,7 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
     let raw = ip_packed.to_be_bytes();
     // IP stored as u32 in the entry, reconstructed for reference
     let _ip = Ipv4Address::new(raw[0], raw[1], raw[2], raw[3]);
-    let local_port = connection_port(
-        TLS_LOCAL_PORT_BASE,
-        index,
-        entry.generation.load(Ordering::Relaxed),
-    );
+    let local_port = connection_port(TLS_LOCAL_PORT_BASE, index, SOCKS.generation(index));
     // The plain connection is dropped: `tls_open_soft` connects its own
     // socket to :443 against the same IP. The old handle is no longer usable.
     let _ = with_stack(|stack| {
@@ -883,7 +825,7 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
         Some(1) => {
             // Worker reported success - handle the session storage
             entry.tls.store(1, Ordering::Relaxed);
-            encode(index, entry.generation.load(Ordering::Relaxed))
+            SOCKS.handle(index)
         }
         Some(2) => {
             // The worker ran and the ordinary bounded handshake was refused.
@@ -930,8 +872,8 @@ pub fn dispatch_net(nr: u64, args: [u64; 6]) -> Option<i64> {
 /// integrator line in the `Exit` path (without it the table keeps a
 /// dead PID's entries, which no other PID can use).
 pub fn release_pid(pid: u32) {
-    for (index, entry) in SOCKS.iter().enumerate() {
-        if entry.state.load(Ordering::Relaxed) == FREE || entry.pid.load(Ordering::Relaxed) != pid {
+    for (index, entry) in PEERS.iter().enumerate() {
+        if !SOCKS.belongs_to(index, pid) {
             continue;
         }
         if entry.tls.load(Ordering::Relaxed) != 0 {
