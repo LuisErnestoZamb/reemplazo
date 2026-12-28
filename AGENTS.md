@@ -52,31 +52,31 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 - **Don't assume headroom.** 2.9 GB RAM and a 5400 rpm disk rule out heavyweight runtimes, large indexes, and chatty logging at rest.
 - **Networking is on the early critical path** (not "later"): clone/push vs GitHub, sshd, and the network installer all need sky2 → DHCP → DNS → TCP/IP → TLS 1.2+ / ssh (GitHub rejects legacy sha1 ssh-rsa). Prioritize the network stack accordingly.
 
-## Model routing and review policy
+## Model routing policy
 
-- **Only Claude models are used (operator decision, 2026-12-23, ledger D-59).** **Opus writes the code**; every other delegated task runs in an agent on **Sonnet**. No NVIDIA, OpenRouter, OpenCode or other third-party route is used, not even as a fallback. This supersedes every earlier model roster, fallback chain and Kimi cap.
-- **The invariant that does not move: a model never reviews its own work.** Where a review is required (below), Sonnet reviews Opus code. The commit message records the author and, if there was one, the reviewer.
+- **Only Claude models are used (operator decision, 2026-12-23, ledger D-59; amended by D-68, 2026-12-26).** **Haiku does the routine work**; other delegated work runs on **Sonnet**; **Opus** is used only for a persistent bug that Sonnet could not fix (exceptional, and the reason is recorded in the commit message). No NVIDIA, OpenRouter, OpenCode or other third-party route is used, not even as a fallback. This supersedes every earlier model roster, fallback chain and Kimi cap.
 - **A failed attempt is retried, never silently replaced.** Name the model and the error in the same turn. If the successor is another model, it judges the interrupted attempt's **untrusted draft** against the packet, and the change is recorded.
 - **Every `unsafe` block carries a concrete `// SAFETY:` comment** stating the exact invariant it relies on; `mmpolicy` is `#![forbid(unsafe_code)]`. (Carried from the briefs README's former rules table.)
 - **Commit hygiene on the shared branch:** commit with **explicit paths only** (`git add -- <paths>` for new files, then `git commit -F <msg> -- <paths>`); **never** `git commit --amend`, `git stash`, `git reset`, `git checkout --`, or `git add -A` — six tree sweeps on 2026-12-05 destroyed agents' in-flight work, and the rule existed only in dispatch prompts until the 2026-12-05 dedup moved it here. The M3 split's amend (2026-12-05) is the recorded exception.
 - **Docker/QEMU lanes are exclusive per lane (D-43 M4 pending): one lane at a time on this machine** (fixed shared host ports force it structurally today); always reap containers and VMs on every exit path. (Carried from the briefs README's former rules table.)
 - **Do not replace Debian on the target machine.** No wipe marker, no partition write, no GRUB/bootloader write, no install over the running Debian without the operator's explicit confirmation in this session (D-9/D-35; the machine-side backstop is the `reemplazo-target-v1` refusal of the shell and the boot proofs; the user ISO's install screen can erase an unmarked disk after two typed words, D-62, so no agent drives that screen there). (Carried from the briefs README's former rules table — the third dedup gate caught it.)
 - **Never weaken a fail-closed gate.** Every refusal stays a loud panic or an explicit errno; a marker's meaning never softens to pass. (Carried from the briefs README's former rules table — the only place it lived, which the 2026-12-05 dedup caught.)
-- **The gates verify a slice: tests, `cargo xtask check` and its lanes. A model reviews it only when a mistake is costly** (ledger D-64): `unsafe`, memory ownership or context switching; the syscall ABI; writes to a disk, the installer or the boot chain; credentials, crypto or parsing data from the network. Everything else has no model review.
-- **That review is one, by Sonnet, read-only and once**, over the finished diff. The author fixes the confirmed defects and pins each with a test; no second round. A slice from that list is not "verified" without it, and must not be described as such.
+- **The gates verify a slice: tests, `cargo xtask check` and its lanes.** No model reviews another model's work (D-68).
 
 ## The model fleet — Claude only
 
-**This section and ledger D-59 are the binding roster.** The
+**This section and ledger D-59, amended by D-68, are the binding roster.** The
 `model-fleet` skill (`.opencode/skills/model-fleet/SKILL.md`) only points here.
 
 | Role | Model | Writes |
 |---|---|---|
-| **Orchestrator and code author** | Opus | Yes |
-| **Reviewer** (only the costly slices of D-64, once) | Sonnet | **No — read-only** |
+| **Routine work** (edits, commands, lanes, mechanical changes) | Haiku | Yes |
+| **Code generation** (writing code), delegated to a subagent on Opus; the main session stays on Haiku | Opus | Yes |
+| **Design and other delegated work** that Haiku cannot do alone | Sonnet | Yes |
 | **Research, audits, brief critique** | Sonnet | **No — report only** |
-| **Documentation** | Sonnet | **Docs only** |
+| **Documentation** | Haiku or Sonnet | **Docs only** |
 | **Visual QA** of the `cargo xtask desktoptest` dumps | Sonnet | **No — report only** |
+| **Persistent bug** that Sonnet could not fix | Opus | Yes, exceptional |
 
 ### Dispatching
 
@@ -95,10 +95,9 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 - A slice is **done** only after `cargo xtask check` passes (**Docker must be
   running**). Boot-path changes also need the relevant operator lane
   (`cargo xtask smoke` / `smoke-install` / `smoke-ssh`).
-- The slices D-64 lists also need their Sonnet review. The others do not.
 - `tools/secret-scan.sh <the commit's paths>` passes before any commit. No model repeats it.
 - Commits are **conventional** and record **what was actually verified**, with
-  the **author** and, if any, the **reviewer**.
+  the **author**.
 
 ## Workflow
 
@@ -119,13 +118,15 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 - **Drivers in the background:** `cargo xtask smoke-drivers` — a disk installed from the user ISO with the lanes' kernel, on a machine with a sound card nobody drives (issue #44). The person sends the list, and while the tabs run the kernel (`kernel/src/userland/driver_work.rs`) asks `xtask/src/driver_service.rs` for the driver, downloads it, checks it and asks in the Drivers tab: preparing, a wrong signature, a wrong size, a cut download that goes on, a declined one, an approved one, an older one, a 401. While it asks, `TESTAPP` tries to send DRIVERS a message, to answer for the person (82, 83) and to open a window above it, and is refused each time. With every process slot taken, the desktop says so instead of opening a program. Then the disk alone without a network still has it, and says so when it is damaged. No driver is loaded yet (#46). The packages are signed with a key made for each run, which only the lanes' kernel has; the kernel for people has none and downloads nothing.
 - Interactive boot: `cargo xtask run` (Ctrl-C quits; stale VM containers are force-cleaned on next run) drops into the serial shell — type `help`. Local terminals line-buffer, so for live echo run `stty raw -echo` in the terminal first. `run` also prints QEMU's monitor address (`127.0.0.1:<port>`) — inject keystrokes with `printf 'sendkey h\nret\n' | nc 127.0.0.1 <port>` (the QEMU `sendkey` path; the MacBook's real keyboard needs the UHCI/HID milestone).
 - Single test: `cargo test -p mbi <name>`.
-- **Slice unit (D-47, operator, 2026-12-05):** the default slice is a COMPLETE feature — one packet, one author building every file, at most ONE model review of the whole feature diff (D-64), lanes once at the feature boundary; tests are written with the code in the same commits; the author commits 3–5 increments (never leave work uncommitted); mutations are reserved for the feature's critical invariants. Micro-slices remain for surgical post-review fixes and ABI/unsafe changes.
-- **Push policy (operator, 2026-12-05):** push to `origin/main` **only at VERIFIED milestones** — a slice is verified when its gates and lanes pass, plus the review if D-64 asks for one. No scheduled/auto push (the 2026-12-05 auto-push experiment was reverted the same day); the history records author and reviewer per commit.
+- **Slice unit (D-47, operator, 2026-12-05):** the default slice is a COMPLETE feature — one packet, one author building every file, lanes once at the feature boundary; tests are written with the code in the same commits; the author commits 3–5 increments (never leave work uncommitted); mutations are reserved for the feature's critical invariants. Micro-slices remain for surgical post-review fixes and ABI/unsafe changes.
+- **Push policy (operator, 2026-12-05):** push to `origin/main` **only at VERIFIED milestones** — a slice is verified when its gates and lanes pass, (no second-model review, D-68). No scheduled/auto push (the 2026-12-05 auto-push experiment was reverted the same day); the history records author and reviewer per commit.
 - Toolchain quirk (macOS 13, verified): no native `grub-mkrescue`, and Homebrew **cannot** build QEMU (Tier 3 → source build fails). Everything runs in the `reemplazo-tools` image (`tools/Dockerfile`: grub + xorriso + qemu); xtask prefers a host `qemu-system-x86_64` if one ever exists. Docker daemon must be running.
 - `kernel` never builds with bare `cargo build` (excluded via `default-members`); it is built via `cargo xtask build` with `--target x86_64-unknown-none`.
 - Verify against QEMU first; validate on real hardware via Option/C DVD or USB boot.
 
 ## Driver code location (operator, 2026-12-08)
+
+- **Driver issues live in `LuisErnestoZamb/drivers`** (D-67). Drivers for one device are made by the service; only the generic ones needed to start, install and reach the network are written by hand.
 
 - **New driver code goes in `git@github.com:LuisErnestoZamb/drivers.git`** (sibling clone at `../drivers`; the GMA950 display driver is the first consumer — its research/plan lives in the tracking issue). The kernel-side consumption pattern was decided there: a **git dependency pinned by full `rev`** (landed in `9186786`, precedent in `kernel/Cargo.toml`'s `drivers` entry) — follow it, do not invent a second mechanism **for drivers built into the image**. Every other driver is a signed module loaded at run time (D-60, `docs/driver-protocol.md`).
 - **WiFi is the exception: `git@github.com:LuisErnestoZamb/ar5418-wire.git`** (existing repo, needs more work — tracked in its own issue).

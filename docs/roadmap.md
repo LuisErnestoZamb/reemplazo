@@ -27,9 +27,8 @@ disagrees with it is stale.
 4. **Reuse portable protocol and application code.** The `no_std` wire/format crates,
    network protocols, editor, git, ssh, and syscall service semantics are assets, not part
    of the boot/architecture rewrite.
-5. **Defer SMP.** Single-bootstrap-CPU operation on each supported machine is the
-   portability goal. Running kernel code on secondary CPUs is a separate correctness
-   project; on the MacBook2,1 the second core is only started to put it to sleep
+5. **SMP is its own project** (issue #69, approved in D-67). Portability slices still
+   assume a single CPU. Until #69 lands, on the MacBook2,1 the second core is only started to put it to sleep
    (`kernel/src/second_core.rs`).
 
 Linux application/binary compatibility is not part of this roadmap. It would require a
@@ -406,7 +405,7 @@ cargo xtask smoke-install
 cargo xtask smoke-user
 ```
 
-### PORT-8 — SMP, independent and deferred
+### PORT-8 — SMP (issue #69, after #66 to #68)
 
 **Prerequisites**
 
@@ -697,4 +696,4 @@ executable test; no speculative abstraction-only milestone.
 | Second PC platform | Not started | q35 reaches a local shell through PORT-5 |
 | UEFI x86-64 | Not started | OVMF shell, then installed ESP-only disk reboot |
 | AArch64 | Not started | QEMU `virt` boot-to-user proof through PORT-7 |
-| SMP | Deferred | Scheduled only after single-BSP portability stabilizes |
+| SMP | Approved (D-67), not started | Issue #69, after threads, priorities and more processes |
