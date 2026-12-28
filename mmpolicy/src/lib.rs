@@ -152,6 +152,7 @@ pub mod installer;
 pub mod latency;
 pub mod rgb;
 pub mod setup;
+pub mod steps;
 pub mod teardown;
 pub mod theme;
 pub mod urepo;
