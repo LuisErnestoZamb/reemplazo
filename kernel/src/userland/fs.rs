@@ -24,6 +24,7 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
+use super::driver_work::is_desktop;
 use super::process::{MAX_FDS, MAX_PROCS, decode_pid};
 use super::sched::current_pid;
 use super::slots;
@@ -89,6 +90,14 @@ pub(super) struct OpenFile {
     off: AtomicUsize,
 }
 
+/// Volume slot of the root directory's descriptors. `/` has no slot (it is not
+/// a valid entry path), and no slot index can be this: `filestore::SLOTS` is 32.
+const ROOT_SLOT: u8 = u8::MAX;
+
+fn is_root(entry: &OpenFile) -> bool {
+    entry.vslot.load(Ordering::Relaxed) == ROOT_SLOT
+}
+
 fn encode_fd(index: usize) -> u64 {
     FD_TAG | index as u64
 }
@@ -151,6 +160,32 @@ fn create(path: &[u8]) -> Result<usize, i64> {
     vfs::create(path)
 }
 
+/// The root opens read-only and lists the top-level names; it has no slot, so
+/// nothing that indexes the volume's slots ever sees it (see [`is_root`]).
+fn open_root(flags: u64) -> i64 {
+    if flags & ACCESS_MASK != O_RDONLY || flags & (O_CREAT | O_TRUNC | O_APPEND) != 0 {
+        return EPERM;
+    }
+    let (slot_decoded, _generation) = decode_pid(current_pid());
+    let pid_slot = match usize::try_from(slot_decoded) {
+        Ok(s) if s > 0 => s,
+        _ => return EINVAL,
+    };
+    let files = slots::files(pid_slot).into_iter().flatten();
+    for (local, entry) in files.enumerate() {
+        if entry.used.load(Ordering::Relaxed) != 0 {
+            continue;
+        }
+        entry.vslot.store(ROOT_SLOT, Ordering::Relaxed);
+        entry.flags.store(flags as u16, Ordering::Relaxed);
+        entry.off.store(0, Ordering::Relaxed);
+        entry.pid.store(slot_decoded, Ordering::Relaxed);
+        entry.used.store(1, Ordering::Relaxed);
+        return encode_fd(pid_slot * MAX_FDS + local) as i64;
+    }
+    EPERM
+}
+
 #[inline(never)]
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     if flags & !FLAG_MASK != 0 || flags & 3 == 3 {
@@ -164,6 +199,14 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
         Err(e) => return e,
     };
     // First, so that the answer does not tell what exists.
+    // The root is refused before the path is validated: `/` is not an entry.
+    if bytes == b"/" {
+        // Listing the whole volume is the desktop's; any other program gets EPERM.
+        if !is_desktop(current_pid()) {
+            return EPERM;
+        }
+        return open_root(flags);
+    }
     if let Err(e) = access::check(bytes) {
         return e;
     }
@@ -225,6 +268,9 @@ fn sys_close(fd: u64) -> i64 {
         return EINVAL;
     };
     entry.used.store(0, Ordering::Relaxed);
+    if is_root(entry) {
+        return 0;
+    }
     let slot = entry.vslot.load(Ordering::Relaxed) as usize;
     if is_being_written(slot) || storage::is_saved(slot) {
         return 0;
@@ -244,6 +290,9 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     let Some(entry) = find_fd(fd, current_pid()) else {
         return EINVAL;
     };
+    if is_root(entry) {
+        return EPERM;
+    }
     let flags = entry.flags.load(Ordering::Relaxed);
     if !readable(flags) {
         return EPERM;
@@ -308,6 +357,9 @@ fn sys_stat(fd: u64, out: u64, len: u64) -> i64 {
     let Some(entry) = find_fd(fd, current_pid()) else {
         return EINVAL;
     };
+    if is_root(entry) {
+        return EPERM;
+    }
     if len < vfs::STAT_LEN as u64 || len > userptr::MAX_IO_LEN as u64 {
         return EINVAL;
     }
@@ -329,6 +381,9 @@ fn sys_seek(fd: u64, offset: i64, whence: u64) -> i64 {
     let Some(entry) = find_fd(fd, current_pid()) else {
         return EINVAL;
     };
+    if is_root(entry) {
+        return EPERM;
+    }
     let base = match whence {
         SEEK_SET => 0,
         SEEK_CUR => entry.off.load(Ordering::Relaxed) as i64,
@@ -355,6 +410,9 @@ fn sys_truncate(fd: u64, len: u64) -> i64 {
     let Some(entry) = find_fd(fd, current_pid()) else {
         return EINVAL;
     };
+    if is_root(entry) {
+        return EPERM;
+    }
     if !writable(entry.flags.load(Ordering::Relaxed)) {
         return EPERM;
     }
@@ -463,7 +521,12 @@ fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
     let mut staged = [0u8; vfs::MAX_FILES * vfs::DIRENT_LEN];
     let cap = (len as usize).min(staged.len());
     let slot = entry.vslot.load(Ordering::Relaxed) as usize;
-    let n = match vfs::readdir(slot, &mut staged[..cap]) {
+    let listed = if is_root(entry) {
+        vfs::readdir_root(&mut staged[..cap])
+    } else {
+        vfs::readdir(slot, &mut staged[..cap])
+    };
+    let n = match listed {
         Ok(n) => n,
         Err(e) => return e,
     };
