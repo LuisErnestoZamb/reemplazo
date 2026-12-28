@@ -97,12 +97,12 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 45] = [
 
 /// The `smoke-user` **std step**'s marker chain (issue #17), in emission
 /// order: the network-free `demo` boot prefix (the same nine boot markers
-/// `stdhello-test` asserts), the ELF/entry proof, then the five markers
+/// `stdhello-test` asserts), the ELF/entry proof, then the six markers
 /// the patched-`std` consumer prints itself, then the kernel's exit
 /// marker. The consumer is `user/stdpal/examples/std-smoke.rs`, staged
 /// through `user/stdpal/link-harness/run.py --emit` — the ONE link gate
 /// (issue #11) — so a `e_entry=0` husk can never reach this chain.
-pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 17] = [
+pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 18] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -118,6 +118,7 @@ pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 17] = [
     "STD_LINKED_ALLOC_OK",
     "STD_LINKED_FS_OK",
     "STD_LINKED_THREAD_OK",
+    "STD_LINKED_TIME_OK",
     "STD_LINKED_EXIT_OK",
     "USER_RETURN_OK",
 ];
@@ -1011,13 +1012,13 @@ mod tests {
 
     /// Issue #17's std-step chain, pinned entry by entry: the
     /// network-free `demo` boot prefix (the `stdhello-test` markers), the
-    /// ELF/entry proof, the patched-`std` consumer's five markers **in
+    /// ELF/entry proof, the patched-`std` consumer's six markers **in
     /// emission order** (`std-smoke.rs` prints exactly these), and the
     /// kernel's exit marker. A silent edit to either side — the chain
     /// here or the consumer's `println!`s — turns this red.
     #[test]
     fn smoke_user_std_chain_is_pinned_in_emission_order() {
-        let expected: [&str; 17] = [
+        let expected: [&str; 18] = [
             "BOOT_OK",
             "VGA_OK",
             "FB_OK",
@@ -1033,6 +1034,7 @@ mod tests {
             "STD_LINKED_ALLOC_OK",
             "STD_LINKED_FS_OK",
             "STD_LINKED_THREAD_OK",
+            "STD_LINKED_TIME_OK",
             "STD_LINKED_EXIT_OK",
             "USER_RETURN_OK",
         ];
@@ -1054,7 +1056,7 @@ mod tests {
                 .iter()
                 .all(|marker| marker.starts_with("STD_LINKED_"))
         );
-        assert_eq!(exit - run, 6);
+        assert_eq!(exit - run, 7);
     }
 
     /// The step must be **wired**, not merely implemented: `smoke_user`
