@@ -38,6 +38,18 @@ pub(crate) const TYPED: [&str; 4] = [EMAIL, GOOD, SECOND, WRONG];
 /// What an older system left on a disk. Not a credential of anything.
 pub(crate) const OLD_CREDENTIAL: &str = "lane.old-session.0000";
 
+/// The only device without a driver of the lanes' usual machine: QEMU's screen.
+pub(crate) const VGA: PciId = PciId {
+    vendor: 0x1234,
+    device: 0x1111,
+    subsystem_vendor: 0x1af4,
+    subsystem: 0x1100,
+    class: 3,
+    subclass: 0,
+    prog_if: 0,
+    revision: 2,
+};
+
 /// The body of a login, to the last byte.
 fn login_json(code: &str) -> String {
     format!(r#"{{"email":"{EMAIL}","enrollment_code":"{code}"}}"#)
@@ -179,6 +191,10 @@ pub(crate) fn stage_lane_kernel(root: &Path) -> bool {
     true
 }
 
+/// Longer than any lane: a machine that sent its list would otherwise ask for
+/// drivers in the middle of something else.
+const QUIET_S: u32 = 3600;
+
 /// What the server does with one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reply {
@@ -186,7 +202,8 @@ pub(crate) enum Reply {
     Grant,
     /// 200 to a code, with a credential too long to be kept.
     GrantTooLong,
-    /// 200 to a list, with every device being prepared.
+    /// 200 to a list, with every device being prepared, and nothing to ask
+    /// for the rest of the lane.
     Preparing,
     Status(u16),
     /// 429, to wait these seconds.
@@ -221,7 +238,7 @@ impl Reply {
                 };
                 let devices: Vec<_> = request.devices().iter().map(device).collect();
                 let body = format!(r#"{{"schema":1,"devices":[{}]}}"#, devices.join(","));
-                (200, "Retry-After: 60\r\n".into(), body)
+                (200, format!("Retry-After: {QUIET_S}\r\n"), body)
             }
         };
         Some(format!(
@@ -275,8 +292,8 @@ impl Request {
             .ok_or(format!("not the login expected, on {}", self.path))
     }
 
-    /// The devices of a list, sent with `credential` and in the format of
-    /// `docs/driver-protocol.md` to the last byte.
+    /// The devices of a list, sent with `credential` and in the protocol's
+    /// format to the last byte.
     pub(crate) fn is_list(&self, credential: &str) -> Result<Vec<PciId>, String> {
         if self.path != "/drivers" || !self.has(credential) {
             return Err(format!("not a list with the credential, on {}", self.path));
@@ -433,17 +450,41 @@ impl Listener {
         }
     }
 
-    /// Wait for the request, answer it with `reply`, and stop listening.
-    pub(crate) fn answer(mut self, reply: Reply, limit: Duration) -> Result<Request, String> {
-        let request = self
-            .wait(limit, Request::find)
-            .map_err(|e| format!("no request for {reply:?}: {e}"))?;
-        if let (Some(bytes), Some(stdin)) = (reply.bytes(&request), &mut self.stdin) {
+    /// Wait for the next request, which [`Self::send`] is to answer.
+    pub(crate) fn request(&mut self, limit: Duration) -> Result<Request, String> {
+        self.wait(limit, Request::find)
+            .map_err(|e| format!("no request: {e}"))
+    }
+
+    fn send(&mut self, reply: Reply, request: &Request) -> Result<(), String> {
+        if let (Some(bytes), Some(stdin)) = (reply.bytes(request), &mut self.stdin) {
             // One write: openssl reads commands of its own at the start of each.
             stdin
                 .write_all(bytes.as_bytes())
                 .and_then(|()| stdin.flush())
                 .map_err(|e| format!("cannot answer: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Wait for the next request, answer it with `reply`, and go on listening.
+    pub(crate) fn answer_next(&mut self, reply: Reply, limit: Duration) -> Result<Request, String> {
+        let request = self.request(limit).map_err(|e| format!("{reply:?}: {e}"))?;
+        self.send(reply, &request)?;
+        Ok(request)
+    }
+
+    /// Wait for the last request, answer it with `reply`, and stop listening.
+    pub(crate) fn answer(mut self, reply: Reply, limit: Duration) -> Result<Request, String> {
+        let request = self.request(limit).map_err(|e| format!("{reply:?}: {e}"))?;
+        self.finish(reply, &request)?;
+        Ok(request)
+    }
+
+    /// Answer the last request with `reply`, and stop listening.
+    pub(crate) fn finish(mut self, reply: Reply, request: &Request) -> Result<(), String> {
+        self.send(reply, request)?;
+        if reply != Reply::Cut {
             // The machine hangs up when it has the answer. Until then the end
             // of the input would cut it short.
             let deadline = Instant::now() + START_TIMEOUT;
@@ -460,7 +501,7 @@ impl Listener {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        Ok(request)
+        Ok(())
     }
 }
 
@@ -474,17 +515,6 @@ impl Drop for Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const VGA: PciId = PciId {
-        vendor: 0x1234,
-        device: 0x1111,
-        subsystem_vendor: 0x1af4,
-        subsystem: 0x1100,
-        class: 3,
-        subclass: 0,
-        prog_if: 0,
-        revision: 2,
-    };
 
     fn arrived(path: &str, header: &str, body: &str) -> Vec<u8> {
         format!(
@@ -561,6 +591,39 @@ mod tests {
         assert!(!kernel[..kernel.find("\n}\n").expect("its end")].contains("features"));
     }
 
+    /// The roots in the kernel are the files whose hash `tls.rs` states, tried
+    /// in that order, and the account's host has only its own. ISRG Root X1
+    /// signs with RSA, so without `rsa` it would match no chain.
+    #[test]
+    fn the_pinned_roots_are_the_documented_ones() {
+        use sha2::{Digest, Sha256};
+        let root = repo_root();
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).expect(path);
+        let tls = read("kernel/src/tls.rs");
+        for (name, file) in [
+            ("ROOT_CA", "usertrust_ecc_ca.der"),
+            ("ISRG_ROOT_X1", "isrg_root_x1.der"),
+        ] {
+            let der = std::fs::read(root.join("kernel/src").join(file)).expect(file);
+            let hash: String = Sha256::digest(der)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let pin =
+                format!("/// sha256 = {hash}\nconst {name}: &[u8] = include_bytes!(\"{file}\");");
+            assert_eq!(tls.matches(&pin).count(), 1, "{file}");
+        }
+        assert_eq!(tls.matches("include_bytes!").count(), 2);
+        assert!(tls.contains("(crate::account::ROOT_CA, &[])"));
+        assert!(tls.contains("(ISRG_ROOT_X1, &[ROOT_CA])"));
+        let manifest = read("kernel/Cargo.toml");
+        let line = manifest
+            .lines()
+            .find(|line| line.starts_with("embedded-tls = "))
+            .expect("embedded-tls");
+        assert!(line.contains("\"rsa\""));
+    }
+
     #[test]
     fn a_request_is_read_once_it_is_whole() {
         let body = login_json(GOOD);
@@ -597,7 +660,7 @@ mod tests {
         let reply = |reply: Reply| reply.bytes(&request);
         let list = reply(Reply::Preparing).expect("an answer");
         let (head, json) = list.split_once("\r\n\r\n").expect("a head");
-        assert_eq!(header(head, "Retry-After"), Some("60"));
+        assert_eq!(header(head, "Retry-After"), Some("3600"));
         assert!(driver_wire::answer::parse(json.as_bytes(), &[VGA]).is_ok());
         let busy = reply(Reply::TooMany(5)).expect("an answer");
         assert!(busy.starts_with("HTTP/1.1 429 ") && busy.contains("\r\nRetry-After: 5\r\n"));

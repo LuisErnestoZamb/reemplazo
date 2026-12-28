@@ -129,7 +129,7 @@ pub(crate) fn hash_string(hasher: &mut Sha256, bytes: &[u8]) {
 /// (continuous across packets — RFC4253 §6.3 says IVs pass from one
 /// packet to the next, so it is never re-created per packet) plus the
 /// HMAC-SHA256 key. `aes128-ctr` and `aes256-ctr` are both negotiable
-/// (§B.3), hence the two arms.
+/// (see `ssh-wire`), hence the two arms.
 pub(crate) enum AesCtr {
     C128(Ctr128BE<Aes128>),
     C256(Ctr128BE<Aes256>),

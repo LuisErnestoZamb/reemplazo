@@ -1,5 +1,5 @@
 //! Pure wire logic for the AHCI (SATA Advanced Host Controller
-//! Interface) disk driver (docs/hardware.md "AHCI").
+//! Interface) disk driver.
 //!
 //! Everything about the controller that can be decided without touching
 //! hardware lives here: the HBA/port register map ([`reg`]), PxIS/PxTFD

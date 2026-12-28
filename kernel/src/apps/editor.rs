@@ -1,8 +1,8 @@
-//! Milestone A2 (docs/ai-client.md §5, §7): the in-memory text editor.
+//! Milestone A2: the in-memory text editor.
 //!
 //! - Buffer: [`editorbuf::Buffer`] — the from-scratch gap buffer with
 //!   its own adversarial host suite (exceptions (a)+(b), recorded in
-//!   §5 and in that crate's docs).
+//!   that crate's docs).
 //! - Rendering: through A1's screen layer via [`VgaBackend`] — the
 //!   *same* ratatui path `apps::tui` uses (one rendering path for the
 //!   whole apps layer, no fork). Line-number gutter + text viewport
@@ -139,7 +139,7 @@ const AI_MIN_COLS: usize = 64;
 const AI_MIN_ROWS: usize = 6;
 /// Bound on the line quoted into an `ai apply` request (bytes, cut at a
 /// char boundary): a 1 MiB line must not become a 1 MiB request body
-/// (docs/ai-client.md §8 — bounded memory).
+/// (bounded memory).
 const QUOTE_CAP: usize = 96;
 
 /// One retained document: the buffer plus the caret that outlive an

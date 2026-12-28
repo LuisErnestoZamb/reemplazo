@@ -5,9 +5,8 @@
 //! increments. Every user buffer is validated before it is touched and every
 //! loop is bounded by the ABI's 64 KiB I/O cap.
 
-use core::cell::UnsafeCell;
-
-use super::super::process::{MAX_PROCS, decode_pid};
+use super::super::process::decode_pid;
+use super::super::slots;
 use super::userptr;
 
 const PAGE_SIZE: u64 = mmpolicy::PAGE_SIZE;
@@ -43,7 +42,7 @@ pub(super) fn sys_random_bytes(buf: u64, len: u64) -> i64 {
 }
 
 #[derive(Clone, Copy)]
-struct AlignedMapping {
+pub(in crate::userland) struct AlignedMapping {
     used: bool,
     pid: u32,
     address: u64,
@@ -52,38 +51,8 @@ struct AlignedMapping {
     backing_len: u64,
 }
 
-impl AlignedMapping {
-    const EMPTY: Self = Self {
-        used: false,
-        pid: 0,
-        address: 0,
-        requested_len: 0,
-        backing_base: 0,
-        backing_len: 0,
-    };
-}
-
-struct AlignedCell(UnsafeCell<[AlignedMapping; MAX_PROCS * MAX_ALIGNED_PER_PROC]>);
-
-// SAFETY: every access is scoped by `with_aligned`, which masks interrupts on
-// the single boot core. No reference escapes the closure and user code cannot
-// run while the table is borrowed.
-unsafe impl Sync for AlignedCell {}
-
-static ALIGNED: AlignedCell = AlignedCell(UnsafeCell::new(
-    [AlignedMapping::EMPTY; MAX_PROCS * MAX_ALIGNED_PER_PROC],
-));
-
-fn with_aligned<R>(
-    f: impl FnOnce(&mut [AlignedMapping; MAX_PROCS * MAX_ALIGNED_PER_PROC]) -> R,
-) -> R {
-    let flags = crate::heap::save_and_disable();
-    // SAFETY: see AlignedCell. int 0x80 already runs with IF=0; save/restore
-    // also preserves callers that entered with IF clear.
-    let result = f(unsafe { &mut *ALIGNED.0.get() });
-    crate::heap::restore(flags);
-    result
-}
+/// Those of one process. All zeros is none.
+pub(in crate::userland) type AlignedMappings = [AlignedMapping; MAX_ALIGNED_PER_PROC];
 
 /// `mem_map_aligned(len, align, flags)`: anonymous zero-filled user-RW memory
 /// with power-of-two alignment. Only flag value zero exists. Above page
@@ -105,18 +74,10 @@ pub(super) fn sys_mem_map_aligned(len: u64, align: u64, flags: u64) -> i64 {
     if pid == 0 || slot == 0 {
         return super::EPERM;
     }
-    with_aligned(|records| {
-        let start = slot as usize * MAX_ALIGNED_PER_PROC;
-        let Some(records) = records.get_mut(start..start + MAX_ALIGNED_PER_PROC) else {
+    slots::with_aligned(slot as usize, |records| {
+        let Some(records) = records else {
             return super::EPERM;
         };
-        // A recycled PID slot cannot inherit a prior lifetime's records. The
-        // real mapping teardown is owned by mm; this only retires stale keys.
-        for record in records.iter_mut() {
-            if record.used && record.pid != pid {
-                record.used = false;
-            }
-        }
         let Some(free) = records.iter().position(|record| !record.used) else {
             return super::ENOMEM;
         };
@@ -164,23 +125,19 @@ pub(super) fn sys_mem_map_aligned(len: u64, align: u64, flags: u64) -> i64 {
 pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
     let pid = super::super::sched::current_pid();
     let (slot, _generation) = decode_pid(pid);
-    with_aligned(|records| {
-        let start = slot as usize * MAX_ALIGNED_PER_PROC;
-        let found = records
-            .get(start..start + MAX_ALIGNED_PER_PROC)
-            .and_then(|records| {
-                records.iter().position(|record| {
-                    record.used
-                        && record.pid == pid
-                        && record.address == address
-                        && record.requested_len == len
-                })
-            });
-        if let Some(index) = found {
-            let record = records[start + index];
+    slots::with_aligned(slot as usize, |records| {
+        let found = records.and_then(|records| {
+            records.iter_mut().find(|record| {
+                record.used
+                    && record.pid == pid
+                    && record.address == address
+                    && record.requested_len == len
+            })
+        });
+        if let Some(record) = found {
             let result = super::mm::sys_munmap(record.backing_base, record.backing_len);
             if result == 0 {
-                records[start + index].used = false;
+                record.used = false;
             }
             result
         } else {

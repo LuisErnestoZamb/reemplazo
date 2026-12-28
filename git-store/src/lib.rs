@@ -1,5 +1,5 @@
-//! git **local object store** formats — milestone G4/G5 of
-//! docs/git-ssh-deps.md §A.4: loose objects (encode + decode), tree
+//! git **local object store** formats — milestone G4/G5:
+//! loose objects (encode + decode), tree
 //! serialization, commit objects, the v2 index and refs/HEAD.
 //!
 //! The fetch side (`git-pack`) already owns *decoding* a pack into

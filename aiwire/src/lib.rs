@@ -1,5 +1,5 @@
-//! Chat API wire types for the AI client (milestone A3 of
-//! docs/ai-client.md §2, §6): an OpenAI-compatible `POST
+//! Chat API wire types for the AI client (milestone A3):
+//! an OpenAI-compatible `POST
 //! /v1/chat/completions` request builder, the non-streaming response
 //! parse, the streaming chunk parse and a from-scratch SSE line parser.
 //!
@@ -8,12 +8,12 @@
 //! Everything with wire input lives in a pure, host-tested crate — the
 //! same split as `git-pktline`/`ssh-wire`/`editorbuf`. JSON itself is
 //! **not** hand-rolled: `serde_json` + `serde` are the reviewed
-//! adoptation of docs/ai-client.md §2 (official `no_std` + `alloc`,
+//! adoptation (official `no_std` + `alloc`,
 //! de-facto standard, RustSec-clean, MIT/Apache-2.0), pinned in
 //! `Cargo.lock`. The **SSE parser**, by contrast, is from-scratch under
 //! dependency-policy exception (a): every known SSE crate
 //! (`eventsource-stream`, `reqwest-eventsource`) needs `futures`/`std`,
-//! while the format is ~40 lines of line framing (§3 of the doc); the
+//! while the format is ~40 lines of line framing; the
 //! adversarial suite below is the bar that justifies it.
 //!
 //! # Failure model

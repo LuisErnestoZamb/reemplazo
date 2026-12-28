@@ -1,11 +1,11 @@
 //! git wire framing: **pkt-line** decoding/encoding and the v0
 //! smart-HTTP `git-upload-pack` advertisement, for the `git ls-remote`
-//! milestone (G1 of docs/git-ssh-deps.md).
+//! milestone (G1).
 //!
 //! From-scratch under the skill's exception (a): `gix-packetline` is
 //! std-only (`bstr`/`faster-hex` force it) and the no_std-looking
-//! alternatives are weeks old and unaudited (docs/git-ssh-deps.md
-//! §A.2). The format is fully specified by git's pack-protocol and
+//! alternatives are weeks old and unaudited. The format
+//! is fully specified by git's pack-protocol and
 //! http-protocol docs; every path here is adversarially tested —
 //! [`decode`] is fed one byte at a time in the tests.
 //!

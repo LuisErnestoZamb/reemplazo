@@ -42,6 +42,8 @@ pub const SECTORS: u32 = RECORD_SECTORS * 2 * (SLOTS as u32 + 1);
 pub const PARTITION_SECTORS: u32 = SECTORS.next_multiple_of(2048);
 
 const MAGIC: [u8; 8] = *b"RZFILE1\0";
+/// How a header of any version starts.
+const ANY_VERSION: &[u8] = b"RZFILE";
 // Header fields, little endian.
 const SEQ: usize = 8;
 const KIND: usize = 16;
@@ -152,6 +154,24 @@ fn load(disk: &impl Disk, slot: usize, copy: u32, buf: &mut Buffer) -> Option<Cu
         kind,
         path_crc: crc32(&buf[PATH..PATH + path_len]),
     })
+}
+
+/// Is the partition full of something that was there before it, as when it is
+/// made out of a piece of another one? Then no copy of any file or of the
+/// session starts like ours, and some are not blank. A single one that is
+/// ours, of whatever version, or that cannot be read, is a store somebody uses.
+pub fn is_foreign(disk: &impl Disk) -> bool {
+    let mut header = [0; SECTOR];
+    let mut blank = true;
+    for slot in 0..=SESSION {
+        for copy in 0..2 {
+            if !disk.read(place(slot, copy), &mut header) || header.starts_with(ANY_VERSION) {
+                return false;
+            }
+            blank &= header.iter().all(|&byte| byte == 0);
+        }
+    }
+    !blank
 }
 
 /// Read again a copy that was good a moment ago.

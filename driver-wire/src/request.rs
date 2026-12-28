@@ -1,4 +1,4 @@
-//! The list of devices without a driver (§ 1).
+//! The list of devices without a driver.
 
 use core::fmt::Write;
 

@@ -10,7 +10,7 @@
 
 use core::cell::UnsafeCell;
 
-use mmpolicy::steps::{LINE_BYTES, LOG_BYTES, Step, Steps};
+use mmpolicy::steps::{LINE_BYTES, LOG_BYTES, Mark, Step, Steps};
 
 use crate::userland::syscall::{EINVAL, EPERM};
 use crate::userland::{driver_work, sched, userptr};
@@ -36,6 +36,11 @@ pub(crate) fn push(step: Step) {
     if with(|steps| steps.push(step)) {
         serial_println!("step: [{}] {step}", step.mark().word());
     }
+}
+
+/// Call `f` with the newest `count` steps, oldest first.
+pub(crate) fn last(count: usize, mut f: impl FnMut(Mark, Step)) {
+    with(|steps| steps.last(count).for_each(|(mark, step)| f(mark, step)));
 }
 
 /// The newest lines that fit whole in `out`, for the desktop only: they are

@@ -2,9 +2,10 @@
 //! `openssl s_server` for many requests. It answers every list, and gives the
 //! packages, by what the lane says now.
 //!
-//! The packages are written here from `docs/driver-protocol.md`, apart from the
+//! The packages are written here from the protocol in `driver-wire/src/lib.rs`, apart from the
 //! code that reads them, and signed with a key made for each run. Their module
-//! is no driver: nothing loads one yet.
+//! is no driver: the system stores it, and refuses to start it.
+//! `driver_module` makes real ones, signed with the same key for other lanes.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -17,6 +18,14 @@ use super::*;
 
 /// As the lane's kernel has it (`kernel/src/account.rs`).
 const KEY_ID: u32 = 1;
+
+/// The same for the system's own checks, on this computer.
+pub(crate) fn trusted() -> driver_wire::package::Key {
+    driver_wire::package::Key {
+        id: KEY_ID,
+        public: public_key(),
+    }
+}
 
 fn key() -> &'static SigningKey {
     static KEY: OnceLock<SigningKey> = OnceLock::new();
@@ -71,36 +80,67 @@ impl Offer {
         let module: Vec<u8> = (0..MODULE)
             .map(|at| 0x80 | (at as u64 * 31 + at as u64 / 251 + self.build) as u8)
             .collect();
-        let hash: String = Sha256::digest(&module)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let Offer { vendor, device, .. } = *self;
-        let manifest = format!(
-            r#"{{"name":"hda","build":{},"driver_abi":1,"arch":"x86_64","module_sha256":"{hash}","module_size":{MODULE},"match":[{{"bus":"pci","vendor_id":"{vendor:04x}","device_id":"{device:04x}"}}],"uses":["mmio","dma","irq"],"channel":"{}","commit":"{}"}}"#,
-            self.build,
-            self.channel,
-            "a1".repeat(20),
-        );
-        let mut head = KEY_ID.to_le_bytes().to_vec();
-        head.extend((manifest.len() as u32).to_le_bytes());
-        head.extend((MODULE as u32).to_le_bytes());
-        let mut signed = b"reemplazo-driver-v1\n".to_vec();
-        signed.extend(&head);
-        signed.extend(manifest.as_bytes());
-        if self.fault == Fault::Signature {
-            signed.push(b' ');
-        }
-        let signature = key().sign(&signed).to_bytes();
-        [
-            b"RZDRV001",
-            &head[..],
-            &signature,
-            manifest.as_bytes(),
-            &module,
-        ]
-        .concat()
+        pack(&Contents {
+            name: "hda",
+            build: self.build,
+            driver_abi: 1,
+            device: (self.vendor, self.device),
+            channel: self.channel,
+            module: &module,
+            signature_is_good: self.fault != Fault::Signature,
+        })
     }
+}
+
+pub(crate) struct Contents<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) build: u64,
+    pub(crate) driver_abi: u32,
+    /// The PCI vendor and device it is for.
+    pub(crate) device: (u16, u16),
+    pub(crate) channel: &'a str,
+    pub(crate) module: &'a [u8],
+    pub(crate) signature_is_good: bool,
+}
+
+/// The bytes of a package.
+pub(crate) fn pack(contents: &Contents<'_>) -> Vec<u8> {
+    let Contents {
+        name,
+        build,
+        driver_abi,
+        device: (vendor, device),
+        channel,
+        module,
+        signature_is_good,
+    } = *contents;
+    let hash: String = Sha256::digest(module)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let manifest = format!(
+        r#"{{"name":"{name}","build":{build},"driver_abi":{driver_abi},"arch":"x86_64","module_sha256":"{hash}","module_size":{},"match":[{{"bus":"pci","vendor_id":"{vendor:04x}","device_id":"{device:04x}"}}],"uses":["mmio","dma","irq"],"channel":"{channel}","commit":"{}"}}"#,
+        module.len(),
+        "a1".repeat(20),
+    );
+    let mut head = KEY_ID.to_le_bytes().to_vec();
+    head.extend((manifest.len() as u32).to_le_bytes());
+    head.extend((module.len() as u32).to_le_bytes());
+    let mut signed = b"reemplazo-driver-v1\n".to_vec();
+    signed.extend(&head);
+    signed.extend(manifest.as_bytes());
+    if !signature_is_good {
+        signed.push(b' ');
+    }
+    let signature = key().sign(&signed).to_bytes();
+    [
+        b"RZDRV001",
+        &head[..],
+        &signature,
+        manifest.as_bytes(),
+        module,
+    ]
+    .concat()
 }
 
 /// What the service says now, and what it was asked.

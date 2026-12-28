@@ -13,7 +13,7 @@
 use super::drive::{Bench, Desk};
 use super::*;
 use crate::account_mock::{
-    self, EMAIL, GOOD, OLD_CREDENTIAL, Reply, Request, SECOND, TYPED, WRONG,
+    self, EMAIL, GOOD, Listener, OLD_CREDENTIAL, Reply, Request, SECOND, TYPED, WRONG,
 };
 
 pub(super) const TEXT_WINDOW: u64 = 0xb8000;
@@ -367,50 +367,74 @@ impl<'a> Console<'a> {
         self.expect("typed code", &[&format!("Codigo:  {code}_")])
     }
 
-    /// Sign in from an empty form with a code the service accepts. `saved` says whether this
-    /// machine has a disk for the session; without one the console warns.
-    pub(super) fn sign_in(&mut self, code: &str, saved: bool) -> Result<(), String> {
+    /// Sign in from an empty form, on a machine without a disk for the session.
+    /// The console warns, and Enter there sends the list.
+    pub(super) fn sign_in(&mut self, code: &str) -> Result<(), String> {
         self.type_licence(code)?;
-        self.granted(code, saved)
+        self.granted(code)
     }
 
     /// The rest of [`Self::sign_in`], once the code is typed.
-    pub(super) fn granted(&mut self, code: &str, saved: bool) -> Result<(), String> {
+    pub(super) fn granted(&mut self, code: &str) -> Result<(), String> {
         self.exchange("\n", Reply::Grant, "setup: sign-in Accepted")?
             .is_login(code)?;
-        if saved {
-            return self.observer.wait_line("session: saved", Instant::now());
-        }
         let memory = "session: not on the disk, only in memory";
         self.observer.wait_line(memory, Instant::now())?;
         let warning = [
             "la sesion no se pudo guardar en el disco",
             "reiniciar hara falta un codigo nuevo",
         ];
-        self.expect("not saved", &warning)?;
-        self.keys("\n")
+        self.expect("not saved", &warning)
     }
 
-    /// The console asks about the only device of QEMU's without a driver.
-    fn list(&mut self) -> Result<(), String> {
+    /// Sign in from an empty form, on a machine whose disk keeps the session.
+    /// Its list follows without a key, so whoever takes that already listens:
+    /// the listener returned, for `more` requests.
+    pub(super) fn sign_in_on_disk(&mut self, code: &str, more: u32) -> Result<Listener, String> {
+        self.type_licence(code)?;
+        let mut server = account_mock::listen(self.place.root, self.place.container, 1 + more)?;
+        let mark = self.mark();
+        self.keys("\n")?;
+        server
+            .answer_next(Reply::Grant, SIGN_IN_TIMEOUT)?
+            .is_login(code)?;
+        self.outcome(mark, "setup: sign-in Accepted")?;
+        self.observer.wait_line("session: saved", Instant::now())?;
+        Ok(server)
+    }
+
+    /// The same, and the service takes the list.
+    pub(super) fn sign_in_and_list(&mut self, code: &str) -> Result<(), String> {
+        let server = self.sign_in_on_disk(code, 1)?;
+        self.answer_list(server, Reply::Preparing)?;
+        self.list_taken(1)
+    }
+
+    /// The service gets the list and answers `reply`. The screen is looked at
+    /// before the answer: once the list arrived nothing holds it.
+    fn answer_list(&mut self, mut server: Listener, reply: Reply) -> Result<(), String> {
+        let request = server.request(SIGN_IN_TIMEOUT)?;
+        self.arrived(&request)?;
+        server.finish(reply, &request)
+    }
+
+    /// What arrived is what the screen shows: the only device of QEMU's without
+    /// a driver.
+    fn arrived(&mut self, request: &Request) -> Result<(), String> {
+        let devices = request.is_list(account_mock::credential())?;
+        if devices != [account_mock::VGA] {
+            return Err(format!("this was sent: {devices:?}"));
+        }
         let wanted = [
             "dispositivos sin driver",
-            "Video           1234:1111",
+            "Video           1234:1111  1af4:1100",
+            "03.00.00  02",
             "Se envian 1 de 1.",
             "USB no se envian",
-            "Enviar la lista?",
-            "S: enviarla   N o Esc: no enviarla",
+            "Enviando la lista...",
         ];
-        self.expect("list", &wanted)?;
+        self.expect("what was sent", &wanted)?;
         self.picture("account-list")
-    }
-
-    /// Say no to the list.
-    pub(super) fn decline_list(&mut self) -> Result<(), String> {
-        self.list()?;
-        let mark = self.mark();
-        self.keys("n")?;
-        self.outcome(mark, "setup: list declined")
     }
 
     /// Leave the monitor to somebody else: QEMU serves one connection.
@@ -418,65 +442,72 @@ impl<'a> Console<'a> {
         self.observer
     }
 
-    /// The same, as the help says that Escape does.
-    pub(super) fn decline_list_with_escape(&mut self) -> Result<(), String> {
-        self.list()?;
-        let mark = self.mark();
-        self.command("sendkey esc")?;
-        self.outcome(mark, "setup: list declined")
-    }
-
-    /// Send the list with `key`: what arrives is what the screen shows.
+    /// `key` on the screen before sends the list, or sends it again.
     fn send_list(&mut self, key: &str, reply: Reply, outcome: &str) -> Result<(), String> {
-        let request = self.exchange(key, reply, outcome)?;
-        let devices = request.is_list(account_mock::credential())?;
-        let [id] = devices[..] else {
-            return Err(format!("{} devices were sent", devices.len()));
-        };
-        let ids = format!(
-            "{:04x}:{:04x}  {:04x}:{:04x}",
-            id.vendor, id.device, id.subsystem_vendor, id.subsystem
-        );
-        let class = format!(
-            "{:02x}.{:02x}.{:02x}  {:02x}",
-            id.class, id.subclass, id.prog_if, id.revision
-        );
-        self.expect("what was sent", &[&ids, &class])
+        let server = account_mock::listen(self.place.root, self.place.container, 1)?;
+        let mark = self.mark();
+        self.keys(key)?;
+        self.answer_list(server, reply)?;
+        self.outcome(mark, outcome)?;
+        println!("account: {reply:?}: {outcome}");
+        Ok(())
     }
 
-    /// Send the list of `count` devices to a service that is already there.
-    pub(super) fn send_devices(&mut self, count: usize) -> Result<(), String> {
-        let wanted = format!("Se envian {count} de {count}.");
-        self.expect("list", &[&wanted, "Enviar la lista?"])?;
-        let mark = self.mark();
-        self.keys("s")?;
-        self.outcome(mark, "setup: list Accepted")?;
-        self.expect("list sent", &["Lista enviada", "Enter: continuar"])?;
-        self.keys("\n")
+    /// The service took the list of `count` devices, which no key sent. None is
+    /// needed to go on either, so whoever calls this sees what comes next.
+    pub(super) fn list_taken(&mut self, count: usize) -> Result<(), String> {
+        let deadline = Instant::now() + SIGN_IN_TIMEOUT;
+        self.observer.wait_line("setup: list Accepted", deadline)?;
+        let sent = format!("setup: {count} devices to send");
+        self.observer.wait_line(&sent, Instant::now())?;
+        let plural = if count == 1 { "" } else { "s" };
+        let step = format!("step: [listo] Lista enviada ({count} dispositivo{plural})");
+        self.observer
+            .wait_line(&step, Instant::now() + KEY_STEP_TIMEOUT)
+    }
+
+    /// The service fails when the list arrives, and Escape goes on without it,
+    /// as the help says.
+    pub(super) fn go_on_without_the_list(&mut self) -> Result<(), String> {
+        self.send_list("\n", Reply::Status(500), "setup: list ServerError(500)")?;
+        self.escape_from_the_list("El servidor respondio con un error")
+    }
+
+    fn escape_from_the_list(&mut self, why: &str) -> Result<(), String> {
+        self.expect(
+            "list not sent",
+            &[why, "R: reintentar   Esc: seguir sin enviarla"],
+        )?;
+        self.command("sendkey esc")
+    }
+
+    /// Nobody can be reached: the console tries to send the list by itself, says
+    /// why it could not, and Escape goes on.
+    pub(super) fn list_finds_nobody(&mut self) -> Result<(), String> {
+        self.outcome(0, "setup: list NoServer")?;
+        self.escape_from_the_list("No se encontro api.nidevaina.com")
     }
 
     /// The service does not know the credential any more: go to sign in again.
     fn refused_list(&mut self) -> Result<(), String> {
-        self.list()?;
-        self.send_list("s", Reply::Status(401), "setup: list Rejected")?;
+        self.send_list("\n", Reply::Status(401), "setup: list Rejected")?;
         let offer = [
             "Tu sesion ya no es valida",
-            "Enter: iniciar sesion",
+            "R: reintentar, con otro inicio de sesion",
             "Esc: seguir sin enviarla",
         ];
         self.expect("session refused", &offer)?;
-        self.keys("\n")?;
+        self.keys("r")?;
         self.expect("again", &["Correo:  _", "Esc: seguir sin cambiarla"])
     }
 
-    /// Signing in again with `code` leads back to the question.
+    /// The first session is refused, and `code` gives another.
     pub(super) fn sign_in_again(&mut self, code: &str) -> Result<(), String> {
         self.refused_list()?;
-        self.sign_in(code, false)
+        self.sign_in(code)
     }
 
-    /// Going on without signing in again neither asks about the list once more
-    /// nor takes it for a no.
+    /// Going on without signing in again does not send the list once more.
     pub(super) fn abandon_sign_in(&mut self) -> Result<(), String> {
         self.refused_list()?;
         let mark = self.mark();
@@ -551,9 +582,12 @@ impl<'a> Console<'a> {
     fn every_answer(&mut self) -> Result<(), String> {
         self.exchange("\n", Reply::Cut, "setup: sign-in NoAnswer")?
             .is_login(GOOD)?;
-        self.expect("cut connection", &["No llego la respuesta", HIDDEN])?;
+        self.expect(
+            "cut connection",
+            &["No llego la respuesta", "R: reintentar", HIDDEN],
+        )?;
         // The code was spent, as the message warns.
-        self.exchange("\n", Reply::Status(401), "setup: sign-in Rejected")?
+        self.exchange("r", Reply::Status(401), "setup: sign-in Rejected")?
             .is_login(GOOD)?;
         self.expect("used code", &["el codigo ya se uso", EMAIL, "Codigo:  _"])?;
 
@@ -586,20 +620,31 @@ impl<'a> Console<'a> {
         let spent = ["puede estar gastado", "Pide otro codigo", "Codigo:  _"];
         self.expect("useless session", &spent)?;
         self.type_code(SECOND)?;
-        self.granted(SECOND, false)
+        self.granted(SECOND)
     }
 }
 
 /// The code once it was sent.
 const HIDDEN: &str = "Codigo:  ******";
 
-/// The desktop starts empty, its menu lists every program, and one of them
-/// opens in a tab.
+/// The desktop starts empty, its menu lists every program that a person opens,
+/// and the first of them opens in a tab, if there is any.
 pub(super) fn tabs<'a>(bench: Bench<'a>, observer: &'a mut Observer) -> Result<Desk<'a>, String> {
     let mut desk = Desk::start(bench, observer)?;
     desk.home()?;
     desk.open_menu("menu")?;
     desk.nothing_started()?;
+    if desk
+        .shown
+        .menu
+        .as_ref()
+        .is_some_and(|menu| menu.rows.is_empty())
+    {
+        desk.key("esc")?;
+        desk.shown.menu = None;
+        desk.look("menu-closed")?;
+        return Ok(desk);
+    }
     desk.open_row(DRIVERS)?;
     desk.drivers("drivers")?;
     Ok(desk)
@@ -648,15 +693,22 @@ fn console(mut console: Console<'_>, case: &Case) -> Result<(), String> {
     if case.network {
         console.cancel_a_sign_in()?;
         console.every_answer()?;
-        console.list()?;
-        console.send_list("s", Reply::Cut, "setup: list NoAnswer")?;
-        let retry = ["No llego la respuesta", "Esc: seguir sin enviarla"];
+        console.send_list("\n", Reply::Cut, "setup: list NoAnswer")?;
+        let retry = [
+            "No llego la respuesta",
+            "error    Lista sin enviar",
+            "R: reintentar   Esc: seguir sin enviarla",
+        ];
         console.expect("cut list", &retry)?;
-        console.send_list("\n", Reply::Preparing, "setup: list Accepted")?;
-        console.expect("list sent", &["Lista enviada"])?;
-        console.keys("\n")?;
-        console.expect("at rest", &["Enter: usar otra cuenta"])?;
-        // Another account, or not: the same list is not asked about again.
+        // Without a new sign-in.
+        console.send_list("r", Reply::Preparing, "setup: list Accepted")?;
+        console.list_taken(1)?;
+        let rest = [
+            "listo    Lista enviada (1 dispositivo)",
+            "Enter: usar otra cuenta",
+        ];
+        console.expect("at rest", &rest)?;
+        // Another account, or not: the same list is not sent again.
         console.keys("\n")?;
         console.expect("another account", &["Correo:  _", "seguir sin cambiarla"])?;
         console.command("sendkey esc")?;

@@ -796,6 +796,12 @@ impl Compositor {
         }
     }
 
+    /// The windows, the topmost first.
+    pub(crate) fn topmost_first(&self) -> impl Iterator<Item = &Window> {
+        let order = self.order[..self.order_len].iter().rev();
+        order.filter_map(|slot| self.window(usize::from(*slot)))
+    }
+
     pub fn window(&self, slot: usize) -> Option<&Window> {
         self.windows.get(slot)?.as_ref()
     }

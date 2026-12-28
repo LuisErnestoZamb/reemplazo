@@ -44,8 +44,8 @@ static mut CSPRNG: core::mem::MaybeUninit<ChaCha12Rng> = core::mem::MaybeUninit:
 
 /// Four bytes from the seeded CSPRNG: the boot chain feeds these into
 /// smoltcp's `Config::random_seed` (its sPCG32 then draws TCP ISNs,
-/// source ports and DHCP transaction ids — docs/smoltcp-eval.md §5,
-/// condition R1), and TLS randomness flows through [`rng_fill`]
+/// source ports and DHCP transaction ids, so it must be seeded from
+/// here), and TLS randomness flows through [`rng_fill`]
 /// directly. See the module docs for the entropy caveats.
 pub(crate) fn boot_entropy() -> u32 {
     let mut b = [0u8; 4];

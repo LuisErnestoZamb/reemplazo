@@ -63,7 +63,7 @@ pub(super) fn preflight(files: &[PayloadFile<'_>]) -> Result<(), &'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// ustar walking (docs/installer.md §6.1)
+// ustar walking
 // ---------------------------------------------------------------------------
 
 /// The files of a downloaded `payload.tar` ([`mmpolicy::ustar::parse`]). One

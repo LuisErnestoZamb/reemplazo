@@ -1,0 +1,191 @@
+//! The menu of the square at the top right and the settings, on the real
+//! kernel: the computer goes off, its log is on the screen, and the SSH server
+//! stops and starts (issues #72 and #73).
+
+use super::drive::Desk;
+use super::*;
+
+pub(super) const LABEL: &str = "desktop-power-off";
+/// The rows of the square's menu, and of the question that takes its place.
+const POWER_OFF: usize = 0;
+const SETTINGS: usize = 2;
+const QUESTION: usize = 0;
+const YES: usize = 1;
+const NO: usize = 2;
+const OFF: &str = "power: off requested";
+/// Lines of the kernel's log that have to be in sight.
+const LOG_LINES: usize = 3;
+
+/// QEMU without `-no-reboot`: it ends when the machine goes off, and a machine
+/// that restarts instead boots again.
+pub(super) fn may_restart(args: &mut Vec<String>) -> Result<(), String> {
+    let before = args.len();
+    args.retain(|arg| arg != "-no-reboot");
+    match before - args.len() {
+        1 => Ok(()),
+        _ => Err("QEMU's command line has no -no-reboot".into()),
+    }
+}
+
+fn click_square(desk: &mut Desk<'_>) -> Result<(), String> {
+    desk.click_at(desk.shown.target(desk.width(), Hit::System))
+}
+
+/// Where a row of either menu is.
+fn row(desk: &Desk<'_>, index: usize) -> (i32, i32) {
+    let origin = Menu::system(desk.width(), 3).rows()[index].origin;
+    (origin.x.0 + 130, origin.y.0 + 16)
+}
+
+fn click_row(desk: &mut Desk<'_>, index: usize) -> Result<(), String> {
+    desk.click_at(row(desk, index))
+}
+
+fn open_settings(desk: &mut Desk<'_>) -> Result<(), String> {
+    click_square(desk)?;
+    click_row(desk, SETTINGS)
+}
+
+pub(super) fn power_off(desk: &mut Desk<'_>) -> Result<(), String> {
+    desk.home()?;
+    open_settings(desk)?;
+    let place = desk.settings()?;
+    desk.click_at(place.section(2))?;
+    desk.click_at(place.switch())?;
+    desk.park()?;
+    desk.kernel_log("kernel-log", LOG_LINES)?;
+    desk.key("esc")?;
+    desk.look("settings-closed")?;
+
+    // The first click asks, the second one is on the question.
+    click_square(desk)?;
+    click_row(desk, POWER_OFF)?;
+    click_row(desk, QUESTION)?;
+    click_row(desk, NO)?;
+    desk.park()?;
+    desk.look("not-off")?;
+    if desk.has_line(0, OFF) {
+        return Err("the computer goes off without a yes".into());
+    }
+
+    let how = say_yes(desk)?;
+    println!("{LABEL}: the machine is off, and QEMU ended: {how}");
+    Ok(())
+}
+
+/// Turn the machine off. Returns what the kernel said about how.
+pub(super) fn say_yes(desk: &mut Desk<'_>) -> Result<String, String> {
+    let mark = desk.mark();
+    click_square(desk)?;
+    click_row(desk, POWER_OFF)?;
+    let yes = row(desk, YES);
+    desk.press_last(yes)?;
+    desk.line(mark, OFF)?;
+    let how = desk.line(mark, "power: off via ")?;
+    ended(desk.observer)?;
+    let lines = &desk.observer.lines[mark..];
+    let restarted = |line: &&String| line.contains("reset") || line.contains("BOOT_OK");
+    if let Some(line) = lines.iter().find(restarted) {
+        return Err(format!("the machine restarted: {line}"));
+    }
+    let last = lines.iter().rfind(|line| line.starts_with("power: "));
+    if last.map(|line| line.trim_end()) != Some(&how) {
+        return Err(format!("the first try, {how:?}, was not enough: {last:?}"));
+    }
+    Ok(how)
+}
+
+/// QEMU closed its output.
+fn ended(observer: &mut Observer) -> Result<(), String> {
+    let deadline = Instant::now() + KEY_STEP_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match observer.rx.recv_timeout(remaining) {
+            Ok(line) => observer.record(line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err("QEMU still runs: the machine did not go off".into());
+            }
+        }
+    }
+}
+
+/// Stop and start the SSH server with its switch, more than once. `stopped` and
+/// `running` look at it from outside.
+pub(super) fn switch_ssh(
+    desk: &mut Desk<'_>,
+    stopped: impl Fn() -> Result<(), String>,
+    running: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    open_settings(desk)?;
+    let switch = desk.settings()?.switch();
+    for _ in 0..3 {
+        let mark = desk.mark();
+        desk.click_at(switch)?;
+        desk.line(mark, "sshd3: the person stops the service pid=")?;
+        stopped()?;
+        let mark = desk.mark();
+        desk.click_at(switch)?;
+        desk.line(mark, "sshd3: spawned pid=")?;
+        desk.line(mark, "SSHD_LISTEN_OK")?;
+        running()?;
+    }
+    desk.key("esc")?;
+    desk.park()?;
+    desk.look("ssh-switched")
+}
+
+/// Where the parts of the settings window are.
+pub(super) struct Settings {
+    /// Left, top and width of the window.
+    x: i32,
+    y: i32,
+    width: i32,
+}
+
+impl Settings {
+    /// In the middle of a panel of the desktop.
+    pub(super) fn new((left, top, width, height): (i32, i32, i32, i32)) -> Self {
+        let own = |room: i32, most: i32| (room - 48).min(most);
+        Settings {
+            x: left + (width - own(width, 900)) / 2,
+            y: top + (height - own(height, 480)) / 2,
+            width: own(width, 900),
+        }
+    }
+
+    fn section(&self, row: i32) -> (i32, i32) {
+        (self.x + 100, self.y + 48 + row * 36 + 18)
+    }
+
+    fn switch(&self) -> (i32, i32) {
+        (self.x + self.width - 40, self.y + 71)
+    }
+
+    /// Where the first line of the log is.
+    pub(super) fn log(&self) -> (i32, i32) {
+        (self.x + 208, self.y + 102)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_is_where_the_desktop_puts_it() {
+        // Read off a picture of the desktop, 1280x800, with nothing to say.
+        let place = Settings::new((4, 70, 1272, 726));
+        assert_eq!(place.section(2), (290, 331));
+        assert_eq!(place.switch(), (1050, 264));
+        assert_eq!(place.log(), (398, 295));
+    }
+
+    #[test]
+    fn a_restart_does_not_pass_for_off() {
+        let mut args = vec!["-m".to_string(), "-no-reboot".into()];
+        may_restart(&mut args).unwrap();
+        assert_eq!(args, ["-m"]);
+        assert!(may_restart(&mut args).is_err());
+    }
+}

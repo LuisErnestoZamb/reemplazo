@@ -1,4 +1,4 @@
-//! SSH wire codec — milestones S1+S2+S3 of docs/git-ssh-deps.md §B.4: the
+//! SSH wire codec — milestones S1+S2+S3: the
 //! RFC4253 identification banner (§4.2), the binary packet framing
 //! (§6, plaintext and encrypted), `SSH_MSG_KEXINIT` parse/encode
 //! (§7.1) and algorithm intersection, the `curve25519-sha256` KEXDH
@@ -13,7 +13,7 @@
 //! protocol glue over a wire format the RFCs specify byte for byte.
 //!
 //! From-scratch under the skill's dependency-policy exception (a),
-//! justified in docs/git-ssh-deps.md §B.2: `russh` is std-only
+//! justified because `russh` is std-only
 //! (`bytes`/`futures`/`aws-lc-rs` force it) and carries a 7-advisory
 //! history including packet-length OOM; RustCrypto's `ssh-protocol` is
 //! a 16-line WIP facade re-exporting `ssh-cipher`/`ssh-encoding`/
@@ -421,7 +421,7 @@ pub fn parse_kexinit(payload: &[u8]) -> Result<KexInit<'_>, KexError> {
     })
 }
 
-/// Our kex name-list (docs/git-ssh-deps.md §B.3: the minimal
+/// Our kex name-list (the minimal
 /// GitHub-compatible set — every algorithm here must be understood by
 /// `github.com:22` today). `ext-info-c` is not a key-exchange method:
 /// it is the RFC8308 signal that makes the server send
@@ -543,8 +543,8 @@ pub fn intersect(server: &KexInit<'_>) -> Negotiated {
     }
 }
 
-/// Which must-have agreement is missing (docs/git-ssh-deps.md §B.3 —
-/// S1 fails closed on any of them; there is no "continue anyway").
+/// Which must-have agreement is missing
+/// (S1 fails closed on any of them; there is no "continue anyway").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
     Kex,
@@ -574,7 +574,7 @@ impl Missing {
 }
 
 /// The S1 gate: every negotiated field must hold an algorithm we can
-/// actually implement (§B.1 primitives + `none`). Anything else —
+/// actually implement (the audited primitives + `none`). Anything else —
 /// including missing overlap — is a hard failure.
 pub fn check_must_have(n: &Negotiated) -> Result<(), Missing> {
     if n.kex != Some(KEX_CHOSEN) {
@@ -786,7 +786,7 @@ pub enum KexDhError {
     /// A field runs past the payload (or it is empty).
     Truncated,
     /// `K_S` is not `string "ssh-ed25519" || string` of exactly 32
-    /// key bytes (we negotiate only `ssh-ed25519`, docs §B.3).
+    /// key bytes (we negotiate only `ssh-ed25519`).
     BadHostKey,
     /// `f` is not exactly 32 bytes (RFC8731 §3: abort on any other
     /// length).
@@ -1133,8 +1133,7 @@ pub const AUTH_SERVICE: &[u8] = b"ssh-connection";
 /// account by the key, not by the user name (any name works); it is
 /// fixed so the signed request is reproducible and byte-tested.
 pub const AUTH_USER: &[u8] = b"git";
-/// The only public-key algorithm we negotiate, accept and sign with
-/// (docs/git-ssh-deps.md §B.3).
+/// The only public-key algorithm we negotiate, accept and sign with.
 pub const ED25519: &[u8] = b"ssh-ed25519";
 /// Raw ed25519 public keys and signatures are exactly these lengths.
 pub const ED25519_KEY_LEN: usize = 32;
@@ -1464,7 +1463,7 @@ pub fn parse_userauth_banner(payload: &[u8]) -> Result<UserAuthBanner<'_>, UserA
 }
 
 /// Parse a 32-byte ed25519 seed from hex text (the manual `ssh-auth`
-/// path, docs §B.4 row S3): ASCII whitespace at both ends is trimmed
+/// path): ASCII whitespace at both ends is trimmed
 /// (a file written by an editor usually ends in a newline), the rest
 /// must be exactly 64 hex digits. Both cases are accepted. The seed is
 /// secret key material — callers must never log it.
@@ -1899,7 +1898,7 @@ impl<'a> EncryptedRx<'a> {
 // connection with a bounded reason", never into a retry or a guess.
 
 /// The server's cipher list: exactly the one cipher the sshd
-/// implements (docs/git-ssh-deps.md §B.4 row S5). Our client lists
+/// implements. Our client lists
 /// `aes128-ctr` first, so the intersection stays there.
 pub const SERVER_ENCRYPTION_ALGORITHMS: &str = "aes128-ctr";
 
@@ -4351,8 +4350,8 @@ mod tests {
     //
     // Fixtures are **public halves only**: a key generated for this
     // test with `ssh-keygen -t ed25519` (its private half was never
-    // written anywhere), and github.com's published host key (docs
-    // §B.3), whose SHA-256 fingerprint GitHub publishes too.
+    // written anywhere), and github.com's published host key,
+    // whose SHA-256 fingerprint GitHub publishes too.
 
     /// Raw public key of the fixture.
     const FIXTURE_KEY: [u8; 32] = [

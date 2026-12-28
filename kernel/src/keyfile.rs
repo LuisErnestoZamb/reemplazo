@@ -1,4 +1,4 @@
-//! Manual SSH-auth key source (S3, docs/git-ssh-deps.md §B.4 row S3):
+//! Manual SSH-auth key source (S3):
 //! turn the `ssh-auth` shell builtin's single argument into a 32-byte
 //! ed25519 **seed**.
 //!
@@ -26,7 +26,7 @@
 //! OpenSSH **private-key files** (`-----BEGIN OPENSSH PRIVATE KEY-----`,
 //! which is what `~/.ssh/id_ed25519` actually is) are **not parsed
 //! here**. PEM parsing is the reason `ssh-key` exists as an option at
-//! all, and the S3 probe (recorded in docs/git-ssh-deps.md §B.2) found
+//! all, and the S3 probe found
 //! it would either drag a second dalek/sha2 generation into ring 0
 //! (`ssh-key 0.6.1`, needing a `force-soft` override to compile for
 //! `x86_64-unknown-none` at all) or require a pre-release

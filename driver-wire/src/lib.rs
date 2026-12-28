@@ -1,6 +1,6 @@
-//! The driver service as `docs/driver-protocol.md` defines it: what the system
-//! sends (§ 1), what it hears (§ 2), when it may ask again, what it remembers
-//! having asked, and whether a downloaded package can be trusted (§§ 3 and 4).
+//! The driver delivery protocol, version 1: what the system sends the driver
+//! service, what it hears, when it may ask again, what it remembers having
+//! asked, and whether a downloaded package can be trusted.
 //!
 //! Everything read here is untrusted input, from the network or from a disk.
 //! Nothing here loads a driver.

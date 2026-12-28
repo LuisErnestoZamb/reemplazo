@@ -1,5 +1,5 @@
 //! PIO-mode ATA block driver for the legacy primary channel — the
-//! installer's storage foundation (docs/installer.md, milestone `BLK_OK`).
+//! installer's storage foundation (milestone `BLK_OK`).
 //!
 //! Scope and documented limits:
 //!
@@ -11,14 +11,15 @@
 //!   reads: bounded polls, fail-closed, and a capacity check against the
 //!   IDENTIFY-reported sector count before any port is programmed.
 //! - **No ATAPI, no IRQ, no DMA.** A packet device (CD) answers
-//!   IDENTIFY with ERR and is skipped; IRQ14 stays masked by the PIC,
-//!   so every wait is a *bounded* poll ([`DISK_US`]; a missing
-//!   drive never spends it, its status reads 00h/FFh) — polling is
-//!   the whole protocol. Bus-master DMA (the PCI BM registers in BAR4)
-//!   is future work: it needs PCI BAR setup and only pays off once
-//!   throughput matters; the ATA `FLUSH CACHE` (0xE7) command for
-//!   drive-write-cache ordering is likewise future work (documented in
-//!   `fat::write`: crash consistency is not an FS2 goal).
+//!   IDENTIFY with ERR and is skipped (`crate::optical` ejects it);
+//!   IRQ14 stays masked by the PIC, so every wait is a *bounded* poll
+//!   ([`DISK_US`]; a missing drive never spends it, its status reads
+//!   00h/FFh) — polling is the whole protocol. Bus-master DMA
+//!   (the PCI BM registers in BAR4) is future work: it needs PCI BAR
+//!   setup and only pays off once throughput matters; the ATA
+//!   `FLUSH CACHE` (0xE7) command for drive-write-cache ordering is
+//!   likewise future work (documented in `fat::write`: crash consistency is
+//!   not an FS2 goal).
 //! - **Legacy fixed ports, no PCI BAR decoding.** The command block
 //!   lives at 0x1F0–0x1F7 and the control block at 0x3F6 —
 //!   ISA-compatible fixed addresses that any PC chipset's IDE
@@ -80,7 +81,7 @@ const MAGIC: &[u8] = b"reemplazo-disk-v1";
 /// a disk that carries this marker (fail-closed — an unmarked second disk is
 /// ignored, never wiped). Only on the install screen can a person allow
 /// another disk, with two typed words (D-62). The shell's `install <id>`
-/// (docs/installer.md §7.1) checks this same marker before it writes.
+/// checks this same marker before it writes.
 ///
 /// It doubles as the text the shell prints when it *refuses* an
 /// unmarked disk ([`TARGET_MARKER_TEXT`]) — one literal, so the
@@ -175,6 +176,7 @@ impl Drive {
         if end > u64::from(self.sectors) || end > 1 << 28 {
             return false;
         }
+        crate::optical::finish_on(PRIMARY_COMMAND);
 
         for i in 0..count {
             // `end` above bounds `lba + i` inside the LBA28 window.
@@ -261,6 +263,7 @@ impl Drive {
         if end > u64::from(self.sectors) || end > 1 << 28 {
             return false;
         }
+        crate::optical::finish_on(PRIMARY_COMMAND);
 
         for i in 0..count {
             // `end` above bounds `lba + i` inside the LBA28 window.
@@ -324,6 +327,7 @@ impl Drive {
 impl Drive {
     /// `FLUSH CACHE`: `true` once the drive's write cache is on the platters.
     fn flush(&self) -> bool {
+        crate::optical::finish_on(PRIMARY_COMMAND);
         // SAFETY: fixed primary-channel ports (module docs); single-core,
         // polling only. The alternate-status reads give the drive the 400 ns
         // it needs to answer the selection and the command.
@@ -376,7 +380,7 @@ pub(crate) fn probe() -> Option<Drive> {
 
 /// Both units on the primary channel that answer `IDENTIFY`, in unit
 /// order — the read-only inventory behind the shell's `disks`/`install`
-/// builtins (docs/installer.md §7.1). Unlike [`probe`]/[`probe_target`]
+/// builtins. Unlike [`probe`]/[`probe_target`]
 /// this neither prints nor filters on LBA0: an unmarked disk belongs in
 /// the *listing* (it just can never be installed onto — the marker
 /// check is the caller's, via [`has_magic`]/[`has_target_magic`]).
@@ -414,6 +418,7 @@ pub(crate) fn probe_target(source_unit: u8) -> Option<Drive> {
 /// drive answers, the device is not an ATA disk (ATAPI answers with
 /// ERR), or the identify data is implausible.
 fn identify(unit: u8) -> Option<Drive> {
+    crate::optical::finish_on(PRIMARY_COMMAND);
     // SAFETY: fixed primary-channel ports (module docs); byte-wide
     // access matches the register contract; single-core boot, IRQ14
     // masked (polling only). Returns the raw IDENTIFY words.
@@ -611,7 +616,8 @@ fn begin_command() -> Option<Locked<'static>> {
     TRANSFER.take()
 }
 
-/// Is a transfer half done?
+/// Is a transfer half done? An eject has its own answer,
+/// `optical::finish_on`.
 pub(crate) fn is_busy() -> bool {
     TRANSFER.is_taken()
 }

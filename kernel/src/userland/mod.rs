@@ -15,6 +15,7 @@
 // allow once both call sites exist.
 #![allow(dead_code)]
 
+pub mod access;
 pub mod apps;
 pub mod clip;
 pub mod console;
@@ -33,6 +34,7 @@ pub mod net;
 pub mod pipe;
 pub mod process;
 pub mod sched;
+mod slots;
 pub mod socket;
 pub mod spawn;
 pub mod storage;
@@ -62,6 +64,10 @@ pub(crate) fn boot_proof(mirror: bool) {
 #[inline(never)]
 pub(crate) fn process_exit(frame: *mut crate::idt::Frame, code: i64) -> *mut crate::idt::Frame {
     let pid = sched::current_pid();
+    if sched::leave_to_siblings(code) {
+        return sched::schedule(frame);
+    }
+    let code = sched::end_code(code);
     if spawn::has_parent(pid) {
         let _ = spawn::terminate(pid, code);
         return sched::schedule(frame);
@@ -119,6 +125,9 @@ fn tick_hook(frame: *mut crate::idt::Frame) -> *mut crate::idt::Frame {
 fn fault_hook(frame: *mut crate::idt::Frame, kind: &str) -> *mut crate::idt::Frame {
     // A fault has no user-supplied exit code; use the ABI's plain nonzero
     // failure status while keeping explicit Kill termination at status 0.
+    if sched::leave_to_siblings(1) {
+        return sched::schedule(frame);
+    }
     let pid = sched::current_pid();
     if !spawn::has_parent(pid) {
         storage::settle(); // as in `process_exit`

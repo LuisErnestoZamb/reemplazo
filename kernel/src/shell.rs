@@ -26,16 +26,16 @@
 //!
 //! `disks` lists the detected drives with their wipe-marker state;
 //! `install <device> yes` / `netinstall <device> yes` run the guided
-//! installer (docs/installer.md §7.1) against a **wipe-marked** disk
+//! installer against a **wipe-marked** disk
 //! only — device line first, explicit `yes` second, the marker check
 //! always (see [`guided_cmd`]; `crate::install` holds the flow both
 //! share with the boot proofs).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::install::{self, Payloads};
 use crate::netstack::{LinkState, Stack};
-use crate::{ata, keyboard, memory, pit, serial};
+use crate::{ata, clock, keyboard, memory, pit, serial};
 
 /// Absolute reset deadline for the unattended hardware shell, in
 /// `clock::now_ms()`. Zero disables it (QEMU and every boot proof).
@@ -369,6 +369,7 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
              \x20 ssh-auth <hex|path>         ssh publickey auth to github.com\n\
              disk & install:\n\
              \x20 disks                       list disks: id, model, size, wipe-marker state\n\
+             \x20 disks check <id> [write]    read speed and errors; write: try the log region\n\
              \x20 install <dev> yes           guided install onto a wipe-marked disk\n\
              \x20 netinstall <dev> yes        same, payload fetched over the network\n\
              \x20 netinstall-real <dev> yes   same, payload from api.github.com (HTTPS)\n\
@@ -491,10 +492,13 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
                 }
             }
         }
-        // Guided installer (docs/installer.md §7.1): a read-only
+        // Guided installer: a read-only
         // inventory, then the two write paths — same flow, same
         // fail-closed rules (see `guided_cmd`).
-        "disks" => list_disks(),
+        "disks" => match rest.strip_prefix("check") {
+            Some(rest) => check_disk(rest),
+            None => list_disks(),
+        },
         "install" => guided_cmd(stack, payloads, "install", rest),
         "netinstall" => guided_cmd(stack, payloads, "netinstall", rest),
         "netinstall-real" => guided_cmd(stack, payloads, "netinstall-real", rest),
@@ -526,7 +530,7 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Guided installer builtins (docs/installer.md §7.1): `disks`,
+// Guided installer builtins: `disks`,
 // `install <device> yes`, `netinstall <device> yes`
 // ---------------------------------------------------------------------------
 
@@ -617,6 +621,81 @@ fn list_disks() {
     }
 }
 
+/// `disks check <id> [write]`: how a disk works, for a machine that is far
+/// away. It only reads, except that `write` also tries the end of the log
+/// region ([`crate::logdisk::check_writing`]).
+fn check_disk(rest: &str) {
+    let mut words = rest.split_whitespace();
+    let (id, writes) = match (words.next(), words.next(), words.next()) {
+        (Some(id), None, None) => (id, false),
+        (Some(id), Some("write"), None) => (id, true),
+        _ => {
+            serial_println!("usage: disks check <device> [write]");
+            return;
+        }
+    };
+    // As in `list_disks`.
+    let mounted = crate::userland::storage::disks();
+    let found = if mounted.is_empty() {
+        ata::inventory(&crate::pci::scan_quiet())
+    } else {
+        Vec::new()
+    };
+    let Some((_, disk)) = mounted.iter().chain(&found).find(|(name, _)| name == id) else {
+        serial_println!("disks: no disk {id}");
+        return;
+    };
+    read_speed(id, disk);
+    if writes {
+        match crate::logdisk::check_writing(disk) {
+            Ok(()) => serial_println!("disks: {id} written, read back and restored"),
+            Err(why) => serial_println!("disks: {id} write check: {why}"),
+        }
+    }
+    let ata::Disk::PciIde(ide) = disk else {
+        return;
+    };
+    let (mode, health) = ide.state();
+    let count = |count: &AtomicU32| count.load(Ordering::Relaxed);
+    serial_println!(
+        "disks: {id} {mode:?}, {} errors, {} retries, {} resets since the start{}",
+        count(&health.errors),
+        count(&health.retries),
+        count(&health.resets),
+        if health.is_down() { ", given up" } else { "" }
+    );
+    if let Some((failure, lba)) = health.last() {
+        serial_println!("disks: {id} last error: {failure:02x?} at LBA {lba}");
+    }
+}
+
+fn read_speed(id: &str, disk: &ata::Disk) {
+    const PIECE: u32 = 128;
+    const PIECES: u32 = 32 * 2048 / PIECE;
+    const LONGEST_US: u64 = 3_000_000;
+    let mut buf = alloc::vec![0u8; PIECE as usize * 512];
+    // The ticks stand still while a command is polled with interrupts off.
+    let start = clock::counter();
+    let elapsed = || clock::counts_to_us(clock::counter() - start);
+    let mut read = 0;
+    let pieces = PIECES.min(disk.sectors() / PIECE);
+    while read < pieces && elapsed() < LONGEST_US {
+        if !disk.read_sectors(read * PIECE, &mut buf) {
+            serial_println!("disks: {id} does not read at LBA {}", read * PIECE);
+            return;
+        }
+        read += 1;
+    }
+    let ms = (elapsed() / 1_000).max(1);
+    let kib = u64::from(read) * u64::from(PIECE) / 2;
+    let tenths = kib * 10_000 / 1024 / ms;
+    serial_println!(
+        "disks: {id} read {kib} KiB in {ms} ms, {}.{} MiB/s",
+        tenths / 10,
+        tenths % 10
+    );
+}
+
 /// The one canonical device line — id, model, size, marker state —
 /// printed for every disk `disks` lists and for the device the guided
 /// builtins resolve, **before** anything may be written (AGENTS.md:
@@ -640,7 +719,7 @@ fn print_disk(cmd: &str, id: &str, disk: &ata::Disk, marker: Marker) {
 }
 
 /// Shared front half of `install` / `netinstall`
-/// (docs/installer.md §7.1): parse `<device> [yes]`, resolve the
+/// parse `<device> [yes]`, resolve the
 /// device, show its line, and refuse — **before any write** —
 /// everything that is not a confirmed, wipe-marked target. Only then
 /// does the real install run (`install::guided_install` or

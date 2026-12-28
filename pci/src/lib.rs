@@ -227,6 +227,15 @@ pub fn ide_channel(prog_if: u8, bars: [u32; 4], channel: usize) -> Option<IdeCha
     })
 }
 
+/// First port of channel 0's or 1's bus-master registers, for DMA. The
+/// controller has them if bit 7 of its programming interface says so; BAR4
+/// gives 16 ports, half for each channel, also when the rest is at ISA ports.
+pub fn ide_bus_master(prog_if: u8, bar4: u32, channel: usize) -> Option<u16> {
+    let base = u16::try_from(bar4 & !3).ok()?;
+    (prog_if & 0x80 != 0 && bar4 & 1 == 1 && base != 0 && base.is_multiple_of(16) && channel < 2)
+        .then_some(base + 8 * channel as u16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +414,24 @@ mod tests {
             [0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0], // absent device
         ] {
             assert_eq!(ide_channel(0x85, bars, 0), None, "{bars:x?}");
+        }
+    }
+
+    #[test]
+    fn dma_registers_are_half_of_bar4_for_each_channel() {
+        // The MacBook2,1 (native ports) and QEMU's PIIX3 (ISA ports).
+        assert_eq!(ide_bus_master(0x8F, 0x20A1, 0), Some(0x20A0));
+        assert_eq!(ide_bus_master(0x80, 0xC041, 1), Some(0xC048));
+        for (prog_if, bar4, channel) in [
+            (0x0F, 0x20A1, 0),      // no bus master
+            (0x8F, 0x0001, 0),      // unassigned
+            (0x8F, 0x20A0, 0),      // memory BAR
+            (0x8F, 0x20A9, 0),      // misaligned
+            (0x8F, 0x0001_20A1, 0), // beyond the 16-bit port space
+            (0x8F, 0xFFFF_FFFF, 0), // absent device
+            (0x8F, 0x20A1, 2),
+        ] {
+            assert_eq!(ide_bus_master(prog_if, bar4, channel), None);
         }
     }
 }
