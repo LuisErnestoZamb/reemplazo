@@ -2,15 +2,20 @@
 
 use super::*;
 
-use mmpolicy::latency::{Breach, may_be_the_host};
+use mmpolicy::latency::Breach;
 
 pub(crate) mod downloads;
 mod drive;
+pub(crate) mod driver_load;
+mod hotplug;
 pub(crate) mod installed;
+pub(crate) mod many;
 mod pointer;
 pub(crate) mod remote;
 mod screen;
 mod stalls;
+mod system;
+pub(crate) mod trial;
 pub(crate) mod video;
 use std::process::ChildStdin;
 use user_gpui::tab_strip::{Hit, Layout, Menu};
@@ -29,14 +34,6 @@ fn latency_breach<'a>(line: &'a str, kind: &str) -> Option<(Breach<&'a str>, u64
     };
     let times = number(line.rsplit_once("times=").map(|(_, times)| times));
     Some((breach, times))
-}
-
-/// How long the emulator's computer stopped the machine, from a `LAT_MAX` line.
-/// One that cannot be read excuses nothing.
-fn host_late(line: &str) -> u64 {
-    line.rsplit_once(" host=")
-        .and_then(|(_, us)| us.trim_end().strip_suffix("us")?.parse().ok())
-        .unwrap_or(0)
 }
 
 const VGA_TEXT_BYTES: usize = 80 * 25 * 2;
@@ -359,8 +356,8 @@ const BOOT_MARKERS: [&str; 11] = [
     "ELF_OK",
     "USER_RUN_OK",
 ];
-const BOOT_TIMEOUT: Duration = Duration::from_secs(40);
-const KEY_STEP_TIMEOUT: Duration = Duration::from_secs(15);
+const BOOT_TIMEOUT: Duration = Duration::from_secs(80);
+const KEY_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const MONITOR_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const WINDOW_MARKER: &str = "DESKTOP_WINDOW_OK";
 
@@ -571,7 +568,7 @@ impl Observer {
     /// The kernel's report of how long it left somebody waiting, up to now. It
     /// comes every few seconds. Any breach of a bound is an error.
     fn check_latency(&mut self, label: &str) -> Result<(), String> {
-        const REPORT: Duration = Duration::from_secs(12);
+        const REPORT: Duration = Duration::from_secs(30);
         self.drain();
         let mark = self.lines.len();
         let deadline = Instant::now() + REPORT;
@@ -585,25 +582,19 @@ impl Observer {
         let worst = self.lines.iter().rfind(|l| l.starts_with("LAT_MAX "));
         let worst = worst.map_or("", |line| line.trim_end());
         println!("{label}: {worst}");
-        self.breaches(host_late(worst))
+        self.breaches()
     }
 
-    /// Any wait over its bound is an error, but for the few that the emulator's
-    /// own computer explains; those are printed.
-    fn breaches(&self, host_us: u64) -> Result<(), String> {
+    /// Any wait over its bound is an error.
+    fn breaches(&self) -> Result<(), String> {
         for kind in ["irq", "sched", "input"] {
             let lines = self.lines.iter().map(|line| line.trim_end());
             let (breaches, times): (Vec<_>, Vec<_>) =
                 lines.filter_map(|line| latency_breach(line, kind)).unzip();
-            let times = times.into_iter().max().unwrap_or(0);
-            // A line that got lost may be the one that matters.
-            if times != breaches.len() as u64 || !may_be_the_host(&breaches, host_us) {
+            if let Some(times) = times.into_iter().max() {
                 return Err(format!(
-                    "somebody waited too long, {times} times ({kind}, host {host_us}us): {breaches:?}"
+                    "somebody waited too long, {times} times ({kind}): {breaches:?}"
                 ));
-            }
-            if !breaches.is_empty() {
-                println!("tolerated as a stall of the host: {kind} {breaches:?}");
             }
         }
         Ok(())
@@ -717,52 +708,90 @@ fn click(hmp: &mut Hmp) -> Result<(), String> {
 /// `desktoptest`: the desktop and its programs on an image without a disk
 /// (issue #42).
 pub(crate) fn desktoptest(root: &Path) -> bool {
+    crate::qemu::count_instructions();
     if !build::iso_desktop(root) {
         return false;
     }
-    let iso_dir = root.join("target/iso-root");
-    let container = vm_container(root, "desktoptest");
-    let Some(invocation) = qemu_invocation(root, &iso_dir.join("os.iso"), &container, &[], &[])
-    else {
-        return false;
-    };
-    let port = monitor_port(root);
-    let drive = |observer: &mut Observer, monitor_dir: &str| {
-        if !observer.wait_boot(Instant::now() + BOOT_TIMEOUT) {
-            return Err(
-                "boot markers incomplete (including the direct-RGB framebuffer proof)".into(),
-            );
+    let started = |label: &'static str,
+                   programs: &'static [&'static str],
+                   steps: &dyn Fn(&mut drive::Desk<'_>) -> Result<(), String>| {
+        let iso_dir = root.join("target/iso-root");
+        let container = vm_container(root, label);
+        let iso = iso_dir.join("os.iso");
+        let mut invocation =
+            qemu_invocation(root, &iso, &container, &[], &[]).ok_or("cannot prepare QEMU")?;
+        if label == many::LABEL {
+            many::less_memory(&mut invocation.1)?;
         }
-        let bench = drive::Bench {
-            port,
-            iso_dir: &iso_dir,
-            monitor_dir,
-            label: "desktoptest",
-            programs: &LANE_PROGRAMS,
-            tolerance: 0,
+        if label == system::LABEL {
+            system::may_restart(&mut invocation.1)?;
+        }
+        if label == hotplug::LABEL {
+            hotplug::only_usb(&mut invocation.1)?;
+        }
+        let port = monitor_port(root);
+        let drive = |observer: &mut Observer, monitor_dir: &str| {
+            if !observer.wait_boot(Instant::now() + BOOT_TIMEOUT) {
+                return Err(
+                    "boot markers incomplete (including the direct-RGB framebuffer proof)".into(),
+                );
+            }
+            let bench = drive::Bench {
+                port,
+                iso_dir: &iso_dir,
+                monitor_dir,
+                label,
+                programs,
+                tolerance: 0,
+            };
+            steps(&mut drive::Desk::start(bench, observer)?)
         };
-        interactions(&mut drive::Desk::start(bench, observer)?)
+        video::boot(root, &iso_dir, label, true, invocation, drive).map(drop)
     };
-    if let Err(e) = video::boot(root, &iso_dir, "desktoptest", true, invocation, drive) {
+    if let Err(e) = started("desktoptest", &LANE_PROGRAMS, &interactions) {
         eprintln!("desktoptest: FAIL — {e}");
         return false;
     }
+    if let Err(e) = started(system::LABEL, &LANE_PROGRAMS, &system::power_off) {
+        eprintln!("desktoptest: FAIL — {}: {e}", system::LABEL);
+        return false;
+    }
+    if let Err(e) = started(hotplug::LABEL, &LANE_PROGRAMS, &hotplug::interactions) {
+        eprintln!("desktoptest: FAIL — {}: {e}", hotplug::LABEL);
+        return false;
+    }
+    println!("desktoptest: one program after another: passed; now as many as the memory can hold");
+    let names = many::names();
+    if !build::iso_desktop_with_copies(root, names) {
+        return false;
+    }
+    if let Err(e) = started(many::LABEL, names, &many::interactions) {
+        eprintln!("desktoptest: FAIL — {}: {e}", many::LABEL);
+        return false;
+    }
     println!(
-        "desktoptest: PASS — nothing starts by itself; programs open, switch, save, crash and close alone, and give all their memory back"
+        "desktoptest: PASS — nothing starts by itself; programs open, switch, save, crash and close alone, and give all their memory back; the kernel's log is on the screen, and the computer goes off after a yes"
     );
     true
 }
 
-/// What the menu lists on the lanes' images, and on the one for people.
-const LANE_PROGRAMS: [&str; 2] = ["Drivers", "Testapp"];
-const USER_PROGRAMS: [&str; 1] = ["Drivers"];
+/// What the menu lists on the lanes' images, and on the one for people. The
+/// desktop leaves DRIVERS out of it, which every image has, so the lanes' have
+/// that program a second time, as DEVICES.
+const LANE_PROGRAMS: [&str; 2] = ["Devices", "Testapp"];
+const USER_PROGRAMS: [&str; 0] = [];
+/// With DRIVERS.
+const LANE_IMAGE_PROGRAMS: usize = LANE_PROGRAMS.len() + 1;
+const USER_IMAGE_PROGRAMS: usize = USER_PROGRAMS.len() + 1;
+/// The row and the tab of that program.
 const DRIVERS: usize = 0;
 const TESTAPP: usize = 1;
-/// The first line the kernel puts in `/NOTES.TXT`.
+/// The first line of a new file of TESTAPP.
 const NOTES_LINE: &str = "reemplazo user editor";
-const SAVED: &str = "testapp: saved /NOTES.TXT readback=ok";
-const SHORTENED: &str = "testapp: shortened /NOTES.TXT readback=ok";
+const SAVED: &str = "testapp: saved /APP/TESTAPP/NOTES.TXT readback=ok";
+const SHORTENED: &str = "testapp: shortened /APP/TESTAPP/NOTES.TXT readback=ok";
 const TEMPORARY: &str = "testapp: files are only in memory";
+const RENAMED: &str = "testapp: renamed /APP/TESTAPP/HELLO.TXT to /DOC/README.TXT";
 const SILENT: &str = "Testapp no respondía y se ha cerrado.";
 const CRASHED: &str = "Testapp ha fallado y se ha cerrado.";
 /// How often each program is opened and closed, and the menu.
@@ -786,7 +815,8 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
         .next()
         .and_then(|pid| pid.parse().ok())
         .ok_or("the kernel did not name the desktop's process")?;
-    desk.line(0, "apps: 2 programs in the boot module")?;
+    let listed = format!("apps: {LANE_IMAGE_PROGRAMS} programs in the boot module");
+    desk.line(0, &listed)?;
     std::thread::sleep(Duration::from_secs(5));
     desk.nothing_started()?;
     desk.home()?;
@@ -796,7 +826,8 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
     desk.look("home-after-esc")?;
     pointer::leaves_no_trail(desk)?;
 
-    // The menu lists the programs and starts none; Esc closes it.
+    // The menu lists the programs, without DRIVERS, and starts none; Esc
+    // closes it.
     desk.open_menu("menu")?;
     desk.key("esc")?;
     desk.shown.menu = None;
@@ -952,6 +983,30 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
         ));
     }
     desk.look("home-after-sleep")?;
+    let returned = stalls::waiting_threads(desk, &typed)?;
+    if returned.free != free[TESTAPP] {
+        return Err(format!(
+            "after waiting threads {} frames are free, not {}",
+            returned.free, free[TESTAPP]
+        ));
+    }
+    desk.look("home-after-threads")?;
+    let returned = stalls::everybody_computes(desk, &typed)?;
+    if returned.free != free[TESTAPP] {
+        return Err(format!(
+            "after everybody computed {} frames are free, not {}",
+            returned.free, free[TESTAPP]
+        ));
+    }
+    desk.look("home-after-computing")?;
+    let returned = own_files_only(desk, &typed)?;
+    if returned.free != free[TESTAPP] {
+        return Err(format!(
+            "after the questions {} frames are free, not {}",
+            returned.free, free[TESTAPP]
+        ));
+    }
+    desk.look("home-after-questions")?;
 
     desk.observer.drain();
     let count = |wanted: &str| {
@@ -973,11 +1028,65 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
     desk.observer.check_latency("desktoptest")
 }
 
-/// While TESTAPP computes for five seconds and answers nobody, the pointer
+/// TESTAPP can use its own files alone, and the documents only while it runs and
+/// after the person says yes in the desktop's question. From the home screen and
+/// back to it.
+fn own_files_only(desk: &mut drive::Desk<'_>, notes: &str) -> Result<drive::Returned, String> {
+    let refused = |desk: &mut drive::Desk<'_>, doc: i32| {
+        desk.says(
+            "shift-9",
+            &format!(
+                "testapp: outside read=-13 doc={doc} create=-13 unlink=-13 rename=-13 \
+                 spawn=-13 roots=-13"
+            ),
+        )
+    };
+    let up_refused = format!("{RENAMED} errno=-13");
+    desk.open_digit(TESTAPP)?;
+    desk.park()?;
+    desk.testapp("own-files", notes, Some(""))?;
+    refused(desk, -13)?;
+    desk.says("up", &up_refused)?;
+    // There is no folder for the downloads on this volume.
+    desk.says("shift-0", "testapp: folder errno=-14")?;
+
+    desk.ask_for_documents("asks")?;
+    desk.says("ret", "testapp: folder errno=-13")?;
+    desk.testapp("after-no", notes, Some("testapp: folder errno=-13"))?;
+    refused(desk, -13)?;
+
+    // What cannot be allowed yet does nothing, and neither do letters.
+    desk.ask_for_documents("asks-again")?;
+    let mark = desk.mark();
+    desk.press_button(drive::Button::Always)?;
+    desk.observer.type_byte(b'1')?;
+    desk.park()?;
+    desk.question("still-asks", drive::Button::No)?;
+    if desk.has_line(mark, "testapp: folder") {
+        return Err("the question was answered without the person".into());
+    }
+    desk.press_button(drive::Button::Once)?;
+    desk.line(mark, "testapp: folder /DOC errno=0")?;
+    desk.park()?;
+    desk.testapp("after-yes", notes, Some("testapp: folder /DOC errno=0"))?;
+    refused(desk, 0)?;
+    desk.says("up", RENAMED)?;
+    desk.close_tab(0)?;
+
+    // The yes was for that time.
+    desk.open_digit(TESTAPP)?;
+    desk.park()?;
+    desk.testapp("own-files-again", notes, Some(""))?;
+    refused(desk, -13)?;
+    desk.says("up", &up_refused)?;
+    desk.close_tab(0)
+}
+
+/// While TESTAPP computes for thirty seconds and answers nobody, the pointer
 /// moves, the menu opens and so does the tab of another program. From the home
 /// screen to a tab with DRIVERS alone. The answer is whether the shell ended
 /// TESTAPP: it does if two seconds go by without an answer, and how much was
-/// left of the five depends on the host.
+/// left of the twelve depends on the host.
 fn busy_program(desk: &mut drive::Desk<'_>) -> Result<bool, String> {
     desk.open_digit(TESTAPP)?;
     desk.point_plus()?;
@@ -995,7 +1104,7 @@ fn busy_program(desk: &mut drive::Desk<'_>) -> Result<bool, String> {
     if desk.has_line(mark, "testapp: cpu loop end") {
         return Err("the program was no longer busy: this proves nothing".into());
     }
-    desk.line(mark, "desktop: opened DRIVERS")?;
+    desk.line(mark, "desktop: opened DEVICES")?;
     desk.park()?;
     let ended = desk.has_line(mark, "desktop: TESTAPP did not answer");
     println!("desktoptest: the busy program was ended: {ended}");
@@ -1039,8 +1148,6 @@ mod tests {
         assert!(latency_breach("LAT_MAX irq=1us", "irq").is_none());
         let (cut, times) = latency_breach("LAT_BREACH irq=75", "irq").expect("a breach");
         assert_eq!((cut.us, cut.cause, times), (u64::MAX, "", u64::MAX));
-        assert_eq!(host_late("LAT_MAX irq=1us cause=2 host=107068us"), 107_068);
-        assert_eq!(host_late("LAT_MAX irq=1us cause=2 host=10"), 0);
     }
 
     #[test]

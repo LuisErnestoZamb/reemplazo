@@ -18,7 +18,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use super::syscall::{EINVAL, EPERM};
+use mmpolicy::access;
+
+use super::syscall::{EINVAL, ENOENT, EPERM};
 
 /// Longest accepted path, including the leading `/` (ABI cap).
 pub const MAX_PATH: usize = filestore::PATH_CAP;
@@ -309,7 +311,7 @@ pub fn finish_restore(new: bool) {
     if new {
         init();
     } else if !INIT.swap(true, Ordering::Relaxed) && find(b"/DOC").is_none() {
-        // Nothing can create a directory, and the editor lists this one.
+        // No program can create a directory, and the editor lists this one.
         seed(b"/DOC", Kind::Dir, b"");
     }
 }
@@ -342,20 +344,40 @@ pub fn path(slot: usize, out: &mut [u8; MAX_PATH]) -> usize {
     len
 }
 
-/// Look up `path`. `Err` uses the ABI's existing errnos; `EPERM` is
+/// Look up `path`: `ENOENT` when nothing has that name, `EINVAL` when the path
+/// is malformed. `EPERM` is
 /// reserved for escaping the volume via a directory slot.
 pub fn lookup(path: &[u8]) -> Result<usize, i64> {
     init();
     validate_path(path)?;
-    find(path).ok_or(EINVAL)
+    find(path).ok_or(ENOENT)
 }
 
 /// Create a new file slot. Only `Open(O_CREAT)` reaches this; the parent
-/// must be an existing directory (or the volume root). A path whose
-/// parent is a file is refused with `EPERM`.
+/// must be an existing directory (or the volume root), or that of a program's
+/// own files. A path whose parent is a file is refused with `EPERM`.
 pub fn create(path: &[u8]) -> Result<usize, i64> {
     init();
     validate_path(path)?;
+    make_app_root(path)?;
+    make(path, Kind::File)
+}
+
+/// Make the directory `/APP/<NAME>` with the first file that goes into it, and
+/// not before: each one takes a slot, and most programs keep no file.
+fn make_app_root(path: &[u8]) -> Result<(), i64> {
+    let Some(root) = access::app_root(path) else {
+        return Ok(());
+    };
+    for dir in [access::APP_DIR, root] {
+        if find(dir).is_none() {
+            make(dir, Kind::Dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn make(path: &[u8], kind: Kind) -> Result<usize, i64> {
     if find(path).is_some() {
         return Err(EINVAL);
     }
@@ -363,7 +385,7 @@ pub fn create(path: &[u8]) -> Result<usize, i64> {
         && slash > 0
     {
         let parent = &path[..slash];
-        let slot = find(parent).ok_or(EINVAL)?;
+        let slot = find(parent).ok_or(ENOENT)?;
         if SLOTS[slot].kind() != Some(Kind::Dir) {
             return Err(EPERM);
         }
@@ -371,7 +393,7 @@ pub fn create(path: &[u8]) -> Result<usize, i64> {
     for slot in SLOTS.iter() {
         if slot.used.load(Ordering::Relaxed) == 0 {
             slot.store_path(path);
-            slot.kind.store(Kind::File as u8, Ordering::Relaxed);
+            slot.kind.store(kind as u8, Ordering::Relaxed);
             slot.len.store(0, Ordering::Relaxed);
             slot.used.store(1, Ordering::Relaxed);
             return find(path).ok_or(EINVAL);
@@ -444,7 +466,7 @@ pub fn set_len(slot: usize, len: usize) -> Result<(), i64> {
 pub fn unlink(path: &[u8]) -> Result<(), i64> {
     init();
     validate_path(path)?;
-    let slot = find(path).ok_or(EINVAL)?;
+    let slot = find(path).ok_or(ENOENT)?;
     if kind(slot) != Some(Kind::File) {
         return Err(EPERM);
     }
@@ -459,17 +481,18 @@ pub fn rename(old: &[u8], new: &[u8]) -> Result<(), i64> {
     init();
     validate_path(old)?;
     validate_path(new)?;
-    let source = find(old).ok_or(EINVAL)?;
+    let source = find(old).ok_or(ENOENT)?;
     if kind(source) != Some(Kind::File) {
         return Err(EPERM);
     }
     if old == new {
         return Ok(());
     }
+    make_app_root(new)?;
     if let Some(slash) = new.iter().rposition(|byte| *byte == b'/')
         && slash > 0
     {
-        let parent = find(&new[..slash]).ok_or(EINVAL)?;
+        let parent = find(&new[..slash]).ok_or(ENOENT)?;
         if kind(parent) != Some(Kind::Dir) {
             return Err(EPERM);
         }
@@ -526,11 +549,20 @@ pub fn readdir(dir: usize, out: &mut [u8]) -> Result<usize, i64> {
         return Err(EINVAL);
     }
     let (prefix, plen) = SLOTS[dir].load_path();
-    let prefix = &prefix[..plen];
+    list(&prefix[..plen], Some(dir), out)
+}
+
+/// The volume root has no slot (`/` is not a valid entry path); its children
+/// are the names directly under it.
+pub fn readdir_root(out: &mut [u8]) -> Result<usize, i64> {
+    list(b"/", None, out)
+}
+
+fn list(prefix: &[u8], skip: Option<usize>, out: &mut [u8]) -> Result<usize, i64> {
     let cap = (out.len() / DIRENT_LEN).min(MAX_FILES);
     let mut used = 0usize;
     for (idx, slot) in SLOTS.iter().enumerate() {
-        if idx == dir || slot.used.load(Ordering::Relaxed) == 0 {
+        if Some(idx) == skip || slot.used.load(Ordering::Relaxed) == 0 {
             continue;
         }
         let (path, n) = slot.load_path();

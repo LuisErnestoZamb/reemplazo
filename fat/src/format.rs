@@ -1,5 +1,5 @@
 //! FAT16 **formatter** (mkfs) — the shared half of the installer's
-//! format step (docs/installer.md §8.1's xtask formatter, extracted so
+//! format step (xtask's formatter, extracted so
 //! kernel *and* xtask format through the same code, and the same host
 //! tests).
 //!
@@ -185,7 +185,7 @@ pub struct FormatOpts<'a> {
     /// count quarters those FAT probes — with a ~1.7 MB kernel payload
     /// that is the difference between millions and a few tens of
     /// thousands of sector reads (measured while landing the network
-    /// installer, docs/installer.md §8.4).
+    /// installer).
     pub min_sectors_per_cluster: u32,
 }
 

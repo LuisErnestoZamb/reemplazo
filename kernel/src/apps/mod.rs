@@ -1,5 +1,4 @@
-//! Full-screen application layer (docs/ai-client.md §4, milestones A1
-//! and A2).
+//! Full-screen application layer (milestones A1 and A2).
 //!
 //! Everything an app draws goes through [`screen`] — the off-screen
 //! cell buffer diffed into the VGA text buffer — and [`tui`] wraps
@@ -9,8 +8,7 @@
 //! `VgaBackend`.
 //!
 //! These modules move to userland behind syscalls when that milestone
-//! lands (documented in docs/ai-client.md §1 — deliberate, not an
-//! accident).
+//! lands (deliberate, not an accident).
 
 pub mod ai;
 pub mod editor;

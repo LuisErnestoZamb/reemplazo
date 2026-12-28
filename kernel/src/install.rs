@@ -1,17 +1,16 @@
-//! Milestones **I1** (docs/installer.md §3.2, §4, §8.3), **I2**
-//! (§6, §8.4) and **I1b** (§4, §8.6): the install-to-disk flow
+//! Milestones **I1**, **I2** and **I1b**: the install-to-disk flow
 //! (`INST_OK`), the network installer (`NETINST_OK`) and the GRUB boot
 //! code that makes the installed target **bootable on its own**.
 //!
 //! Given the *source* disk (the FS1/FS2 volume — already proven by
 //! `crate::fs::prove`) and a *target* disk found by
 //! [`ata::probe_target`], the offline flow is exactly
-//! docs/installer.md's layout and ordering:
+//! this layout and ordering:
 //!
 //! 1. **GPT** — protective MBR + primary/backup headers with CRC32
 //!    (the `gptwire` crate, adversarially host-tested), p1 =
 //!    `bios_grub` 1 MiB @ 1 MiB, p2 = Microsoft Basic Data taking the
-//!    rest of the disk (§3.2's table), then **re-read and validated
+//!    rest of the disk, then **re-read and validated
 //!    through the same parser** — so `INST_OK` asserts what landed on
 //!    the device, not what we meant to write.
 //! 2. **Format p2 FAT16** — `fat::format_fat16`, the formatter shared
@@ -29,14 +28,14 @@
 //!    `xtask iso`); `install_grub` writes `core.img` to p1 with the
 //!    block list patched to p1's first LBA, then `boot.img` to LBA0
 //!    with a hybrid partition table and the same LBA patched in
-//!    (`grub-bios-setup`'s write sequence except for that table,
-//!    §4/§8.6), and reads both back. GRUB boot code is the **commit point** and goes last.
+//!    (`grub-bios-setup`'s write sequence except for that table),
+//!    and reads both back. GRUB boot code is the **commit point** and goes last.
 //!
 //! ## I2: the network installer (`NETINST_OK`)
 //!
 //! [`netprove`] runs **after the boot network chain** (it needs the
 //! NIC), with the same target rules: no marked target → silent
-//! `return`. It fetches `payload.tar` (ustar, docs §6.1) from
+//! `return`. It fetches `payload.tar` (ustar) from
 //! `10.0.2.2:8080` — xtask's in-container `nc` responder, the chat
 //! mock's pattern — **over our own stack** (smoltcp + `net::http`'s
 //! incremental `ResponseParser`, streamed into a bounded 2 MiB
@@ -67,14 +66,14 @@
 //! the `reemplazo-target-v1` marker → **`return`, zero output** —
 //! `cargo xtask smoke`'s marker chain is untouched, and an unmarked
 //! real disk is never wiped (fail-closed; the guided `install <id>`
-//! shell builtin of docs/installer.md §7.1 is the future path for
+//! shell builtin is the future path for
 //! unmarked hardware). With a target present, every failure is a
 //! loud `FATAL: install: …` + `halt()` — the smoke can never pass on
 //! a half-written disk.
 //!
 //! ## Guided shell builtins (`disks` / `install` / `netinstall`)
 //!
-//! docs/installer.md §7.1's interactive path is implemented in
+//! The interactive path is implemented in
 //! `kernel/src/shell.rs` on top of three entry points here:
 //!
 //! - [`guided_install`] — the offline `install <device> yes`: the same
@@ -93,10 +92,10 @@
 //!   marked disk (AGENTS.md). The install screen (`install_console.rs`) is
 //!   the one exception: there a person can allow an unmarked disk (D-62).
 //!
-//! ## I2b: the real HTTPS source (opt-in, docs/installer.md §8.8)
+//! ## I2b: the real HTTPS source (opt-in)
 //!
 //! [`netprove_https`] is a **separate, fallible** entry point for real
-//! hardware: same DNS → TCP → TLS 1.3 (pinned USERTrust ECC root) →
+//! hardware: same DNS → TCP → TLS 1.3 (pinned roots) →
 //! HTTP → ustar → [`install_payload`] chain as the mock, but the
 //! payload comes from GitHub over our own stack. It is *not* called by
 //! the boot chain — `netprove` (the mock, `NETINST_OK`) stays the CI
@@ -110,7 +109,7 @@
 //! - `…/contents/payload.tar?ref=main` with
 //!   `Accept: application/vnd.github.raw` — the **primary** route: one
 //!   200 response with `Content-Length`, no redirect, chain ends at the
-//!   pinned root (verified live, §8.8);
+//!   pinned root (verified live);
 //! - `…/releases/latest` — the JSON route: a bounded, fail-closed
 //!   scan finds the `payload.tar` asset and its `browser_download_url`,
 //!   which is validated against a host allowlist before any request.
@@ -123,11 +122,11 @@
 //! ## What these milestones deliberately do *not* do (later work)
 //!
 //! - **No automatic real-HTTPS invocation** (the shell/hardware
-//!   integrator must opt in — §8.8 gives the exact line), no AHCI
+//!   integrator must opt in), no AHCI
 //!   *install* write path yet (the driver exists and probes + reads;
 //!   the smoke's install runs on the IDE disk — `AHCI_OK` is the
 //!   additive proof), no `/boot/grub/grub.cfg` on p2 (I1b embeds a tiny
-//!   early config in `core.img` instead, §8.6), no GRUB modules beyond
+//!   early config in `core.img` instead), no GRUB modules beyond
 //!   the tested boot-critical set, no interactive menu (timeout 0
 //!   semantics: boot the only entry), and no second TLS root (which is
 //!   what release-asset downloads would need).
@@ -163,20 +162,19 @@ pub(crate) use offline::{Permit, SHOWN_BYTES, guided_install, prove};
 use payload::{MAX_PAYLOAD_FILES, PayloadFile, parse_tar, preflight, qualify};
 pub(crate) use payloads::{Payloads, capture_modules, captured};
 
-// --- I2b: real HTTPS source (opt-in; docs/installer.md §8.8) --------------
+// --- I2b: real HTTPS source (opt-in) --------------
 
 /// The real payload URL the hardware/shell integrator should pass to
-/// [`netprove_https`]: GitHub's *contents* API with the raw media type
-/// (§6.2 v1). Verified live 2026-11-22: `200`,
+/// [`netprove_https`]: GitHub's *contents* API with the raw media type.
+/// Verified live 2026-11-22: `200`,
 /// `Content-Type: application/vnd.github.raw`, `Content-Length` set and
-/// **no redirect** — the only shape whose chain terminates at our
-/// single pinned USERTrust ECC root. `?ref=main` is required: without
+/// **no redirect**, from a host whose chain ends in a pinned root. `?ref=main` is required: without
 /// it the API answers 404 for this repository (verified live).
 ///
 /// A `payload.tar` file must actually be published at that path before
 /// a real fetch can succeed; until then the function returns a clear
 /// `HTTP 404` error and touches no disk.
-// Opt-in path: the shell/hardware integrator passes this URL (docs §8.8).
+// Opt-in path: the shell/hardware integrator passes this URL.
 #[allow(dead_code)]
 pub const NETINSTALL_REAL_URL: &str =
     "https://api.github.com/repos/LuisErnestoZamb/reemplazo/contents/payload.tar?ref=main";
@@ -184,7 +182,7 @@ pub const NETINSTALL_REAL_URL: &str =
 const GITHUB_API_HOST: &str = "api.github.com";
 /// Asset name looked up in `releases/latest`.
 const RELEASE_ASSET_NAME: &str = "payload.tar";
-/// Fixed request headers: no credentials, ever (§8.8).
+/// Fixed request headers: no credentials, ever.
 const USER_AGENT: &str = "User-Agent: reemplazo-netinstall/0.1";
 const ACCEPT_JSON: &str = "Accept: application/vnd.github+json";
 const ACCEPT_RAW: &str = "Accept: application/vnd.github.raw";
@@ -212,7 +210,7 @@ static mut HTTPS_REQ: [u8; HTTPS_REQ_CAP] = [0; HTTPS_REQ_CAP];
 static mut HTTPS_LOC: [u8; HTTPS_LOC_CAP] = [0; HTTPS_LOC_CAP];
 
 // ---------------------------------------------------------------------------
-// I2b: the real HTTPS source (docs/installer.md §8.8)
+// I2b: the real HTTPS source
 // ---------------------------------------------------------------------------
 
 /// Which GitHub endpoint the caller asked for: a raw payload download,
@@ -220,7 +218,7 @@ static mut HTTPS_LOC: [u8; HTTPS_LOC_CAP] = [0; HTTPS_LOC_CAP];
 /// first. Both start on [`GITHUB_API_HOST`] (the only chain our single
 /// pinned root verifies), and both end in the same bounded tar path.
 #[derive(Debug, Clone, Copy)]
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 enum RealSource {
     Raw,
@@ -230,7 +228,7 @@ enum RealSource {
 /// A validated, owned request target. Owned because a redirect chain
 /// produces new hosts/paths while the previous `Url` is being dropped.
 #[derive(Debug, Clone)]
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 struct Endpoint {
     /// Allowlisted hostname, also used as SNI and `Host` header.
@@ -240,11 +238,11 @@ struct Endpoint {
 }
 
 /// Hosts we may talk to on the real path. `api.github.com` terminates at
-/// the pinned USERTrust ECC root (verified live); `github.com` is needed
+/// a pinned root (verified live); `github.com` is needed
 /// only to *detect* the release-asset redirect and refuse it by name;
 /// `objects.githubusercontent.com` is allowed for a future host whose
 /// chain the pinned verifier accepts. Never an arbitrary `Location`.
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn host_allowed(host: &str) -> bool {
     matches!(
@@ -255,10 +253,9 @@ fn host_allowed(host: &str) -> bool {
 
 /// Host check with a dedicated, actionable message for the one host a
 /// GitHub release asset always redirects to. Its chain ends at ISRG Root
-/// X1, which our single-anchor verifier refuses (docs §1.3/§6.2) —
-/// a second root is a separate milestone, so we refuse *before* opening
-/// a connection we know cannot authenticate.
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+/// X1, which is pinned, but installing from there is not proven yet, so it
+/// stays off the allowlist and is refused *before* opening a connection.
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn check_host(host: &str) -> Result<(), String> {
     if host_allowed(host) {
@@ -267,7 +264,7 @@ fn check_host(host: &str) -> Result<(), String> {
     if host == "release-assets.githubusercontent.com" {
         return Err(String::from(
             "release assets redirect to release-assets.githubusercontent.com, \
-             whose ISRG Root X1 chain the pinned verifier rejects — publish \
+             which is not on the HTTPS allowlist — publish \
              payload.tar in the repo and use the contents endpoint",
         ));
     }
@@ -278,7 +275,7 @@ fn check_host(host: &str) -> Result<(), String> {
 /// fail-closed: https only, port 443 only, allowlisted host only, no
 /// userinfo, no fragment, printable ASCII target within the static
 /// request buffer.
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn endpoint_of(url: &Url) -> Result<Endpoint, String> {
     if url.scheme() != "https" {
@@ -318,7 +315,7 @@ fn endpoint_of(url: &Url) -> Result<Endpoint, String> {
 /// Classify the caller's URL and reject anything outside the two
 /// documented GitHub shapes. The `?ref=` on the contents URL is left in
 /// the request target verbatim (validated by [`endpoint_of`]).
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn classify_source(url: &str) -> Result<(RealSource, Endpoint), String> {
     let parsed = Url::parse(url).map_err(|_| String::from("invalid payload URL"))?;
@@ -355,7 +352,7 @@ fn classify_source(url: &str) -> Result<(RealSource, Endpoint), String> {
 
 /// GitHub owner/repo path component: 1..=100 visible ASCII characters,
 /// at least one alphanumeric (so `..` can never be a component).
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn valid_repo_part(part: &str) -> bool {
     !part.is_empty()
@@ -370,7 +367,7 @@ fn valid_repo_part(part: &str) -> bool {
 /// redirects. Each connection gets a fresh socket because smoltcp keeps
 /// a closed TCP tuple in TIME-WAIT for ten seconds (the same reason the
 /// boot chain owns one socket per exchange).
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn hop_for(stack: &Stack, hop: usize) -> Result<(SocketHandle, u16), String> {
     match hop {
@@ -387,7 +384,7 @@ fn hop_for(stack: &Stack, hop: usize) -> Result<(SocketHandle, u16), String> {
 /// `Location` value for the caller's allowlist check, and close
 /// best-effort. A non-200 body is counted but discarded — metadata
 /// errors and redirect pages must never become a payload.
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn tls_exchange(
     tls: TlsConnection<'_, TlsStream<'_>, Aes128GcmSha256>,
@@ -472,7 +469,7 @@ fn tls_exchange(
 /// two redirects. Every hop is re-validated against the host allowlist
 /// before DNS, and an https→http downgrade is refused. Returns the
 /// final status and the number of body bytes stored in `sink`.
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn https_get(
     stack: &mut Stack,
@@ -522,7 +519,7 @@ fn https_get(
         if raw.starts_with(b"https://release-assets.githubusercontent.com/") {
             return Err(String::from(
                 "release assets redirect to release-assets.githubusercontent.com, \
-                 whose ISRG Root X1 chain the pinned verifier rejects — publish \
+                 which is not on the HTTPS allowlist — publish \
                  payload.tar in the repo and use the contents endpoint",
             ));
         }
@@ -553,14 +550,14 @@ fn https_get(
 /// input is an `Err`. Unlike `aiwire`'s typed `serde_json` responses this
 /// is a three-field reader, kept here because adding dependencies or
 /// editing that crate is outside this milestone's surface.
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 struct Json<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 impl<'a> Json<'a> {
     fn new(bytes: &'a [u8]) -> Self {
@@ -780,7 +777,7 @@ impl<'a> Json<'a> {
 /// string fields are materialized; everything else is skipped
 /// structurally. The URL comes back as a bounded slice of the
 /// single-use [`ASSET_URL`] static.
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn release_asset_url(json: &'static [u8]) -> Result<&'static str, &'static str> {
     let mut j = Json::new(json);
@@ -853,7 +850,7 @@ fn release_asset_url(json: &'static [u8]) -> Result<&'static str, &'static str> 
     result.ok_or("no payload.tar asset in the release metadata")
 }
 
-/// Real-source network install (`docs/installer.md` §8.8). **Not** part
+/// Real-source network install. **Not** part
 /// of any boot chain or smoke marker: the shell/hardware integrator
 /// calls it explicitly with [`NETINSTALL_REAL_URL`] (or a
 /// `releases/latest` URL). With no target it is silent; with a target it
@@ -861,7 +858,7 @@ fn release_asset_url(json: &'static [u8]) -> Result<&'static str, &'static str> 
 /// and tar validation **before** [`install_payload`] writes a single
 /// sector. A failed/rate-limited/404 fetch therefore returns an `Err`
 /// and the disk is untouched — the mock `netprove` remains the CI gate.
-// Opt-in path: the shell/hardware integrator wires this in (docs §8.8).
+// Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 pub(crate) fn netprove_https(
     stack: &mut Stack,

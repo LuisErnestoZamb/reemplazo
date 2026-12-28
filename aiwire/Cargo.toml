@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-# A3 of docs/ai-client.md §2 — the reviewed JSON adoptation:
+# Milestone A3 — the reviewed JSON adoptation:
 # `serde_json`/`serde` are the de-facto standard, officially no_std +
 # alloc ("No-std support: as long as there is a memory allocator",
 # docs.rs/serde_json), RustSec-clean, MIT/Apache-2.0. `default-features =

@@ -12,6 +12,8 @@ use mmpolicy::{
     title_fits, title_is_printable_ascii, window_id_decode,
 };
 
+use mmpolicy::priority::{Level, shows};
+
 use crate::gfx::compositor::{Client, Compositor, CompositorError, UserSurface};
 use crate::memory::Frame;
 
@@ -138,6 +140,24 @@ fn validate_scene(compositor: &Compositor, skip: Option<u64>) -> Result<(), i64>
     Ok(())
 }
 
+/// Tell the scheduler whose window the person sees: the topmost one of a
+/// program, if it is large enough to be what they look at. The desktop is as
+/// urgent as that anyway.
+fn note_shown(compositor: &Compositor) {
+    let panel =
+        crate::fb::framebuffer().map(|fb| (fb.info().width as u64, fb.info().height as u64));
+    let shown = panel.and_then(|panel| {
+        compositor.topmost_first().find_map(|window| {
+            let Client::User(user) = window.client else {
+                return None;
+            };
+            let seen = shows((user.width, user.height), panel);
+            (seen && sched::level(user.owner) == Some(Level::Normal)).then_some(user.owner)
+        })
+    });
+    sched::set_shown(shown.unwrap_or(0));
+}
+
 fn create_errno(error: CompositorError) -> i64 {
     match error {
         CompositorError::TooManyWindows | CompositorError::WindowGenerationExhausted => ENOMEM,
@@ -251,6 +271,7 @@ fn sys_create(surface: i64, x: u64, y: u64, title: u64, title_len: u64) -> Resul
         // Installation cannot fail and happens only after the window commit. The
         // resolver itself remains in the registry module, so gfx never imports it.
         compositor.set_user_blit(gfx_surface::blit_user_surface);
+        note_shown(compositor);
         Ok(id)
     })
     .ok_or(ENOSYS)?
@@ -284,6 +305,7 @@ fn sys_destroy(id: u64) -> Result<(), i64> {
         // be drawable before removal bumps the slot generation.
         validate_scene(compositor, Some(id))?;
         compositor.remove_user_window(id).map_err(|_| EINVAL)?;
+        note_shown(compositor);
         compositor.present().map_err(present_errno)
     })
     .ok_or(ENOSYS)?

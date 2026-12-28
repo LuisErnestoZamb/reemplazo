@@ -1,5 +1,5 @@
-//! `git ls-remote` over smart HTTP — milestone G2 of
-//! docs/git-ssh-deps.md: TLS to `github.com`, GET the
+//! `git ls-remote` over smart HTTP — milestone G2:
+//! TLS to `github.com`, GET the
 //! `git-upload-pack` advertisement of our public repo, parse it with
 //! the `git-pktline` crate, print the refs — the smoke test's
 //! `GIT_LSREMOTE_OK`. The chosen start oid (`HEAD`, else
@@ -7,7 +7,7 @@
 //! ([`crate::git_fetch::fetch`]).
 //!
 //! TLS trust, framing and shutdown all come from [`crate::tls`]
-//! (pinned USERTrust root, RFC 9112 body framer); the pkt-line state
+//! (pinned roots, RFC 9112 body framer); the pkt-line state
 //! machine is `git-pktline` (from-scratch under dependency-policy
 //! exception (a), justified and adversarially tested in its docs).
 //! This module only assembles the request, asserts the endpoint's

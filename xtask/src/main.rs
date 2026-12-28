@@ -60,6 +60,7 @@ mod d53_pins;
 mod desktop;
 mod disk;
 mod display_pins;
+mod driver_module;
 mod driver_service;
 mod exit_guard;
 mod f15_pins;
@@ -124,7 +125,7 @@ const TOOLS_IMAGE: &str = "reemplazo-tools";
 
 /// The user-facing subcommand list; the usage line and the dispatch `match`
 /// below must agree (pinned by `usage_lists_every_dispatch_word`).
-const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-desktop-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|smoke-desktop-install|smoke-drivers|videotest|wmtest|stdhello-test|stdsrc|provisionlog|readlog|logtest>";
+const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-desktop-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|smoke-desktop-install|smoke-drivers|smoke-driver-load|smoke-trial|videotest|wmtest|stdhello-test|stdsrc|provisionlog|readlog|logtest>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -148,6 +149,8 @@ fn main() {
         "desktoptest" => desktop::desktoptest(&root),
         "smoke-desktop-install" => desktop::installed::smoke_desktop_install(&root),
         "smoke-drivers" => desktop::downloads::smoke_drivers(&root),
+        "smoke-driver-load" => desktop::driver_load::smoke_driver_load(&root),
+        "smoke-trial" => desktop::trial::smoke_trial(&root),
         "videotest" => desktop::video::videotest(&root),
         "wmtest" => wmtest::wmtest(&root),
         "stdhello-test" => stdhello_test::stdhello_test(&root),
@@ -234,6 +237,8 @@ mod tests {
             "desktoptest",
             "smoke-desktop-install",
             "smoke-drivers",
+            "smoke-driver-load",
+            "smoke-trial",
             "videotest",
             "wmtest",
             "stdhello-test",

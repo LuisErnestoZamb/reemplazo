@@ -10,13 +10,16 @@
 //!   with a key volume). It never returns: when the service ends, for any
 //!   reason, the machine reboots.
 //! - [`start_beside_desktop`]: the service runs next to the desktop, from
-//!   before its sign-in, and the desktop outlives it.
+//!   before its sign-in, and the desktop outlives it. There the person can
+//!   stop it and start it again ([`sys_sshd_state`], ABI 87).
 //!
 //! ## Key material
 //!
 //! ABI **77** (`sshd_keys`) copies the boot's `host_seed ‖
 //! authorized_client_key` into the calling buffer **once** and only for the
-//! PID this module spawned. The transfer zeroes the kernel copy. A boot
+//! PID this module spawned. The transfer zeroes that copy. The boot module it
+//! came from stays in the kernel (`crate::sshd_config`), and a service that is
+//! started again gets its own copy from there, also once. A boot
 //! without keys stages nothing and the call is `EPERM`: the service then
 //! refuses every session instead of serving with a predictable zero key.
 
@@ -28,7 +31,8 @@ use crate::netstack::Stack;
 use crate::userland::module;
 use crate::userland::net::EAGAIN;
 use crate::userland::sched;
-use crate::userland::syscall::{EINVAL, EPERM, NR_SSHD_EXEC};
+use crate::userland::spawn as processes;
+use crate::userland::syscall::{EINVAL, ENOENT, EPERM, NR_SSHD_EXEC};
 use crate::userland::userptr;
 
 /// `sshd_keys(out: *mut u8, len: u64) -> i64` (ABI 77): copy the boot's staged
@@ -44,7 +48,7 @@ pub(crate) const KEY_BLOCK_LEN: usize = 64;
 /// The staged key bytes, written once before the service runs.
 struct KeyStage(UnsafeCell<[u8; KEY_BLOCK_LEN]>);
 
-// SAFETY: written once on the single boot core before ring 3 starts, read and
+// SAFETY: written on the single core while no service is alive, read and
 // then zeroed by `sys_sshd_keys`, whose `KEYS_TAKEN` latch makes the transfer
 // one-shot. The `int 0x80` gate runs with IF=0 and the kernel is single-core,
 // so no writer and reader can overlap.
@@ -69,12 +73,68 @@ pub(crate) fn may_listen(pid: u32) -> bool {
 
 /// Stage the boot's key material for the service's one ABI-77 read.
 fn stage_keys(cfg: &ServerConfig) {
-    // SAFETY: no reader exists yet (`SERVICE_PID` is still `NO_PID` and the
-    // service has not been entered); single-core boot path.
+    // SAFETY: no reader exists: `SERVICE_PID` names nobody, or a service that
+    // has ended. Single core, on the boot path or with interrupts off.
     let dst = unsafe { &mut *KEYS.0.get() };
     dst[..32].copy_from_slice(&cfg.host_seed);
     dst[32..].copy_from_slice(&cfg.client_key);
+    KEYS_TAKEN.store(false, Ordering::Release);
     KEYS_READY.store(true, Ordering::Release);
+}
+
+/// The answers of [`sys_sshd_state`] to a question.
+const STOPPED: i64 = 0;
+const RUNNING: i64 = 1;
+const NOT_INSTALLED: i64 = 2;
+/// Its operations.
+const QUERY: u64 = 0;
+const ENABLE: u64 = 1;
+const DISABLE: u64 = 2;
+
+/// The person stopped the service that is still alive: a remote command is
+/// being finished.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// ABI 87, for the desktop, which the caller has checked. `op` 0 answers
+/// whether the service runs; 1 starts it and 2 stops it, both `0` also when
+/// there was nothing to do. `out` is not used yet and has to be 0.
+///
+/// - `-1` `EINVAL`: another `op` or `out`
+/// - `-14` `ENOENT`: this boot did not bring the service, its keys or a network
+/// - `-11` `EAGAIN`: it is still ending, or there is no place or memory for it
+#[inline(never)] // a row of the stack budget gate
+pub(crate) fn sys_sshd_state(op: u64, out: u64) -> i64 {
+    if op > DISABLE || out != 0 {
+        return EINVAL;
+    }
+    // It ran beside this desktop once, so all it needs is there.
+    if !crate::services::beside_desktop() {
+        return if op == QUERY { NOT_INSTALLED } else { ENOENT };
+    }
+    let pid = SERVICE_PID.load(Ordering::Acquire);
+    let alive = sched::process_is_live(pid);
+    match op {
+        QUERY if alive => RUNNING,
+        QUERY => STOPPED,
+        ENABLE if alive && STOPPING.load(Ordering::Relaxed) => EAGAIN,
+        ENABLE if alive => 0,
+        ENABLE => match crate::sshd_config() {
+            Some(cfg) if start(&cfg) => 0,
+            Some(_) => EAGAIN,
+            None => ENOENT,
+        },
+        _ if !alive => 0,
+        _ => {
+            // Nobody else gets its port: `SERVICE_PID` still names it.
+            STOPPING.store(true, Ordering::Relaxed);
+            serial_println!("sshd3: the person stops the service pid={pid}");
+            if processes::terminate(pid, 0) {
+                0
+            } else {
+                EAGAIN
+            }
+        }
+    }
 }
 
 /// ABI 77 — the one-shot key transfer.
@@ -212,13 +272,20 @@ pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64) -> i
     if let Err(errno) = userptr::validate_write(out, EXEC_OUT_CAP) {
         return errno;
     }
+    if let Err(errno) = userptr::validate_read(cmd, cmd_len as usize) {
+        return errno;
+    }
+    // The command uses the network stack, and a TLS handshake the deep one.
+    let _operation = crate::userland::turn::Operation::begin();
+    if !crate::netstack::wait_until_free() {
+        return EAGAIN;
+    }
+    // Only now: others may have run while it waited.
     let command = match userptr::validated_slice(cmd, cmd_len as usize) {
         Ok(bytes) => bytes,
         Err(errno) => return errno,
     };
-    // The command uses the network stack, and a TLS handshake the deep one.
-    let _operation = crate::userland::turn::Operation::begin();
-    if !crate::netstack::wait_until_free() || !crate::bigstack::try_acquire_busy() {
+    if !crate::bigstack::try_acquire_busy() {
         return EAGAIN;
     }
     {
@@ -294,15 +361,22 @@ pub(crate) fn run(stack: &mut Stack, cfg: Option<&ServerConfig>) -> ! {
 pub(crate) fn start_beside_desktop(cfg: &ServerConfig) -> bool {
     // The console stays with the boot path, which gives it to the desktop.
     crate::userland::console::set_owner(0);
+    start(cfg)
+}
+
+/// Start the service as a child of the kernel. None may be alive.
+#[inline(never)] // a row of the stack budget gate
+fn start(cfg: &ServerConfig) -> bool {
     stage_keys(cfg);
+    STOPPING.store(false, Ordering::Relaxed);
     let Some(pid) = spawn() else {
         serial_println!("sshd3: the service could not start — no remote access");
         return false;
     };
-    if !crate::userland::spawn::adopt(pid) {
+    if !processes::adopt(pid) {
         // Nothing has run it yet, so it can be ended here.
         SERVICE_PID.store(NO_PID, Ordering::Release);
-        let _ = crate::userland::spawn::terminate(pid, 1);
+        let _ = processes::terminate(pid, 1);
         serial_println!("sshd3: no child record for the service — no remote access");
         return false;
     }
@@ -311,6 +385,7 @@ pub(crate) fn start_beside_desktop(cfg: &ServerConfig) -> bool {
 
 /// Load the service and give it a process. `None` after one line with the
 /// reason.
+#[inline(never)] // a row of the stack budget gate
 fn spawn() -> Option<u32> {
     let Some(raw) = module::sshd3_bytes() else {
         serial_println!("sshd3: this boot carries no `sshd3` module");

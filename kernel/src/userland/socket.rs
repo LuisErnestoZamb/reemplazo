@@ -33,7 +33,6 @@ use crate::clock;
 use crate::netstack::Stack;
 
 use super::net::EAGAIN;
-use super::process::MAX_PROCS;
 use super::sched::current_pid;
 use super::syscall::{EFAULT, EINVAL, EPERM};
 use super::userptr;
@@ -73,22 +72,26 @@ pub(crate) fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
     unsafe { Some(f(&mut *(ptr as *mut Stack))) }
 }
 
-// --- Per-PID socket handle table -------------------------------------------
+// --- The listener -------------------------------------------
 
 /// Tag bits mark a server-mode socket handle (distinct from fs/net tags).
 /// Uses a different tag from `net.rs` (0x8000_0000 for client sockets).
 const SOCK_TAG: u64 = 0x8002_0000;
 
-/// The index occupies the low bits only; 16 is far above `MAX_PROCS = 8`.
+/// The index occupies the low bits only.
 const SOCK_INDEX_BITS: u32 = 16;
 const SOCK_INDEX_MASK: u64 = (1u64 << SOCK_INDEX_BITS) - 1;
 
-/// One handle per process for first slice (sequential accept model).
-const SOCK_HANDLES: usize = MAX_PROCS;
+/// The stack has one server socket, so all processes together have one handle
+/// (sequential accept model).
+const SOCK_HANDLES: usize = 1;
 
-/// Socket entry: tracks ownership and the netstack socket handle.
+/// Socket entry: tracks ownership and the netstack socket handle. System calls
+/// change it with interrupts off, on the one processor.
 struct SocketEntry {
     used: AtomicU8,
+    /// Whose it is while it is used.
+    pid: AtomicU32,
     /// The smoltcp SocketHandle for this socket, if bound/listening.
     handle: AtomicU64, // stored as SocketHandle discriminant or 0 for free
     /// Bumped on every release; carried in bits 32.. of the opaque handle.
@@ -99,6 +102,7 @@ impl SocketEntry {
     const fn new() -> Self {
         Self {
             used: AtomicU8::new(0),
+            pid: AtomicU32::new(0),
             handle: AtomicU64::new(0),
             generation: AtomicU32::new(0),
         }
@@ -135,12 +139,8 @@ fn decode_socket(handle: i64, pid: u32) -> Option<usize> {
     let entry = &SOCK_TABLE[index];
     if entry.used.load(Ordering::Relaxed) != 1
         || entry.generation.load(Ordering::Relaxed) != generation
+        || entry.pid.load(Ordering::Relaxed) != pid
     {
-        return None;
-    }
-    // Index must match the PID slot
-    let slot = (pid & 0xFF) as usize;
-    if index != slot {
         return None;
     }
     Some(index)
@@ -192,14 +192,9 @@ fn release_socket(index: usize) {
 
 /// `sock_open()` (73).
 ///
-/// Allocate **this process's** one server-mode listening socket and return
-/// its opaque handle, *without* binding. Before this call the per-PID slot
-/// is empty by construction (the `SOCK_TABLE` entry is only filled by this
-/// syscall or by a stale `bind`), so a ring-3 service had no way to name a
-/// socket to `bind`: D-57/§2.3's ring-3 sshd is the first consumer.
-///
-/// The slot is keyed by PID (index == PID slot, as every server-mode handle
-/// is), so the system has exactly one listener. The handle must then be
+/// Give **this process** the system's one server-mode listening socket and
+/// return its opaque handle, *without* binding. D-57/§2.3's ring-3 sshd is the
+/// first consumer. The handle must then be
 /// bound (`sock_bind`, 67) and listened (`sock_listen`, 68) before
 /// `sock_accept` (69) can name it. The netstack must be registered
 /// (`socket::register`), otherwise the call reports `EPERM` — the neutral
@@ -207,15 +202,11 @@ fn release_socket(index: usize) {
 ///
 /// Returns the opaque handle on success, or a negative errno:
 ///
-/// - `-1` EINVAL: the PID slot is out of range
 /// - `-13` EPERM: the netstack is not registered, a process (this one or
 ///   another) already owns the listener, or it is reserved for the SSH service
 pub fn sys_open() -> i64 {
     let pid = current_pid();
-    let slot = (pid & 0xFF) as usize;
-    if slot >= SOCK_HANDLES {
-        return EINVAL;
-    }
+    let slot = 0;
     // The stack has one server socket: while any process holds it, another
     // open would let the caller abort or read that process's connection.
     if SOCK_TABLE
@@ -235,6 +226,7 @@ pub fn sys_open() -> i64 {
         return EPERM;
     };
     store_handle(slot, listen_handle);
+    SOCK_TABLE[slot].pid.store(pid, Ordering::Relaxed);
     mark_used(slot);
     encode_socket(slot, SOCK_TABLE[slot].generation.load(Ordering::Relaxed))
 }
@@ -247,7 +239,9 @@ const CONNECTED_TIMEOUT_SECS: u64 = 120;
 
 /// `sock_bind(handle, ip_ptr, ip_len, port)` (67).
 ///
-/// Binds a listening socket to the specified IP and port. The handle must be
+/// Binds a listening socket to the specified IP and port. One more connection
+/// can wait while the first is served; the owner gets it when it closes that one
+/// and opens and binds again. The handle must be
 /// valid (owned by this PID, with matching generation). The IP and port are
 /// read from user memory after validation.
 ///
@@ -286,18 +280,11 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     // reported, not swallowed: the ring-3 sshd (D-57) treats a zero return as
     // "the listener is up", so a half-armed listener must never look healthy.
     let bound = with_stack(|stack| {
-        let listen_handle: SocketHandle = stack.listen_handle;
-        let sock = stack.sockets.get_mut::<tcp::Socket>(listen_handle);
-        if sock.is_open() {
-            sock.abort();
-        }
-        // Without it a peer that sends a SYN and goes silent holds the one
-        // listener in `SynReceived` forever.
-        sock.set_timeout(Some(Duration::from_secs(LISTEN_TIMEOUT_SECS)));
-        if sock.listen(port).is_err() {
+        if !listen(stack, port) {
             // Bind failed (address in use, no address assigned, …).
             return false;
         }
+        let listen_handle: SocketHandle = stack.listen_handle;
         // Store the handle in the table entry and mark as used
         store_handle(index, listen_handle);
         mark_used(index);
@@ -314,6 +301,55 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     }
 }
 
+/// Make `listen_handle` the socket for the next connection to `port`, which may
+/// have come already, and `next_handle` the one for the connection after that.
+fn listen(stack: &mut Stack, port: u16) -> bool {
+    let next = stack.sockets.get::<tcp::Socket>(stack.next_handle);
+    if next.is_open() && next.listen_endpoint().port == port {
+        core::mem::swap(&mut stack.listen_handle, &mut stack.next_handle);
+    } else {
+        stack
+            .sockets
+            .get_mut::<tcp::Socket>(stack.next_handle)
+            .abort();
+        if !listen_again(stack, stack.listen_handle, port) {
+            return false;
+        }
+    }
+    listen_again(stack, stack.next_handle, port)
+}
+
+/// Both sockets listen on the port, and either can get a connection. If only
+/// `next_handle` has one, it becomes `listen_handle`; if it is dead, it listens
+/// again.
+fn take_connected(stack: &mut Stack) {
+    let listener = stack.sockets.get::<tcp::Socket>(stack.listen_handle);
+    let (state, port) = (listener.state(), listener.listen_endpoint().port);
+    if !matches!(state, tcp::State::Listen | tcp::State::SynReceived) {
+        return;
+    }
+    let next = stack.next_handle;
+    match stack.sockets.get::<tcp::Socket>(next).state() {
+        tcp::State::Established | tcp::State::CloseWait => {
+            core::mem::swap(&mut stack.listen_handle, &mut stack.next_handle);
+        }
+        tcp::State::Listen | tcp::State::SynReceived => {}
+        // Without it one connection has to do until the next `sock_bind`.
+        _ => _ = listen_again(stack, next, port),
+    }
+}
+
+fn listen_again(stack: &mut Stack, handle: SocketHandle, port: u16) -> bool {
+    let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+    if sock.is_open() {
+        sock.abort();
+    }
+    // Without it a peer that sends a SYN and goes silent holds the socket in
+    // `SynReceived` forever.
+    sock.set_timeout(Some(Duration::from_secs(LISTEN_TIMEOUT_SECS)));
+    sock.listen(port).is_ok()
+}
+
 /// `sock_listen(handle, backlog)` (68).
 ///
 /// Marks the bound socket as listening for connections. The handle must be
@@ -324,7 +360,7 @@ pub fn sys_bind(handle: i64, ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
 /// - `-1` EINVAL: bad handle
 /// - `-13` EPERM: handle not valid
 pub fn sys_listen(handle: i64, backlog: u64) -> i64 {
-    let _ = backlog; // First slice: backlog is always 1 (ONE connection per handle)
+    let _ = backlog; // Always one connection that waits, and one per handle.
 
     let index = match decode_socket(handle, current_pid()) {
         Some(i) => i,
@@ -363,18 +399,22 @@ pub fn sys_accept(handle: i64) -> i64 {
         None => return EPERM,
     };
 
-    // Get the listener's socket handle
-    let listener_handle = match socket_handle(index) {
-        Some(h) => h,
-        None => return EPERM,
-    };
+    if socket_handle(index).is_none() {
+        return EPERM;
+    }
 
     // Poll for connection establishment. In smoltcp 0.14, the listening
     // socket transitions to Established when a SYN is fully accepted.
     with_stack(|stack| {
         stack.poll();
         crate::hwtest::probe(stack);
+        take_connected(stack);
+        store_handle(index, stack.listen_handle);
     });
+    let listener_handle = match socket_handle(index) {
+        Some(h) => h,
+        None => return EPERM,
+    };
 
     let state = with_stack(|stack| stack.sockets.get::<tcp::Socket>(listener_handle).state());
 
@@ -603,12 +643,12 @@ pub fn dispatch_socket(nr: u64, args: [u64; 6]) -> Option<i64> {
 /// `spawn::terminate`'s reap chain (F1-0), like `net::release_pid`.
 /// This also aborts any active connection to prevent leaks.
 pub fn release_pid(pid: u32) {
-    let slot = (pid & 0xFF) as usize;
-    if slot < SOCK_HANDLES && SOCK_TABLE[slot].used.load(Ordering::Relaxed) != 0 {
-        // Abort the socket if it's open before releasing
-        if let Some(sock_handle) = socket_handle(slot) {
-            super::net::abort(sock_handle, super::net::LISTENER);
-        }
+    let slot = 0;
+    let entry = &SOCK_TABLE[slot];
+    if entry.used.load(Ordering::Relaxed) != 0 && entry.pid.load(Ordering::Relaxed) == pid {
+        // Both server sockets: the next owner of the port must not get a
+        // connection that was made for this one.
+        super::net::abort(super::net::LISTENER);
         release_socket(slot);
     }
 }
@@ -626,19 +666,21 @@ mod tests {
         assert_eq!(split_handle(u64::MAX), None);
     }
 
-    /// A handle decodes only for its owning PID slot and only while its
-    /// generation is live; release retires it for good.
+    /// A handle decodes only for its owner and only while its generation is
+    /// live; release retires it for good.
     #[test]
     fn decode_checks_generation_and_owner() {
-        let fd = encode_socket(3, 9);
-        SOCK_TABLE[3].used.store(1, Ordering::Relaxed);
-        SOCK_TABLE[3].generation.store(9, Ordering::Relaxed);
-        assert_eq!(decode_socket(fd, 3), Some(3));
-        assert_eq!(decode_socket(fd, 4), None); // foreign PID slot
-        assert_eq!(decode_socket(encode_socket(3, 8), 3), None); // stale generation
-        release_socket(3);
+        let fd = encode_socket(0, 9);
+        SOCK_TABLE[0].used.store(1, Ordering::Relaxed);
+        SOCK_TABLE[0].pid.store(3, Ordering::Relaxed);
+        SOCK_TABLE[0].generation.store(9, Ordering::Relaxed);
+        assert_eq!(decode_socket(fd, 3), Some(0));
+        assert_eq!(decode_socket(fd, 4), None); // somebody else
+        assert_eq!(decode_socket(fd, 3 + (1 << 8)), None); // a later process there
+        assert_eq!(decode_socket(encode_socket(0, 8), 3), None); // stale generation
+        release_socket(0);
         assert_eq!(decode_socket(fd, 3), None); // retired
-        assert_eq!(SOCK_TABLE[3].generation.load(Ordering::Relaxed), 10);
+        assert_eq!(SOCK_TABLE[0].generation.load(Ordering::Relaxed), 10);
     }
 
     /// A hostile fd is refused before it can name any table slot: EPERM
@@ -656,10 +698,11 @@ mod tests {
     /// `release_pid` retires the dying process's handle.
     #[test]
     fn release_pid_retires_the_handle() {
-        let fd = encode_socket(5, 2);
-        SOCK_TABLE[5].used.store(1, Ordering::Relaxed);
-        SOCK_TABLE[5].generation.store(2, Ordering::Relaxed);
-        assert_eq!(decode_socket(fd, 5), Some(5));
+        let fd = encode_socket(0, 2);
+        SOCK_TABLE[0].used.store(1, Ordering::Relaxed);
+        SOCK_TABLE[0].pid.store(5, Ordering::Relaxed);
+        SOCK_TABLE[0].generation.store(2, Ordering::Relaxed);
+        assert_eq!(decode_socket(fd, 5), Some(0));
         release_pid(5);
         assert_eq!(decode_socket(fd, 5), None);
     }

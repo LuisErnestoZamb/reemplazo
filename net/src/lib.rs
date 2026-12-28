@@ -6,7 +6,7 @@
 //! and `pci`.
 //!
 //! The TCP/IP wire protocols themselves are **smoltcp**'s job since
-//! the migration (docs/smoltcp-eval.md): this crate's frame builders,
+//! the migration: this crate's frame builders,
 //! DHCP/DNS message codecs and TCP state machine were replaced by the
 //! audited, upstream-tested stack — roughly −2300 lines here.
 
@@ -17,6 +17,7 @@
 extern crate std;
 
 pub mod http;
+pub mod trust;
 
 /// QEMU user-net (slirp) guest address — the DHCP smoke asserts the
 /// lease hands out exactly this.

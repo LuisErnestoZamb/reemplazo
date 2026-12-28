@@ -222,6 +222,9 @@ pub(crate) enum ModuleKind {
     /// boot branch — `bootinfo` classifies by name and never reads the
     /// payload bytes.
     Q35,
+    /// The packages of `driver_host::proof`, for its lane.
+    #[cfg(feature = "lane-account")]
+    DriverProof,
     /// Any other module. Its range is still reserved; nothing reads it.
     Other,
 }
@@ -248,6 +251,8 @@ impl ModuleKind {
             "setup" => Self::Setup,
             "account" => Self::Account,
             "q35" => Self::Q35,
+            #[cfg(feature = "lane-account")]
+            "driver-proof" => Self::DriverProof,
             _ => Self::Other,
         }
     }

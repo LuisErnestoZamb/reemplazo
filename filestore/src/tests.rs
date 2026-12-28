@@ -245,6 +245,45 @@ fn formatting_forgets_everything_and_limits_hold() {
 }
 
 #[test]
+fn only_a_partition_with_nothing_of_ours_is_foreign() {
+    assert!(!is_foreign(&Ram::new()), "blank");
+    let swap: Vec<u8> = (0..SECTORS as usize * SECTOR)
+        .map(|i| (i % 253) as u8)
+        .collect();
+    let disk = Ram::with(swap.clone(), usize::MAX, false);
+    assert!(is_foreign(&disk));
+    disk.bad.set((place(SESSION, 1), 0));
+    assert!(!is_foreign(&disk), "part of it does not read");
+
+    // One saved file or session among the garbage, damaged or not.
+    for sector in [place(0, 0), place(7, 1), place(SESSION, 0)] {
+        let mut bytes = swap.clone();
+        let at = sector as usize * SECTOR;
+        for magic in [&MAGIC, b"RZFILE2\0", b"RZFILE\x5A\x5A"] {
+            bytes[at..at + 8].copy_from_slice(magic);
+            assert!(!is_foreign(&Ram::with(bytes.clone(), usize::MAX, false)));
+        }
+        bytes[at + 5] = b'F';
+        assert!(is_foreign(&Ram::with(bytes, usize::MAX, false)));
+    }
+}
+
+#[test]
+fn a_foreign_partition_becomes_an_empty_store_also_after_a_power_cut() {
+    let swap = vec![0x5A; SECTORS as usize * SECTOR];
+    for left in (0..2 * SLOTS + 2 * RECORD_SECTORS as usize).step_by(5) {
+        let disk = Ram::with(swap.clone(), left, false);
+        assert!(!Store::format(&disk));
+        let disk = Ram::with(disk.bytes.into_inner(), usize::MAX, false);
+        // The next start goes on, unless all that is looked at is blank.
+        if is_foreign(&disk) {
+            assert!(Store::format(&disk) && !is_foreign(&disk));
+        }
+        assert!(mount(&disk).0.is_new() && session(&disk).is_none());
+    }
+}
+
+#[test]
 fn files_are_saved_in_an_order_a_power_cut_can_stop_anywhere() {
     let pending = Pending {
         changed: 0b1_1111,

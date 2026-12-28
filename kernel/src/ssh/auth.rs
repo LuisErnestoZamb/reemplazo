@@ -704,7 +704,7 @@ pub(crate) fn print_public_key(prefix: &str, key_blob: &[u8]) {
     serial_println!("{prefix} ssh-ed25519 {text64} ({text})");
 }
 
-/// S3 (docs/git-ssh-deps.md §B.4): probe-then-sign `publickey` auth.
+/// S3: probe-then-sign `publickey` auth.
 ///
 /// 1. derive the ed25519 key from the seed ([`AuthKey`]),
 /// 2. send the RFC4252 §7 **probe** — `boolean FALSE`, no signature,
@@ -821,8 +821,7 @@ pub(super) fn publickey_step(
     if !wants_signature {
         // The expected boot outcome: the encoding was accepted, the key
         // is not registered on any account. Not an error — and not a
-        // marker (the chain stays at 29; see docs/git-ssh-deps.md
-        // §B.4 row S3).
+        // marker (the chain stays at 29).
         serial_println!("ssh: publickey refused (key not registered on the account)");
         return false;
     }
@@ -914,7 +913,7 @@ pub(super) fn publickey_step(
     ok
 }
 
-/// S5b (docs/git-ssh-deps.md §B.4 row S5): the harness' `exec` leg.
+/// S5b: the harness' `exec` leg.
 /// Open a `session` channel, send `exec <command>`, collect the
 /// returned channel data (bounded), read `exit-status` and the close,
 /// then print the output and the `SSHD_EXEC_OK` marker **only when**

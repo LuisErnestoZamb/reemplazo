@@ -1,5 +1,6 @@
 //! What the desktop must show, read from the panel: the strip, the toolbar, the
-//! menu, the home screen and the two programs of the test images.
+//! menu, the home screen, what the system says it is doing, and the two programs
+//! of the test images.
 //!
 //! The rectangles are the shipped ones (`user_gpui::tab_strip`); the colours,
 //! the texts and where each one goes are written here. A text counts only when
@@ -15,6 +16,11 @@ const TAB_STRIP_HEIGHT: i32 = 40;
 const TOOLBAR_HEIGHT: i32 = 30;
 pub(super) const CHROME_HEIGHT: i32 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT; // 70
 pub(super) const CONTENT_MARGIN: i32 = 4;
+/// The panel at the bottom that says what the system is doing, and the gap above
+/// it. No program gets these 148 rows, also while there is nothing to say.
+const STEPS_HEIGHT: i32 = 144;
+const STEPS_GAP: i32 = 4;
+const STEPS_SHOWN: usize = 6;
 
 const STRIP_BG: u32 = 0x080808; // theme::TAB_STRIP
 const STRIP_ACTIVE: u32 = 0x333333; // theme::TAB_ACTIVE (tab, toolbar, margin)
@@ -29,16 +35,60 @@ pub(super) const MENU_BG: u32 = 0x2A2A2A; // theme::PANEL_RAISED
 pub(super) const CONTENT_BG: u32 = 0x111111; // theme::SURFACE_SUNKEN
 const HEADER_BG: u32 = 0x1E1E1E; // theme::PANEL
 
+const ACCENT: u32 = 0x2266AA; // theme::ACCENT
+const DANGER: u32 = 0xB91C1C; // theme::DANGER
+
 const HOME_TITLE: &str = "No hay ningún programa abierto";
 const HOME_HELP: &str = "Haz clic en + para ver los programas, o pulsa del 1 al 9 para abrir uno.";
 const TAB_HINT: &str = "Tab: pestaña siguiente";
 const OPEN: &str = "abierto";
+const NO_PROGRAMS: &str = "No hay programas";
+const STEPS_TITLE: &str = "Qué está haciendo el sistema";
+const RETRY: &str = "Reintentar";
+/// The kernel counts these seconds again without a new line on the serial port.
+const WAITING: &str = "Esperando al servicio, nuevo intento en";
+/// The last row of a menu with more programs than rows.
+pub(super) const MORE: &str = "Más programas";
 
 /// A frame of the panel. On a screen with fewer colours each channel may be
 /// `tolerance` off.
 pub(super) struct View {
     pub(super) frame: wmtest::Ppm,
     pub(super) tolerance: u32,
+    /// What the kernel had said about its steps by then.
+    pub(super) steps: Vec<Step>,
+}
+
+/// One step that the kernel told the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Step {
+    mark: String,
+    text: String,
+}
+
+/// The steps that the panel shows, from the serial log, where each is
+/// `step: [<mark>] <text>`. Only the newest can still be going on.
+pub(super) fn steps(lines: &[String]) -> Vec<Step> {
+    let told: Vec<_> = lines
+        .iter()
+        .filter_map(|line| line.trim_end().strip_prefix("step: [")?.split_once("] "))
+        .collect();
+    let last = told.len().saturating_sub(1);
+    let shown = told
+        .iter()
+        .enumerate()
+        .skip(told.len().saturating_sub(STEPS_SHOWN));
+    shown
+        .map(|(at, &(mark, text))| Step {
+            mark: if mark == "en curso" && at < last {
+                ""
+            } else {
+                mark
+            }
+            .into(),
+            text: text.into(),
+        })
+        .collect()
 }
 
 /// One line of text and where it must be.
@@ -76,7 +126,13 @@ impl Line<'_> {
     }
 
     fn pixels(&self) -> Vec<(i32, i32, u32)> {
+        self.pixels_before(AFTER_TEXT)
+    }
+
+    /// The pixels of the text and of `after` columns of clear ground.
+    fn pixels_before(&self, after: i32) -> Vec<(i32, i32, u32)> {
         let (left, top, width, height) = self.area();
+        let width = width - AFTER_TEXT + after;
         let mut words = vec![self.ground; (width * height) as usize];
         let size = Size {
             width: px(width),
@@ -129,6 +185,81 @@ impl View {
         self.check(&line.pixels())
             .map_err(|e| format!("text {:?}: {e}", line.text))
     }
+
+    /// `line`, whatever comes after it.
+    fn text_start(&self, line: Line<'_>) -> Result<(), String> {
+        self.check(&line.pixels_before(0))
+            .map_err(|e| format!("text {:?}...: {e}", line.text))
+    }
+
+    /// Top of the panel that says what the system is doing.
+    fn steps_top(&self) -> i32 {
+        self.size().1 - CONTENT_MARGIN - STEPS_HEIGHT
+    }
+
+    /// What is above that panel, or all of the content while it says nothing:
+    /// left, top, width and height.
+    pub(super) fn free(&self) -> (i32, i32, i32, i32) {
+        let (width, height) = self.size();
+        let bottom = if self.steps.is_empty() {
+            height - CONTENT_MARGIN
+        } else {
+            self.steps_top() - STEPS_GAP
+        };
+        let height = bottom - CHROME_HEIGHT;
+        let width = width - 2 * CONTENT_MARGIN;
+        (CONTENT_MARGIN, CHROME_HEIGHT, width, height)
+    }
+
+    /// The panel says what the kernel told, line by line, and offers to try
+    /// again while something in sight failed.
+    fn check_steps(&self) -> Result<(), String> {
+        if self.steps.is_empty() {
+            return Ok(());
+        }
+        let line = |x, y, text, ink, ground, size| Line {
+            x,
+            y,
+            text,
+            ink,
+            ground,
+            size,
+        };
+        let (x, top) = (CONTENT_MARGIN + 14, self.steps_top());
+        self.text(line(x, top + 12, STEPS_TITLE, INK, HEADER_BG, BODY_PX))?;
+        for (row, step) in self.steps.iter().enumerate() {
+            let y = top + 34 + row as i32 * LINE_HEIGHT;
+            let failed = step.mark == "error";
+            if failed {
+                // The red ends 4 pixels after the word.
+                self.text_start(line(x, y + 1, &step.mark, INK, DANGER, CAPTION_PX))?;
+            } else {
+                self.text(line(x, y, &step.mark, INK_MUTED, HEADER_BG, BODY_PX))?;
+            }
+            let ink = if failed || row + 1 == self.steps.len() {
+                INK
+            } else {
+                INK_MUTED
+            };
+            let text = |text| line(x + 72, y, text, ink, HEADER_BG, BODY_PX);
+            if step.text.starts_with(WAITING) {
+                self.text_start(text(WAITING))?;
+            } else {
+                self.text(text(&step.text))?;
+            }
+        }
+        // The button, 96x24, or the ground in its place.
+        let left = self.size().0 - CONTENT_MARGIN - 14 - 96;
+        if self.steps.iter().any(|step| step.mark == "error") {
+            let x = left + (96 - measure(RETRY, CAPTION_PX)) / 2;
+            let y = top + 8 + (24 - widgets::font_line(CAPTION_PX)) / 2;
+            return self.text(line(x, y, RETRY, INK, ACCENT, CAPTION_PX));
+        }
+        self.check(&[
+            (left + 4, top + 12, HEADER_BG),
+            (left + 48, top + 20, HEADER_BG),
+        ])
+    }
 }
 
 /// The open menu: its rows and the marked one.
@@ -151,7 +282,7 @@ pub(super) struct Shown {
 
 impl Shown {
     pub(super) fn layout(&self, width: i32) -> Layout {
-        Layout::new(width, self.tabs.len())
+        Layout::new(width, self.tabs.len(), self.active)
     }
 
     pub(super) fn menu_place(&self, width: i32) -> Option<Menu> {
@@ -162,13 +293,20 @@ impl Shown {
     /// A point that hits `target`, away from the glyphs.
     pub(super) fn target(&self, width: i32, target: Hit) -> (i32, i32) {
         let layout = self.layout(width);
+        let slot = |index| layout.tab(index).expect("a tab in sight");
         match target {
-            Hit::Tab(index) => (layout.tabs()[index].frame.origin.x.0 + 100, 20),
+            Hit::Tab(index) => (slot(index).frame.origin.x.0 + 100, 20),
             Hit::Close(index) => {
-                let close = layout.tabs()[index].close.origin;
+                let close = slot(index).close.origin;
                 (close.x.0 + 14, close.y.0 + 14)
             }
+            Hit::Page(index) => {
+                let mut arrows = layout.arrows();
+                let (_, arrow) = arrows.find(|(to, _)| *to == index).expect("an arrow");
+                (arrow.origin.x.0 + 14, arrow.origin.y.0 + 14)
+            }
             Hit::Plus => (layout.plus.origin.x.0 + 22, layout.plus.origin.y.0 + 22),
+            Hit::System => (layout.system.origin.x.0 + 24, layout.system.origin.y.0 + 24),
         }
     }
 
@@ -179,15 +317,16 @@ impl Shown {
         let layout = self.layout(width);
         let base = TAB_STRIP_HEIGHT - 1;
         let mut probes = Vec::new();
-        for (index, slot) in layout.tabs().iter().enumerate() {
+        for (index, slot) in layout.tabs() {
             let active = Some(index) == self.active;
             let on_close = self.hover == Some(Hit::Close(index));
             let body = self.tab_ground(index);
             let (left, right) = (slot.frame.origin.x.0, slot.frame.right().0);
-            probes.push((left + 150, 8, body));
+            // Above the title, and clear of it at any width.
+            probes.push((left + 60, 8, body));
             // The row above the toolbar: only the active tab reaches it.
             probes.push((
-                left + 150,
+                left + 60,
                 base,
                 if active { STRIP_ACTIVE } else { STRIP_BG },
             ));
@@ -221,16 +360,33 @@ impl Shown {
             (false, Some(Hit::Plus)) => (STRIP_HOVER, INK),
             (false, _) => (STRIP_BG, INK_MUTED),
         };
+        let (system_x, system_y) = (layout.system.origin.x.0, layout.system.origin.y.0);
+        let (system_bg, system_ink) = if self.hover == Some(Hit::System) {
+            (STRIP_HOVER, INK)
+        } else {
+            (STRIP_BG, INK_MUTED)
+        };
         probes.extend([
+            // The square at the right end: its button, its outline, its inside.
+            (system_x + 14, system_y + 2, system_bg),
+            (system_x + 14, system_y + 7, system_ink),
+            (system_x + 7, system_y + 14, system_ink),
+            (system_x + 14, system_y + 14, system_bg),
             (plus_x + 14, plus_y + 2, plus_bg),
             (plus_x + 14, plus_y + 14, plus_ink),
             (plus_x + 14, plus_y + 7, plus_ink),
             (plus_x + 7, plus_y + 14, plus_ink),
             (plus_x + 13, plus_y + 13, plus_bg),
-            // No tab and no second plus after the plus.
-            (plus_x + 60, 20, STRIP_BG),
+            // No tab and no second plus between the plus and the square.
+            ((plus_x + 60).min(system_x - 3), 20, STRIP_BG),
             (width - 3, 20, STRIP_BG),
         ]);
+
+        for (index, arrow) in layout.arrows() {
+            let (x, y) = (arrow.origin.x.0, arrow.origin.y.0);
+            let lit = self.hover == Some(Hit::Page(index));
+            probes.push((x + 10, y + 1, if lit { STRIP_HOVER } else { STRIP_BG }));
+        }
 
         // Toolbar row and content frame: one surface, in the active tab's
         // colour.
@@ -269,6 +425,30 @@ impl Shown {
         probes
     }
 
+    /// The rows at the bottom that no program gets: the panel with the steps,
+    /// the home screen's ground, or nothing below a program.
+    fn band(&self, view: &View) -> Vec<(i32, i32, u32)> {
+        let top = view.steps_top();
+        let (gap, corner, inside) = match (view.steps.is_empty(), self.tabs.is_empty()) {
+            (false, _) => (STRIP_ACTIVE, STRIP_ACTIVE, HEADER_BG),
+            (true, true) => (CONTENT_BG, CONTENT_BG, CONTENT_BG),
+            (true, false) => (STRIP_ACTIVE, STRIP_ACTIVE, STRIP_ACTIVE),
+        };
+        let mut probes = vec![
+            (300, top - STEPS_GAP, gap),
+            (300, top - 1, gap),
+            (CONTENT_MARGIN, top, corner),
+            (300, top, inside),
+            (300, top + STEPS_HEIGHT - 1, inside),
+            (300, top + STEPS_HEIGHT, STRIP_ACTIVE),
+        ];
+        if self.tabs.is_empty() {
+            // Else it is the last row of the program's window, and its own.
+            probes.push((300, top - STEPS_GAP - 1, CONTENT_BG));
+        }
+        probes
+    }
+
     fn tab_ground(&self, index: usize) -> u32 {
         if Some(index) == self.active {
             STRIP_ACTIVE
@@ -279,9 +459,10 @@ impl Shown {
         }
     }
 
-    fn texts(&self, (width, height): (i32, i32)) -> Vec<Line<'static>> {
+    fn texts(&self, view: &View) -> Vec<Line<'static>> {
+        let (width, height) = view.size();
         let mut lines = Vec::new();
-        for (index, slot) in self.layout(width).tabs().iter().enumerate() {
+        for (index, slot) in self.layout(width).tabs() {
             lines.push(Line {
                 x: slot.title.origin.x.0,
                 y: centred(BODY_PX, 21),
@@ -310,7 +491,13 @@ impl Shown {
             lines.push(toolbar(x, TAB_HINT, INK_MUTED));
         }
         if self.tabs.is_empty() {
-            let panel_h = height - CHROME_HEIGHT - CONTENT_MARGIN;
+            // In the middle of what the steps leave.
+            let steps_h = if view.steps.is_empty() {
+                0
+            } else {
+                STEPS_HEIGHT + STEPS_GAP
+            };
+            let panel_h = height - CHROME_HEIGHT - CONTENT_MARGIN - steps_h;
             let middle = CHROME_HEIGHT + panel_h / 2;
             for (y, text, ink, size) in [
                 (middle - 2 * LINE_HEIGHT, HOME_TITLE, INK, TITLE_PX),
@@ -336,6 +523,17 @@ impl Shown {
                     || x + w <= frame.origin.x.0
                     || y + h <= frame.origin.y.0
             });
+            if open.rows.is_empty() {
+                let row = Menu::new(width, &self.layout(width), 1).rows()[0];
+                lines.push(Line {
+                    x: row.origin.x.0 + 11,
+                    y: centred(BODY_PX, row.origin.y.0 + row.size.height.0 / 2),
+                    text: NO_PROGRAMS,
+                    ink: INK_MUTED,
+                    ground: MENU_BG,
+                    size: BODY_PX,
+                });
+            }
             for (index, (row, name)) in menu.rows().iter().zip(&open.rows).enumerate() {
                 let (ground, ink) = if index == open.selected {
                     (STRIP_ACTIVE, INK)
@@ -368,17 +566,19 @@ impl Shown {
     /// texts say.
     pub(super) fn check_shapes(&self, view: &View) -> Result<(), String> {
         require_window_framebuffer(&view.frame)?;
-        view.check(&self.probes(view.size().0))
+        view.check(&self.probes(view.size().0))?;
+        view.check(&self.band(view))
     }
 
     /// The panel shows exactly this.
     pub(super) fn check(&self, view: &View) -> Result<(), String> {
         self.check_shapes(view)
             .and_then(|()| {
-                self.texts(view.size())
+                self.texts(view)
                     .into_iter()
                     .try_for_each(|line| view.text(line))
             })
+            .and_then(|()| view.check_steps())
             .map_err(|e| format!("{self:?}: {e}"))
     }
 }
@@ -395,7 +595,69 @@ fn inside(x: i32, y: i32, text: &str, ink: u32, ground: u32, size: u8) -> Line<'
     }
 }
 
-/// TESTAPP with this first line of `/NOTES.TXT`, and `status` when it matters.
+/// The buttons of the question about a folder, from left to right.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Button {
+    Once,
+    Always,
+    No,
+}
+
+const BUTTONS: [(Button, &str); 3] = [
+    (Button::Once, "Permitir una vez"),
+    (Button::Always, "Permitir siempre"),
+    (Button::No, "No"),
+];
+
+impl View {
+    /// Where the question about a folder is: 480x140 in the middle of the place
+    /// for a program's window.
+    fn question_at(&self) -> (i32, i32) {
+        let height = self.steps_top() - STEPS_GAP - CHROME_HEIGHT;
+        let x = (self.size().0 - 480) / 2;
+        (x, CHROME_HEIGHT + (height - 140) / 2)
+    }
+
+    /// Left end and top of a button of 138x32.
+    fn button_at(&self, button: Button) -> (i32, i32) {
+        let (x, y) = self.question_at();
+        (x + 20 + button as i32 * (138 + 12), y + 56)
+    }
+
+    /// A point on it.
+    pub(super) fn button(&self, button: Button) -> (i32, i32) {
+        let (x, y) = self.button_at(button);
+        (x + 69, y + 16)
+    }
+}
+
+/// The desktop asks whether TESTAPP may use the documents, and Enter would press
+/// `selected`.
+pub(super) fn question(view: &View, selected: Button) -> Result<(), String> {
+    let (x, y) = view.question_at();
+    let line = |y, text, ink, size| Line {
+        x: x + 20,
+        y,
+        text,
+        ink,
+        ground: MENU_BG,
+        size,
+    };
+    let text = "¿Permitir a Testapp acceder a Documentos?";
+    view.text(line(y + 18, text, INK, TITLE_PX))?;
+    let note = "Permitir siempre: pendiente del registro de configuración";
+    view.text(line(y + 104, note, INK_MUTED, CAPTION_PX))?;
+    for (button, title) in BUTTONS {
+        let (left, top) = view.button_at(button);
+        let lit = view.check(&[(left + 3, top + 3, ACCENT)]).is_ok();
+        if lit != (button == selected) {
+            return Err(format!("{title:?} is marked: {lit}"));
+        }
+    }
+    Ok(())
+}
+
+/// TESTAPP with this first line of its `NOTES.TXT`, and `status` when it matters.
 pub(super) fn testapp(view: &View, notes: &str, status: Option<&str>) -> Result<(), String> {
     let row = |row: i32| widgets::PAD + row * LINE_HEIGHT;
     let line =
@@ -403,6 +665,38 @@ pub(super) fn testapp(view: &View, notes: &str, status: Option<&str>) -> Result<
     line(0, "Test program", INK, TITLE_PX)?;
     line(2, notes, INK, BODY_PX)?;
     status.map_or(Ok(()), |status| line(4, status, INK_MUTED, BODY_PX))
+}
+
+/// At least `count` of the last serial `lines` are in the log of the settings,
+/// whose first row is at `(x, y)`.
+pub(super) fn kernel_log(
+    view: &View,
+    (x, y): (i32, i32),
+    lines: &[String],
+    count: usize,
+) -> Result<(), String> {
+    const ROWS: i32 = 20;
+    // Narrower than the narrowest window, so that none of them is cut.
+    let texts = lines.iter().map(|line| line.trim_end());
+    let texts = texts.filter(|text| !text.is_empty() && measure(text, CAPTION_PX) < 500);
+    let texts: Vec<_> = texts.rev().take(2 * ROWS as usize).collect();
+    let is_there = |row: &i32| {
+        texts.iter().any(|text| {
+            let line = Line {
+                x,
+                y: y + row * LINE_HEIGHT,
+                text,
+                ink: INK_MUTED,
+                ground: CONTENT_BG,
+                size: CAPTION_PX,
+            };
+            view.text(line).is_ok()
+        })
+    };
+    match (0..ROWS).filter(is_there).count() {
+        found if found >= count => Ok(()),
+        found => Err(format!("{found} lines of the kernel's log, not {count}")),
+    }
 }
 
 /// Where DRIVERS writes its row `at`, and the ground under it.
@@ -421,7 +715,7 @@ fn driver_row(at: usize) -> (i32, u32) {
 
 /// Where DRIVERS writes its status bar.
 fn driver_bar(view: &View) -> i32 {
-    let content_h = view.size().1 - CHROME_HEIGHT - CONTENT_MARGIN;
+    let content_h = view.steps_top() - STEPS_GAP - CHROME_HEIGHT;
     content_h - widgets::BAR_H + (widgets::BAR_H - widgets::font_line(CAPTION_PX)) / 2
 }
 
@@ -497,6 +791,7 @@ pub(super) fn drivers(view: &View, devices: &[(String, String)]) -> Result<usize
 mod tests {
     use super::*;
     use user_gpui::tab_strip::{self, MenuEntry, Tab, TabIcon};
+    use user_gpui::{Bounds, Pixels};
 
     /// The lane's written-out geometry and palette are the shipped ones.
     #[test]
@@ -518,6 +813,10 @@ mod tests {
             assert!(MENU_BG == theme::PANEL_RAISED);
             assert!(CONTENT_BG == theme::SURFACE_SUNKEN);
             assert!(HEADER_BG == theme::PANEL);
+            assert!(ACCENT == theme::ACCENT);
+            assert!(DANGER == theme::DANGER);
+            // A title, the lines, and 8 pixels above and below.
+            assert!(STEPS_HEIGHT == 8 + 26 + STEPS_SHOWN as i32 * LINE_HEIGHT + 8);
         }
         for surface in [theme::PANEL, theme::SURFACE_SUNKEN, theme::TAB_ACTIVE] {
             assert!(theme::contrast_ratio_x100(INK, surface) >= theme::CONTRAST_FLOOR_X100);
@@ -535,6 +834,10 @@ mod tests {
     const H: usize = 800;
 
     fn view(words: &[u32]) -> View {
+        view_with(words, &[])
+    }
+
+    fn view_with(words: &[u32], steps: &[Step]) -> View {
         let mut bytes = format!("P6\n{W} {H}\n255\n").into_bytes();
         for word in words {
             bytes.extend(&word.to_be_bytes()[1..]);
@@ -542,11 +845,16 @@ mod tests {
         View {
             frame: wmtest::Ppm::parse(&bytes).expect("a valid frame"),
             tolerance: 0,
+            steps: steps.to_vec(),
         }
     }
 
     /// The state as the shipped painters draw it, like `user/desktop`'s view.
     fn paint(shown: &Shown) -> Vec<u32> {
+        paint_with(shown, &[])
+    }
+
+    fn paint_with(shown: &Shown, steps: &[Step]) -> Vec<u32> {
         let size = Size {
             width: px(W as i32),
             height: px(H as i32),
@@ -564,8 +872,29 @@ mod tests {
         let name = shown.active.map_or("", |index| shown.tabs[index]);
         let hint = if tabs.len() > 1 { TAB_HINT } else { "" };
         tab_strip::paint_toolbar(&mut canvas, "", shown.notice.unwrap_or(name), hint);
-        let panel = tab_strip::content(size);
+        let content = tab_strip::content(size);
+        let part = |y: i32, height: i32| Bounds {
+            origin: Point {
+                x: content.origin.x,
+                y: px(y),
+            },
+            size: Size {
+                width: content.size.width,
+                height: px(height),
+            },
+        };
+        let (top, bottom) = (content.origin.y.0, content.bottom().0);
+        let below = part(bottom - 144, 144);
+        let panel = if tabs.is_empty() && steps.is_empty() {
+            content
+        } else {
+            part(top, bottom - 148 - top)
+        };
+        canvas.fill_rect(content, tab_strip::SURROUND);
         canvas.fill_rect(panel, widgets::SUNKEN);
+        if !steps.is_empty() {
+            paint_steps(&mut canvas, below, steps);
+        }
         if tabs.is_empty() {
             let middle = panel.origin.y.0 + panel.size.height.0 / 2;
             for (y, text, ink, px_size) in [
@@ -586,6 +915,11 @@ mod tests {
             }
         }
         tab_strip::frame_content(&mut canvas);
+        if panel != content {
+            for part in [panel, below] {
+                canvas.round_off(part, tab_strip::CONTENT_RADIUS, tab_strip::SURROUND);
+            }
+        }
         if let (Some(menu), Some(place)) = (&shown.menu, shown.menu_place(W as i32)) {
             tab_strip::paint_menu_panel(&mut canvas, &place);
             let entries: Vec<_> = menu
@@ -596,9 +930,125 @@ mod tests {
                     state: if shown.tabs.contains(name) { OPEN } else { "" },
                 })
                 .collect();
+            if entries.is_empty() {
+                tab_strip::paint_menu_note(&mut canvas, &place, NO_PROGRAMS);
+            }
             tab_strip::paint_menu_rows(&mut canvas, &place, &entries, menu.selected);
         }
         words
+    }
+
+    /// Like `user/desktop`'s `view::steps`.
+    fn paint_steps(canvas: &mut Canvas<'_>, frame: Bounds<Pixels>, steps: &[Step]) {
+        let rect = |x: i32, y: i32, width: i32, height: i32| Bounds {
+            origin: Point { x: px(x), y: px(y) },
+            size: Size {
+                width: px(width),
+                height: px(height),
+            },
+        };
+        canvas.fill_rect(frame, widgets::PANEL);
+        let (x, y) = (frame.origin.x.0 + 14, frame.origin.y.0 + 8);
+        let mut label = |x: i32, y: i32, text: &str, ink, ground, size| {
+            let at = Point { x: px(x), y: px(y) };
+            if ground == widgets::DANGER {
+                let width = canvas.measure_text_sized(text, size) as i32;
+                canvas.fill_rounded(rect(x - 4, y - 1, width + 8, 15), 3, 3, ground);
+            }
+            canvas.draw_text_sized(at, text, ink, ground, size);
+        };
+        let (bright, muted, ground) = (widgets::TEXT, widgets::MUTED, widgets::PANEL);
+        label(x, y + 4, STEPS_TITLE, bright, ground, BODY_PX);
+        for (row, step) in steps.iter().enumerate() {
+            let y = y + 26 + row as i32 * LINE_HEIGHT;
+            let failed = step.mark == "error";
+            if failed {
+                label(x, y + 1, &step.mark, bright, widgets::DANGER, CAPTION_PX);
+            } else {
+                label(x, y, &step.mark, muted, ground, BODY_PX);
+            }
+            let news = failed || row + 1 == steps.len();
+            let ink = if news { bright } else { muted };
+            label(x + 72, y, &step.text, ink, ground, BODY_PX);
+        }
+        if steps.iter().any(|step| step.mark == "error") {
+            let place = rect(frame.right().0 - 14 - 96, frame.origin.y.0 + 8, 96, 24);
+            widgets::ToolbarButton::new(RETRY, widgets::State::Normal, true).paint(canvas, place);
+        }
+    }
+
+    /// Over the home screen and below a program, the panel has to say exactly
+    /// what the serial port did.
+    #[test]
+    fn the_panel_says_what_the_kernel_told() {
+        let log = |lines: &[&str]| -> Vec<String> {
+            let mut log = vec!["pci: 4 devices found".to_string()];
+            log.extend(lines.iter().map(|line| format!("step: {line}\r")));
+            log
+        };
+        let sent = [
+            "[en curso] Comprobando la cuenta...",
+            "[listo] Cuenta verificada",
+            "[en curso] Enviando la lista de dispositivos sin driver...",
+            "[listo] Lista enviada (3 dispositivos)",
+        ];
+        let mut refused = sent.to_vec();
+        refused.extend([
+            "[en curso] Comprobando la firma...",
+            "[error] Rechazado: Audio, la firma no es valida",
+            "[en curso] Esperando al servicio, nuevo intento en 60 s",
+        ]);
+        let logs = [
+            steps(&log(&[])),
+            steps(&log(&sent[..1])),
+            steps(&log(&sent)),
+            steps(&log(&refused[..6])),
+            steps(&log(&refused)),
+        ];
+        assert_eq!(logs.each_ref().map(Vec::len), [0, 1, 4, 6, 6]);
+        assert_eq!((&*logs[1][0].mark, &*logs[2][0].mark), ("en curso", ""));
+        for tabs in [vec![], vec!["Testapp"]] {
+            let shown = Shown {
+                active: (!tabs.is_empty()).then_some(0),
+                tabs,
+                ..Shown::default()
+            };
+            for (on_screen, painted) in logs.iter().enumerate() {
+                let frame = paint_with(&shown, painted);
+                for (told, steps) in logs.iter().enumerate() {
+                    let verdict = shown.check(&view_with(&frame, steps));
+                    assert_eq!(
+                        verdict.is_ok(),
+                        on_screen == told,
+                        "{on_screen} as {told}: {verdict:?}"
+                    );
+                }
+                let right = view_with(&frame, painted);
+                for (x, y, _) in shown.band(&right) {
+                    let mut frame = frame.clone();
+                    frame[y as usize * W + x as usize] ^= 1;
+                    assert!(
+                        shown.check(&view_with(&frame, painted)).is_err(),
+                        "({x},{y})"
+                    );
+                }
+            }
+        }
+        // Only the seconds of the wait may be others.
+        let shown = Shown::default();
+        let mut later = logs[4].clone();
+        later[5].text = format!("{WAITING} 7 s");
+        assert!(
+            shown
+                .check(&view_with(&paint_with(&shown, &later), &logs[4]))
+                .is_ok()
+        );
+        later[4].text.push('.');
+        assert!(
+            shown
+                .check(&view_with(&paint_with(&shown, &later), &logs[4]))
+                .is_err()
+        );
     }
 
     /// Every state is accepted when it is on the screen, refused when any other
@@ -612,6 +1062,7 @@ mod tests {
             hover,
             ..Shown::default()
         };
+        let many: Vec<&'static str> = (10..50).map(|n| &*format!("T{n}").leak()).collect();
         let menu = |state: Shown, selected| Shown {
             menu: Some(OpenMenu {
                 rows: BOTH.to_vec(),
@@ -622,6 +1073,14 @@ mod tests {
         let states = [
             shown(&[], None, None),
             shown(&[], None, Some(Hit::Plus)),
+            shown(&[], None, Some(Hit::System)),
+            Shown {
+                menu: Some(OpenMenu {
+                    rows: Vec::new(),
+                    selected: 0,
+                }),
+                ..Shown::default()
+            },
             menu(shown(&[], None, Some(Hit::Plus)), 0),
             menu(shown(&[], None, None), 1),
             shown(&BOTH[..1], Some(0), None),
@@ -632,6 +1091,10 @@ mod tests {
             shown(&BOTH, Some(1), Some(Hit::Close(0))),
             shown(&BOTH, Some(1), Some(Hit::Close(1))),
             menu(shown(&BOTH[..1], Some(0), None), 1),
+            shown(&many, Some(0), None),
+            shown(&many, Some(12), None),
+            shown(&many, Some(12), Some(Hit::Page(7))),
+            shown(&many, Some(39), None),
             Shown {
                 notice: Some("Testapp ha fallado y se ha cerrado."),
                 ..shown(&BOTH[..1], Some(0), None)
@@ -649,7 +1112,7 @@ mod tests {
                 );
             }
         }
-        for at in [0, 3, 11] {
+        for at in [0, 5, 13] {
             for (x, y, _) in states[at].probes(W as i32) {
                 let mut frame = frames[at].clone();
                 frame[y as usize * W + x as usize] ^= 1;

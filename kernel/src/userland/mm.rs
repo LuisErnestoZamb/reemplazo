@@ -34,8 +34,9 @@ use mmpolicy::{
 };
 
 use crate::memory::{self, FRAME_SIZE, Frame, USER_BASE, USER_END, USER_PAGE_RW};
-use crate::userland::process::{KERNEL_STACK_SIZE, MAX_PROCS, decode_pid};
+use crate::userland::process::{KERNEL_STACK_SIZE, decode_pid};
 use crate::userland::sched;
+use crate::userland::slots;
 use crate::userland::userptr;
 
 use super::{EFAULT, ENOMEM};
@@ -93,7 +94,7 @@ const LEAF_FLAGS: u64 = PT_PRESENT | PT_USER | PT_RW;
 /// is added.
 
 #[derive(Clone, Copy)]
-struct ProcessMm {
+pub(in crate::userland) struct ProcessMm {
     initialized: bool,
     root_phys: u64,
     layout: LoaderLayout,
@@ -114,7 +115,7 @@ struct ProcessMm {
 }
 
 impl ProcessMm {
-    const EMPTY: Self = Self {
+    pub(in crate::userland) const EMPTY: Self = Self {
         initialized: false,
         root_phys: 0,
         layout: LoaderLayout::NONE,
@@ -235,16 +236,6 @@ impl ProcessMm {
     }
 }
 
-struct MmState(UnsafeCell<[ProcessMm; MAX_PROCS]>);
-
-// SAFETY: the only access is through IrqGuard::with_state. That guard disables
-// interrupts on the single boot core before borrowing the UnsafeCell and keeps
-// the borrow scoped to one closure, so no IRQ/context switch or second mutable
-// borrower can overlap it. User code never runs while the borrow is live.
-unsafe impl Sync for MmState {}
-
-static STATE: MmState = MmState(UnsafeCell::new([ProcessMm::EMPTY; MAX_PROCS]));
-
 /// PTE capture storage for one surface operation. A full 1280×800 surface has
 /// 1000 pages, far beyond ALLOC_P0's 64-page arrays and too large for the
 /// 16 KiB kernel stack. Keeping it static makes capture-then-commit possible
@@ -299,11 +290,10 @@ impl IrqGuard {
         Self { flags }
     }
 
-    fn with_state<R>(&self, f: impl FnOnce(&mut [ProcessMm; MAX_PROCS]) -> R) -> R {
-        // SAFETY: `self` proves this thread executed cli before the borrow and
-        // restores IF only after the closure returns. STATE has no other access
-        // path; the closure-scoped &mut cannot overlap an IRQ or context switch.
-        f(unsafe { &mut *STATE.0.get() })
+    /// The bookkeeping of the process in `slot`. `self` has interrupts off until
+    /// the closure returns; nothing else borrows it.
+    fn with_state<R>(&self, slot: usize, f: impl FnOnce(Option<&mut ProcessMm>) -> R) -> R {
+        slots::with_mm(slot, f)
     }
 }
 
@@ -500,8 +490,8 @@ pub(in crate::userland) fn publish_process(pid: u32, root_phys: u64, layout: Opt
         }
     };
     let irq = IrqGuard::new();
-    irq.with_state(|state| {
-        let Some(mm) = state.get_mut(slot) else {
+    irq.with_state(slot, |mm| {
+        let Some(mm) = mm else {
             userptr::clear();
             return;
         };
@@ -547,8 +537,8 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         return EFAULT;
     };
 
-    irq.with_state(|state| {
-        let Some(mm) = state.get_mut(slot_idx) else {
+    irq.with_state(slot_idx, |mm| {
+        let Some(mm) = mm else {
             return super::EPERM;
         };
         // Fail-closed: refuse stale PID references (generation mismatch)
@@ -723,8 +713,8 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
         Err(errno) => return errno.code(),
     };
 
-    irq.with_state(|state| {
-        let Some(mm) = state.get_mut(slot_idx) else {
+    irq.with_state(slot_idx, |mm| {
+        let Some(mm) = mm else {
             return super::EPERM;
         };
         // Fail-closed: refuse stale PID references (generation mismatch)
@@ -825,8 +815,8 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
     let Some(layout) = sched::current_bounds() else {
         return Err(EFAULT);
     };
-    irq.with_state(|state| {
-        let Some(mm) = state.get_mut(slot_idx) else {
+    irq.with_state(slot_idx, |mm| {
+        let Some(mm) = mm else {
             return Err(super::EPERM);
         };
         // Fail-closed: refuse stale PID references (generation mismatch)
@@ -974,8 +964,8 @@ pub(in crate::userland) fn unmap_surface(pid: u32, base: u64, frames: &[u64]) ->
     let Some(root) = current_root() else {
         return Err(super::EINVAL);
     };
-    irq.with_state(|state| {
-        let Some(mm) = state.get_mut(slot_idx) else {
+    irq.with_state(slot_idx, |mm| {
+        let Some(mm) = mm else {
             return Err(super::EPERM);
         };
         // Fail-closed: refuse stale PID references (generation mismatch)
@@ -1074,8 +1064,8 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
     // both the walk root and whether `invlpg` is legal below.
     let loaded = current_root();
     let mut freed = 0usize;
-    irq.with_state(|state| {
-        let Some(mm) = state.get_mut(slot_idx) else {
+    irq.with_state(slot_idx, |mm| {
+        let Some(mm) = mm else {
             return;
         };
         if !mm.initialized {
@@ -1088,13 +1078,12 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
         // self-exit/fault paths; a killed non-current process skips it). That
         // is safe because this CPU has no PCID (Merom: no CR4.PCIDE) and the
         // kernel never enables CR4.PGE or creates global pages, so *every*
-        // `mov cr3` — and `install_context` writes CR3 unconditionally on
-        // every switch — invalidates the whole TLB: stale translations of the
-        // drained space cannot survive the next switch. The space is also
-        // never loaded again: the process becomes a tombstone and pids are
-        // not re-issued after userland starts (`next_pid` only ever grows;
-        // the boot-time `reset()` that rewinds it runs before any mmap
-        // exists).
+        // `mov cr3` invalidates the whole TLB. `install_context` skips it only
+        // when that address space is loaded already, and this one is not: its
+        // translations went when it was left. It is also never loaded again:
+        // the process becomes a tombstone, and its root is freed, and may be
+        // another's, only once it is reaped. (Issue #69: with a second
+        // processor this needs a message to the one that has it loaded.)
         let current = loaded.filter(|frame| frame.start_phys() == mm.root_phys);
         let cr3_is_current = current.is_some();
         // The walk root is the process's own address space, taken from the
@@ -1147,13 +1136,14 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
             // the capture; the commit below then frees exactly the captured
             // prefix and the rest of this mapping leaks (bounded, and its
             // frames stay allocated, so no freed frame is ever referenced).
+            // Entry `i` is page `i` of the mapping.
             let mut captured = [None; MAX_PAGES_PER_MAPPING];
             let mut page = region.base();
             for slot in captured.iter_mut().take(pages) {
                 let Some((frame, pte)) = walk_current_leaf(root, page, true) else {
                     break; // suffix of this mapping cannot be identified
                 };
-                *slot = Some((frame, pte, page));
+                *slot = Some((frame, pte));
                 match page.checked_add(FRAME_SIZE) {
                     Some(next) => page = next,
                     None => break,
@@ -1171,12 +1161,14 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
             // address space is the loaded CR3 (see above), and free each
             // captured frame exactly once. Parent table frames are never
             // freed here — they are shared with the loader's hierarchy.
-            for (frame, pte, page) in captured.iter().take(pages).flatten() {
-                write_entry_phys(*pte, 0);
+            let taken = captured.iter().take(pages).map_while(|entry| *entry);
+            for (index, (frame, pte)) in taken.enumerate() {
+                write_entry_phys(pte, 0);
                 if cr3_is_current {
-                    invalidate(*page);
+                    // No overflow: the walk above reached this page.
+                    invalidate(region.base() + index as u64 * FRAME_SIZE);
                 }
-                memory::free(*frame);
+                memory::free(frame);
                 freed += 1;
             }
             if !popped {

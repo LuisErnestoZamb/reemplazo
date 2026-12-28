@@ -490,7 +490,7 @@ pub(crate) mod tests {
         let syscall = code("kernel/src/userland/syscall.rs");
         let body = live_block_after(&syscall, "fn sys_yield(", "syscall.rs");
         assert!(body.contains("mmpolicy::yield_should_switch"));
-        assert!(body.contains("crate::power::idle_syscall()"));
+        assert!(body.contains("super::turn::pause(now + 1, Wake::Clock)"));
         // The HLT is never taken inside the scheduler's IrqGuard: the park
         // call site must be in `sys_yield`, not in `schedule`.
         let sched = code("kernel/src/userland/sched.rs");
@@ -520,7 +520,7 @@ pub(crate) mod tests {
             "the coalescing decision must gate the switch, not follow it"
         );
         let policy = index_of(&body, "mmpolicy::may_park_yield(", "sys_yield");
-        let park = index_of(&body, "idle_syscall(", "sys_yield");
+        let park = index_of(&body, "turn::pause(", "sys_yield");
         assert!(
             policy < park,
             "the park must be gated by the policy, never taken directly"
@@ -1087,10 +1087,30 @@ mod appletouch_pins {
             "exactly one init call site: the composite claim"
         );
         let bring_up = live_block_after(&usb, "fn bring_up(", "usb.rs");
+        let scan = live_block_after(&usb, "fn scan_ports(", "usb.rs");
         assert!(
-            bring_up.contains("claim_trackpad("),
+            bring_up.contains("scan_ports(") && scan.contains("claim_trackpad("),
             "the claim (and its init) runs inside bring_up"
         );
+        // The definition and that one call.
+        assert_eq!(usb.matches("scan_ports(").count(), 2);
+        assert_eq!(usb.matches("claim_trackpad(").count(), 2);
+        // What runs with the system up never waits for a device.
+        let hotplug = code("kernel/src/usb/hotplug.rs");
+        for waits in [
+            "scan_ports(",
+            "claim_trackpad(",
+            "geyser_init(",
+            "control_write(",
+            "control_in(",
+            "control_out(",
+            "run_specs(",
+            "wait_ticks(",
+            "stop_controller(",
+            "poll_interrupt_sync(",
+        ] {
+            assert!(!hotplug.contains(waits), "{waits} waits for the device");
+        }
         let pump = live_block_after(&usb, "fn pump(", "usb.rs");
         assert!(
             !pump.contains("control_write") && !pump.contains("geyser_init"),

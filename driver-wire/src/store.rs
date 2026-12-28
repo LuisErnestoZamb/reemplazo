@@ -1,4 +1,4 @@
-//! The packages on the disk (§ 4): what is stored, where, and what the person
+//! The packages on the disk: what is stored, where, and what the person
 //! said about it.
 //!
 //! They have a partition of their own. It starts with a table in two copies;
@@ -7,6 +7,9 @@
 //! write by which a driver becomes the stored one. The packages come after the
 //! tables, each in one piece, and a new one only goes where the table has
 //! nothing.
+//!
+//! The table also says which driver is being tried, in the module [`trial`], so
+//! that setting a build aside and going back to the one before is one write.
 //!
 //! The table is no authority: the checksum only finds accidents. Every package
 //! is checked again before it is used.
@@ -21,6 +24,10 @@ use sha2::{Digest, Sha256};
 use crate::is_name;
 use crate::package::{self, Build, Channel, Context, HEAD_CAP, ModuleHash, PackageId};
 use crate::request::PciId;
+
+mod trial;
+use trial::Marks;
+pub use trial::{FIRST_MINUTE_MS, Failed, Fit, LastBoot, Start, Trial};
 
 /// GPT type of the partition, so that no other one is ever written.
 pub const PARTITION_TYPE: [u8; 16] = [
@@ -44,9 +51,12 @@ const SUM_AT: usize = TABLE_BYTES - 32;
 const HEADER: usize = 24;
 const ENTRY: usize = 64;
 /// What fits in the table.
-const MAX_ENTRIES: usize = (SUM_AT - HEADER) / ENTRY;
+const MAX_ENTRIES: usize = (MARKS_AT - HEADER) / ENTRY;
+/// What is known about the boot as a whole: [`Marks`]. A table from before the
+/// trial has zeros here and in the entries' bytes for it, which is right.
+const MARKS_AT: usize = SUM_AT - 8;
 
-/// The newest list of revoked drivers this system has: none (§ 5).
+/// The newest list of revoked drivers this system has: none.
 pub const REVOCATIONS: u64 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,12 +64,20 @@ pub const REVOCATIONS: u64 = 0;
 pub enum State {
     /// The build to use.
     Stored = 1,
-    /// The one used before it, in case the new one does not work (§ 4, Trial).
+    /// The one used before it, in case the new one does not work (see `trial`).
     Previous = 2,
-    /// Checked, and nobody approved it yet.
+    /// Checked, and not stored yet.
     Waiting = 3,
     /// The person said no. There is no file.
     Declined = 4,
+    /// It failed twice in a row on this machine (see `trial`). There is no file.
+    SetAside = 5,
+}
+
+impl State {
+    fn has_file(self) -> bool {
+        !matches!(self, State::Declined | State::SetAside)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +90,9 @@ pub struct Entry {
     len: u32,
     /// The device it was asked for, as [`PciId::to_bytes`] has it.
     pub device: [u8; PciId::BYTES],
+    pub trial: Trial,
+    /// In a row, since it was last proven.
+    pub failures: u8,
     /// What the checks of this boot said. Not on the disk.
     pub bad: bool,
     pub experimental: bool,
@@ -120,6 +141,7 @@ pub enum Next {
 #[derive(Debug)]
 pub struct Table {
     entries: Vec<Entry>,
+    marks: Marks,
     seq: u64,
     /// The copy on the disk that `entries` came from or went to.
     copy: u32,
@@ -140,6 +162,7 @@ impl Table {
     pub fn mount(disk: &impl Disk, sectors: u32) -> Option<Table> {
         let mut newest = Table {
             entries: Vec::new(),
+            marks: Marks::default(),
             seq: 0,
             copy: 1,
             sectors,
@@ -152,11 +175,12 @@ impl Table {
             if !disk.read(copy * TABLE_SECTORS, &mut bytes) {
                 return None;
             }
-            if let Some((seq, entries)) = decode(&bytes, sectors)
+            if let Some((seq, entries, marks)) = decode(&bytes, sectors)
                 && seq > newest.seq
             {
                 newest = Table {
                     entries,
+                    marks,
                     seq,
                     copy,
                     sectors,
@@ -168,6 +192,11 @@ impl Table {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// Of the partition.
+    pub fn sectors(&self) -> u32 {
+        self.sectors
     }
 
     /// A damaged one only if there is no other.
@@ -210,7 +239,10 @@ impl Table {
         if let Some(entry) = known
             && entry.state != State::Previous
         {
-            return Next::Here(entry.state);
+            return match entry.state {
+                State::SetAside => Next::Refuse(Reason::SetAside),
+                state => Next::Here(state),
+            };
         }
         if revocations.is_some_and(|number| number > REVOCATIONS) {
             return Next::Refuse(Reason::Revocations);
@@ -222,8 +254,8 @@ impl Table {
         Next::Download
     }
 
-    /// A newer build waits for the person, who may still say yes to it. A
-    /// damaged one cannot be answered, so it holds nothing back.
+    /// A newer build waits to be stored. A damaged one never will be, so it
+    /// holds nothing back.
     fn newer_waits(&self, name: &str, build: u64) -> bool {
         self.entries.iter().any(|entry| {
             entry.state == State::Waiting && !entry.bad && entry.name == name && entry.build > build
@@ -263,8 +295,8 @@ impl Table {
         self.gap(len).ok_or(Reason::NoRoom)
     }
 
-    /// A checked package, whose file is already safe on the disk, waits for the
-    /// person. It replaces an older one of the same name that waited, or that
+    /// A checked package, whose file is already safe on the disk, waits for
+    /// [`Table::store_checked`]. It replaces an older one of the same name that waited, or that
     /// was declined, and never a newer one that waits.
     pub fn add(
         &mut self,
@@ -284,20 +316,37 @@ impl Table {
             start: file.start,
             len: file.len as u32,
             device: device.to_bytes(),
+            trial: Trial::Untried,
+            failures: 0,
             bad: false,
             experimental: package.channel == Channel::Experimental,
             package: Some(package.id),
         };
         self.change(disk, |entries| {
             entries.retain(|old| {
-                old.name != *name || matches!(old.state, State::Stored | State::Previous)
+                old.name != *name || !matches!(old.state, State::Waiting | State::Declined)
             });
             entries.push(entry);
         })
     }
 
-    /// The person said yes: this write makes it the stored one. Only the very
-    /// package they were shown, and only while it waits for that.
+    /// Store every package that waits and passed the checks of this boot. No
+    /// one is asked. What was declined or is damaged stays as it is, and one
+    /// that the disk does not take goes on waiting.
+    pub fn store_checked(&mut self, disk: &impl Disk) -> Result<(), Reason> {
+        let good = |entry: &Entry| {
+            let package = entry.package.filter(|_| !entry.bad)?;
+            (entry.state == State::Waiting).then(|| (entry.name.clone(), entry.build, package))
+        };
+        let waiting: Vec<_> = self.entries.iter().filter_map(good).collect();
+        for (name, build, package) in waiting {
+            self.approve(disk, &name, build, &package)?;
+        }
+        Ok(())
+    }
+
+    /// This write makes it the stored one. Only the very package that was
+    /// checked, or shown to the person, and only while it waits for that.
     pub fn approve(
         &mut self,
         disk: &impl Disk,
@@ -311,12 +360,18 @@ impl Table {
         {
             return Err(Reason::Other);
         }
+        let proven = |state: State| {
+            let mut entries = self.entries.iter();
+            entries.any(|e| e.name == name && e.state == state && e.trial == Trial::Proven)
+        };
+        // One that worked is a better way back than one that nobody has tried.
+        let keep_previous = proven(State::Previous) && !proven(State::Stored);
         self.change(disk, |entries| {
             // The one in use becomes the previous one, unless it is damaged.
             entries.retain(|old| match old.state {
-                State::Previous => old.name != name,
-                State::Stored => old.name != name || !old.bad,
-                State::Waiting | State::Declined => true,
+                State::Previous => old.name != name || keep_previous,
+                State::Stored => old.name != name || !(old.bad || keep_previous),
+                State::Waiting | State::Declined | State::SetAside => true,
             });
             for entry in entries.iter_mut().filter(|entry| entry.name == name) {
                 match entry.state {
@@ -354,32 +409,44 @@ impl Table {
         disk: &impl Disk,
         change: impl FnOnce(&mut Vec<Entry>),
     ) -> Result<(), Reason> {
-        let mut entries = self.entries.clone();
-        change(&mut entries);
+        self.change_all(disk, |entries, _| change(entries))
+    }
+
+    /// The same, with what is known about the boot.
+    fn change_all(
+        &mut self,
+        disk: &impl Disk,
+        change: impl FnOnce(&mut Vec<Entry>, &mut Marks),
+    ) -> Result<(), Reason> {
+        let (mut entries, mut marks) = (self.entries.clone(), self.marks);
+        change(&mut entries, &mut marks);
         while entries.len() > MAX_ENTRIES {
             // Only what was declined can pile up.
             let oldest = entries.iter().position(|e| e.state == State::Declined);
             entries.remove(oldest.ok_or(Reason::NoRoom)?);
         }
         let (seq, copy) = (self.seq + 1, 1 - self.copy);
-        let bytes = encode(seq, &entries);
+        let bytes = encode(seq, &entries, marks);
         // First what the table is about to name.
         if !disk.flush() || !disk.write(copy * TABLE_SECTORS, &bytes) || !disk.flush() {
             return Err(Reason::Disk);
         }
-        (self.entries, self.seq, self.copy) = (entries, seq, copy);
+        (self.entries, self.marks) = (entries, marks);
+        (self.seq, self.copy) = (seq, copy);
         Ok(())
     }
 }
 
-fn encode(seq: u64, entries: &[Entry]) -> Vec<u8> {
+fn encode(seq: u64, entries: &[Entry], marks: Marks) -> Vec<u8> {
     let mut out = Vec::with_capacity(TABLE_BYTES);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
     for entry in entries {
         let end = out.len() + ENTRY;
-        out.extend_from_slice(&[entry.state as u8, entry.name.len() as u8, 0, 0]);
+        let name_len = entry.name.len() as u8;
+        let trial = entry.trial as u8;
+        out.extend_from_slice(&[entry.state as u8, name_len, trial, entry.failures]);
         out.extend_from_slice(&entry.start.to_le_bytes());
         out.extend_from_slice(&entry.len.to_le_bytes());
         out.extend_from_slice(&entry.build.to_le_bytes());
@@ -387,15 +454,17 @@ fn encode(seq: u64, entries: &[Entry]) -> Vec<u8> {
         out.resize(end - PciId::BYTES, 0);
         out.extend_from_slice(&entry.device);
     }
+    out.resize(MARKS_AT, 0);
+    out.extend_from_slice(&marks.to_bytes());
     out.resize(SUM_AT, 0);
     let sum = Sha256::digest(&out);
     out.extend_from_slice(&sum);
     out
 }
 
-/// Sequence number and entries of a whole table. `None` for anything else, also
+/// Sequence number, entries and marks of a whole table. `None` for anything else, also
 /// for one that names places outside a partition of `sectors`.
-fn decode(bytes: &[u8], sectors: u32) -> Option<(u64, Vec<Entry>)> {
+fn decode(bytes: &[u8], sectors: u32) -> Option<(u64, Vec<Entry>, Marks)> {
     let (body, sum) = bytes.split_at_checked(SUM_AT)?;
     if body.get(..8)? != MAGIC || Sha256::digest(body)[..] != *sum {
         return None;
@@ -412,6 +481,7 @@ fn decode(bytes: &[u8], sectors: u32) -> Option<(u64, Vec<Entry>)> {
             2 => State::Previous,
             3 => State::Waiting,
             4 => State::Declined,
+            5 => State::SetAside,
             _ => return None,
         };
         let name = body.get(at + 20..)?.get(..usize::from(body[at + 1]))?;
@@ -425,11 +495,13 @@ fn decode(bytes: &[u8], sectors: u32) -> Option<(u64, Vec<Entry>)> {
             start: word(at + 4)?,
             len: word(at + 8)?,
             device: *body.get(at + ENTRY - PciId::BYTES..)?.first_chunk()?,
+            trial: Trial::from_byte(body[at + 2])?,
+            failures: body[at + 3],
             bad: false,
             experimental: false,
             package: None,
         };
-        let has_file = state != State::Declined;
+        let has_file = state.has_file();
         let inside = (1..=crate::PACKAGE_CAP).contains(&(entry.len as usize))
             && entry.start >= FIRST
             && entry
@@ -441,7 +513,8 @@ fn decode(bytes: &[u8], sectors: u32) -> Option<(u64, Vec<Entry>)> {
         }
         entries.push(entry);
     }
-    Some((long(8)?, entries))
+    let marks = Marks::from_bytes(body.get(MARKS_AT..)?)?;
+    Some((long(8)?, entries, marks))
 }
 
 /// What a file on the disk turned out to be.
@@ -451,13 +524,16 @@ pub struct Checked {
     pub build: u64,
     pub channel: Channel,
     pub id: PackageId,
+    /// It matched the device's own ids, not only its class.
+    pub exact: bool,
 }
 
 /// How much of a file is in memory at a time.
 pub const PIECE: usize = 32 * 1024;
 const _: () = assert!(PIECE >= HEAD_CAP && PIECE.is_multiple_of(SECTOR));
 
-/// Steps 1 to 6 of § 4 on a file of the partition.
+/// The checks of a package, up to the module's hash and ELF, on a file of the
+/// partition.
 #[inline(never)]
 pub fn check(disk: &impl Disk, file: File, context: &Context<'_>) -> Result<Checked, Reason> {
     let mut head = alloc::vec![0; PIECE.min(file.len.next_multiple_of(SECTOR))];
@@ -485,6 +561,7 @@ pub fn check(disk: &impl Disk, file: File, context: &Context<'_>) -> Result<Chec
         build: package.build,
         channel: package.channel,
         id: package.id,
+        exact: package.exact,
     })
 }
 
@@ -557,24 +634,25 @@ pub(crate) mod tests {
         }
     }
 
-    const SECTORS: u32 = 256;
-    const ID: PackageId = [7; 64];
+    pub(crate) const SECTORS: u32 = 256;
+    pub(crate) const ID: PackageId = [7; 64];
 
-    fn file(start: u32) -> File {
+    pub(crate) fn file(start: u32) -> File {
         File { start, len: 700 }
     }
 
-    fn of(name: &str, build: u64) -> Checked {
+    pub(crate) fn of(name: &str, build: u64) -> Checked {
         Checked {
             name: name.into(),
             build,
             channel: Channel::Stable,
             id: ID,
+            exact: true,
         }
     }
 
     /// Mounted, and with every file checked, as at the start of a boot.
-    fn mounted(disk: &Ram) -> Table {
+    pub(crate) fn mounted(disk: &Ram) -> Table {
         let mut table = Table::mount(disk, SECTORS).unwrap();
         for at in 0..table.entries().len() {
             let entry = &table.entries()[at];
@@ -584,7 +662,7 @@ pub(crate) mod tests {
         table
     }
 
-    fn states(table: &Table) -> Vec<(&str, u64, State)> {
+    pub(crate) fn states(table: &Table) -> Vec<(&str, u64, State)> {
         let entries = table.entries().iter();
         entries
             .map(|e| (e.name.as_str(), e.build, e.state))
@@ -717,11 +795,13 @@ pub(crate) mod tests {
             start,
             len,
             device: AUDIO.to_bytes(),
+            trial: Trial::Untried,
+            failures: 0,
             bad: false,
             experimental: false,
             package: None,
         };
-        let read = |entry| decode(&encode(1, &[entry]), SECTORS).is_some();
+        let read = |entry| decode(&encode(1, &[entry], Marks::default()), SECTORS).is_some();
         assert!(read(entry(SECTORS - 1, 512)));
         for (start, len) in [
             (SECTORS - 1, 513),
@@ -811,7 +891,70 @@ pub(crate) mod tests {
         }
     }
 
-    /// Build 9 waits, and the service offers 8: the person still gets 9.
+    #[test]
+    fn a_checked_package_is_stored_without_a_question() {
+        let disk = Ram::new(SECTORS);
+        let mut table = Table::mount(&disk, SECTORS).unwrap();
+        table.add(&disk, &of("hda", 7), AUDIO, file(FIRST)).unwrap();
+        table.store_checked(&disk).unwrap();
+        table
+            .add(&disk, &of("hda", 8), AUDIO, file(FIRST + 2))
+            .unwrap();
+        table
+            .add(&disk, &of("nic", 1), AUDIO, file(FIRST + 4))
+            .unwrap();
+        table.store_checked(&disk).unwrap();
+        let after = [
+            ("hda", 7, State::Previous),
+            ("hda", 8, State::Stored),
+            ("nic", 1, State::Stored),
+        ];
+        assert_eq!(states(&table), after);
+        assert_eq!(states(&Table::mount(&disk, SECTORS).unwrap()), after);
+        // With nothing that waits, it does not write.
+        disk.left.set(0);
+        assert_eq!(table.store_checked(&disk), Ok(()));
+    }
+
+    #[test]
+    fn only_what_passed_the_checks_of_this_boot_is_stored() {
+        let disk = Ram::new(SECTORS);
+        let mut table = Table::mount(&disk, SECTORS).unwrap();
+        table.add(&disk, &of("hda", 7), AUDIO, file(FIRST)).unwrap();
+        let waits = [("hda", 7, State::Waiting)];
+        // Not checked since the disk was mounted, and then refused.
+        let mut table = Table::mount(&disk, SECTORS).unwrap();
+        table.store_checked(&disk).unwrap();
+        assert_eq!(states(&table), waits);
+        table.mark(0, None);
+        table.store_checked(&disk).unwrap();
+        assert_eq!(states(&table), waits);
+        assert!(table.installed().is_empty());
+        // The disk fails: it waits, and the next try stores it.
+        table.mark(0, Some(&of("hda", 7)));
+        disk.left.set(0);
+        assert_eq!(table.store_checked(&disk), Err(Reason::Disk));
+        assert_eq!(states(&table), waits);
+        disk.left.set(usize::MAX);
+        table.store_checked(&disk).unwrap();
+        assert_eq!(states(&table), [("hda", 7, State::Stored)]);
+    }
+
+    #[test]
+    fn a_declined_build_is_not_stored_until_the_person_takes_it_back() {
+        let disk = Ram::new(SECTORS);
+        let mut table = Table::mount(&disk, SECTORS).unwrap();
+        table.add(&disk, &of("hda", 7), AUDIO, file(FIRST)).unwrap();
+        table.decline(&disk, "hda", 7).unwrap();
+        table.store_checked(&disk).unwrap();
+        assert_eq!(states(&table), [("hda", 7, State::Declined)]);
+        table.reconsider(&disk, "hda", 7).unwrap();
+        table.add(&disk, &of("hda", 7), AUDIO, file(FIRST)).unwrap();
+        table.store_checked(&disk).unwrap();
+        assert_eq!(states(&table), [("hda", 7, State::Stored)]);
+    }
+
+    /// Build 9 waits, and the service offers 8: 9 stays.
     #[test]
     fn an_older_build_does_not_replace_one_that_waits() {
         let disk = Ram::new(SECTORS);

@@ -1,7 +1,7 @@
 //! G4/G5: write the fetched repository's **local object store** —
 //! `.git/HEAD`, `.git/refs/heads/main`, `objects/xx/…` loose objects and
 //! the v2 index — onto the FAT16 volume, then make **one local commit**
-//! on top of the fetched head (docs/git-ssh-deps.md §A.4, milestone 3).
+//! on top of the fetched head (milestone 3).
 //!
 //! This runs only after the full checkout succeeded and only with a
 //! disk attached (`smoke-install`); the diskless boot never calls it and
@@ -778,7 +778,7 @@ pub(crate) fn realize(
 
 // ---------------------------------------------------------------------------
 // G6 push: the objects a receive-pack needs, read back from the on-disk
-// `.git` (docs/git-ssh-deps.md §A.4 row G6; milestone G5 in the plan)
+// `.git` (milestone G5)
 // ---------------------------------------------------------------------------
 
 /// What a push must send, computed from the store the previous phase

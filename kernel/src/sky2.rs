@@ -1,6 +1,6 @@
 //! Marvell 88E8053 ("Yukon-2 EC") driver — the MacBook2,1's NIC, and
 //! the reason this milestone exists: QEMU only models the Intel
-//! e1000 (`AGENTS.md`, `docs/hardware.md` §1), so this driver is
+//! e1000 (`AGENTS.md`), so this driver is
 //! written entirely against sources and can only be *proven* on the
 //! real machine.
 //!
@@ -33,7 +33,7 @@
 //!   ring**, which sky2_reset enables unconditionally with its three
 //!   flush timers (sky2.c:3390-3421) — the hardware writes status
 //!   elements regardless of the interrupt mask. That assumption is
-//!   the one marked **[unverified]** in `docs/hardware.md` §1.9 and
+//!   **[unverified]** and
 //!   is exactly what the physical boot must confirm first. Interrupts
 //!   (INTx, the 8259 line from config `0x3c`) are a later milestone.
 //! - **One frame at a time**: `transmit` stays a moment for the status ring
@@ -62,8 +62,7 @@
 //!   corruption.
 //! - **No RX/TX checksum offload, no VLAN offload, no TSO, no RSS**
 //!   (sky2.c's `rx_set_checksum`/`BMU_ENA_RX_CHKSUM` are never
-//!   written; the stack computes checksums) — `docs/hardware.md`
-//!   §1.11-7/8/9. PHY LED programming (sky2.c:474-623) is skipped as
+//!   written; the stack computes checksums). PHY LED programming (sky2.c:474-623) is skipped as
 //!   cosmetic; the **link LED** is written at link-up (sky2.c:2196)
 //!   because it is the one piece of hardware feedback a physical
 //!   test can see without a serial console.
@@ -148,8 +147,8 @@ const RX_BUFFERS: u16 = 32;
 /// consumes at most one entry per buffer plus TX reports.
 const STATUS_SIZE: u16 = 512;
 
-/// Ethernet MTU — jumbo is deliberately off (`docs/hardware.md`
-/// §1.11-10); sky2.c:4656-4661 allows up to 9000, we never ask for it.
+/// Ethernet MTU — jumbo is deliberately off;
+/// sky2.c:4656-4661 allows up to 9000, we never ask for it.
 const MTU: u16 = 1500;
 /// RX buffer capacity programmed into every RX element:
 /// `roundup(1500 + 14 + 4, 8)` (sky2.c:1140-1147).
@@ -429,7 +428,7 @@ fn alloc_frame(msg: &'static str) -> Result<*mut u8, &'static str> {
 // ---------------------------------------------------------------------------
 
 /// Every register offset used below is < 0x4000, the measured BAR0
-/// size (docs/hardware.md §1.2), and `init` refuses any BAR0 ≥ 4 GiB
+/// size, and `init` refuses any BAR0 ≥ 4 GiB
 /// (outside `entry.S`'s identity map).
 fn mmio_read8(base: u64, reg: u32) -> u8 {
     // SAFETY: `base` is the validated BAR0, `reg` is a byte-wide,
@@ -605,7 +604,7 @@ fn bring_up(loc: pci::Location, wait_link: bool) -> Result<Sky2, &'static str> {
     // --- BARs and command register --------------------------------------
     // BAR0 is 64-bit non-prefetchable (measured; sky2.c:4896 maps
     // exactly 0x4000 bytes of it); BAR2 is the 256-byte I/O window
-    // Linux claims but never uses (sky2.c:4846, hardware.md §1.2).
+    // Linux claims but never uses (sky2.c:4846).
     let bar0 = read32(loc, 0x10);
     let bar1 = read32(loc, 0x14);
     let Some(mmio) = mem_bar_address(bar0, bar1) else {
@@ -843,7 +842,7 @@ fn sky2_reset(mmio: u64, st_le: *mut u8) {
     );
     mmio_write8(mmio, B0_CTST, CS_MRST_CLR);
     // PCIe AER (sky2.c:3268-3276): the MacBook's NIC is a measured
-    // Express v1 endpoint (hardware.md §1.1), so take the `pci_is_pcie`
+    // Express v1 endpoint, so take the `pci_is_pcie`
     // branch: W1C the uncorrectable errors, and only *add* the PCIe
     // error bit to the HW-error mask if it is not stuck high.
     mmio_write32(mmio, Y2_CFG_AER + PCI_ERR_UNCOR_STATUS, 0xFFFF_FFFF);
@@ -1168,7 +1167,7 @@ impl Sky2 {
         self.qset(Q_R1);
         // "On PCI express lowering the watermark gives better
         // performance" (sky2.c:1527-1529) — the MacBook's NIC is a
-        // measured PCIe endpoint (hardware.md §1.1).
+        // measured PCIe endpoint.
         mmio_write32(mmio, q_addr(Q_R1, Q_WM), BMU_WM_PEX);
         self.prefetch_init(Q_R1, self.rx_le as u64, RX_LE_RING - 1);
 

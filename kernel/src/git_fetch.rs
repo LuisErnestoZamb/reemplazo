@@ -1,5 +1,5 @@
-//! `git fetch --depth=1` + checkout over smart HTTP — milestone G3 of
-//! docs/git-ssh-deps.md (the follow-up to G2's `ls-remote`).
+//! `git fetch --depth=1` + checkout over smart HTTP — milestone G3
+//! (the follow-up to G2's `ls-remote`).
 //!
 //! Wire format (protocol v0, **no side-band**):
 //!
@@ -52,7 +52,7 @@
 //! (a symlink is not a file yet; a submodule's objects are not in this
 //! pack). The proof re-mounts from scratch, asserts the file **count**
 //! matches what the walk saw (a silent skip fails), reads back
-//! `README.md` and the nested `docs/hardware.md` byte-exact, and
+//! `README.md` and the nested `docs/syscall-abi.md` byte-exact, and
 //! checks a content fragment in each. `.git/objects`/refs/HEAD remain
 //! G4/G5 work: the decoded pack and its in-memory index are
 //! proof-of-fetch, not a clone layout.
@@ -106,7 +106,7 @@ const MAX_TREE_ENTRIES: usize = 4096;
 const MAX_FILES: usize = 1024;
 /// Full path length cap (POSIX-ish; also bounds the walker's buffer).
 const PATH_CAP: usize = 255;
-/// Read-back buffer for the checkout proof (`docs/hardware.md` is
+/// Read-back buffer for the checkout proof (`docs/syscall-abi.md` is
 /// ~60 KiB; the cap makes a runaway file fail loudly instead of
 /// truncating).
 const READ_BACK_CAP: usize = 128 * 1024;
@@ -120,10 +120,10 @@ const MIN_CHECKOUT_FILES: usize = 100;
 const MIN_CHECKOUT_DIRS: usize = 45;
 /// A nested file (three path components) that the checkout proof reads
 /// back byte-exact — it exists only if the directory tree was created.
-const NESTED_PROOF_PATH: &str = "docs/hardware.md";
-/// A fragment that must appear in the nested proof file (the target
-/// CPU's model number, stable across rewrites of the document).
-const NESTED_PROOF_FRAGMENT: &[u8] = b"T7400";
+const NESTED_PROOF_PATH: &str = "docs/syscall-abi.md";
+/// A fragment that must appear in the nested proof file (the ABI version
+/// declaration that `xtask` checks).
+const NESTED_PROOF_FRAGMENT: &[u8] = b"ABI_VERSION";
 /// A fragment that must appear in the checked-out `README.md`.
 const README_FRAGMENT: &[u8] = b"AGPL";
 
@@ -335,20 +335,20 @@ fn checkout(drive: &crate::ata::Disk, files: &[(Vec<u8>, &[u8])], walk: &Walk) {
         .iter()
         .find(|(name, _)| name.as_slice() == NESTED_PROOF_PATH.as_bytes())
     else {
-        fatal("checkout: fetched tree has no docs/hardware.md");
+        fatal("checkout: fetched tree has no docs/syscall-abi.md");
     };
     if nested.1.len() > READ_BACK_CAP {
-        fatal("checkout: docs/hardware.md exceeds the read-back buffer");
+        fatal("checkout: docs/syscall-abi.md exceeds the read-back buffer");
     }
-    let n = fs::read_back(drive, "/docs/hardware.md", read_back);
+    let n = fs::read_back(drive, "/docs/syscall-abi.md", read_back);
     if n != nested.1.len() || read_back[..n] != *nested.1 {
-        fatal("checkout: docs/hardware.md read back does not match the fetched blob");
+        fatal("checkout: docs/syscall-abi.md read back does not match the fetched blob");
     }
     if !contains(&read_back[..n], NESTED_PROOF_FRAGMENT) {
-        fatal("checkout: docs/hardware.md read back lacks the T7400 fragment");
+        fatal("checkout: docs/syscall-abi.md read back lacks the ABI_VERSION fragment");
     }
     serial_println!(
-        "git: checkout: docs/hardware.md {} bytes verified (nested directory tree)",
+        "git: checkout: docs/syscall-abi.md {} bytes verified (nested directory tree)",
         n
     );
 

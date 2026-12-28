@@ -15,8 +15,8 @@ const AUTH_CAP: usize = KEY_CAP + 32;
 // A4 configuration — RAM only, never persisted, key never printed
 // ---------------------------------------------------------------------------
 
-/// The runtime chat configuration: **in RAM only** (docs/ai-client.md
-/// §7 A4 — persistence waits for the filesystem milestone).
+/// The runtime chat configuration: **in RAM only**
+/// (persistence waits for the filesystem milestone).
 ///
 /// Access is the repo's single-`static mut` idiom (the shell's own
 /// mainline stack is the only consumer; IRQ0 never touches it). The key
@@ -72,7 +72,7 @@ pub(super) struct Target {
 /// Parse and validate an `https` endpoint. Fail-soft: every refusal is
 /// a short reason the caller prints (a config command) or renders (a
 /// chat). Only an explicit `https://` URL is accepted — there is no
-/// default endpoint and no silent downgrade (docs/ai-client.md §7 A4).
+/// default endpoint and no silent downgrade.
 pub(super) fn parse_endpoint(raw: &str) -> Result<Target, &'static str> {
     if raw.len() > ENDPOINT_CAP {
         return Err("endpoint is longer than 256 bytes");
@@ -292,6 +292,6 @@ pub(super) fn config_summary() {
         );
     }
     serial_println!(
-        "ai: trust: pinned USERTrust ECC root only (other chains fail closed until the multi-root store)"
+        "ai: trust: pinned roots only, ISRG Root X1 and USERTrust ECC (other chains fail closed)"
     );
 }
