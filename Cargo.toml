@@ -19,5 +19,19 @@ publish = false
 # `x86_64-unknown-none` defaults to abort already; make it explicit for the
 # userland ELF (no unwinding tables, no personality, no heap). Kernel
 # `--release` builds are unaffected — it has its own panic handler too.
+#
+# Each KiB of the kernel is taken from the programs twice: the running image,
+# and the `payload` module that the installer reads. One codegen unit keeps one
+# copy of what several units would each have (some 480 KiB of memory).
 [profile.release]
 panic = "abort"
+codegen-units = 1
+
+# ISRG Root X1 has an RSA key, so TLS needs `rsa`, which comes whole: its
+# signing half is linked too, and the big-number code for every key size. Both
+# are built for size; checking a certificate takes the same time.
+[profile.release.package.rsa]
+opt-level = "s"
+
+[profile.release.package.crypto-bigint]
+opt-level = "s"
