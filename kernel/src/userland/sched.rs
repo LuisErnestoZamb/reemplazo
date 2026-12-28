@@ -29,6 +29,7 @@ use crate::userland::thread::{FRAME_SLOT_SIZE, Thread, ThreadState};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use mmpolicy::priority::{self, Choice, Claim, Level, Share, Wake};
+use mmpolicy::threads;
 
 /// How many ticks of 10 ms a thread that computes keeps the processor.
 pub(super) const QUANTUM_TICKS: u32 = priority::QUANTUM;
@@ -1319,7 +1320,7 @@ pub(super) fn kill_later(pid: u32, code: i64) {
     with_process(pid, |p| {
         p.kill_pending = true;
         p.end_code.get_or_insert(code);
-        p.end_threads(|thread| thread.operations == 0);
+        p.end_threads(|thread| thread.standing().may_end());
         p.threads.iter_mut().flatten().for_each(Thread::wake);
     });
 }
@@ -1332,8 +1333,8 @@ pub(super) fn leave_to_siblings(code: i64) -> bool {
     let left = with_process(pid, |p| {
         let me = p.active_tid;
         p.end_code.get_or_insert(code);
-        p.end_threads(|thread| thread.tid != me && thread.operations == 0);
-        p.live_threads().any(|thread| thread.tid != me)
+        p.end_threads(|thread| thread.tid != me && thread.standing().may_end());
+        threads::others_live(p.standings(), me)
     });
     if left {
         kill_later(pid, code);
@@ -1350,11 +1351,14 @@ pub(super) fn kill_pending(pid: u32) -> bool {
     with_process(pid, |p| p.kill_pending)
 }
 
-/// Has a process been ended that is still on its way out, and for which `f`
-/// holds?
+/// Has a process, other than the current one, been ended that is still on its
+/// way out, and for which `f` holds?
 pub(super) fn is_ending(f: impl Fn(u32) -> bool) -> bool {
     let _guard = IrqGuard::lock();
-    sched_mut().alive().any(|p| p.kill_pending && f(p.pid))
+    let s = sched_mut();
+    let me = s.current_pid;
+    s.alive()
+        .any(|p| threads::waits_for_end_of(me, p.pid, p.kill_pending) && f(p.pid))
 }
 
 /// Is `pid` a process that has not ended?
