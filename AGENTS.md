@@ -44,7 +44,7 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 
 ## Model routing policy
 
-- **Only Claude models are used (operator decision, 2026-12-23, ledger D-59; amended by D-68, 2026-12-26).** **Haiku does the routine work**; other delegated work runs on **Sonnet**; **Opus** is used only for a persistent bug that Sonnet could not fix (exceptional, and the reason is recorded in the commit message). No NVIDIA, OpenRouter, OpenCode or other third-party route is used, not even as a fallback. This supersedes every earlier model roster, fallback chain and Kimi cap.
+- **Only Claude models are used (operator decision, 2026-12-23, ledger D-59; amended by D-68, 2026-12-26).** **Opus** writes the code (delegated to a subagent); **Sonnet** does design, research and documentation; **Haiku** does the routine work; **Opus** alone repairs a persistent bug that Sonnet could not fix (exceptional, and the reason is recorded in the commit message). No NVIDIA, OpenRouter, OpenCode or other third-party route is used, not even as a fallback. This supersedes every earlier model roster, fallback chain and Kimi cap.
 - **A failed attempt is retried, never silently replaced.** Name the model and the error in the same turn. If the successor is another model, it judges the interrupted attempt's **untrusted draft** against the packet, and the change is recorded.
 - **Every `unsafe` block carries a concrete `// SAFETY:` comment** stating the exact invariant it relies on; `mmpolicy` is `#![forbid(unsafe_code)]`. (Carried from the briefs README's former rules table.)
 - **Commit hygiene on the shared branch:** commit with **explicit paths only** (`git add -- <paths>` for new files, then `git commit -F <msg> -- <paths>`); **never** `git commit --amend`, `git stash`, `git reset`, `git checkout --`, or `git add -A` — six tree sweeps on 2026-12-05 destroyed agents' in-flight work, and the rule existed only in dispatch prompts until the 2026-12-05 dedup moved it here. The M3 split's amend (2026-12-05) is the recorded exception.
@@ -161,10 +161,12 @@ Each line is a rule that still holds. The ledger's history is in `git log`.
 - **System calls that wait let the others run** (D-66).
 - **The kernel comes first; drivers come from the service** (D-67). Drivers for
   any x86-64 computer, loaded on demand (D-60).
+- **SMP is approved** (operator, 2026-12-25; issue #69, the second core after
+  threads and priorities; the ledger's D-67 entry was removed on 2026-12-27).
 - **Only Claude models.** Opus writes code; Sonnet does design, research and
   documentation; Haiku does routine work. Opus alone repairs a persistent bug
   that Sonnet could not fix, and the commit says why (D-59, D-68).
-- **Review only where a mistake is costly** (D-64).
+- **No model reviews another model's work** (D-68). The gates (tests, `cargo xtask check`, the lanes) verify a slice; D-64's costly-slice review is superseded.
 - **A signed-in account is required**, and its session is on disk (D-63). An
   unmarked disk on the install screen needs the explicit `MARCAR` step first
   (D-62).

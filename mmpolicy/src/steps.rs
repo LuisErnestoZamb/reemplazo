@@ -75,7 +75,8 @@ pub enum Step {
     /// Checked, and it waits for the person to say yes or no. This closes the
     /// check, so that no line is still "running" while the person decides.
     Asked(Kind, u64),
-    /// It passed every check and the disk did not take it: it waits for the person.
+    /// It passed every check and the disk did not take it: the next round or
+    /// the next boot tries again.
     NotStored(Kind),
     /// Not used, for this reason.
     Refused(Kind, Reason),
@@ -155,7 +156,9 @@ impl fmt::Display for Step {
             Step::Asked(kind, build) => {
                 write!(f, "Comprobado, falta tu decision: {kind} (version {build})")
             }
-            Step::NotStored(kind) => write!(f, "Sin guardar: {kind}, el disco fallo"),
+            Step::NotStored(kind) => {
+                write!(f, "Sin guardar: {kind}, el disco fallo. Se reintenta.")
+            }
             Step::Refused(kind, reason) => write!(f, "Rechazado: {kind}, {}", why(reason)),
             Step::Unsupported(kind) => write!(f, "No habra driver para {kind}"),
         }
