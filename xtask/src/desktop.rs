@@ -10,6 +10,8 @@ pub(crate) mod driver_load;
 mod hotplug;
 pub(crate) mod installed;
 pub(crate) mod many;
+#[cfg(test)]
+mod painted;
 mod pointer;
 pub(crate) mod remote;
 mod screen;
@@ -770,7 +772,7 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
         return false;
     }
     println!(
-        "desktoptest: PASS — nothing starts by itself; programs open, switch, save, crash and close alone, and give all their memory back; the settings are a tab, the kernel's log is on the screen, and the computer goes off after a yes"
+        "desktoptest: PASS — nothing starts by itself; programs open, switch, save, crash and close alone, and give all their memory back; the settings are a tab and speak three languages, the kernel's log is on the screen, and the computer goes off after a yes"
     );
     true
 }
@@ -792,8 +794,8 @@ const SAVED: &str = "testapp: saved /APP/TESTAPP/NOTES.TXT readback=ok";
 const SHORTENED: &str = "testapp: shortened /APP/TESTAPP/NOTES.TXT readback=ok";
 const TEMPORARY: &str = "testapp: files are only in memory";
 const RENAMED: &str = "testapp: renamed /APP/TESTAPP/HELLO.TXT to /DOC/README.TXT";
-const SILENT: &str = "Testapp no respondía y se ha cerrado.";
-const CRASHED: &str = "Testapp ha fallado y se ha cerrado.";
+const SILENT: &str = "Testapp did not respond and was closed.";
+const CRASHED: &str = "Testapp failed and was closed.";
 /// How often each program is opened and closed, and the menu.
 const ROUNDS: usize = 8;
 const MENUS: usize = 300;

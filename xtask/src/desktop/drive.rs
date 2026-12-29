@@ -5,6 +5,7 @@ pub(super) use super::screen::Button;
 use super::screen::{self, OpenMenu, Shown, View};
 use super::system::Settings;
 use super::*;
+use user_desktop::lang::Lang;
 
 /// Longest wait for a program to open: the shell's own limit is 5 s, and the
 /// clock of an emulated machine is not the host's.
@@ -16,9 +17,6 @@ const FRAME_EVERY: Duration = Duration::from_millis(150);
 /// The same for what a program that computes lets be seen only for a time. Its
 /// clock counts instructions, so on a fast host it gains on the host's clock.
 const FRAME_SOON: Duration = Duration::from_millis(10);
-
-/// What the settings' tab is called.
-const SETTINGS: &str = "Configuración";
 
 /// Most rows of the menu.
 const MENU_ROWS: usize = 16;
@@ -232,7 +230,7 @@ impl<'a> Desk<'a> {
     pub(super) fn ask_for_documents(&mut self, step: &str) -> Result<(), String> {
         let mark = self.mark();
         self.key("shift-8")?;
-        self.line(mark, "desktop: TESTAPP asks for Documentos")?;
+        self.line(mark, "desktop: TESTAPP asks for Documents")?;
         self.question(step, Button::No)
     }
 
@@ -312,19 +310,37 @@ impl<'a> Desk<'a> {
         Ok(())
     }
 
+    fn settings_tab(&self) -> Option<usize> {
+        let title = screen::texts(self.shown.lang).settings;
+        self.shown.tabs.iter().position(|tab| *tab == title)
+    }
+
+    /// The person chose `lang` in the settings, which are in the active tab. All
+    /// texts have to be in it.
+    pub(super) fn speaks(&mut self, step: &str, lang: Lang) -> Result<(), String> {
+        let tab = self.settings_tab().ok_or("the settings are not open")?;
+        self.shown.lang = lang;
+        self.shown.tabs[tab] = screen::texts(lang).settings;
+        let shown = self.shown.clone();
+        self.wait(step, |view| {
+            shown.check(view)?;
+            screen::languages(view, lang)
+        })
+    }
+
     /// The settings were chosen in the menu: they have a new tab, or the one
     /// they had is the active one.
     pub(super) fn settings_opened(&mut self) {
-        match self.shown.tabs.iter().position(|tab| *tab == SETTINGS) {
+        match self.settings_tab() {
             Some(index) => self.shown.active = Some(index),
-            None => self.opened(SETTINGS),
+            None => self.opened(screen::texts(self.shown.lang).settings),
         }
         self.hover();
     }
 
     /// Their tab was closed.
     pub(super) fn settings_closed(&mut self) -> Result<(), String> {
-        let index = self.shown.tabs.iter().position(|tab| *tab == SETTINGS);
+        let index = self.settings_tab();
         self.removed(index.ok_or("the settings are not open")?);
         Ok(())
     }

@@ -6,6 +6,7 @@
 use super::drive::Desk;
 use super::screen::{CHROME_HEIGHT, CONTENT_MARGIN};
 use super::*;
+use user_desktop::lang::Lang;
 
 pub(super) const LABEL: &str = "desktop-power-off";
 /// The rows of the square's menu, and of the question that takes its place.
@@ -90,9 +91,46 @@ fn settings_are_a_tab(desk: &mut Desk<'_>) -> Result<(), String> {
     desk.look("settings-closed")
 }
 
+/// Each language in the settings, on the strip, in the menu of the programs and
+/// on the home screen. At first it is English, because nobody chose one.
+fn languages(desk: &mut Desk<'_>) -> Result<(), String> {
+    let place = Settings::new(desk.width());
+    open_settings(desk, "settings-language")?;
+    desk.click_at(place.section(3))?;
+    desk.park()?;
+    desk.speaks("language-default", Lang::English)?;
+    for (row, code, lang) in [
+        (1, "es", Lang::Spanish),
+        (2, "fr", Lang::French),
+        (0, "en", Lang::English),
+    ] {
+        desk.click_at(place.language(row))?;
+        desk.park()?;
+        desk.speaks(&format!("language-{code}"), lang)?;
+        // One open program, and the hint about the Tab key.
+        desk.open_menu(&format!("menu-{code}"))?;
+        desk.open_row(TESTAPP)?;
+        desk.open_menu(&format!("menu-open-{code}"))?;
+        desk.key("esc")?;
+        desk.shown.menu = None;
+        desk.close_tab(1)?;
+        desk.key("esc")?;
+        desk.settings_closed()?;
+        desk.park()?;
+        desk.look(&format!("home-{code}"))?;
+        // They open on the section where they were.
+        open_settings(desk, &format!("settings-{code}"))?;
+        desk.speaks(&format!("language-kept-{code}"), lang)?;
+    }
+    desk.key("esc")?;
+    desk.settings_closed()?;
+    desk.look("languages-done")
+}
+
 pub(super) fn power_off(desk: &mut Desk<'_>) -> Result<(), String> {
     desk.home()?;
     settings_are_a_tab(desk)?;
+    languages(desk)?;
 
     // The first click asks, the second one is on the question.
     click_square(desk)?;
@@ -196,6 +234,11 @@ impl Settings {
         (self.right - 20, CHROME_HEIGHT + 31)
     }
 
+    /// A point on the row of a language, clear of its name.
+    fn language(&self, row: i32) -> (i32, i32) {
+        (CONTENT_MARGIN + 400, CHROME_HEIGHT + 20 + row * 36 + 18)
+    }
+
     /// Where the first line of the log is.
     pub(super) fn log(&self) -> (i32, i32) {
         (CONTENT_MARGIN + 208, CHROME_HEIGHT + 62)
@@ -211,6 +254,7 @@ mod tests {
         // Read off a picture of the desktop, 1280x800.
         let place = Settings::new(1280);
         assert_eq!(place.section(2), (104, 168));
+        assert_eq!(place.language(2), (404, 180));
         assert_eq!(place.switch(), (864, 101));
         assert_eq!(place.log(), (212, 132));
         // The narrowest one has less room.

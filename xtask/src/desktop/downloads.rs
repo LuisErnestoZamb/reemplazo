@@ -90,7 +90,7 @@ fn bench<'a>(port: u16, iso_dir: &'a Path, monitor_dir: &'a str, label: &'a str)
 }
 
 /// What the desktop says without a place for one more process.
-const NO_PLACE: &str = "No se puede abrir Drivers: hay demasiados programas abiertos. Cierra uno.";
+const NO_PLACE: &str = "Cannot open Drivers: too many programs are open. Close one.";
 
 /// Places for processes in the kernel, PID0's included.
 const PLACES: usize = 64;
