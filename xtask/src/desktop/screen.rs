@@ -197,20 +197,6 @@ impl View {
         self.size().1 - CONTENT_MARGIN - STEPS_HEIGHT
     }
 
-    /// What is above that panel, or all of the content while it says nothing:
-    /// left, top, width and height.
-    pub(super) fn free(&self) -> (i32, i32, i32, i32) {
-        let (width, height) = self.size();
-        let bottom = if self.steps.is_empty() {
-            height - CONTENT_MARGIN
-        } else {
-            self.steps_top() - STEPS_GAP
-        };
-        let height = bottom - CHROME_HEIGHT;
-        let width = width - 2 * CONTENT_MARGIN;
-        (CONTENT_MARGIN, CHROME_HEIGHT, width, height)
-    }
-
     /// The panel says what the kernel told, line by line, and offers to try
     /// again while something in sight failed.
     fn check_steps(&self) -> Result<(), String> {

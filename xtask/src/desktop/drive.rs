@@ -17,6 +17,9 @@ const FRAME_EVERY: Duration = Duration::from_millis(150);
 /// clock counts instructions, so on a fast host it gains on the host's clock.
 const FRAME_SOON: Duration = Duration::from_millis(10);
 
+/// What the settings' tab is called.
+const SETTINGS: &str = "Configuración";
+
 /// Most rows of the menu.
 const MENU_ROWS: usize = 16;
 
@@ -309,17 +312,33 @@ impl<'a> Desk<'a> {
         Ok(())
     }
 
-    /// Where the settings window is.
-    pub(super) fn settings(&mut self) -> Result<Settings, String> {
-        self.view().map(|view| Settings::new(view.free()))
+    /// The settings were chosen in the menu: they have a new tab, or the one
+    /// they had is the active one.
+    pub(super) fn settings_opened(&mut self) {
+        match self.shown.tabs.iter().position(|tab| *tab == SETTINGS) {
+            Some(index) => self.shown.active = Some(index),
+            None => self.opened(SETTINGS),
+        }
+        self.hover();
     }
 
-    /// The settings show at least `count` lines of the kernel's log.
+    /// Their tab was closed.
+    pub(super) fn settings_closed(&mut self) -> Result<(), String> {
+        let index = self.shown.tabs.iter().position(|tab| *tab == SETTINGS);
+        self.removed(index.ok_or("the settings are not open")?);
+        Ok(())
+    }
+
+    /// The settings are in the active tab, and show at least `count` lines of
+    /// the kernel's log.
     pub(super) fn kernel_log(&mut self, step: &str, count: usize) -> Result<(), String> {
         self.observer.drain();
         let lines = self.observer.lines.clone();
+        let shown = self.shown.clone();
+        let log = Settings::new(self.width()).log();
         self.wait(step, |view| {
-            screen::kernel_log(view, Settings::new(view.free()).log(), &lines, count)
+            shown.check(view)?;
+            screen::kernel_log(view, log, &lines, count)
         })
     }
 
