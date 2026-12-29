@@ -389,3 +389,20 @@ fn a_new_session_replaces_every_trace_of_the_old_one() {
         }
     }
 }
+
+#[test]
+fn a_directory_comes_back_until_it_is_removed() {
+    let disk = Ram::new();
+    let (mut store, _) = mount(&disk);
+    let kinds = || {
+        let mut found = Vec::new();
+        Store::mount(&disk, &mut buffer(), |slot, record| {
+            found.push((slot, record.kind, record.path.to_vec()));
+        });
+        found
+    };
+    assert!(store.save(&disk, &mut buffer(), 3, Kind::Dir, b"/NEW", 0));
+    assert_eq!(kinds(), [(3, Kind::Dir, b"/NEW".to_vec())]);
+    assert!(store.save(&disk, &mut buffer(), 3, Kind::Free, b"", 0));
+    assert_eq!(kinds(), []);
+}
