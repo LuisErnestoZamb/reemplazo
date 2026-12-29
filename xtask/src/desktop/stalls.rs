@@ -137,8 +137,14 @@ pub(super) fn everybody_computes(
     notes: &str,
     server: Option<&str>,
 ) -> Result<Returned, String> {
-    /// More than at rest, for the pointer, three keys and what they repaint.
-    const MORE: Duration = Duration::from_millis(400);
+    /// How much more than the worst round at rest a round may take: the pointer,
+    /// three keys and what they repaint. Of 28 runs of this lane in December
+    /// 2026, at 2423 to 2567 ms at rest, the worst of the five rounds took from
+    /// 81 ms less to 100 ms more in 27, and 324 ms more in one. So all but one
+    /// round have to be within those 100 and half as much again ...
+    const MORE: Duration = Duration::from_millis(150);
+    /// ... and that one, when the host was late, within this.
+    const MORE_ONCE: Duration = Duration::from_millis(400);
     const HIDDEN: usize = 4;
     desk.open_digit(TESTAPP)?;
     desk.point_plus()?;
@@ -160,16 +166,19 @@ pub(super) fn everybody_computes(
     desk.key("shift-7")?;
     desk.line(mark, "testapp: 4 programs and a thread compute")?;
     std::thread::sleep(Duration::from_secs(2));
-    let mut busy = Duration::ZERO;
-    for _ in 0..5 {
-        busy = busy.max(round(desk, "all-compute", mark)?);
+    let mut busy = [Duration::ZERO; 5];
+    for took in &mut busy {
+        *took = round(desk, "all-compute", mark)?;
     }
+    busy.sort_unstable();
+    let [.., second, worst] = busy;
     println!(
-        "desktoptest: the pointer, the menu and its keys: at rest {} ms, with all computing {} ms",
+        "desktoptest: the pointer, the menu and its keys: at rest {} ms, with all computing {} ms, of {:?}",
         rest.as_millis(),
-        busy.as_millis()
+        worst.as_millis(),
+        busy.map(|took| took.as_millis())
     );
-    if busy > rest + MORE {
+    if second > rest + MORE || worst > rest + MORE_ONCE {
         return Err("the desktop is slower while programs compute".into());
     }
     // No bound yet but the wait for the line: no run has measured this before.
