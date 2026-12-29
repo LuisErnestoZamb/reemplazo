@@ -100,6 +100,12 @@ fn is_normal(path: &[u8]) -> bool {
     })
 }
 
+/// Is `path` somewhere below `dir`? Not `dir` itself, nor a sibling that starts
+/// with the same letters.
+pub fn is_below(dir: &[u8], path: &[u8]) -> bool {
+    path != dir && covers(dir, path)
+}
+
 fn covers(root: &[u8], path: &[u8]) -> bool {
     path.strip_prefix(root)
         .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')

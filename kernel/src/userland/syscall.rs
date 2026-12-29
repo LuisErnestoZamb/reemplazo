@@ -141,6 +141,10 @@ pub const EAGAIN: i64 = -11;
 pub const ENOENT: i64 = -14;
 pub const ENOMEM: i64 = -12;
 pub const EPERM: i64 = -13;
+/// The name is taken (`O_EXCL`, `fs_mkdir`).
+pub const EEXIST: i64 = -17;
+pub const ENOTDIR: i64 = -20;
+pub const ENOTEMPTY: i64 = -39;
 pub const ENOSYS: i64 = -38;
 
 /// Hard cap per `write` call; matches `userptr::MAX_IO_LEN`.

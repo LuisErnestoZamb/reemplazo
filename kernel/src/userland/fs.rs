@@ -1,5 +1,6 @@
 //! User filesystem syscalls (hito 4) — numbers 10..=15 plus D-15's `fs_seek`
-//! (**46**) and `fs_truncate` (**47**).
+//! (**46**) and `fs_truncate` (**47**), and `fs_mkdir` and `fs_rmdir` (**91**,
+//! **92**).
 //!
 //! **Additive by design.** This module never edits `syscall.rs`; it only
 //! exposes [`dispatch_fs`] for the integrator's default match arm:
@@ -20,7 +21,8 @@
 //! Errnos are the ABI's existing set — `EINVAL` for a bad path/fd/flags,
 //! `EFAULT` for a refused user buffer, `EPERM` for a path escape, a path that
 //! the process may not use ([`access`]) or a permission violation, `ENOSYS` for
-//! an unowned number.
+//! an unowned number. `EEXIST`, `ENOTDIR` and `ENOTEMPTY` are for exclusive
+//! create and for directories.
 
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
@@ -28,7 +30,8 @@ use super::driver_work::is_desktop;
 use super::process::{MAX_FDS, MAX_PROCS, decode_pid};
 use super::sched::current_pid;
 use super::slots;
-use super::syscall::{EINVAL, EIO, ENOENT, EPERM};
+use super::spawn::EBUSY;
+use super::syscall::{EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, EPERM};
 use super::userptr;
 use super::{access, storage, vfs};
 
@@ -53,6 +56,10 @@ pub const NR_TRUNCATE: u64 = 47;
 pub const NR_FS_UNLINK: u64 = 48;
 /// `fs_rename(old: *const u8, old_len: u64, new: *const u8, new_len: u64) -> 0`.
 pub const NR_FS_RENAME: u64 = 49;
+/// `fs_mkdir(path: *const u8, path_len: u64) -> 0`.
+pub const NR_FS_MKDIR: u64 = 91;
+/// `fs_rmdir(path: *const u8, path_len: u64) -> 0`.
+pub const NR_FS_RMDIR: u64 = 92;
 
 /// `whence` values, POSIX numbering: from the start, the current offset, the
 /// current end of file.
@@ -65,10 +72,12 @@ pub const O_RDONLY: u64 = 0;
 pub const O_WRONLY: u64 = 1;
 pub const O_RDWR: u64 = 2;
 pub const O_CREAT: u64 = 0x40;
+/// With `O_CREAT` only: `EEXIST` when the name is taken, by a directory too.
+pub const O_EXCL: u64 = 0x80;
 pub const O_TRUNC: u64 = 0x200;
 pub const O_APPEND: u64 = 0x400;
 const ACCESS_MASK: u64 = O_RDONLY | O_WRONLY | O_RDWR;
-const FLAG_MASK: u64 = ACCESS_MASK | O_CREAT | O_TRUNC | O_APPEND;
+const FLAG_MASK: u64 = ACCESS_MASK | O_CREAT | O_EXCL | O_TRUNC | O_APPEND;
 
 /// Fds are tagged so a random integer (including 0/1/2 from the console
 /// ABI) can never alias a volume descriptor.
@@ -160,6 +169,14 @@ fn create(path: &[u8]) -> Result<usize, i64> {
     vfs::create(path)
 }
 
+/// Can the current process open one more file? Asked before a file is made, so
+/// that a refused `open` leaves none behind for the next exclusive create.
+fn has_free_fd() -> bool {
+    let (slot, _generation) = decode_pid(current_pid());
+    let is_free = |entry: &OpenFile| entry.used.load(Ordering::Relaxed) == 0;
+    slot > 0 && slots::files(slot as usize).is_some_and(|files| files.iter().any(is_free))
+}
+
 /// The root opens read-only and lists the top-level names; it has no slot, so
 /// nothing that indexes the volume's slots ever sees it (see [`is_root`]).
 fn open_root(flags: u64) -> i64 {
@@ -188,7 +205,7 @@ fn open_root(flags: u64) -> i64 {
 
 #[inline(never)]
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
-    if flags & !FLAG_MASK != 0 || flags & 3 == 3 {
+    if flags & !FLAG_MASK != 0 || flags & 3 == 3 || flags & (O_CREAT | O_EXCL) == O_EXCL {
         return EINVAL;
     }
     if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
@@ -214,7 +231,9 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
         return e;
     }
     let slot = match vfs::lookup(bytes) {
+        Ok(_) if flags & O_EXCL != 0 => return EEXIST,
         Ok(s) => s,
+        Err(ENOENT) if flags & O_CREAT != 0 && !has_free_fd() => return EPERM,
         Err(ENOENT) if flags & O_CREAT != 0 => match create(bytes) {
             Ok(s) => {
                 storage::forget_name(s);
@@ -454,6 +473,49 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> i64 {
     }
 }
 
+/// The path of `fs_mkdir` or `fs_rmdir`, which this process may use and which
+/// has no file on the way to it.
+fn directory_path<'a>(ptr: u64, len: u64) -> Result<&'a [u8], i64> {
+    if len == 0 || len > vfs::MAX_PATH as u64 {
+        return Err(EINVAL);
+    }
+    let path = userptr::validated_slice(ptr, len as usize)?;
+    access::check(path)?;
+    // The path is good, so this refuses only a file where a directory must be.
+    vfs::check_parent(path).map_err(|_| ENOTDIR)?;
+    Ok(path)
+}
+
+#[inline(never)]
+fn sys_mkdir(path_ptr: u64, path_len: u64) -> i64 {
+    match directory_path(path_ptr, path_len).and_then(vfs::mkdir) {
+        Ok(slot) => {
+            storage::forget_name(slot);
+            stored(storage::commit(Some(slot)))
+        }
+        Err(errno) => errno,
+    }
+}
+
+#[inline(never)]
+fn sys_rmdir(path_ptr: u64, path_len: u64) -> i64 {
+    let path = match directory_path(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(errno) => return errno,
+    };
+    let slot = match vfs::lookup(path) {
+        Ok(slot) => slot,
+        Err(errno) => return errno,
+    };
+    if vfs::kind(slot) == Some(vfs::Kind::Dir) && slot_is_open(slot) {
+        return EBUSY;
+    }
+    match vfs::rmdir(path) {
+        Ok(()) => stored(storage::commit(Some(slot))),
+        Err(errno) => errno,
+    }
+}
+
 #[inline(never)]
 fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> i64 {
     if old_len == 0
@@ -566,6 +628,8 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
         NR_TRUNCATE => sys_truncate(args[0], args[1]),
         NR_FS_UNLINK => sys_unlink(args[0], args[1]),
         NR_FS_RENAME => sys_rename(args[0], args[1], args[2], args[3]),
+        NR_FS_MKDIR => sys_mkdir(args[0], args[1]),
+        NR_FS_RMDIR => sys_rmdir(args[0], args[1]),
         _ => return None,
     };
     Some(ret)

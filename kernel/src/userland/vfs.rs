@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use mmpolicy::access;
 
-use super::syscall::{EINVAL, ENOENT, EPERM};
+use super::syscall::{EEXIST, EINVAL, ENOENT, ENOTDIR, ENOTEMPTY, EPERM};
 
 /// Longest accepted path, including the leading `/` (ABI cap).
 pub const MAX_PATH: usize = filestore::PATH_CAP;
@@ -163,9 +163,9 @@ impl Slot {
         self.touch();
     }
 
-    /// Remove one unopened regular-file slot. Clearing bytes before `used`
-    /// keeps a later create from exposing the old contents or path.
-    fn clear_file(&self) {
+    /// Remove one unopened slot, a file or an empty directory. Clearing bytes
+    /// before `used` keeps a later create from exposing the old contents or path.
+    fn clear(&self) {
         for byte in &self.data {
             byte.store(0, Ordering::Relaxed);
         }
@@ -311,7 +311,7 @@ pub fn finish_restore(new: bool) {
     if new {
         init();
     } else if !INIT.swap(true, Ordering::Relaxed) && find(b"/DOC").is_none() {
-        // No program can create a directory, and the editor lists this one.
+        // The editor lists this one, so it comes back even if it was removed.
         seed(b"/DOC", Kind::Dir, b"");
     }
 }
@@ -470,7 +470,43 @@ pub fn unlink(path: &[u8]) -> Result<(), i64> {
     if kind(slot) != Some(Kind::File) {
         return Err(EPERM);
     }
-    SLOTS[slot].clear_file();
+    SLOTS[slot].clear();
+    Ok(())
+}
+
+/// Create an empty directory; its parent must be there. A program's own
+/// directory, and the one that holds those, are made on the way, as for a file.
+pub fn mkdir(path: &[u8]) -> Result<usize, i64> {
+    init();
+    validate_path(path)?;
+    if find(path).is_some() {
+        return Err(EEXIST);
+    }
+    if path != access::APP_DIR && access::is_app_dir(path) && find(access::APP_DIR).is_none() {
+        make(access::APP_DIR, Kind::Dir)?;
+    }
+    make_app_root(path)?;
+    make(path, Kind::Dir)
+}
+
+/// Remove an empty directory. As with [`unlink`], the syscall layer proves first
+/// that no open fd names the slot.
+#[inline(never)] // its copies of paths must not stay on the stack during the save
+pub fn rmdir(path: &[u8]) -> Result<(), i64> {
+    init();
+    validate_path(path)?;
+    let dir = find(path).ok_or(ENOENT)?;
+    if kind(dir) != Some(Kind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let holds = |slot: &Slot| {
+        let (name, len) = slot.load_path();
+        slot.used.load(Ordering::Relaxed) != 0 && access::is_below(path, &name[..len])
+    };
+    if SLOTS.iter().any(holds) {
+        return Err(ENOTEMPTY);
+    }
+    SLOTS[dir].clear();
     Ok(())
 }
 
@@ -501,7 +537,7 @@ pub fn rename(old: &[u8], new: &[u8]) -> Result<(), i64> {
         if kind(target) != Some(Kind::File) {
             return Err(EPERM);
         }
-        SLOTS[target].clear_file();
+        SLOTS[target].clear();
     }
     SLOTS[source].store_path(new);
     Ok(())

@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–90)
+# Userland syscall ABI (live, numbers 0–92)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 85 ratified numbers spanning `0..=90`, all with handlers.
+whole live surface is the 87 ratified numbers spanning `0..=92`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -22,7 +22,7 @@ Number 58 and range `62..=66` remain reserved.
   the version in a manifest line (`name abi-version len`). The kernel refuses the
   whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
   loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
-  `0..=90`.
+  `0..=92`.
 
 ## 1. Mechanism
 
@@ -81,7 +81,7 @@ inline:      0 write · 1 exit · 2 yield · 3 time · 31 mmap · 32 munmap
                (inline arm → `userland::clip::dispatch_clip`)
 chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
           → pipe::dispatch_pipe       (60, and pipe-tagged 11 … 13 only)
-           → fs::dispatch_fs            (10 … 15, 46 … 49)
+           → fs::dispatch_fs            (10 … 15, 46 … 49, 91, 92)
           → spawn::dispatch_spawn      (22, 23, 24, 50, 59, 61, 81 — and 25 … 27 delegated to ipc)
           → net::dispatch_net          (16 … 21)
           → log::dispatch_log          (28, 29)
@@ -103,7 +103,7 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 85 ratified numbers. Number 58 and range `62..=66` remain
+The table lists the 87 ratified numbers. Number 58 and range `62..=66` remain
 reserved. "Failure"
 lists the errno values the handler can actually return.
 
@@ -119,7 +119,7 @@ lists the errno values the handler can actually return.
 | 7 | `vga_clear` | — | `0` | `-13` `EPERM` |
 | 8 | `vga_flush` | — | `0` | `-13` `EPERM` |
 | 9 | `vga_peek` | `x: u64, y: u64` | `glyph \| (attr << 8)` | `-1` `EINVAL`, `-13` `EPERM` |
-| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM`, `-14` `ENOENT` |
+| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST` |
 | 11 | `close` (fs) | `fd: u64` | `0` | `-1` `EINVAL`, `-5` `EIO` |
 | 12 | `fs_read` | `fd: u64, buf: *mut u8, len: u64` | bytes read | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 13 | `fs_write` | `fd: u64, buf: *const u8, len: u64` | bytes written | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
@@ -194,6 +194,8 @@ lists the errno values the handler can actually return.
 | 88 | `kernel_log_read` | `seq: u64, buf: *mut u8, len: u64` | bytes written (whole records), `0` when no line is newer | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 89 | `fs_grant` | `pid: u64, root: *const u8, root_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 90 | `fs_revoke` | `pid: u64, root: *const u8, root_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 91 | `fs_mkdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST`, `-20` `ENOTDIR` |
+| 92 | `fs_rmdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-16` `EBUSY`, `-20` `ENOTDIR`, `-39` `ENOTEMPTY` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -229,7 +231,10 @@ the table above records.
   descriptor. `read` is non-blocking and returns `0` when no complete line is
   waiting.
 - **10 `open`** accepts only the known flag bits (`O_RDONLY`/`O_WRONLY`/`O_RDWR`,
-  `O_CREAT`, `O_TRUNC`, `O_APPEND`); an unknown bit is refused with `EINVAL`. A
+  `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`); an unknown bit is refused with
+  `EINVAL`, and so is `O_EXCL` (`0x80`) without `O_CREAT`. With both, a name that
+  a file or a directory has is `EEXIST` and nothing is opened or truncated; no
+  other process can take the name between the check and the creation. A
   path that tries to escape the volume returns `EPERM`
   (`kernel/src/userland/vfs.rs::validate_path`), and so does one that the
   process may not use (89). A name that is not there, without `O_CREAT`, or a
@@ -248,7 +253,7 @@ the table above records.
   of it leaves with the next call. `sock_close` gives that rest up to 2 s; without
   TLS it drops what was not sent, and so does a program that ends without it.
 - **System calls that wait** (`clock_sleep`, `gfx_wait_event`, the disk behind
-  `close`, `fs_unlink`, `fs_rename` and `log_read`, `sock_close` with TLS, and `dns_resolve`, `sock_connect`,
+  `close`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir` and `log_read`, `sock_close` with TLS, and `dns_resolve`, `sock_connect`,
   `tls_upgrade`) stop only the thread that made them; the other threads of the
   program and the other processes run meanwhile (`kernel/src/userland/turn.rs`).
   Buffers are validated again after a wait, since a sibling can unmap them:
@@ -550,7 +555,7 @@ the table above records.
   end, and not `/` alone), else `EINVAL`, and it never allows a sibling that starts
   with the same letters. A process has at most 8, and one more is `ENOMEM`. Giving
   one again is `0`; taking one that is not there is `EINVAL`.
-  `open`, `fs_unlink`, `fs_rename` (both paths) and `spawn_path` of a file on
+  `open`, `fs_unlink`, `fs_rename` (both paths), `fs_mkdir`, `fs_rmdir` and `spawn_path` of a file on
   the volume answer `EPERM` for every other path, before they look whether it exists
   (`kernel/src/userland/access.rs`). An open descriptor keeps working after a
   90, and `readdir` and `stat` take descriptors. A process that nobody started, as the
@@ -560,6 +565,14 @@ the table above records.
   kernel makes that directory with the first file in it. Any other folder needs the
   person's yes in the desktop's question, which a program asks for with a message
   (`user/app/src/protocol.rs`), and lasts until the program ends.
+- **91 `fs_mkdir` and 92 `fs_rmdir`** take the paths of `open`. A directory takes
+  one of the volume's 32 slots, and `fs_mkdir` is `EPERM` when none is free. Its
+  parent has to exist (`ENOENT`), except `/APP` and `/APP/<NAME>`, which the kernel
+  makes on the way as it does for a file. `fs_rmdir` removes an empty directory:
+  `ENOTEMPTY` when anything is below it, `EBUSY` while any process has it open.
+  A file in the place of the directory (92) or of one on the way to it (both) is
+  `ENOTDIR`. `/DOC` comes back when the machine starts, because the editor lists
+  it. After `EIO` the change stays in memory, as for `fs_unlink`.
 
 - **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the
   ring-3 face of the kernel-owned 4 KiB selection buffer
@@ -649,15 +662,18 @@ the table above records.
 | --- | --- | --- | --- |
 | `-1` | `EINVAL` | `kernel/src/userland/syscall.rs` | the request itself is malformed |
 | `-2` | `EFAULT` | `kernel/src/userland/syscall.rs` | the request names something that cannot exist in this address space |
-| `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`); it stays in memory and is tried again with the next change — or the disk did not give a program's file (`spawn_path`), or the machine did not go off (`power_off`) |
+| `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`); it stays in memory and is tried again with the next change — or the disk did not give a program's file (`spawn_path`), or the machine did not go off (`power_off`) |
 | `-7` | `E2BIG` | `kernel/src/userland/syscall.rs` | the program is larger than the limits (`spawn_path`) |
 | `-8` | `ENOEXEC` | `kernel/src/userland/syscall.rs` | the file is not a valid ELF program (`spawn_path`) |
 | `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired, or the process table is full (`spawn_path`) |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
-| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no such file or parent directory (`open`, `fs_unlink`, `fs_rename`), or no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
-| `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`) |
+| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no such file or parent directory (`open`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`), or no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
+| `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`), or a process has the directory open (`fs_rmdir`) |
+| `-17` | `EEXIST` | `kernel/src/userland/syscall.rs` | the name is taken (`open` with `O_EXCL`, `fs_mkdir`) |
+| `-20` | `ENOTDIR` | `kernel/src/userland/syscall.rs` | a file is where a directory must be (`fs_mkdir`, `fs_rmdir`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
+| `-39` | `ENOTEMPTY` | `kernel/src/userland/syscall.rs` | the directory has something in it (`fs_rmdir`) |
 
 `mmpolicy` maps its own three-value error set onto the same numbers
 (`Errno::Invalid = -1`, `Errno::Fault = -2`, `Errno::NoMemory = -12` in
@@ -732,7 +748,7 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `gfx_window_present`, `gfx_window_destroy`, `gfx_event_read`,
 `gfx_event_read_raw`, `gfx_wait_event`, `gfx_wait_event_raw`,
 `clock_monotonic_ns`, `clock_realtime_ns`, `clock_sleep_until`, `random_bytes`,
-`fs_seek`, `fs_truncate`, `fs_unlink`, `fs_rename`, `proc_args`,
+`fs_seek`, `fs_truncate`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`, `proc_args`,
 `mem_map_aligned`, `thread_create`, `thread_join`, `thread_exit`, `tls_set`,
 `futex_wait`, `futex_wake`, `wait_any`, `pipe_create`, `spawn`,
 `waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`,
@@ -759,8 +775,8 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 85 handled numbers spanning `0..=90` (58 and `62..=66` unassigned) | code |
-| errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -38 }` | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 87 handled numbers spanning `0..=92` (58 and `62..=66` unassigned) | code |
+| errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -17, -20, -38, -39 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
 | `SYSCALL_OK` gate "to be wired by the integrator" | wired: `kernel/src/userland/syscall.rs::selftest` runs from the first dispatch and prints `SYSCALL_OK` | code |
@@ -784,7 +800,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=90` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=92` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |

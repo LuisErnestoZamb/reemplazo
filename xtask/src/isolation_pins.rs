@@ -132,6 +132,16 @@ mod tests {
             let body = block_after(&fs, call, "fs.rs");
             assert!(index_of(body, check, call) < index_of(body, "vfs::check_parent(", call));
         }
+        let directory = block_after(&fs, "fn directory_path<", "fs.rs");
+        let check = index_of(directory, "access::check(path)?;", "directory_path");
+        assert!(check < index_of(directory, "vfs::check_parent(", "directory_path"));
+        for (call, act) in [
+            ("fn sys_mkdir(", ".and_then(vfs::mkdir)"),
+            ("fn sys_rmdir(", "vfs::lookup(path)"),
+        ] {
+            let body = block_after(&fs, call, "fs.rs");
+            assert!(index_of(body, "directory_path(path_ptr,", call) < index_of(body, act, call));
+        }
         let rename = block_after(&fs, "fn sys_rename(", "fs.rs");
         index_of(rename, "access::check_new(new)", "sys_rename");
         let create = block_after(&fs, "fn create(", "fs.rs");
@@ -150,6 +160,26 @@ mod tests {
         let program = block_after(&launch, "fn program(", "launch.rs");
         let wait = index_of(program, "access::wait_for_roots(", "program");
         assert!(wait < index_of(program, "turn::dying()", "program"));
+    }
+
+    /// The slot of an open directory or of one with files is never given away,
+    /// and an exclusive create never opens what is there.
+    #[test]
+    fn a_directory_in_use_stays_and_an_exclusive_create_is_exclusive() {
+        let fs = code("kernel/src/userland/fs.rs");
+        let rmdir = block_after(&fs, "fn sys_rmdir(", "fs.rs");
+        let open = index_of(rmdir, "slot_is_open(slot)", "sys_rmdir");
+        assert!(open < index_of(rmdir, "vfs::rmdir(path)", "sys_rmdir"));
+        let create = block_after(&fs, "fn sys_open(", "fs.rs");
+        let taken = "Ok(_) if flags & O_EXCL != 0 => return EEXIST,";
+        let taken = index_of(create, taken, "sys_open");
+        assert!(taken < index_of(create, "Ok(s) => s,", "sys_open"));
+        let room = index_of(create, "!has_free_fd() => return EPERM,", "sys_open");
+        assert!(room < index_of(create, "match create(bytes)", "sys_open"));
+        let vfs = code("kernel/src/userland/vfs.rs");
+        let rmdir = block_after(&vfs, "pub fn rmdir(", "vfs.rs");
+        let holds = index_of(rmdir, "return Err(ENOTEMPTY);", "rmdir");
+        assert!(holds < index_of(rmdir, ".clear();", "rmdir"));
     }
 
     #[test]

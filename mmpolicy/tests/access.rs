@@ -1,6 +1,6 @@
 //! Which files a program may use: roots, their siblings and bad paths.
 
-use mmpolicy::access::{MAX_ROOTS, ROOT_CAP, Refused, Roots, app_root, is_app_dir};
+use mmpolicy::access::{MAX_ROOTS, ROOT_CAP, Refused, Roots, app_root, is_app_dir, is_below};
 
 fn roots(paths: &[&str]) -> Roots {
     let mut roots = Roots::EMPTY;
@@ -138,5 +138,17 @@ fn only_a_program_directory_and_its_parent_are_kept_free() {
         "/DOC",
     ] {
         assert!(!is_app_dir(path.as_bytes()), "{path}");
+    }
+}
+
+/// What keeps `fs_rmdir` from removing a directory with something in it.
+#[test]
+fn only_what_is_inside_a_directory_is_below_it() {
+    for path in ["/DOC/A", "/DOC/A/B"] {
+        assert!(is_below(b"/DOC", path.as_bytes()), "{path}");
+    }
+    // A free slot has an empty path.
+    for path in ["/DOC", "/DOCS", "/DOCS/A", "/DO", "/", ""] {
+        assert!(!is_below(b"/DOC", path.as_bytes()), "{path}");
     }
 }
