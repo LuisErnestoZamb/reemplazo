@@ -5,6 +5,9 @@
 //! as boot modules, and says what became of each. The machine has `edu`, a
 //! device made for trying drivers. After a hundred times the driver stays, and a
 //! program opens and closes while it works.
+//!
+//! The same kernel then proves its locks while programs compute, for issue #67
+//! (`kernel/src/userland/turn/proof.rs`).
 
 use super::drive::{Bench, Desk};
 use super::video::boot;
@@ -15,6 +18,7 @@ use crate::{account_mock, driver_module};
 const LANE: &str = "smoke-driver-load";
 /// A hundred times the example's start and stop, and what it waits between.
 const CYCLES: Duration = Duration::from_secs(180);
+const LOCKS: Duration = Duration::from_secs(60);
 
 pub(crate) fn smoke_driver_load(root: &Path) -> bool {
     crate::qemu::count_instructions();
@@ -45,7 +49,7 @@ pub(crate) fn smoke_driver_load(root: &Path) -> bool {
     match result {
         Ok(()) => {
             println!(
-                "{LANE}: PASS — three drivers refused before they run, a failed start gives everything back, 100 times loaded and unloaded, and one works beside the desktop"
+                "{LANE}: PASS — three drivers refused before they run, a failed start gives everything back, 100 times loaded and unloaded, one works beside the desktop, and who has a lock hurries while programs compute"
             );
             true
         }
@@ -172,6 +176,13 @@ fn steps(desk: &mut Desk<'_>) -> Result<(), String> {
     desk.open_digit(TESTAPP)?;
     let mark = desk.mark();
     desk.line(mark, "driver edu: still working")?;
+    // The kernel's proof waits for all of these to compute.
+    desk.key("shift-7")?;
+    desk.line(mark, "testapp: 4 programs and a thread compute")?;
+    let hurried = desk.wait_line(mark, "lock proof: the holder hurried", LOCKS)?;
+    println!("{LANE}: {hurried}");
+    desk.key("shift-7")?;
+    desk.line(mark, "testapp: stopped 5")?;
     desk.close_tab(0)?;
     let mark = desk.mark();
     desk.line(mark, "driver edu: still working")?;

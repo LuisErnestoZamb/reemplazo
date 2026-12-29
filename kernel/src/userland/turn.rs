@@ -22,6 +22,9 @@ use mmpolicy::priority::{self, Answer, Wake};
 use super::sched;
 use crate::{clock, pit};
 
+#[cfg(feature = "lane-account")]
+pub(crate) mod proof;
+
 /// The kernel's own interrupt. Its gate refuses ring 3.
 pub(crate) const VECTOR: u64 = 129;
 

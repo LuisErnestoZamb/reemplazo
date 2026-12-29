@@ -1223,6 +1223,13 @@ pub(super) fn awake() {
     }
 }
 
+/// How many threads could run now, besides the current one.
+#[cfg(feature = "lane-account")]
+pub(super) fn ready_threads() -> usize {
+    let _guard = IrqGuard::lock();
+    sched_mut().claims().count()
+}
+
 /// How urgent the current thread is now, with what it was lent.
 pub(super) fn current_level() -> Option<Level> {
     let _guard = IrqGuard::lock();
