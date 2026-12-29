@@ -1086,7 +1086,7 @@ fn own_files_only(desk: &mut drive::Desk<'_>, notes: &str) -> Result<drive::Retu
 /// moves, the menu opens and so does the tab of another program. From the home
 /// screen to a tab with DRIVERS alone. The answer is whether the shell ended
 /// TESTAPP: it does if two seconds go by without an answer, and how much was
-/// left of the twelve depends on the host.
+/// left of the thirty depends on the host.
 fn busy_program(desk: &mut drive::Desk<'_>) -> Result<bool, String> {
     desk.open_digit(TESTAPP)?;
     desk.point_plus()?;
@@ -1099,8 +1099,7 @@ fn busy_program(desk: &mut drive::Desk<'_>) -> Result<bool, String> {
     desk.travel((0, -200))?;
     desk.click_plus()?;
     desk.look("busy-menu")?;
-    desk.click_row_nearby(DRIVERS)?;
-    desk.shapes("busy-new-tab")?;
+    desk.press_row_nearby("busy-new-tab", DRIVERS)?;
     if desk.has_line(mark, "testapp: cpu loop end") {
         return Err("the program was no longer busy: this proves nothing".into());
     }

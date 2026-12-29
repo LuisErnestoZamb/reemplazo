@@ -10,6 +10,13 @@ use super::*;
 /// clock of an emulated machine is not the host's.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long the machine runs between two looks at the panel.
+const FRAME_EVERY: Duration = Duration::from_millis(150);
+
+/// The same for what a program that computes lets be seen only for a time. Its
+/// clock counts instructions, so on a fast host it gains on the host's clock.
+const FRAME_SOON: Duration = Duration::from_millis(10);
+
 /// Most rows of the menu.
 const MENU_ROWS: usize = 16;
 
@@ -138,6 +145,16 @@ impl<'a> Desk<'a> {
         step: &str,
         check: impl Fn(&View) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.wait_every(FRAME_EVERY, step, check)
+    }
+
+    /// [`Desk::wait`], with the machine running for `pause` between two frames.
+    fn wait_every<T>(
+        &mut self,
+        pause: Duration,
+        step: &str,
+        check: impl Fn(&View) -> Result<T, String>,
+    ) -> Result<T, String> {
         let deadline = Instant::now() + KEY_STEP_TIMEOUT;
         loop {
             self.observer.drain();
@@ -159,7 +176,7 @@ impl<'a> Desk<'a> {
             if Instant::now() >= deadline {
                 return Err(format!("{step}: timed out; last: {error}"));
             }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(pause);
         }
     }
 
@@ -711,6 +728,18 @@ impl<'a> Desk<'a> {
         click(&mut self.hmp)?;
         self.opened(self.bench.programs[row]);
         Ok(())
+    }
+
+    /// Press on a row of the open menu, and see the new tab beside the others
+    /// before the shell ends a program that does not answer. The machine stands
+    /// still in every frame, so from the press on it runs only between them.
+    pub(super) fn press_row_nearby(&mut self, step: &str, row: usize) -> Result<(), String> {
+        self.travel_to_row(row)?;
+        self.button(1)?;
+        self.opened(self.bench.programs[row]);
+        let shown = self.shown.clone();
+        self.wait_every(FRAME_SOON, step, |view| shown.check_shapes(view))?;
+        self.button(0)
     }
 
     /// Move the pointer by this much, without going to the corner first.
