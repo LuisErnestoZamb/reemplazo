@@ -165,7 +165,7 @@ lists the errno values the handler can actually return.
 | 53 | `thread_join` | `tid: u32, code_out: *mut i64` | `0`; writes the exit code | `-1` `EINVAL`, `-2` `EFAULT` |
 | 54 | `thread_exit` | `code: i64` | never returns to the calling thread | — |
 | 55 | `tls_set` | `base: u64` | `0` | `-1` `EINVAL` |
-| 56 | `futex_wait` | `uaddr: *mut u32, expected: u32, timeout_ns: u64` | `0` on wake/value change | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
+| 56 | `futex_wait` | `uaddr: *mut u32, expected: u32, timeout_ns: u64` | `0` on wake/value change; `timeout_ns` is relative: nanoseconds from the call (`0` = no deadline) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
 | 57 | `futex_wake` | `uaddr: *const u32, count: u32` | number of threads woken | `-1` `EINVAL`, `-2` `EFAULT` |
 | 59 | `wait_any` | `out_pid: *mut u8, out_len: u64, opts: u64` | reaped child's exit code, or `0` with `WNOHANG` and no exited child | `-1` `EINVAL`, `-2` `EFAULT`, `-16` `EBUSY` |
 | 60 | `pipe_create` | `out: *mut u8, out_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
@@ -452,7 +452,8 @@ the table above records.
   different from `expected` returns `0` immediately. Otherwise the calling TCB
   waits by user virtual address in this process. `futex_wake` and a value
   mismatch return `0`; `timeout_ns == 0` means no deadline, and expiry returns
-  `EAGAIN`. Deadlines use the saturating `clock::now_ns()` epoch. An indefinite
+  `EAGAIN`. Any other `timeout_ns` is a duration, not a clock reading: the
+  kernel adds it, saturating, to its own `clock::now_ns()`. An indefinite
   wait when no sibling can ever go on is `EINVAL` (the no-progress rule), never
   a permanent park.
 - **57 `futex_wake`** validates the four-byte address, then wakes at most
