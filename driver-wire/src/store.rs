@@ -421,7 +421,8 @@ impl Table {
         let (mut entries, mut marks) = (self.entries.clone(), self.marks);
         change(&mut entries, &mut marks);
         while entries.len() > MAX_ENTRIES {
-            // Only what was declined can pile up.
+            // Only a declined entry makes room. A set-aside one keeps the memory
+            // that it failed twice, so a table full of them refuses the next one.
             let oldest = entries.iter().position(|e| e.state == State::Declined);
             entries.remove(oldest.ok_or(Reason::NoRoom)?);
         }

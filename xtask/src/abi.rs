@@ -1640,6 +1640,38 @@ mod tests {
         );
     }
 
+    /// What the programs select, copy and paste with (issue #61): the codes that
+    /// the kernel gives the keys, and the longest text it takes.
+    #[test]
+    fn userlib_mirrors_the_editing_keys_and_the_clipboard_limit() {
+        use mmpolicy::keys::{Motion, control, select};
+
+        for (motion, code) in [
+            (Motion::Up, userlib::KEY_SELECT_UP),
+            (Motion::Down, userlib::KEY_SELECT_DOWN),
+            (Motion::Left, userlib::KEY_SELECT_LEFT),
+            (Motion::Right, userlib::KEY_SELECT_RIGHT),
+            (Motion::Home, userlib::KEY_SELECT_HOME),
+            (Motion::End, userlib::KEY_SELECT_END),
+            (Motion::PageUp, userlib::KEY_SELECT_PGUP),
+            (Motion::PageDown, userlib::KEY_SELECT_PGDN),
+        ] {
+            assert_eq!(select(motion), code, "{motion:?}");
+        }
+        for (letter, code) in [
+            ('a', userlib::KEY_CTRL_A),
+            ('c', userlib::KEY_CTRL_C),
+            ('v', userlib::KEY_CTRL_V),
+            ('x', userlib::KEY_CTRL_X),
+        ] {
+            assert_eq!(control(letter).map(i64::from), Some(code), "{letter}");
+        }
+        let kernel = std::fs::read_to_string(repo_root().join("kernel/src/clipboard.rs"))
+            .expect("kernel/src/clipboard.rs");
+        let limit = format!("const CLIPBOARD_CAP: usize = {};", userlib::CLIP_CAP);
+        assert!(kernel.contains(&limit), "the kernel's limit is not {limit}");
+    }
+
     /// `userlib` must expose the three wrappers with the right syscall number
     /// and argument shape, and the ring-3 `hello` module must actually call the
     /// proof — a wrapper nobody uses proves nothing at runtime.

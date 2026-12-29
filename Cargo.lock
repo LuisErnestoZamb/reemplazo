@@ -1719,6 +1719,23 @@ name = "usbwire"
 version = "0.1.0"
 
 [[package]]
+name = "user-app"
+version = "0.1.0"
+dependencies = [
+ "user-gpui",
+ "userlib",
+]
+
+[[package]]
+name = "user-desktop"
+version = "0.1.0"
+dependencies = [
+ "user-app",
+ "user-gpui",
+ "userlib",
+]
+
+[[package]]
 name = "user-gpui"
 version = "0.1.0"
 dependencies = [
@@ -1792,6 +1809,7 @@ dependencies = [
  "mmpolicy",
  "sha2",
  "ssh-wire",
+ "user-desktop",
  "user-gpui",
  "userlib",
 ]

@@ -358,16 +358,21 @@ mod tests {
         );
     }
 
-    /// A lent level goes back when the operation of the holder is over, so only
-    /// a thread in one gets it.
+    /// A lent level goes back when the lock is released or the operation of the
+    /// holder is over, so only a thread in one gets it.
     #[test]
     fn a_level_is_lent_only_to_who_gives_it_back() {
         let sched = code("kernel/src/userland/sched.rs");
         let lend = block_after(&sched, "pub(super) fn lend(", "sched.rs");
         let busy = index_of(lend, "thread.operations > 0", "lend");
-        assert!(busy < index_of(lend, "share.lend(level)", "lend"));
+        for lent in ["lock.lend(&mut thread.share", "share.lend_operation(level)"] {
+            assert!(busy < index_of(lend, lent, "lend"));
+        }
         let leave = block_after(&sched, "pub(super) fn leave_operation(", "sched.rs");
-        index_of(leave, "share.take_back()", "leave_operation");
+        index_of(leave, "share.operation_over()", "leave_operation");
+        let turn = code("kernel/src/userland/turn.rs");
+        let drop = block_after(&turn, "impl Drop for Locked", "turn.rs");
+        index_of(drop, "sched::take_back(self.0.0.release())", "Locked");
         let netstack = code("kernel/src/netstack.rs");
         let hold = block_after(&netstack, "pub(crate) fn hold(", "netstack.rs");
         assert!(block_after(hold, "if on {", "hold").contains("HOLDER.store("));

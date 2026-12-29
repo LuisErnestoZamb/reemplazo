@@ -1,10 +1,12 @@
 //! `smoke-desktop-ssh`: remote access beside the desktop, for whoever brings a
 //! machine up (issue #42). An image has it only with two modules more than the
-//! one for people: the keys (`sshd`) and the service (`sshd3`). Three boots:
+//! one for people: the keys (`sshd`) and the service (`sshd3`). Three images:
 //!
 //! - with both: real OpenSSH gets in while the sign-in waits for a code, and
 //!   nobody gets a picture or the keys pressed there. Then the desktop runs,
-//!   and a tab opens, takes keys and closes during a remote command;
+//!   and a tab opens, takes keys and closes during a remote command. It runs
+//!   twice: counting instructions, for the latency, and with QEMU's usual
+//!   clocks, for the processor at rest;
 //! - with the `netlog` flag too: the serial output over the network, and a
 //!   remote restart of a machine that nobody signed in to;
 //! - with the keys alone: the desktop, and nobody listens.
@@ -25,9 +27,9 @@ const FIXED: &str = "10.0.2.15";
 const LEASED: &str = "10.0.2.30";
 /// In the container. The ISO's tree is no place for a private key.
 const KEY: &str = "/tmp/lane_key";
-/// Of one core, in thousandths: a machine that only polls stays far above. It
-/// was 100 with QEMU's usual clocks; counting instructions costs QEMU 1.6 times
-/// as much for the same rest (131 for 80).
+/// Of one core, in thousandths: a machine that only polls stays far above. It is
+/// for [`Clock::Usual`] alone: counting instructions costs QEMU up to three times
+/// as much for the same rest (238 for 74), which says nothing of the system.
 const IDLE_CPU_PERMILLE_MAX: u32 = 160;
 /// Nobody has this address, so a `ping` waits for all its time.
 const NOBODY: &str = "10.0.2.77";
@@ -40,27 +42,41 @@ const SERVICE_LINE: &str = "    module2 /boot/sshd3.elf sshd3\n";
 const ACCOUNT_LINE: &str = "    module2 /boot/desktop.flag account\n";
 const NETLOG_LINE: &str = "    module2 /boot/desktop.flag netlog\n";
 
+/// What moves the machine's clocks: `count_instructions` or QEMU's usual ones.
+#[derive(Clone, Copy)]
+enum Clock {
+    Instructions,
+    Usual,
+}
+
+type Drive = fn(Place<'_>, &mut Observer) -> Result<(), String>;
+
 struct Case {
     label: &'static str,
     modules: &'static [&'static str],
-    drive: fn(Place<'_>, &mut Observer) -> Result<(), String>,
+    drive: Drive,
+    /// Then the same image again, with [`Clock::Usual`].
+    usual_clock: Option<Drive>,
 }
 
 const CASES: [Case; 3] = [
     Case {
         label: "desktop-ssh",
         modules: &[ACCOUNT_LINE, KEYS_LINE, SERVICE_LINE],
-        drive: beside_the_desktop,
+        drive: |place, observer| beside_the_desktop(place, observer, Clock::Instructions),
+        usual_clock: Some(|place, observer| beside_the_desktop(place, observer, Clock::Usual)),
     },
     Case {
         label: "desktop-ssh-netlog",
         modules: &[ACCOUNT_LINE, KEYS_LINE, SERVICE_LINE, NETLOG_LINE],
         drive: stuck_at_the_sign_in,
+        usual_clock: None,
     },
     Case {
         label: "desktop-ssh-no-service",
         modules: &[KEYS_LINE],
         drive: without_the_service,
+        usual_clock: None,
     },
 ];
 
@@ -87,7 +103,14 @@ pub(crate) fn smoke_desktop_ssh(root: &Path) -> bool {
             if !build::repack_iso(root) {
                 return Err("cannot pack the ISO".into());
             }
-            run(root, &iso_dir, case)
+            run(root, &iso_dir, case.label, case.drive)?;
+            let Some(drive) = case.usual_clock else {
+                return Ok(());
+            };
+            println!("{LABEL}: {}: again, with the usual clock", case.label);
+            let label = format!("{}-usual-clock", case.label);
+            crate::qemu::with_usual_clocks(|| run(root, &iso_dir, &label, drive))
+                .map_err(|e| format!("with the usual clock: {e}"))
         });
         match result {
             Ok(()) => println!("{LABEL}: {}: passed", case.label),
@@ -166,7 +189,7 @@ fn with_other_lease(args: Vec<String>) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
+fn run(root: &Path, iso_dir: &Path, label: &str, drive: Drive) -> Result<(), String> {
     let container = vm_container(root, LABEL);
     let disk = iso_dir.join("disk.img");
     let before = unmarked_disk(100_000);
@@ -198,7 +221,7 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
     boot(
         root,
         iso_dir,
-        case.label,
+        label,
         true,
         invocation,
         |observer, monitor_dir| {
@@ -211,7 +234,7 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
                 monitor_dir,
                 cells_at,
             };
-            (case.drive)(place, observer)
+            drive(place, observer)
         },
     )?;
     let after = std::fs::read(&disk).map_err(|e| format!("cannot read the disk: {e}"))?;
@@ -346,9 +369,21 @@ fn during_a_ping(
 }
 
 /// The remote `ping` that began after `mark` has not ended in the machine.
+///
+/// Only lines after the ping's own `exec request` count. The sshd line that
+/// ends the session before it is printed after that session's reply, so under
+/// the usual clock it can reach the observer after `mark` and look like the
+/// end of this ping.
 fn still_waiting(observer: &mut Observer, mark: usize) -> Result<(), String> {
     observer.drain();
-    let ended = observer.lines[mark..]
+    let lines = &observer.lines[mark..];
+    let Some(begun) = lines
+        .iter()
+        .rposition(|line| line.contains("sshd: exec request: ping"))
+    else {
+        return Ok(());
+    };
+    let ended = lines[begun..]
         .iter()
         .any(|line| line.contains("ping: no reply") || line.contains("sshd: session complete"));
     match ended {
@@ -392,7 +427,11 @@ fn refusals(container: &str) -> Result<(), String> {
     )
 }
 
-fn beside_the_desktop(place: Place<'_>, observer: &mut Observer) -> Result<(), String> {
+fn beside_the_desktop(
+    place: Place<'_>,
+    observer: &mut Observer,
+    clock: Clock,
+) -> Result<(), String> {
     let container = place.container;
     let mut console = Console::open(place, observer)?;
     services_are_up(console.observer)?;
@@ -473,14 +512,24 @@ fn beside_the_desktop(place: Place<'_>, observer: &mut Observer) -> Result<(), S
         || says(container, "echo ON_AGAIN", 0, &["ON_AGAIN"]),
     )?;
     let permille = idle_cpu(container)?;
-    println!("{LABEL}: at rest it uses {permille} thousandths of a core");
-    if permille > IDLE_CPU_PERMILLE_MAX {
-        return Err(format!(
-            "at rest it uses {permille} thousandths of a core, over {IDLE_CPU_PERMILLE_MAX}"
-        ));
-    }
     counters_only_grow(desk.observer)?;
-    desk.observer.check_latency(LABEL)?;
+    match clock {
+        // Only to compare: this is what the clock costs, not the system.
+        Clock::Instructions => {
+            println!("{LABEL}: at rest (instruction clock) {permille} thousandths of a core");
+            desk.observer.check_latency(LABEL)?;
+        }
+        // No `check_latency` nor `breaches` here: with these clocks they would
+        // measure when this computer stops the emulator.
+        Clock::Usual => {
+            println!("{LABEL}: at rest (usual clock) {permille} thousandths of a core");
+            if permille > IDLE_CPU_PERMILLE_MAX {
+                return Err(format!(
+                    "at rest it uses {permille} thousandths of a core, over {IDLE_CPU_PERMILLE_MAX}"
+                ));
+            }
+        }
+    }
     restart(container, desk.observer)
 }
 

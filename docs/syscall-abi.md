@@ -284,7 +284,9 @@ the table above records.
   processor.
 - **30 `key_read`** has exactly one failure mode: `EPERM`, when another process owns the
   console input queue (`kernel/src/userland/console.rs:99-109`, `:253-274`). It returns `0`
-  when no key event is waiting and a non-negative event code otherwise.
+  when no key event is waiting and a non-negative event code otherwise. A letter with
+  Ctrl held is its control code (Ctrl+A is 1, Ctrl+Z 26), so Ctrl+H, Ctrl+I and Ctrl+M are
+  also Backspace, Tab and Enter; Ctrl changes no other key (`mmpolicy::keys`).
 - **31 `mmap`** is deliberately smaller than POSIX `mmap`: one bounded anonymous
   private, zero-filled, user-RW mapping per call, at a monotonically increasing
   address above the process's highest loader page. `mmap` validates the result
@@ -345,7 +347,8 @@ the table above records.
   bytes 12–15 are `c` (zero for a key, or the mouse button bitmask: left 1,
   right 2, middle 4). Key codes are exactly `key_read`'s vocabulary: ASCII and
   control bytes `0x01..=0x7F`, then Up, Down, Left, Right, Home, End, PageUp
-  and PageDown as `0x80..=0x87`, produced by the same `console::encode_key` as
+  and PageDown as `0x80..=0x87`, and the same eight with Shift held as
+  `0x88..=0x8F`, produced by the same `console::encode_key` as
   `key_read`. Non-ASCII characters are counted and refused, never mangled. The
   first ring-3 consumer claims the existing console input token; a foreign
   consumer gets `EPERM` before it can pump either decoder. The service records

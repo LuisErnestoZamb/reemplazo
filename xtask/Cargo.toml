@@ -41,6 +41,9 @@ git-store = { path = "../git-store" }
 # tab-strip layout, so it cannot click where no tab is; the lane keeps its own
 # colours and a host test pins the geometry.
 user-gpui = { path = "../../userland/user/gpui" }
+# Its languages, and how it says the kernel's steps in each. A host test also
+# holds what it paints to the texts written out in the lane.
+user-desktop = { path = "../../userland/user/desktop" }
 # mmpolicy is used by wmtest for theme palette values during runtime tests.
 mmpolicy = { path = "../mmpolicy" }
 # The lanes' account server compares what arrives with the documented request.

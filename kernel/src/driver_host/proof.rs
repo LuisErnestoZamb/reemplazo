@@ -1,7 +1,8 @@
 //! What a lane sees of [`super`] beside the desktop (`xtask smoke-driver-load`):
 //! three drivers are refused before any of their code runs, one fails to start
 //! and leaves nothing behind, and one works, a hundred times. The last one stays
-//! while the desktop is used. Only the lanes' kernel has this.
+//! while the desktop is used. Then its process goes on with the locks'
+//! (`userland/turn/proof.rs`). Only the lanes' kernel has this.
 //!
 //! The packages are the boot modules `driver-proof`, in the order of [`Case`].
 
@@ -152,6 +153,7 @@ extern "C" fn run() -> ! {
     // SAFETY: see `ProofCell`.
     if let Some(proof) = unsafe { (*PROOF.0.get()).take() } {
         proof.go();
+        turn::proof::run();
     }
     let _ = spawn::terminate(sched::current_pid(), 0);
     turn::leave()

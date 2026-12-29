@@ -9,7 +9,10 @@
 //! - Between equals, the one that has waited longest.
 //! - Whoever has waited for [`AGE`] has a quantum in any case, one of them every
 //!   [`AGE`]: nobody starves.
-//! - The owner of a lock has the level of whoever waits for it ([`Share::lend`]).
+//! - The owner of a [`Lock`] has the level of whoever waits for it, until it
+//!   releases that one: what its other locks were lent stays.
+
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 /// Ticks that a thread keeps the processor when others want it.
 pub const QUANTUM: u32 = 2;
@@ -29,6 +32,10 @@ pub enum Level {
     Normal,
     /// What the system does when nobody else wants the processor.
     Background,
+}
+
+impl Level {
+    const ALL: [Self; 3] = [Self::Front, Self::Normal, Self::Background];
 }
 
 /// Why a thread that slept goes on.
@@ -60,6 +67,89 @@ pub fn shows(window: (u64, u64), panel: (u64, u64)) -> bool {
     area(window) >= area(panel).div_ceil(2)
 }
 
+/// The level that one thing lends to the thread that holds it. Only
+/// [`Share::take_back`] ends it, with the share it was lent to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct Loan(Option<Level>);
+
+/// Who has something that one thread at a time uses, and what that thread was
+/// lent for it. The kernel's `turn::Lock` is this one and the waiting.
+pub struct Lock {
+    owner: AtomicU64,
+    /// A [`Loan`]: 0, or 1 and the place in [`Level::ALL`].
+    lent: AtomicU8,
+}
+
+/// No thread has this number.
+const FREE: u64 = u64::MAX;
+
+/// What [`Lock::ask`] says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// It is the caller's now.
+    Taken,
+    /// It already was.
+    Own,
+    /// This thread has it.
+    Of(u64),
+}
+
+impl Lock {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            owner: AtomicU64::new(FREE),
+            lent: AtomicU8::new(0),
+        }
+    }
+
+    #[must_use]
+    pub fn is_taken(&self) -> bool {
+        self.owner.load(Relaxed) != FREE
+    }
+
+    /// The thread `me` wants it. One processor, and nobody else runs meanwhile.
+    pub fn ask(&self, me: u64) -> Answer {
+        match self.owner.load(Relaxed) {
+            FREE => {
+                self.owner.store(me, Relaxed);
+                Answer::Taken
+            }
+            owner if owner == me => Answer::Own,
+            owner => Answer::Of(owner),
+        }
+    }
+
+    /// Somebody of `level` waits for it, and `owner` is the share of the thread
+    /// that has it.
+    pub fn lend(&self, owner: &mut Share, level: Level) {
+        let mut loan = self.loan();
+        owner.lend(&mut loan, level);
+        let place = loan.0.map_or(0, |level| level as u8 + 1);
+        self.lent.store(place, Relaxed);
+    }
+
+    /// It is free. The answer is for [`Share::take_back`] of who had it.
+    pub fn release(&self) -> Loan {
+        let loan = self.loan();
+        self.lent.store(0, Relaxed);
+        self.owner.store(FREE, Relaxed);
+        loan
+    }
+
+    fn loan(&self) -> Loan {
+        let place = usize::from(self.lent.load(Relaxed)).checked_sub(1);
+        Loan(place.and_then(|place| Level::ALL.get(place).copied()))
+    }
+}
+
+impl Default for Lock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What the scheduler remembers of one thread.
 #[derive(Clone, Copy, Debug)]
 pub struct Share {
@@ -70,7 +160,10 @@ pub struct Share {
     refilled: u64,
     /// It has its quantum because it waited for [`AGE`].
     granted: bool,
-    lent: Option<Level>,
+    /// How many [`Loan`]s of each level it has, in the order of [`Level::ALL`].
+    lent: [u8; Level::ALL.len()],
+    /// The one that lasts as long as its operation.
+    operation: Loan,
 }
 
 impl Share {
@@ -82,7 +175,8 @@ impl Share {
             credit_us: CREDIT_US,
             refilled: now,
             granted: false,
-            lent: None,
+            lent: [0; Level::ALL.len()],
+            operation: Loan(None),
         }
     }
 
@@ -125,20 +219,40 @@ impl Share {
         self.granted = true;
     }
 
-    /// Somebody of `level` waits for what it holds.
-    pub fn lend(&mut self, level: Level) {
-        self.lent = Some(self.lent.map_or(level, |lent| lent.min(level)));
+    /// Somebody of `level` waits for what `loan` is about, which it holds.
+    fn lend(&mut self, loan: &mut Loan, level: Level) {
+        let level = loan.0.map_or(level, |lent| lent.min(level));
+        self.take_back(core::mem::replace(loan, Loan(Some(level))));
+        self.lent[level as usize] += 1;
     }
 
-    /// It holds nothing any more.
-    pub fn take_back(&mut self) {
-        self.lent = None;
+    /// It released what `loan` was about.
+    pub fn take_back(&mut self, loan: Loan) {
+        if let Some(level) = loan.0 {
+            self.lent[level as usize] = self.lent[level as usize].saturating_sub(1);
+        }
+    }
+
+    /// Somebody of `level` waits for something that it gives back when its
+    /// operation is over, and not before.
+    pub fn lend_operation(&mut self, level: Level) {
+        let mut loan = self.operation;
+        self.lend(&mut loan, level);
+        self.operation = loan;
+    }
+
+    /// Its operation is over.
+    pub fn operation_over(&mut self) {
+        let loan = core::mem::take(&mut self.operation);
+        self.take_back(loan);
     }
 
     /// Its level when its program has `own`.
     #[must_use]
     pub fn level(&self, own: Level) -> Level {
-        self.lent.map_or(own, |lent| lent.min(own))
+        let mut levels = Level::ALL.into_iter();
+        let lent = levels.find(|level| self.lent[*level as usize] > 0);
+        lent.map_or(own, |lent| lent.min(own))
     }
 
     #[must_use]
@@ -267,12 +381,19 @@ mod tests {
         turns: u64,
         granted_at: u64,
         current: Option<usize>,
+        lock: Lock,
     }
 
     const FOREVER: u64 = u64::MAX;
 
     impl Machine {
         fn new(tasks: &[(Level, Work)]) -> Self {
+            let lock = Lock::new();
+            for (who, (_, work)) in tasks.iter().enumerate() {
+                if matches!(work, Work::Holds(_)) {
+                    assert_eq!(lock.ask(who as u64), Answer::Taken);
+                }
+            }
             let tasks = tasks.iter().enumerate().map(|(turn, &(level, work))| Task {
                 level,
                 work,
@@ -289,6 +410,7 @@ mod tests {
                 turns: 100,
                 granted_at: 0,
                 current: None,
+                lock,
             }
         }
 
@@ -358,15 +480,15 @@ mod tests {
             let Some(current) = self.current else {
                 return;
             };
-            let locked = self
-                .tasks
-                .iter()
-                .position(|t| matches!(t.work, Work::Holds(_)));
+            let answer = match self.tasks[current].work {
+                Work::Wants => Some(self.lock.ask(current as u64)),
+                _ => None,
+            };
             let task = &mut self.tasks[current];
             let level = task.share.level(task.level);
             let us = match task.work {
                 Work::Polls(us, _) => us.min(1000),
-                Work::Wants if locked.is_some() => 10,
+                Work::Wants if answer != Some(Answer::Taken) => 10,
                 _ => 1000,
             };
             task.ran_us += us;
@@ -386,16 +508,16 @@ mod tests {
                 Work::Holds(left) if left > us => task.work = Work::Holds(left - us),
                 Work::Holds(_) => {
                     task.work = Work::Computes;
-                    task.share.take_back();
+                    task.share.take_back(self.lock.release());
                 }
-                Work::Wants => match locked {
-                    Some(owner) => {
+                Work::Wants => match answer {
+                    Some(Answer::Of(owner)) => {
                         task.until = now + 1;
                         task.share.sleeps(Wake::Event);
-                        self.tasks[owner].share.lend(level);
+                        self.lock.lend(&mut self.tasks[owner as usize].share, level);
                         self.schedule();
                     }
-                    None => {
+                    _ => {
                         task.work = Work::Waits;
                         task.got = Some(self.ms);
                     }
@@ -498,16 +620,87 @@ mod tests {
         }
     }
 
+    /// A lock that the thread `me` has.
+    fn taken(me: u64) -> Lock {
+        let lock = Lock::new();
+        assert_eq!(lock.ask(me), Answer::Taken);
+        lock
+    }
+
+    #[test]
+    fn a_lock_has_one_owner_until_it_releases_it() {
+        let lock = taken(7);
+        assert_eq!((lock.ask(7), lock.ask(8)), (Answer::Own, Answer::Of(7)));
+        assert_eq!(lock.release(), Loan(None));
+        assert!(!lock.is_taken());
+        assert_eq!(lock.ask(8), Answer::Taken);
+    }
+
     #[test]
     fn levels_are_lent_only_upwards_and_given_back() {
-        let mut share = Share::new(0);
-        share.lend(Background);
+        let (mut share, lock) = (Share::new(0), taken(1));
+        lock.lend(&mut share, Background);
         assert_eq!(share.level(Normal), Normal);
-        share.lend(Front);
-        share.lend(Normal);
+        lock.lend(&mut share, Front);
+        lock.lend(&mut share, Normal);
         assert_eq!(share.level(Background), Front);
         assert_eq!(share.rank(Background), FRONT_COMPUTES);
-        share.take_back();
+        share.take_back(lock.release());
+        assert_eq!(share.level(Background), Background);
+        // Whoever has it next begins without a loan.
+        assert_eq!(lock.ask(2), Answer::Taken);
+        assert_eq!(lock.release(), Loan(None));
+    }
+
+    /// Saving a file has two: the files, and the disk for each sector.
+    #[test]
+    fn a_level_stays_until_the_last_lock_that_was_lent_is_released() {
+        for first in [0, 1] {
+            let mut share = Share::new(0);
+            let locks = [taken(1), taken(1)];
+            for lock in &locks {
+                // Whoever waits asks again at each tick.
+                lock.lend(&mut share, Front);
+                lock.lend(&mut share, Front);
+            }
+            share.take_back(locks[first].release());
+            assert_eq!(share.level(Background), Front);
+            share.take_back(locks[1 - first].release());
+            assert_eq!(share.level(Background), Background);
+        }
+    }
+
+    #[test]
+    fn a_released_lock_takes_only_what_it_was_lent() {
+        let mut share = Share::new(0);
+        let (files, disk) = (taken(1), taken(1));
+        files.lend(&mut share, Front);
+        // Nobody waited for this one.
+        share.take_back(disk.release());
+        assert_eq!(share.level(Background), Front);
+        assert_eq!(disk.ask(1), Answer::Taken);
+        disk.lend(&mut share, Normal);
+        share.take_back(files.release());
+        assert_eq!(share.level(Background), Normal);
+        share.take_back(disk.release());
+        assert_eq!(share.level(Background), Background);
+    }
+
+    /// The network has no lock to release: its loan ends with the operation.
+    #[test]
+    fn the_end_of_an_operation_takes_back_only_its_own_loan() {
+        let (mut share, lock) = (Share::new(0), taken(1));
+        lock.lend(&mut share, Normal);
+        share.lend_operation(Normal);
+        share.lend_operation(Front);
+        share.take_back(lock.release());
+        assert_eq!(share.level(Background), Front);
+        assert_eq!(lock.ask(1), Answer::Taken);
+        lock.lend(&mut share, Normal);
+        share.operation_over();
+        assert_eq!(share.level(Background), Normal);
+        share.operation_over();
+        share.take_back(lock.release());
         assert_eq!(share.level(Background), Background);
     }
 

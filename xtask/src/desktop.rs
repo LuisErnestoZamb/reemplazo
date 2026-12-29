@@ -10,6 +10,8 @@ pub(crate) mod driver_load;
 mod hotplug;
 pub(crate) mod installed;
 pub(crate) mod many;
+#[cfg(test)]
+mod painted;
 mod pointer;
 pub(crate) mod remote;
 mod screen;
@@ -748,7 +750,10 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
         };
         video::boot(root, &iso_dir, label, true, invocation, drive).map(drop)
     };
-    if let Err(e) = started("desktoptest", &LANE_PROGRAMS, &interactions) {
+    // A QEMU of the host has nobody to listen for it.
+    let server = (!crate::qemu::host_qemu()).then(|| vm_container(root, "desktoptest"));
+    let first = |desk: &mut drive::Desk<'_>| interactions(desk, server.as_deref());
+    if let Err(e) = started("desktoptest", &LANE_PROGRAMS, &first) {
         eprintln!("desktoptest: FAIL — {e}");
         return false;
     }
@@ -770,7 +775,7 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
         return false;
     }
     println!(
-        "desktoptest: PASS — nothing starts by itself; programs open, switch, save, crash and close alone, and give all their memory back; the kernel's log is on the screen, and the computer goes off after a yes"
+        "desktoptest: PASS — nothing starts by itself; programs open, switch, save, crash and close alone, and give all their memory back; tabs change places with the keys and the pointer; the settings are a tab and speak three languages, the kernel's log is on the screen, and the computer goes off after a yes"
     );
     true
 }
@@ -792,13 +797,14 @@ const SAVED: &str = "testapp: saved /APP/TESTAPP/NOTES.TXT readback=ok";
 const SHORTENED: &str = "testapp: shortened /APP/TESTAPP/NOTES.TXT readback=ok";
 const TEMPORARY: &str = "testapp: files are only in memory";
 const RENAMED: &str = "testapp: renamed /APP/TESTAPP/HELLO.TXT to /DOC/README.TXT";
-const SILENT: &str = "Testapp no respondía y se ha cerrado.";
-const CRASHED: &str = "Testapp ha fallado y se ha cerrado.";
+const SILENT: &str = "Testapp did not respond and was closed.";
+const CRASHED: &str = "Testapp failed and was closed.";
 /// How often each program is opened and closed, and the menu.
 const ROUNDS: usize = 8;
 const MENUS: usize = 300;
 
-fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
+/// `server` is the container, where somebody can listen.
+fn interactions(desk: &mut drive::Desk<'_>, server: Option<&str>) -> Result<(), String> {
     let type_text = |desk: &mut drive::Desk<'_>, text: &str| {
         text.bytes().try_for_each(|byte| {
             desk.observer.type_byte(byte)?;
@@ -991,7 +997,7 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
         ));
     }
     desk.look("home-after-threads")?;
-    let returned = stalls::everybody_computes(desk, &typed)?;
+    let returned = stalls::everybody_computes(desk, &typed, server)?;
     if returned.free != free[TESTAPP] {
         return Err(format!(
             "after everybody computed {} frames are free, not {}",
@@ -1086,7 +1092,7 @@ fn own_files_only(desk: &mut drive::Desk<'_>, notes: &str) -> Result<drive::Retu
 /// moves, the menu opens and so does the tab of another program. From the home
 /// screen to a tab with DRIVERS alone. The answer is whether the shell ended
 /// TESTAPP: it does if two seconds go by without an answer, and how much was
-/// left of the twelve depends on the host.
+/// left of the thirty depends on the host.
 fn busy_program(desk: &mut drive::Desk<'_>) -> Result<bool, String> {
     desk.open_digit(TESTAPP)?;
     desk.point_plus()?;
@@ -1099,8 +1105,7 @@ fn busy_program(desk: &mut drive::Desk<'_>) -> Result<bool, String> {
     desk.travel((0, -200))?;
     desk.click_plus()?;
     desk.look("busy-menu")?;
-    desk.click_row_nearby(DRIVERS)?;
-    desk.shapes("busy-new-tab")?;
+    desk.press_row_nearby("busy-new-tab", DRIVERS)?;
     if desk.has_line(mark, "testapp: cpu loop end") {
         return Err("the program was no longer busy: this proves nothing".into());
     }

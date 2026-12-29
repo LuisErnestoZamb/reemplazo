@@ -153,6 +153,6 @@ fn switch(desk: &mut Desk<'_>) -> Result<(), String> {
 fn no_memory() -> impl Fn(usize) -> &'static str {
     |index| {
         let name = names()[index];
-        format!("No se puede abrir {name}: no queda memoria. Cierra otro programa.").leak()
+        format!("Cannot open {name}: there is no memory left. Close another program.").leak()
     }
 }

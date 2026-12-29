@@ -61,6 +61,7 @@
 
 use crate::port::{inb, outb};
 use core::sync::atomic::{AtomicBool, Ordering};
+use mmpolicy::keys::{self, Motion};
 use pc_keyboard::layouts::Us104Key;
 use pc_keyboard::{DecodedKey, HandleControl, PS2Keyboard, ScancodeSet1};
 
@@ -177,6 +178,45 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
+    /// A letter with Ctrl held, as its control code. Only
+    /// [`next_program_event`] gives it.
+    Ctrl(u8),
+    /// A motion with Shift held. Only [`next_program_event`] gives it.
+    Select(Motion),
+}
+
+/// [`next_event`] for the programs, which also need to know that Ctrl or Shift
+/// is held. The kernel's own screens have no use for it: there Shift and an
+/// arrow stay an arrow, and Ctrl and a letter that letter.
+pub fn next_program_event() -> Option<Key> {
+    let key = next_event()?;
+    // The decoder has read nothing after this key yet, so its modifiers are the
+    // ones the key was pressed with.
+    let (ctrl, shift) = held();
+    let motion = match key {
+        Key::Char(letter) if ctrl => {
+            return Some(keys::control(letter).map_or(key, Key::Ctrl));
+        }
+        Key::Up => Motion::Up,
+        Key::Down => Motion::Down,
+        Key::Left => Motion::Left,
+        Key::Right => Motion::Right,
+        Key::Home => Motion::Home,
+        Key::End => Motion::End,
+        Key::PageUp => Motion::PageUp,
+        Key::PageDown => Motion::PageDown,
+        _ => return Some(key),
+    };
+    Some(if shift { Key::Select(motion) } else { key })
+}
+
+/// Is Ctrl held, and Shift? For the consumer of the last key alone.
+fn held() -> (bool, bool) {
+    // SAFETY: `DECODER` has one consumer at a time (see `poll_decoded`), and
+    // this is that consumer, right after its `next_event` returned: no `&mut`
+    // to the decoder is alive, and the reference ends with this function.
+    let modifiers = unsafe { &*core::ptr::addr_of!(DECODER) }.get_modifiers();
+    (modifiers.is_ctrl(), modifiers.is_shifted())
 }
 
 /// Poll one decoded [`Key`], if a keystroke is waiting.

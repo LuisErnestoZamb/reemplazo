@@ -7,6 +7,7 @@
 //! every pixel of its box is what the shipped font draws there.
 
 use super::*;
+use user_desktop::lang::{self, Lang};
 use user_gpui::text::{BODY_PX, CAPTION_PX, LINE_HEIGHT, TITLE_PX};
 use user_gpui::{AaFont, Canvas, Point, Rgba, Size, px, widgets};
 
@@ -38,17 +39,75 @@ const HEADER_BG: u32 = 0x1E1E1E; // theme::PANEL
 const ACCENT: u32 = 0x2266AA; // theme::ACCENT
 const DANGER: u32 = 0xB91C1C; // theme::DANGER
 
-const HOME_TITLE: &str = "No hay ningún programa abierto";
-const HOME_HELP: &str = "Haz clic en + para ver los programas, o pulsa del 1 al 9 para abrir uno.";
-const TAB_HINT: &str = "Tab: pestaña siguiente";
-const OPEN: &str = "abierto";
-const NO_PROGRAMS: &str = "No hay programas";
-const STEPS_TITLE: &str = "Qué está haciendo el sistema";
-const RETRY: &str = "Reintentar";
-/// The kernel counts these seconds again without a new line on the serial port.
-const WAITING: &str = "Esperando al servicio, nuevo intento en";
+/// The desktop's own texts that a lane looks for.
+pub(super) struct Texts {
+    home_title: &'static str,
+    home_help: &'static str,
+    tab_hint: &'static str,
+    open: &'static str,
+    no_programs: &'static str,
+    steps_title: &'static str,
+    retry: &'static str,
+    /// The kernel counts these seconds again without a new line on the serial
+    /// port.
+    waiting: &'static str,
+    /// The settings' tab, and the sections in it.
+    pub(super) settings: &'static str,
+    sections: [&'static str; 4],
+}
+
+/// Written out here and not taken from the desktop, whose table is what is
+/// under test.
+pub(super) const fn texts(lang: Lang) -> &'static Texts {
+    match lang {
+        Lang::English => &Texts {
+            home_title: "No program is open",
+            home_help: "Click + to see the programs, or press 1 to 9 to open one.",
+            tab_hint: "Tab: next tab",
+            open: "open",
+            no_programs: "No programs",
+            steps_title: "What the system is doing",
+            retry: "Retry",
+            waiting: "Waiting for the service, trying again in",
+            settings: "Settings",
+            sections: ["SSH server", "Drivers", "Logs", "Language"],
+        },
+        Lang::Spanish => &Texts {
+            home_title: "No hay ningún programa abierto",
+            home_help: "Haz clic en + para ver los programas, o pulsa del 1 al 9 para abrir uno.",
+            tab_hint: "Tab: pestaña siguiente",
+            open: "abierto",
+            no_programs: "No hay programas",
+            steps_title: "Qué está haciendo el sistema",
+            retry: "Reintentar",
+            waiting: "Esperando al servicio, nuevo intento en",
+            settings: "Configuración",
+            sections: ["Servidor SSH", "Drivers", "Registro", "Idioma"],
+        },
+        Lang::French => &Texts {
+            home_title: "Aucun programme n'est ouvert",
+            home_help: "Cliquez sur + pour voir les programmes, ou appuyez sur 1 à 9 pour en ouvrir un.",
+            tab_hint: "Tab : onglet suivant",
+            open: "ouvert",
+            no_programs: "Aucun programme",
+            steps_title: "Ce que fait le système",
+            retry: "Réessayer",
+            waiting: "En attente du service, nouvel essai dans",
+            settings: "Paramètres",
+            sections: ["Serveur SSH", "Pilotes", "Journal", "Langue"],
+        },
+    }
+}
+
+/// The languages in the settings, top to bottom.
+const LANGUAGES: [(Lang, &str); 3] = [
+    (Lang::English, "English"),
+    (Lang::Spanish, "Español"),
+    (Lang::French, "Français"),
+];
+
 /// The last row of a menu with more programs than rows.
-pub(super) const MORE: &str = "Más programas";
+pub(super) const MORE: &str = "More programs";
 
 /// A frame of the panel. On a screen with fewer colours each channel may be
 /// `tolerance` off.
@@ -197,26 +256,15 @@ impl View {
         self.size().1 - CONTENT_MARGIN - STEPS_HEIGHT
     }
 
-    /// What is above that panel, or all of the content while it says nothing:
-    /// left, top, width and height.
-    pub(super) fn free(&self) -> (i32, i32, i32, i32) {
-        let (width, height) = self.size();
-        let bottom = if self.steps.is_empty() {
-            height - CONTENT_MARGIN
-        } else {
-            self.steps_top() - STEPS_GAP
-        };
-        let height = bottom - CHROME_HEIGHT;
-        let width = width - 2 * CONTENT_MARGIN;
-        (CONTENT_MARGIN, CHROME_HEIGHT, width, height)
-    }
-
     /// The panel says what the kernel told, line by line, and offers to try
     /// again while something in sight failed.
-    fn check_steps(&self) -> Result<(), String> {
+    fn check_steps(&self, lang: Lang) -> Result<(), String> {
         if self.steps.is_empty() {
             return Ok(());
         }
+        // The desktop's own tests hold these words to the kernel's.
+        let said = |step: &Step| (lang::step(lang, &step.mark), lang::step(lang, &step.text));
+        let said: Vec<_> = self.steps.iter().map(said).collect();
         let line = |x, y, text, ink, ground, size| Line {
             x,
             y,
@@ -226,15 +274,24 @@ impl View {
             size,
         };
         let (x, top) = (CONTENT_MARGIN + 14, self.steps_top());
-        self.text(line(x, top + 12, STEPS_TITLE, INK, HEADER_BG, BODY_PX))?;
-        for (row, step) in self.steps.iter().enumerate() {
+        let texts = texts(lang);
+        self.text(line(
+            x,
+            top + 12,
+            texts.steps_title,
+            INK,
+            HEADER_BG,
+            BODY_PX,
+        ))?;
+        for (row, (step, (mark, said))) in self.steps.iter().zip(&said).enumerate() {
+            let (mark, said) = (mark.as_str(), said.as_str());
             let y = top + 34 + row as i32 * LINE_HEIGHT;
             let failed = step.mark == "error";
             if failed {
                 // The red ends 4 pixels after the word.
-                self.text_start(line(x, y + 1, &step.mark, INK, DANGER, CAPTION_PX))?;
+                self.text_start(line(x, y + 1, mark, INK, DANGER, CAPTION_PX))?;
             } else {
-                self.text(line(x, y, &step.mark, INK_MUTED, HEADER_BG, BODY_PX))?;
+                self.text(line(x, y, mark, INK_MUTED, HEADER_BG, BODY_PX))?;
             }
             let ink = if failed || row + 1 == self.steps.len() {
                 INK
@@ -242,18 +299,18 @@ impl View {
                 INK_MUTED
             };
             let text = |text| line(x + 72, y, text, ink, HEADER_BG, BODY_PX);
-            if step.text.starts_with(WAITING) {
-                self.text_start(text(WAITING))?;
+            if said.starts_with(texts.waiting) {
+                self.text_start(text(texts.waiting))?;
             } else {
-                self.text(text(&step.text))?;
+                self.text(text(said))?;
             }
         }
         // The button, 96x24, or the ground in its place.
         let left = self.size().0 - CONTENT_MARGIN - 14 - 96;
         if self.steps.iter().any(|step| step.mark == "error") {
-            let x = left + (96 - measure(RETRY, CAPTION_PX)) / 2;
+            let x = left + (96 - measure(texts.retry, CAPTION_PX)) / 2;
             let y = top + 8 + (24 - widgets::font_line(CAPTION_PX)) / 2;
-            return self.text(line(x, y, RETRY, INK, ACCENT, CAPTION_PX));
+            return self.text(line(x, y, texts.retry, INK, ACCENT, CAPTION_PX));
         }
         self.check(&[
             (left + 4, top + 12, HEADER_BG),
@@ -278,11 +335,31 @@ pub(super) struct Shown {
     pub(super) menu: Option<OpenMenu>,
     /// On the toolbar in place of the active tab's name.
     pub(super) notice: Option<&'static str>,
+    /// The language that was chosen, English without a choice.
+    pub(super) lang: Lang,
 }
 
 impl Shown {
     pub(super) fn layout(&self, width: i32) -> Layout {
         Layout::new(width, self.tabs.len(), self.active)
+    }
+
+    /// The Tab key went to the next tab. That may turn the page of the strip,
+    /// and another tab is then under the `pointer`, which did not move.
+    pub(super) fn next_tab(&mut self, width: i32, pointer: (i32, i32)) {
+        let count = self.tabs.len();
+        self.active = self.active.map(|index| (index + 1) % count);
+        self.notice = None;
+        self.hover = self.layout(width).hit(pointer.0, pointer.1);
+    }
+
+    /// The tab `from` went to the place `to`, and the active one is the same.
+    pub(super) fn move_tab(&mut self, from: usize, to: usize) {
+        let active = self.active.map(|index| self.tabs[index]);
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        // No two tabs have the same title.
+        self.active = self.tabs.iter().position(|tab| Some(*tab) == active);
     }
 
     pub(super) fn menu_place(&self, width: i32) -> Option<Menu> {
@@ -461,6 +538,7 @@ impl Shown {
 
     fn texts(&self, view: &View) -> Vec<Line<'static>> {
         let (width, height) = view.size();
+        let texts = texts(self.lang);
         let mut lines = Vec::new();
         for (index, slot) in self.layout(width).tabs() {
             lines.push(Line {
@@ -487,8 +565,8 @@ impl Shown {
         let name = self.active.map_or("", |index| self.tabs[index]);
         lines.push(toolbar(21, self.notice.unwrap_or(name), INK));
         if self.tabs.len() > 1 {
-            let x = width - 21 - measure(TAB_HINT, CAPTION_PX);
-            lines.push(toolbar(x, TAB_HINT, INK_MUTED));
+            let x = width - 21 - measure(texts.tab_hint, CAPTION_PX);
+            lines.push(toolbar(x, texts.tab_hint, INK_MUTED));
         }
         if self.tabs.is_empty() {
             // In the middle of what the steps leave.
@@ -500,8 +578,8 @@ impl Shown {
             let panel_h = height - CHROME_HEIGHT - CONTENT_MARGIN - steps_h;
             let middle = CHROME_HEIGHT + panel_h / 2;
             for (y, text, ink, size) in [
-                (middle - 2 * LINE_HEIGHT, HOME_TITLE, INK, TITLE_PX),
-                (middle, HOME_HELP, INK_MUTED, BODY_PX),
+                (middle - 2 * LINE_HEIGHT, texts.home_title, INK, TITLE_PX),
+                (middle, texts.home_help, INK_MUTED, BODY_PX),
             ] {
                 let room = width - 2 * CONTENT_MARGIN;
                 lines.push(Line {
@@ -528,7 +606,7 @@ impl Shown {
                 lines.push(Line {
                     x: row.origin.x.0 + 11,
                     y: centred(BODY_PX, row.origin.y.0 + row.size.height.0 / 2),
-                    text: NO_PROGRAMS,
+                    text: texts.no_programs,
                     ink: INK_MUTED,
                     ground: MENU_BG,
                     size: BODY_PX,
@@ -550,9 +628,13 @@ impl Shown {
                     size: BODY_PX,
                 });
                 lines.push(Line {
-                    x: row.right().0 - 11 - measure(OPEN, CAPTION_PX),
+                    x: row.right().0 - 11 - measure(texts.open, CAPTION_PX),
                     y: centred(CAPTION_PX, middle),
-                    text: if self.tabs.contains(name) { OPEN } else { "" },
+                    text: if self.tabs.contains(name) {
+                        texts.open
+                    } else {
+                        ""
+                    },
                     ink: INK_MUTED,
                     ground,
                     size: CAPTION_PX,
@@ -578,7 +660,7 @@ impl Shown {
                     .into_iter()
                     .try_for_each(|line| view.text(line))
             })
-            .and_then(|()| view.check_steps())
+            .and_then(|()| view.check_steps(self.lang))
             .map_err(|e| format!("{self:?}: {e}"))
     }
 }
@@ -604,8 +686,8 @@ pub(super) enum Button {
 }
 
 const BUTTONS: [(Button, &str); 3] = [
-    (Button::Once, "Permitir una vez"),
-    (Button::Always, "Permitir siempre"),
+    (Button::Once, "Allow once"),
+    (Button::Always, "Always allow"),
     (Button::No, "No"),
 ];
 
@@ -643,9 +725,9 @@ pub(super) fn question(view: &View, selected: Button) -> Result<(), String> {
         ground: MENU_BG,
         size,
     };
-    let text = "¿Permitir a Testapp acceder a Documentos?";
+    let text = "Allow Testapp to use Documents?";
     view.text(line(y + 18, text, INK, TITLE_PX))?;
-    let note = "Permitir siempre: pendiente del registro de configuración";
+    let note = "Always allow: waiting for the settings registry";
     view.text(line(y + 104, note, INK_MUTED, CAPTION_PX))?;
     for (button, title) in BUTTONS {
         let (left, top) = view.button_at(button);
@@ -697,6 +779,26 @@ pub(super) fn kernel_log(
         found if found >= count => Ok(()),
         found => Err(format!("{found} lines of the kernel's log, not {count}")),
     }
+}
+
+/// The settings in the active tab, with the languages at the right and the one of
+/// `lang` marked.
+pub(super) fn languages(view: &View, lang: Lang) -> Result<(), String> {
+    let row = |x: i32, y: i32, text, chosen| {
+        let (ink, ground) = if chosen {
+            (INK, ACCENT)
+        } else {
+            (INK_MUTED, CONTENT_BG)
+        };
+        view.text(inside(x + 12, y + 10, text, ink, ground, BODY_PX))
+    };
+    for (at, section) in (0..).zip(texts(lang).sections) {
+        row(8, 8 + at * 36, section, at == 3)?;
+    }
+    for (at, (one, name)) in (0..).zip(LANGUAGES) {
+        row(200, 20 + at * 36, name, one == lang)?;
+    }
+    Ok(())
 }
 
 /// Where DRIVERS writes its row `at`, and the ground under it.
@@ -863,6 +965,7 @@ mod tests {
             title,
             icon: TabIcon::Program,
         };
+        let texts = texts(shown.lang);
         let tabs: Vec<_> = shown.tabs.iter().map(|title| tab(title)).collect();
         let mut words = vec![0u32; W * H];
         let mut canvas = Canvas::new(&mut words, size);
@@ -870,7 +973,7 @@ mod tests {
         let open = shown.menu.is_some();
         tab_strip::paint(&mut canvas, &layout, &tabs, shown.active, shown.hover, open);
         let name = shown.active.map_or("", |index| shown.tabs[index]);
-        let hint = if tabs.len() > 1 { TAB_HINT } else { "" };
+        let hint = if tabs.len() > 1 { texts.tab_hint } else { "" };
         tab_strip::paint_toolbar(&mut canvas, "", shown.notice.unwrap_or(name), hint);
         let content = tab_strip::content(size);
         let part = |y: i32, height: i32| Bounds {
@@ -893,18 +996,18 @@ mod tests {
         canvas.fill_rect(content, tab_strip::SURROUND);
         canvas.fill_rect(panel, widgets::SUNKEN);
         if !steps.is_empty() {
-            paint_steps(&mut canvas, below, steps);
+            paint_steps(&mut canvas, below, steps, shown.lang);
         }
         if tabs.is_empty() {
             let middle = panel.origin.y.0 + panel.size.height.0 / 2;
             for (y, text, ink, px_size) in [
                 (
                     middle - 2 * LINE_HEIGHT,
-                    HOME_TITLE,
+                    texts.home_title,
                     widgets::TEXT,
                     TITLE_PX,
                 ),
-                (middle, HOME_HELP, widgets::MUTED, BODY_PX),
+                (middle, texts.home_help, widgets::MUTED, BODY_PX),
             ] {
                 let width = canvas.measure_text_sized(text, px_size) as i32;
                 let at = Point {
@@ -927,11 +1030,15 @@ mod tests {
                 .iter()
                 .map(|name| MenuEntry {
                     tab: tab(name),
-                    state: if shown.tabs.contains(name) { OPEN } else { "" },
+                    state: if shown.tabs.contains(name) {
+                        texts.open
+                    } else {
+                        ""
+                    },
                 })
                 .collect();
             if entries.is_empty() {
-                tab_strip::paint_menu_note(&mut canvas, &place, NO_PROGRAMS);
+                tab_strip::paint_menu_note(&mut canvas, &place, texts.no_programs);
             }
             tab_strip::paint_menu_rows(&mut canvas, &place, &entries, menu.selected);
         }
@@ -939,7 +1046,7 @@ mod tests {
     }
 
     /// Like `user/desktop`'s `view::steps`.
-    fn paint_steps(canvas: &mut Canvas<'_>, frame: Bounds<Pixels>, steps: &[Step]) {
+    fn paint_steps(canvas: &mut Canvas<'_>, frame: Bounds<Pixels>, steps: &[Step], lang: Lang) {
         let rect = |x: i32, y: i32, width: i32, height: i32| Bounds {
             origin: Point { x: px(x), y: px(y) },
             size: Size {
@@ -958,22 +1065,25 @@ mod tests {
             canvas.draw_text_sized(at, text, ink, ground, size);
         };
         let (bright, muted, ground) = (widgets::TEXT, widgets::MUTED, widgets::PANEL);
-        label(x, y + 4, STEPS_TITLE, bright, ground, BODY_PX);
+        label(x, y + 4, texts(lang).steps_title, bright, ground, BODY_PX);
         for (row, step) in steps.iter().enumerate() {
             let y = y + 26 + row as i32 * LINE_HEIGHT;
             let failed = step.mark == "error";
+            let mark = lang::step(lang, &step.mark);
+            let text = lang::step(lang, &step.text);
             if failed {
-                label(x, y + 1, &step.mark, bright, widgets::DANGER, CAPTION_PX);
+                label(x, y + 1, mark.as_str(), bright, widgets::DANGER, CAPTION_PX);
             } else {
-                label(x, y, &step.mark, muted, ground, BODY_PX);
+                label(x, y, mark.as_str(), muted, ground, BODY_PX);
             }
             let news = failed || row + 1 == steps.len();
             let ink = if news { bright } else { muted };
-            label(x + 72, y, &step.text, ink, ground, BODY_PX);
+            label(x + 72, y, text.as_str(), ink, ground, BODY_PX);
         }
         if steps.iter().any(|step| step.mark == "error") {
             let place = rect(frame.right().0 - 14 - 96, frame.origin.y.0 + 8, 96, 24);
-            widgets::ToolbarButton::new(RETRY, widgets::State::Normal, true).paint(canvas, place);
+            widgets::ToolbarButton::new(texts(lang).retry, widgets::State::Normal, true)
+                .paint(canvas, place);
         }
     }
 
@@ -1037,7 +1147,7 @@ mod tests {
         // Only the seconds of the wait may be others.
         let shown = Shown::default();
         let mut later = logs[4].clone();
-        later[5].text = format!("{WAITING} 7 s");
+        later[5].text = "Esperando al servicio, nuevo intento en 7 s".into();
         assert!(
             shown
                 .check(&view_with(&paint_with(&shown, &later), &logs[4]))
@@ -1087,6 +1197,8 @@ mod tests {
             shown(&BOTH[1..], Some(0), None),
             shown(&BOTH, Some(0), None),
             shown(&BOTH, Some(1), None),
+            shown(&[BOTH[1], BOTH[0]], Some(0), None),
+            shown(&[BOTH[1], BOTH[0]], Some(1), None),
             shown(&BOTH, Some(1), Some(Hit::Tab(0))),
             shown(&BOTH, Some(1), Some(Hit::Close(0))),
             shown(&BOTH, Some(1), Some(Hit::Close(1))),
@@ -1096,7 +1208,15 @@ mod tests {
             shown(&many, Some(12), Some(Hit::Page(7))),
             shown(&many, Some(39), None),
             Shown {
-                notice: Some("Testapp ha fallado y se ha cerrado."),
+                lang: Lang::French,
+                ..shown(&[], None, None)
+            },
+            Shown {
+                lang: Lang::Spanish,
+                ..shown(&BOTH, Some(0), None)
+            },
+            Shown {
+                notice: Some("Testapp failed and was closed."),
                 ..shown(&BOTH[..1], Some(0), None)
             },
         ];
@@ -1149,6 +1269,46 @@ mod tests {
         coarse.tolerance = 8;
         assert!(coarse.text(line("one-reemplazo user editor")).is_ok());
         assert!(coarse.text(line("one-reemplazo user edito")).is_err());
+    }
+
+    /// Forty-eight tabs on the lanes' screen: the middle one is the last of its
+    /// page, so the Tab key brings the next page under a pointer that stays.
+    #[test]
+    fn the_tab_key_changes_what_is_under_the_pointer_when_the_page_turns() {
+        const WIDTH: i32 = 1280;
+        let mut shown = Shown {
+            tabs: vec!["T"; 48],
+            active: Some(23),
+            hover: Some(Hit::Tab(23)),
+            ..Shown::default()
+        };
+        let pointer = shown.target(WIDTH, Hit::Tab(23));
+        shown.next_tab(WIDTH, pointer);
+        assert_eq!(shown.active, Some(24));
+        assert_eq!(shown.hover, Some(Hit::Tab(31)));
+        // On the same page nothing moves under it.
+        shown.next_tab(WIDTH, pointer);
+        assert_eq!(shown.active, Some(25));
+        assert_eq!(shown.hover, Some(Hit::Tab(31)));
+    }
+
+    #[test]
+    fn a_moved_tab_takes_its_title_along_and_the_active_one_stays() {
+        let mut shown = Shown {
+            tabs: vec!["A", "B", "C"],
+            active: Some(0),
+            ..Shown::default()
+        };
+        shown.move_tab(0, 2);
+        assert_eq!(
+            (&shown.tabs[..], shown.active),
+            (&["B", "C", "A"][..], Some(2))
+        );
+        shown.move_tab(1, 0);
+        assert_eq!(
+            (&shown.tabs[..], shown.active),
+            (&["C", "B", "A"][..], Some(2))
+        );
     }
 
     #[test]

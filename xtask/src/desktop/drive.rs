@@ -5,10 +5,18 @@ pub(super) use super::screen::Button;
 use super::screen::{self, OpenMenu, Shown, View};
 use super::system::Settings;
 use super::*;
+use user_desktop::lang::Lang;
 
 /// Longest wait for a program to open: the shell's own limit is 5 s, and the
 /// clock of an emulated machine is not the host's.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the machine runs between two looks at the panel.
+const FRAME_EVERY: Duration = Duration::from_millis(150);
+
+/// The same for what a program that computes lets be seen only for a time. Its
+/// clock counts instructions, so on a fast host it gains on the host's clock.
+const FRAME_SOON: Duration = Duration::from_millis(10);
 
 /// Most rows of the menu.
 const MENU_ROWS: usize = 16;
@@ -138,6 +146,16 @@ impl<'a> Desk<'a> {
         step: &str,
         check: impl Fn(&View) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.wait_every(FRAME_EVERY, step, check)
+    }
+
+    /// [`Desk::wait`], with the machine running for `pause` between two frames.
+    fn wait_every<T>(
+        &mut self,
+        pause: Duration,
+        step: &str,
+        check: impl Fn(&View) -> Result<T, String>,
+    ) -> Result<T, String> {
         let deadline = Instant::now() + KEY_STEP_TIMEOUT;
         loop {
             self.observer.drain();
@@ -159,7 +177,7 @@ impl<'a> Desk<'a> {
             if Instant::now() >= deadline {
                 return Err(format!("{step}: timed out; last: {error}"));
             }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(pause);
         }
     }
 
@@ -212,7 +230,7 @@ impl<'a> Desk<'a> {
     pub(super) fn ask_for_documents(&mut self, step: &str) -> Result<(), String> {
         let mark = self.mark();
         self.key("shift-8")?;
-        self.line(mark, "desktop: TESTAPP asks for Documentos")?;
+        self.line(mark, "desktop: TESTAPP asks for Documents")?;
         self.question(step, Button::No)
     }
 
@@ -292,17 +310,51 @@ impl<'a> Desk<'a> {
         Ok(())
     }
 
-    /// Where the settings window is.
-    pub(super) fn settings(&mut self) -> Result<Settings, String> {
-        self.view().map(|view| Settings::new(view.free()))
+    fn settings_tab(&self) -> Option<usize> {
+        let title = screen::texts(self.shown.lang).settings;
+        self.shown.tabs.iter().position(|tab| *tab == title)
     }
 
-    /// The settings show at least `count` lines of the kernel's log.
+    /// The person chose `lang` in the settings, which are in the active tab. All
+    /// texts have to be in it.
+    pub(super) fn speaks(&mut self, step: &str, lang: Lang) -> Result<(), String> {
+        let tab = self.settings_tab().ok_or("the settings are not open")?;
+        self.shown.lang = lang;
+        self.shown.tabs[tab] = screen::texts(lang).settings;
+        let shown = self.shown.clone();
+        self.wait(step, |view| {
+            shown.check(view)?;
+            screen::languages(view, lang)
+        })
+    }
+
+    /// The settings were chosen in the menu: they have a new tab, or the one
+    /// they had is the active one.
+    pub(super) fn settings_opened(&mut self) {
+        match self.settings_tab() {
+            Some(index) => self.shown.active = Some(index),
+            None => self.opened(screen::texts(self.shown.lang).settings),
+        }
+        self.hover();
+    }
+
+    /// Their tab was closed.
+    pub(super) fn settings_closed(&mut self) -> Result<(), String> {
+        let index = self.settings_tab();
+        self.removed(index.ok_or("the settings are not open")?);
+        Ok(())
+    }
+
+    /// The settings are in the active tab, and show at least `count` lines of
+    /// the kernel's log.
     pub(super) fn kernel_log(&mut self, step: &str, count: usize) -> Result<(), String> {
         self.observer.drain();
         let lines = self.observer.lines.clone();
+        let shown = self.shown.clone();
+        let log = Settings::new(self.width()).log();
         self.wait(step, |view| {
-            screen::kernel_log(view, Settings::new(view.free()).log(), &lines, count)
+            shown.check(view)?;
+            screen::kernel_log(view, log, &lines, count)
         })
     }
 
@@ -475,11 +527,54 @@ impl<'a> Desk<'a> {
         Ok(())
     }
 
+    /// Ctrl+L or Ctrl+R put the active tab at the place `to`.
+    pub(super) fn move_tab(&mut self, key: &str, to: usize) -> Result<(), String> {
+        let from = self.shown.active.ok_or("no tab is active")?;
+        self.key(key)?;
+        self.shown.move_tab(from, to);
+        self.hover();
+        Ok(())
+    }
+
+    /// Press on the tab `from`, move the pointer to `at` and let go there.
+    fn drag_tab_to(&mut self, from: usize, at: (i32, i32)) -> Result<(), String> {
+        const PAUSE: Duration = Duration::from_millis(60);
+        self.point(self.shown.target(self.size.0, Hit::Tab(from)))?;
+        self.button(1)?;
+        self.shown.active = Some(from);
+        self.shown.notice = None;
+        std::thread::sleep(PAUSE);
+        self.travel_to(at)?;
+        std::thread::sleep(PAUSE);
+        self.button(0)
+    }
+
+    /// Drag the tab `from` to the place of the tab `to`, which shows in the
+    /// strip only once the button is up.
+    pub(super) fn drag_tab(&mut self, step: &str, from: usize, to: usize) -> Result<(), String> {
+        let at = self.shown.target(self.size.0, Hit::Tab(to));
+        self.drag_tab_to(from, at)?;
+        self.shown.move_tab(from, to);
+        self.hover();
+        self.look_at_strip(step)
+    }
+
+    /// Drag the tab `from` off the strip and let go there: nothing moves.
+    pub(super) fn drag_tab_away(&mut self, step: &str, from: usize) -> Result<(), String> {
+        self.drag_tab_to(from, (self.size.0 - 60, self.size.1 - 60))?;
+        self.look_at_strip(step)
+    }
+
+    /// Wait for the desktop's own part, titles included, once the click that
+    /// went before has had its time.
+    fn look_at_strip(&mut self, step: &str) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(300));
+        self.look(step)
+    }
+
     /// The Tab key left the active tab for the next one.
     pub(super) fn next_tab(&mut self) {
-        let count = self.shown.tabs.len();
-        self.shown.active = self.shown.active.map(|index| (index + 1) % count);
-        self.shown.notice = None;
+        self.shown.next_tab(self.size.0, self.pointer);
     }
 
     /// Click a tab's x. The answer is the memory that came back.
@@ -713,6 +808,18 @@ impl<'a> Desk<'a> {
         click(&mut self.hmp)?;
         self.opened(self.bench.programs[row]);
         Ok(())
+    }
+
+    /// Press on a row of the open menu, and see the new tab beside the others
+    /// before the shell ends a program that does not answer. The machine stands
+    /// still in every frame, so from the press on it runs only between them.
+    pub(super) fn press_row_nearby(&mut self, step: &str, row: usize) -> Result<(), String> {
+        self.travel_to_row(row)?;
+        self.button(1)?;
+        self.opened(self.bench.programs[row]);
+        let shown = self.shown.clone();
+        self.wait_every(FRAME_SOON, step, |view| shown.check_shapes(view))?;
+        self.button(0)
     }
 
     /// Move the pointer by this much, without going to the corner first.

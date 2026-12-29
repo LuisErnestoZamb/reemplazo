@@ -46,6 +46,10 @@ pub use crate::sky2::LinkState;
 /// TCP10 s (smoltcp retransmits inside the window — spin counts are
 /// gone).
 pub const OP_DEADLINE_MS: u64 = 10_000;
+/// How long the shell's `ping` waits for a reply. Longer than the rest:
+/// `smoke-desktop-ssh` works in the desktop while a remote `ping` waits,
+/// and that work takes about 10 s under QEMU's usual clock.
+const PING_DEADLINE_MS: u64 = 15_000;
 /// Time between two DHCP attempts after nobody answered one.
 const DHCP_RETRY_MS: u64 = 30_000;
 /// How long two ends take to agree on a speed.
@@ -1323,7 +1327,7 @@ impl Stack {
     pub fn ping(&mut self, ip: Ipv4Address) -> bool {
         const SEQ: u16 = 1;
         let payload = *b"pinging";
-        let deadline = clock::now_ms() + OP_DEADLINE_MS;
+        let deadline = clock::now_ms() + PING_DEADLINE_MS;
         let mut sent = false;
         let mut idle = 0;
         serial_println!("ping: ICMP echo -> {ip}");
