@@ -353,6 +353,15 @@ impl Shown {
         self.hover = self.layout(width).hit(pointer.0, pointer.1);
     }
 
+    /// The tab `from` went to the place `to`, and the active one is the same.
+    pub(super) fn move_tab(&mut self, from: usize, to: usize) {
+        let active = self.active.map(|index| self.tabs[index]);
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        // No two tabs have the same title.
+        self.active = self.tabs.iter().position(|tab| Some(*tab) == active);
+    }
+
     pub(super) fn menu_place(&self, width: i32) -> Option<Menu> {
         let menu = self.menu.as_ref()?;
         Some(Menu::new(width, &self.layout(width), menu.rows.len()))
@@ -1188,6 +1197,8 @@ mod tests {
             shown(&BOTH[1..], Some(0), None),
             shown(&BOTH, Some(0), None),
             shown(&BOTH, Some(1), None),
+            shown(&[BOTH[1], BOTH[0]], Some(0), None),
+            shown(&[BOTH[1], BOTH[0]], Some(1), None),
             shown(&BOTH, Some(1), Some(Hit::Tab(0))),
             shown(&BOTH, Some(1), Some(Hit::Close(0))),
             shown(&BOTH, Some(1), Some(Hit::Close(1))),
@@ -1279,6 +1290,25 @@ mod tests {
         shown.next_tab(WIDTH, pointer);
         assert_eq!(shown.active, Some(25));
         assert_eq!(shown.hover, Some(Hit::Tab(31)));
+    }
+
+    #[test]
+    fn a_moved_tab_takes_its_title_along_and_the_active_one_stays() {
+        let mut shown = Shown {
+            tabs: vec!["A", "B", "C"],
+            active: Some(0),
+            ..Shown::default()
+        };
+        shown.move_tab(0, 2);
+        assert_eq!(
+            (&shown.tabs[..], shown.active),
+            (&["B", "C", "A"][..], Some(2))
+        );
+        shown.move_tab(1, 0);
+        assert_eq!(
+            (&shown.tabs[..], shown.active),
+            (&["C", "B", "A"][..], Some(2))
+        );
     }
 
     #[test]

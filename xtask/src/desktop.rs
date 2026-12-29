@@ -772,7 +772,7 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
         return false;
     }
     println!(
-        "desktoptest: PASS — nothing starts by itself; programs open, switch, save, crash and close alone, and give all their memory back; the settings are a tab and speak three languages, the kernel's log is on the screen, and the computer goes off after a yes"
+        "desktoptest: PASS — nothing starts by itself; programs open, switch, save, crash and close alone, and give all their memory back; tabs change places with the keys and the pointer; the settings are a tab and speak three languages, the kernel's log is on the screen, and the computer goes off after a yes"
     );
     true
 }

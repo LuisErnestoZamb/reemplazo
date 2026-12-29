@@ -527,6 +527,51 @@ impl<'a> Desk<'a> {
         Ok(())
     }
 
+    /// Ctrl+L or Ctrl+R put the active tab at the place `to`.
+    pub(super) fn move_tab(&mut self, key: &str, to: usize) -> Result<(), String> {
+        let from = self.shown.active.ok_or("no tab is active")?;
+        self.key(key)?;
+        self.shown.move_tab(from, to);
+        self.hover();
+        Ok(())
+    }
+
+    /// Press on the tab `from`, move the pointer to `at` and let go there.
+    fn drag_tab_to(&mut self, from: usize, at: (i32, i32)) -> Result<(), String> {
+        const PAUSE: Duration = Duration::from_millis(60);
+        self.point(self.shown.target(self.size.0, Hit::Tab(from)))?;
+        self.button(1)?;
+        self.shown.active = Some(from);
+        self.shown.notice = None;
+        std::thread::sleep(PAUSE);
+        self.travel_to(at)?;
+        std::thread::sleep(PAUSE);
+        self.button(0)
+    }
+
+    /// Drag the tab `from` to the place of the tab `to`, which shows in the
+    /// strip only once the button is up.
+    pub(super) fn drag_tab(&mut self, step: &str, from: usize, to: usize) -> Result<(), String> {
+        let at = self.shown.target(self.size.0, Hit::Tab(to));
+        self.drag_tab_to(from, at)?;
+        self.shown.move_tab(from, to);
+        self.hover();
+        self.look_at_strip(step)
+    }
+
+    /// Drag the tab `from` off the strip and let go there: nothing moves.
+    pub(super) fn drag_tab_away(&mut self, step: &str, from: usize) -> Result<(), String> {
+        self.drag_tab_to(from, (self.size.0 - 60, self.size.1 - 60))?;
+        self.look_at_strip(step)
+    }
+
+    /// Wait for the desktop's own part, titles included, once the click that
+    /// went before has had its time.
+    fn look_at_strip(&mut self, step: &str) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(300));
+        self.look(step)
+    }
+
     /// The Tab key left the active tab for the next one.
     pub(super) fn next_tab(&mut self) {
         self.shown.next_tab(self.size.0, self.pointer);

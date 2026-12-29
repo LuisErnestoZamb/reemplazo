@@ -91,6 +91,58 @@ fn settings_are_a_tab(desk: &mut Desk<'_>) -> Result<(), String> {
     desk.look("settings-closed")
 }
 
+/// Three tabs change places with the keys and with the pointer, and the titles
+/// on the strip with them (issue #36). From the home screen and back to it.
+fn tabs_are_moved(desk: &mut Desk<'_>) -> Result<(), String> {
+    desk.open_menu("menu-first-tab")?;
+    desk.open_row(DRIVERS)?;
+    desk.open_menu("menu-second-tab")?;
+    desk.open_row(TESTAPP)?;
+    open_settings(desk, "opening-order")?;
+
+    // Devices, Testapp, Settings: the last one to the first place, and there
+    // the key does nothing more.
+    desk.move_tab("ctrl-l", 1)?;
+    desk.look("settings-moved-left")?;
+    desk.move_tab("ctrl-l", 0)?;
+    desk.look("settings-first")?;
+    desk.move_tab("ctrl-l", 0)?;
+    desk.look("settings-still-first")?;
+    desk.move_tab("ctrl-r", 1)?;
+    desk.look("settings-moved-right")?;
+
+    // Devices, Settings, Testapp: the keys do not reach the program.
+    desk.click_tab(2)?;
+    desk.park()?;
+    desk.move_tab("ctrl-r", 2)?;
+    desk.testapp("testapp-still-last", NOTES_LINE, Some(""))?;
+    desk.move_tab("ctrl-l", 1)?;
+    desk.testapp("testapp-moved-left", NOTES_LINE, Some(""))?;
+
+    // Devices, Testapp, Settings: the Tab key follows the order in sight.
+    desk.drag_tab("dragged-to-the-end", 0, 2)?;
+    desk.park()?;
+    desk.drivers("dragged-tab-is-active")?;
+    desk.key("tab")?;
+    desk.next_tab();
+    desk.testapp("tab-follows-the-order", NOTES_LINE, Some(""))?;
+    desk.drag_tab("dragged-to-the-start", 2, 0)?;
+    desk.drag_tab_away("dropped-off-the-strip", 1)?;
+
+    // Devices, Testapp, Settings: closed and opened again, it goes last.
+    desk.close_tab(1)?;
+    desk.open_menu("menu-reopen")?;
+    desk.open_row(TESTAPP)?;
+    desk.testapp("reopened-last", NOTES_LINE, Some(""))?;
+
+    desk.close_tab(2)?;
+    desk.key("esc")?;
+    desk.settings_closed()?;
+    desk.close_tab(0)?;
+    desk.park()?;
+    desk.look("moved-tabs-closed")
+}
+
 /// Each language in the settings, on the strip, in the menu of the programs and
 /// on the home screen. At first it is English, because nobody chose one.
 fn languages(desk: &mut Desk<'_>) -> Result<(), String> {
@@ -110,6 +162,11 @@ fn languages(desk: &mut Desk<'_>) -> Result<(), String> {
         // One open program, and the hint about the Tab key.
         desk.open_menu(&format!("menu-{code}"))?;
         desk.open_row(TESTAPP)?;
+        // The settings' title changes places in this language too.
+        desk.move_tab("ctrl-l", 0)?;
+        desk.look(&format!("tab-moved-{code}"))?;
+        desk.move_tab("ctrl-r", 1)?;
+        desk.look(&format!("tab-back-{code}"))?;
         desk.open_menu(&format!("menu-open-{code}"))?;
         desk.key("esc")?;
         desk.shown.menu = None;
@@ -130,6 +187,7 @@ fn languages(desk: &mut Desk<'_>) -> Result<(), String> {
 pub(super) fn power_off(desk: &mut Desk<'_>) -> Result<(), String> {
     desk.home()?;
     settings_are_a_tab(desk)?;
+    tabs_are_moved(desk)?;
     languages(desk)?;
 
     // The first click asks, the second one is on the question.
