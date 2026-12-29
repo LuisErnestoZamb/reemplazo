@@ -44,9 +44,9 @@ pub(crate) struct Build {
 
 /// Runs the preparer twice and checks that both runs agree.
 pub(crate) fn stdsrc(root: &Path) -> bool {
-    match run(root) {
-        Ok(summary) => {
-            println!("STDSRC_REPRO_OK {summary}");
+    match report(root) {
+        Ok(line) => {
+            println!("{line}");
             true
         }
         Err(error) => {
@@ -56,7 +56,8 @@ pub(crate) fn stdsrc(root: &Path) -> bool {
     }
 }
 
-fn run(root: &Path) -> Result<String, String> {
+/// Does the work of [`stdsrc`] and returns its `STDSRC_REPRO_OK` line.
+pub(crate) fn report(root: &Path) -> Result<String, String> {
     let uroot = crate::lane_common::userland_root(root)?;
     let first = prepare_once(&uroot)?;
     let second = prepare_once(&uroot)?;
@@ -68,7 +69,7 @@ fn run(root: &Path) -> Result<String, String> {
 
     let bytes: u64 = first.entries.iter().map(|entry| entry.len).sum();
     Ok(format!(
-        "digest={} files={} bytes={} library={} manifest={}",
+        "STDSRC_REPRO_OK digest={} files={} bytes={} library={} manifest={}",
         first.digest,
         first.entries.len(),
         bytes,
