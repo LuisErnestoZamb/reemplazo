@@ -369,9 +369,21 @@ fn during_a_ping(
 }
 
 /// The remote `ping` that began after `mark` has not ended in the machine.
+///
+/// Only lines after the ping's own `exec request` count. The sshd line that
+/// ends the session before it is printed after that session's reply, so under
+/// the usual clock it can reach the observer after `mark` and look like the
+/// end of this ping.
 fn still_waiting(observer: &mut Observer, mark: usize) -> Result<(), String> {
     observer.drain();
-    let ended = observer.lines[mark..]
+    let lines = &observer.lines[mark..];
+    let Some(begun) = lines
+        .iter()
+        .rposition(|line| line.contains("sshd: exec request: ping"))
+    else {
+        return Ok(());
+    };
+    let ended = lines[begun..]
         .iter()
         .any(|line| line.contains("ping: no reply") || line.contains("sshd: session complete"));
     match ended {
