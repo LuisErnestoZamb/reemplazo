@@ -28,7 +28,7 @@ use crate::userland::syscall::{EAGAIN, ENOMEM};
 use crate::userland::thread::{FRAME_SLOT_SIZE, Thread, ThreadState};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use mmpolicy::priority::{self, Choice, Claim, Level, Share, Wake};
+use mmpolicy::priority::{self, Choice, Claim, Level, Loan, Lock, Share, Wake};
 use mmpolicy::threads;
 
 /// How many ticks of 10 ms a thread that computes keeps the processor.
@@ -1223,27 +1223,40 @@ pub(super) fn awake() {
     }
 }
 
-/// The current thread waits for something that `owner` has
-/// ([`current_thread`]), which until then is as urgent as it.
-pub(super) fn lend(owner: u64) {
+/// How urgent the current thread is now, with what it was lent.
+pub(super) fn current_level() -> Option<Level> {
     let _guard = IrqGuard::lock();
-    let s = sched_mut();
-    let Some(level) = s.current_share().map(|(level, share)| share.level(level)) else {
+    let share = sched_mut().current_share();
+    share.map(|(level, share)| share.level(level))
+}
+
+/// The current thread waits for something that `owner` has
+/// ([`current_thread`]), which until then is as urgent as it: until it releases
+/// `lock`, or without one until its operation is over.
+pub(super) fn lend(owner: u64, lock: Option<&Lock>) {
+    let Some(level) = current_level() else {
         return;
     };
+    let _guard = IrqGuard::lock();
+    let s = sched_mut();
     let (pid, tid) = ((owner >> 32) as u32, owner as u32);
     if let Some(process) = s.proc_mut(pid)
         && let Some(thread) = process.threads.iter_mut().flatten().find(|t| t.tid == tid)
         // The end of the operation takes it back; nothing else would for sure.
+        // Whoever has a lock while others run is in one too.
         && thread.operations > 0
     {
-        thread.share.lend(level);
+        match lock {
+            Some(lock) => lock.lend(&mut thread.share, level),
+            None => thread.share.lend_operation(level),
+        }
     }
 }
 
-/// The current thread has nothing any more that others wait for.
-pub(super) fn take_back() {
-    with_current_thread(|thread| thread.share.take_back());
+/// The current thread released a lock, which had lent it this. What it still has
+/// may keep it as urgent.
+pub(super) fn take_back(loan: Loan) {
+    with_current_thread(|thread| thread.share.take_back(loan));
 }
 
 /// Set the level of a process that the kernel starts.
@@ -1299,7 +1312,7 @@ pub(super) fn leave_operation() {
     with_current_thread(|thread| {
         thread.operations = thread.operations.saturating_sub(1);
         if thread.operations == 0 {
-            thread.share.take_back();
+            thread.share.operation_over();
         }
     });
 }

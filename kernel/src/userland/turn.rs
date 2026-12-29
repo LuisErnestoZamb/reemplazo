@@ -17,7 +17,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use mmpolicy::priority::Wake;
+use mmpolicy::priority::{self, Answer, Wake};
 
 use super::sched;
 use crate::{clock, pit};
@@ -194,39 +194,39 @@ pub(crate) fn this_thread() -> u64 {
 }
 
 /// Sleep a tick because the thread `owner` has what this one needs. It hurries
-/// as if it were this one (issue #67).
+/// as if it were this one (issue #67), until its operation is over.
 pub(crate) fn wait_for(owner: u64) {
-    sched::lend(owner);
+    sched::lend(owner, None);
     pause(pit::ticks() + 1, Wake::Event);
 }
 
-/// Something that one thread at a time uses, also while it waits.
-pub(crate) struct Lock(AtomicU64);
-
-const FREE: u64 = u64::MAX;
+/// Something that one thread at a time uses, also while it waits. Who has it
+/// and what it was lent is `mmpolicy`'s, with its tests; the waiting is here.
+pub(crate) struct Lock(priority::Lock);
 
 impl Lock {
     pub(crate) const fn new() -> Self {
-        Self(AtomicU64::new(FREE))
+        Self(priority::Lock::new())
     }
 
     pub(crate) fn is_taken(&self) -> bool {
-        self.0.load(Relaxed) != FREE
+        self.0.is_taken()
     }
 
     /// Wait for it. `None` where nobody can be let run to release it, or when
     /// it is this thread that has it.
     pub(crate) fn take(&self) -> Option<Locked<'_>> {
         let me = sched::current_thread();
-        while self.is_taken() {
-            let owner = self.0.load(Relaxed);
-            if owner == me || !may_share() {
-                return None;
+        loop {
+            match self.0.ask(me) {
+                Answer::Taken => return Some(Locked(self)),
+                Answer::Of(owner) if may_share() => {
+                    sched::lend(owner, Some(&self.0));
+                    pause(pit::ticks() + 1, Wake::Event);
+                }
+                Answer::Own | Answer::Of(_) => return None,
             }
-            wait_for(owner);
         }
-        self.0.store(me, Relaxed);
-        Some(Locked(self))
     }
 }
 
@@ -234,7 +234,6 @@ pub(crate) struct Locked<'a>(&'a Lock);
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
-        self.0.0.store(FREE, Relaxed);
-        sched::take_back();
+        sched::take_back(self.0.0.release());
     }
 }
