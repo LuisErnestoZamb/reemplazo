@@ -622,7 +622,7 @@ fn from_the_disk(observer: &mut Observer, count: usize) -> Result<(), String> {
 
 /// Take one connection to 10.0.2.2, which is the container's own loopback, and
 /// say nothing on it. The listener ends with the container.
-fn listen(container: &str, port: &str) -> Result<(), String> {
+pub(super) fn listen(container: &str, port: &str) -> Result<(), String> {
     let nc = ["nc", "-l", "-s", "127.0.0.1", "-p", port];
     let status = std::process::Command::new("docker")
         .args(["exec", "-d", container])

@@ -750,7 +750,10 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
         };
         video::boot(root, &iso_dir, label, true, invocation, drive).map(drop)
     };
-    if let Err(e) = started("desktoptest", &LANE_PROGRAMS, &interactions) {
+    // A QEMU of the host has nobody to listen for it.
+    let server = (!crate::qemu::host_qemu()).then(|| vm_container(root, "desktoptest"));
+    let first = |desk: &mut drive::Desk<'_>| interactions(desk, server.as_deref());
+    if let Err(e) = started("desktoptest", &LANE_PROGRAMS, &first) {
         eprintln!("desktoptest: FAIL — {e}");
         return false;
     }
@@ -800,7 +803,8 @@ const CRASHED: &str = "Testapp failed and was closed.";
 const ROUNDS: usize = 8;
 const MENUS: usize = 300;
 
-fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
+/// `server` is the container, where somebody can listen.
+fn interactions(desk: &mut drive::Desk<'_>, server: Option<&str>) -> Result<(), String> {
     let type_text = |desk: &mut drive::Desk<'_>, text: &str| {
         text.bytes().try_for_each(|byte| {
             desk.observer.type_byte(byte)?;
@@ -993,7 +997,7 @@ fn interactions(desk: &mut drive::Desk<'_>) -> Result<(), String> {
         ));
     }
     desk.look("home-after-threads")?;
-    let returned = stalls::everybody_computes(desk, &typed)?;
+    let returned = stalls::everybody_computes(desk, &typed, server)?;
     if returned.free != free[TESTAPP] {
         return Err(format!(
             "after everybody computed {} frames are free, not {}",

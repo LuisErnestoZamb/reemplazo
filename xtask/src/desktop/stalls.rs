@@ -112,11 +112,31 @@ pub(super) fn waiting_threads(desk: &mut Desk<'_>, notes: &str) -> Result<Return
     Ok(returned)
 }
 
+/// TESTAPP, in the active tab, opens a connection to 10.0.2.2:80: the card, the
+/// kernel's stack and the program all have to get their turn. How long that took,
+/// and what it said. Without a server (`serves`) the answer is a refusal.
+fn connect(desk: &mut Desk<'_>, serves: bool) -> Result<(Duration, String), String> {
+    let mark = desk.mark();
+    let start = Instant::now();
+    desk.key("right")?;
+    let said = desk.line(mark, "testapp: tcp 10.0.2.2:80 ")?;
+    let took = start.elapsed();
+    let said = said.trim_end().to_string();
+    if (said == "testapp: tcp 10.0.2.2:80 connected") != serves {
+        return Err(format!("a server that listens: {serves}, but {said:?}"));
+    }
+    Ok((took, said))
+}
+
 /// Every program computes and never stops: four hidden ones, and TESTAPP, which
 /// is in the active tab and does it in a second thread (issue #67). The pointer,
-/// the menu and the keys answer as when nobody does, and the hidden programs
-/// advance too.
-pub(super) fn everybody_computes(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, String> {
+/// the menu and the keys answer as when nobody does, a connection to `server`
+/// opens, and the hidden programs advance too.
+pub(super) fn everybody_computes(
+    desk: &mut Desk<'_>,
+    notes: &str,
+    server: Option<&str>,
+) -> Result<Returned, String> {
     /// More than at rest, for the pointer, three keys and what they repaint.
     const MORE: Duration = Duration::from_millis(400);
     const HIDDEN: usize = 4;
@@ -128,10 +148,15 @@ pub(super) fn everybody_computes(desk: &mut Desk<'_>, notes: &str) -> Result<Ret
         others_go_on(desk, step, mark, "testapp: stopped")?;
         Ok::<_, String>(start.elapsed())
     };
+    // Each listener takes one connection.
+    let listen = || server.map_or(Ok(()), |container| installed::listen(container, "80"));
+    listen()?;
     let mark = desk.mark();
     let rest = (0..3).try_fold(Duration::ZERO, |worst, _| {
         round(desk, "nobody-computes", mark).map(|took| worst.max(took))
     })?;
+    let (network_at_rest, _) = connect(desk, server.is_some())?;
+    listen()?;
     desk.key("shift-7")?;
     desk.line(mark, "testapp: 4 programs and a thread compute")?;
     std::thread::sleep(Duration::from_secs(2));
@@ -147,10 +172,17 @@ pub(super) fn everybody_computes(desk: &mut Desk<'_>, notes: &str) -> Result<Ret
     if busy > rest + MORE {
         return Err("the desktop is slower while programs compute".into());
     }
+    // No bound yet but the wait for the line: no run has measured this before.
+    let (network, status) = connect(desk, server.is_some())?;
+    still_waits(desk, "network", mark, "testapp: stopped")?;
+    println!(
+        "desktoptest: a connection: at rest {} ms, with all computing {} ms",
+        network_at_rest.as_millis(),
+        network.as_millis()
+    );
     video::keys(&mut desk.hmp, "typed")?;
     let typed = format!("typed{notes}");
-    let status = "testapp: 4 programs and a thread compute";
-    desk.testapp("typed-all-computing", &typed, Some(status))?;
+    desk.testapp("typed-all-computing", &typed, Some(&status))?;
     // Each of them says so whenever it has done as much work again.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
