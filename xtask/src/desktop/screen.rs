@@ -285,6 +285,15 @@ impl Shown {
         Layout::new(width, self.tabs.len(), self.active)
     }
 
+    /// The Tab key went to the next tab. That may turn the page of the strip,
+    /// and another tab is then under the `pointer`, which did not move.
+    pub(super) fn next_tab(&mut self, width: i32, pointer: (i32, i32)) {
+        let count = self.tabs.len();
+        self.active = self.active.map(|index| (index + 1) % count);
+        self.notice = None;
+        self.hover = self.layout(width).hit(pointer.0, pointer.1);
+    }
+
     pub(super) fn menu_place(&self, width: i32) -> Option<Menu> {
         let menu = self.menu.as_ref()?;
         Some(Menu::new(width, &self.layout(width), menu.rows.len()))
@@ -1149,6 +1158,27 @@ mod tests {
         coarse.tolerance = 8;
         assert!(coarse.text(line("one-reemplazo user editor")).is_ok());
         assert!(coarse.text(line("one-reemplazo user edito")).is_err());
+    }
+
+    /// Forty-eight tabs on the lanes' screen: the middle one is the last of its
+    /// page, so the Tab key brings the next page under a pointer that stays.
+    #[test]
+    fn the_tab_key_changes_what_is_under_the_pointer_when_the_page_turns() {
+        const WIDTH: i32 = 1280;
+        let mut shown = Shown {
+            tabs: vec!["T"; 48],
+            active: Some(23),
+            hover: Some(Hit::Tab(23)),
+            ..Shown::default()
+        };
+        let pointer = shown.target(WIDTH, Hit::Tab(23));
+        shown.next_tab(WIDTH, pointer);
+        assert_eq!(shown.active, Some(24));
+        assert_eq!(shown.hover, Some(Hit::Tab(31)));
+        // On the same page nothing moves under it.
+        shown.next_tab(WIDTH, pointer);
+        assert_eq!(shown.active, Some(25));
+        assert_eq!(shown.hover, Some(Hit::Tab(31)));
     }
 
     #[test]

@@ -370,10 +370,7 @@ impl Work {
                 continue;
             }
             let can_retry = self.schedule.is_some_and(|schedule| schedule.can_hurry());
-            let asks = |row: &Row| {
-                matches!(row.state, State::Waiting | State::Declined)
-                    || (can_retry && row.may_go_better())
-            };
+            let asks = |row: &Row| row.is_asked(can_retry);
             let next = due.into_iter().chain(minute).min();
             if next.is_none() && !shared(|rows| rows.all().iter().any(asks)) {
                 return;

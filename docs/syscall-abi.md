@@ -119,7 +119,7 @@ lists the errno values the handler can actually return.
 | 7 | `vga_clear` | — | `0` | `-13` `EPERM` |
 | 8 | `vga_flush` | — | `0` | `-13` `EPERM` |
 | 9 | `vga_peek` | `x: u64, y: u64` | `glyph \| (attr << 8)` | `-1` `EINVAL`, `-13` `EPERM` |
-| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM`, `-14` `ENOENT` |
 | 11 | `close` (fs) | `fd: u64` | `0` | `-1` `EINVAL`, `-5` `EIO` |
 | 12 | `fs_read` | `fd: u64, buf: *mut u8, len: u64` | bytes read | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 13 | `fs_write` | `fd: u64, buf: *const u8, len: u64` | bytes written | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
@@ -157,8 +157,8 @@ lists the errno values the handler can actually return.
 | 45 | `random_bytes` | `buf: *mut u8, len: u64` | bytes written (`len`) | `-1` `EINVAL`, `-2` `EFAULT` |
 | 46 | `seek` | `fd: u64, offset: i64, whence: u64` | new offset | `-1` `EINVAL` |
 | 47 | `truncate` | `fd: u64, len: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
-| 48 | `fs_unlink` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM` |
-| 49 | `fs_rename` | `old: *const u8, old_len: u64, new: *const u8, new_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM` |
+| 48 | `fs_unlink` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT` |
+| 49 | `fs_rename` | `old: *const u8, old_len: u64, new: *const u8, new_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT` |
 | 50 | `proc_args` | `out: *mut u8, out_len: u64` | serialized record length | `-1` `EINVAL`, `-2` `EFAULT` |
 | 51 | `mem_map_aligned` | `len: u64, align: u64, flags: u64` | aligned mapping address | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 52 | `thread_create` | `entry: u64, arg: u64, stack_top: u64, tls: u64` | positive process-local tid | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
@@ -187,8 +187,8 @@ lists the errno values the handler can actually return.
 | 81 | `app_list` | `out: *mut u8, len: u64` | bytes written, `0` when there are no programs | `-1` `EINVAL`, `-2` `EFAULT` |
 | 82 | `driver_work` | `out: *mut u8, len: u64` | bytes written (multiple of 120), `0` when no driver is looked for | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 83 | `driver_answer` | `location: u64, revision: u64, yes: u64` | `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
-| 84 | `steplog_read` | `out: *mut u8, len: u64` | bytes written, `0` when nothing was done yet | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 85 | `driver_retry` | — | `0` | `-11` `EAGAIN`, `-13` `EPERM` |
+| 84 | `steplog_read` | `out: *mut u8, len: u64` | bytes written: whole lines, each at most 96 bytes with its line feed (`LINE_BYTES`); desktop only | `-1` `EINVAL` (`len` below one line), `-2` `EFAULT`, `-13` `EPERM` |
+| 85 | `driver_retry` | `()` | `0`: the Drivers worker is woken to try again what was refused or failed. It does not download a driver that is already kept (`Stored`), so a refused newer version of a kept driver is not retried | `-11` `EAGAIN` when no worker waits for a try (none is looking for drivers, or it has ended), `-13` `EPERM` |
 | 86 | `power_off` | — | never returns: the machine is off | `-5` `EIO`, `-13` `EPERM` |
 | 87 | `sshd_state` | `op: u64, out: u64` | `op` 0: `0` stopped, `1` running, `2` not installed; `op` 1 and 2: `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM`, `-14` `ENOENT` |
 | 88 | `kernel_log_read` | `seq: u64, buf: *mut u8, len: u64` | bytes written (whole records), `0` when no line is newer | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
@@ -232,7 +232,9 @@ the table above records.
   `O_CREAT`, `O_TRUNC`, `O_APPEND`); an unknown bit is refused with `EINVAL`. A
   path that tries to escape the volume returns `EPERM`
   (`kernel/src/userland/vfs.rs::validate_path`), and so does one that the
-  process may not use (89).
+  process may not use (89). A name that is not there, without `O_CREAT`, or a
+  parent directory that is not there, is `ENOENT`, which `std` reads as
+  `io::ErrorKind::NotFound`.
 - **16 `dns_resolve`** resolves an IPv4 literal locally and only resolves a named
   host that is on the pinned-root whitelist (`github.com`, `api.github.com`);
   anything else is `EPERM`. A named lookup that fails is `EAGAIN`.
@@ -282,7 +284,9 @@ the table above records.
   processor.
 - **30 `key_read`** has exactly one failure mode: `EPERM`, when another process owns the
   console input queue (`kernel/src/userland/console.rs:99-109`, `:253-274`). It returns `0`
-  when no key event is waiting and a non-negative event code otherwise.
+  when no key event is waiting and a non-negative event code otherwise. A letter with
+  Ctrl held is its control code (Ctrl+A is 1, Ctrl+Z 26), so Ctrl+H, Ctrl+I and Ctrl+M are
+  also Backspace, Tab and Enter; Ctrl changes no other key (`mmpolicy::keys`).
 - **31 `mmap`** is deliberately smaller than POSIX `mmap`: one bounded anonymous
   private, zero-filled, user-RW mapping per call, at a monotonically increasing
   address above the process's highest loader page. `mmap` validates the result
@@ -343,7 +347,8 @@ the table above records.
   bytes 12–15 are `c` (zero for a key, or the mouse button bitmask: left 1,
   right 2, middle 4). Key codes are exactly `key_read`'s vocabulary: ASCII and
   control bytes `0x01..=0x7F`, then Up, Down, Left, Right, Home, End, PageUp
-  and PageDown as `0x80..=0x87`, produced by the same `console::encode_key` as
+  and PageDown as `0x80..=0x87`, and the same eight with Shift held as
+  `0x88..=0x8F`, produced by the same `console::encode_key` as
   `key_read`. Non-ASCII characters are counted and refused, never mangled. The
   first ring-3 consumer claims the existing console input token; a foreign
   consumer gets `EPERM` before it can pump either decoder. The service records
@@ -650,7 +655,7 @@ the table above records.
 | `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired, or the process table is full (`spawn_path`) |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
-| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
+| `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no such file or parent directory (`open`, `fs_unlink`, `fs_rename`), or no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
 | `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
 

@@ -72,7 +72,8 @@ pub enum Step {
     Checking,
     /// On the disk. Nothing loads it yet (issue #46).
     Stored(Kind, u64),
-    /// It passed every check and the disk did not take it: it is tried again.
+    /// It passed every check and the disk did not take it: the next round or
+    /// the next boot tries again.
     NotStored(Kind),
     /// Not used, for this reason.
     Refused(Kind, Reason),
@@ -149,7 +150,9 @@ impl fmt::Display for Step {
             Step::Cut(kind) => write!(f, "Descarga sin terminar: {kind}. Sigue mas tarde"),
             Step::Checking => f.write_str("Comprobando la firma..."),
             Step::Stored(kind, build) => write!(f, "Guardado: {kind} (version {build})"),
-            Step::NotStored(kind) => write!(f, "Sin guardar: {kind}, el disco fallo. Se reintenta"),
+            Step::NotStored(kind) => {
+                write!(f, "Sin guardar: {kind}, el disco fallo. Se reintenta.")
+            }
             Step::Refused(kind, reason) => write!(f, "Rechazado: {kind}, {}", why(reason)),
             Step::Unsupported(kind) => write!(f, "No habra driver para {kind}"),
         }

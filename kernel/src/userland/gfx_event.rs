@@ -209,7 +209,7 @@ fn pump(state: &mut EventState) {
             return;
         }
         // Part of a key's code also reads as "no key".
-        if let Some(key) = crate::keyboard::next_event() {
+        if let Some(key) = crate::keyboard::next_program_event() {
             push_event(state, Event::Key(key));
         } else if idle && !crate::keyboard::waiting() {
             return;

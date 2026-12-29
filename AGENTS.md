@@ -42,31 +42,31 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 - **Don't assume headroom.** 2.9 GB RAM and a 5400 rpm disk rule out heavyweight runtimes, large indexes, and chatty logging at rest.
 - **Networking is on the early critical path** (not "later"): clone/push vs GitHub, sshd, and the network installer all need sky2 → DHCP → DNS → TCP/IP → TLS 1.2+ / ssh (GitHub rejects legacy sha1 ssh-rsa). Prioritize the network stack accordingly.
 
-## Model routing and review policy
+## Model routing policy
 
-- **Only Claude models are used (operator decision, 2026-12-23, ledger D-59).** **Opus writes the code**; every other delegated task runs in an agent on **Sonnet**. No NVIDIA, OpenRouter, OpenCode or other third-party route is used, not even as a fallback. This supersedes every earlier model roster, fallback chain and Kimi cap.
-- **The invariant that does not move: a model never reviews its own work.** Where a review is required (below), Sonnet reviews Opus code. The commit message records the author and, if there was one, the reviewer.
+- **Only Claude models are used (operator decision, 2026-12-23, ledger D-59; amended by D-68, 2026-12-26).** **Opus** writes the code (delegated to a subagent); **Sonnet** does design, research and documentation; **Haiku** does the routine work; **Opus** alone repairs a persistent bug that Sonnet could not fix (exceptional, and the reason is recorded in the commit message). No NVIDIA, OpenRouter, OpenCode or other third-party route is used, not even as a fallback. This supersedes every earlier model roster, fallback chain and Kimi cap.
 - **A failed attempt is retried, never silently replaced.** Name the model and the error in the same turn. If the successor is another model, it judges the interrupted attempt's **untrusted draft** against the packet, and the change is recorded.
 - **Every `unsafe` block carries a concrete `// SAFETY:` comment** stating the exact invariant it relies on; `mmpolicy` is `#![forbid(unsafe_code)]`. (Carried from the briefs README's former rules table.)
 - **Commit hygiene on the shared branch:** commit with **explicit paths only** (`git add -- <paths>` for new files, then `git commit -F <msg> -- <paths>`); **never** `git commit --amend`, `git stash`, `git reset`, `git checkout --`, or `git add -A` — six tree sweeps on 2026-12-05 destroyed agents' in-flight work, and the rule existed only in dispatch prompts until the 2026-12-05 dedup moved it here. The M3 split's amend (2026-12-05) is the recorded exception.
 - **Docker/QEMU lanes are exclusive per lane (D-43 M4 pending): one lane at a time on this machine** (fixed shared host ports force it structurally today); always reap containers and VMs on every exit path. (Carried from the briefs README's former rules table.)
 - **Do not replace Debian on the target machine.** No wipe marker, no partition write, no GRUB/bootloader write, no install over the running Debian without the operator's explicit confirmation in this session (D-9/D-35; the machine-side backstop is the `reemplazo-target-v1` refusal of the shell and the boot proofs; the user ISO's install screen can erase an unmarked disk after two typed words, D-62, so no agent drives that screen there). (Carried from the briefs README's former rules table — the third dedup gate caught it.)
 - **Never weaken a fail-closed gate.** Every refusal stays a loud panic or an explicit errno; a marker's meaning never softens to pass. (Carried from the briefs README's former rules table — the only place it lived, which the 2026-12-05 dedup caught.)
-- **The gates verify a slice: tests, `cargo xtask check` and its lanes. A model reviews it only when a mistake is costly** (ledger D-64): `unsafe`, memory ownership or context switching; the syscall ABI; writes to a disk, the installer or the boot chain; credentials, crypto or parsing data from the network. Everything else has no model review.
-- **That review is one, by Sonnet, read-only and once**, over the finished diff. The author fixes the confirmed defects and pins each with a test; no second round. A slice from that list is not "verified" without it, and must not be described as such.
+- **The gates verify a slice: tests, `cargo xtask check` and its lanes.** No model reviews another model's work (D-68).
 
 ## The model fleet — Claude only
 
-**This section and ledger D-59 are the binding roster.** The
+**This section and ledger D-59, amended by D-68, are the binding roster.** The
 `model-fleet` skill (`.opencode/skills/model-fleet/SKILL.md`) only points here.
 
 | Role | Model | Writes |
 |---|---|---|
-| **Orchestrator and code author** | Opus | Yes |
-| **Reviewer** (only the costly slices of D-64, once) | Sonnet | **No — read-only** |
+| **Routine work** (edits, commands, lanes, mechanical changes) | Haiku | Yes |
+| **Code generation** (writing code), delegated to a subagent on Opus; the main session stays on Haiku | Opus | Yes |
+| **Design and other delegated work** that Haiku cannot do alone | Sonnet | Yes |
 | **Research, audits, brief critique** | Sonnet | **No — report only** |
-| **Documentation** | Sonnet | **Docs only** |
+| **Documentation** | Haiku or Sonnet | **Docs only** |
 | **Visual QA** of the `cargo xtask desktoptest` dumps | Sonnet | **No — report only** |
+| **Persistent bug** that Sonnet could not fix | Opus | Yes, exceptional |
 
 ### Dispatching
 
@@ -85,13 +85,15 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 - A slice is **done** only after `cargo xtask check` passes (**Docker must be
   running**). Boot-path changes also need the relevant operator lane
   (`cargo xtask smoke` / `smoke-install` / `smoke-ssh`).
-- The slices D-64 lists also need their Sonnet review. The others do not.
 - `tools/secret-scan.sh <the commit's paths>` passes before any commit. No model repeats it.
 - Commits are **conventional** and record **what was actually verified**, with
-  the **author** and, if any, the **reviewer**.
+  the **author**.
 
 ## Workflow
 
+- **Keep moving (operator, 2026-12-27):** never stop idle. Continue with the work already queued. If a step needs a decision from the operator, do not wait: advance another open issue that does not depend on that decision (in its own worktree, sequenced with the Docker/QEMU lanes), and report the open decision in the final message. Ask only for actions that are hard to reverse or outward-facing (pushes, merges into shared branches, deletions).
+- **Standing authorization (operator, 2026-12-28):** work the open-issue queue on your own, urgent issues first (priority labels, then the rest). Commit, run the lanes and fix failures without asking. Push to `integra` and merge when the lanes for that change pass. Do not delete branches, and do not change the instabox VM's state without saying so in the report. Report only when a milestone closes or a real blocker appears. The operator's decisions in the ledger still bind you.
+- **Two lanes, in parallel (operator, 2026-12-28):** run one lane on the Mac and one on the instabox VM (`reemplazo-lanes`, 4 vCPU, 8 GiB) at the same time, so work moves faster. The two lanes must test different things, never the same check twice: give the Mac the local commits and the host-side proofs (`cargo test`, `cargo xtask check`, the tests of the crate being changed), and the VM a full lane of the queue (`desktoptest`, `smoke-ssh`, and so on) on the commit in `origin/integra`. The VM can only test commits that are on GitHub, so push a verified commit before sending it there. Keep each lane's logs in its own file, and suspend the VM when no lane remains. **Return the VM result (operator, 2026-12-28):** when a VM lane ends, the agent reports its verdict line (`PASS` or `FAIL` with the failing step and the pixel or marker), the commit and userland commit it ran on, the log path inside the VM, and whether the VM was suspended afterwards. A lane that fails there is not reported as done; the failure is handed to a fix before the same lane runs again.
 - **Commit identity (FIXED RULE, operator 2026-12-07):** the ONLY author and committer on every commit, in every repository of this project (kernel + userland), is `Luis Zambrano <luisezamb@gmail.com>` signed with `CB1299043CCBC609` — i.e. the local git defaults. No agent overrides `user.email`/`user.signingkey`; no commit message may carry `Co-authored-by` or any model/service attribution trailer (fabricated `noreply@anthropic.com` trailers were stripped TWICE — kernel and userland); a push is rejected if any commit in the pushed range fails an email/signer/trailer scan.
 - Git: branch `main`, remote `git@github.com:LuisErnestoZamb/reemplazo.git`. Commits: conventional (`feat:`, `fix:`, `docs:`, `build:`), one milestone per commit, message records what was actually verified.
 - **Portability:** the milestones are tracked in issues #21 (PORT-5), #22 (PORT-6 to PORT-8) and #79 (PORT-1 to PORT-4). Keep the MacBook2,1 working as the reference and do not mix the UEFI/AArch64 ports into the reference target's boot chain.
@@ -108,13 +110,15 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 - **Drivers on trial:** `cargo xtask smoke-trial` — an installed disk whose stored driver never returns from `start` (the trial rule in `kernel/src/userland/driver_work/trial.rs`): two boots hang inside the module (the lane reads `RIP` and the interrupt flag over QEMU's monitor), the third sets it aside and runs the previous build. Also a proof after a minute, one by a clean power off, a `start` that fails twice, and two boots cut in their first minute, after which only built-in drivers start. After each boot the lane reads the record on the disk. It recovers at the next boot only: nothing ends a driver that hangs.
 - Interactive boot: `cargo xtask run` (Ctrl-C quits; stale VM containers are force-cleaned on next run) drops into the serial shell — type `help`. Local terminals line-buffer, so for live echo run `stty raw -echo` in the terminal first. `run` also prints QEMU's monitor address (`127.0.0.1:<port>`) — inject keystrokes with `printf 'sendkey h\nret\n' | nc 127.0.0.1 <port>` (the QEMU `sendkey` path; the MacBook's real keyboard needs the UHCI/HID milestone).
 - Single test: `cargo test -p mbi <name>`.
-- **Slice unit (D-47, operator, 2026-12-05):** the default slice is a COMPLETE feature — one packet, one author building every file, at most ONE model review of the whole feature diff (D-64), lanes once at the feature boundary; tests are written with the code in the same commits; the author commits 3–5 increments (never leave work uncommitted); mutations are reserved for the feature's critical invariants. Micro-slices remain for surgical post-review fixes and ABI/unsafe changes.
-- **Push policy (operator, 2026-12-05):** push to `origin/main` **only at VERIFIED milestones** — a slice is verified when its gates and lanes pass, plus the review if D-64 asks for one. No scheduled/auto push (the 2026-12-05 auto-push experiment was reverted the same day); the history records author and reviewer per commit.
+- **Slice unit (D-47, operator, 2026-12-05):** the default slice is a COMPLETE feature — one packet, one author building every file, lanes once at the feature boundary; tests are written with the code in the same commits; the author commits 3–5 increments (never leave work uncommitted); mutations are reserved for the feature's critical invariants. Micro-slices remain for surgical post-review fixes and ABI/unsafe changes.
+- **Push policy (operator, 2026-12-05):** push to `origin/main` **only at VERIFIED milestones** — a slice is verified when its gates and lanes pass, (no second-model review, D-68). No scheduled/auto push (the 2026-12-05 auto-push experiment was reverted the same day); the history records author and reviewer per commit.
 - Toolchain quirk (macOS 13, verified): no native `grub-mkrescue`, and Homebrew **cannot** build QEMU (Tier 3 → source build fails). Everything runs in the `reemplazo-tools` image (`tools/Dockerfile`: grub + xorriso + qemu); xtask prefers a host `qemu-system-x86_64` if one ever exists. Docker daemon must be running.
 - `kernel` never builds with bare `cargo build` (excluded via `default-members`); it is built via `cargo xtask build` with `--target x86_64-unknown-none`.
 - Verify against QEMU first; validate on real hardware via Option/C DVD or USB boot.
 
 ## Driver code location (operator, 2026-12-08)
+
+- **Driver issues live in `LuisErnestoZamb/drivers`** (D-67). Drivers for one device are made by the service; only the generic ones needed to start, install and reach the network are written by hand.
 
 - **New driver code goes in `git@github.com:LuisErnestoZamb/drivers.git`** (sibling clone at `../drivers`; the GMA950 display driver is the first consumer — its research/plan lives in the tracking issue). The kernel-side consumption pattern was decided there: a **git dependency pinned by full `rev`** (landed in `9186786`, precedent in `kernel/Cargo.toml`'s `drivers` entry) — follow it, do not invent a second mechanism **for drivers built into the image**. Every other driver is a signed module loaded at run time (D-60; the protocol is in the comments of `driver-wire/src/lib.rs`).
 - **WiFi is the exception: `git@github.com:LuisErnestoZamb/ar5418-wire.git`** (existing repo, needs more work — tracked in its own issue).
@@ -157,10 +161,12 @@ Each line is a rule that still holds. The ledger's history is in `git log`.
 - **System calls that wait let the others run** (D-66).
 - **The kernel comes first; drivers come from the service** (D-67). Drivers for
   any x86-64 computer, loaded on demand (D-60).
+- **SMP is approved** (operator, 2026-12-25; issue #69, the second core after
+  threads and priorities; the ledger's D-67 entry was removed on 2026-12-27).
 - **Only Claude models.** Opus writes code; Sonnet does design, research and
   documentation; Haiku does routine work. Opus alone repairs a persistent bug
   that Sonnet could not fix, and the commit says why (D-59, D-68).
-- **Review only where a mistake is costly** (D-64).
+- **No model reviews another model's work** (D-68). The gates (tests, `cargo xtask check`, the lanes) verify a slice; D-64's costly-slice review is superseded.
 - **A signed-in account is required**, and its session is on disk (D-63). An
   unmarked disk on the install screen needs the explicit `MARCAR` step first
   (D-62).
