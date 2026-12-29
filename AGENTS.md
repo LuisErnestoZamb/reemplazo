@@ -46,17 +46,16 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 
 - **Only Claude models are used (operator decision, 2026-12-23, ledger D-59; amended by D-68, 2026-12-26).** **Opus** writes the code (delegated to a subagent); **Sonnet** does design, research and documentation; **Haiku** does the routine work; **Opus** alone repairs a persistent bug that Sonnet could not fix (exceptional, and the reason is recorded in the commit message). No NVIDIA, OpenRouter, OpenCode or other third-party route is used, not even as a fallback. This supersedes every earlier model roster, fallback chain and Kimi cap.
 - **A failed attempt is retried, never silently replaced.** Name the model and the error in the same turn. If the successor is another model, it judges the interrupted attempt's **untrusted draft** against the packet, and the change is recorded.
-- **Every `unsafe` block carries a concrete `// SAFETY:` comment** stating the exact invariant it relies on; `mmpolicy` is `#![forbid(unsafe_code)]`. (Carried from the briefs README's former rules table.)
+- **Every `unsafe` block carries a concrete `// SAFETY:` comment** stating the exact invariant it relies on; `mmpolicy` is `#![forbid(unsafe_code)]`.
 - **Commit hygiene on the shared branch:** commit with **explicit paths only** (`git add -- <paths>` for new files, then `git commit -F <msg> -- <paths>`); **never** `git commit --amend`, `git stash`, `git reset`, `git checkout --`, or `git add -A` — six tree sweeps on 2026-12-05 destroyed agents' in-flight work, and the rule existed only in dispatch prompts until the 2026-12-05 dedup moved it here. The M3 split's amend (2026-12-05) is the recorded exception.
-- **Docker/QEMU lanes are exclusive per lane (D-43 M4 pending): one lane at a time on this machine** (fixed shared host ports force it structurally today); always reap containers and VMs on every exit path. (Carried from the briefs README's former rules table.)
-- **Do not replace Debian on the target machine.** No wipe marker, no partition write, no GRUB/bootloader write, no install over the running Debian without the operator's explicit confirmation in this session (D-9/D-35; the machine-side backstop is the `reemplazo-target-v1` refusal of the shell and the boot proofs; the user ISO's install screen can erase an unmarked disk after two typed words, D-62, so no agent drives that screen there). (Carried from the briefs README's former rules table — the third dedup gate caught it.)
-- **Never weaken a fail-closed gate.** Every refusal stays a loud panic or an explicit errno; a marker's meaning never softens to pass. (Carried from the briefs README's former rules table — the only place it lived, which the 2026-12-05 dedup caught.)
+- **Docker/QEMU lanes are exclusive per lane (D-43 M4 pending): one lane at a time on this machine** (fixed shared host ports force it structurally today); always reap containers and VMs on every exit path.
+- **Do not replace Debian on the target machine.** No wipe marker, no partition write, no GRUB/bootloader write, no install over the running Debian without the operator's explicit confirmation in this session (D-9/D-35; the machine-side backstop is the `reemplazo-target-v1` refusal of the shell and the boot proofs; the user ISO's install screen can erase an unmarked disk after two typed words, D-62, so no agent drives that screen there).
+- **Never weaken a fail-closed gate.** Every refusal stays a loud panic or an explicit errno; a marker's meaning never softens to pass.
 - **The gates verify a slice: tests, `cargo xtask check` and its lanes.** No model reviews another model's work (D-68).
 
 ## The model fleet — Claude only
 
-**This section and ledger D-59, amended by D-68, are the binding roster.** The
-`model-fleet` skill (`.opencode/skills/model-fleet/SKILL.md`) only points here.
+**This section is the binding roster** (ledger D-59, amended by D-68).
 
 | Role | Model | Writes |
 |---|---|---|
