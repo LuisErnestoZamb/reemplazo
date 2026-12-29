@@ -301,9 +301,14 @@ impl Geyser {
             self.last_x = None;
             self.last_y = None;
         }
+        // A change in the finger count re-seeds the EMA *and* forgets the last
+        // position: the centroid of a different finger count is not a move, so
+        // the next emitted position must seed again, not be diffed (#89).
         if fingers != self.fingers_old {
             self.x_old = -1;
             self.y_old = -1;
+            self.last_x = None;
+            self.last_y = None;
         }
         self.fingers_old = fingers;
 
@@ -691,6 +696,43 @@ mod tests {
             (4..=13).contains(&(x / XFACT)),
             "a re-seed starts near the new touch, got x = {x}"
         );
+    }
+
+    /// Issue #89: a still finger whose count flickers (a second hump appears
+    /// for a few reports) must not move the pointer when the count returns.
+    /// The re-seed after a count change must not compare against the
+    /// position the flicker left behind.
+    #[test]
+    fn a_still_finger_whose_count_flickers_does_not_jump_on_return() {
+        let mut geyser = Geyser::new();
+        assert_eq!(geyser.report(&synthetic(&[], &[], BASE_UPDATE)), Ok(None));
+        let single = |_: usize| synthetic(&[(5, 40), (6, 100), (7, 40)], &Y_HUMP, 0);
+        // A second hump on the Y axis (cell 0, before Y_HUMP at 3..5).
+        let flicker = synthetic(
+            &[(5, 40), (6, 100), (7, 40)],
+            &[(0, 100), (3, 20), (4, 60), (5, 20)],
+            0,
+        );
+        for _ in 0..8 {
+            let _ = geyser.report(&single(0)).expect("64-byte report");
+        }
+        for _ in 0..3 {
+            let _ = geyser.report(&flicker).expect("64-byte report");
+        }
+        assert_eq!(
+            geyser.fingers_old, 2,
+            "the second hump must count as a finger"
+        );
+        for _ in 0..8 {
+            let event = geyser.report(&single(0)).expect("64-byte report");
+            if let Some(event) = event {
+                assert_eq!(
+                    (event.dx, event.dy),
+                    (0, 0),
+                    "a still finger must not move the pointer after its count flickers"
+                );
+            }
+        }
     }
 
     #[test]
