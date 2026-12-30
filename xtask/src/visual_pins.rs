@@ -82,7 +82,9 @@ mod pin_tests {
             draw.contains("None => BitmapFont::Builtin8x8.draw_text("),
             "the AA title's fallback must be the bitmap font, not a hidden substitute"
         );
-        assert!(draw.contains("Client::Terminal(terminal)"));
+        // The one terminal is the compositor's; its window only names it.
+        assert!(draw.contains("Client::Terminal => {"));
+        assert!(draw.contains("self.terminal.lines.iter()"));
         // The AA draw must be the title's, not a client's.
         let title = index_of(draw, "self.title_font.as_mut()", "draw_window");
         let clients = index_of(draw, "let client = window.client_rect()", "draw_window");

@@ -9,14 +9,15 @@ mod common;
 use common::{Set, new_set};
 use mmpolicy::{
     ClientFrame, Errno, FaultResume, MAPPING_GUARD_BYTES, MAX_LOADER_EXTENTS, MAX_MAPPING_BYTES,
-    MAX_SURFACE_HANDLE_GENERATION, MAX_WINDOW_GENERATION, MAX_WINDOWS, MappingRequest, PAGE_SIZE,
-    Region, RegionKind, STACK_GUARD_BYTES, SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG,
-    SurfaceInfo, UnmapRequest, WINDOW_GENERATION_EXHAUSTED, WINDOW_TITLE_CAP, WindowRect,
-    checked_mapping_end, checked_surface_info, client_frame, client_frame_avoids_console_band,
-    client_frame_fits, console_band_rows, decode_i32, fault_resume, mapping_len, mapping_window,
-    ranges_overlap, retire_window_generation, surface_handle_decode, surface_handle_encode,
-    surface_handle_generation_is_usable, surface_len, text_scale, title_fits,
-    title_is_printable_ascii, window_generation_is_usable, window_id_decode, window_id_encode,
+    MAX_SURFACE_HANDLE_GENERATION, MAX_WINDOW_GENERATION, MappingRequest, PAGE_SIZE, Region,
+    RegionKind, STACK_GUARD_BYTES, SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG, SurfaceInfo,
+    UnmapRequest, WINDOW_GENERATION_EXHAUSTED, WINDOW_SLOT_BITS, WINDOW_SLOTS, WINDOW_TITLE_CAP,
+    WindowRect, checked_mapping_end, checked_surface_info, client_frame,
+    client_frame_avoids_console_band, client_frame_fits, console_band_rows, decode_i32,
+    fault_resume, mapping_len, mapping_window, ranges_overlap, retire_window_generation,
+    surface_handle_decode, surface_handle_encode, surface_handle_generation_is_usable, surface_len,
+    text_scale, title_fits, title_is_printable_ascii, window_generation_is_usable,
+    window_id_decode, window_id_encode,
 };
 
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -1182,11 +1183,13 @@ fn foreign_single_bit_tags_do_not_decode_as_surface_handles() {
 
 #[test]
 fn window_id_codec_round_trips_and_rejects_malformed_ids() {
-    assert_eq!(MAX_WINDOWS, 8, "the compositor budget is eight slots");
-    for slot in 0..MAX_WINDOWS {
+    for slot in [0, 1, 7, 8, 255, 256, 65_536, WINDOW_SLOTS - 1] {
         for generation in [1, 2, 17, MAX_WINDOW_GENERATION - 1, MAX_WINDOW_GENERATION] {
             let id = window_id_encode(slot, generation);
-            assert!(id >= 256, "user ids cannot alias kernel ids 1 and 2");
+            assert!(
+                id >= WINDOW_SLOTS as u64,
+                "user ids cannot alias kernel ids 1 and 2"
+            );
             assert!(id <= i64::MAX as u64, "ids cannot alias negative errnos");
             assert_eq!(window_id_decode(id), Some((slot, generation)));
         }
@@ -1198,14 +1201,14 @@ fn window_id_codec_round_trips_and_rejects_malformed_ids() {
     assert_eq!(window_id_decode(0), None);
     assert_eq!(window_id_decode(1), None);
     assert_eq!(window_id_decode(2), None);
-    assert_eq!(window_id_encode(MAX_WINDOWS, 1), 0);
+    assert_eq!(window_id_encode(WINDOW_SLOTS, 1), 0);
     assert_eq!(window_id_encode(usize::MAX, 1), 0);
     assert_eq!(window_id_encode(0, 0), 0);
     assert_eq!(window_id_encode(0, WINDOW_GENERATION_EXHAUSTED), 0);
     assert_eq!(window_id_decode(8), None, "generation zero is invalid");
-    assert_eq!(window_id_decode((1 << 8) | MAX_WINDOWS as u64), None);
+    assert_eq!(window_id_decode(WINDOW_SLOTS as u64 - 1), None);
     assert_eq!(
-        window_id_decode((WINDOW_GENERATION_EXHAUSTED << 8) | 1),
+        window_id_decode((WINDOW_GENERATION_EXHAUSTED << WINDOW_SLOT_BITS) | 1),
         None
     );
 }

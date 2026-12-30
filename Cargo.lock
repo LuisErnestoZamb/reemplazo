@@ -1175,6 +1175,9 @@ dependencies = [
 [[package]]
 name = "proctable"
 version = "0.1.0"
+dependencies = [
+ "mmpolicy",
+]
 
 [[package]]
 name = "ptr_meta"

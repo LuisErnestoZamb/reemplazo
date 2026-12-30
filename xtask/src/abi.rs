@@ -1288,6 +1288,8 @@ mod tests {
             "ipc",
             "fs",
             "gfx_surface",
+            "gfx_window",
+            "../gfx/compositor",
             "mm",
         ] {
             let source = code(&format!("kernel/src/userland/{file}.rs"));
@@ -1298,6 +1300,8 @@ mod tests {
                 "MAX_SURFACE_",
                 "MAX_WIDTH",
                 "MAX_HEIGHT",
+                "MAX_WINDOWS",
+                "TooManyWindows",
             ] {
                 assert!(!source.contains(cap), "{file}.rs: {cap} is back");
             }
@@ -1311,6 +1315,7 @@ mod tests {
                 &code("kernel/src/userland/gfx_surface.rs"),
                 "gfx_surface.rs",
             ),
+            (&code("kernel/src/gfx/compositor.rs"), "compositor.rs"),
         ] {
             index_of(source, "heap::admits_for_program)", name);
         }

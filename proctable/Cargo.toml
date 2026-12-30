@@ -5,5 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-# None on purpose: what a PID means and how the table of the processes grows is
-# host-tested here, because the kernel is only built for x86_64-unknown-none.
+# Nothing from outside on purpose: what a PID means and how the tables of the
+# processes and of the windows grow is host-tested here, because the kernel is
+# only built for x86_64-unknown-none.
+mmpolicy = { path = "../mmpolicy" }

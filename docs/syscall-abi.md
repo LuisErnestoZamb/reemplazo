@@ -347,9 +347,10 @@ the table above records.
   surface or window call (`kernel/src/userland/gfx_surface.rs`,
   `kernel/src/userland/mm.rs`).
 - **37–39 `gfx_window_*`** put a mapped shared surface on the native compositor.
-  A window id is a positive `i64` encoding `(generation << 8) | slot`, with
-  generation at least 1 and a slot below 8; kernel-client ids 1 and 2 are not
-  ring-3 addressable. `gfx_window_create` validates the surface, geometry and
+  A window id is a positive `i64` encoding `(generation << 24) | slot`, with
+  generation at least 1 and the lowest free slot; kernel-client ids 1 and 2 are
+  not ring-3 addressable. No number of windows is fixed: a new one is `ENOMEM`
+  only when the kernel has no memory left for programs. `gfx_window_create` validates the surface, geometry and
   printable-ASCII title and registers the window without presenting it; it is
   `EPERM` while the Drivers program shows its window (82).
   `gfx_window_present` synchronously renders and flushes the scene, sampling

@@ -1,5 +1,6 @@
 //! Kernel-owned bare-metal graphics stack: surface → font → compositor → WM.
-//! No allocator, standard library or second framebuffer/VBE driver is used.
+//! Only the list of the windows is on the heap; there is no standard library and
+//! no second framebuffer/VBE driver.
 
 pub mod compositor;
 pub mod font;

@@ -1,4 +1,4 @@
-//! Fixed-capacity kernel window compositor.
+//! Kernel window compositor. As many windows as there is memory for.
 //!
 //! The compositor owns both the RAM surface and the bounded framebuffer view.
 //! Every frame is rebuilt in RAM in back-to-front window order, then the mouse
@@ -13,15 +13,14 @@ use crate::mouse::{MouseButtons, MouseEvent};
 
 use mmpolicy::{
     DamageRect, DamageTracker, client_frame_fits, client_frame_for_title, min_window_frame,
-    retire_window_generation, title_fits, title_is_printable_ascii, window_generation_is_usable,
-    window_id_decode, window_id_encode,
+    title_fits, title_is_printable_ascii, window_id_decode, window_id_encode,
 };
+use proctable::windows::Windows;
 
 use super::font::{AaFont, BitmapFont, Scale, TextStyle, psf_probe_font};
 use super::input::Event;
 use super::surface::{Color, Rect, Surface};
 
-pub const MAX_WINDOWS: usize = mmpolicy::MAX_WINDOWS;
 pub const BACK_BUFFER_WIDTH: usize = 1280;
 const TITLE_HEIGHT: u32 = mmpolicy::WINDOW_TITLE_HEIGHT;
 const TERMINAL_COLS: usize = 56;
@@ -111,12 +110,11 @@ pub enum CompositorError {
     BackBufferUnavailable,
     UnsupportedFormat,
     SurfaceMismatch,
-    TooManyWindows,
+    NoMemory,
     DuplicateWindowId,
     InvalidWindowGeometry,
     InvalidWindowTitle,
     InvalidWindowId,
-    WindowGenerationExhausted,
     UserBlitFailed,
     FlushShortWrite,
 }
@@ -261,12 +259,11 @@ pub type UserBlit = for<'a> fn(
     height: usize,
 ) -> bool;
 
-// Deliberately inline: fixed-capacity window storage must not allocate. The
-// enum is large because the terminal owns its complete bounded scrollback.
-#[allow(clippy::large_enum_variant)]
+/// What a window shows. Small, because the list of the windows has one for each.
 #[derive(Clone, Copy)]
 pub enum Client {
-    Terminal(Terminal),
+    /// The kernel's only terminal, which the compositor has ([`Terminal`]).
+    Terminal,
     Info,
     /// A ring-3 window carrying only an opaque surface handle and metadata.
     User(UserSurface),
@@ -399,22 +396,24 @@ pub fn pointer_move(dx: i32, dy: i32) -> bool {
     true
 }
 
+// Every window that the heap could hold has a slot that its id can name.
+const _: () = assert!(
+    crate::heap::HEAP_BYTES as usize / Windows::<Window>::BYTES_EACH <= mmpolicy::WINDOW_SLOTS
+);
+
 /// The complete WM state. Window slots never move, so focus/drag indices stay
-/// valid while the separate bottom-to-top `order` array is rearranged.
+/// valid while the order of the windows changes.
 pub struct Compositor {
     framebuffer: Framebuffer,
     surface: Surface<'static>,
-    windows: [Option<Window>; MAX_WINDOWS],
-    order: [u8; MAX_WINDOWS],
-    order_len: usize,
+    windows: Windows<Window>,
+    terminal: Terminal,
     focused: Option<usize>,
     dragging: Option<Drag>,
     cursor_x: i32,
     cursor_y: i32,
     buttons: MouseButtons,
     dirty: bool,
-    /// Next id generation for each fixed slot; kernel clients never use it.
-    generations: [u64; MAX_WINDOWS],
     user_blit: Option<UserBlit>,
     /// Sticky for one render. `flush_full` checks it before the first MMIO write.
     user_blit_failed: bool,
@@ -473,16 +472,14 @@ impl Compositor {
         Ok(Self {
             framebuffer,
             surface,
-            windows: [None; MAX_WINDOWS],
-            order: [u8::MAX; MAX_WINDOWS],
-            order_len: 0,
+            windows: Windows::new(),
+            terminal: Terminal::new(),
             focused: None,
             dragging: None,
             cursor_x,
             cursor_y,
             buttons: MouseButtons::empty(),
             dirty: true,
-            generations: [1; MAX_WINDOWS],
             user_blit: None,
             user_blit_failed: false,
             damage: DamageTracker::new(),
@@ -503,7 +500,8 @@ impl Compositor {
             "Window stack / input",
             Client::Info,
         );
-        let mut terminal = Terminal::new();
+        self.terminal = Terminal::new();
+        let terminal = &mut self.terminal;
         terminal.write_str("reemplazo kernel WM\n");
         terminal.write_str("Real keyboard: type here\n");
         terminal.write_str("Mouse: click raises; drag titles\n");
@@ -513,7 +511,7 @@ impl Compositor {
             2,
             Rect::new(70, 70, 540, 320),
             "kernel terminal",
-            Client::Terminal(terminal),
+            Client::Terminal,
         );
         self.add_window(notes)?;
         self.add_window(terminal)?; // top + focused: overlap is visible proof
@@ -521,15 +519,22 @@ impl Compositor {
     }
 
     fn add_window(&mut self, window: Window) -> Result<usize, CompositorError> {
-        if self.order_len == MAX_WINDOWS {
-            return Err(CompositorError::TooManyWindows);
-        }
-        if self
-            .windows
-            .iter()
-            .flatten()
-            .any(|existing| existing.id == window.id)
-        {
+        let (slot, _) = self.free_place()?;
+        self.put_window(slot, window)?;
+        Ok(slot)
+    }
+
+    /// The lowest free slot and its generation. Only here do the lists grow, so
+    /// never in the timer tick.
+    fn free_place(&mut self) -> Result<(usize, u64), CompositorError> {
+        self.windows
+            .free_place(crate::heap::admits_for_program)
+            .ok_or(CompositorError::NoMemory)
+    }
+
+    /// Put `window` in `slot` of [`Self::free_place`], above the others.
+    fn put_window(&mut self, slot: usize, window: Window) -> Result<(), CompositorError> {
+        if self.windows.iter().any(|(_, other)| other.id == window.id) {
             return Err(CompositorError::DuplicateWindowId);
         }
         let (min_w, min_h) = min_window_frame(window.title_len);
@@ -540,17 +545,12 @@ impl Compositor {
         {
             return Err(CompositorError::InvalidWindowGeometry);
         }
-        let slot = self
-            .windows
-            .iter()
-            .position(Option::is_none)
-            .ok_or(CompositorError::TooManyWindows)?;
-        self.windows[slot] = Some(window);
-        self.order[self.order_len] = slot as u8;
-        self.order_len += 1;
+        if !self.windows.put(slot, window) {
+            return Err(CompositorError::NoMemory);
+        }
         self.focused = Some(slot);
         self.dirty = true;
-        Ok(slot)
+        Ok(())
     }
 
     /// Install the one pixel resolver shared by all user windows.
@@ -594,15 +594,7 @@ impl Compositor {
         if !client_frame_fits(&geometry, self.surface.width(), self.surface.height()) {
             return Err(CompositorError::InvalidWindowGeometry);
         }
-        let slot = self
-            .windows
-            .iter()
-            .position(Option::is_none)
-            .ok_or(CompositorError::TooManyWindows)?;
-        let generation = self.generations[slot];
-        if !window_generation_is_usable(generation) {
-            return Err(CompositorError::WindowGenerationExhausted);
-        }
+        let (slot, generation) = self.free_place()?;
         let id = window_id_encode(slot, generation);
         if id == 0 {
             return Err(CompositorError::InvalidWindowId);
@@ -623,7 +615,7 @@ impl Compositor {
         if window.client_rect() != expected_client {
             return Err(CompositorError::InvalidWindowGeometry);
         }
-        self.add_window(window)?;
+        self.put_window(slot, window)?;
         Ok(id)
     }
 
@@ -639,29 +631,35 @@ impl Compositor {
         if window.id != id || !matches!(window.client, Client::User(_)) {
             return Err(CompositorError::InvalidWindowId);
         }
-        let position = self.order[..self.order_len]
-            .iter()
-            .position(|&entry| usize::from(entry) == slot)
-            .ok_or(CompositorError::InvalidWindowId)?;
-
         // All refusal checks are above this commit point.
-        for index in position..self.order_len - 1 {
-            self.order[index] = self.order[index + 1];
+        self.windows.take(slot);
+        self.windows_removed();
+        Ok(())
+    }
+
+    /// Remove every user window that `is_over`, in one pass over the windows.
+    pub fn remove_user_windows(&mut self, is_over: impl Fn(u64, UserSurface) -> bool) {
+        let before = self.windows.len();
+        self.windows.remove_where(
+            |window| matches!(window.client, Client::User(user) if is_over(window.id, user)),
+        );
+        if self.windows.len() != before {
+            self.windows_removed();
         }
-        self.order_len -= 1;
-        self.order[self.order_len] = u8::MAX;
-        self.windows[slot] = None;
-        self.generations[slot] = retire_window_generation(self.generations[slot]);
-        if self.focused == Some(slot) {
-            self.focused = self.order[..self.order_len]
-                .last()
-                .map(|&entry| usize::from(entry));
+    }
+
+    /// Leave no focus and no drag on a window that is gone.
+    fn windows_removed(&mut self) {
+        if self.focused.is_some_and(|slot| self.window(slot).is_none()) {
+            self.focused = self.windows.topmost();
         }
-        if self.dragging.is_some_and(|drag| drag.window == slot) {
+        if self
+            .dragging
+            .is_some_and(|drag| self.window(drag.window).is_none())
+        {
             self.dragging = None;
         }
         self.dirty = true;
-        Ok(())
     }
 
     /// Render and synchronously flush one complete frame on demand.
@@ -798,12 +796,11 @@ impl Compositor {
 
     /// The windows, the topmost first.
     pub(crate) fn topmost_first(&self) -> impl Iterator<Item = &Window> {
-        let order = self.order[..self.order_len].iter().rev();
-        order.filter_map(|slot| self.window(usize::from(*slot)))
+        self.windows.iter().rev().map(|(_, window)| window)
     }
 
     pub fn window(&self, slot: usize) -> Option<&Window> {
-        self.windows.get(slot)?.as_ref()
+        self.windows.get(slot)
     }
 
     pub fn focused_window(&self) -> Option<usize> {
@@ -824,31 +821,17 @@ impl Compositor {
     }
 
     fn raise_and_focus(&mut self, slot: usize) {
-        let Some(position) = self.order[..self.order_len]
-            .iter()
-            .position(|&entry| usize::from(entry) == slot)
-        else {
+        if !self.windows.raise(slot) {
             return;
-        };
-        for index in position..self.order_len - 1 {
-            self.order[index] = self.order[index + 1];
         }
-        self.order[self.order_len - 1] = slot as u8;
         self.focused = Some(slot);
         self.dirty = true;
     }
 
     fn topmost_at(&self, x: i32, y: i32) -> Option<usize> {
-        for index in (0..self.order_len).rev() {
-            let slot = usize::from(self.order[index]);
-            if self
-                .window(slot)
-                .is_some_and(|window| window.frame.contains(x, y))
-            {
-                return Some(slot);
-            }
-        }
-        None
+        let mut from_the_top = self.windows.iter().rev();
+        let found = from_the_top.find(|(_, window)| window.frame.contains(x, y));
+        found.map(|(slot, _)| slot)
     }
 
     fn clamp_frame(frame: Rect, x: i32, y: i32, width: usize, height: usize) -> Rect {
@@ -882,7 +865,7 @@ impl Compositor {
             if let Some(slot) = self.topmost_at(self.cursor_x, self.cursor_y) {
                 self.raise_and_focus(slot);
                 if left_pressed
-                    && let Some(window) = self.windows[slot]
+                    && let Some(window) = self.window(slot).copied()
                     && window.title_rect().contains(self.cursor_x, self.cursor_y)
                 {
                     self.dragging = Some(Drag {
@@ -900,7 +883,7 @@ impl Compositor {
 
         if self.buttons.left()
             && let Some(drag) = self.dragging
-            && let Some(window) = self.windows[drag.window].as_mut()
+            && let Some(window) = self.windows.get_mut(drag.window)
         {
             let x = self.cursor_x.saturating_sub(drag.grab_x);
             let y = self.cursor_y.saturating_sub(drag.grab_y);
@@ -929,10 +912,10 @@ impl Compositor {
                     return;
                 };
                 if let Some(Window {
-                    client: Client::Terminal(terminal),
+                    client: Client::Terminal,
                     ..
-                }) = self.windows[slot].as_mut()
-                    && terminal.handle_key(key)
+                }) = self.window(slot)
+                    && self.terminal.handle_key(key)
                 {
                     self.dirty = true;
                 }
@@ -1066,9 +1049,10 @@ impl Compositor {
                 },
             );
         }
-        for index in 0..self.order_len {
-            let slot = usize::from(self.order[index]);
-            if let Some(window) = self.windows[slot] {
+        for index in 0..self.windows.len() {
+            if let Some(slot) = self.windows.slot_at(index)
+                && let Some(window) = self.window(slot).copied()
+            {
                 self.draw_window(&window, self.focused == Some(slot));
             }
         }
@@ -1139,10 +1123,10 @@ impl Compositor {
         }
         let client = window.client_rect();
         match window.client {
-            Client::Terminal(terminal) => {
+            Client::Terminal => {
                 self.surface.fill_rect(client, TERMINAL_BG);
-                for (row, line) in terminal.lines.iter().enumerate() {
-                    let len = usize::from(terminal.lengths[row]).min(TERMINAL_COLS);
+                for (row, line) in self.terminal.lines.iter().enumerate() {
+                    let len = usize::from(self.terminal.lengths[row]).min(TERMINAL_COLS);
                     // Every line is ASCII by construction; lossy conversion is
                     // only a defensive fallback and cannot allocate/panic.
                     let text = core::str::from_utf8(&line[..len]).unwrap_or("");

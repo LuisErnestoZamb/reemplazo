@@ -206,8 +206,13 @@ pub const fn surface_handle_decode(handle: i64) -> Option<(usize, u32)> {
 
 // --- UAL-5 window policy ----------------------------------------------------
 
-/// Maximum number of compositor windows, including the two kernel clients.
-pub const MAX_WINDOWS: usize = 8;
+/// The low bits of a window id, which are the window's slot.
+pub const WINDOW_SLOT_BITS: u32 = 24;
+
+/// How many slots an id can tell apart. It is no limit for the windows: the
+/// kernel's memory does not hold so many, and the kernel does not compile
+/// otherwise (`gfx::compositor`).
+pub const WINDOW_SLOTS: usize = 1 << WINDOW_SLOT_BITS;
 
 /// Width of the border on each side of a compositor window.
 pub const WINDOW_BORDER: u32 = 2;
@@ -250,11 +255,11 @@ pub const fn min_window_frame(title_len: usize) -> (u32, u32) {
 
 /// Last generation that may be published in a window id.
 ///
-/// The id reserves bits 0..=7 for the slot and stays below the `i64` sign bit,
+/// The id reserves the low [`WINDOW_SLOT_BITS`] for the slot and stays below the `i64` sign bit,
 /// so no valid id can be mistaken for a negative errno by the B2 syscall. One
 /// value above this generation is the permanent exhaustion sentinel, so
 /// retirement never has to wrap and the exhausted slot cannot reuse an old id.
-pub const MAX_WINDOW_GENERATION: u64 = (i64::MAX as u64) >> 8;
+pub const MAX_WINDOW_GENERATION: u64 = (i64::MAX as u64) >> WINDOW_SLOT_BITS;
 
 /// Per-slot generation value after the last usable id has been retired.
 pub const WINDOW_GENERATION_EXHAUSTED: u64 = MAX_WINDOW_GENERATION + 1;
@@ -285,24 +290,23 @@ pub const fn retire_window_generation(generation: u64) -> u64 {
 /// Invalid fields return zero, which [`window_id_decode`] always rejects. This
 /// keeps the required infallible signature without masking or truncating a bad
 /// field into an id that aliases a live window. Valid user ids are at least
-/// 256 and at most `i64::MAX`; the kernel clients' ids 1 and 2 are deliberately
+/// [`WINDOW_SLOTS`] and at most `i64::MAX`; the kernel clients' ids 1 and 2 are deliberately
 /// outside this space.
 pub const fn window_id_encode(slot: usize, generation: u64) -> u64 {
-    if slot >= MAX_WINDOWS || !window_generation_is_usable(generation) {
+    if slot >= WINDOW_SLOTS || !window_generation_is_usable(generation) {
         return 0;
     }
-    (generation << 8) | slot as u64
+    (generation << WINDOW_SLOT_BITS) | slot as u64
 }
 
 /// Decode an opaque user window id into `(slot, generation)`.
 ///
-/// Kernel-client ids, generation zero, out-of-range slots and exhausted
-/// generations are malformed. Staleness and ownership are checked by the
+/// Kernel-client ids, generation zero and exhausted generations are malformed. Staleness and ownership are checked by the
 /// compositor/window service after this pure arithmetic succeeds.
 pub const fn window_id_decode(id: u64) -> Option<(usize, u64)> {
-    let slot = (id & 0xFF) as usize;
-    let generation = id >> 8;
-    if slot >= MAX_WINDOWS || !window_generation_is_usable(generation) {
+    let slot = (id & (WINDOW_SLOTS as u64 - 1)) as usize;
+    let generation = id >> WINDOW_SLOT_BITS;
+    if !window_generation_is_usable(generation) {
         return None;
     }
     Some((slot, generation))

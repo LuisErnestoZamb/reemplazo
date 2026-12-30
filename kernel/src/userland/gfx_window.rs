@@ -1,15 +1,15 @@
 //! Ring-3 windows over the kernel compositor and shared-surface registry.
 //!
-//! The compositor owns the fixed window slots and their generations. This
-//! service owns syscall validation, caller ownership, dead-owner collection,
-//! and the registry-backed pixel resolver. Creation only registers a window;
-//! present is the sole call that pushes new client pixels, and destroy removes
-//! the window before re-presenting the remaining scene.
+//! The compositor owns the windows, as many as there is memory for, and their
+//! generations. This service owns syscall validation, caller ownership,
+//! dead-owner collection, and the registry-backed pixel resolver. Creation only
+//! registers a window; present is the sole call that pushes new client pixels,
+//! and destroy removes the window before re-presenting the remaining scene.
 
 use mmpolicy::{
-    MAX_WINDOWS, SurfaceInfo, WINDOW_TITLE_CAP, checked_surface_info,
-    client_frame_avoids_console_band, client_frame_fits, client_frame_for_title, decode_i32,
-    title_fits, title_is_printable_ascii, window_id_decode,
+    SurfaceInfo, WINDOW_TITLE_CAP, checked_surface_info, client_frame_avoids_console_band,
+    client_frame_fits, client_frame_for_title, decode_i32, title_fits, title_is_printable_ascii,
+    window_id_decode,
 };
 
 use mmpolicy::priority::{Level, shows};
@@ -64,26 +64,11 @@ fn surface_info(handle: i64, pid: u32) -> Result<SurfaceInfo, i64> {
 /// refused syscall never touches the hardware framebuffer. A later successful
 /// present/destroy redraws the scene. Generation advances here are the GC of
 /// unreachable state specified by UAL-5, not allocation for the new request.
-fn prune_dead_windows(compositor: &mut Compositor, keep: Option<u64>) -> Result<(), i64> {
-    let mut dead = [0u64; MAX_WINDOWS];
-    let mut dead_len = 0usize;
-    for slot in 0..MAX_WINDOWS {
-        let Some(window) = compositor.window(slot) else {
-            continue;
-        };
-        if keep != Some(window.id)
-            && let Client::User(user) = window.client
+fn prune_dead_windows(compositor: &mut Compositor, keep: Option<u64>) {
+    compositor.remove_user_windows(|id, user| {
+        keep != Some(id)
             && (!sched::process_is_live(user.owner) || validate_window_surface(user).is_err())
-        {
-            let destination = dead.get_mut(dead_len).ok_or(EINVAL)?;
-            *destination = window.id;
-            dead_len += 1;
-        }
-    }
-    for id in dead.into_iter().take(dead_len) {
-        compositor.remove_user_window(id).map_err(|_| EINVAL)?;
-    }
-    Ok(())
+    });
 }
 
 /// Decode and authorize a user window id. Generation is checked before owner,
@@ -121,10 +106,7 @@ fn validate_window_surface(user: UserSurface) -> Result<(), i64> {
 /// its own destruction, while every remaining window must be renderable before
 /// the slot and generation are committed.
 fn validate_scene(compositor: &Compositor, skip: Option<u64>) -> Result<(), i64> {
-    for slot in 0..MAX_WINDOWS {
-        let Some(window) = compositor.window(slot) else {
-            continue;
-        };
+    for window in compositor.topmost_first() {
         if skip == Some(window.id) {
             continue;
         }
@@ -155,7 +137,7 @@ fn note_shown(compositor: &Compositor) {
 
 fn create_errno(error: CompositorError) -> i64 {
     match error {
-        CompositorError::TooManyWindows | CompositorError::WindowGenerationExhausted => ENOMEM,
+        CompositorError::NoMemory => ENOMEM,
         CompositorError::NoFramebuffer
         | CompositorError::BackBufferUnavailable
         | CompositorError::UnsupportedFormat
@@ -185,10 +167,10 @@ fn sys_create(surface: i64, x: u64, y: u64, title: u64, title_len: u64) -> Resul
     // The int 0x80 gate has IF=0. This single scoped borrow covers validation
     // and the commit; no user process or IRQ can mutate either registry.
     crate::gfx::with_compositor(|compositor| -> Result<u64, i64> {
-        prune_dead_windows(compositor, None)?;
+        prune_dead_windows(compositor, None);
         // A new window goes above all the others.
-        let covers = (0..MAX_WINDOWS)
-            .filter_map(|slot| compositor.window(slot))
+        let covers = compositor
+            .topmost_first()
             .any(|window| match window.client {
                 Client::User(user) => !driver_work::may_cover(pid, user.owner),
                 _ => false,
@@ -247,9 +229,6 @@ fn sys_create(surface: i64, x: u64, y: u64, title: u64, title_len: u64) -> Resul
         title_bytes.copy_from_slice(user_title);
         let title = core::str::from_utf8(title_bytes).map_err(|_| EINVAL)?;
 
-        if !(0..MAX_WINDOWS).any(|slot| compositor.window(slot).is_none()) {
-            return Err(ENOMEM);
-        }
         let id = compositor
             .add_user_window(
                 UserSurface {
@@ -278,7 +257,7 @@ fn sys_present(id: u64) -> Result<(), i64> {
         return Err(EPERM);
     }
     crate::gfx::with_compositor(|compositor| -> Result<(), i64> {
-        prune_dead_windows(compositor, None)?;
+        prune_dead_windows(compositor, None);
         find_user_window(compositor, id, pid)?;
         // The compositor renders every user client, not only the named one. Prove
         // the whole scene before entering it so any refusal leaves hardware alone.
@@ -294,7 +273,7 @@ fn sys_destroy(id: u64) -> Result<(), i64> {
         return Err(EPERM);
     }
     crate::gfx::with_compositor(|compositor| -> Result<(), i64> {
-        prune_dead_windows(compositor, Some(id))?;
+        prune_dead_windows(compositor, Some(id));
         find_user_window(compositor, id, pid)?;
         // Destroy may collect a stale target, but every remaining user client must
         // be drawable before removal bumps the slot generation.
