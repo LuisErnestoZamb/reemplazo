@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–92)
+# Userland syscall ABI (live, numbers 0–93)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 87 ratified numbers spanning `0..=92`, all with handlers.
+whole live surface is the 88 ratified numbers spanning `0..=93`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -22,7 +22,7 @@ Number 58 and range `62..=66` remain reserved.
   the version in a manifest line (`name abi-version len`). The kernel refuses the
   whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
   loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
-  `0..=92`.
+  `0..=93`.
 
 ## 1. Mechanism
 
@@ -68,7 +68,7 @@ handle, a pid) — it is not normalized to `0`.
 
 ## 3. Dispatch chain
 
-`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles twenty numbers inline and
+`dispatch_inner` (`kernel/src/userland/syscall.rs`) handles twenty-one numbers inline and
 lets everything else fall through a fixed chain of per-subsystem dispatchers:
 
 ```text
@@ -76,7 +76,8 @@ inline:      0 write · 1 exit · 2 yield · 3 time · 31 mmap · 32 munmap
              · 42 clock_monotonic · 43 clock_realtime · 44 clock_sleep
              · 45 random_bytes · 51 mem_map_aligned
              · 52 thread_create · 53 thread_join · 54 thread_exit · 55 tls_set
-             · 56 futex_wait · 57 futex_wake (inline because they can return a peer frame)
+             · 56 futex_wait · 57 futex_wake · 93 thread_detach
+               (inline because they can return a peer frame)
              · 74 clip_set · 75 clip_get · 76 clip_clear
                (inline arm → `userland::clip::dispatch_clip`)
 chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
@@ -196,6 +197,7 @@ lists the errno values the handler can actually return.
 | 90 | `fs_revoke` | `pid: u64, root: *const u8, root_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 91 | `fs_mkdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST`, `-20` `ENOTDIR` |
 | 92 | `fs_rmdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-16` `EBUSY`, `-20` `ENOTDIR`, `-39` `ENOTEMPTY` |
+| 93 | `thread_detach` | `tid: u32` | `0` | `-1` `EINVAL` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -423,13 +425,14 @@ the table above records.
   caller-supplied user stack, FPU image, saved frame, FS base, and positive
   process-local monotonically increasing tid. Main is tid 0 and is never
   returned as a new tid. A process has at most four live or exited-unreaped
-  contexts (main plus three); table/allocation exhaustion is `EAGAIN`. `entry`
+  contexts (main plus three; a detached one, 93, counts only while it runs);
+  table/allocation exhaustion is `EAGAIN`. `entry`
   and one byte in the page below the 16-aligned `stack_top` must pass user-read
   validation. `tls` must be nonzero, 16-byte aligned, and in the user range.
   The new context becomes `Ready`; creation itself does not switch to it.
 - **53 `thread_join`** accepts only a tid in the calling process, refuses self
-  and already-reaped/unknown tids, and validates all **eight** bytes of the
-  `i64` output before consuming any status. An exited target is reaped once.
+  and already-reaped, detached (93) or unknown tids, and validates all
+  **eight** bytes of the `i64` output before consuming any status. An exited target is reaped once.
   For a live target the caller waits inside the call, and it is `EINVAL` when no
   sibling can ever go on (all of them wait for each other). A failed output
   write leaves an exited target joinable.
@@ -575,6 +578,14 @@ the table above records.
   `ENOTDIR`. `/DOC` comes back when the machine starts, because the editor lists
   it. After `EIO` the change stays in memory, as for `fs_unlink`.
 
+- **93 `thread_detach`**: nobody will join `tid`, a thread of the calling process
+  and possibly the caller itself. Its place among the four is free as soon as it
+  ends, or at once if it already has; the exit code is lost. `EINVAL` when there
+  is no such thread, when it was joined, or while another thread waits for it in
+  `thread_join`. A second call is `0` while the thread runs and `EINVAL` once it
+  is gone. The kernel never frees the user stack, which is the program's memory;
+  a tid is never used twice in a process, so that `EINVAL` tells the program that
+  nothing runs on that stack any more and it may release it.
 - **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the
   ring-3 face of the kernel-owned 4 KiB selection buffer
   (`kernel/src/clipboard.rs`, wrapped by `kernel/src/userland/clip.rs`). Access
@@ -750,8 +761,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `gfx_event_read_raw`, `gfx_wait_event`, `gfx_wait_event_raw`,
 `clock_monotonic_ns`, `clock_realtime_ns`, `clock_sleep_until`, `random_bytes`,
 `fs_seek`, `fs_truncate`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`, `proc_args`,
-`mem_map_aligned`, `thread_create`, `thread_join`, `thread_exit`, `tls_set`,
-`futex_wait`, `futex_wake`, `wait_any`, `pipe_create`, `spawn`,
+`mem_map_aligned`, `thread_create`, `thread_join`, `thread_detach`, `thread_exit`,
+`tls_set`, `futex_wait`, `futex_wake`, `wait_any`, `pipe_create`, `spawn`,
 `waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`,
 `clip_set`, `clip_get`, `clip_clear`, `sshd_keys`, `driver_info`, `app_list`,
 `driver_work`, `driver_answer`. Four decoding
@@ -776,7 +787,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 87 handled numbers spanning `0..=92` (58 and `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 88 handled numbers spanning `0..=93` (58 and `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -17, -20, -38, -39 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |

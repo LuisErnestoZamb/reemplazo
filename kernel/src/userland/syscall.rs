@@ -224,7 +224,8 @@ fn dispatch_inner(frame: &mut Frame) -> (i64, *mut Frame) {
         | super::thread::NR_THREAD_EXIT
         | super::thread::NR_TLS_SET
         | super::thread::NR_FUTEX_WAIT
-        | super::thread::NR_FUTEX_WAKE) => super::thread::dispatch_thread(
+        | super::thread::NR_FUTEX_WAKE
+        | super::thread::NR_THREAD_DETACH) => super::thread::dispatch_thread(
             n,
             [
                 frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,

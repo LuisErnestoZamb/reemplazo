@@ -35,6 +35,8 @@ pub const NR_TLS_SET: u64 = 55;
 pub const NR_FUTEX_WAIT: u64 = 56;
 /// `futex_wake(uaddr, count) -> number woken` (57).
 pub const NR_FUTEX_WAKE: u64 = 57;
+/// `thread_detach(tid) -> 0` (93).
+pub const NR_THREAD_DETACH: u64 = 93;
 
 /// The main one and three more.
 pub const MAX_THREADS_PER_PROC: usize = 4;
@@ -163,7 +165,7 @@ impl Stack {
 pub(crate) enum ThreadState {
     Ready,
     Running,
-    /// With this code, until somebody joins it.
+    /// With this code, until somebody joins or detaches it.
     Ended(i64),
 }
 
@@ -191,6 +193,10 @@ pub(crate) struct Thread {
     futex: u64,
     /// Only another thread of the process can end its sleep.
     needs_sibling: bool,
+    /// The thread it waits for in `join`.
+    joins: Option<u32>,
+    /// Nobody will join it: its place is free as soon as it ends.
+    detached: bool,
 }
 
 impl Thread {
@@ -214,6 +220,8 @@ impl Thread {
             last_yield: 0,
             futex: 0,
             needs_sibling: false,
+            joins: None,
+            detached: false,
         }
     }
 
@@ -347,6 +355,9 @@ fn sys_join(tid: u32, code_out: u64) -> i64 {
             else {
                 return Join::Refuse;
             };
+            if target.as_ref().is_some_and(|thread| thread.detached) {
+                return Join::Refuse;
+            }
             if let Some(thread) = target.take_if(|thread| thread.has_ended()) {
                 let code = thread.exit_code();
                 thread.end();
@@ -359,7 +370,10 @@ fn sys_join(tid: u32, code_out: u64) -> i64 {
                 );
                 return Join::Refuse;
             }
-            process.with_active(|thread| thread.needs_sibling = true);
+            process.with_active(|thread| {
+                thread.needs_sibling = true;
+                thread.joins = Some(tid);
+            });
             Join::Wait
         });
         match step {
@@ -371,11 +385,35 @@ fn sys_join(tid: u32, code_out: u64) -> i64 {
             }
             Some(Join::Wait) => {
                 turn::pause(u64::MAX, Wake::Event);
-                sched::with_current_thread(|thread| thread.needs_sibling = false);
+                sched::with_current_thread(|thread| {
+                    thread.needs_sibling = false;
+                    thread.joins = None;
+                });
             }
             Some(Join::Refuse) | None => return EINVAL,
         }
     }
+}
+
+/// Nobody will join `tid`: its place is free once it ends, or now if it has.
+/// Again on one that still runs it changes nothing and is 0, and once the
+/// thread is gone it is `EINVAL`. Tids are never used twice, so that is how the
+/// program learns that a user stack, which is its own memory, is free.
+fn sys_detach(tid: u32) -> i64 {
+    sched::with_current_process(|process| {
+        let mut threads = process.threads.iter().flatten();
+        if threads.any(|thread| thread.joins == Some(tid)) {
+            return EINVAL;
+        }
+        let mut threads = process.threads.iter_mut().flatten();
+        let Some(thread) = threads.find(|thread| thread.tid == tid) else {
+            return EINVAL;
+        };
+        thread.detached = true;
+        process.end_threads(|thread| thread.tid == tid && thread.has_ended());
+        0
+    })
+    .unwrap_or(EINVAL)
 }
 
 fn sys_tls_set(base: u64) -> i64 {
@@ -470,7 +508,15 @@ fn sys_exit(frame: *mut Frame, code: i64) -> *mut Frame {
         if !threads::others_live(process.standings(), me) {
             return false;
         }
-        process.with_active(|thread| thread.state = ThreadState::Ended(code));
+        let detached = process.with_active(|thread| {
+            thread.state = ThreadState::Ended(code);
+            thread.detached
+        });
+        if detached {
+            // The processor is still on its kernel stack, which `Stack::end`
+            // keeps until another one runs.
+            process.end_threads(|thread| thread.tid == me);
+        }
         // One of them may wait for this one, or have lost who could wake it.
         // Until it has looked, it may go on: another must not give up because
         // of it. If it sleeps again it says so again.
@@ -498,6 +544,7 @@ pub fn dispatch_thread(nr: u64, args: [u64; 6], frame: *mut Frame) -> (i64, *mut
         NR_TLS_SET => sys_tls_set(args[0]),
         NR_FUTEX_WAIT => sys_futex_wait(args[0], args[1] as u32, args[2]),
         NR_FUTEX_WAKE => sys_futex_wake(args[0], args[1] as u32),
+        NR_THREAD_DETACH => sys_detach(args[0] as u32),
         _ => ENOSYS,
     };
     (ret, frame)

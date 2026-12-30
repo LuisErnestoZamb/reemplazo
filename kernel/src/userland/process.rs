@@ -144,7 +144,8 @@ pub struct Process {
     /// Used for diagnostic prints. 0 means no exit recorded.
     pub exit_code: i64,
 
-    /// Its contexts, in no order. A thread that ended stays until it is joined.
+    /// Its contexts, in no order. A thread that ended stays until it is
+    /// joined or detached.
     pub(crate) threads: [Option<Thread>; MAX_THREADS_PER_PROC],
     /// The one that runs, or ran last.
     pub active_tid: u32,
