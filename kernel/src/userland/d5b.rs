@@ -133,22 +133,21 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
     let pid = super::super::sched::current_pid();
     let (slot, _generation) = decode_pid(pid);
     slots::with_aligned(slot as usize, |records| {
-        let found = records.and_then(|records| {
-            records.iter_mut().find(|record| {
-                record.used
-                    && record.pid == pid
-                    && record.address == address
-                    && record.requested_len == len
-            })
+        let mine = |record: &&mut AlignedMapping| record.used && record.pid == pid;
+        let mut records = records.into_iter().flatten().filter(mine);
+        // By its own address, or by that of the whole backing. The record goes
+        // either way: another mapping may get these addresses next.
+        let found = records.find(|record| {
+            (record.address, record.requested_len) == (address, len)
+                || (record.backing_base, record.backing_len) == (address, len)
         });
-        if let Some(record) = found {
-            let result = super::mm::sys_munmap(record.backing_base, record.backing_len);
-            if result == 0 {
-                record.used = false;
-            }
-            result
-        } else {
-            super::mm::sys_munmap(address, len)
+        let Some(record) = found else {
+            return super::mm::sys_munmap(address, len);
+        };
+        let result = super::mm::sys_munmap(record.backing_base, record.backing_len);
+        if result == 0 {
+            record.used = false;
         }
+        result
     })
 }

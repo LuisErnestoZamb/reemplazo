@@ -296,15 +296,17 @@ the table above records.
   Ctrl held is its control code (Ctrl+A is 1, Ctrl+Z 26), so Ctrl+H, Ctrl+I and Ctrl+M are
   also Backspace, Tab and Enter; Ctrl changes no other key (`mmpolicy::keys`).
 - **31 `mmap`** is deliberately smaller than POSIX `mmap`: one anonymous
-  private, zero-filled, user-RW mapping per call, at a monotonically increasing
-  address above the process's highest loader page. More than the memory that is
+  private, zero-filled, user-RW mapping per call, at the lowest place above the
+  process's highest loader page that is large enough. More than the memory that is
   free for programs at that moment is `ENOMEM`: no process has a limit of its own, and
   the kernel keeps a part for itself (`mmpolicy::budget`). Other threads run while a
   long mapping is made. Only a
   length of 0 or above 1 GiB is `EINVAL`. `mmap` validates the result
   by reading every committed mapping back before publishing it
-  (`kernel/src/userland/mm.rs`). An address is never given out twice, not even after
-  `munmap`: `std` relies on it for the unmapped page below each thread's stack.
+  (`kernel/src/userland/mm.rs`). The page below each mapping is never mapped while
+  the mapping lives (`mmpolicy::MAPPING_GUARD_BYTES`): `std` relies on it as the
+  guard of each thread's stack. What `munmap` releases can be given out again, so
+  the addresses limit what a process maps at one time and not in its whole life.
 - **33–36 `gfx_surface_*`** manage kernel-owned, zero-filled pixel frames. Pixels are
   packed row-major, four bytes per pixel with no row padding, using the native
   `0x00RRGGBB` little-endian representation. Dimensions are nonzero and capped at

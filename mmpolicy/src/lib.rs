@@ -15,8 +15,11 @@
 //! - One process owns a fixed-capacity array of at most [`MAX_LIVE_VMAS`]
 //!   mappings, at most
 //!   [`MAX_MAPPING_BYTES`] in any one mapping, which is all that a process has.
-//! - A mapping's virtual address is chosen by the kernel, always *above* the
-//!   previous mapping: addresses are never reused, not even after `munmap`.
+//! - A mapping's virtual address is chosen by the kernel: the lowest place in
+//!   the window that is large enough. What `munmap` releases can be given out
+//!   again, so a program may map and unmap for as long as it runs.
+//! - The page below each mapping ([`MAPPING_GUARD_BYTES`]) belongs to nobody, so
+//!   a thread's stack that grows too far meets a fault.
 //! - `munmap` names one whole mapping: the exact base and the originally
 //!   requested length. Partial unmaps, splitting, hints, file mappings, and
 //!   `mprotect` do not exist here.
@@ -25,7 +28,7 @@
 //! - Shared surfaces are the deliberate exception to the anonymous size and
 //!   page caps: their VMAs share the slot list, but a separate surface-page
 //!   counter enforces [`MAX_SURFACE_PAGES_PER_PROCESS`] without changing
-//!   `live_pages` or the anonymous high-water mark.
+//!   `live_pages` or the anonymous window.
 //! - The shared-surface **handle ABI** is policy too: this crate owns its tag,
 //!   index mask, generation bound, and fallible encode/decode arithmetic. A
 //!   valid handle is always a positive `i64`, and an exhausted generation can
@@ -60,7 +63,8 @@
 //!
 //! let plan = vmas.plan(request).unwrap();
 //! vmas.reserve(plan).unwrap();
-//! assert_eq!(vmas.next(), 0x0000_0080_0000_0000 + 2 * PAGE_SIZE);
+//! // The first page of the window is the guard of its first mapping.
+//! assert_eq!(plan.base(), 0x0000_0080_0000_0000 + PAGE_SIZE);
 //! ```
 
 #![no_std]
@@ -555,10 +559,15 @@ pub const STACK_GUARD_BYTES: u64 = PT_SPAN_BYTES;
 
 /// Upper bound on the distance between the loader's highest mapping and the
 /// end of the allocation window: all of the region but what is kept for the
-/// surfaces and the guard. Addresses are never reused, so the window is a
-/// one-way high-water mark, not a free-space map. It is no memory limit: that
-/// is [`budget`].
+/// surfaces and the guard. It bounds what is mapped at one time, not what a
+/// process maps in its life. It is no memory limit: that is [`budget`].
 pub const MAX_WINDOW_SPAN: u64 = USER_REGION_BYTES - MAX_SURFACE_SPAN_BYTES - STACK_GUARD_BYTES;
+
+/// Never mapped, below each anonymous mapping: the kernel puts none closer to
+/// another one, nor to the loader's highest page. `std` relies on it for its
+/// threads' stacks. Without it, reusing addresses would let any small mapping
+/// fill the hole below a stack.
+pub const MAPPING_GUARD_BYTES: u64 = PAGE_SIZE;
 
 /// Bytes of virtual address space covered by one 512-entry page table (2 MiB).
 pub const PT_SPAN_BYTES: u64 = 512 * PAGE_SIZE;
@@ -789,8 +798,7 @@ impl UnmapRequest {
 /// The bounded window a process may allocate in.
 ///
 /// `start` is the first address the allocator may hand out (the loader's
-/// highest mapping) and `limit` is the last address it may reach. The window
-/// only ever grows upward: virtual addresses are never reused in P0.
+/// highest mapping) and `limit` is the last address it may reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MappingWindow {
     start: u64,
@@ -1073,13 +1081,12 @@ impl DrainStep {
 /// A process's fixed-capacity mapping bookkeeping.
 ///
 /// The type owns everything the kernel used to keep in `ProcessMm`: the
-/// high-water address, the live-page count, and the VMA array. It is a
+/// allocation window, the live-page count, and the VMA array. It is a
 /// fixed-capacity array — no allocation, no `Vec`, no `alloc` — so it is safe
 /// to embed in the kernel's static state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmaSet {
     window_start: u64,
-    next: u64,
     limit: u64,
     live_pages: usize,
     surface_pages: usize,
@@ -1089,23 +1096,16 @@ pub struct VmaSet {
 }
 
 impl VmaSet {
-    /// An empty set whose first mapping starts at `window_start` and whose
-    /// window ends at `limit`.
+    /// An empty set whose window goes from `window_start` to `limit`.
     pub const fn new(window_start: u64, limit: u64) -> Self {
         Self {
             window_start,
-            next: window_start,
             limit,
             live_pages: 0,
             surface_pages: 0,
             surface_next: limit,
             regions: [Region::EMPTY; MAX_LIVE_VMAS],
         }
-    }
-
-    /// The next address the allocator will hand out.
-    pub const fn next(&self) -> u64 {
-        self.next
     }
 
     /// The first address the allocator may use.
@@ -1148,7 +1148,7 @@ impl VmaSet {
     ///
     /// Empty/inverted ranges, overflowing or corrupt VMA ends, holes, and a
     /// range that straddles even two adjacent VMAs all fail closed. Containment
-    /// is deliberately independent of the allocation high-water mark.
+    /// is deliberately independent of the allocation window.
     pub fn contains(&self, start: u64, end: u64) -> bool {
         if end <= start {
             return false;
@@ -1168,8 +1168,7 @@ impl VmaSet {
     /// Fixed mappings share the same VMA slots and live-page count. A program's
     /// adjacent segments form one extent. They must be page
     /// extents, may not overlap any live VMA or the future anonymous allocation
-    /// window, and never advance the no-address-reuse high-water mark. Failure
-    /// is atomic: no slot or counter changes unless every check has passed.
+    /// window. Failure is atomic: no slot or counter changes unless every check has passed.
     pub fn insert_fixed(
         &mut self,
         base: u64,
@@ -1218,7 +1217,7 @@ impl VmaSet {
     /// [`MAX_SURFACE_PAGES_PER_MAPPING`], and may not overlap either a live VMA
     /// or the anonymous allocation window. They consume one of the shared VMA
     /// slots but charge only the independent per-process surface-page budget:
-    /// [`Self::live_pages`] and the anonymous high-water mark do not move.
+    /// [`Self::live_pages`] does not move.
     ///
     /// The base may not precede the surface band's high-water mark, and the new
     /// end may not exceed `limit + MAX_SURFACE_SPAN_BYTES`. The mark advances
@@ -1310,8 +1309,7 @@ impl VmaSet {
     /// Find the live mapping with this exact base and requested length.
     ///
     /// Returns the slot index and the mapping, or `None` when no live mapping
-    /// matches. The match is exact on purpose: P0 has no address reuse, so
-    /// two live mappings never share a base.
+    /// matches. Live mappings never overlap, so no two share a base.
     pub fn find(&self, address: u64, requested_len: u64) -> Option<(usize, Region)> {
         self.regions
             .iter()
@@ -1324,13 +1322,46 @@ impl VmaSet {
             })
     }
 
+    /// The lowest `start..end` in the window for a new mapping of `mapped_len`
+    /// bytes, with [`MAPPING_GUARD_BYTES`] free on both sides: below it for its
+    /// own sake, and above it for that of the next one.
+    fn lowest_gap(&self, mapped_len: u64) -> Result<(u64, u64), Errno> {
+        let after = |end: u64| end.checked_add(MAPPING_GUARD_BYTES).ok_or(Errno::Fault);
+        let mut start = after(self.window_start)?;
+        loop {
+            let end = checked_mapping_end(start, mapped_len, self.window_start, self.limit)?;
+            let end_guard = after(end)?;
+            let mut moved = false;
+            for region in self.regions.iter().filter(|region| region.is_anonymous()) {
+                let free_from = after(
+                    region
+                        .base
+                        .checked_add(region.mapped_len)
+                        .ok_or(Errno::Fault)?,
+                )?;
+                if !free_from.is_multiple_of(PAGE_SIZE) {
+                    return Err(Errno::Fault);
+                }
+                if start < free_from && region.base < end_guard {
+                    // It only ever goes up, past one mapping more, so this ends.
+                    start = free_from;
+                    moved = true;
+                    break;
+                }
+            }
+            if !moved {
+                return Ok((start, end));
+            }
+        }
+    }
+
     /// Plan a mapping without changing any state.
     ///
     /// The checks are the kernel's, in the kernel's order: a free VMA slot
     /// must exist ([`Errno::NoMemory`]), the live-page budget must not be
-    /// exceeded ([`Errno::NoMemory`]), and the mapping must fit inside the
-    /// window ([`Errno::NoMemory`]). The planned address is always the
-    /// current high-water mark, so it is never one that was used before.
+    /// exceeded ([`Errno::NoMemory`]), and there must be a place for the mapping
+    /// inside the window ([`Errno::NoMemory`]). The lowest one is taken, also
+    /// where a released mapping was.
     pub fn plan(&self, request: MappingRequest) -> Result<MappingPlan, Errno> {
         let Some(region_index) = self.regions.iter().position(|region| !region.is_live()) else {
             return Err(Errno::NoMemory);
@@ -1339,24 +1370,19 @@ impl VmaSet {
             .live_pages
             .checked_add(request.pages())
             .ok_or(Errno::NoMemory)?;
-        let end = checked_mapping_end(
-            self.next,
-            request.mapped_len(),
-            self.window_start,
-            self.limit,
-        )?;
+        let (base, end) = self.lowest_gap(request.mapped_len())?;
         for existing in self.regions.iter().filter(|region| region.is_live()) {
             let existing_end = existing
                 .base
                 .checked_add(existing.mapped_len)
                 .ok_or(Errno::Fault)?;
-            if ranges_overlap(self.next, end, existing.base, existing_end) {
+            if ranges_overlap(base, end, existing.base, existing_end) {
                 return Err(Errno::Fault);
             }
         }
         Ok(MappingPlan {
             request,
-            base: self.next,
+            base,
             end,
             region_index,
             previous_live_pages: self.live_pages,
@@ -1369,11 +1395,11 @@ impl VmaSet {
     /// The plan is re-checked against the current state, so a plan that does
     /// not belong to this set, or one that was made before the set changed,
     /// is refused with [`Errno::Fault`] instead of corrupting the
-    /// bookkeeping. On success the VMA slot is filled, the live-page count
-    /// grows, and the high-water mark advances to the end of the new
-    /// mapping.
+    /// bookkeeping. On success the VMA slot is filled and the live-page count
+    /// grows.
     pub fn reserve(&mut self, plan: MappingPlan) -> Result<Region, Errno> {
-        if self.next != plan.base {
+        // The place that a plan made now would get: free, and with its guard.
+        if self.lowest_gap(plan.request.mapped_len()) != Ok((plan.base, plan.end)) {
             return Err(Errno::Fault);
         }
         if self.live_pages != plan.previous_live_pages {
@@ -1415,7 +1441,6 @@ impl VmaSet {
             kind: RegionKind::Anonymous,
         };
         *slot = region;
-        self.next = plan.end;
         self.live_pages = new_live_pages;
         Ok(region)
     }
@@ -1454,9 +1479,9 @@ impl VmaSet {
 
     /// Release a planned mapping.
     ///
-    /// The VMA slot is cleared and the live-page count shrinks. The
-    /// high-water mark does **not** move: P0 never reuses a virtual address,
-    /// so the freed range stays permanently unusable.
+    /// The VMA slot is cleared and the live-page count shrinks. The next plan
+    /// may get these addresses, so the caller clears their page-table entries
+    /// before anybody else can map.
     pub fn release(&mut self, plan: ReleasePlan) -> Result<Region, Errno> {
         let new_live_pages = self
             .live_pages
@@ -1487,8 +1512,7 @@ impl VmaSet {
     /// registry-owned frames. Once `Ok(None)` is seen no anonymous mapping
     /// remains; fixed and surface VMAs stay accounted until the kernel discards
     /// the dead set. A mapping that was popped is never returned twice, and a
-    /// drain that stops early can resume later. Like [`Self::release`], the
-    /// high-water mark does not move.
+    /// drain that stops early can resume later.
     ///
     /// Bookkeeping that does not add up — a live mapping whose size is not a
     /// whole number of pages, an address that overflows, or a live mapping

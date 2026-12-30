@@ -129,9 +129,9 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
     assert_eq!(Errno::Invalid.code(), -1);
 
     // No number of pages is too many (issue #90): a process may have all of its
-    // window, in one mapping, beside its loader and stack pages.
+    // window but the page below it, in one mapping, beside its loader and stack.
     let mut pages = std_vm_set();
-    reserve(&mut pages, MAX_WINDOW_SPAN / PAGE_SIZE);
+    reserve(&mut pages, MAX_WINDOW_SPAN / PAGE_SIZE - 1);
     let before = pages;
     assert_eq!(
         pages.plan(MappingRequest::new(PAGE_SIZE).unwrap()),
@@ -162,32 +162,27 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
     assert_eq!(slots, before);
 
     // A workload cycle conservatively maps eight pages concurrently and then
-    // frees them. A window of 1024 pages, far smaller than the kernel's, admits
-    // 128 cycles. The next cycle must fail at the high-water limit even though
-    // only the 12 loader pages remain live.
-    const WINDOW: u64 = 1024 * PAGE_SIZE;
+    // frees them. A window with exactly those eight and a guard below each is
+    // enough for any number of cycles, and has no place for a ninth.
+    const WINDOW: u64 = 2 * STD_PEAK_ANONYMOUS as u64 * PAGE_SIZE;
     let mut window = std_vm_set_in(WINDOW);
-    for cycle in 0..128 {
+    for _ in 0..100 * WORKLOAD_CYCLES {
         let mut bases = [0_u64; STD_PEAK_ANONYMOUS];
         for base in &mut bases {
             *base = reserve(&mut window, 1);
         }
         assert_eq!(window.live_pages(), STD_LOADER_PAGES + STD_PEAK_ANONYMOUS);
-        if cycle + 1 == WORKLOAD_CYCLES {
-            assert_eq!(window.next(), STD_BRK_END + 768 * PAGE_SIZE);
-        }
+        let before = window;
+        assert_eq!(
+            window.plan(MappingRequest::new(PAGE_SIZE).unwrap()),
+            Err(Errno::NoMemory)
+        );
+        assert_eq!(window, before);
         for base in bases {
             release_page(&mut window, base);
         }
         assert_eq!(window.live_pages(), STD_LOADER_PAGES);
     }
-    assert_eq!(window.next(), STD_BRK_END + WINDOW);
-    let before = window;
-    assert_eq!(
-        window.plan(MappingRequest::new(PAGE_SIZE).unwrap()),
-        Err(Errno::NoMemory)
-    );
-    assert_eq!(window, before);
 }
 
 #[test]
@@ -444,8 +439,8 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     };
 
     assert_eq!(size_of::<mmpolicy::Region>(), 32);
-    assert_eq!(VMA_BYTES, 48 + 38 * 32);
-    assert_eq!(VMA_BYTES, 1264);
+    assert_eq!(VMA_BYTES, 40 + 38 * 32);
+    assert_eq!(VMA_BYTES, 1256);
     const { assert!(VMA_BYTES <= 8 * 1024) };
 
     // --- structural pins: the page table/process stay in static scratch ------

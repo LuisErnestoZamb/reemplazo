@@ -9,13 +9,13 @@
 //! per-page page-table proof runs.
 //!
 //! Anonymous allocation remains deliberately smaller than POSIX `mmap`: the
-//! kernel chooses a monotonically increasing address above the highest loader
-//! page, every mapping is private/anonymous/zero-filled/user-RW, and `munmap`
-//! names one whole mapping. A mapping may have all the memory that is free for
+//! kernel chooses the lowest free place above the highest loader page, with an
+//! unmapped page below it, every mapping is private/anonymous/zero-filled/user-RW,
+//! and `munmap` names one whole mapping, whose addresses can be given out again. A mapping may have all the memory that is free for
 //! programs (`memory::available_for_programs`), so nothing here holds a list of its
-//! pages: the page table is that list. The high-water allocation window is
+//! pages: the page table is that list. The allocation window is
 //! policy only; it is never a pointer-validation envelope. There are no file mappings,
-//! hints, protection changes, partial unmaps, or VMA reuse yet.
+//! hints, protection changes, or partial unmaps yet.
 //!
 //! On termination (`sched::exit`, `exit_current`, `on_user_fault`) the
 //! scheduler drains a dying process's live mappings through `teardown_pid`,
@@ -103,7 +103,7 @@ pub(in crate::userland) struct ProcessMm {
     /// and mmap mappings can share every parent level. Which ones they are is in
     /// the page tables themselves.
     table_count: usize,
-    /// The pure allocation policy: both no-reuse high-water marks, live-page
+    /// The pure allocation policy: the window, the live-page
     /// counts, and the VMA array live in `mmpolicy` so the rules are
     /// host-testable. In particular, `vmas.surface_next()` is the only surface
     /// band cursor; there is no kernel-side duplicate that could drift.
@@ -163,7 +163,7 @@ impl ProcessMm {
             };
         }
 
-        // The coarse PCB extent is used only to derive the no-reuse allocation
+        // The coarse PCB extent is used only to derive the allocation
         // window. It never becomes a validation VMA.
         let window = mmpolicy::mapping_window(
             USER_BASE,
@@ -553,8 +553,9 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
 
     // The policy has a free VMA slot and addresses for it. They are taken
     // before the first page, because other threads of the process may map
-    // meanwhile. The address is the high-water mark, so it is never one that
-    // was used before.
+    // meanwhile. They may be those of a released mapping: `sys_munmap` clears
+    // its entries before anybody else runs, and an entry that is still there
+    // would be refused below (`AlreadyMapped`).
     let reserved = irq.with_state(slot_idx, |mm| {
         let Some(mm) = mm else {
             return Err(super::EPERM);
@@ -592,7 +593,8 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
             })
         };
         if let Err(errno) = mapped {
-            // Give all of it back; only the addresses are gone.
+            // Give all of it back. Nobody else maps before the pages are gone:
+            // the timer comes in between them, and switches to nobody.
             irq.with_state(slot_idx, |mm| {
                 if let Some(mm) = mm
                     && let Ok(request) = UnmapRequest::new(start, len)
@@ -673,7 +675,9 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
     }
 
     // Drop the mapping from the policy's bookkeeping, and from what the pointer
-    // validator sees, before the destructive commit.
+    // validator sees, before the destructive commit. Its addresses are free for
+    // another mapping from here on, but no other thread runs until this call is
+    // over, and by then the pages are gone and their translations too.
     let released = irq.with_state(slot_idx, |mm| {
         let mm = mm.ok_or(EFAULT)?;
         mm.vmas.release(release).map_err(|errno| errno.code())?;
