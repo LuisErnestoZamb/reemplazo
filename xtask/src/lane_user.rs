@@ -101,11 +101,11 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 46] = [
 /// The `smoke-user` **std step**'s marker chain (issue #17), in emission
 /// order: the network-free `demo` boot prefix (the same nine boot markers
 /// `stdhello-test` asserts), the ELF/entry proof, then the markers
-/// the patched-`std` consumer prints itself, then the kernel's exit
-/// marker. The consumer is `user/stdpal/examples/std-smoke.rs`, staged
+/// the patched-`std` consumer prints itself (`STD_RT_OK` comes from `std-rt`,
+/// which it starts), then the kernel's exit marker. The consumer is `user/stdpal/examples/std-smoke.rs`, staged
 /// through `user/stdpal/link-harness/run.py --emit` — the ONE link gate
 /// (issue #11) — so a `e_entry=0` husk can never reach this chain.
-pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 25] = [
+pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 28] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -129,9 +129,34 @@ pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 25] = [
     "STD_STDIN_OK",
     "STD_ARGS_OK",
     "STD_SYNC_OK",
+    "STD_RT_OK",
+    "STD_PROCESS_OK",
+    "STD_PIPE_OK",
     "STD_LINKED_EXIT_OK",
     "USER_RETURN_OK",
 ];
+
+/// The examples of `user/stdpal` in the std step's image, and the module file of
+/// each. The kernel boots `init` and leaves `hello` to be started as `/GIT.ELF`.
+const SMOKE_USER_STD_MODULES: [(&str, &str); 2] =
+    [("std-smoke", "init.elf"), ("std-rt", "hello.elf")];
+
+/// The std step's `grub.cfg`: the staged one with the modules it lacks. `None`
+/// without a place to put them.
+fn std_grub_cfg(mut cfg: String) -> Option<String> {
+    for line in [
+        "module2 /boot/init.elf init",
+        "module2 /boot/demo.flag demo",
+    ] {
+        if !cfg.contains(line) {
+            cfg = cfg.replacen("    boot\n", &format!("    {line}\n    boot\n"), 1);
+        }
+        if !cfg.contains(line) {
+            return None;
+        }
+    }
+    Some(cfg)
+}
 
 /// What the std step types at `STD_STDIN_WAITING`, as QEMU's key names: `TYPED`
 /// in `user/stdpal/examples/std-smoke.rs`, and Enter.
@@ -178,7 +203,9 @@ pub(crate) fn smoke_user(root: &Path) -> bool {
 /// `user/stdpal/link-harness/run.py --emit`, which runs the ONE link
 /// gate (non-zero `e_entry`, 64 KiB floor, the `std-linked.ld` overlay is
 /// the only accepted script) and the ISA scan before the ELF is written
-/// into the staged `hello` module slot. The ISO is then restaged with the
+/// as the `init` module, which the kernel boots before `hello`. The `hello`
+/// slot gets `examples/std-rt.rs`, a program with an ordinary `fn main` that
+/// the consumer starts as `/GIT.ELF`. The ISO is then restaged with the
 /// network-free `demo` flag — the same flag `iso_stdhello` uses — and
 /// reassembled by `grub-mkrescue` in the tools container, because a
 /// module added after `grub-mkrescue` is not in the image (the build.rs
@@ -197,17 +224,19 @@ fn smoke_user_std(root: &Path) -> bool {
     };
     let stdpal = uroot.join("user/stdpal");
     let iso_root = root.join("target/iso-root");
-    let emit = iso_root.join("boot/hello.elf");
     let run_py = stdpal.join("link-harness/run.py");
-    let emit_str = emit.display().to_string();
     let run_str = run_py.display().to_string();
-    if !sh(
-        root,
-        "python3",
-        &[&run_str, "--emit", &emit_str, "--example", "std-smoke"],
-    ) {
-        eprintln!("smoke-user-std: the link gate did not accept the consumer");
-        return false;
+    for (example, module) in SMOKE_USER_STD_MODULES {
+        let emit = iso_root.join("boot").join(module);
+        let emit_str = emit.display().to_string();
+        if !sh(
+            root,
+            "python3",
+            &[&run_str, "--emit", &emit_str, "--example", example],
+        ) {
+            eprintln!("smoke-user-std: the link gate did not accept {example}");
+            return false;
+        }
     }
     // Network-free `demo` flag: the consumer proves `std`, not the net
     // stack (the same staging `iso_inner`'s demo branch performs, done
@@ -228,19 +257,10 @@ fn smoke_user_std(root: &Path) -> bool {
         eprintln!("smoke-user-std: the staged grub.cfg carries no hello module");
         return false;
     }
-    let cfg = if cfg.contains("module2 /boot/demo.flag demo") {
-        cfg
-    } else {
-        cfg.replacen(
-            "    boot\n",
-            "    module2 /boot/demo.flag demo\n    boot\n",
-            1,
-        )
-    };
-    if !cfg.contains("module2 /boot/demo.flag demo") {
+    let Some(cfg) = std_grub_cfg(cfg) else {
         eprintln!("smoke-user-std: base grub.cfg has no boot insertion point");
         return false;
-    }
+    };
     if let Err(e) = std::fs::write(&cfg_path, cfg) {
         eprintln!("smoke-user-std: cannot write {}: {e}", cfg_path.display());
         return false;
@@ -1042,7 +1062,7 @@ mod tests {
     /// here or the consumer's `println!`s — turns this red.
     #[test]
     fn smoke_user_std_chain_is_pinned_in_emission_order() {
-        let expected: [&str; 25] = [
+        let expected: [&str; 28] = [
             "BOOT_OK",
             "VGA_OK",
             "FB_OK",
@@ -1066,6 +1086,9 @@ mod tests {
             "STD_STDIN_OK",
             "STD_ARGS_OK",
             "STD_SYNC_OK",
+            "STD_RT_OK",
+            "STD_PROCESS_OK",
+            "STD_PIPE_OK",
             "STD_LINKED_EXIT_OK",
             "USER_RETURN_OK",
         ];
@@ -1087,7 +1110,18 @@ mod tests {
                 .iter()
                 .all(|marker| marker.starts_with("STD_"))
         );
-        assert_eq!(exit - run, 14);
+        assert_eq!(exit - run, 17);
+    }
+
+    #[test]
+    fn the_std_step_adds_its_modules_once() {
+        let base = "menuentry {\n    module2 /boot/hello.elf hello\n    boot\n}\n";
+        let cfg = std_grub_cfg(base.to_string()).expect("a place for the modules");
+        assert_eq!(cfg.matches("module2 /boot/init.elf init\n").count(), 1);
+        assert_eq!(cfg.matches("module2 /boot/demo.flag demo\n").count(), 1);
+        assert!(cfg.ends_with("demo\n    boot\n}\n"));
+        assert_eq!(std_grub_cfg(cfg.clone()), Some(cfg));
+        assert_eq!(std_grub_cfg("menuentry {\n}\n".to_string()), None);
     }
 
     /// The step must be **wired**, not merely implemented: `smoke_user`
