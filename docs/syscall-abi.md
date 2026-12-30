@@ -488,8 +488,11 @@ the table above records.
 - **60 `pipe_create`** requires `out_len == 16` and writes two little-endian
   `u64` descriptors, read end first and write end second. Each fd is tagged
   `0x8000_0000 | (index << 1) | end` (`end` 0 read / 1 write), disjoint from
-  volume descriptors. A pipe holds 4096 bytes. There is no limit of their number:
-  their memory is that for programs, and without any the call is `ENOMEM`. Spawn inheritance gives each end at most one creator plus one
+  volume descriptors. A pipe holds a power of two of 4096 to 65536 bytes:
+  the largest one in 1/256 of the memory that is free for programs when it is made
+  (65536 from 16 MiB free), and it does not change. There is no limit of their
+  number: their memory is that for programs, and the call is `ENOMEM` when that
+  many bytes cannot be had in one piece. Spawn inheritance gives each end at most one creator plus one
   child owner. Pipe reads use `EAGAIN` while empty with a live writer and `0`
   at EOF; writes may be short, return `EAGAIN` when full, and return `EPERM`
   after every reader closes.
