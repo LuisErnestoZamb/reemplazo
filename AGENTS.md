@@ -39,7 +39,7 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 
 - **Never build with `-C target-cpu=native`** or any host-feature detection: the build host is a modern Mac, the target is a T7400. Native code will emit SSE4+/AVX and die with SIGILL on the target. Pin the baseline explicitly (x86-64-v1 / no SSE4+ flags) and prefer `x86_64-unknown-none` (rustup-installable, `no_std`) over ad-hoc targets.
 - **Don't replace the MacBook2,1 BIOS boot path with an x86_64 UEFI bootloader or ESP.** Firmware is 32-bit EFI in BIOS-emulation mode; the reference boot chain is GRUB i386-pc → kernel, and `x86_64-unknown-uefi` is the wrong path **for that machine**. UEFI x86-64 is needed for modern machines (D-60, issue #22); it and AArch64 are additive milestones tracked in issues #21 and #22; they must not replace or weaken the reference BIOS build and tests.
-- **Don't assume headroom.** 2.9 GB RAM and a 5400 rpm disk rule out heavyweight runtimes, large indexes, and chatty logging at rest.
+- **Don't assume headroom, and don't hard-code it.** Size memory from what the machine reports (issue #90), not from the MacBook's 2.9 GB. Keep the resident cost at rest small on every machine (5400 rpm disk, little RAM): no heavy runtimes at boot, no chatty logging at rest.
 - **Networking is on the early critical path** (not "later"): clone/push vs GitHub, sshd, and the network installer all need sky2 → DHCP → DNS → TCP/IP → TLS 1.2+ / ssh (GitHub rejects legacy sha1 ssh-rsa). Prioritize the network stack accordingly.
 
 ## Model routing policy
@@ -142,6 +142,12 @@ Each line is a rule that still holds. The ledger's history is in `git log`.
 - **Minimum memory and CPU** is the purpose (D-37). Proven crates first; a
   from-scratch part only where no crate fits. Adding or removing an OS subsystem
   needs the operator's confirmation before the change.
+- **Per-process memory grows with the machine** (operator, 2026-12-29; issue #90).
+  A process's data, tables and mmap size come from the RAM the firmware reports,
+  with a global kernel ceiling and an explicit error when a limit is reached. The
+  fixed 512 KiB cap (`MAX_USER_PAGES`) is temporary: new code must not copy that
+  number, and the MacBook2,1 is the reference, not the only size the code may
+  assume.
 - **Excluded for good** (D-38): POSIX signals, swap or paging to disk,
   termios/PTY as a POSIX API, fork with copy-on-write, full locale support,
   syslog/journald, and the full POSIX binary ABI. A new decision is needed to
