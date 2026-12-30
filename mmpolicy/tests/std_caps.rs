@@ -7,8 +7,11 @@
 //! than the measured marginal cycle.
 
 use core::mem::size_of;
+mod common;
+
+use common::{Set, new_set};
 use mmpolicy::{
-    Errno, KERNEL_STACK_BYTES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_SURFACE_SPAN_BYTES,
+    Errno, KERNEL_STACK_BYTES, MAPPING_GUARD_BYTES, MAX_MAPPING_BYTES, MAX_SURFACE_SPAN_BYTES,
     MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, RegionKind,
     USER_REGION_BYTES, UnmapRequest, VmaSet, max_pt_frames_for_span,
     max_table_frames_for_adjacent_spans, table_frame_inventory_admits,
@@ -19,16 +22,15 @@ const USER_END: u64 = USER_BASE + (1 << 30);
 const STD_BRK_END: u64 = USER_BASE + 9 * PAGE_SIZE;
 const STD_STACK_BASE: u64 = USER_END - 4 * PAGE_SIZE;
 const STD_LOADER_PAGES: usize = 12;
-const STD_LOADER_VMAS: usize = 4;
 const STD_PEAK_ANONYMOUS: usize = 8;
 const WORKLOAD_CYCLES: u64 = 96;
 
-fn std_vm_set() -> VmaSet {
+fn std_vm_set() -> Set {
     std_vm_set_in(MAX_WINDOW_SPAN)
 }
 
-fn std_vm_set_in(window: u64) -> VmaSet {
-    let mut vmas = VmaSet::new(STD_BRK_END, STD_BRK_END + window);
+fn std_vm_set_in(window: u64) -> Set {
+    let mut vmas = new_set(STD_BRK_END, STD_BRK_END + window);
     vmas.insert_fixed(USER_BASE + PAGE_SIZE, 5 * PAGE_SIZE, RegionKind::Loader)
         .expect("five-page text PT_LOAD");
     vmas.insert_fixed(USER_BASE + 6 * PAGE_SIZE, PAGE_SIZE, RegionKind::Loader)
@@ -41,7 +43,7 @@ fn std_vm_set_in(window: u64) -> VmaSet {
     vmas
 }
 
-fn reserve(vmas: &mut VmaSet, pages: u64) -> u64 {
+fn reserve(vmas: &mut Set, pages: u64) -> u64 {
     let request = MappingRequest::new(pages * PAGE_SIZE).expect("valid mapping");
     let plan = vmas.plan(request).expect("mapping must be admitted");
     let base = plan.base();
@@ -49,7 +51,7 @@ fn reserve(vmas: &mut VmaSet, pages: u64) -> u64 {
     base
 }
 
-fn release_page(vmas: &mut VmaSet, base: u64) {
+fn release_page(vmas: &mut Set, base: u64) {
     let request = UnmapRequest::new(base, PAGE_SIZE).expect("valid unmap");
     let plan = vmas.find_release(request).expect("live mapping");
     vmas.release(plan).expect("exact release");
@@ -87,7 +89,7 @@ fn pt_load_charge(segments: &[(u64, u64)]) -> (usize, usize, usize) {
 }
 
 #[test]
-fn std_elf_extents_and_runtime_demand_pin_the_page_and_vma_caps() {
+fn std_elf_extents_and_runtime_demand_pin_the_page_caps() {
     let measured = [(0x1000, 17_509), (0x6000, 1_803), (0x7000, 6_272)];
     let extents = measured.map(|(offset, memsz)| {
         let first = offset / PAGE_SIZE * PAGE_SIZE;
@@ -109,11 +111,6 @@ fn std_elf_extents_and_runtime_demand_pin_the_page_and_vma_caps() {
     assert_eq!(STD_LOADER_PAGES + STD_PEAK_ANONYMOUS, 20);
     assert_eq!(MAX_MAPPING_BYTES, USER_REGION_BYTES);
 
-    // Four loader/stack VMAs and two surface VMAs share the array with four
-    // times the measured eight-mapping anonymous peak (Vec/String growth,
-    // HashMap resize, and format! output, including realloc's old+new peak).
-    assert_eq!(MAX_LIVE_VMAS, STD_LOADER_VMAS + 2 + 4 * STD_PEAK_ANONYMOUS);
-    assert_eq!(MAX_LIVE_VMAS, 38);
     // The window is what the surfaces and the guard leave of the region.
     assert_eq!(MAX_WINDOW_SPAN, (1024 - 16 - 2) * 1024 * 1024);
 }
@@ -132,34 +129,13 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
     // window but the page below it, in one mapping, beside its loader and stack.
     let mut pages = std_vm_set();
     reserve(&mut pages, MAX_WINDOW_SPAN / PAGE_SIZE - 1);
-    let before = pages;
+    let before = pages.clone();
     assert_eq!(
         pages.plan(MappingRequest::new(PAGE_SIZE).unwrap()),
         Err(Errno::NoMemory)
     );
     assert_eq!(pages, before);
     assert_eq!(Errno::NoMemory.code(), -12);
-
-    // Four fixed + two surface + 32 anonymous VMAs fill all 38 slots without
-    // confusing the independent surface-page budget with live anonymous pages.
-    let mut slots = std_vm_set();
-    let surface_base = slots.limit();
-    slots.insert_surface(surface_base, PAGE_SIZE).unwrap();
-    slots
-        .insert_surface(surface_base + PAGE_SIZE, PAGE_SIZE)
-        .unwrap();
-    for _ in 0..(4 * STD_PEAK_ANONYMOUS) {
-        reserve(&mut slots, 1);
-    }
-    assert_eq!(slots.regions().iter().filter(|r| r.is_live()).count(), 38);
-    assert_eq!(slots.live_pages(), 12 + 32);
-    assert_eq!(slots.surface_pages(), 2);
-    let before = slots;
-    assert_eq!(
-        slots.plan(MappingRequest::new(PAGE_SIZE).unwrap()),
-        Err(Errno::NoMemory)
-    );
-    assert_eq!(slots, before);
 
     // A workload cycle conservatively maps eight pages concurrently and then
     // frees them. A window with exactly those eight and a guard below each is
@@ -172,7 +148,7 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
             *base = reserve(&mut window, 1);
         }
         assert_eq!(window.live_pages(), STD_LOADER_PAGES + STD_PEAK_ANONYMOUS);
-        let before = window;
+        let before = window.clone();
         assert_eq!(
             window.plan(MappingRequest::new(PAGE_SIZE).unwrap()),
             Err(Errno::NoMemory)
@@ -267,7 +243,8 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // the code does **not** update or validate the constant: only a release-derived
     // disassembly gate detects real frame/call-chain drift. The structural pins
     // further down cover only their named source shapes, not unrelated codegen.
-    const VMA_BYTES: usize = size_of::<VmaSet>();
+    // In the kernel its memory is a type without a size.
+    const VMA_BYTES: usize = size_of::<VmaSet<()>>();
 
     // --- measured release frames -------------------------------------------
     const ELF_PARSE_BYTES: usize = 792;
@@ -439,8 +416,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     };
 
     assert_eq!(size_of::<mmpolicy::Region>(), 32);
-    assert_eq!(VMA_BYTES, 40 + 38 * 32);
-    assert_eq!(VMA_BYTES, 1256);
+    assert_eq!(VMA_BYTES, 48 + 19 * 32);
     const { assert!(VMA_BYTES <= 8 * 1024) };
 
     // --- structural pins: the page table/process stay in static scratch ------
@@ -489,22 +465,12 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         );
     }
     let kernel_mm = include_str!("../../kernel/src/userland/mm.rs");
-    for required in [
-        "static MM_SCRATCH: MmScratchCell",
-        "surface_policy_check: VmaSet",
-    ] {
-        assert!(
-            kernel_mm.contains(required),
-            "kernel mm scratch declaration is missing: {required}"
-        );
-    }
     for forbidden in [
         // One entry for each page of a mapping has no bound (issue #90).
         "let mut frames = [",
         "let mut ptes = [",
         "let mut releases = [",
         "let mut captured = [",
-        "let mut policy_check = mm.vmas;",
     ] {
         assert!(
             !kernel_mm.contains(forbidden),
@@ -792,16 +758,15 @@ fn a_std_thread_costs_one_mapping_and_no_process_has_a_number_of_them() {
     let mut vmas = std_vm_set();
     let pages = vmas.live_pages();
     let mut stacks = Vec::new();
-    // Until the mappings of a process are used up, which is a cap of its own.
+    // Until the addresses of the process are used up.
     while let Ok(plan) = vmas.plan(MappingRequest::new(PAGES_PER_STD_THREAD * PAGE_SIZE).unwrap()) {
         stacks.push(plan.base());
         vmas.reserve(plan).unwrap();
     }
-    assert_eq!(
-        stacks.len(),
-        MAX_LIVE_VMAS - 4,
-        "beside the loader and stack"
-    );
+    let place = PAGES_PER_STD_THREAD * PAGE_SIZE + MAPPING_GUARD_BYTES;
+    assert_eq!(stacks.len() as u64, MAX_WINDOW_SPAN / place);
+    // Their list costs nothing: they are all alike.
+    assert_eq!(vmas.table_size_for_test(), (1, 1));
     assert_eq!(
         vmas.live_pages(),
         pages + stacks.len() * PAGES_PER_STD_THREAD as usize

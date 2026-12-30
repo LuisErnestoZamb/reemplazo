@@ -142,7 +142,7 @@ lists the errno values the handler can actually return.
 | 29 | `log_read` | `seq: u64, buf: *mut u8, len: u64` | `512` (one record) | `-1` `EINVAL`, `-2` `EFAULT` |
 | 30 | `key_read` | — | one key event, `0` when none is waiting | `-13` `EPERM` |
 | 31 | `mmap` | `len: u64` | the mapping's base address | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
-| 32 | `munmap` | `address: u64, len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 32 | `munmap` | `address: u64, len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 33 | `gfx_surface_create` | `width: u64, height: u64` | opaque surface handle | `-1` `EINVAL`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 34 | `gfx_surface_map` | `handle: i64` | page-aligned user VA of the first pixel | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 35 | `gfx_surface_read` | `handle: i64, offset: u64, buf: *mut u8, len: u64` | bytes copied | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
@@ -307,6 +307,14 @@ the table above records.
   the mapping lives (`mmpolicy::MAPPING_GUARD_BYTES`): `std` relies on it as the
   guard of each thread's stack. What `munmap` releases can be given out again, so
   the addresses limit what a process maps at one time and not in its whole life.
+  There is no limit of their number (`mmpolicy::mappings`): the kernel's list of them
+  takes memory for programs too, and without any `mmap` is `ENOMEM`. Neighbours of
+  the same length are one entry of that list, but they stay mappings of their own.
+- **32 `munmap`** releases one whole mapping, named by its address and the length
+  that was asked for; anything else is `EINVAL`. One between others of its length may
+  need a frame for the kernel's list. It may come from the part that the kernel
+  keeps, so only a machine without a single free frame answers `ENOMEM`, and then
+  the mapping is still there.
 - **33–36 `gfx_surface_*`** manage kernel-owned, zero-filled pixel frames. Pixels are
   packed row-major, four bytes per pixel with no row padding, using the native
   `0x00RRGGBB` little-endian representation. Dimensions are nonzero and capped at
@@ -315,8 +323,7 @@ the table above records.
   pages more; for all processes together the limit is the memory
   (`ENOMEM`). The addresses of a
   process's surfaces are never used again: all it ever maps has to fit in 4096
-  pages, so a surface that comes and goes should be mapped once and kept. These caps are independent of the anonymous budget,
-  although every mapped surface consumes one of the same 16 VMA slots.
+  pages, so a surface that comes and goes should be mapped once and kept. These caps are independent of the anonymous mappings.
   Handles are tagged `0xC000_0000 | (generation << 32) | index`. The tag check
   is one-directional: volume and socket handles cannot decode as surfaces, but
   a surface handle also satisfies the broad fs/socket tag tests, so fs/net's
@@ -424,11 +431,11 @@ the table above records.
   output range is validated.
 - **51 `mem_map_aligned`** accepts a nonzero length, a nonzero power-of-two
   alignment, and `flags == 0` (the only currently defined value). Alignments up
-  to 4096 use `mmap` directly. Larger alignments use a bounded padded backing
-  mapping and record its exact base/length per pid; `munmap` (32) with the
-  returned aligned address and the original `len` releases that whole backing
-  mapping, never a partial extent. Unknown flags/alignment and arithmetic
-  overflow are `EINVAL`; mapping/table exhaustion is `ENOMEM`.
+  to 4096 are those of `mmap`. With a larger one the mapping is at the lowest free
+  multiple of it, without padding, and otherwise like one of `mmap`: `munmap` (32)
+  with the returned address and the original `len` releases it. Unknown
+  flags/alignment and a `len + align - 4096` above 1 GiB are `EINVAL`; no memory or
+  no place is `ENOMEM`.
 - **52 `thread_create`** creates one context in the calling process: the same
   CR3/VMAs and descriptor tables, but an independent 16 KiB kernel stack,
   caller-supplied user stack, FPU image, saved frame, FS base, and positive
@@ -766,12 +773,10 @@ user address into a pointer. The contract every syscall obeys:
 The **region model behind rule 3 is a real per-process VMA list** (landed in UAL-4a,
 commit `64b15f3`) — the allocator owns one `mmpolicy::VmaSet` per process (every loader
 `PT_LOAD` extent, the stack, every live `mmap`, and every mapped shared surface),
-the scheduler republishes it on every context switch, and the mapping/unmapping
-calls republish it after each commit.
+and every context switch tells the validator whose list is valid. The validator asks
+that list itself and has no copy (issue #94).
 `kernel/src/userland/userptr.rs` is the authority for that contract and for the
-validation itself; the legacy coarse two-envelope entry point
-(`userptr::set_vm`) is deliberately refused so a fabricated envelope can never
-become a second source of truth.
+validation itself.
 
 One consequence of the real list is worth stating explicitly: a buffer that
 straddles two **adjacent** VMA extents is now `EFAULT`, where the old coarse

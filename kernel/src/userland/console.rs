@@ -114,25 +114,6 @@ pub(in crate::userland) fn claim_or_check() -> i64 {
     }
 }
 
-/// Hito-1 compatibility bridge: `userptr::set_vm` no longer accepts this
-/// coarse envelope; it clears the validation state, so this call cannot grant
-/// access to anything. The scheduler publishes the real VMA list on every
-/// context switch, and `mmap`/`munmap` republish it after each commit. This
-/// bridge is therefore a fail-closed no-op, kept only for hito-1 compatibility.
-fn ensure_user_vm() {
-    if userptr::vm() != userptr::Vm::NONE {
-        return;
-    }
-    let end = crate::memory::USER_END;
-    let stack = crate::memory::USER_STACK_SIZE;
-    userptr::set_vm(userptr::Vm {
-        brk_base: crate::memory::USER_BASE,
-        brk_end: end.saturating_sub(stack),
-        stack_base: end.saturating_sub(stack),
-        stack_end: end,
-    });
-}
-
 // --- Bounded kernel input line discipline --------------------------------
 /// Bytes kept per line. Matches the shell's 512-byte cap only loosely —
 /// user commands are short, and a smaller cap keeps the static tiny.
@@ -427,7 +408,6 @@ pub fn dispatch_extra(nr: u64, args: [u64; 6]) -> Option<i64> {
     // context switch, and `mmap`/`munmap` republish it after each commit, so
     // a user buffer is usable from the very first syscall. This call is kept
     // only as the hito-1 compatibility bridge; it can no longer grant access.
-    ensure_user_vm();
     let ret = match nr {
         NR_READ => sys_read(args[0], args[1], args[2]),
         NR_KEY_READ => sys_key_read(),

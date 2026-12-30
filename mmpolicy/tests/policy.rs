@@ -4,40 +4,43 @@
 //! pure policy, so these assertions are exactly the rules the kernel's
 //! `sys_mmap`/`sys_munmap` implement.
 
+mod common;
+
+use common::{Set, new_set};
 use mmpolicy::{
-    ClientFrame, Errno, FaultResume, MAPPING_GUARD_BYTES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES,
-    MAX_SURFACE_HANDLE_GENERATION, MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING,
-    MAX_SURFACE_PAGES_PER_PROCESS, MAX_SURFACE_SPAN_BYTES, MAX_WINDOW_GENERATION, MAX_WINDOWS,
-    MappingRequest, PAGE_SIZE, Region, RegionKind, STACK_GUARD_BYTES, SURFACE_HANDLE_INDEX_MASK,
-    SURFACE_HANDLE_TAG, SurfaceInfo, UnmapRequest, VmaSet, WINDOW_GENERATION_EXHAUSTED,
-    WINDOW_TITLE_CAP, WindowRect, checked_mapping_end, checked_surface_info, client_frame,
-    client_frame_avoids_console_band, client_frame_fits, console_band_rows, decode_i32,
-    fault_resume, mapping_len, mapping_window, ranges_overlap, retire_window_generation,
-    surface_handle_decode, surface_handle_encode, surface_handle_generation_is_usable, text_scale,
-    title_fits, title_is_printable_ascii, window_generation_is_usable, window_id_decode,
-    window_id_encode,
+    ClientFrame, Errno, FaultResume, MAPPING_GUARD_BYTES, MAX_LIVE_SURFACES, MAX_LOADER_EXTENTS,
+    MAX_MAPPING_BYTES, MAX_SURFACE_HANDLE_GENERATION, MAX_SURFACE_MAPPING_BYTES,
+    MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_PROCESS, MAX_SURFACE_SPAN_BYTES,
+    MAX_WINDOW_GENERATION, MAX_WINDOWS, MappingRequest, PAGE_SIZE, Region, RegionKind,
+    STACK_GUARD_BYTES, SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG, SurfaceInfo, UnmapRequest,
+    WINDOW_GENERATION_EXHAUSTED, WINDOW_TITLE_CAP, WindowRect, checked_mapping_end,
+    checked_surface_info, client_frame, client_frame_avoids_console_band, client_frame_fits,
+    console_band_rows, decode_i32, fault_resume, mapping_len, mapping_window, ranges_overlap,
+    retire_window_generation, surface_handle_decode, surface_handle_encode,
+    surface_handle_generation_is_usable, text_scale, title_fits, title_is_printable_ascii,
+    window_generation_is_usable, window_id_decode, window_id_encode,
 };
 
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 30);
 
 /// A VMA set whose window is `limit_pages` pages wide.
-fn set(limit_pages: u64) -> VmaSet {
-    VmaSet::new(USER_BASE, USER_BASE + limit_pages * PAGE_SIZE)
+fn set(limit_pages: u64) -> Set {
+    new_set(USER_BASE, USER_BASE + limit_pages * PAGE_SIZE)
 }
 
 /// Where the first mapping of a [`set`] goes: above its guard.
 const FIRST: u64 = USER_BASE + MAPPING_GUARD_BYTES;
 
 /// Release the whole mapping of `pages` pages at `base`.
-fn release(set: &mut VmaSet, base: u64, pages: u64) {
+fn release(set: &mut Set, base: u64, pages: u64) {
     let request = UnmapRequest::new(base, pages * PAGE_SIZE).expect("valid request");
     let plan = set.find_release(request).expect("mapping found");
     set.release(plan).expect("mapping released");
 }
 
 /// Reserve one mapping of `pages` pages and return its base address.
-fn reserve(set: &mut VmaSet, pages: u64) -> u64 {
+fn reserve(set: &mut Set, pages: u64) -> u64 {
     let request = MappingRequest::new(pages * PAGE_SIZE).expect("valid request");
     let plan = set.plan(request).expect("mapping planned");
     let base = plan.base();
@@ -147,26 +150,15 @@ fn unmap_request_rejects_a_bad_length() {
 
 // --- VMA and page budgets ---------------------------------------------------
 
-#[test]
-fn vma_cap_refuses_a_mapping_beyond_the_process_budget() {
-    let mut vmas = set(2 * MAX_LIVE_VMAS as u64 + 1);
-    for _ in 0..MAX_LIVE_VMAS {
-        reserve(&mut vmas, 1);
-    }
-    assert_eq!(vmas.live_pages(), MAX_LIVE_VMAS);
-    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
-    assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
-}
-
 /// Issue #90: neither one mapping nor all of a process's have a limit of pages.
 /// What ends them here is the addresses; the memory is `mmpolicy::budget`'s.
 #[test]
 fn a_process_may_map_all_of_its_window() {
     let window = 1000 * 256;
-    let mut vmas = VmaSet::new(USER_BASE, USER_BASE + window * PAGE_SIZE);
+    let mut vmas = new_set(USER_BASE, USER_BASE + window * PAGE_SIZE);
     // One page is the guard of the first mapping.
     let request = MappingRequest::new(window * PAGE_SIZE).expect("valid request");
-    let before = vmas;
+    let before = vmas.clone();
     assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
     assert_eq!(vmas, before);
     reserve(&mut vmas, window - 3);
@@ -179,25 +171,15 @@ fn a_process_may_map_all_of_its_window() {
 // --- VMA bookkeeping --------------------------------------------------------
 
 #[test]
-fn region_slots_are_reused_after_release() {
+fn addresses_are_reused_after_release() {
     let mut vmas = set(16);
     let first = reserve(&mut vmas, 1);
     let second = reserve(&mut vmas, 1);
-    let request = UnmapRequest::new(first, PAGE_SIZE).expect("valid request");
-    let plan = vmas.find_release(request).expect("mapping found");
-    assert_eq!(plan.region_index(), 0);
-    let released = vmas.release(plan).expect("mapping released");
-    assert_eq!(released.base(), first);
-    assert_eq!(vmas.regions()[0], Region::EMPTY);
-    assert!(vmas.regions()[1].is_live());
-
-    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
-    let plan = vmas.plan(request).expect("mapping planned");
-    assert_eq!(plan.region_index(), 0, "the freed slot is reused");
-    assert_eq!(plan.base(), first, "and so are its addresses");
-    vmas.reserve(plan).expect("mapping reserved");
-    assert_eq!(vmas.regions()[0].base(), first);
-    assert_eq!(vmas.regions()[1].base(), second);
+    release(&mut vmas, first, 1);
+    assert!(!vmas.contains(first, first + PAGE_SIZE));
+    assert!(vmas.contains(second, second + PAGE_SIZE));
+    assert_eq!(reserve(&mut vmas, 1), first, "its addresses are used again");
+    assert!(vmas.contains(first, first + PAGE_SIZE));
 }
 
 #[test]
@@ -237,9 +219,10 @@ fn wrong_length_munmap_is_rejected() {
 fn find_returns_only_the_exact_base_and_requested_length() {
     let mut vmas = set(16);
     let base = reserve(&mut vmas, 1);
-    assert_eq!(vmas.find(base, PAGE_SIZE), Some((0, vmas.regions()[0])));
-    assert_eq!(vmas.find(base + PAGE_SIZE, PAGE_SIZE), None);
-    assert_eq!(vmas.find(base, 2 * PAGE_SIZE), None);
+    let found = vmas.find(base, PAGE_SIZE).unwrap().expect("a live mapping");
+    assert_eq!((found.base, found.requested_len), (base, PAGE_SIZE));
+    assert_eq!(vmas.find(base + PAGE_SIZE, PAGE_SIZE), Ok(None));
+    assert_eq!(vmas.find(base, 2 * PAGE_SIZE), Ok(None));
 }
 
 #[test]
@@ -335,7 +318,7 @@ fn random_reuse_never_overlaps() {
         if !live.is_empty() && random(2) == 0 {
             let (base, pages) = live.swap_remove(random(live.len() as u64) as usize);
             release(&mut vmas, base, pages);
-        } else if live.len() < MAX_LIVE_VMAS {
+        } else {
             let pages = 1 + random(40);
             let request = MappingRequest::new(pages * PAGE_SIZE).expect("valid request");
             // By hand, page by page: is there a place?
@@ -546,7 +529,7 @@ fn ranges_overlap_detects_overlap_and_ignores_adjacency() {
 fn reserve_rejects_a_plan_made_for_another_window() {
     let first = set(16);
     // A different window: the plan's address does not belong to this set.
-    let mut second = VmaSet::new(
+    let mut second = new_set(
         USER_BASE + 0x1000 * PAGE_SIZE,
         USER_BASE + 0x2000 * PAGE_SIZE,
     );
@@ -564,7 +547,7 @@ fn reserve_rejects_a_stale_plan() {
     // Another mapping took the place after the plan was made.
     let other = reserve(&mut vmas, 1);
     assert_eq!(other, plan.base());
-    let before = vmas;
+    let before = vmas.clone();
     assert_eq!(vmas.reserve(plan), Err(Errno::Fault));
     assert_eq!(vmas, before, "the refusal changed nothing");
 }
@@ -578,7 +561,7 @@ fn release_rejects_a_plan_made_for_another_set() {
     let plan = first.find_release(request).expect("mapping found");
     assert_eq!(second.release(plan), Err(Errno::Fault));
     assert_eq!(second.live_pages(), 0);
-    assert!(!second.regions()[0].is_live());
+    assert_eq!(second, set(16));
 }
 
 // --- window exhaustion at the exact limit (hostile gap) ----------------------
@@ -636,7 +619,7 @@ fn drain_of_an_empty_set_is_immediately_done() {
 }
 
 #[test]
-fn drain_pops_every_live_mapping_exactly_once_in_slot_order() {
+fn drain_pops_every_live_mapping_exactly_once_lowest_first() {
     let mut vmas = set(64);
     let first = reserve(&mut vmas, 2);
     let second = reserve(&mut vmas, 1);
@@ -651,9 +634,7 @@ fn drain_pops_every_live_mapping_exactly_once_in_slot_order() {
     vmas.release(release).expect("mapping released");
     assert_eq!(vmas.live_pages(), 5);
 
-    // The popped steps follow slot order: slot 0 (first), then slot 2
-    // (third) — slot 1 was already released. Each step names exactly the
-    // range its mapping occupied.
+    // Each step names exactly the range its mapping occupied.
     let step = vmas
         .drain_next()
         .expect("bookkeeping adds up")
@@ -671,11 +652,11 @@ fn drain_pops_every_live_mapping_exactly_once_in_slot_order() {
     assert_eq!(step.pages(), 3);
 
     // Every live mapping was popped exactly once: two further drains pop
-    // nothing, the live-page count is zero, and no slot is live.
+    // nothing, the live-page count is zero, and the table has no block.
     assert_eq!(vmas.drain_next(), Ok(None));
     assert_eq!(vmas.drain_next(), Ok(None), "a second pass pops nothing");
     assert_eq!(vmas.live_pages(), 0);
-    assert!(vmas.regions().iter().all(|region| !region.is_live()));
+    assert_eq!(vmas.table_size_for_test(), (0, 0));
 }
 
 #[test]
@@ -691,25 +672,15 @@ fn drain_pages_total_matches_the_live_page_count() {
     }
     assert_eq!(vmas.live_pages(), live_before);
 
-    let mut seen_bases = [0u64; MAX_LIVE_VMAS];
+    let mut bases = Vec::new();
     let mut drained_pages = 0usize;
-    let mut steps = 0usize;
     while let Some(step) = vmas.drain_next().expect("bookkeeping adds up") {
-        assert!(steps < MAX_LIVE_VMAS, "at most one step per VMA slot");
-        seen_bases[steps] = step.base();
+        bases.push(step.base());
         drained_pages += step.pages();
-        steps += 1;
     }
     assert_eq!(drained_pages, live_before);
-    for (i, base) in seen_bases[..steps].iter().enumerate() {
-        assert!(
-            !seen_bases[..steps]
-                .iter()
-                .enumerate()
-                .any(|(j, other)| i != j && other == base),
-            "no base is popped twice"
-        );
-    }
+    assert_eq!(bases.len(), 4);
+    assert!(bases.is_sorted_by(|a, b| a < b), "no base is popped twice");
     assert_eq!(vmas.live_pages(), 0);
 }
 
@@ -717,7 +688,7 @@ fn drain_pages_total_matches_the_live_page_count() {
 
 #[test]
 fn unified_list_contains_real_extents_but_not_holes_or_straddles() {
-    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
+    let mut vmas = new_set(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     let text = USER_BASE;
     let data = USER_BASE + 2 * PAGE_SIZE;
     let stack = USER_BASE + 16 * PAGE_SIZE;
@@ -748,10 +719,10 @@ fn unified_list_contains_real_extents_but_not_holes_or_straddles() {
 
 #[test]
 fn fixed_vma_insert_rejects_overlap_and_malformed_extents_atomically() {
-    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
+    let mut vmas = new_set(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     vmas.insert_fixed(USER_BASE, 2 * PAGE_SIZE, RegionKind::Loader)
         .expect("loader inserted");
-    let before = vmas;
+    let before = vmas.clone();
 
     assert_eq!(
         vmas.insert_fixed(USER_BASE + PAGE_SIZE, PAGE_SIZE, RegionKind::Loader),
@@ -785,21 +756,7 @@ fn fixed_vma_insert_rejects_overlap_and_malformed_extents_atomically() {
 }
 
 #[test]
-fn fixed_vmas_share_the_vma_slots_and_the_live_page_count() {
-    let mut full = set(128);
-    full.insert_fixed(USER_BASE - PAGE_SIZE, PAGE_SIZE, RegionKind::Loader)
-        .expect("loader inserted");
-    full.insert_fixed(USER_END, 4 * PAGE_SIZE, RegionKind::Stack)
-        .expect("stack inserted");
-    for _ in 0..(MAX_LIVE_VMAS - 2) {
-        reserve(&mut full, 1);
-    }
-    assert!(full.regions().iter().all(|region| region.is_live()));
-    assert_eq!(
-        full.plan(MappingRequest::new(PAGE_SIZE).expect("valid request")),
-        Err(Errno::NoMemory)
-    );
-
+fn fixed_vmas_share_the_live_page_count() {
     // They count as live pages, and do not limit the others.
     let mut pages = set(1000);
     pages
@@ -811,7 +768,7 @@ fn fixed_vmas_share_the_vma_slots_and_the_live_page_count() {
 
 #[test]
 fn teardown_drains_only_anonymous_vmas_and_retains_fixed_ownership() {
-    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 9 * PAGE_SIZE);
+    let mut vmas = new_set(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 9 * PAGE_SIZE);
     let loader = USER_BASE;
     let stack = USER_END;
     vmas.insert_fixed(loader, PAGE_SIZE, RegionKind::Loader)
@@ -833,8 +790,11 @@ fn teardown_drains_only_anonymous_vmas_and_retains_fixed_ownership() {
     assert_eq!(step.base(), second);
     assert_eq!(vmas.drain_next(), Ok(None));
     assert_eq!(vmas.live_pages(), 5, "loader + stack stay accounted");
-    assert_eq!(vmas.regions()[0].kind(), RegionKind::Loader);
-    assert_eq!(vmas.regions()[1].kind(), RegionKind::Stack);
+    assert!(
+        vmas.fixed()
+            .map(Region::kind)
+            .eq([RegionKind::Loader, RegionKind::Stack])
+    );
     assert!(vmas.contains(loader, loader + PAGE_SIZE));
     assert!(vmas.contains(stack, stack + 4 * PAGE_SIZE));
     assert!(!vmas.contains(first, first + PAGE_SIZE));
@@ -844,8 +804,8 @@ fn teardown_drains_only_anonymous_vmas_and_retains_fixed_ownership() {
 fn drain_rejects_a_non_page_multiple_mapped_len_without_mutating_state() {
     let mut vmas = set(16);
     reserve(&mut vmas, 1);
-    vmas.hostile_override_for_test(0, PAGE_SIZE + 1, 1);
-    let before = vmas;
+    vmas.hostile_override_for_test(PAGE_SIZE + 1, 1);
+    let before = vmas.clone();
 
     assert_eq!(vmas.drain_next(), Err(Errno::Fault));
     assert_eq!(vmas, before, "a rejected drain must not pop or wrap");
@@ -856,8 +816,8 @@ fn drain_rejects_a_non_page_multiple_mapped_len_without_mutating_state() {
 fn drain_rejects_live_pages_underflow_without_wrapping() {
     let mut vmas = set(16);
     reserve(&mut vmas, 1);
-    vmas.hostile_override_for_test(0, PAGE_SIZE, 0);
-    let before = vmas;
+    vmas.hostile_override_for_test(PAGE_SIZE, 0);
+    let before = vmas.clone();
 
     assert_eq!(vmas.drain_next(), Err(Errno::Fault));
     assert_eq!(vmas.live_pages(), 0, "no usize underflow wrap");
@@ -875,7 +835,6 @@ fn surface_insert_release_round_trip_preserves_anonymous_accounting() {
         .expect("surface inserted");
     assert_eq!(region.kind(), RegionKind::Surface);
     assert!(region.is_surface());
-    assert!(!region.is_anonymous());
     assert!(vmas.contains(base + 1, base + 4 * PAGE_SIZE));
     assert_eq!(vmas.surface_pages(), 4);
     assert_eq!(vmas.live_pages(), 0);
@@ -884,7 +843,7 @@ fn surface_insert_release_round_trip_preserves_anonymous_accounting() {
         FIRST
     );
 
-    let before = vmas;
+    let before = vmas.clone();
     assert_eq!(
         vmas.release_surface(base, PAGE_SIZE),
         Err(Errno::Invalid),
@@ -915,7 +874,7 @@ fn a_full_screen_surface_fits_the_surface_cap() {
     )
     .expect("the remaining per-process surface pages are usable");
     assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_PROCESS);
-    let before = vmas;
+    let before = vmas.clone();
     assert_eq!(
         vmas.insert_surface(vmas.surface_next(), PAGE_SIZE),
         Err(Errno::NoMemory),
@@ -943,7 +902,7 @@ fn a_large_surface_takes_nothing_from_the_anonymous_window() {
     reserve(&mut vmas, 127);
     assert_eq!(vmas.live_pages(), 127);
     assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_MAPPING);
-    let before = vmas;
+    let before = vmas.clone();
     assert_eq!(
         vmas.plan(MappingRequest::new(PAGE_SIZE).expect("valid request")),
         Err(Errno::NoMemory),
@@ -952,31 +911,41 @@ fn a_large_surface_takes_nothing_from_the_anonymous_window() {
     assert_eq!(vmas, before);
 }
 
+/// The most that a program, its stack and its surfaces can be all fits, and more
+/// is an error that changes nothing.
 #[test]
-fn surface_insert_requires_a_shared_vma_slot() {
+fn every_program_has_places_for_its_surfaces() {
     let mut vmas = set(64);
-    for index in 0..MAX_LIVE_VMAS {
+    for index in 0..=MAX_LOADER_EXTENTS as u64 {
         vmas.insert_fixed(
-            USER_END + index as u64 * PAGE_SIZE,
+            USER_END + 2 * index * PAGE_SIZE,
             PAGE_SIZE,
-            RegionKind::Stack,
+            RegionKind::Loader,
         )
-        .expect("fixed VMA inserted");
+        .expect("a segment, or the stack");
     }
-    let before = vmas;
+    for _ in 0..MAX_LIVE_SURFACES {
+        vmas.insert_surface(vmas.surface_next(), PAGE_SIZE)
+            .expect("a surface");
+    }
+    let before = vmas.clone();
     assert_eq!(
-        vmas.insert_surface(vmas.limit(), PAGE_SIZE),
+        vmas.insert_surface(vmas.surface_next(), PAGE_SIZE),
         Err(Errno::NoMemory)
     );
-    assert_eq!(vmas, before, "slot exhaustion cannot change a counter");
+    assert_eq!(
+        vmas.insert_fixed(USER_END - PAGE_SIZE, PAGE_SIZE, RegionKind::Stack),
+        Err(Errno::NoMemory)
+    );
+    assert_eq!(vmas, before);
 }
 
 #[test]
 fn surface_insert_rejects_overlap_with_a_live_vma() {
-    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
+    let mut vmas = new_set(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     vmas.insert_fixed(USER_BASE, 2 * PAGE_SIZE, RegionKind::Loader)
         .expect("loader inserted");
-    let before = vmas;
+    let before = vmas.clone();
     assert_eq!(
         vmas.insert_surface(USER_BASE + PAGE_SIZE, 2 * PAGE_SIZE),
         Err(Errno::Fault)
@@ -987,7 +956,7 @@ fn surface_insert_rejects_overlap_with_a_live_vma() {
 #[test]
 fn surface_insert_rejects_the_anonymous_window() {
     let mut vmas = set(16);
-    let before = vmas;
+    let before = vmas.clone();
     assert_eq!(
         vmas.insert_surface(USER_BASE + 4 * PAGE_SIZE, 2 * PAGE_SIZE),
         Err(Errno::Fault)
@@ -1001,7 +970,7 @@ fn surface_may_be_adjacent_to_the_anonymous_window() {
     let base = vmas.limit();
     vmas.insert_surface(base, PAGE_SIZE)
         .expect("half-open ranges permit adjacency");
-    assert_eq!(vmas.regions()[0].base(), base);
+    assert_eq!(vmas.fixed().next().map(Region::base), Some(base));
     assert_eq!(
         vmas.plan(MappingRequest::new(1).unwrap()).unwrap().base(),
         FIRST
@@ -1010,10 +979,10 @@ fn surface_may_be_adjacent_to_the_anonymous_window() {
 
 #[test]
 fn every_failed_surface_insert_leaves_the_set_identical() {
-    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
+    let mut vmas = new_set(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     vmas.insert_fixed(USER_BASE, PAGE_SIZE, RegionKind::Loader)
         .expect("loader inserted");
-    let before = vmas;
+    let before = vmas.clone();
 
     for result in [
         vmas.insert_surface(USER_END + 1, PAGE_SIZE),
@@ -1045,7 +1014,7 @@ fn anonymous_drain_skips_surface_vmas() {
     assert_eq!(vmas.live_pages(), 0);
     assert_eq!(vmas.surface_pages(), 2);
     assert!(vmas.contains(surface, surface + 2 * PAGE_SIZE));
-    assert!(vmas.regions().iter().any(|region| region.is_surface()));
+    assert!(vmas.fixed().any(Region::is_surface));
 }
 
 // --- shared-surface handle ABI (UAL-4b F3-2) ---------------------------------
@@ -1871,7 +1840,7 @@ fn stalled_frame_step_is_cadence_independent() {
 /// A program's adjacent segments are one extent, of any length.
 #[test]
 fn a_loader_extent_may_have_any_length() {
-    let mut vmas = VmaSet::new(USER_BASE, USER_END);
+    let mut vmas = new_set(USER_BASE, USER_END);
     vmas.insert_fixed(
         USER_BASE - 5000 * PAGE_SIZE,
         5000 * PAGE_SIZE,

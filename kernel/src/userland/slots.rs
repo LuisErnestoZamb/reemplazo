@@ -18,7 +18,6 @@ use super::fs::OpenFile;
 use super::ipc::Inbox;
 use super::launch::Launch;
 use super::process::{MAX_FDS, MAX_PROCS, Process, decode_pid};
-use super::syscall::d5b::AlignedMappings;
 use super::syscall::mm::ProcessMm;
 
 #[repr(C)]
@@ -28,7 +27,6 @@ struct Block {
     launch: Launch,
     inbox: Inbox,
     files: [OpenFile; MAX_FDS],
-    aligned: AlignedMappings,
     roots: Roots,
     stdio: StdTable,
 }
@@ -56,7 +54,7 @@ impl Owned {
         let block: NonNull<Block> = crate::heap::alloc_for_program(Layout::new::<Block>())?.cast();
         let at = block.as_ptr();
         // SAFETY: a new allocation of this layout that nobody else knows. All
-        // zeros is a value of `Inbox`, `OpenFile`, `AlignedMappings`,
+        // zeros is a value of `Inbox`, `OpenFile`,
         // `Roots` and `StdTable`: they are numbers, `bool`s and atomics, and it
         // says closed, unused, empty and the console. The other parts get theirs here, before anybody
         // reads them.
@@ -111,12 +109,6 @@ pub(super) fn with_mm<R>(slot: usize, f: impl FnOnce(Option<&mut ProcessMm>) -> 
     // SAFETY: `mm` calls this with interrupts off and not within `f`, so this
     // is the only borrow of that part, and the block stays: `f` reaps nobody.
     f(block(slot).map(|block| unsafe { &mut *addr_of_mut!((*block.as_ptr()).mm) }))
-}
-
-#[inline(always)]
-pub(super) fn with_aligned<R>(slot: usize, f: impl FnOnce(Option<&mut AlignedMappings>) -> R) -> R {
-    // SAFETY: as in `with_mm`, for `d5b`.
-    f(block(slot).map(|block| unsafe { &mut *addr_of_mut!((*block.as_ptr()).aligned) }))
 }
 
 /// `f` on what `launch` keeps for `pid`, if it is that process.

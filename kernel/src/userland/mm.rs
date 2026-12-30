@@ -2,9 +2,9 @@
 //!
 //! Each process has exactly one allocator-owned `mmpolicy::VmaSet`: the real
 //! page-rounded `PT_LOAD` extents, the stack, and every live anonymous mapping.
-//! The scheduler asks this module to publish that list on every switch;
-//! `userptr` receives a validation-only snapshot, never a coarse envelope.
-//! `mmap`/`munmap` update and republish the same list. A pointer in a loader
+//! The scheduler asks this module to publish the process on every switch;
+//! `userptr` then asks [`contains`] about that same list, so there is no copy of
+//! it that could be old, nor a coarse envelope. A pointer in a loader
 //! hole or an unmapped gap is absent from the list before the independent
 //! per-page page-table proof runs.
 //!
@@ -13,7 +13,9 @@
 //! unmapped page below it, every mapping is private/anonymous/zero-filled/user-RW,
 //! and `munmap` names one whole mapping, whose addresses can be given out again. A mapping may have all the memory that is free for
 //! programs (`memory::available_for_programs`), so nothing here holds a list of its
-//! pages: the page table is that list. The allocation window is
+//! pages: the page table is that list. Nor is there a limit of mappings (issue
+//! #94): their table takes frames of the same memory ([`Frames`]) and gives them
+//! back, at the latest when the process ends. The allocation window is
 //! policy only; it is never a pointer-validation envelope. There are no file mappings,
 //! hints, protection changes, or partial unmaps yet.
 //!
@@ -30,9 +32,11 @@
 
 use core::cell::UnsafeCell;
 
+use mmpolicy::mappings::{self, Block, Memory};
 use mmpolicy::{
-    Errno, KERNEL_STACK_BYTES, MAX_SURFACE_PAGES_PER_MAPPING, MAX_TABLE_FRAMES_PER_PROCESS,
-    MappingRequest, PAGE_SIZE, RegionKind, STACK_GUARD_BYTES, UnmapRequest, VmaSet,
+    Errno, KERNEL_STACK_BYTES, MAX_LOADER_EXTENTS, MAX_SURFACE_PAGES_PER_MAPPING,
+    MAX_TABLE_FRAMES_PER_PROCESS, MappingRequest, PAGE_SIZE, RegionKind, STACK_GUARD_BYTES,
+    UnmapRequest, VmaSet,
 };
 
 use crate::memory::{self, FRAME_SIZE, Frame, USER_BASE, USER_END, USER_PAGE_RW};
@@ -47,6 +51,9 @@ use super::{EFAULT, ENOMEM};
 /// The allocation policy rounds, aligns, and counts pages with its own page
 /// size: it must be the kernel's page size.
 const _: () = assert!(PAGE_SIZE == FRAME_SIZE);
+
+/// Every program that the loader takes has a place for each of its segments.
+const _: () = assert!(MAX_LOADER_EXTENTS == crate::userland::elf::MAX_PHNUM);
 
 /// Host-side stack budgets and the PCB allocator must use one denominator.
 const _: () = assert!(KERNEL_STACK_BYTES == KERNEL_STACK_SIZE);
@@ -86,7 +93,47 @@ const PT_HUGE: u64 = 1 << 7;
 const PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const LEAF_FLAGS: u64 = PT_PRESENT | PT_USER | PT_RW;
 
-#[derive(Clone, Copy)]
+/// The memory of a process's table of mappings: frames of the budget for programs.
+struct Frames;
+
+const _: () = assert!(mappings::BLOCK as u64 == FRAME_SIZE);
+const _: () = assert!(align_of::<Block>() <= mappings::BLOCK);
+
+impl Memory for Frames {
+    fn take(&mut self) -> Option<u64> {
+        memory::alloc_zeroed_for_program().map(Frame::start_phys)
+    }
+
+    fn take_to_release(&mut self) -> Option<u64> {
+        // From the kernel's part when programs get no more. `munmap` gives back a
+        // frame or more right after, so programs cannot use that part up.
+        memory::alloc_zeroed().map(Frame::start_phys)
+    }
+
+    fn give_back(&mut self, block: u64) {
+        // The table only has frames of this allocator.
+        if let Some(frame) = Frame::from_phys(block) {
+            memory::free(frame);
+        }
+    }
+
+    fn block(&self, block: u64) -> &Block {
+        // SAFETY: the table asks only for a frame that it took here and has not
+        // given back, so nobody else uses it. It is identity-mapped, as large and
+        // aligned as `Block` needs (asserted above), and was zeroed; `Block` is
+        // only integers, for which any bytes are a value. Each process has one
+        // table and one `Frames`, whose borrow this one has, so nothing changes
+        // the frame meanwhile.
+        unsafe { &*(block as *const Block) }
+    }
+
+    fn block_mut(&mut self, block: u64) -> &mut Block {
+        // SAFETY: as in `block`; the borrow of this process's only `Frames` is
+        // exclusive, so there is no other reference to any block of its table.
+        unsafe { &mut *(block as *mut Block) }
+    }
+}
+
 pub(in crate::userland) struct ProcessMm {
     initialized: bool,
     root_phys: u64,
@@ -104,10 +151,10 @@ pub(in crate::userland) struct ProcessMm {
     /// the page tables themselves.
     table_count: usize,
     /// The pure allocation policy: the window, the live-page
-    /// counts, and the VMA array live in `mmpolicy` so the rules are
+    /// counts, and the list of mappings live in `mmpolicy` so the rules are
     /// host-testable. In particular, `vmas.surface_next()` is the only surface
     /// band cursor; there is no kernel-side duplicate that could drift.
-    vmas: VmaSet,
+    vmas: VmaSet<Frames>,
 }
 
 impl ProcessMm {
@@ -117,7 +164,7 @@ impl ProcessMm {
         layout: LoaderLayout::NONE,
         generation: 0,
         table_count: 0,
-        vmas: VmaSet::new(0, 0),
+        vmas: VmaSet::new(0, 0, Frames),
     };
 
     /// Allocate and count a parent before it can be linked into the live
@@ -134,18 +181,16 @@ impl ProcessMm {
     }
 
     /// Clear live mapping state for a dead, never-reissued PID while keeping
-    /// its count of parents. No frame is freed here: the tables go with the
+    /// its count of parents. Only the frames of the list of mappings are freed
+    /// here: the page tables go with the
     /// whole address space when the process is reaped.
     fn reset_live(&mut self) {
+        self.vmas.clear();
         let table_count = self.table_count;
         let generation = self.generation;
         *self = Self::EMPTY;
         self.table_count = table_count;
         self.generation = generation;
-    }
-
-    fn publish(&self) {
-        userptr::set_vmas(self.vmas);
     }
 
     #[inline(never)] // a row of the stack budget gate
@@ -174,7 +219,7 @@ impl ProcessMm {
             layout.stack_end,
         )
         .map_err(|errno| errno.code())?;
-        let mut vmas = VmaSet::new(window.start(), window.limit());
+        let mut vmas = VmaSet::new(window.start(), window.limit(), Frames);
 
         // Every program has its own segments, so read them back from its page
         // table: the loader is the only one that has mapped anything between
@@ -237,25 +282,6 @@ struct SurfacePtes(UnsafeCell<[u64; MAX_SURFACE_PAGES_PER_MAPPING]>);
 unsafe impl Sync for SurfacePtes {}
 
 static SURFACE_PTES: SurfacePtes = SurfacePtes(UnsafeCell::new([0; MAX_SURFACE_PAGES_PER_MAPPING]));
-
-/// Scratch storage that would otherwise consume the deepest mm call chains'
-/// stack frames: the policy snapshot of the surface dry run, never the process's
-/// published state.
-struct MmScratch {
-    surface_policy_check: VmaSet,
-}
-
-struct MmScratchCell(UnsafeCell<MmScratch>);
-
-// SAFETY: every access is inside an mm::IrqGuard critical section on the single
-// boot core. IF=0 excludes IRQs and context switches, map_surface is the only
-// user, and no scratch reference escapes its guard. The real VmaSet remains in
-// ProcessMm: a dry-run failure touches only scratch.
-unsafe impl Sync for MmScratchCell {}
-
-static MM_SCRATCH: MmScratchCell = MmScratchCell(UnsafeCell::new(MmScratch {
-    surface_policy_check: VmaSet::new(0, 0),
-}));
 
 /// Save IF and mask interrupts, restoring the previous state on drop.
 struct IrqGuard {
@@ -467,12 +493,23 @@ fn rollback_surface_committed(start: u64, committed: usize, ptes: &[u64]) {
     }
 }
 
-/// Publish `pid`'s one real VMA list for pointer validation.
+/// Does `start..end` fit in one mapping of `pid`, as its list is now? Not to be
+/// called while this module works on that list.
+pub(in crate::userland) fn contains(pid: u32, start: u64, end: u64) -> bool {
+    let (slot, generation) = decode_pid(pid);
+    slot != 0
+        && IrqGuard::new().with_state(slot as usize, |mm| {
+            mm.is_some_and(|mm| {
+                mm.initialized && mm.generation == generation && mm.vmas.contains(start, end)
+            })
+        })
+}
+
+/// Let `userptr` validate the pointers of `pid` against its one real VMA list.
 ///
 /// Called by the scheduler with the destination PCB's own root and loader
-/// facts. First publication builds the list; later switches republish the
-/// allocator's live state, including holes left by `munmap`. Every failure
-/// clears the snapshot instead of retaining a previous process's access.
+/// facts. First publication builds the list. Every failure
+/// leaves no process published instead of retaining a previous one's access.
 ///
 /// Indexes the per-PID table by slot (lower 8 bits of pid) and validates
 /// that the stored generation matches the live PCB's generation.
@@ -515,13 +552,14 @@ pub(in crate::userland) fn publish_process(pid: u32, root_phys: u64, layout: Opt
             userptr::clear();
             return;
         }
-        mm.publish();
+        userptr::publish(pid);
     });
 }
 
-/// `mmap(len) -> address`: allocate one bounded anonymous user-RW mapping.
+/// `mmap(len) -> address` and `mem_map_aligned`: allocate one bounded anonymous
+/// user-RW mapping.
 #[inline(never)] // a row of the stack budget gate
-pub(super) fn sys_mmap(len: u64) -> i64 {
+pub(super) fn sys_mmap(request: Result<MappingRequest, Errno>) -> i64 {
     let irq = IrqGuard::new();
     let pid = sched::current_pid();
     if pid == 0 {
@@ -538,7 +576,7 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
     let Some(root) = current_root() else {
         return EFAULT;
     };
-    let request = match MappingRequest::new(len) {
+    let request = match request {
         Ok(request) => request,
         Err(errno) => return errno.code(),
     };
@@ -551,7 +589,7 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         return ENOMEM;
     }
 
-    // The policy has a free VMA slot and addresses for it. They are taken
+    // The policy has addresses for it, and memory to note them. They are taken
     // before the first page, because other threads of the process may map
     // meanwhile. They may be those of a released mapping: `sys_munmap` clears
     // its entries before anybody else runs, and an entry that is still there
@@ -567,7 +605,7 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         mm.initialize(root, layout, generation)?;
         let plan = mm.vmas.plan(request).map_err(|errno| errno.code())?;
         mm.vmas.reserve(plan).map_err(|errno| errno.code())?;
-        mm.publish();
+        userptr::publish(pid);
         Ok((plan.base(), plan.end()))
     });
     let (start, end) = match reserved {
@@ -594,14 +632,15 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         };
         if let Err(errno) = mapped {
             // Give all of it back. Nobody else maps before the pages are gone:
-            // the timer comes in between them, and switches to nobody.
+            // the timer comes in between them, and switches to nobody. Should
+            // the machine not have one frame to cut the list, the addresses
+            // stay taken, without pages: the process cannot use them.
             irq.with_state(slot_idx, |mm| {
                 if let Some(mm) = mm
-                    && let Ok(request) = UnmapRequest::new(start, len)
+                    && let Ok(request) = UnmapRequest::new(start, request.requested_len())
                     && let Ok(release) = mm.vmas.find_release(request)
-                    && mm.vmas.release(release).is_ok()
                 {
-                    mm.publish();
+                    let _ = mm.vmas.release(release);
                 }
             });
             unmap_anonymous(root, start, page, true, crate::power::window);
@@ -674,15 +713,14 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
         crate::power::window();
     }
 
-    // Drop the mapping from the policy's bookkeeping, and from what the pointer
-    // validator sees, before the destructive commit. Its addresses are free for
+    // Drop the mapping from the policy's bookkeeping, which is what the pointer
+    // validator sees, before the destructive commit. Without memory for that
+    // nothing has changed (ENOMEM). Its addresses are free for
     // another mapping from here on, but no other thread runs until this call is
     // over, and by then the pages are gone and their translations too.
     let released = irq.with_state(slot_idx, |mm| {
         let mm = mm.ok_or(EFAULT)?;
-        mm.vmas.release(release).map_err(|errno| errno.code())?;
-        mm.publish();
-        Ok(())
+        mm.vmas.release(release).map_err(|errno| errno.code())
     });
     if let Err(errno) = released {
         return errno;
@@ -699,20 +737,17 @@ fn drain_anonymous(irq: &IrqGuard, slot: usize, between: impl Fn()) -> usize {
     let next = |mm: Option<&mut ProcessMm>| {
         let mm = mm.filter(|mm| mm.initialized)?;
         let root = Frame::from_phys(mm.root_phys)?;
-        let region = mm.vmas.regions().iter().copied();
-        let region = region.into_iter().find(|region| region.is_anonymous())?;
-        // A failed or mismatched pop means the bookkeeping does not add up:
+        // An error means the bookkeeping does not add up:
         // stop, and free nothing from an unaccounted state. What is still in
         // the page table is counted as kept when the process is reaped.
-        let popped = matches!(mm.vmas.drain_next(), Ok(Some(step)) if step.base() == region.base());
-        popped.then_some((root, region))
+        let step = mm.vmas.drain_next().ok()??;
+        Some((root, step))
     };
     let mut freed = 0;
-    while let Some((root, region)) = irq.with_state(slot, next) {
-        let end = region.base().saturating_add(region.mapped_len());
+    while let Some((root, step)) = irq.with_state(slot, next) {
         // `invlpg` is for the loaded address space only; see `teardown_pid`.
         let is_loaded = loaded == Some(root);
-        freed += unmap_anonymous(root, region.base(), end, is_loaded, &between);
+        freed += unmap_anonymous(root, step.base(), step.end(), is_loaded, &between);
     }
     freed
 }
@@ -789,19 +824,12 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
             return Err(ENOMEM);
         }
 
-        // Run the pure policy against a snapshot first. The real set cannot
-        // change under this IF=0 span, and both calls receive this same start
-        // and length from the one policy-owned cursor, so the dry run and real
-        // insertion refuse identically. The later insertion must succeed;
+        // Ask the pure policy first. The set cannot
+        // change under this IF=0 span, and the insertion below receives this same
+        // start and length, so it must succeed;
         // should that invariant ever break, the PTE rollback below is exact.
-        // SAFETY: IrqGuard keeps IF=0 on the single boot core, and this is
-        // the only place that borrows MM_SCRATCH. It is only a snapshot: a
-        // failed dry run cannot modify mm.vmas, and the reference ends before the real insertion below.
-        let scratch = unsafe { &mut *MM_SCRATCH.0.get() };
-        let policy_check = &mut scratch.surface_policy_check;
-        *policy_check = mm.vmas;
-        policy_check
-            .insert_surface(start, mapped_len)
+        mm.vmas
+            .check_surface(start, mapped_len)
             .map_err(|errno| errno.code())?;
 
         // Never replace a loader, stack, anonymous, or earlier surface leaf.
@@ -886,7 +914,7 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
             rollback_surface_committed(start, pages, ptes);
             return Err(errno.code());
         }
-        mm.publish();
+        userptr::publish(pid);
         Ok(start)
     })
 }
@@ -923,7 +951,7 @@ pub(in crate::userland) fn unmap_surface(pid: u32, base: u64, frames: &[u64]) ->
         if !mm.initialized || mm.generation != generation || mm.root_phys != root.start_phys() {
             return Err(super::EINVAL);
         }
-        if !mm.vmas.regions().iter().any(|region| {
+        if !mm.vmas.fixed().any(|region| {
             region.is_surface() && region.base() == base && region.mapped_len() == mapped_len
         }) {
             return Err(super::EINVAL);
@@ -971,7 +999,6 @@ pub(in crate::userland) fn unmap_surface(pid: u32, base: u64, frames: &[u64]) ->
                 invalidate(page);
             }
         }
-        mm.publish();
         Ok(())
     })
 }
@@ -1061,13 +1088,7 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
         // memory::free: the dead-owner lazy prune in gfx_surface does that once
         // after the process is visibly Exited. Clearing these PTEs first is what
         // makes that later frame release safe under an arbitrary future CR3.
-        while let Some(region) = mm
-            .vmas
-            .regions()
-            .iter()
-            .copied()
-            .find(|region| region.is_surface())
-        {
+        while let Some(region) = mm.vmas.first_surface() {
             let pages = usize::try_from(region.mapped_len() / FRAME_SIZE).unwrap_or(0);
             if pages == 0 || pages > MAX_SURFACE_PAGES_PER_MAPPING {
                 break;
@@ -1117,9 +1138,9 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
         // list resets: fixed loader/stack entries are ownership records only
         // and were never drained as anonymous frames. The bounded parent
         // inventory remains in this tombstone; `memory::free_user_space` frees
-        // the parents when the process is reaped, not here. On a non-current kill the published
-        // snapshot describes the killer and must stay untouched; on self-death
-        // it names this dying root and is cleared fail-closed.
+        // the parents when the process is reaped, not here. On a non-current kill
+        // the killer is published and must stay so; on self-death it is this
+        // process, and nobody is from here on.
         mm.reset_live();
         if cr3_is_current {
             userptr::clear();
