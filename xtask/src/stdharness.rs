@@ -22,13 +22,14 @@ const STDPAL: &str = "user/stdpal";
 const SUFFIX: &str = "-harness";
 
 /// Each harness and the first word of the line it prints on success.
-const HARNESSES: [(&str, &str); 6] = [
+const HARNESSES: [(&str, &str); 7] = [
     ("link", "LINK_HARNESS_OK"),
     ("alloc", "ALLOC_HARNESS_OK"),
     ("stdio", "STDIO_HARNESS_OK"),
     ("clock", "CLOCK_HARNESS_OK"),
     ("d5b", "D5B_HARNESS_OK"),
     ("thread", "THREAD_HARNESS_OK"),
+    ("process", "PROCESS_HARNESS_OK"),
 ];
 
 /// One step's name, its success line or its error, and how long it took.
@@ -149,10 +150,10 @@ fn verdict(success: bool, stdout: &str, marker: &str) -> Result<String, String> 
 fn summary_line(step: &Step) -> String {
     let seconds = step.elapsed.as_secs();
     match &step.result {
-        Ok(line) => format!("  PASS {:<6} {seconds:>4}s  {line}", step.name),
+        Ok(line) => format!("  PASS {:<7} {seconds:>4}s  {line}", step.name),
         Err(error) => {
             let reason = error.lines().next().unwrap_or_default();
-            format!("  FAIL {:<6} {seconds:>4}s  {reason}", step.name)
+            format!("  FAIL {:<7} {seconds:>4}s  {reason}", step.name)
         }
     }
 }
