@@ -71,23 +71,27 @@ pub(super) fn sleeping_program(desk: &mut Desk<'_>) -> Result<Returned, String> 
     Ok(returned)
 }
 
+/// The KiB that TESTAPP got before the system refused it more with `ENOMEM`, from
+/// what it says about the `+` key. `None` when anything else happened.
+pub(super) fn taken_until_refused(said: &str) -> Option<u64> {
+    said.trim_end()
+        .strip_prefix("testapp: memory 1024 KiB whole, ")?
+        .strip_suffix(" KiB in all errno=-12")?
+        .parse()
+        .ok()
+}
+
 /// TESTAPP maps 1 MiB, twice what any program could have before issue #90, and
 /// then all that is free for programs, most of the machine's memory: no process
 /// has a limit of its own. It has the memory when it is ended.
 pub(super) fn all_its_memory(desk: &mut Desk<'_>) -> Result<Returned, String> {
-    const WHOLE: &str = "testapp: memory 1024 KiB whole, ";
     /// In KiB. The lane's machine has 256 MiB.
     const MOST: u64 = 128 * 1024;
     desk.open_digit(TESTAPP)?;
     let mark = desk.mark();
     desk.key("shift-equal")?;
     let said = desk.wait_line(mark, "testapp: ", Duration::from_secs(60))?;
-    let total = said
-        .trim_end()
-        .strip_prefix(WHOLE)
-        .and_then(|rest| rest.strip_suffix(" KiB in all errno=-12"))
-        .and_then(|total| total.parse::<u64>().ok());
-    if total.is_none_or(|total| total < MOST) {
+    if taken_until_refused(&said).is_none_or(|total| total < MOST) {
         return Err(format!("the memory of a program: {said:?}"));
     }
     desk.close_tab(0)
