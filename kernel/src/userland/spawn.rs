@@ -64,8 +64,8 @@ pub const NR_PROC_ARGS: u64 = 50;
 /// `wait_any(out_pid: *mut u8, out_len: u64, opts: u64) -> exit code` (D-15: 59).
 pub const NR_WAIT_ANY: u64 = 59;
 
-/// `proc_args` record: magic, version, `argc`, `envc`, reserved, then one
-/// little-endian `u16` byte offset per string, then the NUL-terminated
+/// `proc_args` record: magic, version, `argc`, `envc`, the high byte of `argc`,
+/// then one little-endian `u16` byte offset per string, then the NUL-terminated
 /// payload (`argv[0..argc]`, then `envp[0..envc]`). `envc` is 0 in this
 /// slice because no spawn path carries an environment yet; the field and its
 /// offset slot are reserved so the contract does not change when one does.
@@ -95,18 +95,19 @@ pub const GIT_IMAGE: &[u8] = b"/GIT.ELF";
 pub const INIT_IMAGE: &[u8] = b"/INIT.ELF";
 
 /// Bottom-of-stack address where the child's argv block is written. The
-/// loader maps 16 KiB of zeroed RW pages at `USER_END - USER_STACK_SIZE`, so
+/// loader maps zeroed RW pages from `USER_END - USER_STACK_SIZE` on, so
 /// this is a real, user-accessible address in the child's own address space
 /// (and reads as `argc == 0` in the parent, which has never been spawned).
 pub const ARGV_BASE: u64 = USER_END - USER_STACK_SIZE + 0x100;
 /// Where the NUL-separated argv strings begin inside that block.
-const ARGV_STRINGS_OFF: u64 = 0x60;
-/// Maximum bytes of argv strings we will copy (the whole block is 0x100 B).
-pub(super) const ARGV_STRINGS_CAP: usize = 160;
-/// Bytes zeroed at `ARGV_BASE` before publishing the block.
-const ARGV_BLOCK_LEN: usize = 0x100;
-/// At most four arguments are representable in the block.
-const MAX_ARGC: usize = 4;
+const ARGV_STRINGS_OFF: usize = 0x60;
+/// The arguments are in the child's stack, and may take a quarter of it, as on
+/// Linux: the rest is for the program to run. How many they are does not matter.
+const ARGV_STRINGS_CAP: usize = USER_STACK_SIZE as usize / 4;
+// The largest record of `proc_args`, that of empty arguments only, fits in one
+// call, and its offsets in 16 bits.
+const _: () = assert!(ARGS_HEADER_LEN + 3 * ARGV_STRINGS_CAP <= userptr::MAX_IO_LEN);
+const _: () = assert!(ARGS_HEADER_LEN + 3 * ARGV_STRINGS_CAP <= u16::MAX as usize);
 
 /// One child record. `pid == 0` means free; the table is indexed by slot, not
 /// by pid, so a stale pid can never alias another parent's child.
@@ -321,46 +322,61 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     true
 }
 
-/// Is this what [`write_argv`] takes?
-pub(super) fn argv_fits(argv: &[u8]) -> bool {
-    argv.len() <= ARGV_STRINGS_CAP && argv.last() == Some(&0)
+/// The arguments of a system call that starts a program, as [`write_argv`] takes
+/// them. `E2BIG`: they do not fit in the child, and nothing is cut off. `EFAULT`:
+/// the last one has no NUL.
+fn user_argv<'a>(argv: u64, len: u64) -> Result<&'a [u8], i64> {
+    if len > ARGV_STRINGS_CAP as u64 {
+        return Err(E2BIG);
+    }
+    let argv = userptr::validated_slice(argv, len as usize)?;
+    if argv.last() != Some(&0) {
+        return Err(EFAULT);
+    }
+    Ok(argv)
 }
 
 /// Write `argc`, the first two argv pointers, the parent pid and the flat
-/// NUL-separated strings into the child's bottom stack page. The caller must
-/// have checked the blob is non-empty and NUL-terminated.
+/// NUL-separated strings at the bottom of the child's stack. `argv` comes from
+/// [`user_argv`].
 fn write_argv(space: &memory::UserPageTable, argv: &[u8], parent: u32) -> Result<(), i64> {
-    if !argv_fits(argv) {
-        return Err(EINVAL);
-    }
-    let argc = argv.iter().filter(|b| **b == 0).count().min(MAX_ARGC);
-    let first_nul = argv.iter().position(|b| *b == 0).ok_or(EINVAL)?;
-    let second_ptr = argv[first_nul + 1..]
+    let strings = ARGV_BASE + ARGV_STRINGS_OFF as u64;
+    let argc = argv.iter().filter(|b| **b == 0).count();
+    let second = argv
         .iter()
         .position(|b| *b == 0)
-        .map(|_| ARGV_BASE + ARGV_STRINGS_OFF + (first_nul + 1) as u64)
-        .unwrap_or(0);
+        .map(|nul| nul + 1)
+        .filter(|at| *at < argv.len())
+        .map_or(0, |at| strings + at as u64);
+    let mut header = [0u8; ARGV_STRINGS_OFF];
+    let words = [argc as u64, strings, second, u64::from(parent)];
+    for (place, word) in header.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *place = word.to_le_bytes();
+    }
+    write_to_child(space, ARGV_BASE, &header)?;
+    write_to_child(space, strings, argv)
+}
 
-    let page = ARGV_BASE & !(memory::FRAME_SIZE - 1);
-    let (frame, _) = memory::user_page_frame(space, page).ok_or(EFAULT)?;
-    let base = (frame.start_phys() + (ARGV_BASE - page)) as *mut u8;
-    // SAFETY: `user_page_frame` proved this virtual page is mapped user-RW in
-    // the freshly built child table; `frame` is an exclusively owned 4 KiB
-    // frame reachable through the kernel identity map, ARGV_BASE's 0x100-byte
-    // block lies entirely inside it (offset 0x100 + 0x100 < 0x1000), and no
-    // other agent can observe the child before `spawn_with_stack` publishes
-    // it. Single core, IF=0 in the syscall gate.
-    unsafe {
-        core::ptr::write_bytes(base, 0, ARGV_BLOCK_LEN);
-        core::ptr::write_unaligned(base as *mut u64, argc as u64);
-        core::ptr::write_unaligned(base.add(8) as *mut u64, ARGV_BASE + ARGV_STRINGS_OFF);
-        core::ptr::write_unaligned(base.add(16) as *mut u64, second_ptr);
-        core::ptr::write_unaligned(base.add(24) as *mut u64, u64::from(parent));
-        core::ptr::copy_nonoverlapping(
-            argv.as_ptr(),
-            base.add(ARGV_STRINGS_OFF as usize),
-            argv.len(),
-        );
+/// Copy `bytes` to the address `at` of a process that does not run yet.
+fn write_to_child(space: &memory::UserPageTable, mut at: u64, mut bytes: &[u8]) -> Result<(), i64> {
+    while !bytes.is_empty() {
+        let page = at & !(memory::FRAME_SIZE - 1);
+        let offset = (at - page) as usize;
+        let room = memory::FRAME_SIZE as usize - offset;
+        let (piece, rest) = bytes.split_at(bytes.len().min(room));
+        let (frame, _) = memory::user_page_frame(space, page).ok_or(EFAULT)?;
+        // SAFETY: `user_page_frame` proved this page is mapped in the freshly
+        // built child table, so `frame` is a 4 KiB frame that only the child
+        // owns, reachable through the kernel identity map; `offset + piece.len()`
+        // is at most its size. `piece` is the caller's memory or the kernel's,
+        // never that frame, and nobody else sees the child before its spawn is
+        // published. Single core, IF=0.
+        unsafe {
+            let to = (frame.start_phys() as *mut u8).add(offset);
+            core::ptr::copy_nonoverlapping(piece.as_ptr(), to, piece.len());
+        }
+        at += piece.len() as u64;
+        bytes = rest;
     }
     Ok(())
 }
@@ -506,7 +522,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
         Some(bytes) => bytes,
         None => return EINVAL, // this boot carries no such executable module
     };
-    let argv = match userptr::validated_slice(argv_ptr, argv_len as usize) {
+    let argv = match user_argv(argv_ptr, argv_len) {
         Ok(b) => b,
         Err(e) => return e,
     };
@@ -718,16 +734,13 @@ fn spawn_path(
     let slot = free_slot().ok_or(EAGAIN)?;
     let path = userptr::validated_slice(path_ptr, path_len as usize)?;
     vfs::validate_path(path)?;
-    let argv = userptr::validated_slice(argv_ptr, argv_len as usize)?;
+    let argv = user_argv(argv_ptr, argv_len)?;
     let parent = current_pid();
 
     // Before the user volume: a file there never stands in for a program.
     if mmpolicy::apps::in_store(path) {
         let name = apps::find(path)?;
-        if !argv_fits(argv) {
-            return Err(EFAULT);
-        }
-        let pid = launch::start(name, argv, parent).ok_or_else(sched::spawn_errno)?;
+        let pid = launch::start(name, argv, parent)?;
         commit_child(slot, pid, parent, stdio);
         CHILDREN[slot].from_store.store(true, Ordering::Relaxed);
         if super::driver_work::is_desktop(parent) {
@@ -759,6 +772,29 @@ fn spawn_path(
     .unwrap_or(Err(EAGAIN))
 }
 
+/// How many arguments this process has, and the bytes of their strings.
+///
+/// The block that `write_argv` left in the process's own stack is the single
+/// source of truth, so an argv edit made by the child is what it reads back. A
+/// process that was never spawned reads a zeroed block: no arguments.
+fn own_args() -> Result<(usize, usize), i64> {
+    let mut argc = [0u8; 8];
+    argc.copy_from_slice(userptr::validated_slice(ARGV_BASE, 8)?);
+    let argc = u64::from_le_bytes(argc);
+    if argc == 0 {
+        return Ok((0, 0));
+    }
+    if argc > ARGV_STRINGS_CAP as u64 {
+        return Err(EINVAL);
+    }
+    let argc = argc as usize;
+    let strings = userptr::validated_slice(ARGV_BASE + ARGV_STRINGS_OFF as u64, ARGV_STRINGS_CAP)?;
+    let mut ends = (1..).zip(strings).filter(|(_, byte)| **byte == 0);
+    // `EINVAL`: `argc` promised a string that the block lacks.
+    let (len, _) = ends.nth(argc - 1).ok_or(EINVAL)?;
+    Ok((argc, len))
+}
+
 fn sys_proc_args(out: u64, out_len: u64) -> i64 {
     if out_len == 0 || out_len > userptr::MAX_IO_LEN as u64 {
         return EINVAL;
@@ -766,58 +802,41 @@ fn sys_proc_args(out: u64, out_len: u64) -> i64 {
     if let Err(e) = userptr::validate_write(out, out_len as usize) {
         return e;
     }
-    // The block `write_argv` left in this process's own stack page is the
-    // single source of truth, so an argv edit made by the child is what it
-    // reads back here. A process that was never spawned reads the zeroed
-    // block and reports `argc = 0`.
-    let block = match userptr::validated_slice(ARGV_BASE, ARGV_BLOCK_LEN) {
-        Ok(b) => b,
+    let (argc, len) = match own_args() {
+        Ok(args) => args,
         Err(e) => return e,
     };
-    let mut raw = [0u8; 8];
-    raw.copy_from_slice(&block[..8]);
-    let argc = u64::from_le_bytes(raw);
-    if argc > MAX_ARGC as u64 {
-        return EINVAL;
-    }
-    let strings = &block[ARGV_STRINGS_OFF as usize..ARGV_STRINGS_OFF as usize + ARGV_STRINGS_CAP];
-    let mut record = [0u8; ARGV_BLOCK_LEN];
-    record[..4].copy_from_slice(&ARGS_MAGIC);
-    record[4] = ARGS_VERSION;
-    record[5] = argc as u8;
-    record[6] = 0; // envc: no spawn path carries an environment yet
-    record[7] = 0;
-    let mut payload = ARGS_HEADER_LEN + 2 * argc as usize;
-    let mut read = 0usize;
-    for n in 0..argc as usize {
-        let rest = &strings[read..];
-        let end = match rest.iter().position(|b| *b == 0) {
-            Some(e) => e,
-            None => return EINVAL, // argc promised a string the block lacks
-        };
-        let len = end + 1; // keep the NUL in the payload
-        if payload + len > ARGV_BLOCK_LEN {
-            return EINVAL;
-        }
-        let at = payload;
-        record[at..at + len].copy_from_slice(&rest[..len]);
-        // Every offset is a bounded `u16`: the whole block is 256 bytes.
-        record[ARGS_HEADER_LEN + 2 * n] = at as u8;
-        record[ARGS_HEADER_LEN + 2 * n + 1] = (at >> 8) as u8;
-        payload += len;
-        read += len;
-    }
-    if payload > out_len as usize {
+    let table_len = ARGS_HEADER_LEN + 2 * argc;
+    let total = table_len + len;
+    if total > out_len as usize {
         return EINVAL; // never a partial record
     }
-    // SAFETY: `validate_write` proved `out..out+out_len` is a writable user
-    // mapping and `payload <= out_len`; the source is this frame's `record`.
-    // Single-core IF=0 dispatch keeps the mapping stable; no reference
-    // escapes the syscall.
+    // SAFETY: `own_args` proved that the `len` bytes of the strings are readable
+    // memory of this process, and `validate_write` that `out..out + out_len` is
+    // writable; `table_len + len <= out_len`. The process may have given a part of
+    // its own block as `out`, so the two may overlap, which `copy` allows. No
+    // reference to either is alive. Single core, IF=0.
     unsafe {
-        core::ptr::copy_nonoverlapping(record.as_ptr(), out as *mut u8, payload);
+        let strings = (ARGV_BASE + ARGV_STRINGS_OFF as u64) as *const u8;
+        core::ptr::copy(strings, (out as *mut u8).add(table_len), len);
     }
-    payload as i64
+    let record = match userptr::validated_slice_mut(out, total) {
+        Ok(record) => record,
+        Err(e) => return e,
+    };
+    let (table, strings) = record.split_at_mut(table_len);
+    let (header, offsets) = table.split_at_mut(ARGS_HEADER_LEN);
+    let [low, high] = (argc as u16).to_le_bytes();
+    header[..4].copy_from_slice(&ARGS_MAGIC);
+    // `envc` is 0: no spawn path carries an environment yet.
+    header[4..].copy_from_slice(&[ARGS_VERSION, low, 0, high]);
+    let mut at = table_len;
+    let strings = strings.split_inclusive(|byte| *byte == 0);
+    for (offset, string) in offsets.as_chunks_mut::<2>().0.iter_mut().zip(strings) {
+        *offset = (at as u16).to_le_bytes();
+        at += string.len();
+    }
+    total as i64
 }
 
 /// `wait_any`: reap the lowest-pid exited child of the caller and publish the

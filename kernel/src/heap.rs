@@ -37,6 +37,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use linked_list_allocator::Heap;
 
@@ -211,6 +212,22 @@ pub(crate) fn alloc_for_program(layout: Layout) -> Option<NonNull<u8>> {
         return None;
     }
     heap.allocate_first_fit(layout).ok()
+}
+
+/// A copy of `bytes` that a program made the kernel keep, by the rule of
+/// [`alloc_for_program`].
+pub(crate) fn copy_for_program(bytes: &[u8]) -> Option<Box<[u8]>> {
+    if bytes.is_empty() {
+        return Some(Box::default());
+    }
+    let memory = alloc_for_program(Layout::for_value(bytes))?;
+    // SAFETY: a new allocation of the global allocator with the layout of
+    // `bytes`, which the copy fills before the box is made; it is the only owner.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), memory.as_ptr(), bytes.len());
+        let slice = ptr::slice_from_raw_parts_mut(memory.as_ptr(), bytes.len());
+        Some(Box::from_raw(slice))
+    }
 }
 
 /// Give back what [`alloc_for_program`] gave, with the same size and alignment.

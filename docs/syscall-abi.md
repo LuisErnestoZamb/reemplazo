@@ -132,7 +132,7 @@ lists the errno values the handler can actually return.
 | 19 | `sock_recv` | `handle: i64, buf: *mut u8, len: u64` | bytes copied, `0` on an orderly close | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 20 | `sock_close` | `handle: i64` | `0` | `-1` `EINVAL` |
 | 21 | `tls_upgrade` | `handle: i64, host: *const u8, host_len: u64` | the same handle, now TLS-flagged | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
-| 22 | `spawn` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | child pid | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 22 | `spawn` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | child pid | `-1` `EINVAL`, `-2` `EFAULT`, `-7` `E2BIG`, `-13` `EPERM` |
 | 23 | `waitpid` | `pid: u32, opts: u64` | the child's exit code, or `0` with `WNOHANG` | `-1` `EINVAL`, `-16` `EBUSY` |
 | 24 | `kill` | `pid: u32` | `0`; killing oneself (`0` or the own pid) is `exit(0)` and does not return | `-13` `EPERM` |
 | 25 | `ipc_send` | `handle: u64, buf: *const u8, len: u64` | bytes queued | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
@@ -413,12 +413,13 @@ the table above records.
   cleared and replaced; a directory or open destination is `EPERM`. The new
   parent must exist and be a directory. Identical old/new paths return `0`
   when they name an existing regular file, including when that file is open.
-- **50 `proc_args`** emits one bounded (≤256-byte) record: bytes 0–3 `ARGV`,
-  byte 4 version 1, byte 5 `argc`, byte 6 `envc` (currently zero), byte 7
-  reserved zero, then one little-endian `u16` payload offset per argument and
-  the NUL-terminated argv payload. `out_len == 0`, values over 64 KiB, a short
-  output buffer, malformed argv, or more than four arguments are `EINVAL`; no
-  partial record is returned. The whole declared output range is validated.
+- **50 `proc_args`** emits one record: bytes 0–3 `ARGV`,
+  byte 4 version 1, byte 5 the low byte of `argc`, byte 6 `envc` (currently
+  zero), byte 7 the high byte of `argc`, then one little-endian `u16` payload
+  offset per argument and the NUL-terminated argv payload. A buffer of 64 KiB
+  holds any record. `out_len == 0`, values over 64 KiB, a short output buffer or
+  malformed argv are `EINVAL`; no partial record is returned. The whole declared
+  output range is validated.
 - **51 `mem_map_aligned`** accepts a nonzero length, a nonzero power-of-two
   alignment, and `flags == 0` (the only currently defined value). Alignments up
   to 4096 use `mmap` directly. Larger alignments use a bounded padded backing
@@ -491,12 +492,15 @@ the table above records.
   the user's files (`kernel/src/userland/apps.rs`). There a file is read when it is
   opened, and nothing of it stays in memory but the process. `ENOENT`: no such
   program or file. `E2BIG`: a program over 2 MiB, or one that needs more than the
-  112 pages (448 KiB) a process has for its image. `ENOEXEC`: not a valid ELF.
+  112 pages (448 KiB) a process has for its image, or arguments that do not fit
+  in the child. The arguments go at the bottom of its stack: `argv` may have as
+  many as fit in a quarter of it (16 KiB, with the NUL after each), and nothing is
+  cut off. The same holds for `spawn` (22) and `spawn_stdio` (94). `ENOEXEC`: not a valid ELF.
   `EAGAIN`: the process or child table is full. `EIO`: the disk did not give the
   file. `ENOMEM`: no memory. A program of the store is read by its own process,
   after the call answered (`kernel/src/userland/launch.rs`), so that a slow disk
-  does not stop the caller: only `ENOENT`, `E2BIG` for the file's size and
-  `EAGAIN` come from the call, and the others are that process's exit code. `EPERM` is only for a path that leaves the volume.
+  does not stop the caller: only `ENOENT`, `E2BIG` for the file's size or the
+  arguments, `EAGAIN` and `ENOMEM` for its process come from the call, and the others are that process's exit code. `EPERM` is only for a path that leaves the volume.
   `EAGAIN` means that all 64 places for processes are taken (one is the
   kernel's), and `ENOMEM` that there is no memory for one more.
   Number 22 keeps its own answers (`EPERM` for a full table, `EINVAL` for the rest).
@@ -701,7 +705,7 @@ the table above records.
 | `-1` | `EINVAL` | `kernel/src/userland/syscall.rs` | the request itself is malformed |
 | `-2` | `EFAULT` | `kernel/src/userland/syscall.rs` | the request names something that cannot exist in this address space |
 | `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`); it stays in memory and is tried again with the next change — or the disk did not give a program's file (`spawn_path`), or the machine did not go off (`power_off`) |
-| `-7` | `E2BIG` | `kernel/src/userland/syscall.rs` | the program is larger than the limits (`spawn_path`) |
+| `-7` | `E2BIG` | `kernel/src/userland/syscall.rs` | the program is larger than the limits (`spawn_path`), or its arguments do not fit in its stack (`spawn`, `spawn_path`, `spawn_stdio`) |
 | `-8` | `ENOEXEC` | `kernel/src/userland/syscall.rs` | the file is not a valid ELF program (`spawn_path`) |
 | `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired, or the process table is full (`spawn_path`) |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |

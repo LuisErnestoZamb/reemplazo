@@ -9,18 +9,18 @@
 //! [`save_and_end`] is the other end: a program that is ended goes back into
 //! the kernel for good, to save its files.
 
+use alloc::boxed::Box;
+
 use mmpolicy::apps::{MAX_PATH, Name};
 
-use super::spawn::{self, ARGV_STRINGS_CAP};
-use super::syscall::EFAULT;
+use super::spawn;
+use super::syscall::{EFAULT, ENOMEM};
 use super::{access, apps, sched, slots, turn};
 
 /// What a process has to load.
-#[derive(Clone, Copy)]
 struct Order {
     name: Name,
-    argv: [u8; ARGV_STRINGS_CAP],
-    argv_len: usize,
+    argv: Box<[u8]>,
     parent: u32,
 }
 
@@ -43,25 +43,18 @@ pub(super) fn runs(pid: u32, name: &Name) -> bool {
     slots::with_launch(pid, |launch| launch.name.as_ref() == Some(name)).unwrap_or(false)
 }
 
-/// Make a process that loads the program `name`. `None` when the table is full or
-/// there is no memory.
-/// `argv` was checked ([`spawn::argv_fits`]).
-pub(super) fn start(name: Name, argv: &[u8], parent: u32) -> Option<u32> {
-    let pid = sched::spawn_in_kernel(load_myself)?;
-    let mut copy = [0; ARGV_STRINGS_CAP];
-    copy[..argv.len()].copy_from_slice(argv);
+/// Make a process that loads the program `name`. `EAGAIN` when the table is full,
+/// `ENOMEM` when there is no memory.
+pub(super) fn start(name: Name, argv: &[u8], parent: u32) -> Result<u32, i64> {
+    let argv = crate::heap::copy_for_program(argv).ok_or(ENOMEM)?;
+    let pid = sched::spawn_in_kernel(load_myself).ok_or_else(sched::spawn_errno)?;
     slots::with_launch(pid, |launch| {
         // From now on, and not once it is loaded: others run meanwhile, and
         // what they may do to a program depends on which one it is.
         launch.name = Some(name);
-        launch.order = Some(Order {
-            name,
-            argv: copy,
-            argv_len: argv.len(),
-            parent,
-        });
+        launch.order = Some(Order { name, argv, parent });
     });
-    Some(pid)
+    Ok(pid)
 }
 
 /// The first thing such a process runs, with interrupts off.
@@ -103,8 +96,7 @@ fn program(pid: u32) -> Result<sched::Program, i64> {
     }
     drop(operation);
     // From here to ring 3 nobody else runs.
-    let argv = &order.argv[..order.argv_len];
-    let program = spawn::load_into(pid, file.bytes(), argv, order.parent)?;
+    let program = spawn::load_into(pid, file.bytes(), &order.argv, order.parent)?;
     let mut path = [0; MAX_PATH];
     let path = order.name.path(&mut path).as_bytes();
     apps::report_load(path, file.bytes().len(), read, clock);
