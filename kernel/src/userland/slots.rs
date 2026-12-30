@@ -21,7 +21,6 @@ use super::fs::OpenFile;
 use super::ipc::Inbox;
 use super::launch::Launch;
 use super::process::{MAX_FDS, Process, decode_pid};
-use super::syscall::d5b::AlignedMappings;
 use super::syscall::mm::ProcessMm;
 use crate::heap;
 use crate::memory::{self, FRAME_SIZE, Frame};
@@ -105,7 +104,7 @@ impl Owned {
         // SAFETY: new frames in one piece, as many as a block needs and aligned
         // for it, that nobody else knows. They are below 4 GiB, which every page
         // table maps for ring 0 at its own address. All zeros is a value of
-        // `Inbox`, `OpenFile`, `AlignedMappings`, `Roots` and `StdTable`: they
+        // `Inbox`, `OpenFile`, `Roots` and `StdTable`: they
         // are numbers, `bool`s and atomics, and it says closed, unused, empty
         // and the console. The other parts get theirs here, before anybody reads
         // them.
