@@ -1,81 +1,59 @@
-//! Issue #90: the limits come from the memory of the machine.
+//! Issue #90: programs may have what is free, but for the kernel's reserve.
 
-use mmpolicy::budget::{Limits, MAX_PROCESS_PAGES, MIN_PROCESS_PAGES, Plan};
-use mmpolicy::{Errno, MappingRequest, PAGE_SIZE, VmaSet};
+use mmpolicy::PAGE_SIZE;
+use mmpolicy::budget::{KERNEL_PART, Reserve};
 
-const PLAN: Plan = Plan {
-    processes: 64,
-    kernel_part: 16,
-};
 const MIB: u64 = (1 << 20) / PAGE_SIZE;
-const USER_BASE: u64 = 0x0000_0080_0000_0000;
 
-#[test]
-fn the_share_of_a_process_grows_with_the_memory() {
-    let share = |mib: u64| Limits::new(mib * MIB, PLAN).process_pages as u64;
-    assert_eq!(share(200), 200 * MIB * 15 / 16 / 64);
-    assert_eq!(share(2900), 2900 * MIB * 15 / 16 / 64);
-    // More than the 512 KiB that every machine had, where the lanes run too.
-    assert!(share(200) > 2 * MIB);
-    assert!(share(2900) > 40 * MIB);
-    for mib in 0..4096 {
-        assert!(share(mib) <= share(mib + 1), "{mib} MiB");
+/// Take frames one by one, as the kernel does, until it is refused.
+fn take_all(reserve: Reserve, free: &mut u64) -> u64 {
+    let mut taken = 0;
+    while reserve.available(*free) > 0 {
+        *free -= 1;
+        taken += 1;
     }
+    taken
 }
 
 #[test]
-fn the_share_has_a_floor_and_a_ceiling() {
-    for free in [0, 1, 1000, 16 * MIB] {
-        assert_eq!(Limits::new(free, PLAN).process_pages, MIN_PROCESS_PAGES);
-    }
-    assert_eq!(Limits::new(u64::MAX, PLAN).process_pages, MAX_PROCESS_PAGES);
-}
-
-#[test]
-fn every_planned_process_at_its_limit_leaves_the_reserve() {
-    for mib in [50, 64, 200, 1024, 2900, 4096] {
-        let free = mib * MIB;
-        let limits = Limits::new(free, PLAN);
-        if limits.process_pages > MIN_PROCESS_PAGES {
-            let taken = limits.process_pages as u64 * PLAN.processes;
-            assert!(free - taken >= limits.kernel_reserve, "{mib} MiB");
-        }
-        assert!(limits.kernel_reserve >= free / 16);
-        assert_eq!(limits.available(free), free - limits.kernel_reserve);
-        assert_eq!(limits.available(limits.kernel_reserve + 1), 1);
-        assert_eq!(limits.available(limits.kernel_reserve), 0);
-        assert_eq!(limits.available(0), 0);
+fn one_process_may_have_all_but_the_reserve() {
+    for mib in [8, 64, 200, 2900] {
+        let boot = mib * MIB;
+        let reserve = Reserve::at_boot(boot);
+        let mut free = boot;
+        assert_eq!(take_all(reserve, &mut free), boot - boot / KERNEL_PART);
+        assert_eq!(free, reserve.frames());
+        // Refused, and again: nothing of the reserve goes.
+        assert_eq!(take_all(reserve, &mut free), 0);
     }
 }
 
+/// The limit is what is free now, not a share computed at boot.
 #[test]
-fn without_a_plan_or_before_the_boot_programs_get_nothing() {
-    for (processes, kernel_part) in [(0, 16), (64, 0), (0, 0)] {
-        let plan = Plan {
-            processes,
-            kernel_part,
-        };
-        assert_eq!(Limits::new(1 << 20, plan), Limits::NONE);
-    }
-    assert_eq!(Limits::NONE.available(u64::MAX - 1), 0);
-    assert_eq!(Limits::NONE.process_pages, 0);
+fn what_one_gives_back_another_may_have() {
+    let reserve = Reserve::at_boot(200 * MIB);
+    let mut free = 200 * MIB;
+    let first = take_all(reserve, &mut free);
+    assert_eq!(reserve.available(free), 0);
+    free += first / 2;
+    assert_eq!(take_all(reserve, &mut free), first / 2);
+    free += first;
+    assert_eq!(reserve.available(free), first);
 }
 
-/// The same request on a machine with memory and on one with little.
 #[test]
-fn a_set_refuses_what_is_over_its_own_limit() {
-    let set = |mib: u64| {
-        let limits = Limits::new(mib * MIB, PLAN);
-        VmaSet::new(USER_BASE, USER_BASE + (1 << 28), limits.process_pages)
-    };
-    let request = MappingRequest::new(64 * PAGE_SIZE).unwrap();
-    let mapped = |mut set: VmaSet| {
-        while let Ok(plan) = set.plan(request) {
-            set.reserve(plan).unwrap();
-        }
-        assert_eq!(set.plan(request), Err(Errno::NoMemory));
-        set.live_pages()
-    };
-    assert_eq!(mapped(set(16)), MIN_PROCESS_PAGES);
-    assert!(mapped(set(200)) as u64 * PAGE_SIZE > 512 * 1024);
+fn the_kernel_may_go_into_its_reserve_and_programs_not() {
+    let reserve = Reserve::at_boot(1600);
+    assert_eq!(reserve.frames(), 100);
+    assert_eq!(reserve.available(101), 1);
+    for free in [100, 99, 0] {
+        assert_eq!(reserve.available(free), 0);
+    }
+    // Never less than one frame, however little there is.
+    assert_eq!(Reserve::at_boot(1).frames(), 1);
+}
+
+#[test]
+fn before_the_memory_is_known_programs_get_nothing() {
+    assert_eq!(Reserve::EVERYTHING.available(u64::MAX), 0);
 }

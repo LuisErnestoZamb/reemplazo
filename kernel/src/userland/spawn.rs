@@ -295,6 +295,9 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     if super::fs::release_pid(pid) && own {
         super::storage::commit(None);
     }
+    // Here, where the timer may come in, and not with the scheduler in the middle
+    // of a change: a process may have most of the memory.
+    super::syscall::mm::drain(pid);
     if !sched::exit(pid) {
         return false;
     }
@@ -371,7 +374,7 @@ fn load_errno(error: LoadError) -> i64 {
     match error {
         LoadError::NoFrames | LoadError::Map(UserMapError::NoFrames) => ENOMEM,
         // A valid program with more pages than one process may have.
-        LoadError::Map(UserMapError::PageLimit | UserMapError::TableLimit) => E2BIG,
+        LoadError::Map(UserMapError::TableLimit) => E2BIG,
         LoadError::ScratchBusy => EAGAIN,
         LoadError::BadElf(_)
         | LoadError::Map(_)

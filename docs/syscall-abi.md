@@ -296,9 +296,10 @@ the table above records.
   also Backspace, Tab and Enter; Ctrl changes no other key (`mmpolicy::keys`).
 - **31 `mmap`** is deliberately smaller than POSIX `mmap`: one anonymous
   private, zero-filled, user-RW mapping per call, at a monotonically increasing
-  address above the process's highest loader page. More than the process may still
-  have, or than the memory left for programs, is `ENOMEM`: the limit of a process is
-  its share of the machine's memory, computed at boot (`mmpolicy::budget`). Only a
+  address above the process's highest loader page. More than the memory that is
+  free for programs at that moment is `ENOMEM`: no process has a limit of its own, and
+  the kernel keeps a part for itself (`mmpolicy::budget`). Other threads run while a
+  long mapping is made. Only a
   length of 0 or above 1 GiB is `EINVAL`. `mmap` validates the result
   by reading every committed mapping back before publishing it
   (`kernel/src/userland/mm.rs`).

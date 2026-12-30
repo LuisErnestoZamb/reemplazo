@@ -7,7 +7,6 @@
 //! than the measured marginal cycle.
 
 use core::mem::size_of;
-use mmpolicy::budget::MIN_PROCESS_PAGES;
 use mmpolicy::{
     Errno, KERNEL_STACK_BYTES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_SURFACE_SPAN_BYTES,
     MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, RegionKind,
@@ -22,8 +21,6 @@ const STD_STACK_BASE: u64 = USER_END - 4 * PAGE_SIZE;
 const STD_LOADER_PAGES: usize = 12;
 const STD_LOADER_VMAS: usize = 4;
 const STD_PEAK_ANONYMOUS: usize = 8;
-/// `PT_LOAD` pages of the measured ring-3 desktop boot image (430,792 B).
-const DESKTOP_LOADER_PAGES: usize = 98;
 const WORKLOAD_CYCLES: u64 = 96;
 
 fn std_vm_set() -> VmaSet {
@@ -31,7 +28,7 @@ fn std_vm_set() -> VmaSet {
 }
 
 fn std_vm_set_in(window: u64) -> VmaSet {
-    let mut vmas = VmaSet::new(STD_BRK_END, STD_BRK_END + window, MIN_PROCESS_PAGES);
+    let mut vmas = VmaSet::new(STD_BRK_END, STD_BRK_END + window);
     vmas.insert_fixed(USER_BASE + PAGE_SIZE, 5 * PAGE_SIZE, RegionKind::Loader)
         .expect("five-page text PT_LOAD");
     vmas.insert_fixed(USER_BASE + 6 * PAGE_SIZE, PAGE_SIZE, RegionKind::Loader)
@@ -110,13 +107,6 @@ fn std_elf_extents_and_runtime_demand_pin_the_page_and_vma_caps() {
     // D4-shaped runtime peak is another 8 pages.
     assert_eq!(STD_LOADER_PAGES, 8 + 4);
     assert_eq!(STD_LOADER_PAGES + STD_PEAK_ANONYMOUS, 20);
-    // The real boot image is bigger than that probe. The ring-3 desktop's
-    // 430,792 B ELF has 40 + 11 + 47 = 98 PT_LOAD pages; with its four-page
-    // stack and two eight-page workload working sets that is 118, so the cap
-    // is the smallest 128-page bound that admits it with headroom.
-    assert_eq!(DESKTOP_LOADER_PAGES, 98);
-    const { assert!(MIN_PROCESS_PAGES >= DESKTOP_LOADER_PAGES + 4 + 2 * STD_PEAK_ANONYMOUS) };
-    assert_eq!(MIN_PROCESS_PAGES, 128);
     assert_eq!(MAX_MAPPING_BYTES, USER_REGION_BYTES);
 
     // Four loader/stack VMAs and two surface VMAs share the array with four
@@ -138,11 +128,10 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
     );
     assert_eq!(Errno::Invalid.code(), -1);
 
-    // Loader + stack (12) plus anonymous mappings totalling 116 reach the
-    // 128-page budget exactly, in one mapping.
+    // No number of pages is too many (issue #90): a process may have all of its
+    // window, in one mapping, beside its loader and stack pages.
     let mut pages = std_vm_set();
-    reserve(&mut pages, (MIN_PROCESS_PAGES - STD_LOADER_PAGES) as u64);
-    assert_eq!(pages.live_pages(), MIN_PROCESS_PAGES);
+    reserve(&mut pages, MAX_WINDOW_SPAN / PAGE_SIZE);
     let before = pages;
     assert_eq!(
         pages.plan(MappingRequest::new(PAGE_SIZE).unwrap()),
@@ -455,8 +444,8 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     };
 
     assert_eq!(size_of::<mmpolicy::Region>(), 32);
-    assert_eq!(VMA_BYTES, 56 + 38 * 32);
-    assert_eq!(VMA_BYTES, 1272);
+    assert_eq!(VMA_BYTES, 48 + 38 * 32);
+    assert_eq!(VMA_BYTES, 1264);
     const { assert!(VMA_BYTES <= 8 * 1024) };
 
     // --- structural pins: the page table/process stay in static scratch ------
@@ -798,10 +787,10 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
 }
 
 #[test]
-fn d6_four_thread_std_demand_stays_inside_the_ratified_page_cap() {
+fn d6_four_thread_std_demand() {
     // Upstream's 64 KiB minimum stack is sixteen pages. Main + three spawned
     // contexts therefore charge 12 loader/main-stack pages + 4*16 thread
-    // stacks + the measured eight-page runtime peak = 84, below the 96 cap.
+    // stacks + the measured eight-page runtime peak = 84.
     const THREADS_PER_PROCESS: usize = 4;
     const PAGES_PER_STD_THREAD: usize = 64 * 1024 / PAGE_SIZE as usize;
     assert_eq!(PAGES_PER_STD_THREAD, 16);
@@ -809,7 +798,6 @@ fn d6_four_thread_std_demand_stays_inside_the_ratified_page_cap() {
         STD_LOADER_PAGES + THREADS_PER_PROCESS * PAGES_PER_STD_THREAD + STD_PEAK_ANONYMOUS,
         84
     );
-    const { assert!(STD_LOADER_PAGES + 4 * 16 + STD_PEAK_ANONYMOUS <= MIN_PROCESS_PAGES) };
 
     // The kernel-side bound is equally explicit: 256 total TCBs, each with a
     // heap stack of 16 KiB = at most 4 MiB live, a quarter of the heap.

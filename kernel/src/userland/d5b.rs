@@ -74,33 +74,36 @@ pub(super) fn sys_mem_map_aligned(len: u64, align: u64, flags: u64) -> i64 {
     if pid == 0 || slot == 0 {
         return super::EPERM;
     }
-    slots::with_aligned(slot as usize, |records| {
-        let Some(records) = records else {
-            return super::EPERM;
-        };
-        let Some(free) = records.iter().position(|record| !record.used) else {
-            return super::ENOMEM;
-        };
-        let base = super::mm::sys_mmap(backing_len);
-        if base < 0 {
-            return base;
-        }
-        let base = base as u64;
-        let aligned = match base.checked_add(align - 1) {
-            Some(value) => value & !(align - 1),
-            None => {
-                let _ = super::mm::sys_munmap(base, backing_len);
-                return super::EFAULT;
-            }
-        };
-        let fits = aligned
-            .checked_add(len)
-            .zip(base.checked_add(backing_len))
-            .is_some_and(|(end, backing_end)| end <= backing_end);
-        if base == 0 || !fits {
-            let _ = super::mm::sys_munmap(base, backing_len);
-            return super::EFAULT;
-        }
+    let slot = slot as usize;
+    let place = |records: &AlignedMappings| records.iter().position(|record| !record.used);
+    match slots::with_aligned(slot, |records| records.map(|records| place(records))) {
+        None => return super::EPERM,
+        Some(None) => return super::ENOMEM,
+        Some(Some(_)) => {}
+    }
+    // Other threads of the process may run meanwhile, so no record is borrowed.
+    let base = super::mm::sys_mmap(backing_len);
+    if base < 0 {
+        return base;
+    }
+    let base = base as u64;
+    let give_back = |errno: i64| {
+        let _ = super::mm::sys_munmap(base, backing_len);
+        errno
+    };
+    let Some(aligned) = base.checked_add(align - 1).map(|end| end & !(align - 1)) else {
+        return give_back(super::EFAULT);
+    };
+    let fits = aligned
+        .checked_add(len)
+        .zip(base.checked_add(backing_len))
+        .is_some_and(|(end, backing_end)| end <= backing_end);
+    if base == 0 || !fits {
+        return give_back(super::EFAULT);
+    }
+    let recorded = slots::with_aligned(slot, |records| {
+        let records = records?;
+        let free = place(records)?;
         records[free] = AlignedMapping {
             used: true,
             pid,
@@ -109,8 +112,12 @@ pub(super) fn sys_mem_map_aligned(len: u64, align: u64, flags: u64) -> i64 {
             backing_base: base,
             backing_len,
         };
-        aligned as i64
-    })
+        Some(())
+    });
+    match recorded {
+        Some(()) => aligned as i64,
+        None => give_back(super::ENOMEM),
+    }
 }
 
 /// Release an aligned mapping through its recorded whole backing extent, or

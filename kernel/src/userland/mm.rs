@@ -11,8 +11,8 @@
 //! Anonymous allocation remains deliberately smaller than POSIX `mmap`: the
 //! kernel chooses a monotonically increasing address above the highest loader
 //! page, every mapping is private/anonymous/zero-filled/user-RW, and `munmap`
-//! names one whole mapping. A mapping may be as long as what the process has
-//! left (`memory::process_page_limit`), so nothing here holds a list of its
+//! names one whole mapping. A mapping may have all the memory that is free for
+//! programs (`memory::available_for_programs`), so nothing here holds a list of its
 //! pages: the page table is that list. The high-water allocation window is
 //! policy only; it is never a pointer-validation envelope. There are no file mappings,
 //! hints, protection changes, partial unmaps, or VMA reuse yet.
@@ -39,6 +39,7 @@ use crate::memory::{self, FRAME_SIZE, Frame, USER_BASE, USER_END, USER_PAGE_RW};
 use crate::userland::process::{KERNEL_STACK_SIZE, decode_pid};
 use crate::userland::sched;
 use crate::userland::slots;
+use crate::userland::turn;
 use crate::userland::userptr;
 
 use super::{EFAULT, ENOMEM};
@@ -116,7 +117,7 @@ impl ProcessMm {
         layout: LoaderLayout::NONE,
         generation: 0,
         table_count: 0,
-        vmas: VmaSet::new(0, 0, 0),
+        vmas: VmaSet::new(0, 0),
     };
 
     /// Allocate and count a parent before it can be linked into the live
@@ -173,7 +174,7 @@ impl ProcessMm {
             layout.stack_end,
         )
         .map_err(|errno| errno.code())?;
-        let mut vmas = VmaSet::new(window.start(), window.limit(), memory::process_page_limit());
+        let mut vmas = VmaSet::new(window.start(), window.limit());
 
         // Every program has its own segments, so read them back from its page
         // table: the loader is the only one that has mapped anything between
@@ -253,7 +254,7 @@ struct MmScratchCell(UnsafeCell<MmScratch>);
 unsafe impl Sync for MmScratchCell {}
 
 static MM_SCRATCH: MmScratchCell = MmScratchCell(UnsafeCell::new(MmScratch {
-    surface_policy_check: VmaSet::new(0, 0, 0),
+    surface_policy_check: VmaSet::new(0, 0),
 }));
 
 /// Save IF and mask interrupts, restoring the previous state on drop.
@@ -432,8 +433,9 @@ fn map_anonymous_page(mm: &mut ProcessMm, root: Frame, page: u64) -> Result<(), 
 /// Clear the anonymous pages from `start` to `end` and free each one's frame
 /// once: a page is cleared before its frame goes back, so a second pass finds
 /// nothing. It ends at the first page that is not mapped, and says how many it
-/// freed. `loaded` is whether `root` is the address space in CR3.
-fn unmap_anonymous(root: Frame, start: u64, end: u64, loaded: bool) -> usize {
+/// freed. `loaded` is whether `root` is the address space in CR3. `between` runs
+/// after each page, with nothing of this module borrowed by this function.
+fn unmap_anonymous(root: Frame, start: u64, end: u64, loaded: bool, between: impl Fn()) -> usize {
     let mut freed = 0;
     for page in (start..end).step_by(FRAME_SIZE as usize) {
         let Some((frame, pte)) = walk_current_leaf(root, page, true) else {
@@ -445,6 +447,7 @@ fn unmap_anonymous(root: Frame, start: u64, end: u64, loaded: bool) -> usize {
         }
         memory::free(frame);
         freed += 1;
+        between();
     }
     freed
 }
@@ -543,7 +546,16 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         return EFAULT;
     };
 
-    let planned = irq.with_state(slot_idx, |mm| {
+    // Do not start what cannot end. Each frame is asked for again below.
+    if request.pages() as u64 > memory::available_for_programs() {
+        return ENOMEM;
+    }
+
+    // The policy has a free VMA slot and addresses for it. They are taken
+    // before the first page, because other threads of the process may map
+    // meanwhile. The address is the high-water mark, so it is never one that
+    // was used before.
+    let reserved = irq.with_state(slot_idx, |mm| {
         let Some(mm) = mm else {
             return Err(super::EPERM);
         };
@@ -552,48 +564,50 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
             return Err(super::EPERM);
         }
         mm.initialize(root, layout, generation)?;
-        // The plan is the policy's preflight: a free VMA slot, the live-page
-        // budget, and the allocation window are all checked before any frame
-        // or page table is touched. The address is the high-water mark, so it
-        // is never one that was used before.
-        mm.vmas.plan(request).map_err(|errno| errno.code())
-    });
-    let plan = match planned {
-        Ok(plan) => plan,
-        Err(errno) => return errno,
-    };
-    // Do not start what cannot end.
-    if plan.pages() as u64 > memory::available_for_programs() {
-        return ENOMEM;
-    }
-
-    let (start, end) = (plan.base(), plan.end());
-    for page in (start..end).step_by(FRAME_SIZE as usize) {
-        let mapped = irq.with_state(slot_idx, |mm| {
-            map_anonymous_page(mm.ok_or(EFAULT)?, root, page)
-        });
-        if let Err(errno) = mapped {
-            unmap_anonymous(root, start, page, true);
-            return errno;
-        }
-        // A long mapping takes a while to clear. Nothing of this module is
-        // borrowed here, and the tick switches to nobody, so the plan holds;
-        // until it is published no pointer into it is valid.
-        crate::power::window();
-    }
-
-    // The plan is checked again against this VMA set. If it does not hold, the
-    // pages go back as after any other failure.
-    let reserved = irq.with_state(slot_idx, |mm| {
-        let mm = mm.ok_or(EFAULT)?;
+        let plan = mm.vmas.plan(request).map_err(|errno| errno.code())?;
         mm.vmas.reserve(plan).map_err(|errno| errno.code())?;
         mm.publish();
-        Ok(start as i64)
+        Ok((plan.base(), plan.end()))
     });
-    reserved.unwrap_or_else(|errno: i64| {
-        unmap_anonymous(root, start, end, true);
-        errno
-    })
+    let (start, end) = match reserved {
+        Ok(range) => range,
+        Err(errno) => return errno,
+    };
+
+    // Clearing much memory takes a while, so the timer and the others get in.
+    // Nothing of this module is borrowed then. A process that is ended
+    // meanwhile ends when this call is over (`Operation`), so its root stays
+    // the loaded one here. Until its page is there, an address of the mapping
+    // is a page fault for the program and EFAULT for a system call, and
+    // `munmap` refuses the mapping.
+    let operation = turn::Operation::begin();
+    for page in (start..end).step_by(FRAME_SIZE as usize) {
+        crate::power::window();
+        turn::share();
+        let mapped = if turn::dying() {
+            Err(EFAULT)
+        } else {
+            irq.with_state(slot_idx, |mm| {
+                map_anonymous_page(mm.ok_or(EFAULT)?, root, page)
+            })
+        };
+        if let Err(errno) = mapped {
+            // Give all of it back; only the addresses are gone.
+            irq.with_state(slot_idx, |mm| {
+                if let Some(mm) = mm
+                    && let Ok(request) = UnmapRequest::new(start, len)
+                    && let Ok(release) = mm.vmas.find_release(request)
+                    && mm.vmas.release(release).is_ok()
+                {
+                    mm.publish();
+                }
+            });
+            unmap_anonymous(root, start, page, true, crate::power::window);
+            return errno;
+        }
+    }
+    drop(operation);
+    start as i64
 }
 
 /// `munmap(address, len) -> 0`: release exactly one mapping from `sys_mmap`.
@@ -628,45 +642,86 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
         Err(errno) => return errno.code(),
     };
 
-    irq.with_state(slot_idx, |mm| {
+    let found = irq.with_state(slot_idx, |mm| {
         let Some(mm) = mm else {
-            return super::EPERM;
+            return Err(super::EPERM);
         };
         // Fail-closed: refuse stale PID references (generation mismatch)
         if !mm.initialized || mm.generation != generation || mm.root_phys != root.start_phys() {
-            return EFAULT;
+            return Err(EFAULT);
         }
         // The release must name one whole mapping: its exact base and the
         // length originally requested for it. A duplicate, partial, or
         // wrong-length munmap is refused by the policy.
-        let release = match mm.vmas.find_release(request) {
-            Ok(release) => release,
-            Err(errno) => return errno.code(),
-        };
-        let end = release.end();
+        mm.vmas.find_release(request).map_err(|errno| errno.code())
+    });
+    let release = match found {
+        Ok(release) => release,
+        Err(errno) => return errno,
+    };
+    let end = release.end();
 
-        // Every page is checked before the first destructive write. The commit
-        // below therefore has no partial-unmap error path.
-        for page in (address..end).step_by(FRAME_SIZE as usize) {
-            if walk_current_leaf(root, page, true).is_none() {
-                return EFAULT;
-            }
+    // Every page is checked before the first destructive write. The commit
+    // below therefore has no partial-unmap error path. A long mapping takes a
+    // while, so the timer comes in, here and below: it switches to nobody, and
+    // nothing of this module is borrowed.
+    for page in (address..end).step_by(FRAME_SIZE as usize) {
+        if walk_current_leaf(root, page, true).is_none() {
+            return EFAULT;
         }
+        crate::power::window();
+    }
 
-        // Drop the mapping from the policy's bookkeeping before the
-        // destructive commit. The release was validated against the live VMA
-        // above, and the IRQ guard keeps the state consistent while the
-        // frames are released below.
-        if let Err(errno) = mm.vmas.release(release) {
-            return errno.code();
-        }
-        unmap_anonymous(root, address, end, true);
-        // Removal is now visible to the pointer validator: the just-freed
-        // range is a hole in the one real list, not merely a cleared PTE.
+    // Drop the mapping from the policy's bookkeeping, and from what the pointer
+    // validator sees, before the destructive commit.
+    let released = irq.with_state(slot_idx, |mm| {
+        let mm = mm.ok_or(EFAULT)?;
+        mm.vmas.release(release).map_err(|errno| errno.code())?;
         mm.publish();
+        Ok(())
+    });
+    if let Err(errno) = released {
+        return errno;
+    }
+    unmap_anonymous(root, address, end, true, crate::power::window);
+    0
+}
 
-        0
-    })
+/// Give back the anonymous pages of the process in `slot`, one mapping at a
+/// time: drop it from the policy's bookkeeping, then clear, invalidate and free
+/// each of its pages. How many it freed.
+fn drain_anonymous(irq: &IrqGuard, slot: usize, between: impl Fn()) -> usize {
+    let loaded = current_root();
+    let next = |mm: Option<&mut ProcessMm>| {
+        let mm = mm.filter(|mm| mm.initialized)?;
+        let root = Frame::from_phys(mm.root_phys)?;
+        let region = mm.vmas.regions().iter().copied();
+        let region = region.into_iter().find(|region| region.is_anonymous())?;
+        // A failed or mismatched pop means the bookkeeping does not add up:
+        // stop, and free nothing from an unaccounted state. What is still in
+        // the page table is counted as kept when the process is reaped.
+        let popped = matches!(mm.vmas.drain_next(), Ok(Some(step)) if step.base() == region.base());
+        popped.then_some((root, region))
+    };
+    let mut freed = 0;
+    while let Some((root, region)) = irq.with_state(slot, next) {
+        let end = region.base().saturating_add(region.mapped_len());
+        // `invlpg` is for the loaded address space only; see `teardown_pid`.
+        let is_loaded = loaded == Some(root);
+        freed += unmap_anonymous(root, region.base(), end, is_loaded, &between);
+    }
+    freed
+}
+
+/// Give back the anonymous pages of `pid`, which is about to end: none of its
+/// threads runs again. The timer comes in meanwhile, so the scheduler must not
+/// be in the middle of a change. [`teardown_pid`] does the rest.
+#[inline(never)] // a row of the stack budget gate
+pub(in crate::userland) fn drain(pid: u32) {
+    let slot = decode_pid(pid).0 as usize;
+    if slot != 0 {
+        drain_anonymous(&IrqGuard::new(), slot, crate::power::window);
+    }
 }
 
 /// Map registry-owned surface frames into `pid`'s dedicated, no-reuse VA band.
@@ -953,7 +1008,8 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
     // Read CR3 once, under the guard, before mutating anything: this decides
     // both the walk root and whether `invlpg` is legal below.
     let loaded = current_root();
-    let mut freed = 0usize;
+    // Nothing is left when `drain` was here before.
+    let freed = drain_anonymous(&irq, slot_idx, || ());
     irq.with_state(slot_idx, |mm| {
         let Some(mm) = mm else {
             return;
@@ -995,29 +1051,6 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
                 }
             },
         };
-
-        // Drain the live VMAs one mapping at a time, as `sys_munmap` does: drop
-        // the mapping from the policy's bookkeeping, then clear, invalidate and
-        // free each of its pages. The condition re-peeks at the top of every
-        // iteration, so an empty set ends the drain.
-        while let Some(region) = mm
-            .vmas
-            .regions()
-            .iter()
-            .copied()
-            .find(|region| region.is_anonymous())
-        {
-            // A failed or mismatched pop means the bookkeeping does not add up:
-            // stop, and free nothing from an unaccounted state. What is still
-            // in the page table goes with it when the process is reaped.
-            let popped =
-                matches!(mm.vmas.drain_next(), Ok(Some(step)) if step.base() == region.base());
-            if !popped {
-                break;
-            }
-            let end = region.base().saturating_add(region.mapped_len());
-            freed += unmap_anonymous(root, region.base(), end, cr3_is_current);
-        }
 
         // Surface views need the same pop/clear discipline, but their
         // frames are registry-owned. In particular, this loop must never call

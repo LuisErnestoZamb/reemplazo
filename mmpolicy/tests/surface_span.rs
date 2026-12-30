@@ -1,6 +1,5 @@
 //! D1b: the surface band's cumulative, no-reuse span bounds parent-frame churn.
 
-use mmpolicy::budget::MIN_PROCESS_PAGES;
 use mmpolicy::{
     Errno, MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_SPAN_BYTES,
     MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, PAGE_SIZE, PT_SPAN_BYTES, VmaSet,
@@ -12,11 +11,7 @@ const FULL_SCREEN_PAGES: u64 = MAX_SURFACE_PAGES_PER_MAPPING as u64;
 const FULL_SCREEN_BYTES: u64 = MAX_SURFACE_MAPPING_BYTES;
 
 fn set_at(window_start: u64) -> VmaSet {
-    VmaSet::new(
-        window_start,
-        window_start + MAX_WINDOW_SPAN,
-        MIN_PROCESS_PAGES,
-    )
+    VmaSet::new(window_start, window_start + MAX_WINDOW_SPAN)
 }
 
 fn insert_and_release(vmas: &mut VmaSet, mapped_len: u64) -> u64 {

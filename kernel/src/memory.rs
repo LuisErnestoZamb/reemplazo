@@ -12,7 +12,7 @@
 
 use crate::bootinfo::BootInfo;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use mmpolicy::budget::{Limits, Plan};
+use mmpolicy::budget::Reserve;
 
 /// Frame size in bytes (x86-64 standard page).
 pub const FRAME_SIZE: u64 = 4096;
@@ -153,45 +153,29 @@ static FIRST_FREE: AtomicUsize = AtomicUsize::new(0);
 /// that a program gets.
 static FREE: AtomicU64 = AtomicU64::new(0);
 
-/// The limits of this boot ([`set_limits`]). Until then programs get nothing.
-static PROCESS_PAGES: AtomicUsize = AtomicUsize::new(Limits::NONE.process_pages);
-static KERNEL_RESERVE: AtomicU64 = AtomicU64::new(Limits::NONE.kernel_reserve);
+/// What the kernel keeps of this boot's memory ([`set_reserve`]). Until then
+/// programs get nothing.
+static KERNEL_RESERVE: AtomicU64 = AtomicU64::new(Reserve::EVERYTHING.frames());
 
-/// How the memory is divided; change it here. As many full shares as there can
-/// be processes is the most careful division: no process can take what another
-/// is allowed. One part in 16 for the kernel, because drivers, the disk and the
-/// network ask for frames after the boot.
-const PLAN: Plan = Plan {
-    processes: crate::userland::process::MAX_PROCS as u64,
-    kernel_part: 16,
-};
-
-/// Compute what programs may have from the memory that is free now. Call it
-/// once, when the kernel has its heap and before the first program.
-pub fn set_limits() {
+/// Set aside the kernel's part of the memory that is free now, which programs
+/// never get. Call it once, when the kernel has its heap and before the first
+/// program.
+pub fn set_reserve() {
     let free = FREE.load(Ordering::Relaxed);
-    let limits = Limits::new(free, PLAN);
-    PROCESS_PAGES.store(limits.process_pages, Ordering::Relaxed);
-    KERNEL_RESERVE.store(limits.kernel_reserve, Ordering::Relaxed);
+    let reserve = Reserve::at_boot(free);
+    KERNEL_RESERVE.store(reserve.frames(), Ordering::Relaxed);
     serial_println!(
-        "memory: a program may have {} KiB, all of them {} KiB",
-        limits.process_pages as u64 * (FRAME_SIZE / 1024),
-        limits.available(free) * (FRAME_SIZE / 1024)
+        "memory: {} KiB for programs, {} KiB kept for the kernel",
+        reserve.available(free) * (FRAME_SIZE / 1024),
+        reserve.frames() * (FRAME_SIZE / 1024)
     );
 }
 
-/// Pages that one process may have: its image, its stack and what it maps.
-pub fn process_page_limit() -> usize {
-    PROCESS_PAGES.load(Ordering::Relaxed)
-}
-
-/// Frames that programs may still get, all of them together.
+/// Frames that programs may still get, from what is free now. No process has a
+/// limit of its own.
 pub fn available_for_programs() -> u64 {
-    let limits = Limits {
-        process_pages: process_page_limit(),
-        kernel_reserve: KERNEL_RESERVE.load(Ordering::Relaxed),
-    };
-    limits.available(FREE.load(Ordering::Relaxed))
+    let reserve = Reserve::from_frames(KERNEL_RESERVE.load(Ordering::Relaxed));
+    reserve.available(FREE.load(Ordering::Relaxed))
 }
 
 fn is_used(n: u64) -> bool {
@@ -519,8 +503,8 @@ mod user_space {
     pub const USER_STACK_SIZE: u64 = 64 * 1024;
 
     /// Root + PDPT + PD + PT frames that the loader may use for one process: all
-    /// that the user region can have. Its data pages are what is limited
-    /// ([`process_page_limit`]).
+    /// that the user region can have. For its data pages the limit is the
+    /// memory ([`available_for_programs`]).
     const MAX_USER_TABLES: usize = 3 + mmpolicy::MAX_TABLE_FRAMES_PER_PROCESS;
 
     const PT_PRESENT: u64 = 1 << 0;
@@ -543,7 +527,6 @@ mod user_space {
         /// The frame allocator could not provide a fresh 4 KiB frame.
         NoFrames,
         /// More data pages than one process may have.
-        PageLimit,
         /// A page-table entry already pointed somewhere: refuse to leak the
         /// frame the caller just allocated.
         AlreadyMapped,
@@ -661,9 +644,6 @@ mod user_space {
         }
 
         fn record_page(&mut self, frame: Frame) -> Result<(), UserMapError> {
-            if self.n_pages >= process_page_limit() {
-                return Err(UserMapError::PageLimit);
-            }
             self.own(frame)?;
             self.n_pages += 1;
             Ok(())
