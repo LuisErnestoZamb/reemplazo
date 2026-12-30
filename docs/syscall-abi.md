@@ -146,7 +146,7 @@ lists the errno values the handler can actually return.
 | 33 | `gfx_surface_create` | `width: u64, height: u64` | opaque surface handle | `-1` `EINVAL`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 34 | `gfx_surface_map` | `handle: i64` | page-aligned user VA of the first pixel | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 35 | `gfx_surface_read` | `handle: i64, offset: u64, buf: *mut u8, len: u64` | bytes copied | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 36 | `gfx_surface_unmap` | `handle: i64` | `0` (mapped or never mapped) | `-1` `EINVAL`, `-13` `EPERM` |
+| 36 | `gfx_surface_unmap` | `handle: i64` | `0` (mapped or never mapped) | `-1` `EINVAL`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 37 | `gfx_window_create` | `surface: i64, x: i32, y: i32, title: *const u8, title_len: u64` | opaque window id | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM`, `-38` `ENOSYS` |
 | 38 | `gfx_window_present` | `window: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM`, `-38` `ENOSYS` |
 | 39 | `gfx_window_destroy` | `window: i64` | `0` | `-1` `EINVAL`, `-13` `EPERM`, `-38` `ENOSYS` |
@@ -317,20 +317,21 @@ the table above records.
   the mapping is still there.
 - **33–36 `gfx_surface_*`** manage kernel-owned, zero-filled pixel frames. Pixels are
   packed row-major, four bytes per pixel with no row padding, using the native
-  `0x00RRGGBB` little-endian representation. Dimensions are nonzero and capped at
-  1280×800 (1000 pages). A process may own two surfaces and at most 1128
-  surface pages (created but unmapped frames included), a full screen and 128
-  pages more; for all processes together the limit is the memory
-  (`ENOMEM`). The addresses of a
-  process's surfaces are never used again: all it ever maps has to fit in 4096
-  pages, so a surface that comes and goes should be mapped once and kept. These caps are independent of the anonymous mappings.
+  `0x00RRGGBB` little-endian representation. A zero dimension, or more than the
+  1 GiB of addresses that a process has, is `EINVAL`. There is no limit of the
+  surfaces of a process or of their pages (issue #90): each takes its frames, and
+  one for each 511 of them, from the memory that is free for programs, when it is
+  created. Without enough of it the call is `ENOMEM` and takes nothing.
   Handles are tagged `0xC000_0000 | (generation << 32) | index`. The tag check
   is one-directional: volume and socket handles cannot decode as surfaces, but
   a surface handle also satisfies the broad fs/socket tag tests, so fs/net's
   bounded table lookups provide the reverse rejection. A live handle owned by
   another pid is `EPERM`.
-  `gfx_surface_map` chooses a monotonically advancing VA above the anonymous
-  window and below the stack; an unmapped VA is never re-issued. Ring 3 writes
+  `gfx_surface_map` chooses the lowest VA that is free in the window of `mmap`,
+  with an unmapped page on each side. The address of an unmapped surface can be
+  given out again, to a surface or to `mmap`, and `munmap` of a surface is `EINVAL`.
+  Without a place that is long enough, or a frame for the kernel's list, it is
+  `ENOMEM`, and the surface is still there. Ring 3 writes
   pixels with ordinary stores. `gfx_surface_read` samples the backing physical
   frames through the 4 GiB supervisor identity map, so no user VA is retained by
   the kernel and the same mechanism can run under a foreign CR3. Its fourth
@@ -338,7 +339,8 @@ the table above records.
   `gfx_surface_unmap` releases a live owned surface whether or not it was
   mapped. For a mapped surface it clears the PTEs and VMA before retiring the
   handle and freeing the frames exactly once; a never-mapped surface has no
-  PTEs or VMA to clear and is retired directly. In either case a second unmap
+  PTEs or VMA to clear and is retired directly. For a mapped one, `ENOMEM` is
+  possible as in `munmap` (32), with the surface still mapped. In either case a second unmap
   or any later stale-handle use is `EINVAL`, while a live foreign handle is
   `EPERM`. Process teardown likewise clears surface PTEs without freeing their
   frames, and the registry lazily prunes the dead owner's frames on the next
