@@ -19,6 +19,8 @@
 //!           foreign-PID socket denial and stale generations
 //!   run     build + iso + boot interactively (serial on stdio; keys
 //!           can also be injected via the printed monitor address)
+//!   lowmem       the desktop on a machine with little memory, and a program
+//!                that takes all of it
 //!   desktoptest  boot the real ring-3 desktop; open, use, crash and close
 //!           its programs with mouse and keys, and compare the panel's texts,
 //!           the saved files and the free memory
@@ -128,7 +130,7 @@ const TOOLS_IMAGE: &str = "reemplazo-tools";
 
 /// The user-facing subcommand list; the usage line and the dispatch `match`
 /// below must agree (pinned by `usage_lists_every_dispatch_word`).
-const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-desktop-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|smoke-desktop-install|smoke-drivers|smoke-driver-load|smoke-trial|videotest|wmtest|stdhello-test|stdsrc|stdharness|provisionlog|readlog|logtest>";
+const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-desktop-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|lowmem|smoke-desktop-install|smoke-drivers|smoke-driver-load|smoke-trial|videotest|wmtest|stdhello-test|stdsrc|stdharness|provisionlog|readlog|logtest>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -150,6 +152,7 @@ fn main() {
         "demo" => lane_user::demo_qemu(&root),
         "shelltest" => lane_user::shelltest(&root),
         "desktoptest" => desktop::desktoptest(&root),
+        "lowmem" => desktop::lowmem::lowmem(&root),
         "smoke-desktop-install" => desktop::installed::smoke_desktop_install(&root),
         "smoke-drivers" => desktop::downloads::smoke_drivers(&root),
         "smoke-driver-load" => desktop::driver_load::smoke_driver_load(&root),
@@ -239,6 +242,7 @@ mod tests {
             "demo",
             "shelltest",
             "desktoptest",
+            "lowmem",
             "smoke-desktop-install",
             "smoke-drivers",
             "smoke-driver-load",

@@ -46,7 +46,7 @@ fn click_row(desk: &mut Desk<'_>, index: usize) -> Result<(), String> {
 
 /// Choose the settings in the menu. Their tab is the active one, and there is
 /// only one, wherever the person was before.
-fn open_settings(desk: &mut Desk<'_>, step: &str) -> Result<(), String> {
+pub(super) fn open_settings(desk: &mut Desk<'_>, step: &str) -> Result<(), String> {
     click_square(desk)?;
     click_row(desk, SETTINGS)?;
     desk.settings_opened();

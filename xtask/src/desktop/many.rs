@@ -20,13 +20,13 @@ const ENOMEM: i64 = -12;
 /// The usual machine of the lanes has 256 MiB, where every program of this image
 /// fits: the desktop keeps 148 rows, so a window takes some 780 frames. With
 /// this much some fifty fit, and the memory is over before the places are.
-const MEMORY: &str = "216M";
+pub(super) const MEMORY: &str = "216M";
 
-/// Make a QEMU command line one of a machine with [`MEMORY`].
-pub(super) fn less_memory(args: &mut [String]) -> Result<(), String> {
+/// Make a QEMU command line one of a machine with this much `memory`.
+pub(super) fn less_memory(args: &mut [String], memory: &str) -> Result<(), String> {
     let at = args.iter().position(|arg| arg == "-m");
     let size = at.and_then(|at| args.get_mut(at + 1));
-    *size.ok_or("QEMU's command line has no -m")? = MEMORY.into();
+    *size.ok_or("QEMU's command line has no -m")? = memory.into();
     Ok(())
 }
 

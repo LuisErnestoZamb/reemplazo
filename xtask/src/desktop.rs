@@ -9,6 +9,7 @@ mod drive;
 pub(crate) mod driver_load;
 mod hotplug;
 pub(crate) mod installed;
+pub(crate) mod lowmem;
 pub(crate) mod many;
 #[cfg(test)]
 mod painted;
@@ -723,7 +724,7 @@ pub(crate) fn desktoptest(root: &Path) -> bool {
         let mut invocation =
             qemu_invocation(root, &iso, &container, &[], &[]).ok_or("cannot prepare QEMU")?;
         if label == many::LABEL {
-            many::less_memory(&mut invocation.1)?;
+            many::less_memory(&mut invocation.1, many::MEMORY)?;
         }
         if label == system::LABEL {
             system::may_restart(&mut invocation.1)?;
