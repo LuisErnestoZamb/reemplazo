@@ -8,8 +8,8 @@
 //!    blueprint's `0x0000_0080_0000_0000` split — *not* the older `0x40…`
 //!    value),
 //! 2. the current process's real VMA list (every loader `PT_LOAD` extent, the
-//!    stack, every live `mmap`, and every mapped shared surface) published by
-//!    the allocator on every scheduler context switch and after every commit,
+//!    stack, every live `mmap`, and every mapped shared surface), which is the
+//!    allocator's own (`mm::contains`); every context switch says whose it is,
 //! 3. a hard 64 KiB per-call cap (bounded work, no unbounded copy loops),
 //! 4. **every covered page** in the current CR3 hierarchy: PRESENT+USER for
 //!    reads, and PRESENT+USER+R/W at every level for writes.
@@ -22,23 +22,20 @@
 //! read-only output page, a null pointer, an overflowing end address or a
 //! pointer into kernel space all produce an errno and no memory access.
 //!
-//! Kernel-only state: single-core, one current process. Publication and reads
-//! of the current snapshot run with interrupts masked, so a context switch
-//! cannot expose a half-updated list. No kernel page fault is recovered or
+//! Kernel-only state: single-core, one current process. The list is read
+//! with interrupts masked, so a context switch
+//! cannot expose a half-updated one. No kernel page fault is recovered or
 //! used as a validator.
 
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use mmpolicy::{RegionKind, VmaSet};
-
-use super::syscall::{EFAULT, EINVAL};
+use super::syscall::{EFAULT, EINVAL, mm};
 
 /// Start of the user half of the address space (blueprint constant).
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
 /// Default end of the user window: 1 GiB of user mappings above `USER_BASE`.
 ///
-/// Until the allocator publishes a process's VMA list **no VMA is
+/// Until the allocator publishes a process **no VMA is
 /// registered**, so all user pointers fail closed with [`EFAULT`].
 pub const USER_END_DEFAULT: u64 = USER_BASE + 0x4000_0000;
 
@@ -55,86 +52,18 @@ pub enum Access {
 static BOUNDS_LO: AtomicU64 = AtomicU64::new(USER_BASE);
 static BOUNDS_HI: AtomicU64 = AtomicU64::new(USER_END_DEFAULT);
 
-/// Legacy console-facing summary. This is no longer a validation input.
-///
-/// `console.rs` is outside this slice's ownership and still compares `vm()`
-/// with `Vm::NONE` before attempting its historical fallback. The summary is
-/// derived from the real list solely to keep that call source-compatible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Vm {
-    pub brk_base: u64,
-    pub brk_end: u64,
-    pub stack_base: u64,
-    pub stack_end: u64,
-}
+/// The process whose mappings are valid now, or 0 for none.
+static PUBLISHED: AtomicU32 = AtomicU32::new(0);
 
-impl Vm {
-    /// A process with no mappings: every pointer is refused.
-    pub const NONE: Self = Self {
-        brk_base: 0,
-        brk_end: 0,
-        stack_base: 0,
-        stack_end: 0,
-    };
-}
-
-struct PublishedVmas(UnsafeCell<VmaSet>);
-
-// SAFETY: every read and write of the inner value is scoped by IrqGuard below.
-// The target is single-core, so masking interrupts excludes the only possible
-// scheduler/context-switch interleaving. No reference escapes a guard.
-unsafe impl Sync for PublishedVmas {}
-
-static PUBLISHED: PublishedVmas = PublishedVmas(UnsafeCell::new(VmaSet::new(0, 0)));
-
-/// Save IF and mask interrupts, restoring the previous state on drop.
-struct IrqGuard {
-    flags: u64,
-}
-
-impl IrqGuard {
-    fn new() -> Self {
-        let flags: u64;
-        // SAFETY: pushfq/pop reads RFLAGS and cli masks interrupts in ring 0.
-        // The stack access is intentional; cli changes IF. All callers are
-        // already at CPL0 on the single boot core.
-        unsafe {
-            core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags);
-        }
-        Self { flags }
-    }
-}
-
-impl Drop for IrqGuard {
-    fn drop(&mut self) {
-        const RFLAGS_IF: u64 = 1 << 9;
-        if self.flags & RFLAGS_IF != 0 {
-            // SAFETY: IF was set on entry, so sti restores exactly that state.
-            unsafe { core::arch::asm!("sti", options(nostack)) };
-        }
-    }
-}
-
-/// Publish a snapshot of the allocator-owned list for the current process.
-/// The allocator remains the only authority; this copy is validation-only.
-pub(in crate::userland) fn set_vmas(vmas: VmaSet) {
-    let _guard = IrqGuard::new();
-    // SAFETY: IF=0 excludes a concurrent reader/writer on this single core,
-    // and the value is plain Copy data with no references into the allocator.
-    unsafe { *PUBLISHED.0.get() = vmas };
+/// From now on pointers are those of `pid`. The allocator's list is the only one.
+pub(in crate::userland) fn publish(pid: u32) {
+    PUBLISHED.store(pid, Ordering::Relaxed);
 }
 
 /// Clear the published process. No mappings means every non-empty access
 /// fails closed, including a stale pointer left by a previous process.
 pub(in crate::userland) fn clear() {
-    set_vmas(VmaSet::new(0, 0));
-}
-
-fn snapshot() -> VmaSet {
-    let _guard = IrqGuard::new();
-    // SAFETY: the guard excludes publication for the whole copy, and VmaSet
-    // contains only fixed-size values, never borrowed allocator state.
-    unsafe { *PUBLISHED.0.get() }
+    publish(0);
 }
 
 /// Replace the global user window. Kept for the existing kernel API; no VMA
@@ -155,58 +84,6 @@ pub fn bounds() -> (u64, u64) {
         BOUNDS_LO.load(Ordering::Relaxed),
         BOUNDS_HI.load(Ordering::Relaxed),
     )
-}
-
-/// Refuse a legacy coarse envelope. The scheduler and allocator now publish
-/// the real VMA list through [`set_vmas`]. Accepting a fabricated two-region
-/// envelope here would recreate the second source of truth this module had
-/// before UAL-4a, so the compatibility entry point deliberately clears it.
-pub fn set_vm(_vm: Vm) {
-    clear();
-}
-
-/// Derive the legacy summary from the real list for the old console probe.
-/// Validation never consumes this summary.
-pub fn vm() -> Vm {
-    let mut summary = Vm::NONE;
-    for region in snapshot()
-        .regions()
-        .iter()
-        .filter(|region| region.is_live())
-    {
-        let Some(end) = region.base().checked_add(region.mapped_len()) else {
-            continue;
-        };
-        match region.kind() {
-            RegionKind::Loader | RegionKind::Anonymous => {
-                summary.brk_base = if summary.brk_end == 0 {
-                    region.base()
-                } else {
-                    summary.brk_base.min(region.base())
-                };
-                summary.brk_end = summary.brk_end.max(end);
-            }
-            RegionKind::Stack => {
-                summary.stack_base = if summary.stack_end == 0 {
-                    region.base()
-                } else {
-                    summary.stack_base.min(region.base())
-                };
-                summary.stack_end = summary.stack_end.max(end);
-            }
-            // A surface is a separate VA band, not part of the legacy brk or
-            // stack summary. Validation still sees it in the real VMA list.
-            RegionKind::Surface => {}
-        }
-    }
-    summary
-}
-
-fn published_contains(start: u64, end: u64) -> bool {
-    let _guard = IrqGuard::new();
-    // SAFETY: no reference escapes the guard; containment only reads the
-    // bounded value while publication is excluded on this single core.
-    unsafe { &*PUBLISHED.0.get() }.contains(start, end)
 }
 
 /// Validate a range for one explicit access direction. This performs no user
@@ -233,7 +110,7 @@ fn validate_access(ptr: u64, len: usize, access: Access) -> Result<(), i64> {
     // ever launched with interrupts enabled (RFLAGS.IF=1): the interrupt gate
     // masks IF on entry, but a trap gate would not, and an interrupt landing
     // between the containment check and the dereference could unmap the range.
-    if !published_contains(ptr, end) {
+    if !mm::contains(PUBLISHED.load(Ordering::Relaxed), ptr, end) {
         return Err(EFAULT);
     }
 

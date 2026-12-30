@@ -12,9 +12,8 @@
 //!
 //! # Scope (ALLOC_P0, deliberately small)
 //!
-//! - One process owns a fixed-capacity array of at most [`MAX_LIVE_VMAS`]
-//!   mappings, at most
-//!   [`MAX_MAPPING_BYTES`] in any one mapping, which is all that a process has.
+//! - A process has as many mappings as the memory allows ([`mappings`]), each of
+//!   at most [`MAX_MAPPING_BYTES`], which is all the addresses that it has.
 //! - A mapping's virtual address is chosen by the kernel: the lowest place in
 //!   the window that is large enough. What `munmap` releases can be given out
 //!   again, so a program may map and unmap for as long as it runs.
@@ -26,7 +25,7 @@
 //! - The allocation window is bounded by [`MAX_WINDOW_SPAN`] above the
 //!   loader's highest mapping, and never reaches into the stack.
 //! - Shared surfaces are the deliberate exception to the anonymous size and
-//!   page caps: their VMAs share the slot list, but a separate surface-page
+//!   page caps: they have places of their own, and a separate surface-page
 //!   counter enforces [`MAX_SURFACE_PAGES_PER_PROCESS`] without changing
 //!   `live_pages` or the anonymous window.
 //! - The shared-surface **handle ABI** is policy too: this crate owns its tag,
@@ -53,9 +52,30 @@
 //! # Example
 //!
 //! ```
+//! use mmpolicy::mappings::{Block, Memory};
 //! use mmpolicy::{MappingRequest, VmaSet, PAGE_SIZE};
 //!
-//! let mut vmas = VmaSet::new(0x0000_0080_0000_0000, 0x0000_0080_0010_0000);
+//! /// Room for one block of mappings. The kernel takes page frames.
+//! struct OneBlock(Block);
+//!
+//! impl Memory for OneBlock {
+//!     fn take(&mut self) -> Option<u64> {
+//!         Some(1)
+//!     }
+//!     fn take_to_release(&mut self) -> Option<u64> {
+//!         None
+//!     }
+//!     fn give_back(&mut self, _: u64) {}
+//!     fn block(&self, _: u64) -> &Block {
+//!         &self.0
+//!     }
+//!     fn block_mut(&mut self, _: u64) -> &mut Block {
+//!         &mut self.0
+//!     }
+//! }
+//!
+//! let memory = OneBlock(Block::EMPTY);
+//! let mut vmas = VmaSet::new(0x0000_0080_0000_0000, 0x0000_0080_0010_0000, memory);
 //! let request = MappingRequest::new(PAGE_SIZE + 1).unwrap();
 //! // One requested byte over a page still costs two whole pages.
 //! assert_eq!(request.mapped_len(), 2 * PAGE_SIZE);
@@ -70,6 +90,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use mappings::{Mapping, Memory, Table};
+
 /// Page size in bytes. Must match the kernel's `FRAME_SIZE`; the kernel
 /// asserts that equality at compile time.
 pub const PAGE_SIZE: u64 = 4096;
@@ -79,11 +101,13 @@ pub const PAGE_SIZE: u64 = 4096;
 /// host-side call-chain budgets use the real denominator.
 pub const KERNEL_STACK_BYTES: usize = 16 * 1024;
 
-/// Maximum number of simultaneously live mappings (VMAs) per process.
-///
-/// D1's bound is four measured loader/stack VMAs, two surface VMAs, and four
-/// times the eight-mapping peak of the D4-shaped `std` allocation probe.
-pub const MAX_LIVE_VMAS: usize = 38;
+/// Extents that a program's segments can have: one for each `PT_LOAD` that the
+/// kernel's ELF reader takes, which asserts that equality at compile time.
+pub const MAX_LOADER_EXTENTS: usize = 16;
+
+/// Places for what is not anonymous: the program, its stack and its surfaces.
+/// Each has its own limit, so these cannot run out before it.
+const FIXED_REGIONS: usize = MAX_LOADER_EXTENTS + 1 + MAX_LIVE_SURFACES;
 
 /// Maximum number of *requested* bytes in one anonymous mapping: more than all
 /// the addresses of a process makes no sense (`EINVAL`). There is no other limit
@@ -142,6 +166,7 @@ pub mod installer;
 pub mod keys;
 pub mod klog;
 pub mod latency;
+pub mod mappings;
 pub mod priority;
 pub mod rgb;
 pub mod setup;
@@ -658,8 +683,8 @@ pub enum Errno {
     /// address space (a bad loader envelope, or bookkeeping that does not
     /// add up).
     Fault = -2,
-    /// `ENOMEM` (-12): a bounded resource is exhausted (live pages, live
-    /// VMAs, or the allocation window).
+    /// `ENOMEM` (-12): there is no memory left, also for the list of mappings,
+    /// or no place in the allocation window.
     NoMemory = -12,
 }
 
@@ -713,6 +738,7 @@ pub struct MappingRequest {
     requested_len: u64,
     mapped_len: u64,
     pages: usize,
+    align: u64,
 }
 
 impl MappingRequest {
@@ -725,6 +751,25 @@ impl MappingRequest {
             requested_len,
             mapped_len,
             pages,
+            align: PAGE_SIZE,
+        })
+    }
+
+    /// The same for a mapping at a multiple of `align`, a power of two. One that
+    /// could not be reached within the length of a mapping is
+    /// [`Errno::Invalid`].
+    pub fn aligned(requested_len: u64, align: u64) -> Result<Self, Errno> {
+        if !align.is_power_of_two() {
+            return Err(Errno::Invalid);
+        }
+        let align = align.max(PAGE_SIZE);
+        let reach = requested_len
+            .checked_add(align - PAGE_SIZE)
+            .ok_or(Errno::Invalid)?;
+        mapping_len(reach)?;
+        Ok(Self {
+            align,
+            ..Self::new(requested_len)?
         })
     }
 
@@ -942,11 +987,6 @@ impl Region {
         self.kind
     }
 
-    /// Does this slot hold an ALLOC_P0 mapping that `munmap`/teardown may free?
-    pub const fn is_anonymous(&self) -> bool {
-        self.is_live() && matches!(self.kind, RegionKind::Anonymous)
-    }
-
     /// Is this slot a view of a registry-owned shared surface?
     pub const fn is_surface(&self) -> bool {
         self.is_live() && matches!(self.kind, RegionKind::Surface)
@@ -963,7 +1003,6 @@ pub struct MappingPlan {
     request: MappingRequest,
     base: u64,
     end: u64,
-    region_index: usize,
     previous_live_pages: usize,
     new_live_pages: usize,
 }
@@ -989,11 +1028,6 @@ impl MappingPlan {
         self.request.pages()
     }
 
-    /// The VMA slot the mapping would occupy.
-    pub const fn region_index(&self) -> usize {
-        self.region_index
-    }
-
     /// The process's live-page count before the mapping is reserved.
     pub const fn previous_live_pages(&self) -> usize {
         self.previous_live_pages
@@ -1009,8 +1043,6 @@ impl MappingPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleasePlan {
     request: UnmapRequest,
-    region: Region,
-    region_index: usize,
     new_live_pages: usize,
     end: u64,
 }
@@ -1036,11 +1068,6 @@ impl ReleasePlan {
         self.request.pages()
     }
 
-    /// The VMA slot the mapping occupies.
-    pub const fn region_index(&self) -> usize {
-        self.region_index
-    }
-
     /// The process's live-page count after the release.
     pub const fn new_live_pages(&self) -> usize {
         self.new_live_pages
@@ -1049,7 +1076,7 @@ impl ReleasePlan {
 
 /// One popped mapping of a whole-set drain.
 ///
-/// [`VmaSet::drain_next`] returns one live mapping per call, in slot order,
+/// [`VmaSet::drain_next`] returns one live mapping per call, lowest first,
 /// for a process-exit teardown: the kernel walks every page of
 /// `base()..end()`, clears the page-table entries, and frees each backing
 /// frame exactly once. The step is a snapshot — popping the mapping removes
@@ -1078,33 +1105,37 @@ impl DrainStep {
     }
 }
 
-/// A process's fixed-capacity mapping bookkeeping.
+/// A process's mapping bookkeeping: the allocation window, the live-page count,
+/// and what is mapped.
 ///
-/// The type owns everything the kernel used to keep in `ProcessMm`: the
-/// allocation window, the live-page count, and the VMA array. It is a
-/// fixed-capacity array — no allocation, no `Vec`, no `alloc` — so it is safe
-/// to embed in the kernel's static state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VmaSet {
+/// The program, its stack and its surfaces are in the set itself, so that a new
+/// process needs no memory for them. The anonymous mappings are in a table of
+/// `M`'s blocks ([`mappings`]), which [`Self::clear`] gives back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmaSet<M> {
     window_start: u64,
     limit: u64,
     live_pages: usize,
     surface_pages: usize,
     /// Highest surface end ever inserted; initialised to the band's base.
     surface_next: u64,
-    regions: [Region; MAX_LIVE_VMAS],
+    fixed: [Region; FIXED_REGIONS],
+    anonymous: Table,
+    memory: M,
 }
 
-impl VmaSet {
+impl<M> VmaSet<M> {
     /// An empty set whose window goes from `window_start` to `limit`.
-    pub const fn new(window_start: u64, limit: u64) -> Self {
+    pub const fn new(window_start: u64, limit: u64, memory: M) -> Self {
         Self {
             window_start,
             limit,
             live_pages: 0,
             surface_pages: 0,
             surface_next: limit,
-            regions: [Region::EMPTY; MAX_LIVE_VMAS],
+            fixed: [Region::EMPTY; FIXED_REGIONS],
+            anonymous: Table::EMPTY,
+            memory,
         }
     }
 
@@ -1139,33 +1170,41 @@ impl VmaSet {
         self.surface_next
     }
 
-    /// The VMA slots, in slot order.
-    pub const fn regions(&self) -> &[Region; MAX_LIVE_VMAS] {
-        &self.regions
+    /// What is mapped that is not anonymous.
+    pub fn fixed(&self) -> impl Iterator<Item = &Region> {
+        self.fixed.iter().filter(|region| region.is_live())
     }
 
-    /// Does `start..end` fit wholly inside one live VMA?
-    ///
-    /// Empty/inverted ranges, overflowing or corrupt VMA ends, holes, and a
-    /// range that straddles even two adjacent VMAs all fail closed. Containment
-    /// is deliberately independent of the allocation window.
-    pub fn contains(&self, start: u64, end: u64) -> bool {
-        if end <= start {
-            return false;
+    /// A surface that is mapped, if there is one.
+    pub fn first_surface(&self) -> Option<Region> {
+        self.fixed().copied().find(Region::is_surface)
+    }
+
+    /// Is any of it in `base..end`?
+    fn fixed_overlaps(&self, base: u64, end: u64) -> Result<bool, Errno> {
+        for region in self.fixed() {
+            let region_end = region
+                .base
+                .checked_add(region.mapped_len)
+                .ok_or(Errno::Fault)?;
+            if ranges_overlap(base, end, region.base, region_end) {
+                return Ok(true);
+            }
         }
-        self.regions.iter().any(|region| {
-            region.is_live()
-                && start >= region.base
-                && region
-                    .base
-                    .checked_add(region.mapped_len)
-                    .is_some_and(|region_end| end <= region_end)
-        })
+        Ok(false)
+    }
+
+    /// Put `region` in a free place.
+    #[inline(never)] // a row of the stack budget gate
+    fn add_fixed(&mut self, region: Region) -> Result<(), Errno> {
+        let place = self.fixed.iter_mut().find(|region| !region.is_live());
+        *place.ok_or(Errno::NoMemory)? = region;
+        Ok(())
     }
 
     /// Insert one loader- or stack-owned VMA into the unified list.
     ///
-    /// Fixed mappings share the same VMA slots and live-page count. A program's
+    /// Fixed mappings share the same live-page count. A program's
     /// adjacent segments form one extent. They must be page
     /// extents, may not overlap any live VMA or the future anonymous allocation
     /// window. Failure is atomic: no slot or counter changes unless every check has passed.
@@ -1187,26 +1226,17 @@ impl VmaSet {
         if ranges_overlap(base, end, self.window_start, self.limit) {
             return Err(Errno::Fault);
         }
-        for existing in self.regions.iter().filter(|region| region.is_live()) {
-            let existing_end = existing
-                .base
-                .checked_add(existing.mapped_len)
-                .ok_or(Errno::Fault)?;
-            if ranges_overlap(base, end, existing.base, existing_end) {
-                return Err(Errno::Fault);
-            }
+        if self.fixed_overlaps(base, end)? {
+            return Err(Errno::Fault);
         }
         let new_live_pages = self.live_pages.checked_add(pages).ok_or(Errno::NoMemory)?;
-        let Some(slot) = self.regions.iter_mut().find(|region| !region.is_live()) else {
-            return Err(Errno::NoMemory);
-        };
         let region = Region {
             base,
             requested_len: mapped_len,
             mapped_len,
             kind,
         };
-        *slot = region;
+        self.add_fixed(region)?;
         self.live_pages = new_live_pages;
         Ok(region)
     }
@@ -1215,15 +1245,30 @@ impl VmaSet {
     ///
     /// Surface extents are page-aligned, bounded by
     /// [`MAX_SURFACE_PAGES_PER_MAPPING`], and may not overlap either a live VMA
-    /// or the anonymous allocation window. They consume one of the shared VMA
-    /// slots but charge only the independent per-process surface-page budget:
+    /// or the anonymous allocation window. They
+    /// charge only the independent per-process surface-page budget:
     /// [`Self::live_pages`] does not move.
     ///
     /// The base may not precede the surface band's high-water mark, and the new
     /// end may not exceed `limit + MAX_SURFACE_SPAN_BYTES`. The mark advances
     /// only after every check succeeds. Failure is atomic, including address,
-    /// overlap, cumulative-span, live-budget and VMA-slot failures.
+    /// overlap, cumulative-span and live-budget failures.
     pub fn insert_surface(&mut self, base: u64, mapped_len: u64) -> Result<Region, Errno> {
+        let new_surface_pages = self.check_surface(base, mapped_len)?;
+        let region = Region {
+            base,
+            requested_len: mapped_len,
+            mapped_len,
+            kind: RegionKind::Surface,
+        };
+        self.add_fixed(region)?;
+        self.surface_pages = new_surface_pages;
+        self.surface_next = base + mapped_len;
+        Ok(region)
+    }
+
+    /// Would [`Self::insert_surface`] take this? The surface pages mapped after it.
+    pub fn check_surface(&self, base: u64, mapped_len: u64) -> Result<usize, Errno> {
         if mapped_len == 0
             || mapped_len > MAX_SURFACE_MAPPING_BYTES
             || !base.is_multiple_of(PAGE_SIZE)
@@ -1246,35 +1291,19 @@ impl VmaSet {
         if ranges_overlap(base, end, self.window_start, self.limit) {
             return Err(Errno::Fault);
         }
-        for existing in self.regions.iter().filter(|region| region.is_live()) {
-            let existing_end = existing
-                .base
-                .checked_add(existing.mapped_len)
-                .ok_or(Errno::Fault)?;
-            if ranges_overlap(base, end, existing.base, existing_end) {
-                return Err(Errno::Fault);
-            }
+        if self.fixed_overlaps(base, end)? {
+            return Err(Errno::Fault);
         }
         let new_surface_pages = self
             .surface_pages
             .checked_add(pages)
             .ok_or(Errno::NoMemory)?;
-        if new_surface_pages > MAX_SURFACE_PAGES_PER_PROCESS {
+        if new_surface_pages > MAX_SURFACE_PAGES_PER_PROCESS
+            || self.fixed().count() == FIXED_REGIONS
+        {
             return Err(Errno::NoMemory);
         }
-        let Some(slot) = self.regions.iter_mut().find(|region| !region.is_live()) else {
-            return Err(Errno::NoMemory);
-        };
-        let region = Region {
-            base,
-            requested_len: mapped_len,
-            mapped_len,
-            kind: RegionKind::Surface,
-        };
-        *slot = region;
-        self.surface_pages = new_surface_pages;
-        self.surface_next = end;
-        Ok(region)
+        Ok(new_surface_pages)
     }
 
     /// Release exactly one mapped surface view by base and mapped length.
@@ -1286,12 +1315,12 @@ impl VmaSet {
     /// corrupt bookkeeping is [`Errno::Fault`]. Every refusal leaves the set
     /// unchanged.
     pub fn release_surface(&mut self, base: u64, mapped_len: u64) -> Result<Region, Errno> {
-        let Some(index) = self.regions.iter().position(|region| {
+        let Some(index) = self.fixed.iter().position(|region| {
             region.is_surface() && region.base == base && region.mapped_len == mapped_len
         }) else {
             return Err(Errno::Invalid);
         };
-        let region = self.regions[index];
+        let region = self.fixed[index];
         if !region.mapped_len.is_multiple_of(PAGE_SIZE) {
             return Err(Errno::Fault);
         }
@@ -1301,90 +1330,73 @@ impl VmaSet {
             .checked_add(region.mapped_len)
             .ok_or(Errno::Fault)?;
         let new_surface_pages = self.surface_pages.checked_sub(pages).ok_or(Errno::Fault)?;
-        self.regions[index] = Region::EMPTY;
+        self.fixed[index] = Region::EMPTY;
         self.surface_pages = new_surface_pages;
         Ok(region)
     }
+}
 
-    /// Find the live mapping with this exact base and requested length.
+impl<M: Memory> VmaSet<M> {
+    /// Does `start..end` fit wholly inside one live VMA?
     ///
-    /// Returns the slot index and the mapping, or `None` when no live mapping
-    /// matches. Live mappings never overlap, so no two share a base.
-    pub fn find(&self, address: u64, requested_len: u64) -> Option<(usize, Region)> {
-        self.regions
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, region)| {
-                region.is_anonymous()
-                    && region.base == address
-                    && region.requested_len == requested_len
-            })
+    /// Empty/inverted ranges, overflowing or corrupt VMA ends, holes, and a
+    /// range that straddles even two adjacent VMAs all fail closed. Containment
+    /// is deliberately independent of the allocation window.
+    pub fn contains(&self, start: u64, end: u64) -> bool {
+        if end <= start {
+            return false;
+        }
+        let holds = |base: u64, mapped_len: u64| {
+            start >= base
+                && base
+                    .checked_add(mapped_len)
+                    .is_some_and(|region_end| end <= region_end)
+        };
+        self.fixed()
+            .any(|region| holds(region.base, region.mapped_len))
+            || matches!(
+                self.anonymous.find(&self.memory, start),
+                Ok(Some(mapping)) if holds(mapping.base, mapping.mapped_len)
+            )
     }
 
-    /// The lowest `start..end` in the window for a new mapping of `mapped_len`
-    /// bytes, with [`MAPPING_GUARD_BYTES`] free on both sides: below it for its
-    /// own sake, and above it for that of the next one.
-    fn lowest_gap(&self, mapped_len: u64) -> Result<(u64, u64), Errno> {
-        let after = |end: u64| end.checked_add(MAPPING_GUARD_BYTES).ok_or(Errno::Fault);
-        let mut start = after(self.window_start)?;
-        loop {
-            let end = checked_mapping_end(start, mapped_len, self.window_start, self.limit)?;
-            let end_guard = after(end)?;
-            let mut moved = false;
-            for region in self.regions.iter().filter(|region| region.is_anonymous()) {
-                let free_from = after(
-                    region
-                        .base
-                        .checked_add(region.mapped_len)
-                        .ok_or(Errno::Fault)?,
-                )?;
-                if !free_from.is_multiple_of(PAGE_SIZE) {
-                    return Err(Errno::Fault);
-                }
-                if start < free_from && region.base < end_guard {
-                    // It only ever goes up, past one mapping more, so this ends.
-                    start = free_from;
-                    moved = true;
-                    break;
-                }
-            }
-            if !moved {
-                return Ok((start, end));
-            }
-        }
+    /// Find the anonymous mapping with this exact base and requested length.
+    pub fn find(&self, address: u64, requested_len: u64) -> Result<Option<Mapping>, Errno> {
+        let found = self.anonymous.find(&self.memory, address)?;
+        Ok(found
+            .filter(|mapping| mapping.base == address && mapping.requested_len == requested_len))
+    }
+
+    /// The lowest `start..end` in the window for `request`, with
+    /// [`MAPPING_GUARD_BYTES`] free on both sides: below it for its own sake, and
+    /// above it for that of the next one.
+    fn lowest_gap(&self, request: &MappingRequest) -> Result<(u64, u64), Errno> {
+        let len = request.mapped_len;
+        let start =
+            self.anonymous
+                .lowest_gap(&self.memory, self.window_start, len, request.align)?;
+        let end = checked_mapping_end(start, len, self.window_start, self.limit)?;
+        Ok((start, end))
     }
 
     /// Plan a mapping without changing any state.
     ///
-    /// The checks are the kernel's, in the kernel's order: a free VMA slot
-    /// must exist ([`Errno::NoMemory`]), the live-page budget must not be
-    /// exceeded ([`Errno::NoMemory`]), and there must be a place for the mapping
-    /// inside the window ([`Errno::NoMemory`]). The lowest one is taken, also
-    /// where a released mapping was.
+    /// There must be a place for the mapping inside the window
+    /// ([`Errno::NoMemory`]). The lowest one is taken, also where a released
+    /// mapping was.
     pub fn plan(&self, request: MappingRequest) -> Result<MappingPlan, Errno> {
-        let Some(region_index) = self.regions.iter().position(|region| !region.is_live()) else {
-            return Err(Errno::NoMemory);
-        };
         let new_live_pages = self
             .live_pages
             .checked_add(request.pages())
             .ok_or(Errno::NoMemory)?;
-        let (base, end) = self.lowest_gap(request.mapped_len())?;
-        for existing in self.regions.iter().filter(|region| region.is_live()) {
-            let existing_end = existing
-                .base
-                .checked_add(existing.mapped_len)
-                .ok_or(Errno::Fault)?;
-            if ranges_overlap(base, end, existing.base, existing_end) {
-                return Err(Errno::Fault);
-            }
+        let (base, end) = self.lowest_gap(&request)?;
+        if self.fixed_overlaps(base, end)? {
+            return Err(Errno::Fault);
         }
         Ok(MappingPlan {
             request,
             base,
             end,
-            region_index,
             previous_live_pages: self.live_pages,
             new_live_pages,
         })
@@ -1392,57 +1404,23 @@ impl VmaSet {
 
     /// Reserve a planned mapping.
     ///
-    /// The plan is re-checked against the current state, so a plan that does
-    /// not belong to this set, or one that was made before the set changed,
+    /// The plan is made again from the current state, so one that does
+    /// not belong to this set, or that was made before the set changed,
     /// is refused with [`Errno::Fault`] instead of corrupting the
-    /// bookkeeping. On success the VMA slot is filled and the live-page count
-    /// grows.
-    pub fn reserve(&mut self, plan: MappingPlan) -> Result<Region, Errno> {
-        // The place that a plan made now would get: free, and with its guard.
-        if self.lowest_gap(plan.request.mapped_len()) != Ok((plan.base, plan.end)) {
+    /// bookkeeping. Without memory for the table of mappings it is
+    /// [`Errno::NoMemory`]. A refusal changes nothing.
+    pub fn reserve(&mut self, plan: MappingPlan) -> Result<Mapping, Errno> {
+        if self.plan(plan.request) != Ok(plan) {
             return Err(Errno::Fault);
         }
-        if self.live_pages != plan.previous_live_pages {
-            return Err(Errno::Fault);
-        }
-        let new_live_pages = self
-            .live_pages
-            .checked_add(plan.request.pages())
-            .ok_or(Errno::Fault)?;
-        if new_live_pages != plan.new_live_pages {
-            return Err(Errno::Fault);
-        }
-        let expected_end = plan
-            .base
-            .checked_add(plan.request.mapped_len())
-            .ok_or(Errno::Fault)?;
-        if expected_end != plan.end || plan.base < self.window_start || plan.end > self.limit {
-            return Err(Errno::Fault);
-        }
-        for existing in self.regions.iter().filter(|region| region.is_live()) {
-            let existing_end = existing
-                .base
-                .checked_add(existing.mapped_len)
-                .ok_or(Errno::Fault)?;
-            if ranges_overlap(plan.base, plan.end, existing.base, existing_end) {
-                return Err(Errno::Fault);
-            }
-        }
-        let Some(slot) = self.regions.get_mut(plan.region_index) else {
-            return Err(Errno::Fault);
-        };
-        if slot.is_live() {
-            return Err(Errno::Fault);
-        }
-        let region = Region {
+        let mapping = Mapping {
             base: plan.base,
-            requested_len: plan.request.requested_len(),
-            mapped_len: plan.request.mapped_len(),
-            kind: RegionKind::Anonymous,
+            requested_len: plan.request.requested_len,
+            mapped_len: plan.request.mapped_len,
         };
-        *slot = region;
-        self.live_pages = new_live_pages;
-        Ok(region)
+        self.anonymous.insert(&mut self.memory, mapping)?;
+        self.live_pages = plan.new_live_pages;
+        Ok(mapping)
     }
 
     /// Plan the release of exactly one live mapping.
@@ -1452,60 +1430,43 @@ impl VmaSet {
     /// and a wrong-length `munmap` are all [`Errno::Invalid`] (`EINVAL`).
     /// Bookkeeping that does not add up is [`Errno::Fault`] (`EFAULT`).
     pub fn find_release(&self, request: UnmapRequest) -> Result<ReleasePlan, Errno> {
-        let Some(region_index) = self.regions.iter().position(|region| {
-            region.is_anonymous()
-                && region.base == request.address()
-                && region.requested_len == request.requested_len()
-                && region.mapped_len == request.mapped_len()
-        }) else {
-            return Err(Errno::Invalid);
-        };
+        let found = self.find(request.address(), request.requested_len())?;
+        let mapping = found
+            .filter(|mapping| mapping.mapped_len == request.mapped_len())
+            .ok_or(Errno::Invalid)?;
         let new_live_pages = self
             .live_pages
             .checked_sub(request.pages())
             .ok_or(Errno::Fault)?;
-        let end = request
-            .address()
-            .checked_add(request.mapped_len())
-            .ok_or(Errno::Fault)?;
         Ok(ReleasePlan {
             request,
-            region: self.regions[region_index],
-            region_index,
             new_live_pages,
-            end,
+            end: mapping.end()?,
         })
     }
 
     /// Release a planned mapping.
     ///
-    /// The VMA slot is cleared and the live-page count shrinks. The next plan
+    /// The live-page count shrinks. The next plan
     /// may get these addresses, so the caller clears their page-table entries
-    /// before anybody else can map.
-    pub fn release(&mut self, plan: ReleasePlan) -> Result<Region, Errno> {
-        let new_live_pages = self
-            .live_pages
-            .checked_sub(plan.request.pages())
-            .ok_or(Errno::Fault)?;
-        if new_live_pages != plan.new_live_pages {
+    /// before anybody else can map. A mapping between others of its length may
+    /// need memory for the table ([`Memory::take_to_release`]), and without any it
+    /// is [`Errno::NoMemory`]. A refusal changes nothing.
+    pub fn release(&mut self, plan: ReleasePlan) -> Result<(), Errno> {
+        if self.find_release(plan.request) != Ok(plan) {
             return Err(Errno::Fault);
         }
-        let Some(slot) = self.regions.get_mut(plan.region_index) else {
-            return Err(Errno::Fault);
-        };
-        if *slot != plan.region {
-            return Err(Errno::Fault);
-        }
-        let released = *slot;
-        *slot = Region::EMPTY;
-        self.live_pages = new_live_pages;
-        Ok(released)
+        self.anonymous
+            .remove(&mut self.memory, plan.request.address())?;
+        self.live_pages = plan.new_live_pages;
+        Ok(())
     }
 
     /// Pop the next anonymous mapping for a whole-set teardown (process exit).
     ///
-    /// Anonymous mappings come out in slot order, one per call, and each is
-    /// removed from the bookkeeping as it is returned. Loader, stack, and
+    /// Anonymous mappings come out lowest first, one per call, and each is
+    /// removed from the bookkeeping as it is returned. That never needs memory.
+    /// Loader, stack, and
     /// surface VMAs are skipped: loader frames belong to the loader teardown,
     /// while surface frames belong to their registry, not ALLOC_P0. The kernel
     /// releases surface views separately so it can clear PTEs without freeing
@@ -1520,44 +1481,50 @@ impl VmaSet {
     /// caller must then stop draining and discard the set instead of freeing
     /// frames from a state it cannot account for.
     pub fn drain_next(&mut self) -> Result<Option<DrainStep>, Errno> {
-        let Some(index) = self.regions.iter().position(|region| region.is_anonymous()) else {
+        let Some(mapping) = self.anonymous.lowest(&self.memory)? else {
             return Ok(None);
         };
-        let region = self.regions[index];
-        if region.mapped_len == 0 || !region.mapped_len.is_multiple_of(PAGE_SIZE) {
-            return Err(Errno::Fault);
-        }
-        let pages = usize::try_from(region.mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
-        let end = region
-            .base
-            .checked_add(region.mapped_len)
-            .ok_or(Errno::Fault)?;
+        let pages = usize::try_from(mapping.mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
+        let end = mapping.end()?;
         let new_live_pages = self.live_pages.checked_sub(pages).ok_or(Errno::Fault)?;
-        self.regions[index] = Region::EMPTY;
+        self.anonymous.remove(&mut self.memory, mapping.base)?;
         self.live_pages = new_live_pages;
         Ok(Some(DrainStep {
-            base: region.base,
+            base: mapping.base,
             end,
             pages,
         }))
     }
 
-    /// Corrupt one region and the total page count for hostile host tests.
+    /// Forget the anonymous mappings, whatever state they are in, and give back
+    /// the memory of their table. For a set that is not used again.
+    pub fn clear(&mut self) {
+        self.anonymous.clear(&mut self.memory);
+    }
+
+    /// The entries and the blocks of the table of mappings, for host tests.
+    #[doc(hidden)]
+    #[cfg(not(target_os = "none"))]
+    pub fn table_size_for_test(&self) -> (usize, usize) {
+        self.anonymous.size(&self.memory)
+    }
+
+    #[doc(hidden)]
+    #[cfg(not(target_os = "none"))]
+    pub fn memory_for_test(&mut self) -> &mut M {
+        &mut self.memory
+    }
+
+    /// Corrupt the lowest anonymous mappings and the total page count for hostile
+    /// host tests.
     ///
     /// This is deliberately absent from the bare-metal kernel build. Keeping
     /// the fields private in every real configuration means only tests can
     /// manufacture bookkeeping that the public constructors would reject.
     #[doc(hidden)]
     #[cfg(not(target_os = "none"))]
-    pub fn hostile_override_for_test(
-        &mut self,
-        region_index: usize,
-        mapped_len: u64,
-        live_pages: usize,
-    ) {
-        if let Some(region) = self.regions.get_mut(region_index) {
-            region.mapped_len = mapped_len;
-        }
+    pub fn hostile_override_for_test(&mut self, mapped_len: u64, live_pages: usize) {
+        self.anonymous.corrupt_lowest(&mut self.memory, mapped_len);
         self.live_pages = live_pages;
     }
 }

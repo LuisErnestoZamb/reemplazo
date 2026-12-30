@@ -1,8 +1,11 @@
 //! D1b: the surface band's cumulative, no-reuse span bounds parent-frame churn.
 
+mod common;
+
+use common::{Set, new_set};
 use mmpolicy::{
     Errno, MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_SPAN_BYTES,
-    MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, PAGE_SIZE, PT_SPAN_BYTES, VmaSet,
+    MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, PAGE_SIZE, PT_SPAN_BYTES,
     max_table_frames_for_adjacent_spans, table_frame_inventory_admits,
 };
 
@@ -10,11 +13,11 @@ const USER_BASE: u64 = 0x0000_0080_0000_0000;
 const FULL_SCREEN_PAGES: u64 = MAX_SURFACE_PAGES_PER_MAPPING as u64;
 const FULL_SCREEN_BYTES: u64 = MAX_SURFACE_MAPPING_BYTES;
 
-fn set_at(window_start: u64) -> VmaSet {
-    VmaSet::new(window_start, window_start + MAX_WINDOW_SPAN)
+fn set_at(window_start: u64) -> Set {
+    new_set(window_start, window_start + MAX_WINDOW_SPAN)
 }
 
-fn insert_and_release(vmas: &mut VmaSet, mapped_len: u64) -> u64 {
+fn insert_and_release(vmas: &mut Set, mapped_len: u64) -> u64 {
     let base = vmas.surface_next();
     let region = vmas
         .insert_surface(base, mapped_len)
@@ -60,7 +63,7 @@ fn cumulative_span_refusal_is_enomem_and_leaves_the_whole_set_unchanged() {
 
     // A fifth full-screen lifetime has ample live-page capacity but only 96
     // pages of cumulative band left, so it must fail before any state changes.
-    let before = vmas;
+    let before = vmas.clone();
     assert_eq!(
         vmas.insert_surface(vmas.surface_next(), FULL_SCREEN_BYTES),
         Err(Errno::NoMemory)
@@ -71,7 +74,7 @@ fn cumulative_span_refusal_is_enomem_and_leaves_the_whole_set_unchanged() {
     // outside the band and is equally atomic.
     insert_and_release(&mut vmas, MAX_SURFACE_SPAN_BYTES - 4 * FULL_SCREEN_BYTES);
     assert_eq!(vmas.surface_next() - vmas.limit(), MAX_SURFACE_SPAN_BYTES);
-    let before = vmas;
+    let before = vmas.clone();
     assert_eq!(
         vmas.insert_surface(vmas.surface_next(), PAGE_SIZE),
         Err(Errno::NoMemory)
@@ -126,7 +129,7 @@ fn unmapping_does_not_rewind_the_band_or_allow_address_reuse() {
     insert_and_release(&mut after_release, 96 * PAGE_SIZE);
     assert_ne!(after_release.surface_next(), first_base);
     assert_eq!(after_release.surface_pages(), 0);
-    let before = after_release;
+    let before = after_release.clone();
     assert_eq!(
         after_release.insert_surface(after_release.surface_next(), FULL_SCREEN_BYTES),
         Err(Errno::NoMemory)
@@ -196,7 +199,7 @@ fn full_screen_churn_is_refused_before_the_parent_inventory_can_be_exhausted() {
     let mut vmas = set_at(window_start);
     let mut admitted_lifetimes = 0;
     loop {
-        let before = vmas;
+        let before = vmas.clone();
         match vmas.insert_surface(vmas.surface_next(), FULL_SCREEN_BYTES) {
             Ok(region) => {
                 admitted_lifetimes += 1;

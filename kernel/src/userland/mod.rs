@@ -10,7 +10,7 @@
 
 // These are the kernel-side integration surface: `m-privilege` calls
 // `syscall::dispatch` from the vector-128 arm and `m-scheduler` calls
-// `userptr::set_vm`, but neither is wired in this worktree yet. Keep the
+// `userptr::publish`, but neither is wired in this worktree yet. Keep the
 // cross-build clean with `-D warnings` until those merges land; remove this
 // allow once both call sites exist.
 #![allow(dead_code)]

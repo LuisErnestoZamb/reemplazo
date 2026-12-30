@@ -105,7 +105,7 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 46] = [
 /// which it starts), then the kernel's exit marker. The consumer is `user/stdpal/examples/std-smoke.rs`, staged
 /// through `user/stdpal/link-harness/run.py --emit` — the ONE link gate
 /// (issue #11) — so a `e_entry=0` husk can never reach this chain.
-pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 31] = [
+pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 32] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -123,6 +123,7 @@ pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 31] = [
     "STD_LINKED_THREAD_OK",
     "STD_LINKED_TIME_OK",
     "STD_ALLOC_ARENA_OK",
+    "STD_ALLOC_PIECES_OK",
     "STD_STDERR_OK",
     "STD_HASHMAP_OK",
     "STD_STDIN_WAITING",
@@ -1065,7 +1066,7 @@ mod tests {
     /// here or the consumer's `println!`s — turns this red.
     #[test]
     fn smoke_user_std_chain_is_pinned_in_emission_order() {
-        let expected: [&str; 31] = [
+        let expected: [&str; 32] = [
             "BOOT_OK",
             "VGA_OK",
             "FB_OK",
@@ -1083,6 +1084,7 @@ mod tests {
             "STD_LINKED_THREAD_OK",
             "STD_LINKED_TIME_OK",
             "STD_ALLOC_ARENA_OK",
+            "STD_ALLOC_PIECES_OK",
             "STD_STDERR_OK",
             "STD_HASHMAP_OK",
             "STD_STDIN_WAITING",
@@ -1116,7 +1118,7 @@ mod tests {
                 .iter()
                 .all(|marker| marker.starts_with("STD_"))
         );
-        assert_eq!(exit - run, 20);
+        assert_eq!(exit - run, 21);
     }
 
     #[test]

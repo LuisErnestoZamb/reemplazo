@@ -56,13 +56,14 @@ const SYSCALL_HOOK: &str = "kernel::userland::syscall_hook";
 const DISPATCH_INNER: &str = "kernel::userland::syscall::dispatch_inner";
 const ELF_PARSE: &str = "kernel::userland::elf::parse";
 const INITIALIZE: &str = "<kernel::userland::syscall::mm::ProcessMm>::initialize";
-const INSERT_FIXED: &str = "<mmpolicy::VmaSet>::insert_fixed";
+const ADD_FIXED: &str = "<mmpolicy::VmaSet<kernel::userland::syscall::mm::Frames>>::add_fixed";
 const PUBLISH: &str = "kernel::userland::syscall::mm::publish_process";
 const SYS_MMAP: &str = "kernel::userland::syscall::mm::sys_mmap";
 const SYS_MUNMAP: &str = "kernel::userland::syscall::mm::sys_munmap";
-/// The `munmap` syscall arm: `dispatch_inner` calls this wrapper, which
-/// resolves the mapping record and then calls [`SYS_MUNMAP`].
-const D5B_MUNMAP: &str = "kernel::userland::syscall::d5b::sys_munmap";
+const TABLE_REMOVE: &str =
+    "<mmpolicy::mappings::Table>::remove::<kernel::userland::syscall::mm::Frames>";
+const TABLE_INSERT: &str =
+    "<mmpolicy::mappings::Table>::insert_run::<kernel::userland::syscall::mm::Frames>";
 const TEARDOWN: &str = "kernel::userland::syscall::mm::teardown_pid";
 const DRAIN: &str = "kernel::userland::syscall::mm::drain";
 const SPAWN: &str = "kernel::userland::spawn::dispatch_spawn";
@@ -321,7 +322,7 @@ const CHAINS: &[ChainSpec] = &[
             INSTALL_CONTEXT,
             PUBLISH,
             INITIALIZE,
-            INSERT_FIXED,
+            ADD_FIXED,
         ],
     },
     ChainSpec {
@@ -482,7 +483,7 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "mmap",
         entry: Entry::Syscall,
-        tail: &[SYS_MMAP, INITIALIZE, INSERT_FIXED],
+        tail: &[SYS_MMAP, INITIALIZE, ADD_FIXED],
     },
     ChainSpec {
         name: "mmap-window",
@@ -497,13 +498,7 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "munmap-window",
         entry: Entry::Syscall,
-        tail: &[
-            D5B_MUNMAP,
-            SYS_MUNMAP,
-            WINDOW,
-            INTERRUPT_DISPATCH,
-            TICK_STACK,
-        ],
+        tail: &[SYS_MUNMAP, WINDOW, INTERRUPT_DISPATCH, TICK_STACK],
     },
     ChainSpec {
         name: "drain-exit",
@@ -544,12 +539,12 @@ const CHAINS: &[ChainSpec] = &[
     ChainSpec {
         name: "surface",
         entry: Entry::Syscall,
-        tail: &[GFX_SURFACE, MAP_SURFACE, INITIALIZE, INSERT_FIXED],
+        tail: &[GFX_SURFACE, MAP_SURFACE, INITIALIZE, ADD_FIXED],
     },
     ChainSpec {
         name: "munmap",
         entry: Entry::Syscall,
-        tail: &[D5B_MUNMAP, SYS_MUNMAP],
+        tail: &[SYS_MUNMAP, TABLE_REMOVE, TABLE_INSERT],
     },
     ChainSpec {
         name: "teardown-exit",
@@ -575,7 +570,7 @@ const CHAINS: &[ChainSpec] = &[
             INSTALL_CONTEXT,
             PUBLISH,
             INITIALIZE,
-            INSERT_FIXED,
+            ADD_FIXED,
         ],
     },
     ChainSpec {
@@ -587,7 +582,7 @@ const CHAINS: &[ChainSpec] = &[
             INSTALL_CONTEXT,
             PUBLISH,
             INITIALIZE,
-            INSERT_FIXED,
+            ADD_FIXED,
         ],
     },
     ChainSpec {
@@ -598,18 +593,18 @@ const CHAINS: &[ChainSpec] = &[
             INSTALL_CONTEXT,
             PUBLISH,
             INITIALIZE,
-            INSERT_FIXED,
+            ADD_FIXED,
         ],
     },
     ChainSpec {
         name: "first-frame",
         entry: Entry::Irq,
-        tail: &[FIRST_FRAME, PUBLISH, INITIALIZE, INSERT_FIXED],
+        tail: &[FIRST_FRAME, PUBLISH, INITIALIZE, ADD_FIXED],
     },
     ChainSpec {
         name: "reset",
         entry: Entry::Irq,
-        tail: &[RESET, INSTALL_CONTEXT, PUBLISH, INITIALIZE, INSERT_FIXED],
+        tail: &[RESET, INSTALL_CONTEXT, PUBLISH, INITIALIZE, ADD_FIXED],
     },
     ChainSpec {
         name: "thread-create",
@@ -696,7 +691,7 @@ const CHAINS: &[ChainSpec] = &[
             INSTALL_CONTEXT,
             PUBLISH,
             INITIALIZE,
-            INSERT_FIXED,
+            ADD_FIXED,
         ],
     },
     ChainSpec {
