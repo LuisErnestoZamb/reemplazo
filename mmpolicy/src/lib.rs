@@ -14,7 +14,7 @@
 //!
 //! - One process owns a fixed-capacity array of at most [`MAX_LIVE_VMAS`]
 //!   mappings, at most as many live pages as its set allows ([`budget`]), and at most
-//!   [`MAX_PAGES_PER_MAPPING`] pages in any one mapping.
+//!   [`MAX_MAPPING_BYTES`] in any one mapping, which is all that a process has.
 //! - A mapping's virtual address is chosen by the kernel, always *above* the
 //!   previous mapping: addresses are never reused, not even after `munmap`.
 //! - `munmap` names one whole mapping: the exact base and the originally
@@ -81,18 +81,11 @@ pub const KERNEL_STACK_BYTES: usize = 16 * 1024;
 /// times the eight-mapping peak of the D4-shaped `std` allocation probe.
 pub const MAX_LIVE_VMAS: usize = 38;
 
-/// Maximum number of pages in one mapping.
-///
-/// This is deliberately smaller than a process's budget: `munmap` holds one
-/// `releases` entry per page of the mapping on the 16 KiB kernel stack, so
-/// the cap is bounded by that measured frame (96 entries = 3,072 B stays
-/// under the 30 % stack gate; 128 would not). The process's total live-page
-/// budget is larger because the loader charges many small extents, not one
-/// mapping. `MAX_MAPPING_BYTES` is derived from this value.
-pub const MAX_PAGES_PER_MAPPING: usize = 96;
-
-/// Maximum number of *requested* bytes in one anonymous mapping.
-pub const MAX_MAPPING_BYTES: u64 = MAX_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
+/// Maximum number of *requested* bytes in one anonymous mapping: more than all
+/// the addresses of a process makes no sense (`EINVAL`). There is no other limit
+/// for one mapping. More than the process may have is `ENOMEM`
+/// ([`VmaSet::plan`]).
+pub const MAX_MAPPING_BYTES: u64 = USER_REGION_BYTES;
 
 /// Maximum number of live surfaces owned by one process. The kernel registry
 /// enforces this at creation, including a surface that has not been mapped yet.
@@ -1179,9 +1172,8 @@ impl VmaSet {
 
     /// Insert one loader- or stack-owned VMA into the unified list.
     ///
-    /// Fixed mappings share the same VMA slots and live-page budget. [`MAX_PAGES_PER_MAPPING`] does not apply: it bounds the
-    /// per-page arrays of `mmap`/`munmap`, which never see a fixed mapping, and
-    /// a program's adjacent segments form one extent. They must be page
+    /// Fixed mappings share the same VMA slots and live-page budget. A program's
+    /// adjacent segments form one extent. They must be page
     /// extents, may not overlap any live VMA or the future anonymous allocation
     /// window, and never advance the no-address-reuse high-water mark. Failure
     /// is atomic: no slot or counter changes unless every check has passed.

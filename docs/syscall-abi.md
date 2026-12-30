@@ -292,9 +292,12 @@ the table above records.
   when no key event is waiting and a non-negative event code otherwise. A letter with
   Ctrl held is its control code (Ctrl+A is 1, Ctrl+Z 26), so Ctrl+H, Ctrl+I and Ctrl+M are
   also Backspace, Tab and Enter; Ctrl changes no other key (`mmpolicy::keys`).
-- **31 `mmap`** is deliberately smaller than POSIX `mmap`: one bounded anonymous
+- **31 `mmap`** is deliberately smaller than POSIX `mmap`: one anonymous
   private, zero-filled, user-RW mapping per call, at a monotonically increasing
-  address above the process's highest loader page. `mmap` validates the result
+  address above the process's highest loader page. More than the process may still
+  have, or than the memory left for programs, is `ENOMEM`: the limit of a process is
+  its share of the machine's memory, computed at boot (`mmpolicy::budget`). Only a
+  length of 0 or above 1 GiB is `EINVAL`. `mmap` validates the result
   by reading every committed mapping back before publishing it
   (`kernel/src/userland/mm.rs`).
 - **33–36 `gfx_surface_*`** manage kernel-owned, zero-filled pixel frames. Pixels are
@@ -305,7 +308,7 @@ the table above records.
   pages more; for all processes together the limit is the memory
   (`ENOMEM`). The addresses of a
   process's surfaces are never used again: all it ever maps has to fit in 4096
-  pages, so a surface that comes and goes should be mapped once and kept. These caps are independent of ALLOC_P0's 64-page anonymous budget,
+  pages, so a surface that comes and goes should be mapped once and kept. These caps are independent of the anonymous budget,
   although every mapped surface consumes one of the same 16 VMA slots.
   Handles are tagged `0xC000_0000 | (generation << 32) | index`. The tag check
   is one-directional: volume and socket handles cannot decode as surfaces, but

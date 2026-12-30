@@ -1875,12 +1875,11 @@ mod mm_source {
         for (arm_line, _) in arms {
             let arm_end = closing_brace(&source, arm_line + 1);
             let body = &source[arm_line + 1..arm_end];
-            let frees_frames = body.iter().any(|line| line.contains("free_frames("));
-            let mmap_returns = occurrences(body, "return ENOMEM;").len();
-            let surface_returns = occurrences(body, "return Err(ENOMEM);").len();
-            match (frees_frames, mmap_returns, surface_returns) {
-                (true, 1, 0) => mmap_arms += 1,
-                (false, 0, 1) => surface_arms += 1,
+            let frees_frames = body.iter().any(|line| line.contains("memory::free("));
+            let returns = occurrences(body, "return Err(ENOMEM);").len();
+            match (frees_frames, returns) {
+                (true, 1) => mmap_arms += 1,
+                (false, 1) => surface_arms += 1,
                 _ => panic!(
                     "{KERNEL_MM}: PrepareError arm at projected line {arm_line} no longer has a unique mmap/surface ENOMEM shape"
                 ),

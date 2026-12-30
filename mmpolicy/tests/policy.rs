@@ -6,7 +6,7 @@
 
 use mmpolicy::budget::MIN_PROCESS_PAGES;
 use mmpolicy::{
-    ClientFrame, Errno, FaultResume, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
+    ClientFrame, Errno, FaultResume, MAX_LIVE_VMAS, MAX_MAPPING_BYTES,
     MAX_SURFACE_HANDLE_GENERATION, MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING,
     MAX_SURFACE_PAGES_PER_PROCESS, MAX_SURFACE_SPAN_BYTES, MAX_WINDOW_GENERATION, MAX_WINDOWS,
     MappingRequest, PAGE_SIZE, Region, RegionKind, STACK_GUARD_BYTES, SURFACE_HANDLE_INDEX_MASK,
@@ -40,6 +40,8 @@ fn reserve(set: &mut VmaSet, pages: u64) -> u64 {
     base
 }
 
+const REGION_PAGES: usize = (MAX_MAPPING_BYTES / PAGE_SIZE) as usize;
+
 // --- mapping_len: rounding, caps, overflow ---------------------------------
 
 #[test]
@@ -56,7 +58,7 @@ fn mapping_len_keeps_exact_page_multiples() {
     assert_eq!(mapping_len(2 * PAGE_SIZE), Ok((2 * PAGE_SIZE, 2)));
     assert_eq!(
         mapping_len(MAX_MAPPING_BYTES),
-        Ok((MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING))
+        Ok((MAX_MAPPING_BYTES, REGION_PAGES))
     );
 }
 
@@ -78,7 +80,7 @@ fn mapping_len_rejects_requests_above_the_mapping_cap() {
 fn mapping_len_accepts_the_exact_mapping_cap() {
     let (mapped_len, pages) = mapping_len(MAX_MAPPING_BYTES).expect("cap is accepted");
     assert_eq!(mapped_len, MAX_MAPPING_BYTES);
-    assert_eq!(pages, MAX_PAGES_PER_MAPPING);
+    assert_eq!(pages, REGION_PAGES);
 }
 
 #[test]
@@ -105,13 +107,13 @@ fn mapping_request_carries_rounded_size_and_page_count() {
 }
 
 #[test]
-fn per_mapping_page_cap_refuses_more_than_ninety_six_pages() {
+fn a_mapping_longer_than_the_user_region_is_invalid() {
     assert_eq!(
-        MappingRequest::new((MAX_PAGES_PER_MAPPING as u64 + 1) * PAGE_SIZE),
+        MappingRequest::new((REGION_PAGES as u64 + 1) * PAGE_SIZE),
         Err(Errno::Invalid)
     );
     let request = MappingRequest::new(MAX_MAPPING_BYTES).expect("cap is accepted");
-    assert_eq!(request.pages(), MAX_PAGES_PER_MAPPING);
+    assert_eq!(request.pages(), REGION_PAGES);
 }
 
 // --- unmap request validation ----------------------------------------------
@@ -161,19 +163,17 @@ fn live_page_cap_refuses_a_mapping_beyond_the_process_budget() {
     assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
 }
 
+/// Issue #90: one mapping may have the whole budget. Longer is no invalid
+/// request, but one that there is no memory for.
 #[test]
-fn the_per_mapping_cap_stops_short_of_the_process_budget() {
-    let mut vmas = set(MIN_PROCESS_PAGES as u64);
-    let request = MappingRequest::new(MAX_MAPPING_BYTES).expect("valid request");
-    assert_eq!(request.pages(), MAX_PAGES_PER_MAPPING);
-    // The per-mapping cap is smaller than the live-page budget (munmap's
-    // on-stack releases array bounds it), so exhausting the budget takes
-    // more than one mapping.
-    reserve(&mut vmas, MAX_PAGES_PER_MAPPING as u64);
-    reserve(
-        &mut vmas,
-        (MIN_PROCESS_PAGES - MAX_PAGES_PER_MAPPING) as u64,
-    );
+fn one_mapping_may_have_the_whole_process_budget() {
+    let budget = MIN_PROCESS_PAGES as u64;
+    let mut vmas = set(2 * budget);
+    let request = MappingRequest::new((budget + 1) * PAGE_SIZE).expect("valid request");
+    let before = vmas;
+    assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
+    assert_eq!(vmas, before);
+    reserve(&mut vmas, budget);
     assert_eq!(vmas.live_pages(), MIN_PROCESS_PAGES);
     let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
     assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
@@ -738,17 +738,11 @@ fn fixed_vmas_share_the_existing_vma_and_live_page_budgets() {
     pages
         .insert_fixed(USER_BASE - 4 * PAGE_SIZE, 4 * PAGE_SIZE, RegionKind::Stack)
         .expect("four fixed pages inserted");
-    // A single mapping cannot span the remaining 124 pages: the per-mapping
-    // cap refuses it before the live-page budget is consulted.
-    assert_eq!(
-        MappingRequest::new((MIN_PROCESS_PAGES as u64 - 3) * PAGE_SIZE),
-        Err(Errno::Invalid)
-    );
-    reserve(&mut pages, MAX_PAGES_PER_MAPPING as u64);
-    reserve(
-        &mut pages,
-        (MIN_PROCESS_PAGES - 4 - MAX_PAGES_PER_MAPPING) as u64,
-    );
+    // One mapping may have the remaining 124 pages, and not one more.
+    let rest = MIN_PROCESS_PAGES as u64 - 4;
+    let request = MappingRequest::new((rest + 1) * PAGE_SIZE).expect("valid request");
+    assert_eq!(pages.plan(request), Err(Errno::NoMemory));
+    reserve(&mut pages, rest);
     assert_eq!(pages.live_pages(), MIN_PROCESS_PAGES);
 }
 
@@ -756,16 +750,14 @@ fn fixed_vmas_share_the_existing_vma_and_live_page_budgets() {
 fn fixed_vma_insert_rejects_excess_live_pages_without_mutating_state() {
     let mut vmas = set(64);
     vmas.insert_fixed(
-        USER_BASE - MAX_MAPPING_BYTES,
-        MAX_MAPPING_BYTES,
+        USER_BASE - 96 * PAGE_SIZE,
+        96 * PAGE_SIZE,
         RegionKind::Loader,
     )
     .expect("a full fixed mapping inserted");
     vmas.insert_fixed(
-        USER_BASE
-            - MAX_MAPPING_BYTES
-            - (MIN_PROCESS_PAGES - MAX_PAGES_PER_MAPPING) as u64 * PAGE_SIZE,
-        (MIN_PROCESS_PAGES - MAX_PAGES_PER_MAPPING) as u64 * PAGE_SIZE,
+        USER_BASE - MIN_PROCESS_PAGES as u64 * PAGE_SIZE,
+        (MIN_PROCESS_PAGES as u64 - 96) * PAGE_SIZE,
         RegionKind::Loader,
     )
     .expect("the remaining fixed pages inserted");
@@ -912,11 +904,7 @@ fn anonymous_cap_still_applies_after_a_large_surface_is_inserted() {
     let mut vmas = set(MIN_PROCESS_PAGES as u64);
     vmas.insert_surface(vmas.limit(), MAX_SURFACE_MAPPING_BYTES)
         .expect("large surface inserted");
-    reserve(&mut vmas, MAX_PAGES_PER_MAPPING as u64);
-    reserve(
-        &mut vmas,
-        (MIN_PROCESS_PAGES - MAX_PAGES_PER_MAPPING) as u64,
-    );
+    reserve(&mut vmas, MIN_PROCESS_PAGES as u64);
     assert_eq!(vmas.live_pages(), MIN_PROCESS_PAGES);
     assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_MAPPING);
     let before = vmas;
@@ -1849,13 +1837,11 @@ fn stalled_frame_step_is_cadence_independent() {
     assert!(tripped, "the 64th distinct frame must trip");
 }
 
-/// A program's adjacent segments are one extent, which may be longer than the
-/// largest `mmap`. Only the process's page budget bounds it.
+/// A program's adjacent segments are one extent. Only the process's page budget bounds it.
 #[test]
 fn a_loader_extent_is_bounded_by_the_page_budget_alone() {
     let base = USER_BASE - (MIN_PROCESS_PAGES as u64 + 1) * PAGE_SIZE;
     let bytes = MIN_PROCESS_PAGES as u64 * PAGE_SIZE;
-    assert!(bytes > MAX_MAPPING_BYTES);
 
     let mut vmas = VmaSet::new(USER_BASE, USER_END, MIN_PROCESS_PAGES);
     vmas.insert_fixed(base, bytes, RegionKind::Loader)

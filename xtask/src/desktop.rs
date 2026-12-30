@@ -989,6 +989,14 @@ fn interactions(desk: &mut drive::Desk<'_>, server: Option<&str>) -> Result<(), 
         ));
     }
     desk.look("home-after-sleep")?;
+    let returned = stalls::all_its_memory(desk)?;
+    if returned.free != free[TESTAPP] {
+        return Err(format!(
+            "after a program took its memory {} frames are free, not {}",
+            returned.free, free[TESTAPP]
+        ));
+    }
+    desk.look("home-after-memory")?;
     let returned = stalls::waiting_threads(desk, &typed)?;
     if returned.free != free[TESTAPP] {
         return Err(format!(

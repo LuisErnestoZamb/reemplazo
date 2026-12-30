@@ -71,6 +71,25 @@ pub(super) fn sleeping_program(desk: &mut Desk<'_>) -> Result<Returned, String> 
     Ok(returned)
 }
 
+/// TESTAPP maps 1 MiB, twice what any program could have before issue #90, and
+/// then until the system refuses. It has the memory when it is ended.
+pub(super) fn all_its_memory(desk: &mut Desk<'_>) -> Result<Returned, String> {
+    const WHOLE: &str = "testapp: memory 1024 KiB whole, ";
+    desk.open_digit(TESTAPP)?;
+    let mark = desk.mark();
+    desk.key("shift-equal")?;
+    let said = desk.line(mark, "testapp: ")?;
+    let total = said
+        .trim_end()
+        .strip_prefix(WHOLE)
+        .and_then(|rest| rest.strip_suffix(" KiB in all errno=-12"))
+        .and_then(|total| total.parse::<u64>().ok());
+    if total.is_none_or(|total| total < 1024) {
+        return Err(format!("the memory of a program: {said:?}"));
+    }
+    desk.close_tab(0)
+}
+
 /// Two threads of TESTAPP wait in the kernel, one for the clock and one for the
 /// network, while the first one computes, reads keys and paints (issue #66).
 /// Then 50 programs whose four threads all wait are ended, and the last time

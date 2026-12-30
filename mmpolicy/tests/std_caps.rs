@@ -9,9 +9,9 @@
 use core::mem::size_of;
 use mmpolicy::budget::MIN_PROCESS_PAGES;
 use mmpolicy::{
-    Errno, KERNEL_STACK_BYTES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING,
-    MAX_SURFACE_SPAN_BYTES, MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest,
-    PAGE_SIZE, RegionKind, USER_REGION_BYTES, UnmapRequest, VmaSet, max_pt_frames_for_span,
+    Errno, KERNEL_STACK_BYTES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_SURFACE_SPAN_BYTES,
+    MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, RegionKind,
+    USER_REGION_BYTES, UnmapRequest, VmaSet, max_pt_frames_for_span,
     max_table_frames_for_adjacent_spans, table_frame_inventory_admits,
 };
 
@@ -117,8 +117,7 @@ fn std_elf_extents_and_runtime_demand_pin_the_page_and_vma_caps() {
     assert_eq!(DESKTOP_LOADER_PAGES, 98);
     const { assert!(MIN_PROCESS_PAGES >= DESKTOP_LOADER_PAGES + 4 + 2 * STD_PEAK_ANONYMOUS) };
     assert_eq!(MIN_PROCESS_PAGES, 128);
-    assert_eq!(MAX_PAGES_PER_MAPPING, 96);
-    assert_eq!(MAX_MAPPING_BYTES, 96 * PAGE_SIZE);
+    assert_eq!(MAX_MAPPING_BYTES, USER_REGION_BYTES);
 
     // Four loader/stack VMAs and two surface VMAs share the array with four
     // times the measured eight-mapping anonymous peak (Vec/String growth,
@@ -132,7 +131,7 @@ fn std_elf_extents_and_runtime_demand_pin_the_page_and_vma_caps() {
 #[test]
 fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
     // Per-mapping requests are checked before rounding: one byte above the
-    // 96-page cap is EINVAL, never a successful 96-page rounded request.
+    // user region is EINVAL. In one mapping there is no other cap.
     assert_eq!(
         MappingRequest::new(MAX_MAPPING_BYTES + 1),
         Err(Errno::Invalid)
@@ -140,14 +139,9 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
     assert_eq!(Errno::Invalid.code(), -1);
 
     // Loader + stack (12) plus anonymous mappings totalling 116 reach the
-    // 128-page budget exactly. A single mapping cannot do it: the per-mapping
-    // cap is 96 pages (munmap's on-stack releases array bounds it).
+    // 128-page budget exactly, in one mapping.
     let mut pages = std_vm_set();
-    reserve(&mut pages, MAX_PAGES_PER_MAPPING as u64);
-    reserve(
-        &mut pages,
-        MIN_PROCESS_PAGES as u64 - STD_LOADER_PAGES as u64 - MAX_PAGES_PER_MAPPING as u64,
-    );
+    reserve(&mut pages, (MIN_PROCESS_PAGES - STD_LOADER_PAGES) as u64);
     assert_eq!(pages.live_pages(), MIN_PROCESS_PAGES);
     let before = pages;
     assert_eq!(
@@ -290,9 +284,6 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // disassembly gate detects real frame/call-chain drift. The structural pins
     // further down cover only their named source shapes, not unrelated codegen.
     const VMA_BYTES: usize = size_of::<VmaSet>();
-    const FRAMES_BYTES: usize = size_of::<Option<u64>>() * MAX_PAGES_PER_MAPPING;
-    const PTES_BYTES: usize = size_of::<u64>() * MAX_PAGES_PER_MAPPING;
-    const RELEASES_BYTES: usize = size_of::<Option<(u64, u64, u64)>>() * MAX_PAGES_PER_MAPPING;
 
     // --- measured release frames -------------------------------------------
     const ELF_PARSE_BYTES: usize = 792;
@@ -306,8 +297,9 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     const LOAD_BYTES: usize = 1_480;
     const SYS_MMAP_BYTES: usize = 264;
     const DISPATCH_GFX_SURFACE_BYTES: usize = 168;
-    const SYS_MUNMAP_BYTES: usize = 3_240;
-    const TEARDOWN_PID_BYTES: usize = 3_176;
+    // Issue #90: without an entry for each page on the stack.
+    const SYS_MUNMAP_BYTES: usize = 288;
+    const TEARDOWN_PID_BYTES: usize = 120;
     const SCHED_SCHEDULE_BYTES: usize = 88;
     const SCHED_EXIT_CURRENT_BYTES: usize = 184;
     const SCHED_FAULT_PROOF_RESUME_BYTES: usize = 72;
@@ -364,7 +356,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     const SURFACE_CHAIN_FRAMES: usize =
         SYSCALL_ENTRY_BYTES + DISPATCH_GFX_SURFACE_BYTES + INITIALIZE_BYTES + INSERT_FIXED_BYTES;
     const SURFACE_CHAIN_BYTES: usize = row(SURFACE_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
-    // 4. NR_MUNMAP: sys_munmap alone (its releases array is still on-stack).
+    // 4. NR_MUNMAP: sys_munmap alone.
     const MUNMAP_CHAIN_FRAMES: usize = SYSCALL_ENTRY_BYTES + SYS_MUNMAP_BYTES;
     const MUNMAP_CHAIN_BYTES: usize = row(MUNMAP_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 1);
     // 5. teardown_pid's three real entries (the old single row charged
@@ -467,11 +459,6 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     assert_eq!(VMA_BYTES, 1272);
     const { assert!(VMA_BYTES <= 8 * 1024) };
 
-    // Size checks for the arrays that remain on the stack (munmap's releases).
-    assert_eq!(FRAMES_BYTES, 1536);
-    assert_eq!(PTES_BYTES, 768);
-    assert_eq!(RELEASES_BYTES, 3072);
-
     // --- structural pins: the page table/process stay in static scratch ------
     let kernel_load = include_str!("../../kernel/src/userland/load.rs");
     for required in [
@@ -520,8 +507,6 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     let kernel_mm = include_str!("../../kernel/src/userland/mm.rs");
     for required in [
         "static MM_SCRATCH: MmScratchCell",
-        "mmap_frames: [Option<Frame>; MAX_PAGES_PER_MAPPING]",
-        "mmap_ptes: [u64; MAX_PAGES_PER_MAPPING]",
         "surface_policy_check: VmaSet",
     ] {
         assert!(
@@ -530,8 +515,11 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         );
     }
     for forbidden in [
-        "let mut frames = [None; MAX_PAGES_PER_MAPPING];",
-        "let mut ptes = [0u64; MAX_PAGES_PER_MAPPING];",
+        // One entry for each page of a mapping has no bound (issue #90).
+        "let mut frames = [",
+        "let mut ptes = [",
+        "let mut releases = [",
+        "let mut captured = [",
         "let mut policy_check = mm.vmas;",
     ] {
         assert!(
@@ -767,26 +755,26 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     assert_eq!(SPAWN_CHAIN_BYTES, 3_231);
     const { assert!(SPAWN_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
 
-    // The worst enumerated chain is the last thread's exit, 27.14 %.
+    // The worst enumerated chain is the loader's, 19.72 %.
     assert_eq!(MMAP_CHAIN_BYTES, 2_575);
     assert_eq!(RESET_CHAIN_BYTES, 2_559);
     assert_eq!(SURFACE_CHAIN_BYTES, 2_479);
-    assert_eq!(MUNMAP_CHAIN_BYTES, 4_111);
-    assert_eq!(TEARDOWN_EXIT_CHAIN_BYTES, 3_855);
-    assert_eq!(TEARDOWN_KILL_CHAIN_BYTES, 4_239);
-    assert_eq!(TEARDOWN_FAULT_CHAIN_BYTES, 3_759);
+    assert_eq!(MUNMAP_CHAIN_BYTES, 1_159);
+    assert_eq!(TEARDOWN_EXIT_CHAIN_BYTES, 799);
+    assert_eq!(TEARDOWN_KILL_CHAIN_BYTES, 1_183);
+    assert_eq!(TEARDOWN_FAULT_CHAIN_BYTES, 703);
     assert_eq!(SCHEDULE_CHAIN_BYTES, 2_399);
     assert_eq!(EXIT_INIT_CHAIN_BYTES, 2_103);
     assert_eq!(FAULT_RESUME_CHAIN_BYTES, 1_887);
     assert_eq!(FIRST_FRAME_CHAIN_BYTES, 1_903);
-    assert_eq!(THREAD_LAST_EXIT_CHAIN_BYTES, 4_447);
+    assert_eq!(THREAD_LAST_EXIT_CHAIN_BYTES, 1_391);
     const { assert!(THREAD_LAST_EXIT_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
 
-    assert_eq!(WORST_PATH_BYTES, THREAD_LAST_EXIT_CHAIN_BYTES);
-    assert_eq!(WORST_PATH_BYTES, 4_447);
+    assert_eq!(WORST_PATH_BYTES, SPAWN_CHAIN_BYTES);
+    assert_eq!(WORST_PATH_BYTES, 3_231);
     assert_eq!(
         WORST_PATH_BYTES * 100 / KERNEL_STACK_BYTES,
-        27,
+        19,
         "the worst enumerated per-PID chain must stay at or below 30 % (STOP 6)"
     );
     assert_eq!(STOP_THRESHOLD_BYTES, 4_915);
@@ -794,7 +782,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // guard covered only two of the four rows).
     const { assert!(WORST_PATH_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
     const { assert!(WORST_PATH_BYTES <= KERNEL_STACK_BYTES) };
-    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 11_937);
+    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 13_153);
 
     // --- flagged, not asserted ----------------------------------------------
     // The remaining dispatch arms (console, fs, ipc, net, gfx_window,
