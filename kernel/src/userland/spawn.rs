@@ -33,6 +33,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, 
 use super::apps;
 use super::launch;
 use super::load::LoadError;
+use super::pipe::{self, Stdio};
 use super::process::MAX_PROCS;
 use super::sched::{self, current_pid};
 use super::syscall::{E2BIG, EAGAIN, EFAULT, EINVAL, ENOENT, ENOEXEC, ENOMEM, EPERM};
@@ -51,6 +52,11 @@ pub const NR_KILL: u64 = 24;
 /// `SpawnPath(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid` (61).
 /// ELF image path + NUL-separated argv only (no envp, no fd_map in first slice).
 pub const NR_SPAWN_PATH: u64 = 61;
+
+/// `SpawnStdio(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64,
+/// stdio: *const u8, stdio_len: u64) -> pid` (94): [`NR_SPAWN_PATH`] with what the
+/// child has as 0, 1 and 2, and no other pipe end of the caller.
+pub const NR_SPAWN_STDIO: u64 = 94;
 
 /// `proc_args(out: *mut u8, out_len: u64) -> bytes written` (D-15: 50).
 pub const NR_PROC_ARGS: u64 = 50;
@@ -305,7 +311,7 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     // `net::release_pid` owns the required TLS-before-plain-socket ordering:
     // dropping the session ends its exclusive `Stack` borrow before aborts.
     super::net::release_pid(pid);
-    super::pipe::release_pid(pid);
+    pipe::release_pid(pid);
     super::ipc::release_pid(pid);
     super::console::release_pid(pid);
     super::socket::release_pid(pid);
@@ -388,7 +394,13 @@ fn load_errno(error: LoadError) -> i64 {
 /// Single loader call site for every spawn (a boot module, a program of the
 /// store, a file) so the per-PID chain remains enumerated by the mmpolicy pin.
 #[inline(never)] // a row of the stack budget gate
-fn start(raw: &[u8], argv: &[u8], slot: usize, parent: u32) -> Result<u32, i64> {
+fn start(
+    raw: &[u8],
+    argv: &[u8],
+    slot: usize,
+    parent: u32,
+    stdio: Option<&Stdio>,
+) -> Result<u32, i64> {
     // The loaded process lives in `load`'s static scratch, not on this
     // per-PID stack (the pre-scratch `NR_SPAWN` chain was the kernel's
     // deepest stack user). Fail-closed: a refused load leaves the scratch
@@ -413,7 +425,7 @@ fn start(raw: &[u8], argv: &[u8], slot: usize, parent: u32) -> Result<u32, i64> 
         // currently unowned one.
         Some(Spawned::Pid(pid)) => {
             super::load::release_loaded();
-            commit_child(slot, pid, parent);
+            commit_child(slot, pid, parent, stdio);
             Ok(pid)
         }
         Some(Spawned::Fault) => {
@@ -498,7 +510,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
         Ok(b) => b,
         Err(e) => return e,
     };
-    match start(raw, argv, slot, current_pid()) {
+    match start(raw, argv, slot, current_pid(), None) {
         Ok(pid) => i64::from(pid),
         // This number keeps the answers it always had: `EPERM` for a full
         // table and `EINVAL` for an image that cannot be loaded.
@@ -509,10 +521,13 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
 }
 
 /// Publish the spawned child's record and hand it the caller's pipe ends
-/// (S3 inheritance, `pipe::inherit`). Runs before the parent can yield, so the
+/// (S3 inheritance, `pipe::inherit`), or only those of `stdio`. Runs before the parent can yield, so the
 /// child — still `Ready` — always sees the ends it inherited.
-fn commit_child(slot: usize, pid: u32, parent: u32) {
-    super::pipe::inherit(parent, pid);
+fn commit_child(slot: usize, pid: u32, parent: u32, stdio: Option<&Stdio>) {
+    match stdio {
+        Some(stdio) => pipe::give(parent, pid, stdio),
+        None => pipe::inherit(parent, pid),
+    }
     let child = &CHILDREN[slot];
     child.pid.store(pid, Ordering::Relaxed);
     child.parent.store(parent, Ordering::Relaxed);
@@ -538,7 +553,7 @@ pub(crate) fn adopt(pid: u32) -> bool {
     let Some(slot) = free_slot() else {
         return false;
     };
-    commit_child(slot, pid, KERNEL);
+    commit_child(slot, pid, KERNEL, None);
     true
 }
 
@@ -673,12 +688,30 @@ fn with_elf_buf<R>(f: impl FnOnce(&mut [u8; vfs::FILE_CAP]) -> R) -> Option<R> {
 /// ([`launch`]). Each refusal has its own
 /// errno, so that the desktop can say what is wrong; `EPERM` is only for a path
 /// that leaves the volume or a file that the caller may not use.
-fn sys_spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 {
-    let spawned = spawn_path(path_ptr, path_len, argv_ptr, argv_len);
+///
+/// `spawn_stdio` (`mapped`) is the same with a map, checked first: a refused map
+/// makes no process.
+fn sys_spawn_path(args: [u64; 6], mapped: bool) -> i64 {
+    let [path, path_len, argv, argv_len, map, map_len] = args;
+    let stdio = if mapped {
+        match pipe::requested_stdio(map, map_len) {
+            Ok(stdio) => Some(stdio),
+            Err(errno) => return errno,
+        }
+    } else {
+        None
+    };
+    let spawned = spawn_path(path, path_len, argv, argv_len, stdio.as_ref());
     spawned.map_or_else(|errno| errno, i64::from)
 }
 
-fn spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> Result<u32, i64> {
+fn spawn_path(
+    path_ptr: u64,
+    path_len: u64,
+    argv_ptr: u64,
+    argv_len: u64,
+    stdio: Option<&Stdio>,
+) -> Result<u32, i64> {
     if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
         return Err(EINVAL);
     }
@@ -695,7 +728,7 @@ fn spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> Res
             return Err(EFAULT);
         }
         let pid = launch::start(name, argv, parent).ok_or_else(sched::spawn_errno)?;
-        commit_child(slot, pid, parent);
+        commit_child(slot, pid, parent, stdio);
         CHILDREN[slot].from_store.store(true, Ordering::Relaxed);
         if super::driver_work::is_desktop(parent) {
             sched::set_opening(pid);
@@ -712,7 +745,7 @@ fn spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> Res
         None
     };
     if let Some(raw) = raw_module {
-        return start(raw, argv, slot, parent);
+        return start(raw, argv, slot, parent, stdio);
     }
 
     super::access::check(path)?;
@@ -721,7 +754,7 @@ fn spawn_path(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> Res
     with_elf_buf(|raw| {
         let bytes_read = vfs::read(file_slot, 0, raw);
         let image = raw.get(..bytes_read).ok_or(EINVAL)?;
-        start(image, argv, slot, parent)
+        start(image, argv, slot, parent, stdio)
     })
     .unwrap_or(Err(EAGAIN))
 }
@@ -824,7 +857,7 @@ fn sys_wait_any(out: u64, out_len: u64, opts: u64) -> i64 {
 }
 
 /// Dispatch the six hito-6 syscall numbers (22..=27) and the later process
-/// calls (50, 59, 61, 81). `None` means "not mine",
+/// calls (50, 59, 61, 81, 94). `None` means "not mine",
 /// so the existing `ENOSYS` fallthrough stays byte-identical for every other
 /// number. IPC numbers are delegated to [`super::ipc`] here, and `pipe_create`
 /// (60) lives in [`super::pipe::dispatch_pipe`] — its own arm in `syscall.rs`
@@ -842,7 +875,7 @@ fn sys_wait_any(out: u64, out_len: u64, opts: u64) -> i64 {
 pub fn dispatch_spawn(nr: u64, args: [u64; 6]) -> Option<i64> {
     let ret = match nr {
         NR_SPAWN => sys_spawn(args[0], args[1], args[2], args[3]),
-        NR_SPAWN_PATH => sys_spawn_path(args[0], args[1], args[2], args[3]),
+        NR_SPAWN_PATH | NR_SPAWN_STDIO => sys_spawn_path(args, nr == NR_SPAWN_STDIO),
         apps::NR_APP_LIST => apps::sys_app_list(args[0], args[1]),
         NR_WAITPID => sys_waitpid(args[0] as u32, args[1]),
         NR_KILL => sys_kill(args[0] as u32),

@@ -48,6 +48,18 @@
 //!   PID slot never inherits a stale pipe (the owner set is cleared, and
 //!   `fdtable` refuses to resurrect a closed end).
 //!
+//! # A map instead of the inheritance (94)
+//!
+//! `spawn_stdio` names what the child has as 0, 1 and 2, and [`give`] makes it
+//! an owner of those ends and of no other. The numbers 0, 1 and 2 are then
+//! names of the pipe for the child ([`fdtable::stdio`]): [`dispatch_pipe`]
+//! takes them in `close`/`read`/`write` (11..=13), and [`console_call`] in the
+//! console's own `write` (0) and `read` (4), so that a program prints into the
+//! pipe without knowing. A process that was not started with a map has the
+//! console there and sees no change. What came through a map is not handed on by
+//! `spawn` and `spawn_path`, which would keep the pipe open behind the back of
+//! whoever waits for its end.
+//!
 //! # Bounds and fail-closed rules
 //!
 //! * `MAX_PIPES` (8) entries × `PIPE_CAP` (4 KiB) = 32 KiB of static BSS. The
@@ -62,9 +74,12 @@
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use fdtable::OwnerSet;
+use fdtable::stdio::{Closing, PIPE_FD_TAG, STDIO_COUNT, Std, StdTable};
 
 use super::process::decode_pid;
 use super::sched::current_pid;
+use super::slots;
+use super::spawn::EBUSY;
 use super::syscall::{EINVAL, EPERM};
 use super::userptr;
 
@@ -83,9 +98,12 @@ pub const MAX_PIPES: usize = 8;
 /// `pipe_create`'s output record: two little-endian `u64` fds.
 pub const PIPE_FDS_LEN: usize = 16;
 
-/// Pipe fds are tagged so they can never be mistaken for a console fd or a
-/// volume fd (`fs::FD_TAG` is `0x4000_0000`).
-const PIPE_FD_TAG: u64 = 0x8000_0000;
+/// `spawn_stdio`'s map: three little-endian `u64`s, for 0, 1 and 2.
+pub const STDIO_MAP_LEN: usize = 8 * STDIO_COUNT;
+
+// Pipe fds are tagged so they can never be mistaken for a console fd or a
+// volume fd (`fs::FD_TAG` is `0x4000_0000`).
+const _: () = assert!(PIPE_FD_TAG == 0x8000_0000);
 const END_READ: u64 = 0;
 const END_WRITE: u64 = 1;
 
@@ -136,6 +154,11 @@ fn owners(pipe: &'static Pipe, end: u64) -> &'static OwnerSet {
 /// Resolve a pipe fd to its entry and end, or `None` if it is not a live
 /// descriptor of the calling process (stale, foreign, closed or not ours).
 fn find(fd: u64) -> Option<(&'static Pipe, u64)> {
+    find_for(caller_slot(), fd)
+}
+
+/// [`find`] for the process in `slot`.
+fn find_for(slot: u32, fd: u64) -> Option<(&'static Pipe, u64)> {
     let body = fd.checked_sub(PIPE_FD_TAG)?;
     // Exactly `MAX_PIPES` entries × two ends: anything wider is not an fd this
     // module ever minted, no matter how the tag bits are set.
@@ -145,7 +168,7 @@ fn find(fd: u64) -> Option<(&'static Pipe, u64)> {
     let end = body & 1;
     let index = usize::try_from(body >> 1).ok()?;
     let pipe = PIPES.get(index)?;
-    if pipe.used.load(Ordering::Relaxed) == 0 || !owners(pipe, end).holds(caller_slot()) {
+    if pipe.used.load(Ordering::Relaxed) == 0 || !owners(pipe, end).holds(slot) {
         return None;
     }
     Some((pipe, end))
@@ -211,21 +234,133 @@ pub fn inherit(parent: u32, child: u32) {
     if child_slot == parent_slot {
         return;
     }
-    for pipe in PIPES.iter() {
+    let given = table(parent_slot);
+    for (index, pipe) in PIPES.iter().enumerate() {
         if pipe.used.load(Ordering::Relaxed) == 0 {
             continue;
         }
-        if pipe.read_owners.contains(parent_slot) {
-            pipe.read_owners.add(child_slot);
-        }
-        if pipe.write_owners.contains(parent_slot) {
-            pipe.write_owners.add(child_slot);
+        for end in [END_READ, END_WRITE] {
+            let came_by_map = given.is_some_and(|table| table.has(encode_fd(index, end)));
+            if owners(pipe, end).contains(parent_slot) && !came_by_map {
+                owners(pipe, end).add(child_slot);
+            }
         }
     }
 }
 
+/// What a new process gets as 0, 1 and 2.
+pub type Stdio = [Std; STDIO_COUNT];
+
+fn table(slot: u32) -> Option<&'static StdTable> {
+    slots::stdio(slot as usize)
+}
+
+/// Read the map of `spawn_stdio` and check it for the calling process, before
+/// anything is made. `EINVAL`: not 24 bytes, or a value that is neither a
+/// request nor an open pipe descriptor of the caller. `EPERM`: the wrong end.
+/// `EBUSY`: that end already has its two owners.
+#[inline(never)] // keep it out of the frame of `dispatch_spawn`
+pub fn requested_stdio(map: u64, map_len: u64) -> Result<Stdio, i64> {
+    if map_len != STDIO_MAP_LEN as u64 {
+        return Err(EINVAL);
+    }
+    let bytes = userptr::validated_slice(map, STDIO_MAP_LEN)?;
+    let own = table(caller_slot());
+    let mut stdio = [Std::Closed; STDIO_COUNT];
+    let values = bytes.as_chunks::<8>().0;
+    for (place, (std, value)) in stdio.iter_mut().zip(values).enumerate() {
+        let mine = own.map_or(Std::Console, |table| table.get(place));
+        *std = Std::requested(u64::from_le_bytes(*value), mine).ok_or(EINVAL)?;
+        if let Std::Pipe(fd) = *std {
+            let (pipe, end) = find(fd).ok_or(EINVAL)?;
+            if end != end_of(place) {
+                return Err(EPERM);
+            }
+            if !owners(pipe, end).has_room() {
+                return Err(EBUSY);
+            }
+        }
+    }
+    Ok(stdio)
+}
+
+/// The end that a standard descriptor uses.
+fn end_of(place: usize) -> u64 {
+    if place == 0 { END_READ } else { END_WRITE }
+}
+
+/// Make `child` an owner of the ends in `stdio`, and of nothing else. In the
+/// place of [`inherit`], and like it before the child can run.
+///
+/// The disk may have let others run since [`requested_stdio`]. An end that the
+/// parent lost meanwhile stays closed for the child.
+pub fn give(parent: u32, child: u32, stdio: &Stdio) {
+    let parent_slot = decode_pid(parent).0;
+    let child_slot = decode_pid(child).0;
+    let Some(table) = table(child_slot) else {
+        return;
+    };
+    for (place, &std) in stdio.iter().enumerate() {
+        let given = match std {
+            Std::Pipe(fd) => find_for(parent_slot, fd).is_some_and(|(pipe, end)| {
+                let owners = owners(pipe, end);
+                owners.contains(child_slot) || owners.add(child_slot)
+            }),
+            _ => true,
+        };
+        table.set(place, if given { std } else { Std::Closed });
+    }
+}
+
+/// `close`, `read` or `write` (11..=13) on 0, 1 or 2. `None`: it is the
+/// console, whose calls are others.
+fn standard_call(nr: u64, place: usize, buf: u64, len: u64) -> Option<i64> {
+    let table = table(caller_slot())?;
+    if nr == super::fs::NR_CLOSE {
+        return match table.close(place) {
+            Closing::Console => None,
+            Closing::Stale => Some(EINVAL),
+            Closing::Done => Some(0),
+            Closing::Release(fd) => Some(sys_close(fd)),
+        };
+    }
+    let reads = nr == super::fs::NR_READ;
+    let ret = match table.get(place) {
+        Std::Console => return None,
+        Std::Closed => EINVAL,
+        Std::Pipe(fd) if reads => sys_read(fd, buf, len),
+        Std::Pipe(fd) => sys_write(fd, buf, len),
+        Std::Null if reads != (end_of(place) == END_READ) => EPERM,
+        Std::Null => null_call(reads, buf, len),
+    };
+    Some(ret)
+}
+
+/// The end of the input, or all of the output taken.
+fn null_call(reads: bool, buf: u64, len: u64) -> i64 {
+    if len > userptr::MAX_IO_LEN as u64 {
+        return EINVAL;
+    }
+    if reads {
+        return userptr::validate_write(buf, len as usize).map_or_else(|e| e, |()| 0);
+    }
+    userptr::validate_read(buf, len as usize).map_or_else(|e| e, |()| len as i64)
+}
+
+/// The console's `write` (0) and `read` (4) of a process that has something
+/// else as `fd`. `None`: it has the console.
+#[inline(never)] // keep it out of the frames of the console's calls
+pub fn console_call(reads: bool, fd: u64, buf: u64, len: u64) -> Option<i64> {
+    let nr = if reads {
+        super::fs::NR_READ
+    } else {
+        super::fs::NR_WRITE
+    };
+    standard_call(nr, fd as usize, buf, len)
+}
+
 /// One chain arm for the S3 process/stdio family: `pipe_create` (60) and the
-/// pipe-fd `close`/`read`/`write` (11..=13). `None` means "not a pipe", so the
+/// pipe-fd `close`/`read`/`write` (11..=13), also by the names 0, 1 and 2. `None` means "not a pipe", so the
 /// next arm in `syscall.rs` (`fs`) sees every other descriptor unchanged.
 /// Dispatch boundary: `#[inline(never)]` keeps this frame out of
 /// `dispatch_inner`'s prologue, so the release-derived stack gate
@@ -237,6 +372,14 @@ pub fn dispatch_pipe(nr: u64, args: [u64; 6]) -> Option<i64> {
         return Some(sys_pipe_create(args[0], args[1]));
     }
     let fd = args[0];
+    if fd < STDIO_COUNT as u64
+        && matches!(
+            nr,
+            super::fs::NR_CLOSE | super::fs::NR_READ | super::fs::NR_WRITE
+        )
+    {
+        return standard_call(nr, fd as usize, args[1], args[2]);
+    }
     if fd < PIPE_FD_TAG {
         return None;
     }
@@ -254,6 +397,9 @@ fn sys_close(fd: u64) -> i64 {
         return EINVAL;
     };
     owners(pipe, end).remove(caller_slot());
+    if let Some(table) = table(caller_slot()) {
+        table.forget(fd);
+    }
     if pipe.read_owners.is_empty() && pipe.write_owners.is_empty() {
         free_pipe(pipe);
     }

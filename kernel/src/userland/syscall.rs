@@ -399,6 +399,10 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
     if fd != 1 && fd != 2 {
         return EINVAL;
     }
+    // Not the console for a process that was started with a map (94).
+    if let Some(ret) = super::pipe::console_call(false, fd, buf, len) {
+        return ret;
+    }
     if len > MAX_WRITE {
         return EINVAL;
     }

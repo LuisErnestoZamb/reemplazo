@@ -1672,6 +1672,31 @@ mod tests {
         assert!(kernel.contains(&limit), "the kernel's limit is not {limit}");
     }
 
+    /// The numbers in the map of `spawn_stdio` (94): what the kernel takes from
+    /// `fdtable` is what `userlib` writes.
+    #[test]
+    fn userlib_mirrors_the_map_of_spawn_stdio() {
+        let root = repo_root();
+        let kernel = read_repo_file(&root, "fdtable/src/stdio.rs");
+        assert_eq!(userlib::PIPE_FD_TAG, 0x8000_0000);
+        assert_eq!(userlib::STDIO_MAP_LEN, 24);
+        for line in [
+            "pub const STDIO_COUNT: usize = 3;",
+            "pub const PIPE_FD_TAG: u64 = 0x8000_0000;",
+            "pub const REQUEST_INHERIT: u64 = 0;",
+            "pub const REQUEST_NULL: u64 = 1;",
+        ] {
+            assert!(kernel.contains(line), "fdtable: `{line}` changed");
+        }
+        let userlib = crate::lane_common::userland_root(&root)
+            .expect("the userland checkout")
+            .join(USERLIB);
+        let userlib = std::fs::read_to_string(userlib).expect("userlib");
+        for line in ["Stdio::Inherit => 0,", "Stdio::Null => 1,"] {
+            assert!(userlib.contains(line), "userlib: `{line}` changed");
+        }
+    }
+
     /// `userlib` must expose the three wrappers with the right syscall number
     /// and argument shape, and the ring-3 `hello` module must actually call the
     /// proof — a wrapper nobody uses proves nothing at runtime.

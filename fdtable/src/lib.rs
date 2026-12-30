@@ -34,6 +34,8 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+pub mod stdio;
+
 /// The empty owner slot.
 pub const NO_OWNER: u32 = u32::MAX;
 
@@ -106,11 +108,18 @@ impl OwnerSet {
 
     /// Is `owner` one of the end's owners?
     pub fn contains(&self, owner: u32) -> bool {
-        owner != NO_OWNER
-            && self
-                .slots
-                .iter()
-                .any(|slot| slot.load(Ordering::Relaxed) == owner)
+        owner != NO_OWNER && self.contains_raw(owner)
+    }
+
+    /// Can another owner be added? A closed end has no room.
+    pub fn has_room(&self) -> bool {
+        !self.is_empty() && self.contains_raw(NO_OWNER)
+    }
+
+    fn contains_raw(&self, value: u32) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.load(Ordering::Relaxed) == value)
     }
 
     /// No owner at all: the end is closed (EOF for a writer-less read end,
@@ -187,6 +196,18 @@ mod tests {
         assert!(!set.add(9), "two owners is the documented cap");
         assert!(!set.holds(9));
         assert_eq!(MAX_END_OWNERS, 2);
+    }
+
+    #[test]
+    fn there_is_room_for_one_child_in_an_open_end() {
+        let set = OwnerSet::new();
+        assert!(!set.has_room(), "closed");
+        set.reset(PARENT);
+        assert!(set.has_room());
+        assert!(set.add(CHILD));
+        assert!(!set.has_room());
+        assert!(set.remove(PARENT));
+        assert!(set.has_room());
     }
 
     #[test]

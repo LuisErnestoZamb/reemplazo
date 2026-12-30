@@ -11,6 +11,7 @@ use core::alloc::Layout;
 use core::ops::{Deref, DerefMut};
 use core::ptr::{NonNull, addr_of_mut};
 
+use fdtable::stdio::StdTable;
 use mmpolicy::access::Roots;
 
 use super::fs::OpenFile;
@@ -29,6 +30,7 @@ struct Block {
     files: [OpenFile; MAX_FDS],
     aligned: AlignedMappings,
     roots: Roots,
+    stdio: StdTable,
 }
 
 /// By slot. The owner of each block is its [`Owned`], in `sched`.
@@ -54,9 +56,9 @@ impl Owned {
         let block: NonNull<Block> = crate::heap::alloc_for_program(Layout::new::<Block>())?.cast();
         let at = block.as_ptr();
         // SAFETY: a new allocation of this layout that nobody else knows. All
-        // zeros is a value of `Inbox`, `OpenFile`, `AlignedMappings` and
-        // `Roots`: they are numbers, `bool`s and atomics, and it says closed,
-        // unused and empty. The other parts get theirs here, before anybody
+        // zeros is a value of `Inbox`, `OpenFile`, `AlignedMappings`,
+        // `Roots` and `StdTable`: they are numbers, `bool`s and atomics, and it
+        // says closed, unused, empty and the console. The other parts get theirs here, before anybody
         // reads them.
         unsafe {
             core::ptr::write_bytes(at, 0, 1);
@@ -142,6 +144,12 @@ pub(super) fn inbox(slot: usize) -> Option<&'static Inbox> {
     // SAFETY: the block is live and the inbox is only atomics. The caller keeps
     // to the rule above, which also bounds the lifetime.
     block(slot).map(|block| unsafe { &(*block.as_ptr()).inbox })
+}
+
+/// The standard descriptors of the process in `slot`. The rule of [`inbox`].
+pub(super) fn stdio(slot: usize) -> Option<&'static StdTable> {
+    // SAFETY: as in `inbox`.
+    block(slot).map(|block| unsafe { &(*block.as_ptr()).stdio })
 }
 
 /// The open files of the process in `slot`. The rule of [`inbox`], except for a

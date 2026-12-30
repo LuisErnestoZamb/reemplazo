@@ -307,6 +307,13 @@ pub(in crate::userland) fn encode_key(key: crate::keyboard::Key) -> Option<u32> 
 }
 
 fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
+    // A process that was started with a map (94) may have no console here, and
+    // then it does not claim it either.
+    if fd == 0
+        && let Some(ret) = super::pipe::console_call(true, fd, buf, len)
+    {
+        return ret;
+    }
     // Console input is owned too (L8): a background process must not
     // steal the foreground editor's keyboard/serial stream.
     let perm = claim_or_check();

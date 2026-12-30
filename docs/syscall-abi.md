@@ -1,4 +1,4 @@
-# Userland syscall ABI (live, numbers 0–93)
+# Userland syscall ABI (live, numbers 0–94)
 
 Status: **live.** This document describes the ABI the kernel implements today, read
 off the dispatch code rather than off a plan. Every row below was checked against
@@ -7,7 +7,7 @@ and §8 lists the disagreements that the previous revision of this file carried.
 
 The numbers are stable ABI: `kernel/src/userland/syscall.rs` and its per-subsystem
 siblings define them, and `userlib/src/lib.rs` mirrors them for user programs. The
-whole live surface is the 88 ratified numbers spanning `0..=93`, all with handlers.
+whole live surface is the 89 ratified numbers spanning `0..=94`, all with handlers.
 Number 58 and range `62..=66` remain reserved.
 
 ## 0. ABI version (D-56)
@@ -22,7 +22,7 @@ Number 58 and range `62..=66` remain reserved.
   the version in a manifest line (`name abi-version len`). The kernel refuses the
   whole payload on any mismatch, malformed line, or missing manifest (fail-closed,
   loud). Bumped only by a ratified D-15 ledger amendment; the syscall numbers stay
-  `0..=93`.
+  `0..=94`.
 
 ## 1. Mechanism
 
@@ -81,9 +81,9 @@ inline:      0 write · 1 exit · 2 yield · 3 time · 31 mmap · 32 munmap
              · 74 clip_set · 75 clip_get · 76 clip_clear
                (inline arm → `userland::clip::dispatch_clip`)
 chain:       console::dispatch_extra  (4, 5, 6, 7, 8, 9, 30)
-          → pipe::dispatch_pipe       (60, and pipe-tagged 11 … 13 only)
+          → pipe::dispatch_pipe       (60, and 11 … 13 on a pipe or on 0, 1, 2 of a map)
            → fs::dispatch_fs            (10 … 15, 46 … 49, 91, 92)
-          → spawn::dispatch_spawn      (22, 23, 24, 50, 59, 61, 81 — and 25 … 27 delegated to ipc)
+          → spawn::dispatch_spawn      (22, 23, 24, 50, 59, 61, 81, 94 — and 25 … 27 delegated to ipc)
           → net::dispatch_net          (16 … 21)
           → log::dispatch_log          (28, 29)
           → gfx_surface::dispatch_gfx_surface (33 … 36, 79)
@@ -104,17 +104,17 @@ order-independent in effect but fixed in source order. An unknown number ends at
 
 ## 4. The live syscall table
 
-The table lists the 87 ratified numbers. Number 58 and range `62..=66` remain
+The table lists the 89 ratified numbers. Number 58 and range `62..=66` remain
 reserved. "Failure"
 lists the errno values the handler can actually return.
 
 | # | Name | Args (SysV order) | Success | Failure |
 | --- | --- | --- | --- | --- |
-| 0 | `write` (console) | `fd: u64, buf: *const u8, len: u64` | bytes written (`len`) | `-1` `EINVAL`, `-2` `EFAULT` |
+| 0 | `write` (console) | `fd: u64, buf: *const u8, len: u64` | bytes written (`len`) | `-1` `EINVAL`, `-2` `EFAULT`; with a map (94) also `-11` `EAGAIN`, `-13` `EPERM` |
 | 1 | `exit` | `code: i64` | never returns to user space | — |
 | 2 | `yield` | — | `0` | — |
 | 3 | `time` | — | milliseconds since boot (`crate::clock::now_ms()`) | — |
-| 4 | `read` (console) | `fd: u64, buf: *mut u8, len: u64` | bytes copied, or `0` when no line is ready | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 4 | `read` (console) | `fd: u64, buf: *mut u8, len: u64` | bytes copied, or `0` when no line is ready | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM`; with a map (94) also `-11` `EAGAIN` |
 | 5 | `vga_dims` | — | `cols \| (rows << 16)` | `-1` `EINVAL`, `-13` `EPERM` |
 | 6 | `vga_put_cell` | `x: u64, y: u64, glyph: u64, attr: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
 | 7 | `vga_clear` | — | `0` | `-13` `EPERM` |
@@ -198,6 +198,7 @@ lists the errno values the handler can actually return.
 | 91 | `fs_mkdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST`, `-20` `ENOTDIR` |
 | 92 | `fs_rmdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-16` `EBUSY`, `-20` `ENOTDIR`, `-39` `ENOTEMPTY` |
 | 93 | `thread_detach` | `tid: u32` | `0` | `-1` `EINVAL` |
+| 94 | `spawn_stdio` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64, stdio: *const u8, stdio_len: u64` | pid | those of `spawn_path`, and `-16` `EBUSY` |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -591,6 +592,26 @@ the table above records.
   is gone. The kernel never frees the user stack, which is the program's memory;
   a tid is never used twice in a process, so that `EINVAL` tells the program that
   nothing runs on that stack any more and it may release it.
+- **94 `spawn_stdio`** is `spawn_path` (same programs, arguments and errnos) with
+  what the child has as its descriptors 0, 1 and 2. `stdio` is three little-endian
+  `u64`s, `stdio_len` is 24, and each value is `0` (what the caller has in the same
+  place: the console, unless it was started with a map itself), `1` (nothing: reads
+  end at once, writes are thrown away) or a pipe descriptor of the caller, the read
+  end for 0 and the write end for 1 and 2, which may be the same. The child owns
+  those ends and **no other**: it does not inherit as with 22 and 61. The caller
+  keeps its own ends and closes them itself, or the pipe never ends. The map is
+  checked before anything else, and a refused one makes no process: `EINVAL` for
+  another length or value, or a descriptor that is closed, not the caller's or was
+  never made; `EPERM` for the wrong end; `EBUSY` for an end that already has two
+  owners. If another thread closes an end during the call, the child finds that
+  descriptor closed.
+  In the child, 0, 1 and 2 are other names for those ends in 11–13, with the rules
+  of 60; closing 1 leaves 2 open when they share a pipe. The console's `write` (0)
+  and `read` (4) follow the map too, so that a program that prints reaches the pipe:
+  there they take any bytes, may be short, and return `EAGAIN`, and `EPERM` when
+  nobody reads. A closed one is `EINVAL`. An end that came through a map is not
+  handed on by 22 or 61, only by another map. A process that was not started with a
+  map sees no change in any call, so `ABI_VERSION` stays 1.
 - **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the
   ring-3 face of the kernel-owned 4 KiB selection buffer
   (`kernel/src/clipboard.rs`, wrapped by `kernel/src/userland/clip.rs`). Access
@@ -686,7 +707,7 @@ the table above records.
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
 | `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no such file or parent directory (`open`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`), or no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
-| `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`), or a process has the directory open (`fs_rmdir`) |
+| `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`), or a process has the directory open (`fs_rmdir`), or a pipe end already has two owners (`spawn_stdio`) |
 | `-17` | `EEXIST` | `kernel/src/userland/syscall.rs` | the name is taken (`open` with `O_EXCL`, `fs_mkdir`) |
 | `-20` | `ENOTDIR` | `kernel/src/userland/syscall.rs` | a file is where a directory must be (`fs_mkdir`, `fs_rmdir`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
@@ -768,7 +789,7 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 `fs_seek`, `fs_truncate`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`, `proc_args`,
 `mem_map_aligned`, `thread_create`, `thread_join`, `thread_detach`, `thread_exit`,
 `tls_set`, `futex_wait`, `futex_wake`, `wait_any`, `pipe_create`, `spawn`,
-`waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`,
+`spawn_path`, `spawn_with_stdio` (94), `waitpid`, `kill`, `ipc_send`, `ipc_recv`, `ipc_close`,
 `clip_set`, `clip_get`, `clip_clear`, `sshd_keys`, `driver_info`, `app_list`,
 `driver_work`, `driver_answer`. Four decoding
 helpers sit beside them and
@@ -792,7 +813,7 @@ had moved on; the code wins in every one of these cases.
 
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
-| 4 syscalls (`write`, `exit`, `yield`, `time`) | 88 handled numbers spanning `0..=93` (58 and `62..=66` unassigned) | code |
+| 4 syscalls (`write`, `exit`, `yield`, `time`) | 89 handled numbers spanning `0..=94` (58 and `62..=66` unassigned) | code |
 | errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -17, -20, -38, -39 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
@@ -817,7 +838,7 @@ process exercises the gate even if nobody calls `selftest()` explicitly.
 
 | Item | State | What's left |
 | --- | --- | --- |
-| Numbers `0..=57`, `59..=61`, `67..=92` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
+| Numbers `0..=57`, `59..=61`, `67..=94` | handlers live and documented here | a new number must be added here and mirrored in `userlib` in the same change |
 | `userlib` mirror | complete for the live surface | keep it in step with any new number |
 | Pointer validation | contract in §6, implemented in `kernel/src/userland/userptr.rs`, backed by the real per-process VMA list (UAL-4a, `64b15f3`) | this file documents the contract, the code owns the detail; the list now makes the straddling case `EFAULT` where the old coarse envelope accepted it |
 | `-16` vs `-11` | resolved by naming (`EBUSY` vs `EAGAIN`), value frozen | a future migration may unify the numbers once every caller moves together |
