@@ -48,7 +48,10 @@ fn the_kernel_may_go_into_its_reserve_and_programs_not() {
     assert_eq!(reserve.available(101), 1);
     for free in [100, 99, 0] {
         assert_eq!(reserve.available(free), 0);
+        assert!(!reserve.admits(free, 1));
     }
+    assert!(reserve.admits(105, 5));
+    assert!(!reserve.admits(104, 5), "one short is refused whole");
     // Never less than one frame, however little there is.
     assert_eq!(Reserve::at_boot(1).frames(), 1);
 }

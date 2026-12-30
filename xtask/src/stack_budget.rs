@@ -157,7 +157,12 @@ const THREAD_CREATE: &str = "kernel::userland::sched::with_current_process::<i64
 const THREAD_NEW_STACK: &str = "kernel::userland::thread::new_stack";
 const THREAD_JOIN: &str = "kernel::userland::thread::sys_join";
 const THREAD_WAIT: &str = "kernel::userland::thread::futex_sleep";
-const THREAD_END: &str = "<kernel::userland::thread::Thread>::end";
+const ALLOC_CONTIGUOUS: &str = "kernel::memory::alloc_contiguous";
+const STACK_END: &str = "<kernel::userland::thread::Stack>::end";
+const REAP_PCB: &str = "kernel::userland::sched::reap_pcb";
+/// A new process is what a program gets from the kernel's heap.
+const SPAWN_WITH_STACK: &str = "kernel::userland::sched::spawn_with_stack";
+const PROCESS_NEW: &str = "<kernel::userland::slots::Owned>::new";
 const PROCESS_EXIT: &str = "kernel::userland::process_exit";
 /// The kernel's `#[global_allocator]` entry (`__rust_alloc`, defined in this
 /// crate). The release inliner has folded this shim into its callers twice:
@@ -613,6 +618,29 @@ const CHAINS: &[ChainSpec] = &[
             THREAD_DISPATCH,
             THREAD_CREATE,
             THREAD_NEW_STACK,
+            ALLOC_CONTIGUOUS,
+        ],
+    },
+    // The stack of a thread that ended on its own goes with the next one made,
+    // or with the next process reaped.
+    ChainSpec {
+        name: "thread-retired",
+        entry: Entry::Syscall,
+        tail: &[THREAD_DISPATCH, THREAD_CREATE, THREAD_NEW_STACK, STACK_END],
+    },
+    ChainSpec {
+        name: "reap-retired",
+        entry: Entry::Syscall,
+        tail: &[SPAWN, REAP, REAP_PCB, STACK_END],
+    },
+    ChainSpec {
+        name: "process-alloc",
+        entry: Entry::Syscall,
+        tail: &[
+            SPAWN,
+            START,
+            SPAWN_WITH_STACK,
+            PROCESS_NEW,
             RUST_ALLOC,
             HEAP_ALLOCATE,
             HOLE_ALLOCATE,
@@ -687,7 +715,7 @@ const CHAINS: &[ChainSpec] = &[
             PROCESS_EXIT,
             EXIT_CURRENT,
             PUBLISH_EXITED,
-            THREAD_END,
+            STACK_END,
         ],
     },
     ChainSpec {
@@ -1462,7 +1490,7 @@ mod tests {
     /// `dropped` removes one edge, `extra` adds edges/functions on top.
     struct Fixture<'a> {
         dispatch_inner_frame: usize,
-        /// `THREAD_NEW_STACK`'s frame — the caller the alloc-shim fold grows.
+        /// `PROCESS_NEW`'s frame — the caller the alloc-shim fold grows.
         alloc_caller_frame: usize,
         dropped: Option<(&'a str, &'a str)>,
         extra_edges: &'a [(&'a str, &'a str)],
@@ -1535,7 +1563,7 @@ mod tests {
                     .collect();
                 let sub = if name == DISPATCH_INNER {
                     self.dispatch_inner_frame
-                } else if name == THREAD_NEW_STACK {
+                } else if name == PROCESS_NEW {
                     self.alloc_caller_frame
                 } else {
                     100
@@ -1685,8 +1713,8 @@ mod tests {
         // while the direct heap call appeared — the fold's evidence.
         let fixture = Fixture {
             alloc_caller_frame: 180,
-            dropped: Some((THREAD_NEW_STACK, RUST_ALLOC)),
-            extra_edges: &[(THREAD_NEW_STACK, HEAP_ALLOCATE)],
+            dropped: Some((PROCESS_NEW, RUST_ALLOC)),
+            extra_edges: &[(PROCESS_NEW, HEAP_ALLOCATE)],
             ..Fixture::baseline()
         };
         let report = evaluate(&fixture.text())
@@ -1694,15 +1722,15 @@ mod tests {
         let row = report
             .rows
             .iter()
-            .find(|row| row.name == "thread-alloc")
-            .expect("thread-alloc row");
-        // The binary's real path: prefix (3 frames) + THREAD_DISPATCH +
-        // THREAD_CREATE + THREAD_NEW_STACK (shim inside) + HEAP_ALLOCATE +
-        // HOLE_ALLOCATE — 8 measured frames, 7 real calls.
-        let frames: usize = [440, 100, 100, 100, 100, 180, 100, 100].iter().sum();
+            .find(|row| row.name == "process-alloc")
+            .expect("process-alloc row");
+        // The binary's real path: prefix (3 frames) + SPAWN + START +
+        // SPAWN_WITH_STACK + PROCESS_NEW (shim inside) + HEAP_ALLOCATE +
+        // HOLE_ALLOCATE — 9 measured frames, 8 real calls.
+        let frames: usize = [440, 100, 100, 100, 100, 100, 180, 100, 100].iter().sum();
         assert_eq!(
             row.bytes,
-            report.entry + ENTRY_ALIGN_SLACK + frames + RETURN_ADDRESS_BYTES * 7,
+            report.entry + ENTRY_ALIGN_SLACK + frames + RETURN_ADDRESS_BYTES * 8,
             "the folded row must be the binary's real path, not a guess"
         );
         // The reservation moved, the walk did not get shorter: the path
@@ -1719,11 +1747,11 @@ mod tests {
     #[test]
     fn a_missing_alloc_shim_edge_without_evidence_is_refused() {
         let fixture = Fixture {
-            dropped: Some((THREAD_NEW_STACK, RUST_ALLOC)),
+            dropped: Some((PROCESS_NEW, RUST_ALLOC)),
             ..Fixture::baseline()
         };
         let error = evaluate(&fixture.text()).expect_err("no shim edge and no evidence");
-        assert!(error.contains("chain `thread-alloc`"), "{error}");
+        assert!(error.contains("chain `process-alloc`"), "{error}");
         assert!(error.contains(RUST_ALLOC), "{error}");
         assert!(
             error.contains(HEAP_ALLOCATE) && error.contains("inlined-shim evidence"),

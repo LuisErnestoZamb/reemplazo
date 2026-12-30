@@ -24,9 +24,9 @@
 // `cfg` so the blueprint's shape stays visible.
 #![allow(dead_code)]
 
-use super::thread::{MAX_THREADS_PER_PROC, Thread};
+use super::thread::{OwnedThread, Thread};
 use mmpolicy::priority::Level;
-use mmpolicy::threads::Standing;
+use mmpolicy::threads::{List, Standing};
 
 /// Hard cap on concurrent processes, the idle one included. What a process
 /// needs is allocated with it (`slots.rs`), so memory is usually the limit.
@@ -144,9 +144,9 @@ pub struct Process {
     /// Used for diagnostic prints. 0 means no exit recorded.
     pub exit_code: i64,
 
-    /// Its contexts, in no order. A thread that ended stays until it is
-    /// joined or detached.
-    pub(crate) threads: [Option<Thread>; MAX_THREADS_PER_PROC],
+    /// Its contexts, the oldest first, as many as there is memory for. A thread
+    /// that ended stays until it is joined or detached.
+    pub(crate) threads: List<OwnedThread>,
     /// The one that runs, or ran last.
     pub active_tid: u32,
     /// Never used again within the process.
@@ -185,7 +185,7 @@ impl Process {
             owns_console: false,
             last_errno: 0,
             exit_code: 0,
-            threads: [const { None }; MAX_THREADS_PER_PROC],
+            threads: List::EMPTY,
             active_tid: 0,
             next_tid: 1,
             turn: 0,
@@ -200,12 +200,11 @@ impl Process {
     }
 
     pub(crate) fn live_threads(&self) -> impl Iterator<Item = &Thread> {
-        let threads = self.threads.iter().flatten();
-        threads.filter(|thread| !thread.has_ended())
+        self.threads.iter().filter(|thread| !thread.has_ended())
     }
 
     pub(crate) fn standings(&self) -> impl Iterator<Item = Standing> {
-        self.threads.iter().flatten().map(Thread::standing)
+        self.threads.iter().map(Thread::standing)
     }
 
     pub(crate) fn in_operation(&self) -> bool {
@@ -214,13 +213,13 @@ impl Process {
 
     /// The thread that runs, or ran last.
     pub(crate) fn active(&self) -> Option<&Thread> {
-        let mut threads = self.threads.iter().flatten();
+        let mut threads = self.threads.iter();
         threads.find(|thread| thread.tid == self.active_tid)
     }
 
     pub(crate) fn active_mut(&mut self) -> Option<&mut Thread> {
         let tid = self.active_tid;
-        let mut threads = self.threads.iter_mut().flatten();
+        let mut threads = self.threads.iter_mut();
         threads.find(|thread| thread.tid == tid)
     }
 
@@ -231,12 +230,8 @@ impl Process {
     /// End those of its threads for which `which` holds. Never in an interrupt
     /// handler.
     pub(crate) fn end_threads(&mut self, which: impl Fn(&Thread) -> bool) {
-        for place in &mut self.threads {
-            if place.as_ref().is_some_and(&which)
-                && let Some(thread) = place.take()
-            {
-                thread.end();
-            }
+        while let Some(thread) = self.threads.take(&which) {
+            thread.end();
         }
     }
 

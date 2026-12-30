@@ -659,6 +659,9 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     for row in [
         "thread-create",
         "thread-alloc",
+        "thread-retired",
+        "reap-retired",
+        "process-alloc",
         "thread-join",
         "thread-wait",
         "thread-exit",
@@ -781,24 +784,38 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // the switch; the bigstack canary/depth probe is the separate depth gate.
 }
 
+/// Issue #66: no number of threads, only what each one costs. `std` maps its
+/// stack and TLS block in one mapping, beside the frames that the kernel takes.
 #[test]
-fn d6_four_thread_std_demand() {
-    // Upstream's 64 KiB minimum stack is sixteen pages. Main + three spawned
-    // contexts therefore charge 12 loader/main-stack pages + 4*16 thread
-    // stacks + the measured eight-page runtime peak = 84.
-    const THREADS_PER_PROCESS: usize = 4;
-    const PAGES_PER_STD_THREAD: usize = 64 * 1024 / PAGE_SIZE as usize;
-    assert_eq!(PAGES_PER_STD_THREAD, 16);
+fn a_std_thread_costs_one_mapping_and_no_process_has_a_number_of_them() {
+    const PAGES_PER_STD_THREAD: u64 = (64 * 1024) / PAGE_SIZE + 1;
+    let mut vmas = std_vm_set();
+    let pages = vmas.live_pages();
+    let mut stacks = Vec::new();
+    // Until the mappings of a process are used up, which is a cap of its own.
+    while let Ok(plan) = vmas.plan(MappingRequest::new(PAGES_PER_STD_THREAD * PAGE_SIZE).unwrap()) {
+        stacks.push(plan.base());
+        vmas.reserve(plan).unwrap();
+    }
     assert_eq!(
-        STD_LOADER_PAGES + THREADS_PER_PROCESS * PAGES_PER_STD_THREAD + STD_PEAK_ANONYMOUS,
-        84
+        stacks.len(),
+        MAX_LIVE_VMAS - 4,
+        "beside the loader and stack"
+    );
+    assert_eq!(
+        vmas.live_pages(),
+        pages + stacks.len() * PAGES_PER_STD_THREAD as usize
     );
 
-    // The kernel-side bound is equally explicit: 256 total TCBs, each with a
-    // heap stack of 16 KiB = at most 4 MiB live, a quarter of the heap.
-    const MAX_PROCS: usize = 64;
-    const MAX_DYNAMIC_THREAD_STACKS: usize = MAX_PROCS * THREADS_PER_PROCESS;
-    const KERNEL_STACK_BYTES: usize = 16 * 1024;
-    const HEAP_BYTES: usize = 16 * 1024 * 1024;
-    const { assert!(MAX_DYNAMIC_THREAD_STACKS * KERNEL_STACK_BYTES <= HEAP_BYTES / 4) };
+    let kernel_thread = include_str!("../../kernel/src/userland/thread.rs");
+    let kernel_process = include_str!("../../kernel/src/userland/process.rs");
+    assert!(!kernel_thread.contains("MAX_THREADS"), "the cap is back");
+    assert!(
+        kernel_process.contains("threads: List<OwnedThread>,"),
+        "the threads of a process are a list without a size"
+    );
+    assert!(
+        kernel_thread.contains("memory::alloc_contiguous_for_program(BLOCK_FRAMES)?"),
+        "a thread is asked for against the reserve of issue #90"
+    );
 }

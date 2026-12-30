@@ -178,6 +178,16 @@ pub fn available_for_programs() -> u64 {
     reserve.available(FREE.load(Ordering::Relaxed))
 }
 
+/// [`alloc_contiguous`] for what a program asked for: `None` too when it would
+/// go into the kernel's part.
+pub fn alloc_contiguous_for_program(count: u64) -> Option<u64> {
+    let reserve = Reserve::from_frames(KERNEL_RESERVE.load(Ordering::Relaxed));
+    if !reserve.admits(FREE.load(Ordering::Relaxed), count) {
+        return None;
+    }
+    alloc_contiguous(count)
+}
+
 fn is_used(n: u64) -> bool {
     match BITMAP.get((n / 64) as usize) {
         Some(word) => word.load(Ordering::Relaxed) & (1u64 << (n % 64)) != 0,

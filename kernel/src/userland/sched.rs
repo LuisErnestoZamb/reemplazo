@@ -25,7 +25,7 @@ use crate::userland::process::{
 use crate::userland::slots::Owned;
 use crate::userland::syscall::mm::{self, LoaderLayout};
 use crate::userland::syscall::{EAGAIN, ENOMEM};
-use crate::userland::thread::{FRAME_SLOT_SIZE, Thread, ThreadState};
+use crate::userland::thread::{self, FRAME_SLOT_SIZE, OwnedThread, Thread, ThreadState};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use mmpolicy::priority::{self, Choice, Claim, Level, Loan, Lock, Share, Wake};
@@ -137,9 +137,7 @@ impl Scheduler {
 
     /// Those of all processes that are not running and have not ended.
     fn waiting(&self) -> impl Iterator<Item = &Thread> {
-        let threads = self
-            .alive()
-            .flat_map(|process| process.threads.iter().flatten());
+        let threads = self.alive().flat_map(|process| process.threads.iter());
         threads.filter(|thread| thread.state == ThreadState::Ready)
     }
 
@@ -157,7 +155,7 @@ impl Scheduler {
         let now = crate::pit::ticks();
         self.alive().flat_map(move |process| {
             let level = self.level(process);
-            let threads = process.threads.iter().flatten();
+            let threads = process.threads.iter();
             threads
                 .filter(move |thread| thread.state == ThreadState::Ready && thread.wake_tick <= now)
                 .map(move |thread| Claim {
@@ -396,12 +394,12 @@ fn reset() {
         *place = None;
     }
     s.generations = [0; MAX_PROCS];
-    let Some(mut thread) = Thread::new(0, QUANTUM_TICKS) else {
+    let Some(mut thread) = OwnedThread::new(0, QUANTUM_TICKS) else {
         fatal("no memory for the first kernel stack");
     };
     thread.state = ThreadState::Running;
     s.procs[0] = Owned::new(Process::new(encode_pid(0, 0), cr3, 0, 0));
-    s.idle().threads[0] = Some(thread);
+    s.idle().threads.push(thread);
     s.current_pid = 0;
     NEED_RESCHED.store(false, Ordering::Release);
 
@@ -451,7 +449,7 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     s.procs[slot] = None;
     let process = Process::new(encoded_pid, cr3_phys, entry, user_stack_top);
     let mut process = Owned::new(process)?;
-    let mut thread = Thread::new(0, QUANTUM_TICKS)?;
+    let mut thread = OwnedThread::new(0, QUANTUM_TICKS)?;
     let frame = thread.stack.first_frame();
     // SAFETY: the slot reserved at the top of a new stack that nobody runs on;
     // it covers the complete InterruptFrame.
@@ -460,7 +458,7 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     // Last in turn, as whoever has just run.
     thread.turn = s.next_turn();
     process.turn = thread.turn;
-    process.threads[0] = Some(thread);
+    process.threads.push(thread);
     // Derive the initial brk and the coarse mapping envelope from the pages
     // the ELF loader actually mapped. Synthetic scheduler-proof processes
     // have no user stack or mappings and therefore retain the fail-closed
@@ -517,11 +515,11 @@ pub(super) fn divert(pid: u32, work: extern "C" fn() -> !) -> bool {
     else {
         return false;
     };
-    let Some(thread) = p.threads.iter_mut().find_map(Option::take) else {
+    let Some(thread) = p.threads.take(|_| true) else {
         return false;
     };
     p.end_threads(|_| true);
-    p.threads[0] = Some(thread.again(QUANTUM_TICKS));
+    p.threads.push(thread.again(QUANTUM_TICKS));
     p.active_tid = 0;
     p.kill_pending = true;
     start_in_kernel(p, work);
@@ -612,6 +610,7 @@ pub(super) fn become_program(program: Program) -> ! {
 /// tombstone is what `sched::process_is_live` observes and therefore what the
 /// surface registry's lazy prune keys on. The drain is unconditional and
 /// idempotent, so an unmapped, unknown or out-of-range pid is safe.
+#[inline(never)] // a row of the stack budget gate
 fn publish_exited(s: &mut Scheduler, pid: u32) {
     // Not one of its threads runs again. The stack that this call may be on
     // stays until somebody else runs.
@@ -660,6 +659,7 @@ pub fn exit(pid: u32) -> bool {
 ///
 /// # Fail-closed behavior
 /// A PID from a stale reference (wrong generation) is refused without effect.
+#[inline(never)] // a row of the stack budget gate
 pub fn reap_pcb(pid: u32) {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
@@ -667,6 +667,8 @@ pub fn reap_pcb(pid: u32) {
     if s.proc(pid).is_some_and(|p| p.state == State::Exited) {
         s.procs[decode_pid(pid).0 as usize] = None;
     }
+    // All of its memory, before anybody counts what is free.
+    thread::free_retired();
 }
 
 /// Replace the frame at which a process goes on, for [`prove`].
@@ -1248,7 +1250,7 @@ pub(super) fn lend(owner: u64, lock: Option<&Lock>) {
     let s = sched_mut();
     let (pid, tid) = ((owner >> 32) as u32, owner as u32);
     if let Some(process) = s.proc_mut(pid)
-        && let Some(thread) = process.threads.iter_mut().flatten().find(|t| t.tid == tid)
+        && let Some(thread) = process.threads.iter_mut().find(|t| t.tid == tid)
         // The end of the operation takes it back; nothing else would for sure.
         // Whoever has a lock while others run is in one too.
         && thread.operations > 0
@@ -1301,7 +1303,7 @@ pub(super) fn is_due() -> bool {
 /// each looks again at what it waits for. Also from the tick.
 pub(super) fn wake(pid: u32) {
     with_process(pid, |p| {
-        p.threads.iter_mut().flatten().for_each(Thread::wake);
+        p.threads.iter_mut().for_each(Thread::wake);
     });
 }
 
@@ -1341,7 +1343,7 @@ pub(super) fn kill_later(pid: u32, code: i64) {
         p.kill_pending = true;
         p.end_code.get_or_insert(code);
         p.end_threads(|thread| thread.standing().may_end());
-        p.threads.iter_mut().flatten().for_each(Thread::wake);
+        p.threads.iter_mut().for_each(Thread::wake);
     });
 }
 

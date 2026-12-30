@@ -35,4 +35,9 @@ impl Reserve {
     pub const fn available(self, free: u64) -> u64 {
         free.saturating_sub(self.0)
     }
+
+    /// May a program get `count` frames in one piece when `free` are free?
+    pub const fn admits(self, free: u64, count: u64) -> bool {
+        count <= self.available(free)
+    }
 }

@@ -432,9 +432,10 @@ the table above records.
   CR3/VMAs and descriptor tables, but an independent 16 KiB kernel stack,
   caller-supplied user stack, FPU image, saved frame, FS base, and positive
   process-local monotonically increasing tid. Main is tid 0 and is never
-  returned as a new tid. A process has at most four live or exited-unreaped
-  contexts (main plus three; a detached one, 93, counts only while it runs);
-  table/allocation exhaustion is `EAGAIN`. `entry`
+  returned as a new tid. No process has a maximum of threads: each one, until it
+  is joined or, detached (93), until it ends, takes five frames in one piece, and
+  without that memory above the kernel's reserve the call is `EAGAIN` and changes
+  nothing. `entry`
   and one byte in the page below the 16-aligned `stack_top` must pass user-read
   validation. `tls` must be nonzero, 16-byte aligned, and in the user range.
   The new context becomes `Ready`; creation itself does not switch to it.

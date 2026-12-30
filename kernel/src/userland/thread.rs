@@ -7,21 +7,25 @@
 //! threads of all processes, and nothing here switches by itself: `join` and
 //! `futex_wait` sleep like any other system call (`turn::pause`).
 //!
+//! A process has as many threads as there is memory for. Each is one block of
+//! frames, with its kernel stack and all that the kernel knows about it, asked
+//! for against the reserve that bounds every program (`mmpolicy::budget`).
+//!
 //! Threads live in their process, so what protects them is what protects the
 //! scheduler's table: interrupts off, on the one processor.
 
-use core::alloc::Layout;
-use core::ptr::NonNull;
+use core::ops::{Deref, DerefMut};
+use core::ptr::{NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use mmpolicy::priority::{Share, Wake};
-use mmpolicy::threads::{self, Standing};
+use mmpolicy::threads::{self, Node, Standing};
 
 use super::process::{KERNEL_STACK_SIZE, Process};
 use super::syscall::{EAGAIN, EINVAL, ENOSYS};
 use super::{sched, turn, userptr};
 use crate::idt::{FXSAVE_SIZE, Frame};
-use crate::memory::{USER_BASE, USER_END};
+use crate::memory::{self, FRAME_SIZE, USER_BASE, USER_END};
 
 /// `thread_create(entry, arg, stack_top, tls) -> tid` (52).
 pub const NR_THREAD_CREATE: u64 = 52;
@@ -38,8 +42,6 @@ pub const NR_FUTEX_WAKE: u64 = 57;
 /// `thread_detach(tid) -> 0` (93).
 pub const NR_THREAD_DETACH: u64 = 93;
 
-/// The main one and three more.
-pub const MAX_THREADS_PER_PROC: usize = 4;
 /// Reserved at the top of each kernel stack for a complete CPL3 frame.
 pub(crate) const FRAME_SLOT_SIZE: u64 = 192;
 const USER_CS: u64 = 0x1b;
@@ -49,29 +51,83 @@ const RFLAGS_IF: u64 = 1 << 9;
 const _: () = assert!(core::mem::size_of::<Frame>() <= FRAME_SLOT_SIZE as usize);
 const _: () = assert!(FRAME_SLOT_SIZE < KERNEL_STACK_SIZE as u64);
 
-static TABLE_FULL_REPORTED: AtomicBool = AtomicBool::new(false);
+static NO_MEMORY_REPORTED: AtomicBool = AtomicBool::new(false);
 static SELF_JOIN_REPORTED: AtomicBool = AtomicBool::new(false);
 static NO_PROGRESS_REPORTED: AtomicBool = AtomicBool::new(false);
 
 const GUARD_WORDS: usize = 8;
 const GUARD: u64 = 0x4b53_5441_434b_4755; // "KSTACKGU"
 
-/// What one [`Stack`] is in memory. The guard is at the low end, which an
-/// overflow reaches first.
+/// What one thread is in memory. The guard is at the low end, which an
+/// overflow reaches first, and the thread at the other one.
 #[repr(C, align(16))]
 struct Block {
     guard: [u64; GUARD_WORDS],
     bytes: [u8; KERNEL_STACK_SIZE],
     fpu: [u8; FXSAVE_SIZE],
+    thread: Node<Thread, OwnedThread>,
 }
 
+/// The frames of a [`Block`], in one piece.
+const BLOCK_FRAMES: u64 = (core::mem::size_of::<Block>() as u64).div_ceil(FRAME_SIZE);
+// The last one has room left. If this fails, each thread takes a frame more.
+const _: () = assert!(BLOCK_FRAMES == 5);
+const _: () = assert!(core::mem::align_of::<Block>() as u64 <= FRAME_SIZE);
+
 /// A kernel stack and the FPU image of whoever runs on it. Only raw pointers
-/// reach the block: the processor may be running on it.
+/// reach them: the processor may be running on the stack.
 pub(crate) struct Stack(NonNull<Block>);
 
+/// A thread in its block, which goes with [`OwnedThread::end`] and not before.
+/// It reads as the [`Thread`].
+pub(crate) struct OwnedThread(NonNull<Block>);
+
+impl Deref for OwnedThread {
+    type Target = Node<Thread, OwnedThread>;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `new` wrote this field, the block lives as long as
+        // `self`, and only `self` lends this field of it. The stack and the FPU
+        // image beside it are never borrowed.
+        unsafe { &(*self.0.as_ptr()).thread }
+    }
+}
+
+impl DerefMut for OwnedThread {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: as in `deref`.
+        unsafe { &mut (*self.0.as_ptr()).thread }
+    }
+}
+
+impl OwnedThread {
+    /// It has no frame yet. `None` without memory.
+    pub(crate) fn new(tid: u32, quantum: u32) -> Option<Self> {
+        let stack = new_stack()?;
+        let block = stack.0;
+        let thread = Node::new(Thread::on(stack, tid, quantum));
+        // SAFETY: the block that `new_stack` has just made, which nobody else
+        // knows. `write` does not read what was there.
+        unsafe { addr_of_mut!((*block.as_ptr()).thread).write(thread) };
+        Some(Self(block))
+    }
+
+    /// The same stack for a new life, as the main thread. Nobody is on it.
+    pub(crate) fn again(mut self, quantum: u32) -> Self {
+        **self = Thread::on(Stack(self.0), 0, quantum);
+        self
+    }
+
+    /// Give back its memory. It must not be in a list. Never in an interrupt
+    /// handler.
+    pub(crate) fn end(self) {
+        Stack(self.0).end();
+    }
+}
+
 /// The stack that the processor was still on when its owner ended. The next
-/// one that is made or ends frees it: by then another stack runs.
-/// Interrupts are off for every access.
+/// one that is made or ends, or the next process that is reaped, frees it: by
+/// then another stack runs. Interrupts are off for every access.
 static mut RETIRED: Option<Stack> = None;
 
 fn take_retired() -> Option<Stack> {
@@ -80,19 +136,29 @@ fn take_retired() -> Option<Stack> {
     unsafe { (*core::ptr::addr_of_mut!(RETIRED)).take() }
 }
 
-/// `None` without memory.
-#[inline(never)] // a row of the stack budget gate
-fn new_stack() -> Option<Stack> {
+/// Free the stack of the last thread that ended on its own, unless the processor
+/// is still on it. Interrupts are off.
+pub(super) fn free_retired() {
     if let Some(stack) = take_retired() {
         stack.end();
     }
-    // A system call or the boot path, never an interrupt handler.
-    let block: NonNull<Block> = crate::heap::alloc_for_program(Layout::new::<Block>())?.cast();
+}
+
+/// `None` without memory. The caller writes the thread of the block.
+#[inline(never)] // a row of the stack budget gate
+fn new_stack() -> Option<Stack> {
+    free_retired();
+    // A system call or the boot path, with interrupts off, never an interrupt
+    // handler. Every frame is below 4 GiB, which all page tables map for ring 0
+    // at its own address.
+    let start = memory::alloc_contiguous_for_program(BLOCK_FRAMES)?;
+    let block = NonNull::new(start as *mut Block)?;
     let stack = Stack(block);
-    // SAFETY: a live allocation of this layout that nobody else knows yet; the
-    // image is aligned to 16 as the block is, and `fxsave` runs in ring 0.
+    // SAFETY: new frames in one piece, as many as a block needs, that nobody
+    // else knows yet; the image is aligned to 16 as the block is, and `fxsave`
+    // runs in ring 0.
     unsafe {
-        core::ptr::addr_of_mut!((*block.as_ptr()).guard).write([GUARD; GUARD_WORDS]);
+        addr_of_mut!((*block.as_ptr()).guard).write([GUARD; GUARD_WORDS]);
         crate::idt::fxsave(stack.fpu());
     }
     Some(stack)
@@ -108,7 +174,7 @@ impl Stack {
 
     pub(crate) fn fpu(&self) -> *mut u8 {
         // SAFETY: only the address of a field of the live block.
-        unsafe { core::ptr::addr_of_mut!((*self.0.as_ptr()).fpu).cast() }
+        unsafe { addr_of_mut!((*self.0.as_ptr()).fpu).cast() }
     }
 
     /// Where a frame that enters at its top is.
@@ -141,7 +207,8 @@ impl Stack {
         (self.top() - KERNEL_STACK_SIZE as u64..=self.top()).contains(&now)
     }
 
-    /// Its owner ended. Never in an interrupt handler (the heap's rule).
+    /// Its owner ended. Never in an interrupt handler.
+    #[inline(never)] // a row of the stack budget gate
     fn end(self) {
         self.check_guard(u32::MAX);
         if self.is_running() {
@@ -154,10 +221,15 @@ impl Stack {
             }
             return;
         }
-        // SAFETY: allocated by `new_stack` with this layout and owned by `self`,
-        // which is gone after this. The processor is not on it, and a frame left
-        // there belongs to a thread that no longer exists.
-        unsafe { alloc::alloc::dealloc(self.0.as_ptr().cast(), Layout::new::<Block>()) };
+        // `new_stack` got these frames, and `self`, their owner, is gone after
+        // this. The processor is not on them, and a saved frame there belongs to
+        // a thread that no longer exists.
+        let start = self.0.as_ptr() as u64;
+        for index in 0..BLOCK_FRAMES {
+            if let Some(frame) = memory::Frame::from_phys(start + index * FRAME_SIZE) {
+                memory::free(frame);
+            }
+        }
     }
 }
 
@@ -200,11 +272,6 @@ pub(crate) struct Thread {
 }
 
 impl Thread {
-    /// It has no frame yet. `None` without memory.
-    pub(crate) fn new(tid: u32, quantum: u32) -> Option<Self> {
-        Some(Self::on(new_stack()?, tid, quantum))
-    }
-
     fn on(stack: Stack, tid: u32, quantum: u32) -> Self {
         Self {
             tid,
@@ -223,11 +290,6 @@ impl Thread {
             joins: None,
             detached: false,
         }
-    }
-
-    /// The same stack for a new life, as the main thread. Nobody is on it.
-    pub(crate) fn again(self, quantum: u32) -> Self {
-        Self::on(self.stack, 0, quantum)
     }
 
     pub(crate) fn has_ended(&self) -> bool {
@@ -256,11 +318,6 @@ impl Thread {
             self.wake_tick = 1;
             self.share.wakes(crate::pit::ticks());
         }
-    }
-
-    #[inline(never)] // a row of the stack budget gate
-    pub(crate) fn end(self) {
-        self.stack.end();
     }
 }
 
@@ -291,15 +348,10 @@ fn sys_create(entry: u64, arg: u64, stack_top: u64, tls: u64) -> i64 {
     }
     sched::with_current_process(|process| {
         let tid = process.next_tid;
-        let place = process.threads.iter().position(Option::is_none);
-        let Some(place) = place.filter(|_| tid != u32::MAX) else {
-            report_once(
-                &TABLE_FULL_REPORTED,
-                "thread: per-process thread table exhausted",
-            );
-            return EAGAIN;
-        };
-        let Some(mut thread) = Thread::new(tid, sched::QUANTUM_TICKS) else {
+        // A tid is never used twice, so after four billion there is none.
+        let thread = (tid != u32::MAX).then(|| OwnedThread::new(tid, sched::QUANTUM_TICKS));
+        let Some(mut thread) = thread.flatten() else {
+            report_once(&NO_MEMORY_REPORTED, "thread: no memory for another one");
             return EAGAIN;
         };
         let frame = thread.stack.first_frame();
@@ -318,7 +370,7 @@ fn sys_create(entry: u64, arg: u64, stack_top: u64, tls: u64) -> i64 {
         thread.frame = frame;
         thread.fs_base = tls;
         // Never run, so before its siblings.
-        process.threads[place] = Some(thread);
+        process.threads.push(thread);
         process.next_tid += 1;
         i64::from(tid)
     })
@@ -348,17 +400,12 @@ fn sys_join(tid: u32, code_out: u64) -> i64 {
                 report_once(&SELF_JOIN_REPORTED, "thread: join(self) refused");
                 return Join::Refuse;
             }
-            let Some(target) = process
-                .threads
-                .iter_mut()
-                .find(|place| matches!(place, Some(thread) if thread.tid == tid))
-            else {
-                return Join::Refuse;
-            };
-            if target.as_ref().is_some_and(|thread| thread.detached) {
+            let is_target = |thread: &Thread| thread.tid == tid && !thread.detached;
+            if !process.threads.iter().any(is_target) {
                 return Join::Refuse;
             }
-            if let Some(thread) = target.take_if(|thread| thread.has_ended()) {
+            let ended = |thread: &Thread| is_target(thread) && thread.has_ended();
+            if let Some(thread) = process.threads.take(ended) {
                 let code = thread.exit_code();
                 thread.end();
                 return Join::Code(code);
@@ -401,11 +448,11 @@ fn sys_join(tid: u32, code_out: u64) -> i64 {
 /// program learns that a user stack, which is its own memory, is free.
 fn sys_detach(tid: u32) -> i64 {
     sched::with_current_process(|process| {
-        let mut threads = process.threads.iter().flatten();
-        if threads.any(|thread| thread.joins == Some(tid)) {
+        let joins = |thread: &Thread| thread.joins == Some(tid);
+        if process.threads.iter().any(joins) {
             return EINVAL;
         }
-        let mut threads = process.threads.iter_mut().flatten();
+        let mut threads = process.threads.iter_mut();
         let Some(thread) = threads.find(|thread| thread.tid == tid) else {
             return EINVAL;
         };
@@ -485,7 +532,7 @@ fn sys_futex_wake(uaddr: u64, count: u32) -> i64 {
         return errno;
     }
     sched::with_current_process(|process| {
-        let waiting = process.threads.iter_mut().flatten();
+        let waiting = process.threads.iter_mut();
         let mut woken = 0;
         for thread in waiting
             .filter(|thread| thread.futex == uaddr)
@@ -520,7 +567,7 @@ fn sys_exit(frame: *mut Frame, code: i64) -> *mut Frame {
         // One of them may wait for this one, or have lost who could wake it.
         // Until it has looked, it may go on: another must not give up because
         // of it. If it sleeps again it says so again.
-        for thread in process.threads.iter_mut().flatten() {
+        for thread in process.threads.iter_mut() {
             if core::mem::take(&mut thread.needs_sibling) {
                 thread.wake();
             }
