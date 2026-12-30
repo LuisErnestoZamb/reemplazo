@@ -12,6 +12,7 @@
 
 use crate::bootinfo::BootInfo;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use mmpolicy::budget::{Limits, Plan};
 
 /// Frame size in bytes (x86-64 standard page).
 pub const FRAME_SIZE: u64 = 4096;
@@ -129,10 +130,15 @@ fn set_frame(n: u64, used: bool) {
         return;
     };
     let mask = 1u64 << (n % 64);
+    // Only a frame that changes counts.
     if used {
-        word.fetch_or(mask, Ordering::Relaxed);
+        if word.fetch_or(mask, Ordering::Relaxed) & mask == 0 {
+            FREE.fetch_sub(1, Ordering::Relaxed);
+        }
     } else {
-        word.fetch_and(!mask, Ordering::Relaxed);
+        if word.fetch_and(!mask, Ordering::Relaxed) & mask != 0 {
+            FREE.fetch_add(1, Ordering::Relaxed);
+        }
         FIRST_FREE.fetch_min((n / 64) as usize, Ordering::Relaxed);
     }
 }
@@ -142,6 +148,51 @@ fn set_frame(n: u64, used: bool) {
 /// It only saves time: `alloc` looks at the words before it too before it gives
 /// up, so nothing has to keep the two in step.
 static FIRST_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// The zero bits of [`BITMAP`], so that nobody has to count them for each frame
+/// that a program gets.
+static FREE: AtomicU64 = AtomicU64::new(0);
+
+/// The limits of this boot ([`set_limits`]). Until then programs get nothing.
+static PROCESS_PAGES: AtomicUsize = AtomicUsize::new(Limits::NONE.process_pages);
+static KERNEL_RESERVE: AtomicU64 = AtomicU64::new(Limits::NONE.kernel_reserve);
+
+/// How the memory is divided; change it here. As many full shares as there can
+/// be processes is the most careful division: no process can take what another
+/// is allowed. One part in 16 for the kernel, because drivers, the disk and the
+/// network ask for frames after the boot.
+const PLAN: Plan = Plan {
+    processes: crate::userland::process::MAX_PROCS as u64,
+    kernel_part: 16,
+};
+
+/// Compute what programs may have from the memory that is free now. Call it
+/// once, when the kernel has its heap and before the first program.
+pub fn set_limits() {
+    let free = FREE.load(Ordering::Relaxed);
+    let limits = Limits::new(free, PLAN);
+    PROCESS_PAGES.store(limits.process_pages, Ordering::Relaxed);
+    KERNEL_RESERVE.store(limits.kernel_reserve, Ordering::Relaxed);
+    serial_println!(
+        "memory: a program may have {} KiB, all of them {} KiB",
+        limits.process_pages as u64 * (FRAME_SIZE / 1024),
+        limits.available(free) * (FRAME_SIZE / 1024)
+    );
+}
+
+/// Pages that one process may have: its image, its stack and what it maps.
+pub fn process_page_limit() -> usize {
+    PROCESS_PAGES.load(Ordering::Relaxed)
+}
+
+/// Frames that programs may still get, all of them together.
+pub fn available_for_programs() -> u64 {
+    let limits = Limits {
+        process_pages: process_page_limit(),
+        kernel_reserve: KERNEL_RESERVE.load(Ordering::Relaxed),
+    };
+    limits.available(FREE.load(Ordering::Relaxed))
+}
 
 fn is_used(n: u64) -> bool {
     match BITMAP.get((n / 64) as usize) {
@@ -166,6 +217,7 @@ pub fn alloc() -> Option<Frame> {
             // bit is claimed exactly once either way.
             match word.compare_exchange_weak(current, new, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => {
+                    FREE.fetch_sub(1, Ordering::Relaxed);
                     FIRST_FREE.store(wi, Ordering::Relaxed);
                     return Some(Frame((wi as u64) * 64 + u64::from(bit)));
                 }
@@ -425,6 +477,9 @@ pub fn selftest(info: &BootInfo) {
     if free_count() != f0 {
         fatal("free count drifted after alloc/free roundtrip");
     }
+    if FREE.load(Ordering::Relaxed) != f0 {
+        fatal("the count of free frames is not that of the bitmap");
+    }
 
     serial_println!(
         "memory: sample frame {:#x}..{:#x}",
@@ -459,14 +514,14 @@ mod user_space {
     pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
     /// End of the user region: one PDPT entry (1 GiB) above [`USER_BASE`].
     pub const USER_END: u64 = USER_BASE + (1 << 30);
+    const _: () = assert!(USER_END - USER_BASE == mmpolicy::USER_REGION_BYTES);
     /// 16 KiB of zeroed, writable user stack at the top of that region.
     pub const USER_STACK_SIZE: u64 = 64 * 1024;
 
-    /// Root + PDPT + PD + PT frames that the loader may use for one process.
-    /// Hitting the cap is an explicit error, never a silent table overwrite.
-    const MAX_USER_TABLES: usize = 64;
-    /// Data pages that the loader may map for one process.
-    const MAX_USER_PAGES: usize = 128;
+    /// Root + PDPT + PD + PT frames that the loader may use for one process: all
+    /// that the user region can have. Its data pages are what is limited
+    /// ([`process_page_limit`]).
+    const MAX_USER_TABLES: usize = 3 + mmpolicy::MAX_TABLE_FRAMES_PER_PROCESS;
 
     const PT_PRESENT: u64 = 1 << 0;
     const PT_RW: u64 = 1 << 1;
@@ -512,7 +567,7 @@ mod user_space {
 
     impl Memory for Blocks {
         fn alloc(&mut self) -> Option<u64> {
-            alloc_zeroed().map(Frame::start_phys)
+            alloc_zeroed_for_program().map(Frame::start_phys)
         }
 
         fn free(&mut self, frame: u64) {
@@ -543,6 +598,15 @@ mod user_space {
         // supervisor RW. Single-core boot, no other owner writes it.
         unsafe { core::ptr::write_bytes(frame.start_phys() as *mut u8, 0, FRAME_SIZE as usize) };
         Some(frame)
+    }
+
+    /// [`alloc_zeroed`] for a program: its pages, its page tables, its surfaces.
+    /// `None` while there is only what the kernel keeps for itself.
+    pub fn alloc_zeroed_for_program() -> Option<Frame> {
+        if available_for_programs() == 0 {
+            return None;
+        }
+        alloc_zeroed()
     }
 
     /// Read a 64-bit page-table entry through the identity map.
@@ -597,7 +661,7 @@ mod user_space {
         }
 
         fn record_page(&mut self, frame: Frame) -> Result<(), UserMapError> {
-            if self.n_pages >= MAX_USER_PAGES {
+            if self.n_pages >= process_page_limit() {
                 return Err(UserMapError::PageLimit);
             }
             self.own(frame)?;
@@ -622,7 +686,7 @@ mod user_space {
     /// nothing. It is built in place, in the loader's static scratch, and not
     /// on the per-PID kernel stack.
     pub fn init_user_page_table(out: &mut UserPageTable) -> bool {
-        let Some(root) = alloc_zeroed() else {
+        let Some(root) = alloc_zeroed_for_program() else {
             return false;
         };
         let Some(kernel_pml4) = current_pml4() else {
@@ -657,7 +721,7 @@ mod user_space {
         if entry & PT_PRESENT != 0 {
             return Frame::from_phys(entry & PHYS_MASK).ok_or(UserMapError::UntrackedFrame);
         }
-        let frame = alloc_zeroed().ok_or(UserMapError::NoFrames)?;
+        let frame = alloc_zeroed_for_program().ok_or(UserMapError::NoFrames)?;
         if let Err(error) = space.push_table(frame) {
             // `push_table` refused it, so this fresh table is in no
             // inventory and `parent`'s entry is still absent (that write is

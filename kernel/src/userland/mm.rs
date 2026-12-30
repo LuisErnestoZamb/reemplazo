@@ -30,7 +30,8 @@ use core::cell::UnsafeCell;
 
 use mmpolicy::{
     Errno, KERNEL_STACK_BYTES, MAX_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_MAPPING,
-    MAX_TABLE_FRAMES_PER_PROCESS, MappingRequest, PAGE_SIZE, RegionKind, UnmapRequest, VmaSet,
+    MAX_TABLE_FRAMES_PER_PROCESS, MappingRequest, PAGE_SIZE, RegionKind, STACK_GUARD_BYTES,
+    UnmapRequest, VmaSet,
 };
 
 use crate::memory::{self, FRAME_SIZE, Frame, USER_BASE, USER_END, USER_PAGE_RW};
@@ -83,16 +84,6 @@ const PT_HUGE: u64 = 1 << 7;
 const PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const LEAF_FLAGS: u64 = PT_PRESENT | PT_USER | PT_RW;
 
-/// `mmpolicy` owns the parent-frame inventory bound used by `table_frames`.
-/// The adjacent 4 MiB anonymous window and 16 MiB surface band span 20 MiB;
-/// worst-case page alignment intersects eleven 2 MiB PTs, including their one
-/// shared boundary PT. The whole user window is one GiB, so the loader already
-/// owns the root, PDPT and PD, and only PT frames are new here. Parents allocated
-/// here are cumulative because munmap and process drain never free them. Keeping
-/// the arithmetic in `mmpolicy` lets host tests prove the array cannot drift
-/// small. `allocate_table` fails with TableLimit/ENOMEM before a twelfth frame
-/// is added.
-
 #[derive(Clone, Copy)]
 pub(in crate::userland) struct ProcessMm {
     initialized: bool,
@@ -102,10 +93,13 @@ pub(in crate::userland) struct ProcessMm {
     /// that a PID reference still matches the current process lifetime.
     /// Stale PIDs (different generation) cannot access this table.
     generation: u32,
-    /// Physical addresses of parent table frames allocated by mmap. These are
-    /// ownership records only: munmap and process drain never free them,
-    /// because loader and mmap mappings can share every parent level.
-    table_frames: [u64; MAX_TABLE_FRAMES_PER_PROCESS],
+    /// Parent tables that mappings needed. `mmpolicy` bounds them, by the
+    /// addresses that the window and the surface band can touch in the worst
+    /// alignment. The whole user window is one GiB, so the loader already owns
+    /// the root, PDPT and PD, and only PT frames are counted here. They are
+    /// cumulative: neither munmap nor process drain frees them, because loader
+    /// and mmap mappings can share every parent level. Which ones they are is in
+    /// the page tables themselves.
     table_count: usize,
     /// The pure allocation policy: both no-reuse high-water marks, live-page
     /// counts, and the VMA array live in `mmpolicy` so the rules are
@@ -120,35 +114,30 @@ impl ProcessMm {
         root_phys: 0,
         layout: LoaderLayout::NONE,
         generation: 0,
-        table_frames: [0; MAX_TABLE_FRAMES_PER_PROCESS],
         table_count: 0,
-        vmas: VmaSet::new(0, 0),
+        vmas: VmaSet::new(0, 0, 0),
     };
 
-    /// Allocate and record a parent before it can be linked into the live
-    /// hierarchy. Capacity is checked first, so exhaustion cannot create an
-    /// untracked frame. The caller reports both allocator and inventory
-    /// exhaustion as ENOMEM and releases the mapping's data frames.
+    /// Allocate and count a parent before it can be linked into the live
+    /// hierarchy. The count is checked first. The caller reports both allocator
+    /// and inventory exhaustion as ENOMEM and releases the mapping's data
+    /// frames.
     fn allocate_table(&mut self) -> Result<Frame, PrepareError> {
-        let slot = self
-            .table_frames
-            .get_mut(self.table_count)
+        let count = Some(self.table_count)
+            .filter(|count| *count < MAX_TABLE_FRAMES_PER_PROCESS)
             .ok_or(PrepareError::TableLimit)?;
-        let frame = memory::alloc_zeroed().ok_or(PrepareError::NoFrames)?;
-        *slot = frame.start_phys();
-        self.table_count += 1;
+        let frame = memory::alloc_zeroed_for_program().ok_or(PrepareError::NoFrames)?;
+        self.table_count = count + 1;
         Ok(frame)
     }
 
     /// Clear live mapping state for a dead, never-reissued PID while keeping
-    /// its parent-frame inventory. No frame is freed here: the tables go with
-    /// the whole address space when the process is reaped.
+    /// its count of parents. No frame is freed here: the tables go with the
+    /// whole address space when the process is reaped.
     fn reset_live(&mut self) {
-        let table_frames = self.table_frames;
         let table_count = self.table_count;
         let generation = self.generation;
         *self = Self::EMPTY;
-        self.table_frames = table_frames;
         self.table_count = table_count;
         self.generation = generation;
     }
@@ -183,7 +172,7 @@ impl ProcessMm {
             layout.stack_end,
         )
         .map_err(|errno| errno.code())?;
-        let mut vmas = VmaSet::new(window.start(), window.limit());
+        let mut vmas = VmaSet::new(window.start(), window.limit(), memory::process_page_limit());
 
         // Every program has its own segments, so read them back from its page
         // table: the loader is the only one that has mapped anything between
@@ -228,7 +217,6 @@ impl ProcessMm {
             // This slot's previous process went away with its whole address
             // space. Counting its parent tables against this one would make
             // `mmap` fail after a few processes had used the slot.
-            table_frames: [0; MAX_TABLE_FRAMES_PER_PROCESS],
             table_count: 0,
             vmas,
         };
@@ -270,7 +258,7 @@ unsafe impl Sync for MmScratchCell {}
 static MM_SCRATCH: MmScratchCell = MmScratchCell(UnsafeCell::new(MmScratch {
     mmap_frames: [None; MAX_PAGES_PER_MAPPING],
     mmap_ptes: [0; MAX_PAGES_PER_MAPPING],
-    surface_policy_check: VmaSet::new(0, 0),
+    surface_policy_check: VmaSet::new(0, 0, 0),
 }));
 
 /// Save IF and mask interrupts, restoring the previous state on drop.
@@ -582,7 +570,7 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         scratch.mmap_frames.fill(None);
         scratch.mmap_ptes.fill(0);
         for frame_slot in scratch.mmap_frames.iter_mut().take(pages) {
-            match memory::alloc_zeroed() {
+            match memory::alloc_zeroed_for_program() {
                 Some(frame) => *frame_slot = Some(frame),
                 None => {
                     free_frames(&scratch.mmap_frames);
@@ -826,7 +814,7 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
         mm.initialize(root, layout, generation)?;
 
         let start = mm.vmas.surface_next();
-        let band_end = layout.stack_base.min(USER_END);
+        let band_end = layout.stack_base.min(USER_END) - STACK_GUARD_BYTES;
         if start < mm.vmas.limit()
             || band_end < mm.vmas.limit()
             || !start.is_multiple_of(FRAME_SIZE)

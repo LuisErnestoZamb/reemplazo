@@ -337,7 +337,7 @@ fn map_segment(
     while page < last {
         // The timer tick touches neither this scratch nor the frames.
         crate::power::window();
-        let frame = memory::alloc_zeroed().ok_or(LoadError::NoFrames)?;
+        let frame = memory::alloc_zeroed_for_program().ok_or(LoadError::NoFrames)?;
         if let Err(e) = copy_file_part(image, seg, page, frame) {
             memory::free(frame);
             return Err(e);
@@ -371,7 +371,7 @@ fn map_user_stack(space: &mut UserPageTable) -> Result<u64, LoadError> {
         .ok_or(LoadError::Overflow)?;
     let mut page = bottom;
     while page < top {
-        let frame = memory::alloc_zeroed().ok_or(LoadError::NoFrames)?;
+        let frame = memory::alloc_zeroed_for_program().ok_or(LoadError::NoFrames)?;
         if let Err(e) = memory::map_user_page(space, page, frame, true) {
             memory::free(frame);
             return Err(LoadError::Map(e));

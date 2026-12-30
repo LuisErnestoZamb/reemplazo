@@ -276,6 +276,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     crate::driver_host::proof::capture(&boot);
     heap::init(); // carve a contiguous run, init the global heap
     heap::prove_alloc(); // ALLOC_OK — before the network chain
+    memory::set_limits(); // the kernel has its own: the rest is for programs
 
     crate::rtc::trace(0x02); // MBI + memory + heap OK, about to arm IDT
     crate::logdisk::early(0x12); // MBI + memory + heap OK
