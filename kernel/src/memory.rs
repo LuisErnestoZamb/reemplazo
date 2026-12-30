@@ -562,9 +562,9 @@ mod user_space {
     }
 
     /// The blocks of a [`FrameList`], through the identity map.
-    struct Blocks;
+    pub struct ListBlocks;
 
-    impl Memory for Blocks {
+    impl Memory for ListBlocks {
         fn alloc(&mut self) -> Option<u64> {
             alloc_zeroed_for_program().map(Frame::start_phys)
         }
@@ -667,7 +667,7 @@ mod user_space {
 
         /// On an error the frame is still the caller's.
         fn own(&mut self, frame: Frame) -> Result<(), UserMapError> {
-            if self.owned.push(&mut Blocks, frame.start_phys()) {
+            if self.owned.push(&mut ListBlocks, frame.start_phys()) {
                 Ok(())
             } else {
                 Err(UserMapError::NoFrames)
@@ -923,14 +923,14 @@ mod user_space {
     /// nothing afterwards. Never call on a table still loaded in CR3: switch
     /// back to the kernel PML4 first.
     pub fn free_user_page_table(space: &mut UserPageTable) {
-        space.owned.free_all(&mut Blocks);
+        space.owned.free_all(&mut ListBlocks);
         *space = UserPageTable::EMPTY;
     }
 
     /// The process exists, and from now on its page tables say which frames it
     /// has ([`free_user_space`]): give back only what the list of them took.
     pub fn release_user_page_table(space: &mut UserPageTable) {
-        space.owned.forget(&mut Blocks);
+        space.owned.forget(&mut ListBlocks);
         *space = UserPageTable::EMPTY;
     }
 }

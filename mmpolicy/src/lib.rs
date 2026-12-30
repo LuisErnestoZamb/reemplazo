@@ -24,10 +24,9 @@
 //!   `mprotect` do not exist here.
 //! - The allocation window is bounded by [`MAX_WINDOW_SPAN`] above the
 //!   loader's highest mapping, and never reaches into the stack.
-//! - Shared surfaces are the deliberate exception to the anonymous size and
-//!   page caps: they have places of their own, and a separate surface-page
-//!   counter enforces [`MAX_SURFACE_PAGES_PER_PROCESS`] without changing
-//!   `live_pages` or the anonymous window.
+//! - The views of shared surfaces are in the same window and the same table, so
+//!   what limits them is the memory and the addresses that are left. Their pages
+//!   are counted apart from `live_pages`, because another owner frees them.
 //! - The shared-surface **handle ABI** is policy too: this crate owns its tag,
 //!   index mask, generation bound, and fallible encode/decode arithmetic. A
 //!   valid handle is always a positive `i64`, and an exhausted generation can
@@ -105,43 +104,14 @@ pub const KERNEL_STACK_BYTES: usize = 16 * 1024;
 /// kernel's ELF reader takes, which asserts that equality at compile time.
 pub const MAX_LOADER_EXTENTS: usize = 16;
 
-/// Places for what is not anonymous: the program, its stack and its surfaces.
-/// Each has its own limit, so these cannot run out before it.
-const FIXED_REGIONS: usize = MAX_LOADER_EXTENTS + 1 + MAX_LIVE_SURFACES;
+/// Places for what the loader maps: the program and its stack.
+const FIXED_REGIONS: usize = MAX_LOADER_EXTENTS + 1;
 
 /// Maximum number of *requested* bytes in one anonymous mapping: more than all
 /// the addresses of a process makes no sense (`EINVAL`). There is no other limit
 /// for one mapping but the addresses that are left ([`VmaSet::plan`]) and the
 /// memory that is free ([`budget`]), both `ENOMEM`.
 pub const MAX_MAPPING_BYTES: u64 = USER_REGION_BYTES;
-
-/// Maximum number of live surfaces owned by one process. The kernel registry
-/// enforces this at creation, including a surface that has not been mapped yet.
-pub const MAX_LIVE_SURFACES: usize = 2;
-
-/// Maximum pages in one surface. This is exactly 1280 × 800 × 4 bytes, the
-/// largest accepted pixel surface, rounded to whole frames.
-pub const MAX_SURFACE_PAGES_PER_MAPPING: usize = 1000;
-
-/// Maximum surface pages mapped by one process. Unlike the live pages,
-/// this budget is charged only by [`VmaSet::insert_surface`]. It is a
-/// full-screen surface plus [`MENU_SURFACE_PAGES`], so that the desktop's shell
-/// can show a menu over the program that covers its window.
-pub const MAX_SURFACE_PAGES_PER_PROCESS: usize = MAX_SURFACE_PAGES_PER_MAPPING + MENU_SURFACE_PAGES;
-
-/// What a process may map beside a full-screen surface: 512 KiB, for example
-/// 256 × 512 pixels.
-pub const MENU_SURFACE_PAGES: usize = 128;
-
-/// Maximum mapped bytes in one surface.
-pub const MAX_SURFACE_MAPPING_BYTES: u64 = MAX_SURFACE_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
-
-/// Maximum cumulative byte span of the no-reuse surface band.
-///
-/// This is a churn limit, not a live-page limit: 4,096 pages = 16 MiB admits
-/// four full-screen (1,000-page) surface lifetimes with 96 pages remaining.
-/// Unmapping releases live pages but never rewinds this span.
-pub const MAX_SURFACE_SPAN_BYTES: u64 = 4096 * PAGE_SIZE;
 
 /// ABI version for the kernel↔userland boundary (D-56, packet 48).
 ///
@@ -534,6 +504,18 @@ pub fn decode_i32(argument: u64) -> Result<i32, Errno> {
     i32::try_from(argument as i64).map_err(|_| Errno::Invalid)
 }
 
+/// The bytes of the pixels of a surface, and the pages for them. No side may be 0,
+/// and like one mapping a surface is at most [`MAX_MAPPING_BYTES`] long: all else is
+/// [`Errno::Invalid`]. Whether there is memory for it is another question.
+pub fn surface_len(width: u64, height: u64) -> Result<(u64, usize), Errno> {
+    let pixel_len = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(Errno::Invalid)?;
+    let (_, pages) = mapping_len(pixel_len)?;
+    Ok((pixel_len, pages))
+}
+
 /// The validated dimensions of a mapped shared surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurfaceInfo {
@@ -543,7 +525,7 @@ pub struct SurfaceInfo {
 
 /// Validate surface layout arithmetic independently of the physical-frame proof.
 ///
-/// A usable surface is mapped, has a nonzero bounded page count, stores exactly
+/// A usable surface is mapped, has a nonzero page count, stores exactly
 /// `width * height * 4` bytes, and has exactly the pages needed for that byte
 /// length. Every calculation is checked so hostile dimensions fail closed
 /// instead of wrapping.
@@ -554,7 +536,7 @@ pub fn checked_surface_info(
     pages: usize,
     mapped: bool,
 ) -> Result<SurfaceInfo, Errno> {
-    if !mapped || pages == 0 || pages > MAX_SURFACE_PAGES_PER_MAPPING {
+    if !mapped || pages == 0 {
         return Err(Errno::Invalid);
     }
     let pixel_len = width
@@ -580,14 +562,14 @@ pub fn checked_surface_info(
 pub const USER_REGION_BYTES: u64 = 1 << 30;
 
 /// Never mapped, below the stack: one that grows too far meets a fault and not
-/// a surface.
+/// a mapping.
 pub const STACK_GUARD_BYTES: u64 = PT_SPAN_BYTES;
 
 /// Upper bound on the distance between the loader's highest mapping and the
-/// end of the allocation window: all of the region but what is kept for the
-/// surfaces and the guard. It bounds what is mapped at one time, not what a
+/// end of the allocation window: all of the region but the guard. The surfaces
+/// are in the window too. It bounds what is mapped at one time, not what a
 /// process maps in its life. It is no memory limit: that is [`budget`].
-pub const MAX_WINDOW_SPAN: u64 = USER_REGION_BYTES - MAX_SURFACE_SPAN_BYTES - STACK_GUARD_BYTES;
+pub const MAX_WINDOW_SPAN: u64 = USER_REGION_BYTES - STACK_GUARD_BYTES;
 
 /// Never mapped, below each anonymous mapping: the kernel puts none closer to
 /// another one, nor to the loader's highest page. `std` relies on it for its
@@ -619,51 +601,25 @@ pub const fn max_pt_frames_for_span(span_bytes: u64) -> Option<usize> {
     }
 }
 
-/// Maximum distinct PT frames needed by two adjacent, nonempty spans.
+/// Parent-frame inventory of the allocation window, surfaces included.
 ///
-/// The anonymous window and the surface band share this shape. Computing their
-/// combined span accounts for the one boundary PT they can share instead of
-/// adding both worst cases and charging that boundary twice.
-pub const fn max_table_frames_for_adjacent_spans(
-    first_span_bytes: u64,
-    second_span_bytes: u64,
-) -> Option<usize> {
-    if first_span_bytes == 0 {
-        return max_pt_frames_for_span(second_span_bytes);
-    }
-    if second_span_bytes == 0 {
-        return max_pt_frames_for_span(first_span_bytes);
-    }
-    let Some(combined) = first_span_bytes.checked_add(second_span_bytes) else {
-        return None;
-    };
-    max_pt_frames_for_span(combined)
-}
-
-/// Parent-frame inventory shared by the anonymous window and surface band.
-///
-/// The anonymous window spans at most [`MAX_WINDOW_SPAN`] and the surface band
-/// spans at most [`MAX_SURFACE_SPAN_BYTES`]; the two are adjacent, so they share
-/// one boundary PT. The whole user window is one GiB, so the loader already owns
+/// The window spans at most [`MAX_WINDOW_SPAN`]. The whole user region is one GiB, so
+/// the loader already owns
 /// the root, the PDPT and the PD, and only PT frames are new here. Parent frames
 /// created here are cumulative and are never reclaimed by `munmap` or process
-/// drain. In the worst alignment they are the 512 of the whole region, 2 MiB.
-pub const MAX_TABLE_FRAMES_PER_PROCESS: usize =
-    match max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, MAX_SURFACE_SPAN_BYTES) {
-        Some(frames) => frames,
-        None => usize::MAX,
-    };
+/// drain, but a table that is there serves whatever is mapped in its 2 MiB
+/// next. In the worst alignment they are the 512 of the whole region, 2 MiB.
+pub const MAX_TABLE_FRAMES_PER_PROCESS: usize = match max_pt_frames_for_span(MAX_WINDOW_SPAN) {
+    Some(frames) => frames,
+    None => usize::MAX,
+};
 
-/// Does the bounded parent-frame inventory admit these adjacent spans?
+/// Does the bounded parent-frame inventory admit a window of this span?
 ///
-/// This is a host-testable model of the kernel's fail-closed count of them. A surface span beyond the policy's cumulative bound is refused even
-/// when alignment alone would still fit the array. A larger layout or
-/// overflowing arithmetic is refused, never truncated.
-pub const fn table_frame_inventory_admits(window_span_bytes: u64, surface_span_bytes: u64) -> bool {
-    if surface_span_bytes > MAX_SURFACE_SPAN_BYTES {
-        return false;
-    }
-    match max_table_frames_for_adjacent_spans(window_span_bytes, surface_span_bytes) {
+/// This is a host-testable model of the kernel's fail-closed count of them. A
+/// larger layout or overflowing arithmetic is refused, never truncated.
+pub const fn table_frame_inventory_admits(window_span_bytes: u64) -> bool {
+    match max_pt_frames_for_span(window_span_bytes) {
         Some(required) => required <= MAX_TABLE_FRAMES_PER_PROCESS,
         None => false,
     }
@@ -868,7 +824,7 @@ impl MappingWindow {
 /// The validation is the kernel's, unchanged: the loader's `brk` range must
 /// be page-aligned and inside the user window, the stack must sit above the
 /// `brk` range and inside the user window, and the allocation window ends where
-/// the surface band and the stack's guard still fit below the stack, and at most
+/// the stack's guard still fits below the stack, and at most
 /// [`MAX_WINDOW_SPAN`] above the `brk` range. It is empty when the program
 /// leaves no place for one. A malformed envelope is [`Errno::Fault`] (`EFAULT`).
 pub fn mapping_window(
@@ -890,9 +846,7 @@ pub fn mapping_window(
         return Err(Errno::Fault);
     }
     let span_end = brk_end.checked_add(MAX_WINDOW_SPAN).ok_or(Errno::Fault)?;
-    let below_the_rest = stack_base
-        .saturating_sub(MAX_SURFACE_SPAN_BYTES + STACK_GUARD_BYTES)
-        .max(brk_end);
+    let below_the_rest = stack_base.saturating_sub(STACK_GUARD_BYTES).max(brk_end);
     let limit = span_end.min(below_the_rest);
     Ok(MappingWindow {
         start: brk_end,
@@ -934,15 +888,13 @@ pub const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) 
 /// Ownership of one live VMA.
 ///
 /// Loader and stack VMAs describe mappings owned by the ELF loader's address
-/// space teardown. Only anonymous VMAs belong to ALLOC_P0's frame drain.
-/// Surface VMAs are views of registry-owned frames: teardown clears their PTEs
-/// but never returns those frames to the anonymous allocator.
+/// space teardown. Only anonymous VMAs belong to ALLOC_P0's frame drain. They, and
+/// the views of surfaces, are a [`Mapping`] and not a [`Region`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionKind {
     Loader,
     Stack,
     Anonymous,
-    Surface,
 }
 
 /// One live mapping.
@@ -986,11 +938,6 @@ impl Region {
     /// Which subsystem owns this mapping's backing frames?
     pub const fn kind(&self) -> RegionKind {
         self.kind
-    }
-
-    /// Is this slot a view of a registry-owned shared surface?
-    pub const fn is_surface(&self) -> bool {
-        self.is_live() && matches!(self.kind, RegionKind::Surface)
     }
 }
 
@@ -1080,16 +1027,22 @@ impl ReleasePlan {
 /// [`VmaSet::drain_next`] returns one live mapping per call, lowest first,
 /// for a process-exit teardown: the kernel walks every page of
 /// `base()..end()`, clears the page-table entries, and frees each backing
-/// frame exactly once. The step is a snapshot — popping the mapping removes
+/// frame exactly once, unless it is a surface's. The step is a snapshot — popping the mapping removes
 /// it from the bookkeeping, so a resumed drain can never return it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrainStep {
     base: u64,
     end: u64,
     pages: usize,
+    surface: bool,
 }
 
 impl DrainStep {
+    /// Is it a view of a surface, whose frames another owner frees?
+    pub const fn is_surface(&self) -> bool {
+        self.surface
+    }
+
     /// The first address of the mapping being drained.
     pub const fn base(&self) -> u64 {
         self.base
@@ -1109,19 +1062,17 @@ impl DrainStep {
 /// A process's mapping bookkeeping: the allocation window, the live-page count,
 /// and what is mapped.
 ///
-/// The program, its stack and its surfaces are in the set itself, so that a new
-/// process needs no memory for them. The anonymous mappings are in a table of
-/// `M`'s blocks ([`mappings`]), which [`Self::clear`] gives back.
+/// The program and its stack are in the set itself, so that a new
+/// process needs no memory for them. The anonymous mappings and the surfaces are in
+/// a table of `M`'s blocks ([`mappings`]), which [`Self::clear`] gives back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmaSet<M> {
     window_start: u64,
     limit: u64,
     live_pages: usize,
     surface_pages: usize,
-    /// Highest surface end ever inserted; initialised to the band's base.
-    surface_next: u64,
     fixed: [Region; FIXED_REGIONS],
-    anonymous: Table,
+    mappings: Table,
     memory: M,
 }
 
@@ -1133,9 +1084,8 @@ impl<M> VmaSet<M> {
             limit,
             live_pages: 0,
             surface_pages: 0,
-            surface_next: limit,
             fixed: [Region::EMPTY; FIXED_REGIONS],
-            anonymous: Table::EMPTY,
+            mappings: Table::EMPTY,
             memory,
         }
     }
@@ -1162,23 +1112,9 @@ impl<M> VmaSet<M> {
         self.surface_pages
     }
 
-    /// First unused address in the dedicated surface band.
-    ///
-    /// This is the policy's only surface-band cursor. It advances only after a
-    /// successful insertion and never rewinds on release, so addresses cannot
-    /// be reused and the cumulative span stays bounded.
-    pub const fn surface_next(&self) -> u64 {
-        self.surface_next
-    }
-
-    /// What is mapped that is not anonymous.
+    /// What the loader mapped.
     pub fn fixed(&self) -> impl Iterator<Item = &Region> {
         self.fixed.iter().filter(|region| region.is_live())
-    }
-
-    /// A surface that is mapped, if there is one.
-    pub fn first_surface(&self) -> Option<Region> {
-        self.fixed().copied().find(Region::is_surface)
     }
 
     /// Is any of it in `base..end`?
@@ -1215,7 +1151,7 @@ impl<M> VmaSet<M> {
         mapped_len: u64,
         kind: RegionKind,
     ) -> Result<Region, Errno> {
-        if matches!(kind, RegionKind::Anonymous | RegionKind::Surface)
+        if matches!(kind, RegionKind::Anonymous)
             || mapped_len == 0
             || !base.is_multiple_of(PAGE_SIZE)
             || !mapped_len.is_multiple_of(PAGE_SIZE)
@@ -1241,100 +1177,6 @@ impl<M> VmaSet<M> {
         self.live_pages = new_live_pages;
         Ok(region)
     }
-
-    /// Insert one shared-surface view into the unified list.
-    ///
-    /// Surface extents are page-aligned, bounded by
-    /// [`MAX_SURFACE_PAGES_PER_MAPPING`], and may not overlap either a live VMA
-    /// or the anonymous allocation window. They
-    /// charge only the independent per-process surface-page budget:
-    /// [`Self::live_pages`] does not move.
-    ///
-    /// The base may not precede the surface band's high-water mark, and the new
-    /// end may not exceed `limit + MAX_SURFACE_SPAN_BYTES`. The mark advances
-    /// only after every check succeeds. Failure is atomic, including address,
-    /// overlap, cumulative-span and live-budget failures.
-    pub fn insert_surface(&mut self, base: u64, mapped_len: u64) -> Result<Region, Errno> {
-        let new_surface_pages = self.check_surface(base, mapped_len)?;
-        let region = Region {
-            base,
-            requested_len: mapped_len,
-            mapped_len,
-            kind: RegionKind::Surface,
-        };
-        self.add_fixed(region)?;
-        self.surface_pages = new_surface_pages;
-        self.surface_next = base + mapped_len;
-        Ok(region)
-    }
-
-    /// Would [`Self::insert_surface`] take this? The surface pages mapped after it.
-    pub fn check_surface(&self, base: u64, mapped_len: u64) -> Result<usize, Errno> {
-        if mapped_len == 0
-            || mapped_len > MAX_SURFACE_MAPPING_BYTES
-            || !base.is_multiple_of(PAGE_SIZE)
-            || !mapped_len.is_multiple_of(PAGE_SIZE)
-        {
-            return Err(Errno::Fault);
-        }
-        let pages = usize::try_from(mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
-        let end = base.checked_add(mapped_len).ok_or(Errno::Fault)?;
-        if base < self.surface_next {
-            return Err(Errno::Fault);
-        }
-        let band_limit = self
-            .limit
-            .checked_add(MAX_SURFACE_SPAN_BYTES)
-            .ok_or(Errno::NoMemory)?;
-        if end > band_limit {
-            return Err(Errno::NoMemory);
-        }
-        if ranges_overlap(base, end, self.window_start, self.limit) {
-            return Err(Errno::Fault);
-        }
-        if self.fixed_overlaps(base, end)? {
-            return Err(Errno::Fault);
-        }
-        let new_surface_pages = self
-            .surface_pages
-            .checked_add(pages)
-            .ok_or(Errno::NoMemory)?;
-        if new_surface_pages > MAX_SURFACE_PAGES_PER_PROCESS
-            || self.fixed().count() == FIXED_REGIONS
-        {
-            return Err(Errno::NoMemory);
-        }
-        Ok(new_surface_pages)
-    }
-
-    /// Release exactly one mapped surface view by base and mapped length.
-    ///
-    /// This removes only the VMA and its surface-page charge. The caller owns
-    /// the backing frames and must clear the captured PTEs before freeing them.
-    /// The surface-band high-water mark deliberately does not rewind: released
-    /// addresses remain consumed. A wrong base/length is [`Errno::Invalid`];
-    /// corrupt bookkeeping is [`Errno::Fault`]. Every refusal leaves the set
-    /// unchanged.
-    pub fn release_surface(&mut self, base: u64, mapped_len: u64) -> Result<Region, Errno> {
-        let Some(index) = self.fixed.iter().position(|region| {
-            region.is_surface() && region.base == base && region.mapped_len == mapped_len
-        }) else {
-            return Err(Errno::Invalid);
-        };
-        let region = self.fixed[index];
-        if !region.mapped_len.is_multiple_of(PAGE_SIZE) {
-            return Err(Errno::Fault);
-        }
-        let pages = usize::try_from(region.mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
-        region
-            .base
-            .checked_add(region.mapped_len)
-            .ok_or(Errno::Fault)?;
-        let new_surface_pages = self.surface_pages.checked_sub(pages).ok_or(Errno::Fault)?;
-        self.fixed[index] = Region::EMPTY;
-        self.surface_pages = new_surface_pages;
-        Ok(region)
-    }
 }
 
 impl<M: Memory> VmaSet<M> {
@@ -1356,28 +1198,93 @@ impl<M: Memory> VmaSet<M> {
         self.fixed()
             .any(|region| holds(region.base, region.mapped_len))
             || matches!(
-                self.anonymous.find(&self.memory, start),
+                self.mappings.find(&self.memory, start),
                 Ok(Some(mapping)) if holds(mapping.base, mapping.mapped_len)
             )
     }
 
-    /// Find the anonymous mapping with this exact base and requested length.
+    /// Find the anonymous mapping with this exact base and requested length, which
+    /// is never 0.
     pub fn find(&self, address: u64, requested_len: u64) -> Result<Option<Mapping>, Errno> {
-        let found = self.anonymous.find(&self.memory, address)?;
+        let found = self.mappings.find(&self.memory, address)?;
         Ok(found
+            .filter(|mapping| !mapping.is_surface())
             .filter(|mapping| mapping.base == address && mapping.requested_len == requested_len))
     }
 
-    /// The lowest `start..end` in the window for `request`, with
-    /// [`MAPPING_GUARD_BYTES`] free on both sides: below it for its own sake, and
-    /// above it for that of the next one.
-    fn lowest_gap(&self, request: &MappingRequest) -> Result<(u64, u64), Errno> {
-        let len = request.mapped_len;
-        let start =
-            self.anonymous
-                .lowest_gap(&self.memory, self.window_start, len, request.align)?;
+    /// The lowest `start..end` of `len` bytes in the window, `start` at a multiple
+    /// of `align`, with [`MAPPING_GUARD_BYTES`] free on both sides: below it for its
+    /// own sake, and above it for that of the next one.
+    fn lowest_gap(&self, len: u64, align: u64) -> Result<(u64, u64), Errno> {
+        let start = self
+            .mappings
+            .lowest_gap(&self.memory, self.window_start, len, align)?;
         let end = checked_mapping_end(start, len, self.window_start, self.limit)?;
+        if self.fixed_overlaps(start, end)? {
+            return Err(Errno::Fault);
+        }
         Ok((start, end))
+    }
+
+    /// Where the view of a surface of `mapped_len` bytes goes: the lowest place in
+    /// the window that is large enough, also where something released was. Without
+    /// one it is [`Errno::NoMemory`]. A length that is not whole pages is
+    /// [`Errno::Fault`]. It changes nothing.
+    pub fn plan_surface(&self, mapped_len: u64) -> Result<u64, Errno> {
+        if mapped_len == 0 || !mapped_len.is_multiple_of(PAGE_SIZE) {
+            return Err(Errno::Fault);
+        }
+        Ok(self.lowest_gap(mapped_len, PAGE_SIZE)?.0)
+    }
+
+    /// Add the view of a surface at `base`, which [`Self::plan_surface`] gave.
+    /// Another address is [`Errno::Fault`]. Without memory for the table it is
+    /// [`Errno::NoMemory`]. Only the count of surface pages grows. A refusal changes
+    /// nothing.
+    pub fn insert_surface(&mut self, base: u64, mapped_len: u64) -> Result<Mapping, Errno> {
+        if self.plan_surface(mapped_len)? != base {
+            return Err(Errno::Fault);
+        }
+        let pages = usize::try_from(mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
+        let surface_pages = self
+            .surface_pages
+            .checked_add(pages)
+            .ok_or(Errno::NoMemory)?;
+        let mapping = Mapping {
+            base,
+            requested_len: 0,
+            mapped_len,
+        };
+        self.mappings.insert(&mut self.memory, mapping)?;
+        self.surface_pages = surface_pages;
+        Ok(mapping)
+    }
+
+    /// Is there a view of a surface at exactly `base`, of exactly this length?
+    pub fn has_surface(&self, base: u64, mapped_len: u64) -> bool {
+        matches!(
+            self.mappings.find(&self.memory, base),
+            Ok(Some(found))
+                if found.is_surface() && found.base == base && found.mapped_len == mapped_len
+        )
+    }
+
+    /// Release the view of a surface, named by its base and length; any other is
+    /// [`Errno::Invalid`].
+    ///
+    /// Its addresses may be given out again at once, so the caller clears their
+    /// page-table entries before anybody else can map, and only then may the owner
+    /// of the frames free them. Like [`Self::release`] it may need memory for the
+    /// table ([`Errno::NoMemory`]). A refusal changes nothing.
+    pub fn release_surface(&mut self, base: u64, mapped_len: u64) -> Result<(), Errno> {
+        if !self.has_surface(base, mapped_len) {
+            return Err(Errno::Invalid);
+        }
+        let pages = usize::try_from(mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
+        let surface_pages = self.surface_pages.checked_sub(pages).ok_or(Errno::Fault)?;
+        self.mappings.remove(&mut self.memory, base)?;
+        self.surface_pages = surface_pages;
+        Ok(())
     }
 
     /// Plan a mapping without changing any state.
@@ -1390,10 +1297,7 @@ impl<M: Memory> VmaSet<M> {
             .live_pages
             .checked_add(request.pages())
             .ok_or(Errno::NoMemory)?;
-        let (base, end) = self.lowest_gap(&request)?;
-        if self.fixed_overlaps(base, end)? {
-            return Err(Errno::Fault);
-        }
+        let (base, end) = self.lowest_gap(request.mapped_len, request.align)?;
         Ok(MappingPlan {
             request,
             base,
@@ -1419,7 +1323,7 @@ impl<M: Memory> VmaSet<M> {
             requested_len: plan.request.requested_len,
             mapped_len: plan.request.mapped_len,
         };
-        self.anonymous.insert(&mut self.memory, mapping)?;
+        self.mappings.insert(&mut self.memory, mapping)?;
         self.live_pages = plan.new_live_pages;
         Ok(mapping)
     }
@@ -1457,57 +1361,68 @@ impl<M: Memory> VmaSet<M> {
         if self.find_release(plan.request) != Ok(plan) {
             return Err(Errno::Fault);
         }
-        self.anonymous
+        self.mappings
             .remove(&mut self.memory, plan.request.address())?;
         self.live_pages = plan.new_live_pages;
         Ok(())
     }
 
-    /// Pop the next anonymous mapping for a whole-set teardown (process exit).
+    /// Pop the next mapping for a whole-set teardown (process exit).
     ///
-    /// Anonymous mappings come out lowest first, one per call, and each is
+    /// Anonymous mappings and views of surfaces come out lowest first, one per
+    /// call, and each is
     /// removed from the bookkeeping as it is returned. That never needs memory.
-    /// Loader, stack, and
-    /// surface VMAs are skipped: loader frames belong to the loader teardown,
-    /// while surface frames belong to their registry, not ALLOC_P0. The kernel
-    /// releases surface views separately so it can clear PTEs without freeing
-    /// registry-owned frames. Once `Ok(None)` is seen no anonymous mapping
-    /// remains; fixed and surface VMAs stay accounted until the kernel discards
+    /// Loader and stack VMAs are skipped: their frames belong to the loader
+    /// teardown. The frames of a surface belong to their registry, not ALLOC_P0, so
+    /// for one ([`DrainStep::is_surface`]) the kernel clears the PTEs and frees
+    /// nothing. Once `Ok(None)` is seen only fixed VMAs
+    /// remain, which stay accounted until the kernel discards
     /// the dead set. A mapping that was popped is never returned twice, and a
     /// drain that stops early can resume later.
     ///
     /// Bookkeeping that does not add up — a live mapping whose size is not a
     /// whole number of pages, an address that overflows, or a live mapping
-    /// larger than the recorded live-page total — is [`Errno::Fault`]. The
+    /// larger than the recorded total of its kind — is [`Errno::Fault`]. The
     /// caller must then stop draining and discard the set instead of freeing
     /// frames from a state it cannot account for.
     pub fn drain_next(&mut self) -> Result<Option<DrainStep>, Errno> {
-        let Some(mapping) = self.anonymous.lowest(&self.memory)? else {
+        let Some(mapping) = self.mappings.lowest(&self.memory)? else {
             return Ok(None);
         };
         let pages = usize::try_from(mapping.mapped_len / PAGE_SIZE).map_err(|_| Errno::Fault)?;
         let end = mapping.end()?;
-        let new_live_pages = self.live_pages.checked_sub(pages).ok_or(Errno::Fault)?;
-        self.anonymous.remove(&mut self.memory, mapping.base)?;
-        self.live_pages = new_live_pages;
+        let surface = mapping.is_surface();
+        let total = if surface {
+            self.surface_pages
+        } else {
+            self.live_pages
+        };
+        let left = total.checked_sub(pages).ok_or(Errno::Fault)?;
+        self.mappings.remove(&mut self.memory, mapping.base)?;
+        if surface {
+            self.surface_pages = left;
+        } else {
+            self.live_pages = left;
+        }
         Ok(Some(DrainStep {
             base: mapping.base,
             end,
             pages,
+            surface,
         }))
     }
 
-    /// Forget the anonymous mappings, whatever state they are in, and give back
+    /// Forget the mappings and the surfaces, whatever state they are in, and give back
     /// the memory of their table. For a set that is not used again.
     pub fn clear(&mut self) {
-        self.anonymous.clear(&mut self.memory);
+        self.mappings.clear(&mut self.memory);
     }
 
     /// The entries and the blocks of the table of mappings, for host tests.
     #[doc(hidden)]
     #[cfg(not(target_os = "none"))]
     pub fn table_size_for_test(&self) -> (usize, usize) {
-        self.anonymous.size(&self.memory)
+        self.mappings.size(&self.memory)
     }
 
     #[doc(hidden)]
@@ -1525,7 +1440,7 @@ impl<M: Memory> VmaSet<M> {
     #[doc(hidden)]
     #[cfg(not(target_os = "none"))]
     pub fn hostile_override_for_test(&mut self, mapped_len: u64, live_pages: usize) {
-        self.anonymous.corrupt_lowest(&mut self.memory, mapped_len);
+        self.mappings.corrupt_lowest(&mut self.memory, mapped_len);
         self.live_pages = live_pages;
     }
 }

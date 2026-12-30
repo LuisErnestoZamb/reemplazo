@@ -4,7 +4,7 @@ use mmpolicy::budget::Reserve;
 use mmpolicy::stack::{
     ARGV_PART, HEADER_BYTES, MAX, MAX_RECORD, MIN, PART, Stack, argv_fits, size,
 };
-use mmpolicy::{MAX_SURFACE_SPAN_BYTES, PAGE_SIZE, STACK_GUARD_BYTES, mapping_window};
+use mmpolicy::{PAGE_SIZE, STACK_GUARD_BYTES, mapping_window};
 
 const USER_BASE: u64 = 1 << 39;
 const USER_END: u64 = USER_BASE + (1 << 30);
@@ -94,7 +94,7 @@ fn nothing_can_be_mapped_in_the_guard() {
         let (_, pages) = load(size, u64::MAX, 0);
         assert!(!pages.contains(&stack.guard()));
 
-        // What `mmap` and the surfaces after it can reach, with a small program
+        // What `mmap` and the surfaces can reach, with a small program
         // and with the largest one that the loader takes.
         for image_end in [image_end, stack.guard()] {
             let window = mapping_window(
@@ -102,10 +102,8 @@ fn nothing_can_be_mapped_in_the_guard() {
             )
             .unwrap();
             assert!(window.limit() <= stack.guard());
-            let surfaces_end = stack.base - STACK_GUARD_BYTES;
-            assert!(surfaces_end <= stack.guard());
             if window.limit() > window.start() {
-                assert!(window.limit() + MAX_SURFACE_SPAN_BYTES <= surfaces_end);
+                assert!(window.limit() <= stack.base - STACK_GUARD_BYTES);
             }
         }
     }

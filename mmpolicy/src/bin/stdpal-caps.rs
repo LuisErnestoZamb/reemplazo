@@ -7,13 +7,11 @@
 //! a `const fn` expression while still detecting a cap that drifts from it.
 
 use mmpolicy::{
-    MAX_MAPPING_BYTES, MAX_SURFACE_SPAN_BYTES, MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN,
-    max_table_frames_for_adjacent_spans,
+    MAX_MAPPING_BYTES, MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, max_pt_frames_for_span,
 };
 
 fn main() {
-    let required = max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, MAX_SURFACE_SPAN_BYTES)
-        .unwrap_or(usize::MAX);
+    let required = max_pt_frames_for_span(MAX_WINDOW_SPAN).unwrap_or(usize::MAX);
     println!("MAX_TABLE_FRAMES_PER_PROCESS={MAX_TABLE_FRAMES_PER_PROCESS}");
     println!("MAX_TABLE_FRAMES_REQUIRED={required}");
     println!("MAX_MAPPING_BYTES={MAX_MAPPING_BYTES}");

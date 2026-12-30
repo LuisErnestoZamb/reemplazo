@@ -129,6 +129,8 @@ const WINDOW: &str = "kernel::power::window";
 const TICK_STACK: &str = "kernel::tick_stack::run";
 const GFX_SURFACE: &str = "kernel::userland::gfx_surface::dispatch_gfx_surface";
 const MAP_SURFACE: &str = "kernel::userland::syscall::mm::map_surface";
+const UNMAP_SURFACE: &str = "kernel::userland::syscall::mm::unmap_surface";
+const SURFACE_DROP: &str = "core::ptr::drop_glue::<kernel::userland::gfx_surface::Owned>";
 const DISPATCH_NET: &str = "kernel::userland::net::dispatch_net";
 const DISPATCH_SSHD: &str = "kernel::sshd::ring3::dispatch_sshd3";
 const SSHD_EXEC: &str = "kernel::sshd::ring3::sys_sshd_exec";
@@ -540,6 +542,59 @@ const CHAINS: &[ChainSpec] = &[
         name: "surface",
         entry: Entry::Syscall,
         tail: &[GFX_SURFACE, MAP_SURFACE, INITIALIZE, ADD_FIXED],
+    },
+    ChainSpec {
+        name: "surface-window",
+        entry: Entry::Syscall,
+        tail: &[
+            GFX_SURFACE,
+            MAP_SURFACE,
+            WINDOW,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    // Its frames go back, at the end of the call or of its owner.
+    ChainSpec {
+        name: "surface-free",
+        entry: Entry::Syscall,
+        tail: &[
+            GFX_SURFACE,
+            SURFACE_DROP,
+            WINDOW,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "surface-reap",
+        entry: Entry::Syscall,
+        tail: &[
+            SPAWN,
+            TERMINATE,
+            REAP_ORPHANS,
+            REAP,
+            SURFACE_DROP,
+            WINDOW,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "surface-unmap",
+        entry: Entry::Syscall,
+        tail: &[GFX_SURFACE, UNMAP_SURFACE, TABLE_REMOVE, TABLE_INSERT],
+    },
+    ChainSpec {
+        name: "surface-unmap-window",
+        entry: Entry::Syscall,
+        tail: &[
+            GFX_SURFACE,
+            UNMAP_SURFACE,
+            WINDOW,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
     },
     ChainSpec {
         name: "munmap",

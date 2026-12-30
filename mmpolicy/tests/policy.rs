@@ -8,17 +8,15 @@ mod common;
 
 use common::{Set, new_set};
 use mmpolicy::{
-    ClientFrame, Errno, FaultResume, MAPPING_GUARD_BYTES, MAX_LIVE_SURFACES, MAX_LOADER_EXTENTS,
-    MAX_MAPPING_BYTES, MAX_SURFACE_HANDLE_GENERATION, MAX_SURFACE_MAPPING_BYTES,
-    MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_PROCESS, MAX_SURFACE_SPAN_BYTES,
-    MAX_WINDOW_GENERATION, MAX_WINDOWS, MappingRequest, PAGE_SIZE, Region, RegionKind,
-    STACK_GUARD_BYTES, SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG, SurfaceInfo, UnmapRequest,
-    WINDOW_GENERATION_EXHAUSTED, WINDOW_TITLE_CAP, WindowRect, checked_mapping_end,
-    checked_surface_info, client_frame, client_frame_avoids_console_band, client_frame_fits,
-    console_band_rows, decode_i32, fault_resume, mapping_len, mapping_window, ranges_overlap,
-    retire_window_generation, surface_handle_decode, surface_handle_encode,
-    surface_handle_generation_is_usable, text_scale, title_fits, title_is_printable_ascii,
-    window_generation_is_usable, window_id_decode, window_id_encode,
+    ClientFrame, Errno, FaultResume, MAPPING_GUARD_BYTES, MAX_LOADER_EXTENTS, MAX_MAPPING_BYTES,
+    MAX_SURFACE_HANDLE_GENERATION, MAX_WINDOW_GENERATION, MAX_WINDOWS, MappingRequest, PAGE_SIZE,
+    Region, RegionKind, STACK_GUARD_BYTES, SURFACE_HANDLE_INDEX_MASK, SURFACE_HANDLE_TAG,
+    SurfaceInfo, UnmapRequest, WINDOW_GENERATION_EXHAUSTED, WINDOW_TITLE_CAP, WindowRect,
+    checked_mapping_end, checked_surface_info, client_frame, client_frame_avoids_console_band,
+    client_frame_fits, console_band_rows, decode_i32, fault_resume, mapping_len, mapping_window,
+    ranges_overlap, retire_window_generation, surface_handle_decode, surface_handle_encode,
+    surface_handle_generation_is_usable, surface_len, text_scale, title_fits,
+    title_is_printable_ascii, window_generation_is_usable, window_id_decode, window_id_encode,
 };
 
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -413,9 +411,9 @@ fn mapping_window_bounds_the_span_to_the_stack_and_the_user_window() {
     let brk_base = USER_BASE;
     let brk_end = USER_BASE + PAGE_SIZE;
 
-    // The program begins the region, and the stack ends it: the surfaces and the
-    // guard fit exactly between the window and the stack.
-    let rest = MAX_SURFACE_SPAN_BYTES + STACK_GUARD_BYTES;
+    // The program begins the region, and the stack ends it: only the guard is
+    // between the window and the stack.
+    let rest = STACK_GUARD_BYTES;
     let stack_base = USER_END - 16 * PAGE_SIZE;
     let limit = |brk_end, stack_base, stack_end| {
         let window = mapping_window(
@@ -427,7 +425,7 @@ fn mapping_window_bounds_the_span_to_the_stack_and_the_user_window() {
     };
     assert_eq!(limit(brk_end, stack_base, USER_END), stack_base - rest);
 
-    // A program that leaves no place for them has an empty window, not one that
+    // A program that leaves no place for it has an empty window, not one that
     // reaches the stack.
     for left in [PAGE_SIZE, rest - PAGE_SIZE, rest] {
         let brk_end = stack_base - left;
@@ -741,11 +739,6 @@ fn fixed_vma_insert_rejects_overlap_and_malformed_extents_atomically() {
         vmas.insert_fixed(USER_BASE + 2 * PAGE_SIZE, PAGE_SIZE, RegionKind::Anonymous),
         Err(Errno::Fault)
     );
-    assert_eq!(
-        vmas.insert_fixed(USER_BASE + 2 * PAGE_SIZE, PAGE_SIZE, RegionKind::Surface),
-        Err(Errno::Fault),
-        "a surface cannot enter through the fixed/anonymous accounting path"
-    );
     assert_eq!(vmas, before);
     assert_eq!(
         vmas.insert_fixed(USER_BASE + 5 * PAGE_SIZE, PAGE_SIZE, RegionKind::Stack),
@@ -824,98 +817,114 @@ fn drain_rejects_live_pages_underflow_without_wrapping() {
     assert_eq!(vmas, before, "the live VMA is not popped on error");
 }
 
-// --- shared surfaces: independent pages, unified VMA slots (UAL-4b) ---------
+// --- shared surfaces: their own pages, the same table and window (UAL-4b) ----
+
+const FULL_SCREEN_BYTES: u64 = 1280 * 800 * 4;
+
+fn map_surface(vmas: &mut Set, mapped_len: u64) -> u64 {
+    let base = vmas.plan_surface(mapped_len).expect("a place");
+    vmas.insert_surface(base, mapped_len).expect("a surface");
+    base
+}
 
 #[test]
 fn surface_insert_release_round_trip_preserves_anonymous_accounting() {
     let mut vmas = set(16);
-    let base = vmas.limit();
-    let region = vmas
-        .insert_surface(base, 4 * PAGE_SIZE)
-        .expect("surface inserted");
-    assert_eq!(region.kind(), RegionKind::Surface);
-    assert!(region.is_surface());
+    let base = map_surface(&mut vmas, 4 * PAGE_SIZE);
+    assert_eq!(base, FIRST);
+    assert!(vmas.has_surface(base, 4 * PAGE_SIZE));
     assert!(vmas.contains(base + 1, base + 4 * PAGE_SIZE));
+    // The page below it and the one above are nobody's.
+    assert!(!vmas.contains(base - 1, base));
+    assert!(!vmas.contains(base, base + 4 * PAGE_SIZE + 1));
     assert_eq!(vmas.surface_pages(), 4);
     assert_eq!(vmas.live_pages(), 0);
     assert_eq!(
         vmas.plan(MappingRequest::new(1).unwrap()).unwrap().base(),
-        FIRST
+        FIRST + 5 * PAGE_SIZE,
+        "an anonymous mapping goes above it and a guard"
     );
 
     let before = vmas.clone();
-    assert_eq!(
-        vmas.release_surface(base, PAGE_SIZE),
-        Err(Errno::Invalid),
-        "partial surface release is refused"
-    );
-    assert_eq!(vmas, before);
-    assert_eq!(
-        vmas.release_surface(base, 4 * PAGE_SIZE),
-        Ok(region),
-        "the exact view is released"
-    );
+    for (base, len) in [
+        (base, PAGE_SIZE),
+        (base + PAGE_SIZE, 3 * PAGE_SIZE),
+        (base, 0),
+    ] {
+        assert_eq!(vmas.release_surface(base, len), Err(Errno::Invalid));
+        assert_eq!(vmas, before, "a partial release is refused");
+    }
+    assert_eq!(vmas.release_surface(base, 4 * PAGE_SIZE), Ok(()));
     assert_eq!(vmas.surface_pages(), 0);
     assert_eq!(vmas.live_pages(), 0);
     assert!(!vmas.contains(base, base + PAGE_SIZE));
+    assert_eq!(
+        vmas.release_surface(base, 4 * PAGE_SIZE),
+        Err(Errno::Invalid)
+    );
 }
 
 #[test]
-fn a_full_screen_surface_fits_the_surface_cap() {
-    let mut vmas = set(64);
-    vmas.insert_surface(vmas.limit(), MAX_SURFACE_MAPPING_BYTES)
-        .expect("1280x800x4 surface accepted");
-    assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_MAPPING);
-    assert_eq!(vmas.live_pages(), 0);
-
-    vmas.insert_surface(
-        vmas.surface_next(),
-        (MAX_SURFACE_PAGES_PER_PROCESS - MAX_SURFACE_PAGES_PER_MAPPING) as u64 * PAGE_SIZE,
-    )
-    .expect("the remaining per-process surface pages are usable");
-    assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_PROCESS);
+fn munmap_releases_no_surface_and_a_surface_release_no_mapping() {
+    let mut vmas = set(16);
+    let surface = map_surface(&mut vmas, PAGE_SIZE);
+    let anonymous = reserve(&mut vmas, 1);
     let before = vmas.clone();
+    for len in [1, PAGE_SIZE] {
+        let request = UnmapRequest::new(surface, len).unwrap();
+        assert_eq!(vmas.find_release(request), Err(Errno::Invalid));
+    }
+    assert_eq!(vmas.find(surface, 0), Ok(None));
+    assert_eq!(UnmapRequest::new(surface, 0), Err(Errno::Invalid));
+    assert!(!vmas.has_surface(anonymous, PAGE_SIZE));
     assert_eq!(
-        vmas.insert_surface(vmas.surface_next(), PAGE_SIZE),
-        Err(Errno::NoMemory),
-        "the independent per-process surface budget is enforced"
+        vmas.release_surface(anonymous, PAGE_SIZE),
+        Err(Errno::Invalid)
     );
     assert_eq!(vmas, before);
 }
 
 #[test]
 fn inserting_a_surface_does_not_change_live_pages() {
-    let mut vmas = set(64);
+    let mut vmas = set(256);
     reserve(&mut vmas, 3);
     let before_pages = vmas.live_pages();
-    vmas.insert_surface(vmas.limit(), 129 * PAGE_SIZE)
-        .expect("surface pages are counted apart");
+    map_surface(&mut vmas, 129 * PAGE_SIZE);
     assert_eq!(vmas.live_pages(), before_pages);
     assert_eq!(vmas.surface_pages(), 129);
 }
 
+/// The two kinds share the addresses: what one has, the other cannot get, and what
+/// one released, it can.
 #[test]
-fn a_large_surface_takes_nothing_from_the_anonymous_window() {
-    let mut vmas = set(128);
-    vmas.insert_surface(vmas.limit(), MAX_SURFACE_MAPPING_BYTES)
-        .expect("large surface inserted");
-    reserve(&mut vmas, 127);
-    assert_eq!(vmas.live_pages(), 127);
-    assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_MAPPING);
+fn surfaces_and_anonymous_mappings_share_the_window() {
+    let mut vmas = set(16);
+    let surface = map_surface(&mut vmas, 7 * PAGE_SIZE);
+    let anonymous = reserve(&mut vmas, 7);
     let before = vmas.clone();
+    assert_eq!(vmas.plan_surface(PAGE_SIZE), Err(Errno::NoMemory));
     assert_eq!(
-        vmas.plan(MappingRequest::new(PAGE_SIZE).expect("valid request")),
-        Err(Errno::NoMemory),
-        "nor does the surface give it addresses"
+        vmas.plan(MappingRequest::new(1).unwrap()),
+        Err(Errno::NoMemory)
     );
     assert_eq!(vmas, before);
+
+    vmas.release_surface(surface, 7 * PAGE_SIZE).unwrap();
+    assert_eq!(reserve(&mut vmas, 7), surface);
+    let release = vmas
+        .find_release(UnmapRequest::new(anonymous, 7 * PAGE_SIZE).unwrap())
+        .unwrap();
+    vmas.release(release).unwrap();
+    assert_eq!(map_surface(&mut vmas, 7 * PAGE_SIZE), anonymous);
 }
 
-/// The most that a program, its stack and its surfaces can be all fits, and more
-/// is an error that changes nothing.
+/// The segments and the stack have places of their own, which no surface takes.
 #[test]
-fn every_program_has_places_for_its_surfaces() {
+fn surfaces_take_no_place_of_the_program() {
     let mut vmas = set(64);
+    for _ in 0..30 {
+        map_surface(&mut vmas, PAGE_SIZE);
+    }
     for index in 0..=MAX_LOADER_EXTENTS as u64 {
         vmas.insert_fixed(
             USER_END + 2 * index * PAGE_SIZE,
@@ -924,57 +933,13 @@ fn every_program_has_places_for_its_surfaces() {
         )
         .expect("a segment, or the stack");
     }
-    for _ in 0..MAX_LIVE_SURFACES {
-        vmas.insert_surface(vmas.surface_next(), PAGE_SIZE)
-            .expect("a surface");
-    }
     let before = vmas.clone();
-    assert_eq!(
-        vmas.insert_surface(vmas.surface_next(), PAGE_SIZE),
-        Err(Errno::NoMemory)
-    );
     assert_eq!(
         vmas.insert_fixed(USER_END - PAGE_SIZE, PAGE_SIZE, RegionKind::Stack),
         Err(Errno::NoMemory)
     );
     assert_eq!(vmas, before);
-}
-
-#[test]
-fn surface_insert_rejects_overlap_with_a_live_vma() {
-    let mut vmas = new_set(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
-    vmas.insert_fixed(USER_BASE, 2 * PAGE_SIZE, RegionKind::Loader)
-        .expect("loader inserted");
-    let before = vmas.clone();
-    assert_eq!(
-        vmas.insert_surface(USER_BASE + PAGE_SIZE, 2 * PAGE_SIZE),
-        Err(Errno::Fault)
-    );
-    assert_eq!(vmas, before);
-}
-
-#[test]
-fn surface_insert_rejects_the_anonymous_window() {
-    let mut vmas = set(16);
-    let before = vmas.clone();
-    assert_eq!(
-        vmas.insert_surface(USER_BASE + 4 * PAGE_SIZE, 2 * PAGE_SIZE),
-        Err(Errno::Fault)
-    );
-    assert_eq!(vmas, before);
-}
-
-#[test]
-fn surface_may_be_adjacent_to_the_anonymous_window() {
-    let mut vmas = set(16);
-    let base = vmas.limit();
-    vmas.insert_surface(base, PAGE_SIZE)
-        .expect("half-open ranges permit adjacency");
-    assert_eq!(vmas.fixed().next().map(Region::base), Some(base));
-    assert_eq!(
-        vmas.plan(MappingRequest::new(1).unwrap()).unwrap().base(),
-        FIRST
-    );
+    map_surface(&mut vmas, PAGE_SIZE);
 }
 
 #[test]
@@ -982,39 +947,67 @@ fn every_failed_surface_insert_leaves_the_set_identical() {
     let mut vmas = new_set(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     vmas.insert_fixed(USER_BASE, PAGE_SIZE, RegionKind::Loader)
         .expect("loader inserted");
+    let place = vmas.plan_surface(PAGE_SIZE).unwrap();
+    assert_eq!(place, USER_BASE + 5 * PAGE_SIZE);
     let before = vmas.clone();
 
-    for result in [
-        vmas.insert_surface(USER_END + 1, PAGE_SIZE),
-        vmas.insert_surface(USER_END, PAGE_SIZE + 1),
-        vmas.insert_surface(USER_END, 0),
-        vmas.insert_surface(USER_END, MAX_SURFACE_MAPPING_BYTES + PAGE_SIZE),
-        vmas.insert_surface(USER_BASE, PAGE_SIZE),
-        vmas.insert_surface(USER_BASE + 4 * PAGE_SIZE, PAGE_SIZE),
+    for (base, len, errno) in [
+        (place, PAGE_SIZE + 1, Errno::Fault),
+        (place, 0, Errno::Fault),
+        // Only the planned place: not unaligned, on the program, the guard, or
+        // outside the window.
+        (place + 1, PAGE_SIZE, Errno::Fault),
+        (place + PAGE_SIZE, PAGE_SIZE, Errno::Fault),
+        (place - PAGE_SIZE, PAGE_SIZE, Errno::Fault),
+        (USER_BASE, PAGE_SIZE, Errno::Fault),
+        (vmas.limit(), PAGE_SIZE, Errno::Fault),
+        (place, 4 * PAGE_SIZE, Errno::NoMemory),
+        (place, u64::MAX - PAGE_SIZE + 1, Errno::NoMemory),
     ] {
-        assert_eq!(result, Err(Errno::Fault));
+        assert_eq!(vmas.insert_surface(base, len), Err(errno));
         assert_eq!(vmas, before, "a refusal mutated the VMA set");
     }
 }
 
 #[test]
-fn anonymous_drain_skips_surface_vmas() {
+fn the_drain_says_which_mappings_are_surfaces() {
     let mut vmas = set(16);
     let anonymous = reserve(&mut vmas, 1);
-    let surface = vmas.limit();
-    vmas.insert_surface(surface, 2 * PAGE_SIZE)
-        .expect("surface inserted");
+    let surface = map_surface(&mut vmas, 2 * PAGE_SIZE);
+    let last = reserve(&mut vmas, 1);
 
-    let step = vmas
-        .drain_next()
-        .expect("valid anonymous mapping")
-        .expect("one anonymous VMA");
-    assert_eq!(step.base(), anonymous);
-    assert_eq!(vmas.drain_next(), Ok(None));
-    assert_eq!(vmas.live_pages(), 0);
-    assert_eq!(vmas.surface_pages(), 2);
-    assert!(vmas.contains(surface, surface + 2 * PAGE_SIZE));
-    assert!(vmas.fixed().any(Region::is_surface));
+    let mut steps = Vec::new();
+    while let Some(step) = vmas.drain_next().expect("valid bookkeeping") {
+        steps.push((step.base(), step.pages(), step.is_surface()));
+    }
+    assert_eq!(
+        steps,
+        [(anonymous, 1, false), (surface, 2, true), (last, 1, false)]
+    );
+    assert_eq!((vmas.live_pages(), vmas.surface_pages()), (0, 0));
+    assert!(!vmas.contains(surface, surface + PAGE_SIZE));
+}
+
+#[test]
+fn the_size_of_a_surface_has_no_limit_but_the_user_region() {
+    assert_eq!(surface_len(1280, 800), Ok((FULL_SCREEN_BYTES, 1000)));
+    assert_eq!(surface_len(1281, 800), Ok((4_099_200, 1001)));
+    assert_eq!(surface_len(1, 1), Ok((4, 1)));
+    // 1 GiB, which is all the addresses there are.
+    assert_eq!(
+        surface_len(16_384, 16_384),
+        Ok((MAX_MAPPING_BYTES, 262_144))
+    );
+    for (width, height) in [
+        (0, 1),
+        (1, 0),
+        (16_384, 16_385),
+        (u64::MAX, 2),
+        ((1 << 62) + 1, 1),
+        ((1 << 63) + 1, 2),
+    ] {
+        assert_eq!(surface_len(width, height), Err(Errno::Invalid));
+    }
 }
 
 // --- shared-surface handle ABI (UAL-4b F3-2) ---------------------------------
@@ -1461,7 +1454,7 @@ fn surface_layout_refuses_unmapped_and_inconsistent_state() {
         Err(Errno::Invalid)
     );
     assert_eq!(
-        checked_surface_info(76, 34, pixel_len, MAX_SURFACE_PAGES_PER_MAPPING + 1, true,),
+        checked_surface_info(76, 34, pixel_len, usize::MAX, true),
         Err(Errno::Invalid)
     );
     assert_eq!(
@@ -1495,7 +1488,7 @@ fn surface_layout_refuses_dimension_and_page_rounding_overflow() {
 }
 
 #[test]
-fn surface_layout_pins_each_overflow_and_page_cap_clause_independently() {
+fn surface_layout_pins_each_overflow_clause_and_has_no_page_cap() {
     // width*height overflows: (2^63 + 1) * 2 wraps to 2 under a wrapping multiply.
     assert_eq!(
         checked_surface_info((1u64 << 63) + 1, 2, 8, 1, true),
@@ -1506,11 +1499,14 @@ fn surface_layout_pins_each_overflow_and_page_cap_clause_independently() {
         checked_surface_info((1u64 << 62) + 1, 1, 4, 1, true),
         Err(Errno::Invalid)
     );
-    // One page over the per-mapping cap: 1024001 * 1 * 4 = 4096004 bytes,
-    // which rounds up to 1001 pages of 4096 bytes (the cap is 1000 pages).
+    // More than a full screen, which was the largest once: 1024001 * 1 * 4 =
+    // 4096004 bytes, which rounds up to 1001 pages of 4096 bytes.
     assert_eq!(
         checked_surface_info(1024001, 1, 4096004, 1001, true),
-        Err(Errno::Invalid)
+        Ok(SurfaceInfo {
+            width: 1024001,
+            height: 1
+        })
     );
 }
 

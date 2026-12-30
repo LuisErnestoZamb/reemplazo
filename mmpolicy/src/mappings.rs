@@ -1,5 +1,5 @@
-//! The anonymous mappings of one process: a table without a fixed size (issue
-//! #94).
+//! The anonymous mappings of one process and its views of shared surfaces: a table
+//! without a fixed size (issues #94 and #90).
 //!
 //! A program that asks for memory in small pieces makes many mappings of one
 //! length, each right above the guard of the one before. They all have the same
@@ -7,6 +7,11 @@
 //! is, how long each one is, and how many there are. The page between two of
 //! them ([`MAPPING_GUARD_BYTES`]) stays unmapped and belongs to no mapping, and
 //! `munmap` still names one of them, which may cut a run in two.
+//!
+//! A surface is in the same table, so that both find free addresses in one place
+//! and can have again what the other released. Its requested length is 0
+//! ([`Mapping::is_surface`]), which no `mmap` or `munmap` can name: so a run is
+//! all surfaces or all anonymous, and `munmap` never releases a surface.
 //!
 //! The runs are in order of address, in blocks of [`BLOCK`] bytes that the kernel
 //! takes from the memory for programs ([`Memory`]). So the free memory is the
@@ -41,7 +46,8 @@ pub trait Memory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Run {
     base: u64,
-    /// Bytes that the program asked for, for each mapping, and those that it got.
+    /// Bytes that the program asked for, for each mapping (0: they are surfaces),
+    /// and those that it got.
     requested_len: u64,
     mapped_len: u64,
     count: u64,
@@ -105,6 +111,7 @@ impl Run {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mapping {
     pub base: u64,
+    /// 0 for a surface.
     pub requested_len: u64,
     pub mapped_len: u64,
 }
@@ -112,6 +119,11 @@ pub struct Mapping {
 impl Mapping {
     pub fn end(&self) -> Result<u64, Errno> {
         self.base.checked_add(self.mapped_len).ok_or(Errno::Fault)
+    }
+
+    /// Is it a view of a shared surface? Its frames are the surface's then.
+    pub const fn is_surface(&self) -> bool {
+        self.requested_len == 0
     }
 }
 

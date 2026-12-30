@@ -11,10 +11,9 @@ mod common;
 
 use common::{Set, new_set};
 use mmpolicy::{
-    Errno, KERNEL_STACK_BYTES, MAPPING_GUARD_BYTES, MAX_MAPPING_BYTES, MAX_SURFACE_SPAN_BYTES,
+    Errno, KERNEL_STACK_BYTES, MAPPING_GUARD_BYTES, MAX_MAPPING_BYTES,
     MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, RegionKind,
-    USER_REGION_BYTES, UnmapRequest, VmaSet, max_pt_frames_for_span,
-    max_table_frames_for_adjacent_spans, table_frame_inventory_admits,
+    USER_REGION_BYTES, UnmapRequest, VmaSet, max_pt_frames_for_span, table_frame_inventory_admits,
 };
 
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -111,8 +110,8 @@ fn std_elf_extents_and_runtime_demand_pin_the_page_caps() {
     assert_eq!(STD_LOADER_PAGES + STD_PEAK_ANONYMOUS, 20);
     assert_eq!(MAX_MAPPING_BYTES, USER_REGION_BYTES);
 
-    // The window is what the surfaces and the guard leave of the region.
-    assert_eq!(MAX_WINDOW_SPAN, (1024 - 16 - 2) * 1024 * 1024);
+    // The window, surfaces included, is what the guard leaves of the region.
+    assert_eq!(MAX_WINDOW_SPAN, (1024 - 2) * 1024 * 1024);
 }
 
 #[test]
@@ -162,59 +161,34 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
 }
 
 #[test]
-fn table_frame_bound_covers_unaligned_window_and_surface_and_fails_beyond_it() {
+fn table_frame_bound_covers_an_unaligned_window_and_fails_beyond_it() {
     const PT_SPAN: u64 = 512 * PAGE_SIZE;
-    const SURFACE_BYTES: u64 = MAX_SURFACE_SPAN_BYTES;
 
-    assert_eq!(SURFACE_BYTES, 16 * 1024 * 1024);
     assert_eq!(max_pt_frames_for_span(0), Some(0));
     assert_eq!(max_pt_frames_for_span(1), Some(1));
     assert_eq!(max_pt_frames_for_span(PAGE_SIZE), Some(2));
     assert_eq!(max_pt_frames_for_span(PT_SPAN), Some(2));
     assert_eq!(max_pt_frames_for_span(4 * 1024 * 1024), Some(3));
-    assert_eq!(max_pt_frames_for_span(SURFACE_BYTES), Some(9));
-    assert_eq!(
-        max_pt_frames_for_span(MAX_WINDOW_SPAN + SURFACE_BYTES),
-        Some(512)
-    );
+    assert_eq!(max_pt_frames_for_span(MAX_WINDOW_SPAN), Some(512));
     assert_eq!(max_pt_frames_for_span(u64::MAX), None);
 
     // The kernel starts mappings on page boundaries. Put the window's first
-    // page in a PT's last page, its worst aligned position. The 1006 MiB
-    // window touches PT 0 through 503; the adjacent 16 MiB surface band touches
-    // PT 503 through 511. They share one, so the worst case is 504 + 9 - 1.
+    // page in a PT's last page, its worst aligned position. The 1022 MiB
+    // window touches PT 0 through 511.
     let start = PT_SPAN - PAGE_SIZE;
     let window_last = (start + MAX_WINDOW_SPAN - 1) / PT_SPAN;
-    let surface_start = start + MAX_WINDOW_SPAN;
-    let surface_last = (surface_start + SURFACE_BYTES - 1) / PT_SPAN;
-    assert_eq!((start / PT_SPAN, window_last), (0, 503));
-    assert_eq!((surface_start / PT_SPAN, surface_last), (503, 511));
-    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 504 + 9 - 1);
+    assert_eq!((start / PT_SPAN, window_last), (0, 511));
     assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 512);
-    assert_eq!(
-        max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, SURFACE_BYTES),
-        Some(512)
-    );
-    assert!(table_frame_inventory_admits(MAX_WINDOW_SPAN, SURFACE_BYTES));
+    assert!(table_frame_inventory_admits(MAX_WINDOW_SPAN));
 
-    // The conservative any-byte-alignment helper charges one PT more for one
-    // page beyond the cumulative band. The predicate also refuses even one byte
-    // beyond the policy bound, although that byte alone would not increase the
-    // generic worst-alignment PT count. No policy-admitted layout can go past
-    // the count.
+    // One page beyond it needs one PT more, in the worst alignment of any byte. No
+    // window that the policy makes can go past the count.
     assert_eq!(
-        max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, SURFACE_BYTES + PAGE_SIZE),
+        max_pt_frames_for_span(MAX_WINDOW_SPAN + PAGE_SIZE),
         Some(513)
     );
-    assert!(!table_frame_inventory_admits(
-        MAX_WINDOW_SPAN,
-        SURFACE_BYTES + PAGE_SIZE
-    ));
-    assert!(!table_frame_inventory_admits(
-        MAX_WINDOW_SPAN,
-        SURFACE_BYTES + 1
-    ));
-    assert!(!table_frame_inventory_admits(u64::MAX, SURFACE_BYTES));
+    assert!(!table_frame_inventory_admits(MAX_WINDOW_SPAN + PAGE_SIZE));
+    assert!(!table_frame_inventory_admits(u64::MAX));
 
     // With the root, the PDPT and the PD they are all the tables that the region
     // can have, which is what the loader is allowed.
@@ -416,7 +390,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     };
 
     assert_eq!(size_of::<mmpolicy::Region>(), 32);
-    assert_eq!(VMA_BYTES, 48 + 19 * 32);
+    assert_eq!(VMA_BYTES, 40 + 17 * 32);
     const { assert!(VMA_BYTES <= 8 * 1024) };
 
     // --- structural pins: the page table/process stay in static scratch ------
@@ -471,6 +445,8 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         "let mut ptes = [",
         "let mut releases = [",
         "let mut captured = [",
+        // Nor has one for each page of a surface.
+        "UnsafeCell<[u64;",
     ] {
         assert!(
             !kernel_mm.contains(forbidden),

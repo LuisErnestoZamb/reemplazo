@@ -15,7 +15,6 @@ use mmpolicy::{
 use mmpolicy::priority::{Level, shows};
 
 use crate::gfx::compositor::{Client, Compositor, CompositorError, UserSurface};
-use crate::memory::Frame;
 
 use super::driver_work;
 use super::gfx_surface::{self, Surface};
@@ -41,15 +40,11 @@ fn inspect_surface(surface: &Surface) -> Result<SurfaceInfo, i64> {
         surface.width,
         surface.height,
         surface.pixel_len,
-        surface.pages,
+        surface.pages(),
         surface.mapped,
     )
     .map_err(|error| error.code())?;
-    let frames = surface.frames.get(..surface.pages).ok_or(EINVAL)?;
-    if frames
-        .iter()
-        .any(|&phys| phys == 0 || Frame::from_phys(phys).is_none())
-    {
+    if !surface.has_frames() {
         return Err(EINVAL);
     }
     Ok(info)

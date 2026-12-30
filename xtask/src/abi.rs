@@ -1288,9 +1288,17 @@ mod tests {
             "ipc",
             "fs",
             "gfx_surface",
+            "mm",
         ] {
             let source = code(&format!("kernel/src/userland/{file}.rs"));
-            for cap in ["MAX_PROCS", "MAX_SURFACES"] {
+            for cap in [
+                "MAX_PROCS",
+                "MAX_SURFACES",
+                "MAX_LIVE_SURFACES",
+                "MAX_SURFACE_",
+                "MAX_WIDTH",
+                "MAX_HEIGHT",
+            ] {
                 assert!(!source.contains(cap), "{file}.rs: {cap} is back");
             }
         }
@@ -1900,39 +1908,47 @@ mod mm_source {
              (slot line {slot_line}, TableLimit line {limit_line}, NoFrames line {alloc_line})"
         );
 
-        // Pin the behaviour as well as the names: both causes map to ENOMEM on
-        // the anonymous mmap path and on the surface preparation path. Bodies
-        // are inspected line by line rather than through a joined projection.
-        let arm = "Err(PrepareError::NoFrames | PrepareError::TableLimit) => {";
-        let arms = occurrences(&source, arm);
+        // Pin the behaviour as well as the names: both causes map to ENOMEM in the
+        // one function that maps a page, for `mmap` and for surfaces.
+        only_tail(
+            &source,
+            "Err(PrepareError::NoFrames | PrepareError::TableLimit) => return Err(ENOMEM),",
+        );
         assert_eq!(
-            arms.len(),
+            occurrences(&source, "PrepareError::TableLimit").len(),
             2,
-            "{KERNEL_MM}: expected exactly the mmap and surface PrepareError arms"
+            "{KERNEL_MM}: TableLimit is made in allocate_table and answered in map_page only"
         );
-        let mut mmap_arms = 0;
-        let mut surface_arms = 0;
-        for (arm_line, _) in arms {
-            let arm_end = closing_brace(&source, arm_line + 1);
-            let body = &source[arm_line + 1..arm_end];
-            let frees_frames = body.iter().any(|line| line.contains("memory::free("));
-            let returns = occurrences(body, "return Err(ENOMEM);").len();
-            match (frees_frames, returns) {
-                (true, 1) => mmap_arms += 1,
-                (false, 1) => surface_arms += 1,
-                _ => panic!(
-                    "{KERNEL_MM}: PrepareError arm at projected line {arm_line} no longer has a unique mmap/surface ENOMEM shape"
-                ),
-            }
+        assert_eq!(
+            occurrences(&source, "map_page(").len(),
+            3,
+            "{KERNEL_MM}: map_page, map_anonymous_page and map_surface"
+        );
+        // Whose frame it is after an error: `mmap` frees it, and a surface's stays
+        // with the registry.
+        let body = |marker: &str| {
+            let (start, _) = only_tail(&source, marker);
+            let end = source[start..]
+                .iter()
+                .position(|line| line == "}")
+                .unwrap_or_else(|| panic!("{KERNEL_MM}: {marker} has no end"));
+            source[start..start + end].to_vec()
+        };
+        let anonymous = body("fn map_anonymous_page(");
+        assert_eq!(
+            occurrences(&anonymous, "map_page(mm, root, page, frame)").len(),
+            1
+        );
+        assert_eq!(occurrences(&anonymous, "if mapped.is_err() {").len(), 1);
+        assert_eq!(occurrences(&anonymous, "memory::free(frame);").len(), 1);
+        for of_surface in ["fn map_surface(", "fn unmap_surface(", "fn unmap_view("] {
+            let body = body(of_surface);
+            assert!(body.len() > 1, "{KERNEL_MM}: {of_surface} is empty");
+            assert!(
+                occurrences(&body, "memory::free").is_empty(),
+                "{KERNEL_MM}: {of_surface} frees frames of the registry"
+            );
         }
-        assert_eq!(
-            mmap_arms, 1,
-            "{KERNEL_MM}: sys_mmap must map NoFrames and TableLimit to ENOMEM exactly once"
-        );
-        assert_eq!(
-            surface_arms, 1,
-            "{KERNEL_MM}: map_surface must map NoFrames and TableLimit to ENOMEM exactly once"
-        );
     }
 
     /// D-56 / packet 48: the kernel↔userland ABI version is a fourth fact
