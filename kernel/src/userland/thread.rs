@@ -69,7 +69,7 @@ struct Block {
 }
 
 /// The frames of a [`Block`], in one piece.
-const BLOCK_FRAMES: u64 = (core::mem::size_of::<Block>() as u64).div_ceil(FRAME_SIZE);
+pub(super) const BLOCK_FRAMES: u64 = (core::mem::size_of::<Block>() as u64).div_ceil(FRAME_SIZE);
 // The last one has room left. If this fails, each thread takes a frame more.
 const _: () = assert!(BLOCK_FRAMES == 5);
 const _: () = assert!(core::mem::align_of::<Block>() as u64 <= FRAME_SIZE);

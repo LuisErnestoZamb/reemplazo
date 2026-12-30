@@ -17,7 +17,7 @@ use mmpolicy::budget::Reserve;
 /// Frame size in bytes (x86-64 standard page).
 pub const FRAME_SIZE: u64 = 4096;
 /// Physical bytes trackable by this allocator (matches the identity map).
-const TRACKED_BYTES: u64 = 4 << 30;
+pub const TRACKED_BYTES: u64 = 4 << 30;
 const TOTAL_FRAMES: u64 = TRACKED_BYTES / FRAME_SIZE;
 const WORD_COUNT: usize = (TOTAL_FRAMES / 64) as usize; // 128 KiB bitmap
 

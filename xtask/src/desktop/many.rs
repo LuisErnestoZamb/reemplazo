@@ -11,7 +11,7 @@ use super::*;
 pub(crate) const LABEL: &str = "desktop-many";
 /// The issue asks for this many.
 const WANTED: usize = 40;
-/// With DEVICES and TESTAPP, all the places that the desktop leaves.
+/// More than fit in [`MEMORY`], and in one menu.
 const COPIES: usize = 60;
 /// Of each of two programs, opened and closed.
 const ROUNDS: usize = 100;
@@ -19,7 +19,7 @@ const ENOMEM: i64 = -12;
 
 /// The usual machine of the lanes has 256 MiB, where every program of this image
 /// fits: the desktop keeps 148 rows, so a window takes some 780 frames. With
-/// this much some fifty fit, and the memory is over before the places are.
+/// this much some fifty fit.
 pub(super) const MEMORY: &str = "216M";
 
 /// Make a QEMU command line one of a machine with this much `memory`.

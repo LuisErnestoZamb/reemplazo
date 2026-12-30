@@ -18,6 +18,8 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
+use alloc::vec::Vec;
+
 use mmpolicy::{
     MAX_LIVE_SURFACES, MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_PROCESS, PAGE_SIZE,
     SURFACE_HANDLE_INDEX_MASK, surface_handle_decode, surface_handle_encode,
@@ -27,7 +29,6 @@ use mmpolicy::{
 use crate::gfx::Surface as GfxSurface;
 use crate::memory::{self, Frame};
 
-use super::process::MAX_PROCS;
 use super::sched;
 use super::syscall::mm;
 use super::syscall::{EINVAL, ENOENT, ENOMEM, EPERM};
@@ -50,13 +51,9 @@ pub const NR_GFX_FRAMEBUFFER_SIZE: u64 = 79;
 const MAX_WIDTH: u64 = 1280;
 const MAX_HEIGHT: u64 = 800;
 const BYTES_PER_PIXEL: u64 = 4;
-/// Every process but the idle one at its own limit, so that no process can
-/// take from another what it may have.
-const MAX_SURFACES: usize = (MAX_PROCS - 1) * MAX_LIVE_SURFACES;
 
 const _: () = assert!(MAX_WIDTH * MAX_HEIGHT * BYTES_PER_PIXEL == 1000 * PAGE_SIZE);
 const _: () = assert!(MAX_SURFACE_PAGES_PER_MAPPING == 1000);
-const _: () = assert!(MAX_SURFACES <= SURFACE_HANDLE_INDEX_MASK as usize);
 
 /// One live surface. Zero physical addresses are unused slots; every live
 /// prefix entry was returned by memory::alloc_zeroed_for_program and is below 4 GiB.
@@ -117,19 +114,30 @@ struct Entry {
 }
 
 struct RegistryState {
-    entries: [Entry; MAX_SURFACES],
+    /// As many as were ever live at once: a slot stays for its generation.
+    entries: Vec<Entry>,
 }
 
 impl RegistryState {
     const fn new() -> Self {
         Self {
-            entries: [const {
-                Entry {
-                    surface: None,
-                    generation: 0,
-                }
-            }; MAX_SURFACES],
+            entries: Vec::new(),
         }
+    }
+
+    /// One more free slot. `None`: there is no memory, or no handle for it.
+    fn grow(&mut self) -> Option<usize> {
+        let index = self.entries.len();
+        if index > SURFACE_HANDLE_INDEX_MASK as usize
+            || !proctable::room_for_one(&mut self.entries, crate::heap::admits_for_program)
+        {
+            return None;
+        }
+        self.entries.push(Entry {
+            surface: None,
+            generation: 0,
+        });
+        Some(index)
     }
 
     fn live(&self) -> impl Iterator<Item = &Surface> {
@@ -303,11 +311,12 @@ fn sys_create(width: u64, height: u64) -> i64 {
         {
             return None;
         }
-        // Full slots and permanently generation-exhausted slots are both
-        // resource exhaustion; neither may produce a wrapped handle.
-        state.entries.iter().position(|entry| {
+        // Neither a live slot nor one whose generations are over is used: a
+        // handle never wraps. Without any other the registry grows.
+        let free = state.entries.iter().position(|entry| {
             entry.surface.is_none() && surface_handle_generation_is_usable(entry.generation)
-        })
+        });
+        free.or_else(|| state.grow())
     };
     if IrqGuard::new().with_state(free_slot).is_none() {
         return ENOMEM;

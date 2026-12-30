@@ -1,15 +1,18 @@
-//! What the kernel keeps for each process, in one block of the heap (issue
-//! #68). It exists from `sched::spawn_with_stack` until the process is reaped,
-//! so a process that does not exist costs one pointer, and one that cannot
-//! have all of it is not made.
+//! What the kernel keeps for each process, in one block of frames (issue #68).
+//! They are asked for as the program's own are, so the free memory is the only
+//! limit of how many processes there are (issue #93). A block exists from
+//! `sched::spawn_with_stack` until the process is reaped, so a slot without a
+//! process costs a few bytes in the tables, and a process that cannot have all
+//! of it is not made.
 //!
 //! The table of the blocks is protected by interrupts being off, on the one
 //! processor: system calls, faults and the boot path change it, and the timer
 //! tick only reads the part that `sched` guards.
 
-use core::alloc::Layout;
 use core::ops::{Deref, DerefMut};
-use core::ptr::{NonNull, addr_of_mut};
+use core::ptr::{NonNull, addr_of, addr_of_mut};
+
+use alloc::vec::Vec;
 
 use fdtable::stdio::StdTable;
 use mmpolicy::access::Roots;
@@ -17,9 +20,11 @@ use mmpolicy::access::Roots;
 use super::fs::OpenFile;
 use super::ipc::Inbox;
 use super::launch::Launch;
-use super::process::{MAX_FDS, MAX_PROCS, Process, decode_pid};
+use super::process::{MAX_FDS, Process, decode_pid};
 use super::syscall::d5b::AlignedMappings;
 use super::syscall::mm::ProcessMm;
+use crate::heap;
+use crate::memory::{self, FRAME_SIZE, Frame};
 
 #[repr(C)]
 struct Block {
@@ -33,12 +38,51 @@ struct Block {
     stdio: StdTable,
 }
 
-/// By slot. The owner of each block is its [`Owned`], in `sched`.
-static mut BLOCKS: [Option<NonNull<Block>>; MAX_PROCS] = [None; MAX_PROCS];
+/// The frames of a [`Block`], in one piece.
+pub(super) const BLOCK_FRAMES: u64 = (size_of::<Block>() as u64).div_ceil(FRAME_SIZE);
+const _: () = assert!(align_of::<Block>() as u64 <= FRAME_SIZE);
+
+/// By slot. The owner of each block is its [`Owned`], in `sched`. It grows when
+/// a process gets a slot past its end, and nothing refers into it then: whoever
+/// reads it copies the pointer.
+static mut BLOCKS: Vec<Option<NonNull<Block>>> = Vec::new();
+
+fn blocks() -> &'static [Option<NonNull<Block>>] {
+    // SAFETY: interrupts are off on the one processor (module documentation),
+    // and the callers, all in this module, are done with it before `new` or
+    // `drop` changes the table.
+    unsafe { &*addr_of!(BLOCKS) }
+}
 
 fn block(slot: usize) -> Option<NonNull<Block>> {
-    // SAFETY: a copy of one word, with interrupts off (module documentation).
-    unsafe { (*addr_of_mut!(BLOCKS)).get(slot).copied().flatten() }
+    blocks().get(slot).copied().flatten()
+}
+
+/// One past the last slot that a process ever had.
+pub(super) fn count() -> usize {
+    blocks().len()
+}
+
+/// Make the table long enough for `slot`. `false`: there is no memory.
+#[inline(never)] // seldom used: keep it out of the frame of `Owned::new`
+fn reach(slot: usize) -> bool {
+    // SAFETY: as in `blocks`, and this is the only reference to it.
+    let blocks = unsafe { &mut *addr_of_mut!(BLOCKS) };
+    while blocks.len() <= slot {
+        if !proctable::room_for_one(blocks, heap::admits_for_program) {
+            return false;
+        }
+        blocks.push(None);
+    }
+    true
+}
+
+fn set_block(slot: usize, block: Option<NonNull<Block>>) {
+    // SAFETY: as in `reach`.
+    let blocks = unsafe { &mut *addr_of_mut!(BLOCKS) };
+    if let Some(place) = blocks.get_mut(slot) {
+        *place = block;
+    }
 }
 
 /// The scheduler's hold on a block. It reads as the [`Process`] in it; the
@@ -53,20 +97,26 @@ impl Owned {
     #[inline(never)] // its frame holds a `Process`: keep it out of the callers'
     pub(super) fn new(process: Process) -> Option<Self> {
         let slot = process.slot as usize;
-        let block: NonNull<Block> = crate::heap::alloc_for_program(Layout::new::<Block>())?.cast();
+        if !reach(slot) {
+            return None;
+        }
+        let start = memory::alloc_contiguous_for_program(BLOCK_FRAMES)?;
+        let block = NonNull::new(start as *mut Block)?;
         let at = block.as_ptr();
-        // SAFETY: a new allocation of this layout that nobody else knows. All
-        // zeros is a value of `Inbox`, `OpenFile`, `AlignedMappings`,
-        // `Roots` and `StdTable`: they are numbers, `bool`s and atomics, and it
-        // says closed, unused, empty and the console. The other parts get theirs here, before anybody
-        // reads them.
+        // SAFETY: new frames in one piece, as many as a block needs and aligned
+        // for it, that nobody else knows. They are below 4 GiB, which every page
+        // table maps for ring 0 at its own address. All zeros is a value of
+        // `Inbox`, `OpenFile`, `AlignedMappings`, `Roots` and `StdTable`: they
+        // are numbers, `bool`s and atomics, and it says closed, unused, empty
+        // and the console. The other parts get theirs here, before anybody reads
+        // them.
         unsafe {
             core::ptr::write_bytes(at, 0, 1);
             addr_of_mut!((*at).process).write(process);
             addr_of_mut!((*at).mm).write(ProcessMm::EMPTY);
             addr_of_mut!((*at).launch).write(Launch::NONE);
-            (*addr_of_mut!(BLOCKS))[slot] = Some(block);
         }
+        set_block(slot, Some(block));
         Some(Self { slot, block })
     }
 }
@@ -92,15 +142,20 @@ impl Drop for Owned {
     /// Its threads must have ended. Never in an interrupt handler (the heap's
     /// rule).
     fn drop(&mut self) {
-        // SAFETY: allocated by `new` with this layout. The table forgets it
-        // first, with interrupts off, and who borrows a part does so for one
+        set_block(self.slot, None);
+        // SAFETY: made by `new`. The table has just forgotten it, with
+        // interrupts off, and who borrows a part does so for one
         // system call in which no process is reaped. Of its parts only `launch` has
         // memory of its own, when the process ended before it loaded itself, once
         // the threads have ended; `new` wrote it, and it is not used again.
         unsafe {
-            (*addr_of_mut!(BLOCKS))[self.slot] = None;
             addr_of_mut!((*self.block.as_ptr()).launch).drop_in_place();
-            alloc::alloc::dealloc(self.block.as_ptr().cast(), Layout::new::<Block>());
+        }
+        let start = self.block.as_ptr() as u64;
+        for index in 0..BLOCK_FRAMES {
+            if let Some(frame) = Frame::from_phys(start + index * FRAME_SIZE) {
+                memory::free(frame);
+            }
         }
     }
 }

@@ -27,7 +27,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 use super::driver_work::is_desktop;
-use super::process::{MAX_FDS, MAX_PROCS, decode_pid};
+use super::process::{MAX_FDS, PIDS, decode_pid};
 use super::sched::current_pid;
 use super::slots;
 use super::spawn::EBUSY;
@@ -82,9 +82,9 @@ const FLAG_MASK: u64 = ACCESS_MASK | O_CREAT | O_EXCL | O_TRUNC | O_APPEND;
 /// Fds are tagged so a random integer (including 0/1/2 from the console
 /// ABI) can never alias a volume descriptor.
 const FD_TAG: u64 = 0x4000_0000;
-// The descriptors of every process, one after another, end before the IPC
-// handles, which are the next tag.
-const _: () = assert!(FD_TAG + (MAX_PROCS * MAX_FDS) as u64 <= super::ipc::IPC_TAG);
+// The descriptors of all processes that can have a PID, one after another, end
+// before the IPC handles, which are the next tag.
+const _: () = assert!(FD_TAG + (PIDS.places() * MAX_FDS) as u64 <= super::ipc::IPC_TAG as u64);
 
 /// One entry in the kernel-owned open file table, a part of each process's
 /// block (`slots.rs`), whose zeros close them all. Nothing here is ever exposed
@@ -113,7 +113,7 @@ fn encode_fd(index: usize) -> u64 {
 
 /// Every descriptor of every process.
 fn all() -> impl Iterator<Item = &'static OpenFile> {
-    (0..MAX_PROCS).filter_map(slots::files).flatten()
+    (0..slots::count()).filter_map(slots::files).flatten()
 }
 
 fn find_fd(fd: u64, pid: u32) -> Option<&'static OpenFile> {
@@ -122,7 +122,7 @@ fn find_fd(fd: u64, pid: u32) -> Option<&'static OpenFile> {
     }
     let index = (fd - FD_TAG) as usize;
     let entry = slots::files(index / MAX_FDS)?.get(index % MAX_FDS)?;
-    // Compare against the PID slot (lower 8 bits of the PID), not the full encoded PID
+    // Compare against the PID's slot, not the full encoded PID
     let (slot_decoded, _generation) = decode_pid(pid);
     if entry.used.load(Ordering::Relaxed) == 0 || entry.pid.load(Ordering::Relaxed) != slot_decoded
     {
@@ -656,7 +656,8 @@ pub(super) fn has_unsaved(pid: u32) -> bool {
 
 fn open_files(pid: u32) -> impl Iterator<Item = &'static OpenFile> {
     let (slot, _generation) = decode_pid(pid);
-    all().filter(move |entry| {
+    let files = slots::files(slot as usize).into_iter().flatten();
+    files.filter(move |entry| {
         entry.pid.load(Ordering::Relaxed) == slot && entry.used.load(Ordering::Relaxed) != 0
     })
 }

@@ -52,7 +52,7 @@ All in Rust:
 | `ahci-wire/`, `sky2-wire/`, `usbwire/` | `no_std` wire-level driver logic |
 | `fat/`, `gptwire/` | FAT16 reader/writer/formatter, GPT reader/writer |
 | `git-pack/`, `git-pktline/`, `git-store/` | Packfile v2 decode/encode, pkt-line, local git object store |
-| `ssh-wire/`, `aiwire/`, `editorbuf/`, `fontkit/`, `fdtable/`, `mmpolicy/` | Protocol, editor, font, descriptor, and memory-policy crates |
+| `ssh-wire/`, `aiwire/`, `editorbuf/`, `fontkit/`, `fdtable/`, `proctable/`, `mmpolicy/` | Protocol, editor, font, descriptor, process-table, and memory-policy crates |
 | `iso/`, `tools/` | Bootable ISO assembly; Docker image with grub + xorriso + qemu |
 | `docs/syscall-abi.md` | The syscall table (checked by `cargo xtask check`) |
 

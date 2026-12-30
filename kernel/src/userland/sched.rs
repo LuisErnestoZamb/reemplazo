@@ -17,11 +17,10 @@
 
 #![allow(dead_code)]
 
+use crate::heap;
 use crate::idt::Frame as InterruptFrame;
 use crate::memory::USER_STACK_SIZE;
-use crate::userland::process::{
-    MAX_FREE_FRAMES, MAX_PROCS, PID_GENERATION_MAX, Process, State, decode_pid, encode_pid,
-};
+use crate::userland::process::{MAX_FREE_FRAMES, PIDS, Process, State, decode_pid, encode_pid};
 use crate::userland::slots::Owned;
 use crate::userland::syscall::mm::{self, LoaderLayout};
 use crate::userland::syscall::{EAGAIN, ENOMEM};
@@ -30,6 +29,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use mmpolicy::priority::{self, Choice, Claim, Level, Loan, Lock, Share, Wake};
 use mmpolicy::threads;
+use proctable::{FIRST_PLACES, Table};
 
 /// How many ticks of 10 ms a thread that computes keeps the processor.
 pub(super) const QUANTUM_TICKS: u32 = priority::QUANTUM;
@@ -71,9 +71,8 @@ pub(crate) fn reboot_on_exit() {
 
 /// All scheduler state. PID0 is slot 0 and its thread runs after [`reset`].
 struct Scheduler {
-    procs: [Option<Owned>; MAX_PROCS],
-    /// By slot, that of the next process in it.
-    generations: [u32; MAX_PROCS],
+    /// By slot. It only grows in [`spawn_with_stack`], never in the tick.
+    procs: Table<Owned>,
     current_pid: u32,
     /// How often a thread has left the processor.
     turns: u64,
@@ -93,8 +92,7 @@ type Pick = (usize, u32);
 impl Scheduler {
     const fn new() -> Self {
         Self {
-            procs: [const { None }; MAX_PROCS],
-            generations: [0; MAX_PROCS],
+            procs: Table::new(PIDS),
             current_pid: 0,
             turns: 0,
             since: 0,
@@ -109,7 +107,7 @@ impl Scheduler {
     /// This is the fail-closed check: no generation match means no access.
     fn proc(&self, pid: u32) -> Option<&Process> {
         let (slot, generation) = decode_pid(pid);
-        let p = self.procs.get(slot as usize)?.as_ref()?;
+        let p = self.procs.get(slot as usize)?;
         if p.generation != generation {
             return None;
         }
@@ -118,7 +116,7 @@ impl Scheduler {
 
     fn proc_mut(&mut self, pid: u32) -> Option<&mut Process> {
         let (slot, generation) = decode_pid(pid);
-        let p = self.procs.get_mut(slot as usize)?.as_mut()?;
+        let p = self.procs.get_mut(slot as usize)?;
         if p.generation != generation {
             return None;
         }
@@ -131,7 +129,7 @@ impl Scheduler {
     }
 
     fn alive(&self) -> impl Iterator<Item = &Process> {
-        let processes = self.procs.iter().flatten().map(|owned| &**owned);
+        let processes = self.procs.iter().map(|owned| &**owned);
         processes.filter(|process| process.is_alive())
     }
 
@@ -195,21 +193,19 @@ impl Scheduler {
             .any(|thread| (1..u64::MAX).contains(&thread.wake_tick))
     }
 
-    /// A slot without a process, or with one that has ended, but not PID0's.
-    fn find_free_slot(&self) -> Option<usize> {
-        (1..MAX_PROCS).find(|&slot| {
-            self.generations[slot] <= PID_GENERATION_MAX
-                && self.procs[slot].as_ref().is_none_or(|p| !p.is_alive())
-        })
-    }
-
     /// PID0.
     fn idle(&mut self) -> &mut Process {
-        match &mut self.procs[0] {
+        match self.procs.get_mut(0) {
             Some(process) => process,
             None => fatal("there is no idle process"),
         }
     }
+}
+
+/// Such a process gives its slot to the next one, also when nobody has reaped
+/// it. PID0's is never given away.
+fn is_over(process: &Owned) -> bool {
+    !process.is_alive()
 }
 
 static mut SCHED: Scheduler = Scheduler::new();
@@ -387,18 +383,21 @@ fn reset() {
     let _guard = IrqGuard::lock();
     let cr3 = read_cr3();
     let s = sched_mut();
-    for place in &mut s.procs {
-        if let Some(process) = place {
-            process.end_threads(|_| true);
-        }
-        *place = None;
+    for process in s.procs.iter_mut() {
+        process.end_threads(|_| true);
     }
-    s.generations = [0; MAX_PROCS];
+    s.procs.clear();
     let Some(mut thread) = OwnedThread::new(0, QUANTUM_TICKS) else {
         fatal("no memory for the first kernel stack");
     };
     thread.state = ThreadState::Running;
-    s.procs[0] = Owned::new(Process::new(encode_pid(0, 0), cr3, 0, 0));
+    let idle = Owned::new(Process::new(encode_pid(0, 0), cr3, 0, 0));
+    // The first place of a table without any.
+    let place = s.procs.free_place(is_over, heap::admits_for_program);
+    let (Some(idle), Some((0, 0))) = (idle, place) else {
+        fatal("no memory for the idle process");
+    };
+    s.procs.put(0, idle);
     s.idle().threads.push(thread);
     s.current_pid = 0;
     NEED_RESCHED.store(false, Ordering::Release);
@@ -431,7 +430,7 @@ pub fn spawn(entry: u64, cr3_phys: u64) -> Option<u32> {
 }
 
 /// Allocate a PCB and synthesize its first frame on its own kernel stack.
-/// Returns `None` when the table is full or there is no memory, and then
+/// Returns `None` when there is no memory or no PID ([`spawn_errno`]), and then
 /// nothing is left of it — never panics. The caller must have prepared `cr3_phys` (the ELF-loader
 /// milestone) and `user_stack_top`.
 ///
@@ -441,12 +440,11 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     let _guard = IrqGuard::lock();
     let s = sched_mut();
 
-    // Find a free slot for spawning (excluding PID0).
-    let slot = s.find_free_slot()?;
-
-    let encoded_pid = encode_pid(slot as u32, s.generations[slot]);
+    // A free slot, or a new one at the end of the table.
+    let (slot, generation) = s.procs.free_place(is_over, heap::admits_for_program)?;
+    let encoded_pid = encode_pid(slot as u32, generation);
     // One that ended and nobody has reaped loses its place.
-    s.procs[slot] = None;
+    drop(s.procs.take(slot));
     let process = Process::new(encoded_pid, cr3_phys, entry, user_stack_top);
     let mut process = Owned::new(process)?;
     let mut thread = OwnedThread::new(0, QUANTUM_TICKS)?;
@@ -467,18 +465,19 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
         process.user_map_base = map_base;
         process.brk_end = brk_end;
     }
-    s.procs[slot] = Some(process);
-    s.generations[slot] += 1;
+    s.procs.put(slot, process);
     Some(encoded_pid)
 }
 
-/// Why [`spawn_with_stack`] has just answered `None`.
+/// Why [`spawn_with_stack`] has just answered `None`: `ENOMEM`, or `EAGAIN` when
+/// no PID is left, which takes more processes than the memory holds or billions
+/// of them one after another.
 pub(super) fn spawn_errno() -> i64 {
     let _guard = IrqGuard::lock();
-    if sched_mut().find_free_slot().is_some() {
-        ENOMEM
-    } else {
+    if sched_mut().procs.is_used_up(is_over) {
         EAGAIN
+    } else {
+        ENOMEM
     }
 }
 
@@ -665,7 +664,7 @@ pub fn reap_pcb(pid: u32) {
     let s = sched_mut();
     // proc() validates the generation, so a stale PID is safely rejected
     if s.proc(pid).is_some_and(|p| p.state == State::Exited) {
-        s.procs[decode_pid(pid).0 as usize] = None;
+        drop(s.procs.take(decode_pid(pid).0 as usize));
     }
     // All of its memory, before anybody counts what is free.
     thread::free_retired();
@@ -692,7 +691,7 @@ fn install_frame(pid: u32, frame: *mut InterruptFrame) -> bool {
 #[inline(never)] // a row of the stack budget gate
 fn resume_context(s: &mut Scheduler, next: Choice<Pick>) -> Option<*mut InterruptFrame> {
     let (slot, tid) = next.who;
-    let process = s.procs.get_mut(slot)?.as_mut()?;
+    let process = s.procs.get_mut(slot)?;
     let pid = process.pid;
     process.active_tid = tid;
     let user = process.user_entry != 0;
@@ -1006,8 +1005,8 @@ fn prove_yield(from_frame: *mut InterruptFrame, expected: u32) {
 fn finish_proofs() {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
-    for slot in 1..MAX_PROCS {
-        if let Some(pid) = s.procs[slot].as_ref().map(|process| process.pid) {
+    for slot in 1..s.procs.len() {
+        if let Some(pid) = s.procs.get(slot).map(|process| process.pid) {
             publish_exited(s, pid);
         }
     }
@@ -1498,22 +1497,39 @@ pub fn prove() {
     }
 
     reset();
-    prove_slots_come_back();
+    prove_the_table_grows();
     reset();
     serial_println!("SCHED_OK"); // machine-checked by `cargo xtask smoke`
 }
 
-/// A slot that was reaped can be used again: more processes than there are
-/// slots, one after another.
-fn prove_slots_come_back() {
-    for _ in 0..=MAX_PROCS {
-        let Some(pid) = spawn(0x3000, read_cr3()) else {
-            fatal("slot proof: spawn refused");
-        };
-        if !exit(pid) {
-            fatal("slot proof: exit refused");
+/// More processes at once than the table has places when it is new, each of them
+/// found by its PID, and then again as many in the same places, with other PIDs.
+fn prove_the_table_grows() {
+    // With PID0 one more than the first places.
+    const COUNT: usize = FIRST_PLACES;
+    let mut last = [0; COUNT];
+    for _ in 0..2 {
+        for (index, last) in last.iter_mut().enumerate() {
+            let Some(pid) = spawn(0x3000, read_cr3()) else {
+                fatal("table proof: spawn refused");
+            };
+            if decode_pid(pid).0 as usize != index + 1 || pid == *last {
+                fatal("table proof: the wrong PID");
+            }
+            *last = pid;
         }
-        reap_pcb(pid);
+        if !last.iter().all(|&pid| process_is_live(pid)) {
+            fatal("table proof: a process was lost");
+        }
+        for &pid in &last {
+            if !exit(pid) {
+                fatal("table proof: exit refused");
+            }
+            reap_pcb(pid);
+        }
+        if last.iter().any(|&pid| process_is_live(pid)) {
+            fatal("table proof: a stale PID finds a process");
+        }
     }
 }
 

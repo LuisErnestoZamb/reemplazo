@@ -499,14 +499,16 @@ the table above records.
   in the child. The arguments go at the bottom of its stack: `argv` may have as
   many as fit in a quarter of it (16 KiB, with the NUL after each), and nothing is
   cut off. The same holds for `spawn` (22) and `spawn_stdio` (94). `ENOEXEC`: not a valid ELF.
-  `EAGAIN`: the process or child table is full. `EIO`: the disk did not give the
+  `EAGAIN`: there is no PID for it. `EIO`: the disk did not give the
   file. `ENOMEM`: no memory. A program of the store is read by its own process,
   after the call answered (`kernel/src/userland/launch.rs`), so that a slow disk
   does not stop the caller: only `ENOENT`, `E2BIG` for the file's size or the
   arguments, `EAGAIN` and `ENOMEM` for its process come from the call, and the others are that process's exit code. `EPERM` is only for a path that leaves the volume.
-  `EAGAIN` means that all 64 places for processes are taken (one is the
-  kernel's), and `ENOMEM` that there is no memory for one more.
-  Number 22 keeps its own answers (`EPERM` for a full table, `EINVAL` for the rest).
+  There is no limit of the number of processes: the table grows while there is
+  memory for programs, and `ENOMEM` means that there is none for one more.
+  `EAGAIN` means that no PID is left, which takes more processes than the memory
+  can hold, or billions of them one after another.
+  Number 22 keeps its own answers (`EPERM` without a PID, `EINVAL` for the rest).
 - **81 `app_list`** writes the names of the store's programs in order, each
   followed by a line feed and without `.ELF`. There are at most 64, so 576 bytes
   are always enough; a buffer that is too small is `EINVAL` and stays untouched.
@@ -710,7 +712,7 @@ the table above records.
 | `-5` | `EIO` | `kernel/src/userland/syscall.rs` | the disk did not take the change (`close`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`); it stays in memory and is tried again with the next change — or the disk did not give a program's file (`spawn_path`), or the machine did not go off (`power_off`) |
 | `-7` | `E2BIG` | `kernel/src/userland/syscall.rs` | the program is larger than the limits (`spawn_path`), or its arguments do not fit in its stack (`spawn`, `spawn_path`, `spawn_stdio`) |
 | `-8` | `ENOEXEC` | `kernel/src/userland/syscall.rs` | the file is not a valid ELF program (`spawn_path`) |
-| `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired, or the process table is full (`spawn_path`) |
+| `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired, or there is no PID for a process (`spawn_path`) |
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
 | `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no such file or parent directory (`open`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`), or no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
@@ -802,8 +804,8 @@ typed wrappers: `write_str`, `write`, `write_raw`, `exit`, `yield_now`/`r#yield`
 helpers sit beside them and
 are not syscall wrappers: `stat_size` (the `size` field of a `Stat` record),
 `dirent_name` (one `Readdir` record's name), `ipc_handle` (the opaque inbox
-handle for a pid — the kernel encodes only the low PID **slot**, so the
-generation bits of a recycled pid never enter the handle),
+handle for a pid — `0x5000_0000`, with the pid's low byte in bits 0–7 and its other
+24 bits in bits 32–55, so a recycled slot has another handle),
 and `EventRecord::from_bytes` (one fixed event record,
 including kind/flags/reserved-field validation).
 

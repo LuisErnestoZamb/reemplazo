@@ -474,7 +474,7 @@ fn rollback_surface_committed(start: u64, committed: usize, ptes: &[u64]) {
 /// allocator's live state, including holes left by `munmap`. Every failure
 /// clears the snapshot instead of retaining a previous process's access.
 ///
-/// Indexes the per-PID table by slot (lower 8 bits of pid) and validates
+/// Indexes the per-PID table by slot (from the PID) and validates
 /// that the stored generation matches the live PCB's generation.
 #[inline(never)] // a row of the stack budget gate
 pub(in crate::userland) fn publish_process(pid: u32, root_phys: u64, layout: Option<LoaderLayout>) {

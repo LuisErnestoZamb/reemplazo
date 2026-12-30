@@ -24,17 +24,21 @@
 //!
 //! plus the two `mod` lines in `userland/mod.rs`. Everything here is
 //! fail-closed: every user pointer goes through [`super::userptr`], paths go
-//! through the volume's validator, handles are opaque and all counters are
-//! compile-time bounded. No heap, no `unwrap`, no panicking arithmetic.
+//! through the volume's validator and handles are opaque. No `unwrap`, no
+//! panicking arithmetic; the only heap is that of the child records, which are
+//! as many as there is memory for (issue #93).
 
+use core::alloc::Layout;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::ptr::{addr_of_mut, null_mut};
+use core::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 
 use super::apps;
 use super::launch;
 use super::load::LoadError;
 use super::pipe::{self, Stdio};
-use super::process::MAX_PROCS;
 use super::sched::{self, current_pid};
 use super::syscall::{E2BIG, EAGAIN, EFAULT, EINVAL, ENOENT, ENOEXEC, ENOMEM, EPERM};
 use super::userptr;
@@ -109,8 +113,8 @@ const ARGV_STRINGS_CAP: usize = USER_STACK_SIZE as usize / 4;
 const _: () = assert!(ARGS_HEADER_LEN + 3 * ARGV_STRINGS_CAP <= userptr::MAX_IO_LEN);
 const _: () = assert!(ARGS_HEADER_LEN + 3 * ARGV_STRINGS_CAP <= u16::MAX as usize);
 
-/// One child record. `pid == 0` means free; the table is indexed by slot, not
-/// by pid, so a stale pid can never alias another parent's child.
+/// One child record. `pid == 0` means free. It is found by its whole pid, so a
+/// stale pid can never alias another parent's child.
 struct Child {
     pid: AtomicU32,
     parent: AtomicU32,
@@ -142,7 +146,60 @@ const CHILD_ALIVE: u8 = 1;
 const CHILD_EXITED: u8 = 2;
 const CHILD_REAPED: u8 = 3;
 
-static CHILDREN: [Child; MAX_PROCS] = [const { Child::new() }; MAX_PROCS];
+/// Child records in one piece of memory, and the next piece.
+struct Children {
+    records: [Child; proctable::FIRST_PLACES],
+    next: AtomicPtr<Children>,
+}
+
+impl Children {
+    const fn new() -> Self {
+        Self {
+            records: [const { Child::new() }; proctable::FIRST_PLACES],
+            next: AtomicPtr::new(null_mut()),
+        }
+    }
+
+    fn next(&self) -> Option<&'static Self> {
+        // SAFETY: null, or a piece that `add_records` filled before it stored
+        // the pointer, and that is never freed. It is only atomics, so shared
+        // references are all that anybody has.
+        unsafe { self.next.load(Ordering::Acquire).as_ref() }
+    }
+}
+
+/// The first piece. More come when all of its records are taken, and stay for
+/// the next time: a reference to a record is good for ever.
+static CHILDREN: Children = Children::new();
+
+fn pieces() -> impl Iterator<Item = &'static Children> {
+    core::iter::successors(Some(&CHILDREN), |piece| piece.next())
+}
+
+fn children() -> impl Iterator<Item = &'static Child> {
+    pieces().flat_map(|piece| &piece.records)
+}
+
+/// Another piece of free records, and the first of them. `None` without memory.
+#[inline(never)] // a row of the stack budget gate
+fn add_records() -> Option<&'static Child> {
+    let last = pieces().last()?;
+    let new = crate::heap::alloc_for_program(Layout::new::<Children>())?.cast::<Children>();
+    let at = new.as_ptr();
+    // SAFETY: a new allocation of this layout that nobody else knows. Both of its
+    // fields are written here, before anybody can reach it, one record at a time:
+    // a whole piece is too large for this stack.
+    unsafe {
+        let records = addr_of_mut!((*at).records).cast::<Child>();
+        for index in 0..proctable::FIRST_PLACES {
+            records.add(index).write(Child::new());
+        }
+        addr_of_mut!((*at).next).write(AtomicPtr::new(null_mut()));
+    }
+    // System calls and the boot path, one at a time: nobody else added one.
+    last.next.store(at, Ordering::Release);
+    last.next()?.records.first()
+}
 
 /// Reap the exited children whose parent is gone: nobody is left to wait for
 /// them. It runs when any process ends, waits or starts another.
@@ -156,7 +213,7 @@ static CHILDREN: [Child; MAX_PROCS] = [const { Child::new() }; MAX_PROCS];
 /// `#[inline(never)]`: a row of the stack budget gate.
 #[inline(never)]
 fn reap_orphans() {
-    for child in CHILDREN.iter() {
+    for child in children() {
         if child.pid.load(Ordering::Relaxed) != 0
             && child.state.load(Ordering::Acquire) == CHILD_EXITED
             && !sched::process_is_live(child.parent.load(Ordering::Relaxed))
@@ -168,15 +225,17 @@ fn reap_orphans() {
     }
 }
 
-fn free_slot() -> Option<usize> {
+/// A free record. `None`: there is no memory for one more.
+#[inline(always)] // so that the stack budget gate sees who calls `add_records`
+fn free_record() -> Option<&'static Child> {
     reap_orphans();
-    CHILDREN
-        .iter()
-        .position(|c| c.pid.load(Ordering::Relaxed) == 0)
+    children()
+        .find(|c| c.pid.load(Ordering::Relaxed) == 0)
+        .or_else(add_records)
 }
 
 fn find_child(parent: u32, pid: u32) -> Option<&'static Child> {
-    CHILDREN.iter().find(|c| {
+    children().find(|c| {
         c.pid.load(Ordering::Relaxed) == pid
             && c.parent.load(Ordering::Relaxed) == parent
             && c.pid.load(Ordering::Relaxed) != 0
@@ -189,9 +248,7 @@ fn find_by_pid(pid: u32) -> Option<&'static Child> {
     if pid == 0 {
         return None;
     }
-    CHILDREN
-        .iter()
-        .find(|c| c.pid.load(Ordering::Relaxed) == pid)
+    children().find(|c| c.pid.load(Ordering::Relaxed) == pid)
 }
 
 /// Who started `pid`; `None` for a process that nobody did.
@@ -387,7 +444,7 @@ enum Spawned {
     Pid(u32),
     /// `write_argv` failed: the child's frames must be freed.
     Fault,
-    /// The PCB table was full, or there was no memory: the child's frames must be freed.
+    /// There was no memory for the PCB, or no PID: the child's frames must be freed.
     NoPcb,
 }
 
@@ -413,7 +470,7 @@ fn load_errno(error: LoadError) -> i64 {
 fn start(
     raw: &[u8],
     argv: &[u8],
-    slot: usize,
+    record: &Child,
     parent: u32,
     stdio: Option<&Stdio>,
 ) -> Result<u32, i64> {
@@ -441,7 +498,7 @@ fn start(
         // currently unowned one.
         Some(Spawned::Pid(pid)) => {
             super::load::release_loaded();
-            commit_child(slot, pid, parent, stdio);
+            commit_child(record, pid, parent, stdio);
             Ok(pid)
         }
         Some(Spawned::Fault) => {
@@ -479,9 +536,7 @@ pub(super) fn load_into(
             stack_top: process.user_stack_top,
         })
     });
-    let record = CHILDREN
-        .iter()
-        .find(|child| child.pid.load(Ordering::Relaxed) == pid);
+    let record = children().find(|child| child.pid.load(Ordering::Relaxed) == pid);
     let (Some(Some(program)), Some(record)) = (program, record) else {
         super::load::destroy_loaded();
         return Err(EFAULT);
@@ -497,9 +552,8 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
     if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
         return EINVAL;
     }
-    let slot = match free_slot() {
-        Some(i) => i,
-        None => return EPERM, // child table full — never overwrite a live child
+    let Some(record) = free_record() else {
+        return EINVAL; // no memory, as below
     };
     let path = match userptr::validated_slice(path_ptr, path_len as usize) {
         Ok(b) => b,
@@ -526,10 +580,10 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
         Ok(b) => b,
         Err(e) => return e,
     };
-    match start(raw, argv, slot, current_pid(), None) {
+    match start(raw, argv, record, current_pid(), None) {
         Ok(pid) => i64::from(pid),
-        // This number keeps the answers it always had: `EPERM` for a full
-        // table and `EINVAL` for an image that cannot be loaded.
+        // This number keeps the answers it always had: `EPERM` when there is no
+        // PID and `EINVAL` for an image that cannot be loaded.
         Err(EAGAIN) => EPERM,
         Err(ENOEXEC | E2BIG | ENOMEM) => EINVAL,
         Err(e) => e,
@@ -539,12 +593,11 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
 /// Publish the spawned child's record and hand it the caller's pipe ends
 /// (S3 inheritance, `pipe::inherit`), or only those of `stdio`. Runs before the parent can yield, so the
 /// child — still `Ready` — always sees the ends it inherited.
-fn commit_child(slot: usize, pid: u32, parent: u32, stdio: Option<&Stdio>) {
+fn commit_child(child: &Child, pid: u32, parent: u32, stdio: Option<&Stdio>) {
     match stdio {
         Some(stdio) => pipe::give(parent, pid, stdio),
         None => pipe::inherit(parent, pid),
     }
-    let child = &CHILDREN[slot];
     child.pid.store(pid, Ordering::Relaxed);
     child.parent.store(parent, Ordering::Relaxed);
     child.code.store(0, Ordering::Relaxed);
@@ -564,12 +617,12 @@ const KERNEL: u32 = u32::MAX - 1;
 
 /// Record a process the kernel itself started. It has a parent, [`KERNEL`]: its
 /// end then resumes the other processes instead of ending the boot process's
-/// chain. `false` when the table is full.
+/// chain. `false` without memory for the record.
 pub(crate) fn adopt(pid: u32) -> bool {
-    let Some(slot) = free_slot() else {
+    let Some(record) = free_record() else {
         return false;
     };
-    commit_child(slot, pid, KERNEL, None);
+    commit_child(record, pid, KERNEL, None);
     true
 }
 
@@ -579,7 +632,7 @@ fn sys_waitpid(pid: u32, opts: u64) -> i64 {
     let parent = current_pid();
     if pid == 0 {
         // Wait for any child of this process (lowest live pid wins).
-        for child in CHILDREN.iter() {
+        for child in children() {
             if child.parent.load(Ordering::Relaxed) == parent
                 && let Some(code) = reap(child)
             {
@@ -731,7 +784,7 @@ fn spawn_path(
     if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
         return Err(EINVAL);
     }
-    let slot = free_slot().ok_or(EAGAIN)?;
+    let record = free_record().ok_or(ENOMEM)?;
     let path = userptr::validated_slice(path_ptr, path_len as usize)?;
     vfs::validate_path(path)?;
     let argv = user_argv(argv_ptr, argv_len)?;
@@ -741,8 +794,8 @@ fn spawn_path(
     if mmpolicy::apps::in_store(path) {
         let name = apps::find(path)?;
         let pid = launch::start(name, argv, parent)?;
-        commit_child(slot, pid, parent, stdio);
-        CHILDREN[slot].from_store.store(true, Ordering::Relaxed);
+        commit_child(record, pid, parent, stdio);
+        record.from_store.store(true, Ordering::Relaxed);
         if super::driver_work::is_desktop(parent) {
             sched::set_opening(pid);
         }
@@ -758,7 +811,7 @@ fn spawn_path(
         None
     };
     if let Some(raw) = raw_module {
-        return start(raw, argv, slot, parent, stdio);
+        return start(raw, argv, record, parent, stdio);
     }
 
     super::access::check(path)?;
@@ -767,7 +820,7 @@ fn spawn_path(
     with_elf_buf(|raw| {
         let bytes_read = vfs::read(file_slot, 0, raw);
         let image = raw.get(..bytes_read).ok_or(EINVAL)?;
-        start(image, argv, slot, parent, stdio)
+        start(image, argv, record, parent, stdio)
     })
     .unwrap_or(Err(EAGAIN))
 }
@@ -853,7 +906,7 @@ fn sys_wait_any(out: u64, out_len: u64, opts: u64) -> i64 {
     }
     reap_orphans();
     let parent = current_pid();
-    for child in CHILDREN.iter() {
+    for child in children() {
         if child.parent.load(Ordering::Relaxed) != parent {
             continue;
         }

@@ -1211,88 +1211,84 @@ mod tests {
 
     /// The IPC handle is part of the ABI's cross-representation contract:
     /// `userlib::ipc_handle` must encode exactly what kernel `ipc::handle`
-    /// encodes: slot + generation. Dropping the generation let a stale handle
+    /// encodes: the whole PID. Dropping the generation let a stale handle
     /// alias a recycled slot's inbox (same class as the PID/surface/window
     /// generation bugs). The kernel refuses a handle whose generation does not
     /// match the live inbox owner / live PID.
     #[test]
-    fn userlib_ipc_handle_encodes_slot_and_generation() {
-        // Kernel `src/userland/process.rs`: MAX_PROCS = 64, PID_SLOT_BITS = 8.
-        const MAX_PROCS: u64 = 64;
-        const SLOT_BITS: u32 = 8;
-        assert_eq!(userlib::PID_SLOT_BITS, SLOT_BITS);
-        for generation in 0..8u32 {
-            for slot in 1..MAX_PROCS as u32 {
-                let pid = (generation << SLOT_BITS) | slot;
-                let handle = userlib::ipc_handle(pid);
-                // Layout: bits [63:32] = generation, bits [31:0] = IPC_TAG | slot.
-                assert_eq!(handle & 0xFFFF_FF00, userlib::IPC_TAG);
-                assert_eq!(handle & 0xFF, u64::from(slot));
-                assert_eq!(handle >> 32, u64::from(generation));
-                // Generation 0 preserves the old low-32 shape (no aliasing).
-                if generation == 0 {
-                    assert_eq!(handle, userlib::IPC_TAG | u64::from(slot));
-                }
-            }
+    fn userlib_ipc_handle_is_the_kernels() {
+        let tag = u32::try_from(userlib::IPC_TAG).expect("the tag is in the low half");
+        assert_eq!(userlib::PID_SLOT_BITS, proctable::LOW_BITS);
+        let mixed = (0..100_000u32).map(|n| n.wrapping_mul(0x9E37_79B1));
+        for pid in mixed.chain([0x42, 0x0001_0243, 0x0002_0143, u32::MAX]) {
+            let handle = userlib::ipc_handle(pid);
+            assert_eq!(handle, proctable::handle(tag, pid));
+            assert_eq!(proctable::pid_of_handle(tag, handle), Some(pid));
         }
-        // The aliasing regression: same slot, different generation => different
-        // handle, so a stale handle from generation 1 cannot name generation 2.
-        let stale = userlib::ipc_handle((1 << SLOT_BITS) | 2);
-        let fresh = userlib::ipc_handle((2 << SLOT_BITS) | 2);
-        assert_ne!(stale, fresh);
-        assert_eq!(stale & 0xFF, 2);
-        assert_eq!(fresh & 0xFF, 2);
-        assert_eq!(stale >> 32, 1);
-        assert_eq!(fresh >> 32, 2);
-        // Mutation-killer: decode (mirrors kernel ipc::decode) must extract
-        // BOTH fields. A wrong-generation handle must not decode as fresh.
-        let decode = |h: u64| -> (u32, u32) { ((h & 0xFF) as u32, (h >> 32) as u32) };
-        assert_eq!(decode(stale), (2, 1));
-        assert_eq!(decode(fresh), (2, 2));
-        assert_ne!(
-            decode(stale),
-            decode(fresh),
-            "stale handle must not decode as the recycled-slot fresh handle"
-        );
-        // A forged same-slot/wrong-generation handle is rejected by field mismatch.
-        let forged = (3u64 << 32) | userlib::IPC_TAG | 2;
-        assert_eq!(decode(forged).0, 2);
-        assert_ne!(decode(forged).1, decode(fresh).1);
-        // The widest PID still fits the generation the kernel's decode accepts.
-        assert_eq!(userlib::ipc_handle(u32::MAX) >> 32, 0x00FF_FFFF);
+        // The same slot with another generation, in any split of the PID.
+        for places in [1, 1 << 12, 1 << 18] {
+            let pids = proctable::Pids::for_places(places);
+            let [stale, fresh] = [1, 2].map(|n| userlib::ipc_handle(pids.encode(2, n)));
+            assert_ne!(stale, fresh);
+        }
     }
 
-    /// The test above decodes with a local copy, so it cannot see the kernel.
-    /// `encode_pid` masks the generation to 24 bits: without the bound in
-    /// `ipc::decode`, a handle with `generation | 1 << 24` passes the liveness
-    /// check and leaves an owner generation that blocks every real sender.
+    /// The kernel uses the functions that the test above compares, and has no
+    /// layout or number of processes of its own (issue #93).
     #[test]
-    fn kernel_ipc_decode_refuses_a_generation_a_pid_cannot_carry() {
+    fn the_kernel_takes_pids_and_handles_from_proctable() {
         use crate::f15_pins::tests::{block_after, code, index_of};
 
         let process = code("kernel/src/userland/process.rs");
         for item in [
-            // The tests here and in `mmpolicy/tests/std_caps.rs` have copies.
-            "pub const MAX_PROCS: usize = 64;",
-            "pub const PID_SLOT_BITS: u32 = 8;",
-            "const PID_GENERATION_BITS: u32 = 24;",
-            "pub const PID_GENERATION_MAX: u32 = (1 << PID_GENERATION_BITS) - 1;",
+            "pub const PIDS: Pids = Pids::for_places(memory::TRACKED_BYTES / LEAST_BYTES + 1);",
+            "PIDS.encode(slot, generation)",
+            "PIDS.decode(pid)",
         ] {
             index_of(&process, item, "process.rs");
         }
-        let encode = block_after(&process, "pub const fn encode_pid(", "process.rs");
-        index_of(encode, "generation & PID_GENERATION_MAX", "encode_pid");
-
         let ipc = code("kernel/src/userland/ipc.rs");
+        index_of(&ipc, "const IPC_TAG: u32 = 0x5000_0000;", "ipc.rs");
+        assert_eq!(userlib::IPC_TAG, 0x5000_0000);
+        let handle = block_after(&ipc, "pub fn handle(pid: u32)", "ipc.rs");
+        index_of(handle, "proctable::handle(IPC_TAG, pid)", "ipc::handle");
         let decode = block_after(&ipc, "fn decode(", "ipc.rs");
-        let guard = "if slot == 0 || slot >= MAX_PROCS || generation > PID_GENERATION_MAX {";
-        let refused = block_after(decode, guard, "ipc::decode");
-        assert_eq!(refused.trim(), "return None;");
+        let whole = "proctable::pid_of_handle(IPC_TAG, handle)?;";
+        index_of(decode, whole, "ipc::decode");
+        index_of(decode, "(slot != 0).then_some(", "ipc::decode");
         let send = block_after(&ipc, "fn sys_send(", "ipc.rs");
         assert!(
             index_of(send, "= decode(target) else", "sys_send")
                 < index_of(send, "encode_pid(", "sys_send")
         );
+        for file in [
+            "process",
+            "sched",
+            "slots",
+            "spawn",
+            "ipc",
+            "fs",
+            "gfx_surface",
+        ] {
+            let source = code(&format!("kernel/src/userland/{file}.rs"));
+            for cap in ["MAX_PROCS", "MAX_SURFACES"] {
+                assert!(!source.contains(cap), "{file}.rs: {cap} is back");
+            }
+        }
+        // What grows, grows only as far as programs may.
+        let slots = code("kernel/src/userland/slots.rs");
+        for (source, name) in [
+            (&slots, "slots.rs"),
+            (&code("kernel/src/userland/sched.rs"), "sched.rs"),
+            (
+                &code("kernel/src/userland/gfx_surface.rs"),
+                "gfx_surface.rs",
+            ),
+        ] {
+            index_of(source, "heap::admits_for_program)", name);
+        }
+        let block = "memory::alloc_contiguous_for_program(BLOCK_FRAMES)?";
+        index_of(&slots, block, "slots.rs");
     }
 
     /// The prose summary is a second, human-facing statement of the table's

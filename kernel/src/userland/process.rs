@@ -6,31 +6,26 @@
 //! (`thread.rs`); the process has what its threads share. No PCB is ever read
 //! by assembly.
 //!
-//! # PID encoding (Slice A: slot recycling with generation)
+//! # PID encoding
 //!
-//! The PID is encoded as a single u32: lower 8 bits = slot index, upper 24 bits =
-//! generation counter. This matches the pattern used by handles in net.rs, ipc.rs,
-//! and gfx_surface.rs. A stale PID from a previous lifetime will have a mismatching
-//! generation and is refused with EINVAL (ESRCH not in ABI).
-//!
-//! **Generation masking:** The generation counter is masked to 24 bits at encode time.
-//! The scheduler counts them by slot and uses no slot past 24 bits again (fail closed,
-//! never an alias), which takes 16 million spawns in that slot. Slots are indexed by
-//! slot number (lower 8 bits of PID), with generation stored alongside for ownership
-//! validation.
+//! A PID is one number for the place of the process in the table and for the
+//! generation, which tells it from those that had the place before. So a stale
+//! PID finds nothing and is refused with EINVAL (ESRCH is not in the ABI). How
+//! the bits are shared out follows from the memory ([`PIDS`]), and no program
+//! knows it. A place whose generations are over is never used again (fail
+//! closed, never an alias); the table gets another one instead.
 //
 // Several fields become live only in milestone 2 (ELF loader, syscalls,
 // preemption). Keep them documented in place instead of hiding them behind
 // `cfg` so the blueprint's shape stays visible.
 #![allow(dead_code)]
 
-use super::thread::{OwnedThread, Thread};
+use super::slots;
+use super::thread::{self, OwnedThread, Thread};
+use crate::memory::{self, FRAME_SIZE};
 use mmpolicy::priority::Level;
 use mmpolicy::threads::{List, Standing};
-
-/// Hard cap on concurrent processes, the idle one included. What a process
-/// needs is allocated with it (`slots.rs`), so memory is usually the limit.
-pub const MAX_PROCS: usize = 64;
+use proctable::Pids;
 
 /// Usable bytes in each thread's kernel stack, used as `TSS.RSP0` on
 /// switch-in. This is the single sizing authority for the backing store,
@@ -48,41 +43,27 @@ pub const MAX_FDS: usize = 16;
 /// loader / mm milestone).
 pub const MAX_FREE_FRAMES: usize = 16;
 
-/// Bits of the slot index in a PID and in an IPC handle.
-pub const PID_SLOT_BITS: u32 = 8;
-const _: () = assert!(MAX_PROCS <= 1 << PID_SLOT_BITS);
-const PID_GENERATION_BITS: u32 = 24;
-/// Largest generation a PID can carry. A decoder that reads a generation from
-/// a wider field must refuse anything above it: [`encode_pid`] would mask the
-/// value into another, possibly live, PID.
-pub const PID_GENERATION_MAX: u32 = (1 << PID_GENERATION_BITS) - 1;
+/// What a process takes at least, and gets when it is made: its block and that
+/// of its first thread. Its program comes on top.
+const LEAST_BYTES: u64 = (slots::BLOCK_FRAMES + thread::BLOCK_FRAMES) * FRAME_SIZE;
 
-/// Encode a PID: (slot, generation) -> u32. Slot is lower bits, generation upper.
-/// The mask only keeps the generation out of the slot bits. A slot whose counter
-/// is past [`PID_GENERATION_MAX`] is no longer matched by any PID.
+/// The PIDs tell apart as many processes as all the memory that this kernel can
+/// use would hold, and the idle one. So the memory is over before they are, and
+/// no number of processes is written anywhere: with more memory, or smaller
+/// processes, the bits move, and the build stops if 32 are too few.
+pub const PIDS: Pids = Pids::for_places(memory::TRACKED_BYTES / LEAST_BYTES + 1);
+
+/// The PID of a slot and a generation that the table gave.
 #[inline]
 pub const fn encode_pid(slot: u32, generation: u32) -> u32 {
-    ((generation & PID_GENERATION_MAX) << PID_SLOT_BITS) | slot
+    PIDS.encode(slot, generation)
 }
 
-/// Decode a PID: extract slot index (lower bits) and generation (upper bits).
+/// The slot and the generation of a PID. Any number has them: whether there is
+/// such a process is for the tables to say.
 #[inline]
-pub fn decode_pid(pid: u32) -> (u32, u32) {
-    let slot = pid & ((1u32 << PID_SLOT_BITS) - 1);
-    let generation = pid >> PID_SLOT_BITS;
-    (slot, generation)
-}
-
-/// Extract the slot index from a PID. Safe to use for indexing slot-based tables.
-/// Returns None if slot is 0 (PID0's slot).
-#[inline]
-pub fn pid_slot(pid: u32) -> Option<usize> {
-    let slot = pid & ((1u32 << PID_SLOT_BITS) - 1);
-    if slot == 0 {
-        None
-    } else {
-        Some(usize::try_from(slot).ok()?)
-    }
+pub const fn decode_pid(pid: u32) -> (u32, u32) {
+    PIDS.decode(pid)
 }
 
 /// PCB lifecycle.
@@ -100,13 +81,12 @@ pub enum State {
 /// One process. Never crosses an assembly boundary, so no `repr(C)` is
 /// needed.
 pub struct Process {
-    /// Encoded PID: lower 8 bits = slot index, upper 24 bits = generation.
-    /// This allows slot recycling with generation checks to prevent stale
-    /// references from misdelivering.
+    /// Its slot and generation ([`encode_pid`]), so that a stale reference to a
+    /// recycled slot finds nothing.
     pub pid: u32,
-    /// Cached slot index (lower 8 bits of pid) for fast access.
+    /// Its place in the tables, from `pid`.
     pub slot: u32,
-    /// Generation counter (upper 24 bits of pid), bumped on each slot recycle.
+    /// Which process of that place it is, from `pid`.
     pub generation: u32,
     pub state: State,
 
@@ -167,8 +147,7 @@ pub struct Process {
 impl Process {
     /// Alive, and without threads yet.
     pub const fn new(pid: u32, cr3_phys: u64, user_entry: u64, user_stack_top: u64) -> Self {
-        let slot = pid & ((1u32 << PID_SLOT_BITS) - 1);
-        let generation = pid >> PID_SLOT_BITS;
+        let (slot, generation) = decode_pid(pid);
         Self {
             pid,
             slot,

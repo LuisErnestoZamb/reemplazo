@@ -160,9 +160,14 @@ const THREAD_WAIT: &str = "kernel::userland::thread::futex_sleep";
 const ALLOC_CONTIGUOUS: &str = "kernel::memory::alloc_contiguous";
 const STACK_END: &str = "<kernel::userland::thread::Stack>::end";
 const REAP_PCB: &str = "kernel::userland::sched::reap_pcb";
-/// A new process is what a program gets from the kernel's heap.
+/// A new process is in frames. Its place in the tables is in the heap, and
+/// seldom takes more of it (`proctable::room_for_one`). That way has no row,
+/// because the release has several functions named `finish_grow`: it is some 300
+/// bytes deeper than `process-alloc`.
 const SPAWN_WITH_STACK: &str = "kernel::userland::sched::spawn_with_stack";
 const PROCESS_NEW: &str = "<kernel::userland::slots::Owned>::new";
+/// Its child record is what a new process gets from the kernel's heap.
+const ADD_RECORDS: &str = "kernel::userland::spawn::add_records";
 const PROCESS_EXIT: &str = "kernel::userland::process_exit";
 /// The kernel's `#[global_allocator]` entry (`__rust_alloc`, defined in this
 /// crate). The release inliner has folded this shim into its callers twice:
@@ -641,10 +646,13 @@ const CHAINS: &[ChainSpec] = &[
             START,
             SPAWN_WITH_STACK,
             PROCESS_NEW,
-            RUST_ALLOC,
-            HEAP_ALLOCATE,
-            HOLE_ALLOCATE,
+            ALLOC_CONTIGUOUS,
         ],
+    },
+    ChainSpec {
+        name: "record-alloc",
+        entry: Entry::Syscall,
+        tail: &[SPAWN, ADD_RECORDS, RUST_ALLOC, HEAP_ALLOCATE, HOLE_ALLOCATE],
     },
     ChainSpec {
         name: "sleep",
@@ -1490,7 +1498,7 @@ mod tests {
     /// `dropped` removes one edge, `extra` adds edges/functions on top.
     struct Fixture<'a> {
         dispatch_inner_frame: usize,
-        /// `PROCESS_NEW`'s frame — the caller the alloc-shim fold grows.
+        /// `ADD_RECORDS`'s frame — the caller the alloc-shim fold grows.
         alloc_caller_frame: usize,
         dropped: Option<(&'a str, &'a str)>,
         extra_edges: &'a [(&'a str, &'a str)],
@@ -1563,7 +1571,7 @@ mod tests {
                     .collect();
                 let sub = if name == DISPATCH_INNER {
                     self.dispatch_inner_frame
-                } else if name == PROCESS_NEW {
+                } else if name == ADD_RECORDS {
                     self.alloc_caller_frame
                 } else {
                     100
@@ -1713,8 +1721,8 @@ mod tests {
         // while the direct heap call appeared — the fold's evidence.
         let fixture = Fixture {
             alloc_caller_frame: 180,
-            dropped: Some((PROCESS_NEW, RUST_ALLOC)),
-            extra_edges: &[(PROCESS_NEW, HEAP_ALLOCATE)],
+            dropped: Some((ADD_RECORDS, RUST_ALLOC)),
+            extra_edges: &[(ADD_RECORDS, HEAP_ALLOCATE)],
             ..Fixture::baseline()
         };
         let report = evaluate(&fixture.text())
@@ -1722,15 +1730,15 @@ mod tests {
         let row = report
             .rows
             .iter()
-            .find(|row| row.name == "process-alloc")
-            .expect("process-alloc row");
-        // The binary's real path: prefix (3 frames) + SPAWN + START +
-        // SPAWN_WITH_STACK + PROCESS_NEW (shim inside) + HEAP_ALLOCATE +
-        // HOLE_ALLOCATE — 9 measured frames, 8 real calls.
-        let frames: usize = [440, 100, 100, 100, 100, 100, 180, 100, 100].iter().sum();
+            .find(|row| row.name == "record-alloc")
+            .expect("record-alloc row");
+        // The binary's real path: prefix (3 frames) + SPAWN + ADD_RECORDS
+        // (shim inside) + HEAP_ALLOCATE + HOLE_ALLOCATE — 7 measured frames,
+        // 6 real calls.
+        let frames: usize = [440, 100, 100, 100, 180, 100, 100].iter().sum();
         assert_eq!(
             row.bytes,
-            report.entry + ENTRY_ALIGN_SLACK + frames + RETURN_ADDRESS_BYTES * 8,
+            report.entry + ENTRY_ALIGN_SLACK + frames + RETURN_ADDRESS_BYTES * 6,
             "the folded row must be the binary's real path, not a guess"
         );
         // The reservation moved, the walk did not get shorter: the path
@@ -1747,11 +1755,11 @@ mod tests {
     #[test]
     fn a_missing_alloc_shim_edge_without_evidence_is_refused() {
         let fixture = Fixture {
-            dropped: Some((PROCESS_NEW, RUST_ALLOC)),
+            dropped: Some((ADD_RECORDS, RUST_ALLOC)),
             ..Fixture::baseline()
         };
         let error = evaluate(&fixture.text()).expect_err("no shim edge and no evidence");
-        assert!(error.contains("chain `process-alloc`"), "{error}");
+        assert!(error.contains("chain `record-alloc`"), "{error}");
         assert!(error.contains(RUST_ALLOC), "{error}");
         assert!(
             error.contains(HEAP_ALLOCATE) && error.contains("inlined-shim evidence"),

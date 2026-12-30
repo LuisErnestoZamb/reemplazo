@@ -43,8 +43,8 @@ pub(super) fn runs(pid: u32, name: &Name) -> bool {
     slots::with_launch(pid, |launch| launch.name.as_ref() == Some(name)).unwrap_or(false)
 }
 
-/// Make a process that loads the program `name`. `EAGAIN` when the table is full,
-/// `ENOMEM` when there is no memory.
+/// Make a process that loads the program `name`. `ENOMEM` when there is no
+/// memory, `EAGAIN` when there is no PID.
 pub(super) fn start(name: Name, argv: &[u8], parent: u32) -> Result<u32, i64> {
     let argv = crate::heap::copy_for_program(argv).ok_or(ENOMEM)?;
     let pid = sched::spawn_in_kernel(load_myself).ok_or_else(sched::spawn_errno)?;

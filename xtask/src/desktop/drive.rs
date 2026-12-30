@@ -773,16 +773,6 @@ impl<'a> Desk<'a> {
     }
 
     /// Choose a program for which the kernel has no place.
-    pub(super) fn open_refused(&mut self, row: usize, notice: &'static str) -> Result<(), String> {
-        self.open_menu("menu-refused")?;
-        let (_, name) = self.name(row);
-        let mark = self.mark();
-        self.click_row_nearby(row)?;
-        self.line(mark, &format!("desktop: cannot open {name} errno=-11"))?;
-        self.silent(self.shown.tabs.len() - 1, notice);
-        self.park()
-    }
-
     pub(super) fn has_line(&mut self, mark: usize, wanted: &str) -> bool {
         self.observer.drain();
         let mut lines = self.observer.lines[mark..].iter();

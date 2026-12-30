@@ -204,6 +204,12 @@ pub(crate) fn used() -> usize {
 /// What programs leave free for the kernel, which cannot go on without memory.
 const KERNEL_RESERVE: usize = 4 << 20;
 
+/// May what a program asked for take `bytes` of the heap? For a list that
+/// grows; [`alloc_for_program`] asks on its own.
+pub(crate) fn admits_for_program(bytes: usize) -> bool {
+    ALLOCATOR.lock().free() >= KERNEL_RESERVE.saturating_add(bytes)
+}
+
 /// Memory for what a program asked for. `None` instead of the end of the
 /// kernel when there is little left. Give it back with `dealloc`.
 pub(crate) fn alloc_for_program(layout: Layout) -> Option<NonNull<u8>> {

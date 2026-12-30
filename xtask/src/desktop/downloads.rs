@@ -89,11 +89,10 @@ fn bench<'a>(port: u16, iso_dir: &'a Path, monitor_dir: &'a str, label: &'a str)
     }
 }
 
-/// What the desktop says without a place for one more process.
-const NO_PLACE: &str = "Cannot open Drivers: too many programs are open. Close one.";
-
-/// Places for processes in the kernel, PID0's included.
-const PLACES: usize = 64;
+/// The programs that TESTAPP starts, as many as it can keep. With the kernel's
+/// own process, the desktop and TESTAPP they are more than the 64 processes that
+/// the kernel's table once had (issue #93), and all of them fit in the memory.
+const MANY: usize = 64;
 
 struct Lane<'a> {
     root: &'a Path,
@@ -328,7 +327,7 @@ impl Story<'_> {
             return Err("it went on asking after a 401".into());
         }
         self.screen("signed-out", STORED, None)?;
-        self.full_table()
+        self.many_processes()
     }
 
     /// TESTAPP does what it can to answer in the person's place, first from its
@@ -343,8 +342,6 @@ impl Story<'_> {
         // refused only above DRIVERS.
         let refused = "testapp: attack work=-13 answer=-13 child=-13 live=3";
         self.desk.line(mark, &format!("{refused} window=0"))?;
-        // The search still has its place: PID0, the desktop, it, and two tabs.
-        self.places(PLACES - 5)?;
         let mark = self.desk.mark();
         self.desk.click_tab(DRIVERS)?;
         self.desk.line(mark, &format!("{refused} window=-13"))?;
@@ -356,20 +353,15 @@ impl Story<'_> {
         self.desk.close_tab(TESTAPP).map(drop)
     }
 
-    /// TESTAPP, in the active tab, starts `count` programs more and ends them.
-    fn places(&mut self, count: usize) -> Result<(), String> {
-        self.fill(count)?;
-        self.empty(count)
-    }
-
+    /// TESTAPP, in the active tab, starts `count` programs more.
     fn fill(&mut self, count: usize) -> Result<(), String> {
         let mark = self.desk.mark();
         self.desk.observer.type_byte(b'#')?;
         let line = self.desk.line(mark, "testapp: started ")?;
         println!("{LANE}: {line}");
-        (line.trim_end() == format!("testapp: started {count} errno=-11"))
+        (line.trim_end() == format!("testapp: started {count} errno=0"))
             .then_some(())
-            .ok_or(format!("not {count} places are free: {line}"))
+            .ok_or(format!("not {count} programs started: {line}"))
     }
 
     fn empty(&mut self, count: usize) -> Result<(), String> {
@@ -379,20 +371,20 @@ impl Story<'_> {
         self.desk.line(mark, &ended).map(drop)
     }
 
-    /// Nothing is searched any more: that process gave its place back. Without
-    /// a free one the desktop says so, and it can open programs again later.
-    fn full_table(&mut self) -> Result<(), String> {
+    /// Nothing is searched any more. With many processes the desktop opens one
+    /// more program as ever, and they all end.
+    fn many_processes(&mut self) -> Result<(), String> {
         self.desk.line(0, "drivers: nothing more to look for")?;
-        self.desk.open_menu("menu-full")?;
+        self.desk.open_menu("menu-many")?;
         self.desk.open_row(TESTAPP)?;
         self.desk.close_tab(DRIVERS)?;
-        self.fill(PLACES - 3)?;
-        self.desk.open_refused(DRIVERS, NO_PLACE)?;
-        self.desk.look("no-place")?;
-        self.empty(PLACES - 3)?;
-        self.desk.open_menu("menu-place-again")?;
+        self.fill(MANY)?;
+        self.desk.open_menu("menu-beside-many")?;
         self.desk.open_row(DRIVERS)?;
-        self.screen("place-again", STORED, None)
+        self.screen("beside-many", STORED, None)?;
+        // TESTAPP is the first tab now.
+        self.desk.click_tab(0)?;
+        self.empty(MANY)
     }
 }
 

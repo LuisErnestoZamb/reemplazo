@@ -554,17 +554,14 @@ pub(crate) mod tests {
     /// owner-generation comparisons in send/open_current/release_pid). The
     /// userlib encode mirror is pinned separately by befb990 (xtask/src/abi.rs).
     ///
-    /// Kills the mutation: revert kernel/src/userland/ipc.rs handle() to
-    /// `IPC_TAG | u64::from(slot_decoded)` (drop the generation shift) — the
-    /// host suite otherwise stays green because kernel cfg(test) never runs and
-    /// the abi pin covers only the userlib mirror.
+    /// The layout itself is `proctable::handle`, which has tests of its own.
     #[test]
     fn the_kernel_ipc_handle_carries_generation() {
         let ipc = code("kernel/src/userland/ipc.rs");
         let handle = block_after(&ipc, "pub fn handle(pid: u32) -> u64 {", "ipc.rs");
         assert!(
-            handle.contains("u64::from(generation) << 32"),
-            "handle() must encode the generation in the high 32 bits (slot-only mutation survivor)"
+            handle.contains("proctable::handle(IPC_TAG, pid)"),
+            "handle() must encode the whole PID"
         );
 
         let decode = block_after(
@@ -573,8 +570,8 @@ pub(crate) mod tests {
             "ipc.rs",
         );
         assert!(
-            decode.contains("let generation = (handle >> 32) as u32;"),
-            "decode() must extract the generation from the high 32 bits"
+            decode.contains("let (slot, generation) = decode_pid(pid);"),
+            "decode() must extract the generation of the PID in the handle"
         );
 
         let send = block_after(

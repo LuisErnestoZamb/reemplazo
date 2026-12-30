@@ -215,6 +215,7 @@ fn memory() -> Option<&'static Memory> {
 pub(crate) struct Ports;
 
 impl Patience for Wait {
+    #[inline(always)] // as `Wait::again` itself, for the stack budget gate
     fn again(&mut self) -> bool {
         Wait::again(self)
     }

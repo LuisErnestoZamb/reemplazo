@@ -278,8 +278,8 @@ mod tests {
         let mm = code("kernel/src/userland/mm.rs");
         assert!(!mm.contains("table_count: self.table_count"));
         let spawn = code("kernel/src/userland/spawn.rs");
-        let free = block_after(&spawn, "fn free_slot(", "spawn.rs");
-        index_of(free, "reap_orphans()", "free_slot");
+        let free = block_after(&spawn, "fn free_record(", "spawn.rs");
+        index_of(free, "reap_orphans()", "free_record");
         // An orphan's memory goes when anybody ends or waits, but never while
         // the processor is still on it.
         let orphans = block_after(&spawn, "fn reap_orphans(", "spawn.rs");

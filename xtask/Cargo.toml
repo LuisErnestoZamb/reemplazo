@@ -54,6 +54,8 @@ aiwire = { path = "../aiwire" }
 sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
+# The kernel's side of the IPC handle, compared with `userlib::ipc_handle`.
+proctable = { path = "../proctable" }
 # The ABI guard calls the pure user-side helpers directly. `ipc_handle`'s
 # encoding is a fourth representation the D-4 check must pin: a full PID
 # leaking its generation bits into the handle made every send to a recycled

@@ -25,7 +25,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use super::driver_work;
-use super::process::{MAX_PROCS, PID_GENERATION_MAX, PID_SLOT_BITS, decode_pid, encode_pid};
+use super::process::{decode_pid, encode_pid};
 use super::sched;
 use super::sched::current_pid;
 use super::slots;
@@ -46,11 +46,8 @@ pub const IPC_CAP: usize = 4 * 1024;
 const COPY_CHUNK: usize = 64;
 /// Tag that makes a handle unmistakably an IPC handle (console fds start at
 /// 0, volume fds at `0x4000_0000`, so no other subsystem can alias one).
-pub(super) const IPC_TAG: u64 = 0x5000_0000;
-/// The bits of a handle that hold the slot; the tag has the rest of the low 32.
-const SLOT_MASK: u64 = 0xFF;
-const _: () = assert!(SLOT_MASK == (1 << PID_SLOT_BITS) - 1 && IPC_TAG & SLOT_MASK == 0);
-const _: () = assert!(MAX_PROCS as u64 - 1 <= SLOT_MASK);
+pub(super) const IPC_TAG: u32 = 0x5000_0000;
+const _: () = assert!(IPC_TAG & ((1 << proctable::LOW_BITS) - 1) == 0);
 
 /// One inbox. `open == 0` means "no such channel": every operation on it
 /// fails, and a closed inbox can never be reopened by user code (the only
@@ -68,40 +65,30 @@ pub(super) struct Inbox {
     data: [AtomicU8; IPC_CAP],
 }
 
-/// Opaque handle for `pid`. Encodes the slot *and* the PID generation so a
-/// stale handle cannot alias a recycled slot (same class of bug fixed by the
-/// generation-checked PID/surface/window tables).
+/// Opaque handle for `pid`. It has the whole PID, with its slot *and* its
+/// generation, so a stale handle cannot alias a recycled slot (same class of bug
+/// fixed by the generation-checked PID/surface/window tables).
 ///
-/// Layout (u64): bits [63:32] = generation, bits [31:8] = IPC_TAG,
-/// bits [7:0] = slot. The tag in the low 32 bits keeps the handle
-/// unmistakably IPC-owned; the generation in the high 32 bits makes the
-/// handle specific to one PID lifetime. A PID keeps only 24 generation bits, so
-/// bits [63:56] are always zero and [`decode`] refuses a handle that sets them.
+/// Layout (u64): bits [63:32] = the PID's upper 24 bits, bits [31:8] = IPC_TAG,
+/// bits [7:0] = the PID's low byte. The tag in the low 32 bits keeps the handle
+/// unmistakably IPC-owned. Which of the PID's bits are the slot does not matter
+/// here, nor to the programs, which make the same handle
+/// (`userlib::ipc_handle`).
 #[inline]
 pub fn handle(pid: u32) -> u64 {
-    let (slot_decoded, generation) = decode_pid(pid);
-    IPC_TAG | (u64::from(generation) << 32) | u64::from(slot_decoded)
+    proctable::handle(IPC_TAG, pid)
 }
 
 /// Decode an opaque IPC handle into `(slot, generation)`.
 ///
-/// Rejects: missing tag, slot 0 (PID0 never owns an inbox), out-of-range
-/// slot, and a generation above [`PID_GENERATION_MAX`]. `encode_pid` masks the
-/// generation, so a wider one would pass the liveness check of the PID it masks
-/// to and then be stored as an owner that no real handle matches: real senders
-/// are refused until the target next receives, which empties the inbox. Whether the generation is the current
-/// one is not checked here; callers verify it against the live inbox owner /
-/// live PID.
+/// Rejects: missing tag, slot 0 (PID0 never owns an inbox), and more bits than a
+/// PID has. A slot without a process has no inbox. Whether the generation is the
+/// current one is not checked here; callers verify it against the live inbox
+/// owner / live PID.
 fn decode(handle: u64) -> Option<(usize, u32)> {
-    if handle & 0xFFFF_FF00 != IPC_TAG {
-        return None;
-    }
-    let slot = (handle & SLOT_MASK) as usize;
-    let generation = (handle >> 32) as u32;
-    if slot == 0 || slot >= MAX_PROCS || generation > PID_GENERATION_MAX {
-        return None;
-    }
-    Some((slot, generation))
+    let pid = proctable::pid_of_handle(IPC_TAG, handle)?;
+    let (slot, generation) = decode_pid(pid);
+    (slot != 0).then_some((slot as usize, generation))
 }
 
 /// Open the current process's inbox the first time it needs one. PID0 (the
