@@ -1,5 +1,6 @@
 //! D1b: the surface band's cumulative, no-reuse span bounds parent-frame churn.
 
+use mmpolicy::budget::MIN_PROCESS_PAGES;
 use mmpolicy::{
     Errno, MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING, MAX_SURFACE_SPAN_BYTES,
     MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, PAGE_SIZE, PT_SPAN_BYTES, VmaSet,
@@ -11,7 +12,11 @@ const FULL_SCREEN_PAGES: u64 = MAX_SURFACE_PAGES_PER_MAPPING as u64;
 const FULL_SCREEN_BYTES: u64 = MAX_SURFACE_MAPPING_BYTES;
 
 fn set_at(window_start: u64) -> VmaSet {
-    VmaSet::new(window_start, window_start + MAX_WINDOW_SPAN)
+    VmaSet::new(
+        window_start,
+        window_start + MAX_WINDOW_SPAN,
+        MIN_PROCESS_PAGES,
+    )
 }
 
 fn insert_and_release(vmas: &mut VmaSet, mapped_len: u64) -> u64 {
@@ -157,8 +162,9 @@ fn inventory_covers_every_page_alignment_of_the_full_window_and_band() {
             "start page {start_page}: {required} PTs exceeds the inventory"
         );
     }
-    assert_eq!(worst, 11);
-    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 11);
+    // All the tables of the 1 GiB region.
+    assert_eq!(worst, 512);
+    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 512);
     assert_eq!(
         max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, MAX_SURFACE_SPAN_BYTES),
         Some(worst)
@@ -169,15 +175,15 @@ fn inventory_covers_every_page_alignment_of_the_full_window_and_band() {
     ));
 
     // At the worst page alignment the exact band ends one page before a PT
-    // boundary: one excess page still fits that PT, and the second needs a
-    // twelfth parent. The policy refuses either excess before PTE preparation.
+    // boundary: one excess page still fits that PT, and the second needs one
+    // parent more. The policy refuses either excess before PTE preparation.
     let worst_start = USER_BASE + PT_SPAN_BYTES - PAGE_SIZE;
     assert_eq!(
         page_aligned_pt_count(
             worst_start,
             MAX_WINDOW_SPAN + MAX_SURFACE_SPAN_BYTES + 2 * PAGE_SIZE,
         ),
-        12
+        513
     );
     assert!(!table_frame_inventory_admits(
         MAX_WINDOW_SPAN,
@@ -189,7 +195,7 @@ fn inventory_covers_every_page_alignment_of_the_full_window_and_band() {
 fn full_screen_churn_is_refused_before_the_parent_inventory_can_be_exhausted() {
     // Replay the reviewer's permanent-wedge scenario at the worst page-aligned
     // window position. A successful map may create only parents already covered
-    // by the eleven-frame inventory; the policy refusal happens before any PTE
+    // by the 512-frame inventory; the policy refusal happens before any PTE
     // preparation and therefore before another parent can be burned.
     let window_start = USER_BASE + PT_SPAN_BYTES - PAGE_SIZE;
     let mut vmas = set_at(window_start);
@@ -219,11 +225,11 @@ fn full_screen_churn_is_refused_before_the_parent_inventory_can_be_exhausted() {
     assert_eq!(vmas.surface_next() - vmas.limit(), 4 * FULL_SCREEN_BYTES);
 
     // Had the fifth request been admitted, this alignment would have required
-    // thirteen distinct PTs. ENOMEM at the policy boundary prevents that
+    // 514 distinct PTs. ENOMEM at the policy boundary prevents that
     // unreclaimable allocation and the later permanent TableLimit wedge.
     assert_eq!(
         page_aligned_pt_count(window_start, MAX_WINDOW_SPAN + 5 * FULL_SCREEN_BYTES),
-        13
+        514
     );
     assert!(!table_frame_inventory_admits(
         MAX_WINDOW_SPAN,

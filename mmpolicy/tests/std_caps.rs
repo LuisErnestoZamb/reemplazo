@@ -7,10 +7,11 @@
 //! than the measured marginal cycle.
 
 use core::mem::size_of;
+use mmpolicy::budget::MIN_PROCESS_PAGES;
 use mmpolicy::{
-    Errno, KERNEL_STACK_BYTES, MAX_LIVE_PAGES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES,
-    MAX_PAGES_PER_MAPPING, MAX_SURFACE_SPAN_BYTES, MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN,
-    MappingRequest, PAGE_SIZE, RegionKind, UnmapRequest, VmaSet, max_pt_frames_for_span,
+    Errno, KERNEL_STACK_BYTES, MAX_LIVE_VMAS, MAX_MAPPING_BYTES, MAX_SURFACE_SPAN_BYTES,
+    MAX_TABLE_FRAMES_PER_PROCESS, MAX_WINDOW_SPAN, MappingRequest, PAGE_SIZE, RegionKind,
+    USER_REGION_BYTES, UnmapRequest, VmaSet, max_pt_frames_for_span,
     max_table_frames_for_adjacent_spans, table_frame_inventory_admits,
 };
 
@@ -26,7 +27,11 @@ const DESKTOP_LOADER_PAGES: usize = 98;
 const WORKLOAD_CYCLES: u64 = 96;
 
 fn std_vm_set() -> VmaSet {
-    let mut vmas = VmaSet::new(STD_BRK_END, STD_BRK_END + MAX_WINDOW_SPAN);
+    std_vm_set_in(MAX_WINDOW_SPAN)
+}
+
+fn std_vm_set_in(window: u64) -> VmaSet {
+    let mut vmas = VmaSet::new(STD_BRK_END, STD_BRK_END + window, MIN_PROCESS_PAGES);
     vmas.insert_fixed(USER_BASE + PAGE_SIZE, 5 * PAGE_SIZE, RegionKind::Loader)
         .expect("five-page text PT_LOAD");
     vmas.insert_fixed(USER_BASE + 6 * PAGE_SIZE, PAGE_SIZE, RegionKind::Loader)
@@ -110,28 +115,23 @@ fn std_elf_extents_and_runtime_demand_pin_the_page_and_vma_caps() {
     // stack and two eight-page workload working sets that is 118, so the cap
     // is the smallest 128-page bound that admits it with headroom.
     assert_eq!(DESKTOP_LOADER_PAGES, 98);
-    const { assert!(MAX_LIVE_PAGES >= DESKTOP_LOADER_PAGES + 4 + 2 * STD_PEAK_ANONYMOUS) };
-    assert_eq!(MAX_LIVE_PAGES, 128);
-    assert_eq!(MAX_PAGES_PER_MAPPING, 96);
-    assert_eq!(MAX_MAPPING_BYTES, 96 * PAGE_SIZE);
+    const { assert!(MIN_PROCESS_PAGES >= DESKTOP_LOADER_PAGES + 4 + 2 * STD_PEAK_ANONYMOUS) };
+    assert_eq!(MIN_PROCESS_PAGES, 128);
+    assert_eq!(MAX_MAPPING_BYTES, USER_REGION_BYTES);
 
     // Four loader/stack VMAs and two surface VMAs share the array with four
     // times the measured eight-mapping anonymous peak (Vec/String growth,
     // HashMap resize, and format! output, including realloc's old+new peak).
     assert_eq!(MAX_LIVE_VMAS, STD_LOADER_VMAS + 2 + 4 * STD_PEAK_ANONYMOUS);
     assert_eq!(MAX_LIVE_VMAS, 38);
-    assert_eq!(MAX_WINDOW_SPAN, 1024 * PAGE_SIZE);
-    assert_eq!(MAX_WINDOW_SPAN, 4 * 1024 * 1024);
-    assert_eq!(
-        MAX_WINDOW_SPAN,
-        STD_PEAK_ANONYMOUS as u64 * WORKLOAD_CYCLES * PAGE_SIZE * 4 / 3
-    );
+    // The window is what the surfaces and the guard leave of the region.
+    assert_eq!(MAX_WINDOW_SPAN, (1024 - 16 - 2) * 1024 * 1024);
 }
 
 #[test]
 fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
     // Per-mapping requests are checked before rounding: one byte above the
-    // 96-page cap is EINVAL, never a successful 96-page rounded request.
+    // user region is EINVAL. In one mapping there is no other cap.
     assert_eq!(
         MappingRequest::new(MAX_MAPPING_BYTES + 1),
         Err(Errno::Invalid)
@@ -139,15 +139,10 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
     assert_eq!(Errno::Invalid.code(), -1);
 
     // Loader + stack (12) plus anonymous mappings totalling 116 reach the
-    // 128-page budget exactly. A single mapping cannot do it: the per-mapping
-    // cap is 96 pages (munmap's on-stack releases array bounds it).
+    // 128-page budget exactly, in one mapping.
     let mut pages = std_vm_set();
-    reserve(&mut pages, MAX_PAGES_PER_MAPPING as u64);
-    reserve(
-        &mut pages,
-        MAX_LIVE_PAGES as u64 - STD_LOADER_PAGES as u64 - MAX_PAGES_PER_MAPPING as u64,
-    );
-    assert_eq!(pages.live_pages(), MAX_LIVE_PAGES);
+    reserve(&mut pages, (MIN_PROCESS_PAGES - STD_LOADER_PAGES) as u64);
+    assert_eq!(pages.live_pages(), MIN_PROCESS_PAGES);
     let before = pages;
     assert_eq!(
         pages.plan(MappingRequest::new(PAGE_SIZE).unwrap()),
@@ -178,10 +173,11 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
     assert_eq!(slots, before);
 
     // A workload cycle conservatively maps eight pages concurrently and then
-    // frees them. The 96-cycle policy demand consumes 768 cumulative pages;
-    // 4/3 headroom admits 128 cycles (1024 pages). The next cycle must fail at
-    // the high-water limit even though only the 12 loader pages remain live.
-    let mut window = std_vm_set();
+    // frees them. A window of 1024 pages, far smaller than the kernel's, admits
+    // 128 cycles. The next cycle must fail at the high-water limit even though
+    // only the 12 loader pages remain live.
+    const WINDOW: u64 = 1024 * PAGE_SIZE;
+    let mut window = std_vm_set_in(WINDOW);
     for cycle in 0..128 {
         let mut bases = [0_u64; STD_PEAK_ANONYMOUS];
         for base in &mut bases {
@@ -196,7 +192,7 @@ fn std_demand_is_admitted_and_every_cap_refuses_its_runaway() {
         }
         assert_eq!(window.live_pages(), STD_LOADER_PAGES);
     }
-    assert_eq!(window.next(), STD_BRK_END + MAX_WINDOW_SPAN);
+    assert_eq!(window.next(), STD_BRK_END + WINDOW);
     let before = window;
     assert_eq!(
         window.plan(MappingRequest::new(PAGE_SIZE).unwrap()),
@@ -219,36 +215,36 @@ fn table_frame_bound_covers_unaligned_window_and_surface_and_fails_beyond_it() {
     assert_eq!(max_pt_frames_for_span(SURFACE_BYTES), Some(9));
     assert_eq!(
         max_pt_frames_for_span(MAX_WINDOW_SPAN + SURFACE_BYTES),
-        Some(11)
+        Some(512)
     );
     assert_eq!(max_pt_frames_for_span(u64::MAX), None);
 
     // The kernel starts mappings on page boundaries. Put the window's first
-    // page in a PT's last page, its worst aligned position. The 4 MiB window
-    // touches PT 0,1,2; the adjacent 16 MiB surface band touches PT 2 through
-    // PT 10. They share PT 2, so the exact worst case is 3 + 9 - 1 = 11.
+    // page in a PT's last page, its worst aligned position. The 1006 MiB
+    // window touches PT 0 through 503; the adjacent 16 MiB surface band touches
+    // PT 503 through 511. They share one, so the worst case is 504 + 9 - 1.
     let start = PT_SPAN - PAGE_SIZE;
     let window_last = (start + MAX_WINDOW_SPAN - 1) / PT_SPAN;
     let surface_start = start + MAX_WINDOW_SPAN;
     let surface_last = (surface_start + SURFACE_BYTES - 1) / PT_SPAN;
-    assert_eq!((start / PT_SPAN, window_last), (0, 2));
-    assert_eq!((surface_start / PT_SPAN, surface_last), (2, 10));
-    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 3 + 9 - 1);
-    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 11);
+    assert_eq!((start / PT_SPAN, window_last), (0, 503));
+    assert_eq!((surface_start / PT_SPAN, surface_last), (503, 511));
+    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 504 + 9 - 1);
+    assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, 512);
     assert_eq!(
         max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, SURFACE_BYTES),
-        Some(11)
+        Some(512)
     );
     assert!(table_frame_inventory_admits(MAX_WINDOW_SPAN, SURFACE_BYTES));
 
-    // The conservative any-byte-alignment helper charges a twelfth PT for one
+    // The conservative any-byte-alignment helper charges one PT more for one
     // page beyond the cumulative band. The predicate also refuses even one byte
     // beyond the policy bound, although that byte alone would not increase the
-    // generic worst-alignment PT count. No policy-admitted layout can exhaust
-    // the array.
+    // generic worst-alignment PT count. No policy-admitted layout can go past
+    // the count.
     assert_eq!(
         max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, SURFACE_BYTES + PAGE_SIZE),
-        Some(12)
+        Some(513)
     );
     assert!(!table_frame_inventory_admits(
         MAX_WINDOW_SPAN,
@@ -260,12 +256,9 @@ fn table_frame_bound_covers_unaligned_window_and_surface_and_fails_beyond_it() {
     ));
     assert!(!table_frame_inventory_admits(u64::MAX, SURFACE_BYTES));
 
-    // The loader owns root + PDPT + PD + low PT + stack PT. If its low PT is
-    // also the first PT above, the physical total is 5 + 10 = 15. Budgeting
-    // all eleven policy PTs as new gives a conservative 5 + 11 = 16. Both fit
-    // the separate 64-table allocator bound.
-    assert_eq!(5 + (MAX_TABLE_FRAMES_PER_PROCESS - 1), 15);
-    const { assert!(5 + MAX_TABLE_FRAMES_PER_PROCESS <= 64) };
+    // With the root, the PDPT and the PD they are all the tables that the region
+    // can have, which is what the loader is allowed.
+    const { assert!(MAX_TABLE_FRAMES_PER_PROCESS as u64 * PT_SPAN == USER_REGION_BYTES) };
 }
 
 #[test]
@@ -291,9 +284,6 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // disassembly gate detects real frame/call-chain drift. The structural pins
     // further down cover only their named source shapes, not unrelated codegen.
     const VMA_BYTES: usize = size_of::<VmaSet>();
-    const FRAMES_BYTES: usize = size_of::<Option<u64>>() * MAX_PAGES_PER_MAPPING;
-    const PTES_BYTES: usize = size_of::<u64>() * MAX_PAGES_PER_MAPPING;
-    const RELEASES_BYTES: usize = size_of::<Option<(u64, u64, u64)>>() * MAX_PAGES_PER_MAPPING;
 
     // --- measured release frames -------------------------------------------
     const ELF_PARSE_BYTES: usize = 792;
@@ -307,8 +297,9 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     const LOAD_BYTES: usize = 1_480;
     const SYS_MMAP_BYTES: usize = 264;
     const DISPATCH_GFX_SURFACE_BYTES: usize = 168;
-    const SYS_MUNMAP_BYTES: usize = 3_240;
-    const TEARDOWN_PID_BYTES: usize = 3_176;
+    // Issue #90: without an entry for each page on the stack.
+    const SYS_MUNMAP_BYTES: usize = 288;
+    const TEARDOWN_PID_BYTES: usize = 120;
     const SCHED_SCHEDULE_BYTES: usize = 88;
     const SCHED_EXIT_CURRENT_BYTES: usize = 184;
     const SCHED_FAULT_PROOF_RESUME_BYTES: usize = 72;
@@ -365,7 +356,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     const SURFACE_CHAIN_FRAMES: usize =
         SYSCALL_ENTRY_BYTES + DISPATCH_GFX_SURFACE_BYTES + INITIALIZE_BYTES + INSERT_FIXED_BYTES;
     const SURFACE_CHAIN_BYTES: usize = row(SURFACE_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 3);
-    // 4. NR_MUNMAP: sys_munmap alone (its releases array is still on-stack).
+    // 4. NR_MUNMAP: sys_munmap alone.
     const MUNMAP_CHAIN_FRAMES: usize = SYSCALL_ENTRY_BYTES + SYS_MUNMAP_BYTES;
     const MUNMAP_CHAIN_BYTES: usize = row(MUNMAP_CHAIN_FRAMES, SYSCALL_ENTRY_EXTRA_RAS + 1);
     // 5. teardown_pid's three real entries (the old single row charged
@@ -464,14 +455,9 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     };
 
     assert_eq!(size_of::<mmpolicy::Region>(), 32);
-    assert_eq!(VMA_BYTES, 48 + 38 * 32);
-    assert_eq!(VMA_BYTES, 1264);
+    assert_eq!(VMA_BYTES, 56 + 38 * 32);
+    assert_eq!(VMA_BYTES, 1272);
     const { assert!(VMA_BYTES <= 8 * 1024) };
-
-    // Size checks for the arrays that remain on the stack (munmap's releases).
-    assert_eq!(FRAMES_BYTES, 1536);
-    assert_eq!(PTES_BYTES, 768);
-    assert_eq!(RELEASES_BYTES, 3072);
 
     // --- structural pins: the page table/process stay in static scratch ------
     let kernel_load = include_str!("../../kernel/src/userland/load.rs");
@@ -521,8 +507,6 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     let kernel_mm = include_str!("../../kernel/src/userland/mm.rs");
     for required in [
         "static MM_SCRATCH: MmScratchCell",
-        "mmap_frames: [Option<Frame>; MAX_PAGES_PER_MAPPING]",
-        "mmap_ptes: [u64; MAX_PAGES_PER_MAPPING]",
         "surface_policy_check: VmaSet",
     ] {
         assert!(
@@ -531,8 +515,11 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         );
     }
     for forbidden in [
-        "let mut frames = [None; MAX_PAGES_PER_MAPPING];",
-        "let mut ptes = [0u64; MAX_PAGES_PER_MAPPING];",
+        // One entry for each page of a mapping has no bound (issue #90).
+        "let mut frames = [",
+        "let mut ptes = [",
+        "let mut releases = [",
+        "let mut captured = [",
         "let mut policy_check = mm.vmas;",
     ] {
         assert!(
@@ -543,11 +530,11 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     let kernel_memory = include_str!("../../kernel/src/memory.rs");
     assert!(
         kernel_memory.contains("pub fn init_user_page_table(out: &mut UserPageTable) -> bool"),
-        "the user page table must be built in place (no 1.6 KiB sret on the loader's stack)"
+        "the user page table must be built in place, not on the loader's stack"
     );
     assert!(
         !kernel_memory.contains("pub fn create_user_page_table() -> Option<UserPageTable>"),
-        "the by-value user page table constructor is back (1.6 KiB sret on the loader's stack)"
+        "the by-value user page table constructor is back"
     );
 
     // --- enumeration pins ----------------------------------------------------
@@ -768,26 +755,26 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     assert_eq!(SPAWN_CHAIN_BYTES, 3_231);
     const { assert!(SPAWN_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
 
-    // The worst enumerated chain is the last thread's exit, 27.14 %.
+    // The worst enumerated chain is the loader's, 19.72 %.
     assert_eq!(MMAP_CHAIN_BYTES, 2_575);
     assert_eq!(RESET_CHAIN_BYTES, 2_559);
     assert_eq!(SURFACE_CHAIN_BYTES, 2_479);
-    assert_eq!(MUNMAP_CHAIN_BYTES, 4_111);
-    assert_eq!(TEARDOWN_EXIT_CHAIN_BYTES, 3_855);
-    assert_eq!(TEARDOWN_KILL_CHAIN_BYTES, 4_239);
-    assert_eq!(TEARDOWN_FAULT_CHAIN_BYTES, 3_759);
+    assert_eq!(MUNMAP_CHAIN_BYTES, 1_159);
+    assert_eq!(TEARDOWN_EXIT_CHAIN_BYTES, 799);
+    assert_eq!(TEARDOWN_KILL_CHAIN_BYTES, 1_183);
+    assert_eq!(TEARDOWN_FAULT_CHAIN_BYTES, 703);
     assert_eq!(SCHEDULE_CHAIN_BYTES, 2_399);
     assert_eq!(EXIT_INIT_CHAIN_BYTES, 2_103);
     assert_eq!(FAULT_RESUME_CHAIN_BYTES, 1_887);
     assert_eq!(FIRST_FRAME_CHAIN_BYTES, 1_903);
-    assert_eq!(THREAD_LAST_EXIT_CHAIN_BYTES, 4_447);
+    assert_eq!(THREAD_LAST_EXIT_CHAIN_BYTES, 1_391);
     const { assert!(THREAD_LAST_EXIT_CHAIN_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
 
-    assert_eq!(WORST_PATH_BYTES, THREAD_LAST_EXIT_CHAIN_BYTES);
-    assert_eq!(WORST_PATH_BYTES, 4_447);
+    assert_eq!(WORST_PATH_BYTES, SPAWN_CHAIN_BYTES);
+    assert_eq!(WORST_PATH_BYTES, 3_231);
     assert_eq!(
         WORST_PATH_BYTES * 100 / KERNEL_STACK_BYTES,
-        27,
+        19,
         "the worst enumerated per-PID chain must stay at or below 30 % (STOP 6)"
     );
     assert_eq!(STOP_THRESHOLD_BYTES, 4_915);
@@ -795,7 +782,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     // guard covered only two of the four rows).
     const { assert!(WORST_PATH_BYTES * 100 <= 30 * KERNEL_STACK_BYTES) };
     const { assert!(WORST_PATH_BYTES <= KERNEL_STACK_BYTES) };
-    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 11_937);
+    assert_eq!(KERNEL_STACK_BYTES - WORST_PATH_BYTES, 13_153);
 
     // --- flagged, not asserted ----------------------------------------------
     // The remaining dispatch arms (console, fs, ipc, net, gfx_window,
@@ -822,7 +809,7 @@ fn d6_four_thread_std_demand_stays_inside_the_ratified_page_cap() {
         STD_LOADER_PAGES + THREADS_PER_PROCESS * PAGES_PER_STD_THREAD + STD_PEAK_ANONYMOUS,
         84
     );
-    const { assert!(STD_LOADER_PAGES + 4 * 16 + STD_PEAK_ANONYMOUS <= MAX_LIVE_PAGES) };
+    const { assert!(STD_LOADER_PAGES + 4 * 16 + STD_PEAK_ANONYMOUS <= MIN_PROCESS_PAGES) };
 
     // The kernel-side bound is equally explicit: 256 total TCBs, each with a
     // heap stack of 16 KiB = at most 4 MiB live, a quarter of the heap.

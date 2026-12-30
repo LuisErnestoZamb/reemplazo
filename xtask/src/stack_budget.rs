@@ -474,6 +474,11 @@ const CHAINS: &[ChainSpec] = &[
         tail: &[SYS_MMAP, INITIALIZE, INSERT_FIXED],
     },
     ChainSpec {
+        name: "mmap-window",
+        entry: Entry::Syscall,
+        tail: &[SYS_MMAP, WINDOW, INTERRUPT_DISPATCH, TICK_STACK],
+    },
+    ChainSpec {
         name: "surface",
         entry: Entry::Syscall,
         tail: &[GFX_SURFACE, MAP_SURFACE, INITIALIZE, INSERT_FIXED],

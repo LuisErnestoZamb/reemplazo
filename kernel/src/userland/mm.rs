@@ -11,8 +11,10 @@
 //! Anonymous allocation remains deliberately smaller than POSIX `mmap`: the
 //! kernel chooses a monotonically increasing address above the highest loader
 //! page, every mapping is private/anonymous/zero-filled/user-RW, and `munmap`
-//! names one whole mapping. The high-water allocation window is policy only;
-//! it is never a pointer-validation envelope. There are no file mappings,
+//! names one whole mapping. A mapping may be as long as what the process has
+//! left (`memory::process_page_limit`), so nothing here holds a list of its
+//! pages: the page table is that list. The high-water allocation window is
+//! policy only; it is never a pointer-validation envelope. There are no file mappings,
 //! hints, protection changes, partial unmaps, or VMA reuse yet.
 //!
 //! On termination (`sched::exit`, `exit_current`, `on_user_fault`) the
@@ -29,8 +31,8 @@
 use core::cell::UnsafeCell;
 
 use mmpolicy::{
-    Errno, KERNEL_STACK_BYTES, MAX_PAGES_PER_MAPPING, MAX_SURFACE_PAGES_PER_MAPPING,
-    MAX_TABLE_FRAMES_PER_PROCESS, MappingRequest, PAGE_SIZE, RegionKind, UnmapRequest, VmaSet,
+    Errno, KERNEL_STACK_BYTES, MAX_SURFACE_PAGES_PER_MAPPING, MAX_TABLE_FRAMES_PER_PROCESS,
+    MappingRequest, PAGE_SIZE, RegionKind, STACK_GUARD_BYTES, UnmapRequest, VmaSet,
 };
 
 use crate::memory::{self, FRAME_SIZE, Frame, USER_BASE, USER_END, USER_PAGE_RW};
@@ -83,16 +85,6 @@ const PT_HUGE: u64 = 1 << 7;
 const PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const LEAF_FLAGS: u64 = PT_PRESENT | PT_USER | PT_RW;
 
-/// `mmpolicy` owns the parent-frame inventory bound used by `table_frames`.
-/// The adjacent 4 MiB anonymous window and 16 MiB surface band span 20 MiB;
-/// worst-case page alignment intersects eleven 2 MiB PTs, including their one
-/// shared boundary PT. The whole user window is one GiB, so the loader already
-/// owns the root, PDPT and PD, and only PT frames are new here. Parents allocated
-/// here are cumulative because munmap and process drain never free them. Keeping
-/// the arithmetic in `mmpolicy` lets host tests prove the array cannot drift
-/// small. `allocate_table` fails with TableLimit/ENOMEM before a twelfth frame
-/// is added.
-
 #[derive(Clone, Copy)]
 pub(in crate::userland) struct ProcessMm {
     initialized: bool,
@@ -102,10 +94,13 @@ pub(in crate::userland) struct ProcessMm {
     /// that a PID reference still matches the current process lifetime.
     /// Stale PIDs (different generation) cannot access this table.
     generation: u32,
-    /// Physical addresses of parent table frames allocated by mmap. These are
-    /// ownership records only: munmap and process drain never free them,
-    /// because loader and mmap mappings can share every parent level.
-    table_frames: [u64; MAX_TABLE_FRAMES_PER_PROCESS],
+    /// Parent tables that mappings needed. `mmpolicy` bounds them, by the
+    /// addresses that the window and the surface band can touch in the worst
+    /// alignment. The whole user window is one GiB, so the loader already owns
+    /// the root, PDPT and PD, and only PT frames are counted here. They are
+    /// cumulative: neither munmap nor process drain frees them, because loader
+    /// and mmap mappings can share every parent level. Which ones they are is in
+    /// the page tables themselves.
     table_count: usize,
     /// The pure allocation policy: both no-reuse high-water marks, live-page
     /// counts, and the VMA array live in `mmpolicy` so the rules are
@@ -120,35 +115,30 @@ impl ProcessMm {
         root_phys: 0,
         layout: LoaderLayout::NONE,
         generation: 0,
-        table_frames: [0; MAX_TABLE_FRAMES_PER_PROCESS],
         table_count: 0,
-        vmas: VmaSet::new(0, 0),
+        vmas: VmaSet::new(0, 0, 0),
     };
 
-    /// Allocate and record a parent before it can be linked into the live
-    /// hierarchy. Capacity is checked first, so exhaustion cannot create an
-    /// untracked frame. The caller reports both allocator and inventory
-    /// exhaustion as ENOMEM and releases the mapping's data frames.
+    /// Allocate and count a parent before it can be linked into the live
+    /// hierarchy. The count is checked first. The caller reports both allocator
+    /// and inventory exhaustion as ENOMEM and releases the mapping's data
+    /// frames.
     fn allocate_table(&mut self) -> Result<Frame, PrepareError> {
-        let slot = self
-            .table_frames
-            .get_mut(self.table_count)
+        let count = Some(self.table_count)
+            .filter(|count| *count < MAX_TABLE_FRAMES_PER_PROCESS)
             .ok_or(PrepareError::TableLimit)?;
-        let frame = memory::alloc_zeroed().ok_or(PrepareError::NoFrames)?;
-        *slot = frame.start_phys();
-        self.table_count += 1;
+        let frame = memory::alloc_zeroed_for_program().ok_or(PrepareError::NoFrames)?;
+        self.table_count = count + 1;
         Ok(frame)
     }
 
     /// Clear live mapping state for a dead, never-reissued PID while keeping
-    /// its parent-frame inventory. No frame is freed here: the tables go with
-    /// the whole address space when the process is reaped.
+    /// its count of parents. No frame is freed here: the tables go with the
+    /// whole address space when the process is reaped.
     fn reset_live(&mut self) {
-        let table_frames = self.table_frames;
         let table_count = self.table_count;
         let generation = self.generation;
         *self = Self::EMPTY;
-        self.table_frames = table_frames;
         self.table_count = table_count;
         self.generation = generation;
     }
@@ -183,7 +173,7 @@ impl ProcessMm {
             layout.stack_end,
         )
         .map_err(|errno| errno.code())?;
-        let mut vmas = VmaSet::new(window.start(), window.limit());
+        let mut vmas = VmaSet::new(window.start(), window.limit(), memory::process_page_limit());
 
         // Every program has its own segments, so read them back from its page
         // table: the loader is the only one that has mapped anything between
@@ -228,7 +218,6 @@ impl ProcessMm {
             // This slot's previous process went away with its whole address
             // space. Counting its parent tables against this one would make
             // `mmap` fail after a few processes had used the slot.
-            table_frames: [0; MAX_TABLE_FRAMES_PER_PROCESS],
             table_count: 0,
             vmas,
         };
@@ -237,9 +226,8 @@ impl ProcessMm {
 }
 
 /// PTE capture storage for one surface operation. A full 1280×800 surface has
-/// 1000 pages, far beyond ALLOC_P0's 64-page arrays and too large for the
-/// 16 KiB kernel stack. Keeping it static makes capture-then-commit possible
-/// without changing the anonymous mapping's bounded arrays.
+/// 1000 pages, too large for the 16 KiB kernel stack. Keeping it static makes
+/// capture-then-commit possible.
 struct SurfacePtes(UnsafeCell<[u64; MAX_SURFACE_PAGES_PER_MAPPING]>);
 
 // SAFETY: SurfacePtes is accessed only inside an mm::IrqGuard critical section,
@@ -250,27 +238,22 @@ unsafe impl Sync for SurfacePtes {}
 static SURFACE_PTES: SurfacePtes = SurfacePtes(UnsafeCell::new([0; MAX_SURFACE_PAGES_PER_MAPPING]));
 
 /// Scratch storage that would otherwise consume the deepest mm call chains'
-/// stack frames. The anonymous arrays hold one in-flight mmap; the policy
-/// snapshot is only the surface dry run, never the process's published state.
+/// stack frames: the policy snapshot of the surface dry run, never the process's
+/// published state.
 struct MmScratch {
-    mmap_frames: [Option<Frame>; MAX_PAGES_PER_MAPPING],
-    mmap_ptes: [u64; MAX_PAGES_PER_MAPPING],
     surface_policy_check: VmaSet,
 }
 
 struct MmScratchCell(UnsafeCell<MmScratch>);
 
 // SAFETY: every access is inside an mm::IrqGuard critical section on the single
-// boot core. IF=0 excludes IRQs and context switches, sys_mmap and map_surface
-// cannot overlap, and no scratch reference escapes its guard. The real VmaSet
-// remains in ProcessMm: a dry-run failure touches only scratch, and sys_mmap
-// publishes no VMA until its commit succeeds.
+// boot core. IF=0 excludes IRQs and context switches, map_surface is the only
+// user, and no scratch reference escapes its guard. The real VmaSet remains in
+// ProcessMm: a dry-run failure touches only scratch.
 unsafe impl Sync for MmScratchCell {}
 
 static MM_SCRATCH: MmScratchCell = MmScratchCell(UnsafeCell::new(MmScratch {
-    mmap_frames: [None; MAX_PAGES_PER_MAPPING],
-    mmap_ptes: [0; MAX_PAGES_PER_MAPPING],
-    surface_policy_check: VmaSet::new(0, 0),
+    surface_policy_check: VmaSet::new(0, 0, 0),
 }));
 
 /// Save IF and mask interrupts, restoring the previous state on drop.
@@ -415,32 +398,55 @@ fn walk_current_leaf(root: Frame, page: u64, writable: bool) -> Option<(Frame, u
     Some((frame, table.start_phys() + (index * 8) as u64))
 }
 
-fn free_frames(frames: &[Option<Frame>; MAX_PAGES_PER_MAPPING]) {
-    for frame in frames.iter().flatten() {
-        memory::free(*frame);
+/// Give a new zeroed frame to `page` of the loaded address space and read it back.
+/// After an error the page is as it was; empty parents may stay (see
+/// [`ProcessMm::prepare_current_leaf`]).
+fn map_anonymous_page(mm: &mut ProcessMm, root: Frame, page: u64) -> Result<(), i64> {
+    let frame = memory::alloc_zeroed_for_program().ok_or(ENOMEM)?;
+    let pte = match mm.prepare_current_leaf(root, page) {
+        Ok(address) if address != 0 => address,
+        Ok(_) | Err(PrepareError::InvalidTables | PrepareError::AlreadyMapped) => {
+            memory::free(frame);
+            return Err(EFAULT);
+        }
+        Err(PrepareError::NoFrames | PrepareError::TableLimit) => {
+            memory::free(frame);
+            return Err(ENOMEM);
+        }
+    };
+    write_entry_phys(pte, frame.start_phys() | LEAF_FLAGS);
+    invalidate(page);
+    // The backing frame must be the exact frame allocated for this page, not
+    // merely some present RW mapping.
+    let valid = walk_current_leaf(root, page, true).is_some_and(|(actual, _)| actual == frame)
+        && memory::current_user_page_flags(page).is_some_and(|flags| flags & USER_PAGE_RW != 0);
+    if !valid {
+        write_entry_phys(pte, 0);
+        invalidate(page);
+        memory::free(frame);
+        return Err(EFAULT);
     }
+    Ok(())
 }
 
-fn rollback_committed(
-    start: u64,
-    committed: usize,
-    ptes: &[u64; MAX_PAGES_PER_MAPPING],
-    frames: &[Option<Frame>; MAX_PAGES_PER_MAPPING],
-) {
-    for index in 0..committed {
-        let Some(pte) = ptes.get(index).copied() else {
-            continue;
+/// Clear the anonymous pages from `start` to `end` and free each one's frame
+/// once: a page is cleared before its frame goes back, so a second pass finds
+/// nothing. It ends at the first page that is not mapped, and says how many it
+/// freed. `loaded` is whether `root` is the address space in CR3.
+fn unmap_anonymous(root: Frame, start: u64, end: u64, loaded: bool) -> usize {
+    let mut freed = 0;
+    for page in (start..end).step_by(FRAME_SIZE as usize) {
+        let Some((frame, pte)) = walk_current_leaf(root, page, true) else {
+            break;
         };
-        if pte != 0 {
-            write_entry_phys(pte, 0);
-        }
-        if let Some(delta) = (index as u64).checked_mul(FRAME_SIZE)
-            && let Some(page) = start.checked_add(delta)
-        {
+        write_entry_phys(pte, 0);
+        if loaded {
             invalidate(page);
         }
+        memory::free(frame);
+        freed += 1;
     }
-    free_frames(frames);
+    freed
 }
 
 /// Roll back surface PTEs without touching their frames. The registry retains
@@ -537,147 +543,56 @@ pub(super) fn sys_mmap(len: u64) -> i64 {
         return EFAULT;
     };
 
-    irq.with_state(slot_idx, |mm| {
+    let planned = irq.with_state(slot_idx, |mm| {
         let Some(mm) = mm else {
-            return super::EPERM;
+            return Err(super::EPERM);
         };
         // Fail-closed: refuse stale PID references (generation mismatch)
         if mm.initialized && mm.generation != generation {
-            return super::EPERM;
+            return Err(super::EPERM);
         }
-        if let Err(errno) = mm.initialize(root, layout, generation) {
-            return errno;
-        }
+        mm.initialize(root, layout, generation)?;
         // The plan is the policy's preflight: a free VMA slot, the live-page
         // budget, and the allocation window are all checked before any frame
         // or page table is touched. The address is the high-water mark, so it
         // is never one that was used before.
-        let plan = match mm.vmas.plan(request) {
-            Ok(plan) => plan,
-            Err(errno) => return errno.code(),
-        };
-        let start = plan.base();
-        let end = plan.end();
-        let pages = plan.pages();
+        mm.vmas.plan(request).map_err(|errno| errno.code())
+    });
+    let plan = match planned {
+        Ok(plan) => plan,
+        Err(errno) => return errno,
+    };
+    // Do not start what cannot end.
+    if plan.pages() as u64 > memory::available_for_programs() {
+        return ENOMEM;
+    }
 
-        // Collision preflight: never replace a loader, stack, or prior heap
-        // mapping. The window is empty by construction, but prove it anyway.
-        let mut page = start;
-        while page < end {
-            let collision = walk_current_leaf(root, page, false).is_some();
-            let Some(next_page) = page.checked_add(FRAME_SIZE) else {
-                return EFAULT;
-            };
-            if collision && mmpolicy::ranges_overlap(start, end, page, next_page) {
-                return EFAULT;
-            }
-            page = next_page;
+    let (start, end) = (plan.base(), plan.end());
+    for page in (start..end).step_by(FRAME_SIZE as usize) {
+        let mapped = irq.with_state(slot_idx, |mm| {
+            map_anonymous_page(mm.ok_or(EFAULT)?, root, page)
+        });
+        if let Err(errno) = mapped {
+            unmap_anonymous(root, start, page, true);
+            return errno;
         }
+        // A long mapping takes a while to clear. Nothing of this module is
+        // borrowed here, and the tick switches to nobody, so the plan holds;
+        // until it is published no pointer into it is valid.
+        crate::power::window();
+    }
 
-        // SAFETY: this closure runs under IrqGuard on the single boot core, so
-        // no other mmap or surface dry run can borrow MM_SCRATCH. The reference
-        // stays inside this closure; clearing both arrays discards only the
-        // previous completed operation's scratch, never live process state.
-        let scratch = unsafe { &mut *MM_SCRATCH.0.get() };
-        scratch.mmap_frames.fill(None);
-        scratch.mmap_ptes.fill(0);
-        for frame_slot in scratch.mmap_frames.iter_mut().take(pages) {
-            match memory::alloc_zeroed() {
-                Some(frame) => *frame_slot = Some(frame),
-                None => {
-                    free_frames(&scratch.mmap_frames);
-                    return ENOMEM;
-                }
-            }
-        }
-
-        // Prepare every leaf before committing any of them. A failure frees
-        // all data frames. Any empty parents already created stay linked but
-        // are all in this process's bounded table inventory; none is freed or
-        // left untracked, including the inventory-exhaustion error path.
-        for index in 0..pages {
-            let Some(page) = (index as u64)
-                .checked_mul(FRAME_SIZE)
-                .and_then(|delta| start.checked_add(delta))
-            else {
-                free_frames(&scratch.mmap_frames);
-                return EFAULT;
-            };
-            let Some(pte) = scratch.mmap_ptes.get_mut(index) else {
-                free_frames(&scratch.mmap_frames);
-                return EFAULT;
-            };
-            match mm.prepare_current_leaf(root, page) {
-                Ok(address) if address != 0 => *pte = address,
-                Ok(_) | Err(PrepareError::InvalidTables | PrepareError::AlreadyMapped) => {
-                    free_frames(&scratch.mmap_frames);
-                    return EFAULT;
-                }
-                Err(PrepareError::NoFrames | PrepareError::TableLimit) => {
-                    free_frames(&scratch.mmap_frames);
-                    return ENOMEM;
-                }
-            }
-        }
-
-        // Commit is infallible: all frames and all empty PTE addresses were
-        // validated above. Each new mapping gets a TLB invalidation before it
-        // can become visible to ring 3 again.
-        for index in 0..pages {
-            let (Some(frame), Some(pte)) = (
-                scratch.mmap_frames.get(index).copied().flatten(),
-                scratch.mmap_ptes.get(index).copied(),
-            ) else {
-                rollback_committed(start, index, &scratch.mmap_ptes, &scratch.mmap_frames);
-                return EFAULT;
-            };
-            write_entry_phys(pte, frame.start_phys() | LEAF_FLAGS);
-            if let Some(page) = (index as u64)
-                .checked_mul(FRAME_SIZE)
-                .and_then(|delta| start.checked_add(delta))
-            {
-                invalidate(page);
-            } else {
-                rollback_committed(start, index + 1, &scratch.mmap_ptes, &scratch.mmap_frames);
-                return EFAULT;
-            }
-        }
-
-        // Read every effective mapping back before publishing the VMA. The
-        // backing frame must be the exact frame allocated for this page, not
-        // merely some present RW mapping. On any mismatch, clear exactly the
-        // PTEs committed above and free each frame once; adjacent allocations
-        // are untouched.
-        for index in 0..pages {
-            let (Some(page), Some(expected)) = (
-                (index as u64)
-                    .checked_mul(FRAME_SIZE)
-                    .and_then(|delta| start.checked_add(delta)),
-                scratch.mmap_frames.get(index).copied().flatten(),
-            ) else {
-                rollback_committed(start, pages, &scratch.mmap_ptes, &scratch.mmap_frames);
-                return EFAULT;
-            };
-            let valid = walk_current_leaf(root, page, true)
-                .is_some_and(|(actual, _)| actual == expected)
-                && memory::current_user_page_flags(page)
-                    .is_some_and(|flags| flags & USER_PAGE_RW != 0);
-            if !valid {
-                rollback_committed(start, pages, &scratch.mmap_ptes, &scratch.mmap_frames);
-                return EFAULT;
-            }
-        }
-
-        // Publish the mapping in the policy's bookkeeping. The plan was
-        // re-checked against this VMA set, so the reservation cannot fail
-        // here; if it ever did, the pages committed above are rolled back
-        // exactly like any other failure.
-        if let Err(errno) = mm.vmas.reserve(plan) {
-            rollback_committed(start, pages, &scratch.mmap_ptes, &scratch.mmap_frames);
-            return errno.code();
-        }
+    // The plan is checked again against this VMA set. If it does not hold, the
+    // pages go back as after any other failure.
+    let reserved = irq.with_state(slot_idx, |mm| {
+        let mm = mm.ok_or(EFAULT)?;
+        mm.vmas.reserve(plan).map_err(|errno| errno.code())?;
         mm.publish();
-        start as i64
+        Ok(start as i64)
+    });
+    reserved.unwrap_or_else(|errno: i64| {
+        unmap_anonymous(root, start, end, true);
+        errno
     })
 }
 
@@ -728,28 +643,14 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
             Ok(release) => release,
             Err(errno) => return errno.code(),
         };
-        let pages = release.pages();
         let end = release.end();
 
-        // Validate and capture every frame/PTE before the first destructive
-        // write. The commit below therefore has no partial-unmap error path.
-        let mut releases = [None; MAX_PAGES_PER_MAPPING];
-        let mut page = address;
-        for slot in releases.iter_mut().take(pages) {
-            if page >= end {
+        // Every page is checked before the first destructive write. The commit
+        // below therefore has no partial-unmap error path.
+        for page in (address..end).step_by(FRAME_SIZE as usize) {
+            if walk_current_leaf(root, page, true).is_none() {
                 return EFAULT;
             }
-            let Some((frame, pte)) = walk_current_leaf(root, page, true) else {
-                return EFAULT;
-            };
-            *slot = Some((frame, pte, page));
-            let Some(next_page) = page.checked_add(FRAME_SIZE) else {
-                return EFAULT;
-            };
-            page = next_page;
-        }
-        if page != end {
-            return EFAULT;
         }
 
         // Drop the mapping from the policy's bookkeeping before the
@@ -759,16 +660,7 @@ pub(super) fn sys_munmap(address: u64, len: u64) -> i64 {
         if let Err(errno) = mm.vmas.release(release) {
             return errno.code();
         }
-
-        // Every prefix slot and every checked page address was populated by
-        // the preflight above. Consequently this loop cannot discover a new
-        // error halfway through: it only clears those captured PTEs, invalidates
-        // their addresses, and frees each captured frame exactly once.
-        for (frame, pte, page) in releases.iter().take(pages).flatten() {
-            write_entry_phys(*pte, 0);
-            invalidate(*page);
-            memory::free(*frame);
-        }
+        unmap_anonymous(root, address, end, true);
         // Removal is now visible to the pointer validator: the just-freed
         // range is a hole in the one real list, not merely a cleared PTE.
         mm.publish();
@@ -826,7 +718,7 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
         mm.initialize(root, layout, generation)?;
 
         let start = mm.vmas.surface_next();
-        let band_end = layout.stack_base.min(USER_END);
+        let band_end = layout.stack_base.min(USER_END) - STACK_GUARD_BYTES;
         if start < mm.vmas.limit()
             || band_end < mm.vmas.limit()
             || !start.is_multiple_of(FRAME_SIZE)
@@ -843,9 +735,9 @@ pub(in crate::userland) fn map_surface(pid: u32, frames: &[u64]) -> Result<u64, 
         // and length from the one policy-owned cursor, so the dry run and real
         // insertion refuse identically. The later insertion must succeed;
         // should that invariant ever break, the PTE rollback below is exact.
-        // SAFETY: the same single-core IF=0 exclusion as sys_mmap applies. This
-        // is only a scratch snapshot: a failed dry run cannot modify mm.vmas,
-        // and the reference ends before the real insertion below.
+        // SAFETY: IrqGuard keeps IF=0 on the single boot core, and this is
+        // the only place that borrows MM_SCRATCH. It is only a snapshot: a
+        // failed dry run cannot modify mm.vmas, and the reference ends before the real insertion below.
         let scratch = unsafe { &mut *MM_SCRATCH.0.get() };
         let policy_check = &mut scratch.surface_policy_check;
         *policy_check = mm.vmas;
@@ -1036,12 +928,10 @@ pub(in crate::userland) fn unmap_surface(pid: u32, base: u64, frames: &[u64]) ->
 /// process would permanently leak its live mmap frames.
 ///
 /// Returns the number of data frames freed. Each live page's frame is freed
-/// at most once: frames are identified by a captured-window walk (mirroring
-/// `sys_munmap`'s capture-then-clear-then-free order) and the mmap readback
-/// already proved every captured leaf is the exact allocated frame. A page
-/// whose leaf cannot be walked is left untouched (its frame leaks, bounded
-/// by the policy caps) rather than guessed at. Empty parent page-table
-/// frames are never freed: they are shared with the loader's mapping
+/// at most once: its page is cleared first, and the mmap readback already
+/// proved every leaf is the exact allocated frame. From a page whose leaf
+/// cannot be walked on, a mapping is left untouched rather than guessed at. Empty
+/// parent page-table frames are never freed: they are shared with the loader's mapping
 /// hierarchy, and go with the rest of the address space when the process is
 /// reaped (`memory::free_user_space`).
 #[inline(never)] // a row of the stack budget gate
@@ -1106,16 +996,10 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
             },
         };
 
-        // Drain the live VMAs one mapping at a time, mirroring `sys_munmap`:
-        // capture every page's (frame, PTE, VA) before the first destructive
-        // write, drop the mapping from the policy's bookkeeping, then clear
-        // the captured PTEs, invalidate, and free each captured frame exactly
-        // once. The slot reset below discards the remaining bookkeeping, so
-        // the frames freed here are exactly the pages the policy still
-        // counted at entry.
-        // The condition re-peeks at the top of every iteration, so a mapping
-        // popped in the body is never revisited and an empty set ends the
-        // drain.
+        // Drain the live VMAs one mapping at a time, as `sys_munmap` does: drop
+        // the mapping from the policy's bookkeeping, then clear, invalidate and
+        // free each of its pages. The condition re-peeks at the top of every
+        // iteration, so an empty set ends the drain.
         while let Some(region) = mm
             .vmas
             .regions()
@@ -1123,60 +1007,19 @@ pub(in crate::userland) fn teardown_pid(pid: u32) -> usize {
             .copied()
             .find(|region| region.is_anonymous())
         {
-            // Peek the first live mapping in slot order without mutating
-            // anything. The IrqGuard keeps the set unmutated until the pop
-            // below, so the popped step is provably this region.
-            // A live mapping's length is a page multiple by policy (checked
-            // again by `drain_next`), so the page count is exact; the capture
-            // array bound keeps a corrupted count from writing out of bounds.
-            let pages = usize::try_from(region.mapped_len() / FRAME_SIZE).unwrap_or(0);
-
-            // Capture before any destructive write (the bookkeeping pop and
-            // the PTE clears both happen after this). A walk failure stops
-            // the capture; the commit below then frees exactly the captured
-            // prefix and the rest of this mapping leaks (bounded, and its
-            // frames stay allocated, so no freed frame is ever referenced).
-            // Entry `i` is page `i` of the mapping.
-            let mut captured = [None; MAX_PAGES_PER_MAPPING];
-            let mut page = region.base();
-            for slot in captured.iter_mut().take(pages) {
-                let Some((frame, pte)) = walk_current_leaf(root, page, true) else {
-                    break; // suffix of this mapping cannot be identified
-                };
-                *slot = Some((frame, pte));
-                match page.checked_add(FRAME_SIZE) {
-                    Some(next) => page = next,
-                    None => break,
-                }
-            }
-
-            // Drop exactly the peeked mapping from the bookkeeping. A failed
-            // or mismatched pop means the bookkeeping does not add up: stop
-            // draining (progress is guaranteed — the slot reset below ends
-            // the loop) rather than freeing from an unaccounted state.
+            // A failed or mismatched pop means the bookkeeping does not add up:
+            // stop, and free nothing from an unaccounted state. What is still
+            // in the page table goes with it when the process is reaped.
             let popped =
                 matches!(mm.vmas.drain_next(), Ok(Some(step)) if step.base() == region.base());
-
-            // Commit: clear every captured PTE, invalidate only when this
-            // address space is the loaded CR3 (see above), and free each
-            // captured frame exactly once. Parent table frames are never
-            // freed here — they are shared with the loader's hierarchy.
-            let taken = captured.iter().take(pages).map_while(|entry| *entry);
-            for (index, (frame, pte)) in taken.enumerate() {
-                write_entry_phys(pte, 0);
-                if cr3_is_current {
-                    // No overflow: the walk above reached this page.
-                    invalidate(region.base() + index as u64 * FRAME_SIZE);
-                }
-                memory::free(frame);
-                freed += 1;
-            }
             if !popped {
                 break;
             }
+            let end = region.base().saturating_add(region.mapped_len());
+            freed += unmap_anonymous(root, region.base(), end, cr3_is_current);
         }
 
-        // Surface views need the same capture/pop/clear discipline, but their
+        // Surface views need the same pop/clear discipline, but their
         // frames are registry-owned. In particular, this loop must never call
         // memory::free: the dead-owner lazy prune in gfx_surface does that once
         // after the process is visibly Exited. Clearing these PTEs first is what

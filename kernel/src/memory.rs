@@ -12,6 +12,7 @@
 
 use crate::bootinfo::BootInfo;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use mmpolicy::budget::{Limits, Plan};
 
 /// Frame size in bytes (x86-64 standard page).
 pub const FRAME_SIZE: u64 = 4096;
@@ -129,10 +130,15 @@ fn set_frame(n: u64, used: bool) {
         return;
     };
     let mask = 1u64 << (n % 64);
+    // Only a frame that changes counts.
     if used {
-        word.fetch_or(mask, Ordering::Relaxed);
+        if word.fetch_or(mask, Ordering::Relaxed) & mask == 0 {
+            FREE.fetch_sub(1, Ordering::Relaxed);
+        }
     } else {
-        word.fetch_and(!mask, Ordering::Relaxed);
+        if word.fetch_and(!mask, Ordering::Relaxed) & mask != 0 {
+            FREE.fetch_add(1, Ordering::Relaxed);
+        }
         FIRST_FREE.fetch_min((n / 64) as usize, Ordering::Relaxed);
     }
 }
@@ -142,6 +148,51 @@ fn set_frame(n: u64, used: bool) {
 /// It only saves time: `alloc` looks at the words before it too before it gives
 /// up, so nothing has to keep the two in step.
 static FIRST_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// The zero bits of [`BITMAP`], so that nobody has to count them for each frame
+/// that a program gets.
+static FREE: AtomicU64 = AtomicU64::new(0);
+
+/// The limits of this boot ([`set_limits`]). Until then programs get nothing.
+static PROCESS_PAGES: AtomicUsize = AtomicUsize::new(Limits::NONE.process_pages);
+static KERNEL_RESERVE: AtomicU64 = AtomicU64::new(Limits::NONE.kernel_reserve);
+
+/// How the memory is divided; change it here. As many full shares as there can
+/// be processes is the most careful division: no process can take what another
+/// is allowed. One part in 16 for the kernel, because drivers, the disk and the
+/// network ask for frames after the boot.
+const PLAN: Plan = Plan {
+    processes: crate::userland::process::MAX_PROCS as u64,
+    kernel_part: 16,
+};
+
+/// Compute what programs may have from the memory that is free now. Call it
+/// once, when the kernel has its heap and before the first program.
+pub fn set_limits() {
+    let free = FREE.load(Ordering::Relaxed);
+    let limits = Limits::new(free, PLAN);
+    PROCESS_PAGES.store(limits.process_pages, Ordering::Relaxed);
+    KERNEL_RESERVE.store(limits.kernel_reserve, Ordering::Relaxed);
+    serial_println!(
+        "memory: a program may have {} KiB, all of them {} KiB",
+        limits.process_pages as u64 * (FRAME_SIZE / 1024),
+        limits.available(free) * (FRAME_SIZE / 1024)
+    );
+}
+
+/// Pages that one process may have: its image, its stack and what it maps.
+pub fn process_page_limit() -> usize {
+    PROCESS_PAGES.load(Ordering::Relaxed)
+}
+
+/// Frames that programs may still get, all of them together.
+pub fn available_for_programs() -> u64 {
+    let limits = Limits {
+        process_pages: process_page_limit(),
+        kernel_reserve: KERNEL_RESERVE.load(Ordering::Relaxed),
+    };
+    limits.available(FREE.load(Ordering::Relaxed))
+}
 
 fn is_used(n: u64) -> bool {
     match BITMAP.get((n / 64) as usize) {
@@ -166,6 +217,7 @@ pub fn alloc() -> Option<Frame> {
             // bit is claimed exactly once either way.
             match word.compare_exchange_weak(current, new, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => {
+                    FREE.fetch_sub(1, Ordering::Relaxed);
                     FIRST_FREE.store(wi, Ordering::Relaxed);
                     return Some(Frame((wi as u64) * 64 + u64::from(bit)));
                 }
@@ -425,6 +477,9 @@ pub fn selftest(info: &BootInfo) {
     if free_count() != f0 {
         fatal("free count drifted after alloc/free roundtrip");
     }
+    if FREE.load(Ordering::Relaxed) != f0 {
+        fatal("the count of free frames is not that of the bitmap");
+    }
 
     serial_println!(
         "memory: sample frame {:#x}..{:#x}",
@@ -439,6 +494,7 @@ pub fn selftest(info: &BootInfo) {
 #[allow(dead_code)]
 mod user_space {
     use super::*;
+    use mmpolicy::frames::{FrameList, Memory};
 
     // --- User address spaces (hito U1) -------------------------------------
     //
@@ -449,22 +505,23 @@ mod user_space {
     // private PDPT/PD/PT hierarchy for user pages. All table frames come from
     // the allocator below and are returned by `free_user_page_table` on exit.
     //
-    // No heap is involved: the frame inventory lives in fixed arrays.
+    // No heap is involved: the frames of a process that is being loaded are in
+    // a list that grows by frames of its own (`mmpolicy::frames`). Afterwards
+    // the page tables are what says which frames it has.
 
     /// First user virtual address (PML4[1], 512 GiB). Mirrors
     /// `userland::elf::USER_BASE` — keep both in sync.
     pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
     /// End of the user region: one PDPT entry (1 GiB) above [`USER_BASE`].
     pub const USER_END: u64 = USER_BASE + (1 << 30);
+    const _: () = assert!(USER_END - USER_BASE == mmpolicy::USER_REGION_BYTES);
     /// 16 KiB of zeroed, writable user stack at the top of that region.
     pub const USER_STACK_SIZE: u64 = 64 * 1024;
 
-    /// Root + PDPT + PD + PT frames per process. 64 is far above the handful
-    /// the first user binaries need; hitting the cap is a loud OOM, never a
-    /// silent table overwrite.
-    const MAX_USER_TABLES: usize = 64;
-    /// Data pages tracked per process so they can be freed on exit.
-    const MAX_USER_PAGES: usize = 128;
+    /// Root + PDPT + PD + PT frames that the loader may use for one process: all
+    /// that the user region can have. Its data pages are what is limited
+    /// ([`process_page_limit`]).
+    const MAX_USER_TABLES: usize = 3 + mmpolicy::MAX_TABLE_FRAMES_PER_PROCESS;
 
     const PT_PRESENT: u64 = 1 << 0;
     const PT_RW: u64 = 1 << 1;
@@ -481,11 +538,11 @@ mod user_space {
     pub enum UserMapError {
         /// Address outside `[USER_BASE, USER_END)`.
         NotUserAddress,
-        /// No table-frame slots left in this page-table inventory.
+        /// More page tables than one process may have.
         TableLimit,
         /// The frame allocator could not provide a fresh 4 KiB frame.
         NoFrames,
-        /// Data-page inventory full.
+        /// More data pages than one process may have.
         PageLimit,
         /// A page-table entry already pointed somewhere: refuse to leak the
         /// frame the caller just allocated.
@@ -499,10 +556,36 @@ mod user_space {
     pub struct UserPageTable {
         /// Physical address of the new PML4; load it into CR3 on switch.
         pub root: Frame,
-        tables: [Frame; MAX_USER_TABLES],
+        /// Every frame below, tables and data pages, `root` included.
+        owned: FrameList,
         n_tables: usize,
-        pages: [Frame; MAX_USER_PAGES],
         n_pages: usize,
+    }
+
+    /// The blocks of a [`FrameList`], through the identity map.
+    struct Blocks;
+
+    impl Memory for Blocks {
+        fn alloc(&mut self) -> Option<u64> {
+            alloc_zeroed_for_program().map(Frame::start_phys)
+        }
+
+        fn free(&mut self, frame: u64) {
+            // The list only has frames of this allocator.
+            if let Some(frame) = Frame::from_phys(frame) {
+                free(frame);
+            }
+        }
+
+        fn read(&self, block: u64, index: usize) -> u64 {
+            Frame::from_phys(block).map_or(0, |block| read_entry(block, index))
+        }
+
+        fn write(&mut self, block: u64, index: usize, value: u64) {
+            if let Some(block) = Frame::from_phys(block) {
+                write_entry(block, index, value);
+            }
+        }
     }
 
     /// Hand out a zeroed frame. Used for page tables (so no stale entries can
@@ -515,6 +598,15 @@ mod user_space {
         // supervisor RW. Single-core boot, no other owner writes it.
         unsafe { core::ptr::write_bytes(frame.start_phys() as *mut u8, 0, FRAME_SIZE as usize) };
         Some(frame)
+    }
+
+    /// [`alloc_zeroed`] for a program: its pages, its page tables, its surfaces.
+    /// `None` while there is only what the kernel keeps for itself.
+    pub fn alloc_zeroed_for_program() -> Option<Frame> {
+        if available_for_programs() == 0 {
+            return None;
+        }
+        alloc_zeroed()
     }
 
     /// Read a 64-bit page-table entry through the identity map.
@@ -549,62 +641,52 @@ mod user_space {
     }
 
     impl UserPageTable {
-        /// An inert table set: both inventories are empty, so
+        /// An inert table set: it owns no frame, so
         /// [`free_user_page_table`] over it frees nothing and no walk can
-        /// succeed. [`init_user_page_table`] brings one to life in place;
-        /// the loader's static scratch keeps one so the 1.6 KiB value never
-        /// has to exist on a kernel stack.
+        /// succeed. [`init_user_page_table`] brings one to life in place.
         pub const EMPTY: Self = Self {
             root: Frame::null(),
-            tables: [Frame::null(); MAX_USER_TABLES],
+            owned: FrameList::EMPTY,
             n_tables: 0,
-            pages: [Frame::null(); MAX_USER_PAGES],
             n_pages: 0,
         };
 
-        fn new(root: Frame) -> Self {
-            let table = Self {
-                root,
-                tables: [root; MAX_USER_TABLES],
-                n_tables: 1,
-                pages: [root; MAX_USER_PAGES],
-                n_pages: 0,
-            };
-            // Only `tables[..n_tables]` / `pages[..n_pages]` are live; the
-            // placeholders above are never freed (they alias `root`, which is
-            // freed exactly once through `tables[0]`).
-            table
-        }
-
         fn push_table(&mut self, frame: Frame) -> Result<(), UserMapError> {
-            let slot = self
-                .tables
-                .get_mut(self.n_tables)
-                .ok_or(UserMapError::TableLimit)?;
-            *slot = frame;
+            if self.n_tables >= MAX_USER_TABLES {
+                return Err(UserMapError::TableLimit);
+            }
+            self.own(frame)?;
             self.n_tables += 1;
             Ok(())
         }
 
         fn record_page(&mut self, frame: Frame) -> Result<(), UserMapError> {
-            let slot = self
-                .pages
-                .get_mut(self.n_pages)
-                .ok_or(UserMapError::PageLimit)?;
-            *slot = frame;
+            if self.n_pages >= process_page_limit() {
+                return Err(UserMapError::PageLimit);
+            }
+            self.own(frame)?;
             self.n_pages += 1;
             Ok(())
+        }
+
+        /// On an error the frame is still the caller's.
+        fn own(&mut self, frame: Frame) -> Result<(), UserMapError> {
+            if self.owned.push(&mut Blocks, frame.start_phys()) {
+                Ok(())
+            } else {
+                Err(UserMapError::NoFrames)
+            }
         }
     }
 
     /// Create a new process PML4 **in `out`**: copy the kernel identity map
     /// from CR3 into entry 0 with U/S cleared, then let [`map_user_page`]
     /// build the private PML4[1] hierarchy on demand. Returns false when a
-    /// frame is unavailable; `out` is then left untouched. Building in place
-    /// (instead of returning the 1.6 KiB value) keeps the loader's heavy
-    /// state in its static scratch and off the per-PID kernel stack.
+    /// frame is unavailable; `out`, which must own nothing, then still owns
+    /// nothing. It is built in place, in the loader's static scratch, and not
+    /// on the per-PID kernel stack.
     pub fn init_user_page_table(out: &mut UserPageTable) -> bool {
-        let Some(root) = alloc_zeroed() else {
+        let Some(root) = alloc_zeroed_for_program() else {
             return false;
         };
         let Some(kernel_pml4) = current_pml4() else {
@@ -620,7 +702,11 @@ mod user_space {
         // value 0x83); clearing U/S here makes the entire identity map
         // inaccessible from ring 3 at the top level as well.
         write_entry(root, 0, kernel_entry & !PT_USER);
-        *out = UserPageTable::new(root);
+        if out.push_table(root).is_err() {
+            free(root);
+            return false;
+        }
+        out.root = root;
         true
     }
 
@@ -635,12 +721,12 @@ mod user_space {
         if entry & PT_PRESENT != 0 {
             return Frame::from_phys(entry & PHYS_MASK).ok_or(UserMapError::UntrackedFrame);
         }
-        let frame = alloc_zeroed().ok_or(UserMapError::NoFrames)?;
+        let frame = alloc_zeroed_for_program().ok_or(UserMapError::NoFrames)?;
         if let Err(error) = space.push_table(frame) {
-            // `push_table` refused the slot, so this fresh table is in no
+            // `push_table` refused it, so this fresh table is in no
             // inventory and `parent`'s entry is still absent (that write is
             // below): free it here or the frame leaks. It is freed exactly
-            // once — on success it lives only in `tables` and the caller's
+            // once — on success it lives only in `owned` and the caller's
             // teardown returns it.
             free(frame);
             return Err(error);
@@ -672,12 +758,15 @@ mod user_space {
         if read_entry(pt, leaf as usize) & PT_PRESENT != 0 {
             return Err(UserMapError::AlreadyMapped);
         }
+        // First of all: a page that is refused stays the caller's, so no entry
+        // may name it.
+        space.record_page(frame)?;
         write_entry(
             pt,
             leaf as usize,
             frame.start_phys() | PT_PRESENT | PT_USER | (if writable { PT_RW } else { 0 }),
         );
-        space.record_page(frame)
+        Ok(())
     }
 
     /// Walk one 4 KiB user mapping from `root` through the identity map.
@@ -830,15 +919,19 @@ mod user_space {
         ))
     }
 
-    /// Return every frame this table owns (including its root). Never call on
-    /// a table still loaded in CR3: switch back to the kernel PML4 first.
-    pub fn free_user_page_table(space: &UserPageTable) {
-        for &frame in space.tables.iter().take(space.n_tables) {
-            free(frame);
-        }
-        for &frame in space.pages.iter().take(space.n_pages) {
-            free(frame);
-        }
+    /// Return every frame this table owns (including its root), once: it owns
+    /// nothing afterwards. Never call on a table still loaded in CR3: switch
+    /// back to the kernel PML4 first.
+    pub fn free_user_page_table(space: &mut UserPageTable) {
+        space.owned.free_all(&mut Blocks);
+        *space = UserPageTable::EMPTY;
+    }
+
+    /// The process exists, and from now on its page tables say which frames it
+    /// has ([`free_user_space`]): give back only what the list of them took.
+    pub fn release_user_page_table(space: &mut UserPageTable) {
+        space.owned.forget(&mut Blocks);
+        *space = UserPageTable::EMPTY;
     }
 }
 

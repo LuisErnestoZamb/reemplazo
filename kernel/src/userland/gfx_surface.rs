@@ -59,7 +59,7 @@ const _: () = assert!(MAX_SURFACE_PAGES_PER_MAPPING == 1000);
 const _: () = assert!(MAX_SURFACES <= SURFACE_HANDLE_INDEX_MASK as usize);
 
 /// One live surface. Zero physical addresses are unused slots; every live
-/// prefix entry was returned by memory::alloc_zeroed and is below 4 GiB.
+/// prefix entry was returned by memory::alloc_zeroed_for_program and is below 4 GiB.
 pub(in crate::userland) struct Surface {
     owner: u32,
     pub(in crate::userland) width: u64,
@@ -324,7 +324,7 @@ fn sys_create(width: u64, height: u64) -> i64 {
     };
     for page in 0..pages {
         turn::rest();
-        let Some(frame) = memory::alloc_zeroed() else {
+        let Some(frame) = memory::alloc_zeroed_for_program() else {
             return ENOMEM;
         };
         surface.frames[page] = frame.start_phys();

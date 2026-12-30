@@ -1780,18 +1780,11 @@ mod mm_source {
             "{KERNEL_MM}: parser produced an empty source projection"
         );
 
-        // M17: a literal array length bypasses the policy-derived inventory.
-        // Missing, duplicated, split-line or differently typed declarations
-        // fail closed; no needle is allowed to span two physical source lines.
-        let declaration = "table_frames: [u64; ";
-        let (_, tail) = only_tail(&source, declaration);
-        let length = tail[declaration.len()..]
-            .split_once(']')
-            .unwrap_or_else(|| panic!("{KERNEL_MM}: unterminated table_frames array declaration"))
-            .0;
-        assert_eq!(
-            length, "MAX_TABLE_FRAMES_PER_PROCESS",
-            "{KERNEL_MM}: table_frames must use the policy-derived length, not a literal"
+        // M17: a literal bypasses the policy-derived inventory. The count is
+        // compared with the policy's own bound, in one place.
+        only_tail(
+            &source,
+            ".filter(|count| *count < MAX_TABLE_FRAMES_PER_PROCESS)",
         );
 
         // M21: TableLimit and NoFrames are distinct failure causes. Renaming
@@ -1824,16 +1817,13 @@ mod mm_source {
         let allocate_end = closing_brace(&source, allocate_line + 1);
         let allocate_body = &source[allocate_line + 1..allocate_end];
         for (marker, cause) in [
-            (
-                ".get_mut(self.table_count)",
-                "the bounded parent-frame slot",
-            ),
+            ("Some(self.table_count)", "the count of parent frames"),
             (
                 ".ok_or(PrepareError::TableLimit)?;",
                 "inventory exhaustion reports TableLimit",
             ),
             (
-                "memory::alloc_zeroed().ok_or(PrepareError::NoFrames)?;",
+                "memory::alloc_zeroed_for_program().ok_or(PrepareError::NoFrames)?;",
                 "allocator failure reports NoFrames",
             ),
         ] {
@@ -1855,13 +1845,13 @@ mod mm_source {
                 .position(|line| line.contains(needle))
                 .unwrap_or_else(|| panic!("{KERNEL_MM}: allocate_table lost {what}"))
         };
-        let slot_line = position(".get_mut(self.table_count)", "the slot lookup");
+        let slot_line = position("Some(self.table_count)", "the count");
         let limit_line = position(
             ".ok_or(PrepareError::TableLimit)?;",
             "the TableLimit marker",
         );
         let alloc_line = position(
-            "memory::alloc_zeroed().ok_or(PrepareError::NoFrames)?;",
+            "memory::alloc_zeroed_for_program().ok_or(PrepareError::NoFrames)?;",
             "the NoFrames marker",
         );
         assert!(
@@ -1885,12 +1875,11 @@ mod mm_source {
         for (arm_line, _) in arms {
             let arm_end = closing_brace(&source, arm_line + 1);
             let body = &source[arm_line + 1..arm_end];
-            let frees_frames = body.iter().any(|line| line.contains("free_frames("));
-            let mmap_returns = occurrences(body, "return ENOMEM;").len();
-            let surface_returns = occurrences(body, "return Err(ENOMEM);").len();
-            match (frees_frames, mmap_returns, surface_returns) {
-                (true, 1, 0) => mmap_arms += 1,
-                (false, 0, 1) => surface_arms += 1,
+            let frees_frames = body.iter().any(|line| line.contains("memory::free("));
+            let returns = occurrences(body, "return Err(ENOMEM);").len();
+            match (frees_frames, returns) {
+                (true, 1) => mmap_arms += 1,
+                (false, 1) => surface_arms += 1,
                 _ => panic!(
                     "{KERNEL_MM}: PrepareError arm at projected line {arm_line} no longer has a unique mmap/surface ENOMEM shape"
                 ),

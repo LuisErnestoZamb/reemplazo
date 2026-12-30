@@ -56,8 +56,8 @@ impl LoadedProcess {
 
     /// Return every frame this process owns. Never call while its PML4 is
     /// loaded in CR3; switch back to the kernel map first.
-    pub(crate) fn destroy(self) {
-        memory::free_user_page_table(&self.space);
+    pub(crate) fn destroy(mut self) {
+        memory::free_user_page_table(&mut self.space);
     }
 }
 
@@ -89,7 +89,7 @@ enum LoadState {
 }
 
 /// Static scratch for one in-flight user-image load. `load`'s heavy state —
-/// the whole `UserPageTable` (~1.6 KiB) and the `LoadedProcess` the spawn
+/// the `UserPageTable` and the `LoadedProcess` the spawn
 /// syscall used to materialise in its own frame — lives here so the
 /// `NR_SPAWN` path is not the deepest per-PID kernel-stack user (measured
 /// 9,096 B of the 16 KiB stack before this scratch existed).
@@ -202,7 +202,7 @@ pub(crate) fn load(raw: &[u8]) -> Result<(), LoadError> {
             // Exact-once cleanup: `parse_and_map` registers every table and
             // page frame in `process.space` as it maps it, so one walk of that
             // inventory returns precisely the partial state and nothing else.
-            memory::free_user_page_table(&scratch.process.space);
+            memory::free_user_page_table(&mut scratch.process.space);
             scratch.process = LoadedProcess::empty();
             scratch.state = LoadState::Free;
             return Err(error);
@@ -250,9 +250,9 @@ pub(crate) fn with_loaded<R>(f: impl FnOnce(&mut LoadedProcess) -> R) -> Option<
     })
 }
 
-/// Give the loaded process up without freeing anything (the success path: the
-/// child's frames stay allocated and the PCB owns its CR3, mirroring the old
-/// by-value handle silently going out of scope). `Loaded → Free`; inert in
+/// Give the loaded process up without freeing any frame of it (the success
+/// path: the child's frames stay allocated and the PCB owns its CR3). Only the
+/// loader's list of those frames goes back. `Loaded → Free`; inert in
 /// every other state, so a repeated release cannot clobber another load.
 pub(crate) fn release_loaded() {
     let guard = IrqGuard::lock();
@@ -260,6 +260,7 @@ pub(crate) fn release_loaded() {
         if scratch.state != LoadState::Loaded {
             return;
         }
+        memory::release_user_page_table(&mut scratch.process.space);
         scratch.process = LoadedProcess::empty();
         scratch.state = LoadState::Free;
     });
@@ -275,7 +276,7 @@ pub(crate) fn destroy_loaded() {
         if scratch.state != LoadState::Loaded {
             return;
         }
-        memory::free_user_page_table(&scratch.process.space);
+        memory::free_user_page_table(&mut scratch.process.space);
         scratch.process = LoadedProcess::empty();
         scratch.state = LoadState::Free;
     });
@@ -336,7 +337,7 @@ fn map_segment(
     while page < last {
         // The timer tick touches neither this scratch nor the frames.
         crate::power::window();
-        let frame = memory::alloc_zeroed().ok_or(LoadError::NoFrames)?;
+        let frame = memory::alloc_zeroed_for_program().ok_or(LoadError::NoFrames)?;
         if let Err(e) = copy_file_part(image, seg, page, frame) {
             memory::free(frame);
             return Err(e);
@@ -370,7 +371,7 @@ fn map_user_stack(space: &mut UserPageTable) -> Result<u64, LoadError> {
         .ok_or(LoadError::Overflow)?;
     let mut page = bottom;
     while page < top {
-        let frame = memory::alloc_zeroed().ok_or(LoadError::NoFrames)?;
+        let frame = memory::alloc_zeroed_for_program().ok_or(LoadError::NoFrames)?;
         if let Err(e) = memory::map_user_page(space, page, frame, true) {
             memory::free(frame);
             return Err(LoadError::Map(e));

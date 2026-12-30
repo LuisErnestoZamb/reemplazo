@@ -13,8 +13,8 @@
 //! # Scope (ALLOC_P0, deliberately small)
 //!
 //! - One process owns a fixed-capacity array of at most [`MAX_LIVE_VMAS`]
-//!   mappings, at most [`MAX_LIVE_PAGES`] live pages in total, and at most
-//!   [`MAX_PAGES_PER_MAPPING`] pages in any one mapping.
+//!   mappings, at most as many live pages as its set allows ([`budget`]), and at most
+//!   [`MAX_MAPPING_BYTES`] in any one mapping, which is all that a process has.
 //! - A mapping's virtual address is chosen by the kernel, always *above* the
 //!   previous mapping: addresses are never reused, not even after `munmap`.
 //! - `munmap` names one whole mapping: the exact base and the originally
@@ -52,7 +52,7 @@
 //! ```
 //! use mmpolicy::{MappingRequest, VmaSet, PAGE_SIZE};
 //!
-//! let mut vmas = VmaSet::new(0x0000_0080_0000_0000, 0x0000_0080_0010_0000);
+//! let mut vmas = VmaSet::new(0x0000_0080_0000_0000, 0x0000_0080_0010_0000, 128);
 //! let request = MappingRequest::new(PAGE_SIZE + 1).unwrap();
 //! // One requested byte over a page still costs two whole pages.
 //! assert_eq!(request.mapped_len(), 2 * PAGE_SIZE);
@@ -81,29 +81,11 @@ pub const KERNEL_STACK_BYTES: usize = 16 * 1024;
 /// times the eight-mapping peak of the D4-shaped `std` allocation probe.
 pub const MAX_LIVE_VMAS: usize = 38;
 
-/// Maximum number of pages in one mapping.
-///
-/// This is deliberately smaller than [`MAX_LIVE_PAGES`]: `munmap` holds one
-/// `releases` entry per page of the mapping on the 16 KiB kernel stack, so
-/// the cap is bounded by that measured frame (96 entries = 3,072 B stays
-/// under the 30 % stack gate; 128 would not). The process's total live-page
-/// budget is larger because the loader charges many small extents, not one
-/// mapping. `MAX_MAPPING_BYTES` is derived from this value.
-pub const MAX_PAGES_PER_MAPPING: usize = 96;
-
-/// Maximum number of live pages across all of a process's non-surface mappings.
-///
-/// D1's original arithmetic assumed a 12-page loader for the whole boot image.
-/// The measured ring-3 desktop ELF (430,792 B) disproves that: its three
-/// `PT_LOAD` extents are 40 + 11 + 47 = 98 pages, plus the four-page user
-/// stack, plus two eight-page chat/editor workload working sets = 118. The
-/// budget is therefore 128 pages, the smallest that admits the measured image
-/// with headroom. Surface frames use the independent budget below and never
-/// change this count.
-pub const MAX_LIVE_PAGES: usize = 128;
-
-/// Maximum number of *requested* bytes in one anonymous mapping.
-pub const MAX_MAPPING_BYTES: u64 = MAX_PAGES_PER_MAPPING as u64 * PAGE_SIZE;
+/// Maximum number of *requested* bytes in one anonymous mapping: more than all
+/// the addresses of a process makes no sense (`EINVAL`). There is no other limit
+/// for one mapping. More than the process may have is `ENOMEM`
+/// ([`VmaSet::plan`]).
+pub const MAX_MAPPING_BYTES: u64 = USER_REGION_BYTES;
 
 /// Maximum number of live surfaces owned by one process. The kernel registry
 /// enforces this at creation, including a surface that has not been mapped yet.
@@ -113,7 +95,7 @@ pub const MAX_LIVE_SURFACES: usize = 2;
 /// largest accepted pixel surface, rounded to whole frames.
 pub const MAX_SURFACE_PAGES_PER_MAPPING: usize = 1000;
 
-/// Maximum surface pages mapped by one process. Unlike [`MAX_LIVE_PAGES`],
+/// Maximum surface pages mapped by one process. Unlike the live pages,
 /// this budget is charged only by [`VmaSet::insert_surface`]. It is a
 /// full-screen surface plus [`MENU_SURFACE_PAGES`], so that the desktop's shell
 /// can show a menu over the program that covers its window.
@@ -148,8 +130,10 @@ pub const ABI_VERSION: u32 = 1;
 pub mod access;
 pub mod acpi;
 pub mod apps;
+pub mod budget;
 pub mod cable;
 pub mod drivers;
+pub mod frames;
 pub mod installer;
 pub mod keys;
 pub mod klog;
@@ -561,14 +545,20 @@ pub fn checked_surface_info(
     Ok(SurfaceInfo { width, height })
 }
 
+/// Virtual bytes that one process has for everything: one page-directory
+/// pointer entry. The kernel asserts that its own constants agree.
+pub const USER_REGION_BYTES: u64 = 1 << 30;
+
+/// Never mapped, below the stack: one that grows too far meets a fault and not
+/// a surface.
+pub const STACK_GUARD_BYTES: u64 = PT_SPAN_BYTES;
+
 /// Upper bound on the distance between the loader's highest mapping and the
-/// end of the allocation window. Addresses are never reused, so the window is
-/// a one-way high-water mark, not a free-space map.
-///
-/// D1's workload is 48 chat turns plus 48 editor saves. Each of those 96 cycles
-/// is conservatively charged at the measured eight-page peak, and 4/3 headroom
-/// yields 1024 pages = 4 MiB. The next mapping past that cumulative span fails.
-pub const MAX_WINDOW_SPAN: u64 = 1024 * PAGE_SIZE;
+/// end of the allocation window: all of the region but what is kept for the
+/// surfaces and the guard. Addresses are never reused, so the window is a
+/// one-way high-water mark, not a free-space map. It is no memory limit: that
+/// is [`VmaSet::max_live_pages`].
+pub const MAX_WINDOW_SPAN: u64 = USER_REGION_BYTES - MAX_SURFACE_SPAN_BYTES - STACK_GUARD_BYTES;
 
 /// Bytes of virtual address space covered by one 512-entry page table (2 MiB).
 pub const PT_SPAN_BYTES: u64 = 512 * PAGE_SIZE;
@@ -622,7 +612,7 @@ pub const fn max_table_frames_for_adjacent_spans(
 /// one boundary PT. The whole user window is one GiB, so the loader already owns
 /// the root, the PDPT and the PD, and only PT frames are new here. Parent frames
 /// created here are cumulative and are never reclaimed by `munmap` or process
-/// drain. At 4 MiB + 16 MiB, worst-case alignment needs 11 PT frames.
+/// drain. In the worst alignment they are the 512 of the whole region, 2 MiB.
 pub const MAX_TABLE_FRAMES_PER_PROCESS: usize =
     match max_table_frames_for_adjacent_spans(MAX_WINDOW_SPAN, MAX_SURFACE_SPAN_BYTES) {
         Some(frames) => frames,
@@ -631,8 +621,7 @@ pub const MAX_TABLE_FRAMES_PER_PROCESS: usize =
 
 /// Does the bounded parent-frame inventory admit these adjacent spans?
 ///
-/// This is a host-testable model of the kernel array's fail-closed capacity
-/// check. A surface span beyond the policy's cumulative bound is refused even
+/// This is a host-testable model of the kernel's fail-closed count of them. A surface span beyond the policy's cumulative bound is refused even
 /// when alignment alone would still fit the array. A larger layout or
 /// overflowing arithmetic is refused, never truncated.
 pub const fn table_frame_inventory_admits(window_span_bytes: u64, surface_span_bytes: u64) -> bool {
@@ -824,10 +813,10 @@ impl MappingWindow {
 ///
 /// The validation is the kernel's, unchanged: the loader's `brk` range must
 /// be page-aligned and inside the user window, the stack must sit above the
-/// `brk` range and inside the user window, and the allocation window is the
-/// smaller of "one [`MAX_WINDOW_SPAN`] above the `brk` range", the stack base,
-/// and the end of the user window. A malformed envelope is [`Errno::Fault`]
-/// (`EFAULT`), exactly as before.
+/// `brk` range and inside the user window, and the allocation window ends where
+/// the surface band and the stack's guard still fit below the stack, and at most
+/// [`MAX_WINDOW_SPAN`] above the `brk` range. It is empty when the program
+/// leaves no place for one. A malformed envelope is [`Errno::Fault`] (`EFAULT`).
 pub fn mapping_window(
     user_base: u64,
     user_end: u64,
@@ -847,7 +836,10 @@ pub fn mapping_window(
         return Err(Errno::Fault);
     }
     let span_end = brk_end.checked_add(MAX_WINDOW_SPAN).ok_or(Errno::Fault)?;
-    let limit = span_end.min(stack_base).min(user_end);
+    let below_the_rest = stack_base
+        .saturating_sub(MAX_SURFACE_SPAN_BYTES + STACK_GUARD_BYTES)
+        .max(brk_end);
+    let limit = span_end.min(below_the_rest);
     Ok(MappingWindow {
         start: brk_end,
         limit,
@@ -1090,6 +1082,7 @@ pub struct VmaSet {
     next: u64,
     limit: u64,
     live_pages: usize,
+    page_limit: usize,
     surface_pages: usize,
     /// Highest surface end ever inserted; initialised to the band's base.
     surface_next: u64,
@@ -1098,13 +1091,14 @@ pub struct VmaSet {
 
 impl VmaSet {
     /// An empty set whose first mapping starts at `window_start` and whose
-    /// window ends at `limit`.
-    pub const fn new(window_start: u64, limit: u64) -> Self {
+    /// window ends at `limit`. It holds at most `page_limit` live pages.
+    pub const fn new(window_start: u64, limit: u64, page_limit: usize) -> Self {
         Self {
             window_start,
             next: window_start,
             limit,
             live_pages: 0,
+            page_limit,
             surface_pages: 0,
             surface_next: limit,
             regions: [Region::EMPTY; MAX_LIVE_VMAS],
@@ -1149,7 +1143,7 @@ impl VmaSet {
 
     /// The live-page budget per process.
     pub const fn max_live_pages(&self) -> usize {
-        MAX_LIVE_PAGES
+        self.page_limit
     }
 
     /// The VMA slots, in slot order.
@@ -1178,10 +1172,8 @@ impl VmaSet {
 
     /// Insert one loader- or stack-owned VMA into the unified list.
     ///
-    /// Fixed mappings share the same [`MAX_LIVE_VMAS`]/[`MAX_LIVE_PAGES`]
-    /// process budget. [`MAX_PAGES_PER_MAPPING`] does not apply: it bounds the
-    /// per-page arrays of `mmap`/`munmap`, which never see a fixed mapping, and
-    /// a program's adjacent segments form one extent. They must be page
+    /// Fixed mappings share the same VMA slots and live-page budget. A program's
+    /// adjacent segments form one extent. They must be page
     /// extents, may not overlap any live VMA or the future anonymous allocation
     /// window, and never advance the no-address-reuse high-water mark. Failure
     /// is atomic: no slot or counter changes unless every check has passed.
@@ -1213,7 +1205,7 @@ impl VmaSet {
             }
         }
         let new_live_pages = self.live_pages.checked_add(pages).ok_or(Errno::NoMemory)?;
-        if new_live_pages > MAX_LIVE_PAGES {
+        if new_live_pages > self.page_limit {
             return Err(Errno::NoMemory);
         }
         let Some(slot) = self.regions.iter_mut().find(|region| !region.is_live()) else {
@@ -1357,7 +1349,7 @@ impl VmaSet {
             .live_pages
             .checked_add(request.pages())
             .ok_or(Errno::NoMemory)?;
-        if new_live_pages > MAX_LIVE_PAGES {
+        if new_live_pages > self.page_limit {
             return Err(Errno::NoMemory);
         }
         let end = checked_mapping_end(
@@ -1404,7 +1396,7 @@ impl VmaSet {
             .live_pages
             .checked_add(plan.request.pages())
             .ok_or(Errno::Fault)?;
-        if new_live_pages != plan.new_live_pages || new_live_pages > MAX_LIVE_PAGES {
+        if new_live_pages != plan.new_live_pages || new_live_pages > self.page_limit {
             return Err(Errno::Fault);
         }
         let expected_end = plan
