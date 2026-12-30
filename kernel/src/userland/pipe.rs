@@ -62,16 +62,20 @@
 //!
 //! # Bounds and fail-closed rules
 //!
-//! * There is no limit of their number (issue #92): a pipe takes a frame for its
-//!   4 KiB ring, and the table one for each hundred pipes, from the memory for
-//!   programs (`mmpolicy::budget`). Without any, `pipe_create` is `ENOMEM`. A pipe
-//!   that is closed gives its memory back ([`fdtable::pipes`]).
+//! * There is no limit of their number (issue #92): a pipe takes the frames
+//!   of its ring, and the table one for each eighty pipes, from the memory for
+//!   programs (`mmpolicy::budget`). A ring has 4 to 64 KiB, in one piece: 1/256 of
+//!   what is free when the pipe is made ([`pipes::capacity`]). If that cannot be
+//!   had, `pipe_create` is `ENOMEM`; it does not try a smaller one. A pipe that is
+//!   closed gives its memory back ([`fdtable::pipes`]).
 //! * Every descriptor is owner-checked (PID **slot**, like `fs.rs`); a
 //!   foreign, stale or fully-closed fd is `EINVAL`.
 //! * No heap, no `unwrap`; every loop is bounded by the length of the call or
 //!   by the pipes that exist.
 
-use fdtable::pipes::{self, Chunk, End, Memory, Moved, Pipe, Ring, Table};
+use core::sync::atomic::AtomicU8;
+
+use fdtable::pipes::{self, Chunk, End, Memory, Moved, Pipe, Table};
 use fdtable::stdio::{Closing, PIPE_FD_TAG, STDIO_COUNT, Std, StdTable};
 
 use super::process::decode_pid;
@@ -123,13 +127,46 @@ impl Memory for Frames {
         unsafe { &*(block as *const Chunk) }
     }
 
-    fn ring(&self, block: u64) -> &Ring {
-        // SAFETY: as in `chunk`; `Ring` is 4096 atomic bytes.
-        unsafe { &*(block as *const Ring) }
+    fn available(&self) -> u64 {
+        memory::available_for_programs()
+    }
+
+    fn take_ring(&self, capacity: usize) -> Option<u64> {
+        // A system call, with interrupts off.
+        let ring = memory::alloc_contiguous_for_program(ring_frames(capacity))?;
+        // SAFETY: these frames are new, in one piece of at least `capacity` bytes,
+        // and nobody else knows them yet. They are below 4 GiB, which every page
+        // table maps for ring 0 at its own address.
+        unsafe { core::ptr::write_bytes(ring as *mut u8, 0, capacity) };
+        Some(ring)
+    }
+
+    fn give_back_ring(&self, ring: u64, capacity: usize) {
+        for n in 0..ring_frames(capacity) {
+            // The table only has rings of `take_ring`, with their capacity.
+            if let Some(frame) = Frame::from_phys(ring + n * memory::FRAME_SIZE) {
+                memory::free(frame);
+            }
+        }
+    }
+
+    fn ring(&self, ring: u64, capacity: usize) -> &[AtomicU8] {
+        // SAFETY: the table asks only for a ring that `take_ring` gave it, with the
+        // same `capacity`, and that it has not given back: that many bytes in one
+        // piece, identity-mapped, zeroed at first, which nobody else uses. An
+        // `AtomicU8` has no alignment and any byte is a value. The table drops its
+        // references before `give_back_ring`.
+        unsafe { core::slice::from_raw_parts(ring as *const AtomicU8, capacity) }
     }
 }
 
+fn ring_frames(capacity: usize) -> u64 {
+    (capacity as u64).div_ceil(memory::FRAME_SIZE)
+}
+
 const _: () = assert!(pipes::BLOCK as u64 == memory::FRAME_SIZE);
+// One `read` can take all that a pipe holds.
+const _: () = assert!(pipes::MAX_CAPACITY <= userptr::MAX_IO_LEN);
 const _: () = assert!(align_of::<Chunk>() <= pipes::BLOCK);
 
 static PIPES: Table = Table::new();

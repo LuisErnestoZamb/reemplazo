@@ -1,13 +1,14 @@
 //! The pipes of the system: a table without a fixed size (issue #92).
 //!
-//! A pipe is a ring of [`PIPE_CAP`] bytes and a place in the table, and both are
-//! in blocks of [`BLOCK`] bytes that the kernel takes from the memory for
-//! programs ([`Memory`]). So the free memory is the only limit to how many there
+//! A pipe is a ring of bytes and a place in the table, and both are in blocks of
+//! [`BLOCK`] bytes that the kernel takes from the memory for programs
+//! ([`Memory`]). So the free memory is the only limit to how many there
 //! are, and what a closed pipe had is free again: its ring at once, and a part of
 //! the table once no pipe is in it or after it.
 //!
-//! The ring keeps its size. A writer that fills it waits for the reader and loses
-//! nothing, so a larger one would only take more memory from the others.
+//! The size of a ring is chosen when its pipe is made, from the memory that is
+//! free then ([`capacity`]), and stays. A writer that fills it waits for the
+//! reader and loses nothing; with a larger one it waits less often.
 //!
 //! The numbers of the pipes are small: a new one gets the lowest that is free.
 //!
@@ -18,13 +19,33 @@ use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::OwnerSet;
 
-/// Bytes that a pipe holds.
-pub const PIPE_CAP: usize = 4096;
-const _: () = assert!(PIPE_CAP.is_power_of_two());
+/// The least that a pipe holds, also when little memory is free.
+pub const MIN_CAPACITY: usize = 4096;
+/// The most: what one `read` or `write` can move.
+pub const MAX_CAPACITY: usize = 65_536;
+/// One part in this many of what is free for programs. All of the ring is taken
+/// at once, whether the pipe is used or not, so the part is small.
+pub const PART: u64 = 256;
 
 /// Bytes of a block of [`Memory`].
 pub const BLOCK: usize = 4096;
-const _: () = assert!(size_of::<Ring>() <= BLOCK && size_of::<Chunk>() <= BLOCK);
+const _: () = assert!(size_of::<Chunk>() <= BLOCK);
+const _: () = assert!(MIN_CAPACITY.is_power_of_two() && MAX_CAPACITY.is_power_of_two());
+const _: () = assert!(MIN_CAPACITY.is_multiple_of(BLOCK) && MIN_CAPACITY <= MAX_CAPACITY);
+
+/// The bytes that a pipe holds which is made while `available` blocks are free
+/// for programs: the largest power of two in one [`PART`] of them, but never less
+/// than [`MIN_CAPACITY`] nor more than [`MAX_CAPACITY`].
+pub const fn capacity(available: u64) -> usize {
+    let bytes = available.saturating_mul(BLOCK as u64) / PART;
+    if bytes <= MIN_CAPACITY as u64 {
+        MIN_CAPACITY
+    } else if bytes >= MAX_CAPACITY as u64 {
+        MAX_CAPACITY
+    } else {
+        1 << bytes.ilog2()
+    }
+}
 
 /// A pipe descriptor has 31 bits for the pipe and the end.
 const MAX_INDEX: usize = 1 << 30;
@@ -41,11 +62,16 @@ pub trait Memory {
     /// A block of [`take`](Self::take), as a part of the table. It is all zeros
     /// at first.
     fn chunk(&self, block: u64) -> &Chunk;
-    /// A block of [`take`](Self::take), as the bytes of a pipe.
-    fn ring(&self, block: u64) -> &Ring;
+    /// How many blocks programs may still get.
+    fn available(&self) -> u64;
+    /// `capacity` bytes in one piece that nobody else uses, or `None`. It is a
+    /// multiple of [`BLOCK`].
+    fn take_ring(&self, capacity: usize) -> Option<u64>;
+    /// The table does not use this ring of `capacity` bytes from here on.
+    fn give_back_ring(&self, ring: u64, capacity: usize);
+    /// A ring of [`take_ring`](Self::take_ring) with the same `capacity`.
+    fn ring(&self, ring: u64, capacity: usize) -> &[AtomicU8];
 }
-
-pub type Ring = [AtomicU8; PIPE_CAP];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
@@ -67,8 +93,10 @@ pub enum Moved {
 /// One pipe. All zeros is a free place.
 #[derive(Debug)]
 pub struct Pipe {
-    /// The block of its bytes; 0 while the place is free.
+    /// Where its bytes are; 0 while the place is free.
     ring: AtomicU64,
+    /// How many they are, a power of two. It changes only with `ring`.
+    capacity: AtomicUsize,
     /// Bytes read and written since it was made. Their low bits are places in the
     /// ring, so full and empty are never the same.
     head: AtomicUsize,
@@ -93,6 +121,15 @@ impl Pipe {
         self.read_owners.is_empty() && self.write_owners.is_empty()
     }
 
+    /// How many bytes it holds.
+    pub fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Relaxed)
+    }
+
+    fn bytes<'a>(&self, memory: &'a impl Memory) -> &'a [AtomicU8] {
+        memory.ring(self.ring.load(Ordering::Relaxed), self.capacity())
+    }
+
     /// Take what there is, up to the length of `out`, which is not empty.
     pub fn read(&self, memory: &impl Memory, out: &mut [u8]) -> Moved {
         let head = self.head.load(Ordering::Relaxed);
@@ -106,10 +143,10 @@ impl Pipe {
                 Moved::Wait
             };
         }
-        let ring = memory.ring(self.ring.load(Ordering::Relaxed));
+        let ring = self.bytes(memory);
         let count = held.min(out.len());
         for (n, byte) in out[..count].iter_mut().enumerate() {
-            *byte = ring[head.wrapping_add(n) % PIPE_CAP].load(Ordering::Relaxed);
+            *byte = ring[head.wrapping_add(n) % ring.len()].load(Ordering::Relaxed);
         }
         self.head.store(head.wrapping_add(count), Ordering::Relaxed);
         Moved::Bytes(count)
@@ -122,13 +159,13 @@ impl Pipe {
         }
         let tail = self.tail.load(Ordering::Relaxed);
         let held = tail.wrapping_sub(self.head.load(Ordering::Relaxed));
-        let count = PIPE_CAP.saturating_sub(held).min(bytes.len());
+        let count = self.capacity().saturating_sub(held).min(bytes.len());
         if count == 0 {
             return Moved::Wait;
         }
-        let ring = memory.ring(self.ring.load(Ordering::Relaxed));
+        let ring = self.bytes(memory);
         for (n, byte) in bytes[..count].iter().enumerate() {
-            ring[tail.wrapping_add(n) % PIPE_CAP].store(*byte, Ordering::Relaxed);
+            ring[tail.wrapping_add(n) % ring.len()].store(*byte, Ordering::Relaxed);
         }
         self.tail.store(tail.wrapping_add(count), Ordering::Relaxed);
         Moved::Bytes(count)
@@ -151,7 +188,7 @@ impl Chunk {
     fn free(&self, memory: &impl Memory, pipe: &Pipe) {
         let ring = pipe.ring.swap(0, Ordering::Relaxed);
         if ring != 0 {
-            memory.give_back(ring);
+            memory.give_back_ring(ring, pipe.capacity());
             self.used.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -175,15 +212,17 @@ impl Table {
     pub fn create(&self, memory: &impl Memory, owner: u32) -> Option<usize> {
         // First of all, so that a new block of the table is never left without a
         // pipe.
-        let ring = memory.take()?;
+        let capacity = capacity(memory.available());
+        let ring = memory.take_ring(capacity)?;
         let Some((index, chunk, pipe)) = self.free_place(memory) else {
-            memory.give_back(ring);
+            memory.give_back_ring(ring, capacity);
             return None;
         };
         pipe.head.store(0, Ordering::Relaxed);
         pipe.tail.store(0, Ordering::Relaxed);
         pipe.read_owners.reset(owner);
         pipe.write_owners.reset(owner);
+        pipe.capacity.store(capacity, Ordering::Relaxed);
         pipe.ring.store(ring, Ordering::Relaxed);
         chunk.used.fetch_add(1, Ordering::Relaxed);
         Some(index)
@@ -285,23 +324,37 @@ mod tests {
     const PARENT: u32 = 3;
     const CHILD: u32 = 4;
 
+    /// The most blocks with which every pipe is of the least capacity.
+    const FEW: usize = 511;
+    /// The fewest with which a pipe is of the largest: 16 MiB.
+    const MANY: usize = 4096;
+
     /// Blocks as the kernel has them, up to a limit. A block that was given back
     /// is no longer found, so any later use of it fails the test.
     struct Blocks {
         left: Cell<usize>,
+        /// The longest piece there is.
+        piece: Cell<usize>,
         last: Cell<u64>,
         chunks: RefCell<BTreeMap<u64, &'static Chunk>>,
-        rings: RefCell<BTreeMap<u64, &'static Ring>>,
+        rings: RefCell<BTreeMap<u64, &'static [AtomicU8]>>,
     }
 
     impl Blocks {
         fn new(limit: usize) -> Self {
             Self {
                 left: Cell::new(limit),
+                piece: Cell::new(usize::MAX),
                 last: Cell::new(0),
                 chunks: RefCell::default(),
                 rings: RefCell::default(),
             }
+        }
+
+        fn number(&self, blocks: usize) -> Option<u64> {
+            self.left.set(self.left.get().checked_sub(blocks)?);
+            self.last.set(self.last.get() + 1);
+            Some(self.last.get())
         }
     }
 
@@ -310,6 +363,7 @@ mod tests {
             pipes: [const {
                 Pipe {
                     ring: AtomicU64::new(0),
+                    capacity: AtomicUsize::new(0),
                     head: AtomicUsize::new(0),
                     tail: AtomicUsize::new(0),
                     read_owners: OwnerSet::new(),
@@ -323,20 +377,15 @@ mod tests {
 
     impl Memory for Blocks {
         fn take(&self) -> Option<u64> {
-            self.left.set(self.left.get().checked_sub(1)?);
-            let block = self.last.get() + 1;
-            self.last.set(block);
-            let ring = Box::new([const { AtomicU8::new(0) }; PIPE_CAP]);
+            let block = self.number(1)?;
             self.chunks
                 .borrow_mut()
                 .insert(block, Box::leak(Box::new(empty_chunk())));
-            self.rings.borrow_mut().insert(block, Box::leak(ring));
             Some(block)
         }
 
         fn give_back(&self, block: u64) {
             assert!(self.chunks.borrow_mut().remove(&block).is_some());
-            assert!(self.rings.borrow_mut().remove(&block).is_some());
             self.left.set(self.left.get() + 1);
         }
 
@@ -344,9 +393,114 @@ mod tests {
             self.chunks.borrow()[&block]
         }
 
-        fn ring(&self, block: u64) -> &Ring {
-            self.rings.borrow()[&block]
+        fn available(&self) -> u64 {
+            self.left.get() as u64
         }
+
+        fn take_ring(&self, capacity: usize) -> Option<u64> {
+            assert!(capacity.is_multiple_of(BLOCK));
+            if capacity / BLOCK > self.piece.get() {
+                return None;
+            }
+            let ring = self.number(capacity / BLOCK)?;
+            let bytes = (0..capacity).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
+            self.rings.borrow_mut().insert(ring, bytes.leak());
+            Some(ring)
+        }
+
+        fn give_back_ring(&self, ring: u64, capacity: usize) {
+            let bytes = self.rings.borrow_mut().remove(&ring);
+            assert_eq!(bytes.map(<[_]>::len), Some(capacity));
+            self.left.set(self.left.get() + capacity / BLOCK);
+        }
+
+        fn ring(&self, ring: u64, capacity: usize) -> &[AtomicU8] {
+            let bytes = self.rings.borrow()[&ring];
+            assert_eq!(bytes.len(), capacity);
+            bytes
+        }
+    }
+
+    #[test]
+    fn the_capacity_follows_the_free_memory() {
+        // Up to 2 MiB free, the least; from 16 MiB, the most.
+        for (available, bytes) in [
+            (0, 4096),
+            (1, 4096),
+            (FEW as u64, 4096),
+            (FEW as u64 + 1, 8192),
+            (1023, 8192),
+            (1024, 16_384),
+            (MANY as u64 - 1, 32_768),
+            (MANY as u64, 65_536),
+            (1 << 20, 65_536),
+            (u64::MAX, 65_536),
+        ] {
+            assert_eq!(capacity(available), bytes, "{available} blocks");
+        }
+        let mut last = 0;
+        for available in 0..2 * MANY as u64 {
+            let bytes = capacity(available);
+            assert!(bytes.is_power_of_two() && bytes >= last);
+            assert!((4096..=65_536).contains(&bytes));
+            assert!(bytes == 4096 || bytes as u64 <= available * BLOCK as u64 / PART);
+            last = bytes;
+        }
+    }
+
+    #[test]
+    fn a_large_pipe_moves_64_kib_at_once_and_is_then_full() {
+        let (memory, table) = (Blocks::new(MANY), Table::new());
+        assert_eq!(table.create(&memory, PARENT), Some(0));
+        assert_eq!(memory.left.get(), MANY - 16 - 1, "its ring and the table");
+        let pipe = table.get(&memory, 0).unwrap();
+        assert_eq!(pipe.capacity(), 65_536);
+        let sent: Vec<u8> = (0..65_536).map(|n| (n % 251) as u8).collect();
+        // The second time the bytes go around the end of the ring.
+        for start in [0, 1000] {
+            pipe.head.store(start, Ordering::Relaxed);
+            pipe.tail.store(start, Ordering::Relaxed);
+            assert_eq!(pipe.write(&memory, &sent), Moved::Bytes(65_536));
+            assert_eq!(pipe.write(&memory, b"x"), Moved::Wait);
+            let mut got = vec![0; 65_537];
+            assert_eq!(pipe.read(&memory, &mut got), Moved::Bytes(65_536));
+            assert!(got[..65_536] == sent);
+            assert_eq!(pipe.read(&memory, &mut got), Moved::Wait);
+        }
+        table.release(&memory, PARENT);
+        assert_eq!(memory.left.get(), MANY, "all of it is back");
+    }
+
+    #[test]
+    fn a_pipe_keeps_its_capacity_when_the_memory_changes() {
+        let (memory, table) = (Blocks::new(MANY), Table::new());
+        table.create(&memory, PARENT);
+        // Less is free now, so the next one is smaller.
+        table.create(&memory, PARENT);
+        memory.left.set(FEW);
+        table.create(&memory, PARENT);
+        let held = |index| {
+            let pipe = table.get(&memory, index).unwrap();
+            assert_eq!(
+                pipe.write(&memory, &[7; 65_537]),
+                Moved::Bytes(pipe.capacity())
+            );
+            pipe.capacity()
+        };
+        assert_eq!([0, 1, 2].map(held), [65_536, 32_768, 4096]);
+        table.release(&memory, PARENT);
+        assert_eq!(memory.left.get(), FEW + 16 + 8 + 1, "each its own size");
+    }
+
+    #[test]
+    fn without_one_piece_for_the_ring_there_is_no_pipe() {
+        let (memory, table) = (Blocks::new(MANY), Table::new());
+        memory.piece.set(15);
+        assert_eq!(table.create(&memory, PARENT), None);
+        assert_eq!(memory.left.get(), MANY, "nothing was taken");
+        assert_eq!(table.iter(&memory).count(), 0);
+        memory.piece.set(16);
+        assert_eq!(table.create(&memory, PARENT), Some(0));
     }
 
     #[test]
@@ -383,8 +537,8 @@ mod tests {
 
         let pipe = table.get(&memory, 11).unwrap();
         assert_eq!(pipe.read(&memory, &mut [0]), Moved::Wait);
-        let full = Moved::Bytes(PIPE_CAP);
-        assert_eq!(pipe.write(&memory, &[7; PIPE_CAP + 1]), full);
+        let full = Moved::Bytes(MIN_CAPACITY);
+        assert_eq!(pipe.write(&memory, &[7; MIN_CAPACITY + 1]), full);
         assert_eq!(pipe.write(&memory, b"x"), Moved::Wait);
         assert!(table.close(&memory, 11, End::Read, PARENT));
         assert_eq!(pipe.write(&memory, b"x"), Moved::Never);
@@ -418,11 +572,11 @@ mod tests {
 
     #[test]
     fn the_table_shrinks_from_its_end() {
-        let (memory, table) = (Blocks::new(usize::MAX), Table::new());
+        let (memory, table) = (Blocks::new(FEW), Table::new());
         for _ in 0..3 * PER_CHUNK {
             table.create(&memory, PARENT);
         }
-        let taken = || usize::MAX - memory.left.get();
+        let taken = || FEW - memory.left.get();
         let close = |index| {
             assert!(table.close(&memory, index, End::Read, PARENT));
             assert!(table.close(&memory, index, End::Write, PARENT));
@@ -467,7 +621,7 @@ mod tests {
         let (memory, table) = (Blocks::new(2), Table::new());
         table.create(&memory, PARENT);
         let pipe = table.get(&memory, 0).unwrap();
-        let sent: Vec<u8> = (0..5 * PIPE_CAP).map(|n| (n % 251) as u8).collect();
+        let sent: Vec<u8> = (0..5 * MIN_CAPACITY).map(|n| (n % 251) as u8).collect();
         let (mut got, mut left) = (Vec::new(), &sent[..]);
         while got.len() < sent.len() {
             if let Some(piece) = left.get(..left.len().min(3000)).filter(|p| !p.is_empty())
