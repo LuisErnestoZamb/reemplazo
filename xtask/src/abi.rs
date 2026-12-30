@@ -811,6 +811,25 @@ mod tests {
         normalized_source_without_literals(source).join(" ")
     }
 
+    /// Programs read their argv header at an address of their own copy. With another
+    /// one they would take their own stack for it (issue #95).
+    #[test]
+    fn userlib_has_the_kernels_place_for_the_arguments() {
+        let root = repo_root();
+        let memory = read_repo_file(&root, "kernel/src/memory.rs");
+        assert!(memory.contains("pub const USER_BASE: u64 = 0x0000_0080_0000_0000;"));
+        assert!(memory.contains("pub const USER_END: u64 = USER_BASE + (1 << 30);"));
+        let spawn = read_repo_file(&root, "kernel/src/userland/spawn.rs");
+        assert!(spawn.contains("pub const ARGV_BASE: u64 = USER_END - stack::HEADER_BYTES;"));
+        let user_end = 0x80_0000_0000_u64 + (1 << 30);
+        assert_eq!(
+            user_end - mmpolicy::stack::HEADER_BYTES,
+            0x0000_0080_3fff_ffe0
+        );
+        let userlib = read_repo_file(&root, USERLIB);
+        assert!(userlib.contains("pub const ARGV_BASE: usize = 0x0000_0080_3fff_ffe0;"));
+    }
+
     #[test]
     fn normalized_mm_projection_cannot_match_across_source_lines() {
         let source = "table_frames: [u64;\nMAX_TABLE_FRAMES_PER_PROCESS],";

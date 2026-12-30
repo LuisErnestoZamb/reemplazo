@@ -503,9 +503,16 @@ the table above records.
   opened, and nothing of it stays in memory but the process. `ENOENT`: no such
   program or file. `E2BIG`: a program over 2 MiB, or one that needs more than the
   112 pages (448 KiB) a process has for its image, or arguments that do not fit
-  in the child. The arguments go at the bottom of its stack: `argv` may have as
-  many as fit in a quarter of it (16 KiB, with the NUL after each), and nothing is
-  cut off. The same holds for `spawn` (22) and `spawn_stdio` (94). `ENOEXEC`: not a valid ELF.
+  in the child. The size of the child's stack is chosen in the call: 1/256 of the
+  memory that is free for programs, in whole pages, from 64 KiB to 8 MiB
+  (`mmpolicy/src/stack.rs`). It is mapped whole when the child is loaded, or the
+  child does not start (`ENOMEM`), and the page below it is never mapped, so an
+  overflow ends the program. The arguments go at the top of that stack: a header
+  of four `u64` at `0x80_3fff_ffe0` in every process (`argc`, the addresses of the
+  first two arguments, the parent's pid), the strings below it, and `rsp` starts
+  below them. `argv` may have as many as fit in a quarter of the stack, with the
+  NUL after each, and in the largest record of `proc_args` (65535 bytes); nothing
+  is cut off. The same holds for `spawn` (22) and `spawn_stdio` (94). `ENOEXEC`: not a valid ELF.
   `EAGAIN`: there is no PID for it. `EIO`: the disk did not give the
   file. `ENOMEM`: no memory. A program of the store is read by its own process,
   after the call answered (`kernel/src/userland/launch.rs`), so that a slow disk
