@@ -302,7 +302,8 @@ the table above records.
   long mapping is made. Only a
   length of 0 or above 1 GiB is `EINVAL`. `mmap` validates the result
   by reading every committed mapping back before publishing it
-  (`kernel/src/userland/mm.rs`).
+  (`kernel/src/userland/mm.rs`). An address is never given out twice, not even after
+  `munmap`: `std` relies on it for the unmapped page below each thread's stack.
 - **33–36 `gfx_surface_*`** manage kernel-owned, zero-filled pixel frames. Pixels are
   packed row-major, four bytes per pixel with no row padding, using the native
   `0x00RRGGBB` little-endian representation. Dimensions are nonzero and capped at
