@@ -22,7 +22,7 @@ const STDPAL: &str = "user/stdpal";
 const SUFFIX: &str = "-harness";
 
 /// Each harness and the first word of the line it prints on success.
-const HARNESSES: [(&str, &str); 7] = [
+const HARNESSES: [(&str, &str); 8] = [
     ("link", "LINK_HARNESS_OK"),
     ("alloc", "ALLOC_HARNESS_OK"),
     ("stdio", "STDIO_HARNESS_OK"),
@@ -30,6 +30,7 @@ const HARNESSES: [(&str, &str); 7] = [
     ("d5b", "D5B_HARNESS_OK"),
     ("thread", "THREAD_HARNESS_OK"),
     ("process", "PROCESS_HARNESS_OK"),
+    ("pipe", "PIPE_HARNESS_OK"),
 ];
 
 /// One step's name, its success line or its error, and how long it took.
