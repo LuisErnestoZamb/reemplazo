@@ -4,7 +4,6 @@
 //! pure policy, so these assertions are exactly the rules the kernel's
 //! `sys_mmap`/`sys_munmap` implement.
 
-use mmpolicy::budget::MIN_PROCESS_PAGES;
 use mmpolicy::{
     ClientFrame, Errno, FaultResume, MAX_LIVE_VMAS, MAX_MAPPING_BYTES,
     MAX_SURFACE_HANDLE_GENERATION, MAX_SURFACE_MAPPING_BYTES, MAX_SURFACE_PAGES_PER_MAPPING,
@@ -24,11 +23,7 @@ const USER_END: u64 = USER_BASE + (1 << 30);
 
 /// A VMA set whose window is `limit_pages` pages wide.
 fn set(limit_pages: u64) -> VmaSet {
-    VmaSet::new(
-        USER_BASE,
-        USER_BASE + limit_pages * PAGE_SIZE,
-        MIN_PROCESS_PAGES,
-    )
+    VmaSet::new(USER_BASE, USER_BASE + limit_pages * PAGE_SIZE)
 }
 
 /// Reserve one mapping of `pages` pages and return its base address.
@@ -153,28 +148,19 @@ fn vma_cap_refuses_a_mapping_beyond_the_process_budget() {
     assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
 }
 
+/// Issue #90: neither one mapping nor all of a process's have a limit of pages.
+/// What ends them here is the addresses; the memory is `mmpolicy::budget`'s.
 #[test]
-fn live_page_cap_refuses_a_mapping_beyond_the_process_budget() {
-    let mut vmas = set(MIN_PROCESS_PAGES as u64);
-    reserve(&mut vmas, MIN_PROCESS_PAGES as u64 / 2);
-    reserve(&mut vmas, MIN_PROCESS_PAGES as u64 / 2);
-    assert_eq!(vmas.live_pages(), MIN_PROCESS_PAGES);
-    let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
-    assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
-}
-
-/// Issue #90: one mapping may have the whole budget. Longer is no invalid
-/// request, but one that there is no memory for.
-#[test]
-fn one_mapping_may_have_the_whole_process_budget() {
-    let budget = MIN_PROCESS_PAGES as u64;
-    let mut vmas = set(2 * budget);
-    let request = MappingRequest::new((budget + 1) * PAGE_SIZE).expect("valid request");
+fn a_process_may_map_all_of_its_window() {
+    let window = 1000 * 256;
+    let mut vmas = VmaSet::new(USER_BASE, USER_BASE + window * PAGE_SIZE);
+    let request = MappingRequest::new((window + 1) * PAGE_SIZE).expect("valid request");
     let before = vmas;
     assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
     assert_eq!(vmas, before);
-    reserve(&mut vmas, budget);
-    assert_eq!(vmas.live_pages(), MIN_PROCESS_PAGES);
+    reserve(&mut vmas, window - 1);
+    reserve(&mut vmas, 1);
+    assert_eq!(vmas.live_pages() as u64, window);
     let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
     assert_eq!(vmas.plan(request), Err(Errno::NoMemory));
 }
@@ -464,7 +450,6 @@ fn reserve_rejects_a_plan_made_for_another_window() {
     let mut second = VmaSet::new(
         USER_BASE + 0x1000 * PAGE_SIZE,
         USER_BASE + 0x2000 * PAGE_SIZE,
-        MIN_PROCESS_PAGES,
     );
     let request = MappingRequest::new(PAGE_SIZE).expect("valid request");
     let plan = first.plan(request).expect("mapping planned");
@@ -643,11 +628,7 @@ fn drain_pages_total_matches_the_live_page_count() {
 
 #[test]
 fn unified_list_contains_real_extents_but_not_holes_or_straddles() {
-    let mut vmas = VmaSet::new(
-        USER_BASE + 4 * PAGE_SIZE,
-        USER_BASE + 8 * PAGE_SIZE,
-        MIN_PROCESS_PAGES,
-    );
+    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     let text = USER_BASE;
     let data = USER_BASE + 2 * PAGE_SIZE;
     let stack = USER_BASE + 16 * PAGE_SIZE;
@@ -678,11 +659,7 @@ fn unified_list_contains_real_extents_but_not_holes_or_straddles() {
 
 #[test]
 fn fixed_vma_insert_rejects_overlap_and_malformed_extents_atomically() {
-    let mut vmas = VmaSet::new(
-        USER_BASE + 4 * PAGE_SIZE,
-        USER_BASE + 8 * PAGE_SIZE,
-        MIN_PROCESS_PAGES,
-    );
+    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     vmas.insert_fixed(USER_BASE, 2 * PAGE_SIZE, RegionKind::Loader)
         .expect("loader inserted");
     let before = vmas;
@@ -719,7 +696,7 @@ fn fixed_vma_insert_rejects_overlap_and_malformed_extents_atomically() {
 }
 
 #[test]
-fn fixed_vmas_share_the_existing_vma_and_live_page_budgets() {
+fn fixed_vmas_share_the_vma_slots_and_the_live_page_count() {
     let mut full = set(64);
     full.insert_fixed(USER_BASE - PAGE_SIZE, PAGE_SIZE, RegionKind::Loader)
         .expect("loader inserted");
@@ -734,50 +711,18 @@ fn fixed_vmas_share_the_existing_vma_and_live_page_budgets() {
         Err(Errno::NoMemory)
     );
 
-    let mut pages = set(MIN_PROCESS_PAGES as u64);
+    // They count as live pages, and do not limit the others.
+    let mut pages = set(1000);
     pages
         .insert_fixed(USER_BASE - 4 * PAGE_SIZE, 4 * PAGE_SIZE, RegionKind::Stack)
         .expect("four fixed pages inserted");
-    // One mapping may have the remaining 124 pages, and not one more.
-    let rest = MIN_PROCESS_PAGES as u64 - 4;
-    let request = MappingRequest::new((rest + 1) * PAGE_SIZE).expect("valid request");
-    assert_eq!(pages.plan(request), Err(Errno::NoMemory));
-    reserve(&mut pages, rest);
-    assert_eq!(pages.live_pages(), MIN_PROCESS_PAGES);
-}
-
-#[test]
-fn fixed_vma_insert_rejects_excess_live_pages_without_mutating_state() {
-    let mut vmas = set(64);
-    vmas.insert_fixed(
-        USER_BASE - 96 * PAGE_SIZE,
-        96 * PAGE_SIZE,
-        RegionKind::Loader,
-    )
-    .expect("a full fixed mapping inserted");
-    vmas.insert_fixed(
-        USER_BASE - MIN_PROCESS_PAGES as u64 * PAGE_SIZE,
-        (MIN_PROCESS_PAGES as u64 - 96) * PAGE_SIZE,
-        RegionKind::Loader,
-    )
-    .expect("the remaining fixed pages inserted");
-    assert_eq!(vmas.live_pages(), MIN_PROCESS_PAGES);
-    let before = vmas;
-
-    assert_eq!(
-        vmas.insert_fixed(USER_END, PAGE_SIZE, RegionKind::Stack),
-        Err(Errno::NoMemory)
-    );
-    assert_eq!(vmas, before, "a refused fixed VMA must not mutate the set");
+    reserve(&mut pages, 1000);
+    assert_eq!(pages.live_pages(), 1004);
 }
 
 #[test]
 fn teardown_drains_only_anonymous_vmas_and_retains_fixed_ownership() {
-    let mut vmas = VmaSet::new(
-        USER_BASE + 4 * PAGE_SIZE,
-        USER_BASE + 8 * PAGE_SIZE,
-        MIN_PROCESS_PAGES,
-    );
+    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     let loader = USER_BASE;
     let stack = USER_END;
     vmas.insert_fixed(loader, PAGE_SIZE, RegionKind::Loader)
@@ -865,9 +810,8 @@ fn surface_insert_release_round_trip_preserves_anonymous_accounting() {
 }
 
 #[test]
-fn full_screen_surface_exceeds_anonymous_cap_but_fits_surface_cap() {
+fn a_full_screen_surface_fits_the_surface_cap() {
     let mut vmas = set(64);
-    const { assert!(MAX_SURFACE_PAGES_PER_MAPPING > MIN_PROCESS_PAGES) };
     vmas.insert_surface(vmas.limit(), MAX_SURFACE_MAPPING_BYTES)
         .expect("1280x800x4 surface accepted");
     assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_MAPPING);
@@ -893,25 +837,25 @@ fn inserting_a_surface_does_not_change_live_pages() {
     let mut vmas = set(64);
     reserve(&mut vmas, 3);
     let before_pages = vmas.live_pages();
-    vmas.insert_surface(vmas.limit(), (MIN_PROCESS_PAGES as u64 + 1) * PAGE_SIZE)
-        .expect("surface pages do not consume the smaller anonymous budget");
+    vmas.insert_surface(vmas.limit(), 129 * PAGE_SIZE)
+        .expect("surface pages are counted apart");
     assert_eq!(vmas.live_pages(), before_pages);
-    assert_eq!(vmas.surface_pages(), MIN_PROCESS_PAGES + 1);
+    assert_eq!(vmas.surface_pages(), 129);
 }
 
 #[test]
-fn anonymous_cap_still_applies_after_a_large_surface_is_inserted() {
-    let mut vmas = set(MIN_PROCESS_PAGES as u64);
+fn a_large_surface_takes_nothing_from_the_anonymous_window() {
+    let mut vmas = set(128);
     vmas.insert_surface(vmas.limit(), MAX_SURFACE_MAPPING_BYTES)
         .expect("large surface inserted");
-    reserve(&mut vmas, MIN_PROCESS_PAGES as u64);
-    assert_eq!(vmas.live_pages(), MIN_PROCESS_PAGES);
+    reserve(&mut vmas, 128);
+    assert_eq!(vmas.live_pages(), 128);
     assert_eq!(vmas.surface_pages(), MAX_SURFACE_PAGES_PER_MAPPING);
     let before = vmas;
     assert_eq!(
         vmas.plan(MappingRequest::new(PAGE_SIZE).expect("valid request")),
         Err(Errno::NoMemory),
-        "surface pages cannot enlarge the anonymous budget"
+        "nor does the surface give it addresses"
     );
     assert_eq!(vmas, before);
 }
@@ -937,11 +881,7 @@ fn surface_insert_requires_a_shared_vma_slot() {
 
 #[test]
 fn surface_insert_rejects_overlap_with_a_live_vma() {
-    let mut vmas = VmaSet::new(
-        USER_BASE + 4 * PAGE_SIZE,
-        USER_BASE + 8 * PAGE_SIZE,
-        MIN_PROCESS_PAGES,
-    );
+    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     vmas.insert_fixed(USER_BASE, 2 * PAGE_SIZE, RegionKind::Loader)
         .expect("loader inserted");
     let before = vmas;
@@ -975,11 +915,7 @@ fn surface_may_be_adjacent_to_the_anonymous_window() {
 
 #[test]
 fn every_failed_surface_insert_leaves_the_set_identical() {
-    let mut vmas = VmaSet::new(
-        USER_BASE + 4 * PAGE_SIZE,
-        USER_BASE + 8 * PAGE_SIZE,
-        MIN_PROCESS_PAGES,
-    );
+    let mut vmas = VmaSet::new(USER_BASE + 4 * PAGE_SIZE, USER_BASE + 8 * PAGE_SIZE);
     vmas.insert_fixed(USER_BASE, PAGE_SIZE, RegionKind::Loader)
         .expect("loader inserted");
     let before = vmas;
@@ -1837,19 +1773,15 @@ fn stalled_frame_step_is_cadence_independent() {
     assert!(tripped, "the 64th distinct frame must trip");
 }
 
-/// A program's adjacent segments are one extent. Only the process's page budget bounds it.
+/// A program's adjacent segments are one extent, of any length.
 #[test]
-fn a_loader_extent_is_bounded_by_the_page_budget_alone() {
-    let base = USER_BASE - (MIN_PROCESS_PAGES as u64 + 1) * PAGE_SIZE;
-    let bytes = MIN_PROCESS_PAGES as u64 * PAGE_SIZE;
-
-    let mut vmas = VmaSet::new(USER_BASE, USER_END, MIN_PROCESS_PAGES);
-    vmas.insert_fixed(base, bytes, RegionKind::Loader)
-        .expect("the whole budget in one extent");
-
-    let mut over = VmaSet::new(USER_BASE, USER_END, MIN_PROCESS_PAGES);
-    assert_eq!(
-        over.insert_fixed(base, bytes + PAGE_SIZE, RegionKind::Loader),
-        Err(Errno::NoMemory)
-    );
+fn a_loader_extent_may_have_any_length() {
+    let mut vmas = VmaSet::new(USER_BASE, USER_END);
+    vmas.insert_fixed(
+        USER_BASE - 5000 * PAGE_SIZE,
+        5000 * PAGE_SIZE,
+        RegionKind::Loader,
+    )
+    .expect("one long extent");
+    assert_eq!(vmas.live_pages(), 5000);
 }

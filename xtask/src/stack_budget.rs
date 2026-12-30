@@ -64,6 +64,7 @@ const SYS_MUNMAP: &str = "kernel::userland::syscall::mm::sys_munmap";
 /// resolves the mapping record and then calls [`SYS_MUNMAP`].
 const D5B_MUNMAP: &str = "kernel::userland::syscall::d5b::sys_munmap";
 const TEARDOWN: &str = "kernel::userland::syscall::mm::teardown_pid";
+const DRAIN: &str = "kernel::userland::syscall::mm::drain";
 const SPAWN: &str = "kernel::userland::spawn::dispatch_spawn";
 /// Reading a program from the disk (issue #42), down to the disk driver.
 const APP_OPEN: &str = "kernel::userland::apps::open";
@@ -477,6 +478,58 @@ const CHAINS: &[ChainSpec] = &[
         name: "mmap-window",
         entry: Entry::Syscall,
         tail: &[SYS_MMAP, WINDOW, INTERRUPT_DISPATCH, TICK_STACK],
+    },
+    ChainSpec {
+        name: "mmap-share",
+        entry: Entry::Syscall,
+        tail: &[SYS_MMAP, SHARE, INTERRUPT_DISPATCH, TICK_STACK],
+    },
+    ChainSpec {
+        name: "munmap-window",
+        entry: Entry::Syscall,
+        tail: &[
+            D5B_MUNMAP,
+            SYS_MUNMAP,
+            WINDOW,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "drain-exit",
+        entry: Entry::Exit,
+        tail: &[
+            PROCESS_EXIT,
+            TERMINATE,
+            DRAIN,
+            WINDOW,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "drain-fault",
+        entry: Entry::Irq,
+        tail: &[
+            FAULT_HOOK,
+            TERMINATE,
+            DRAIN,
+            WINDOW,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "drain-kill",
+        entry: Entry::Syscall,
+        tail: &[
+            SPAWN,
+            TERMINATE,
+            DRAIN,
+            WINDOW,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
     },
     ChainSpec {
         name: "surface",

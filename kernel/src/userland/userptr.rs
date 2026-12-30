@@ -85,7 +85,7 @@ struct PublishedVmas(UnsafeCell<VmaSet>);
 // scheduler/context-switch interleaving. No reference escapes a guard.
 unsafe impl Sync for PublishedVmas {}
 
-static PUBLISHED: PublishedVmas = PublishedVmas(UnsafeCell::new(VmaSet::new(0, 0, 0)));
+static PUBLISHED: PublishedVmas = PublishedVmas(UnsafeCell::new(VmaSet::new(0, 0)));
 
 /// Save IF and mask interrupts, restoring the previous state on drop.
 struct IrqGuard {
@@ -127,7 +127,7 @@ pub(in crate::userland) fn set_vmas(vmas: VmaSet) {
 /// Clear the published process. No mappings means every non-empty access
 /// fails closed, including a stale pointer left by a previous process.
 pub(in crate::userland) fn clear() {
-    set_vmas(VmaSet::new(0, 0, 0));
+    set_vmas(VmaSet::new(0, 0));
 }
 
 fn snapshot() -> VmaSet {

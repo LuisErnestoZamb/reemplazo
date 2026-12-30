@@ -13,7 +13,7 @@
 //! # Scope (ALLOC_P0, deliberately small)
 //!
 //! - One process owns a fixed-capacity array of at most [`MAX_LIVE_VMAS`]
-//!   mappings, at most as many live pages as its set allows ([`budget`]), and at most
+//!   mappings, at most
 //!   [`MAX_MAPPING_BYTES`] in any one mapping, which is all that a process has.
 //! - A mapping's virtual address is chosen by the kernel, always *above* the
 //!   previous mapping: addresses are never reused, not even after `munmap`.
@@ -52,7 +52,7 @@
 //! ```
 //! use mmpolicy::{MappingRequest, VmaSet, PAGE_SIZE};
 //!
-//! let mut vmas = VmaSet::new(0x0000_0080_0000_0000, 0x0000_0080_0010_0000, 128);
+//! let mut vmas = VmaSet::new(0x0000_0080_0000_0000, 0x0000_0080_0010_0000);
 //! let request = MappingRequest::new(PAGE_SIZE + 1).unwrap();
 //! // One requested byte over a page still costs two whole pages.
 //! assert_eq!(request.mapped_len(), 2 * PAGE_SIZE);
@@ -83,8 +83,8 @@ pub const MAX_LIVE_VMAS: usize = 38;
 
 /// Maximum number of *requested* bytes in one anonymous mapping: more than all
 /// the addresses of a process makes no sense (`EINVAL`). There is no other limit
-/// for one mapping. More than the process may have is `ENOMEM`
-/// ([`VmaSet::plan`]).
+/// for one mapping but the addresses that are left ([`VmaSet::plan`]) and the
+/// memory that is free ([`budget`]), both `ENOMEM`.
 pub const MAX_MAPPING_BYTES: u64 = USER_REGION_BYTES;
 
 /// Maximum number of live surfaces owned by one process. The kernel registry
@@ -557,7 +557,7 @@ pub const STACK_GUARD_BYTES: u64 = PT_SPAN_BYTES;
 /// end of the allocation window: all of the region but what is kept for the
 /// surfaces and the guard. Addresses are never reused, so the window is a
 /// one-way high-water mark, not a free-space map. It is no memory limit: that
-/// is [`VmaSet::max_live_pages`].
+/// is [`budget`].
 pub const MAX_WINDOW_SPAN: u64 = USER_REGION_BYTES - MAX_SURFACE_SPAN_BYTES - STACK_GUARD_BYTES;
 
 /// Bytes of virtual address space covered by one 512-entry page table (2 MiB).
@@ -1082,7 +1082,6 @@ pub struct VmaSet {
     next: u64,
     limit: u64,
     live_pages: usize,
-    page_limit: usize,
     surface_pages: usize,
     /// Highest surface end ever inserted; initialised to the band's base.
     surface_next: u64,
@@ -1091,14 +1090,13 @@ pub struct VmaSet {
 
 impl VmaSet {
     /// An empty set whose first mapping starts at `window_start` and whose
-    /// window ends at `limit`. It holds at most `page_limit` live pages.
-    pub const fn new(window_start: u64, limit: u64, page_limit: usize) -> Self {
+    /// window ends at `limit`.
+    pub const fn new(window_start: u64, limit: u64) -> Self {
         Self {
             window_start,
             next: window_start,
             limit,
             live_pages: 0,
-            page_limit,
             surface_pages: 0,
             surface_next: limit,
             regions: [Region::EMPTY; MAX_LIVE_VMAS],
@@ -1141,11 +1139,6 @@ impl VmaSet {
         self.surface_next
     }
 
-    /// The live-page budget per process.
-    pub const fn max_live_pages(&self) -> usize {
-        self.page_limit
-    }
-
     /// The VMA slots, in slot order.
     pub const fn regions(&self) -> &[Region; MAX_LIVE_VMAS] {
         &self.regions
@@ -1172,7 +1165,7 @@ impl VmaSet {
 
     /// Insert one loader- or stack-owned VMA into the unified list.
     ///
-    /// Fixed mappings share the same VMA slots and live-page budget. A program's
+    /// Fixed mappings share the same VMA slots and live-page count. A program's
     /// adjacent segments form one extent. They must be page
     /// extents, may not overlap any live VMA or the future anonymous allocation
     /// window, and never advance the no-address-reuse high-water mark. Failure
@@ -1205,9 +1198,6 @@ impl VmaSet {
             }
         }
         let new_live_pages = self.live_pages.checked_add(pages).ok_or(Errno::NoMemory)?;
-        if new_live_pages > self.page_limit {
-            return Err(Errno::NoMemory);
-        }
         let Some(slot) = self.regions.iter_mut().find(|region| !region.is_live()) else {
             return Err(Errno::NoMemory);
         };
@@ -1349,9 +1339,6 @@ impl VmaSet {
             .live_pages
             .checked_add(request.pages())
             .ok_or(Errno::NoMemory)?;
-        if new_live_pages > self.page_limit {
-            return Err(Errno::NoMemory);
-        }
         let end = checked_mapping_end(
             self.next,
             request.mapped_len(),
@@ -1396,7 +1383,7 @@ impl VmaSet {
             .live_pages
             .checked_add(plan.request.pages())
             .ok_or(Errno::Fault)?;
-        if new_live_pages != plan.new_live_pages || new_live_pages > self.page_limit {
+        if new_live_pages != plan.new_live_pages {
             return Err(Errno::Fault);
         }
         let expected_end = plan
