@@ -21,7 +21,7 @@ use crate::{TOOLS_IMAGE, sh};
 /// The `smoke-user` chain, in emission order: the unchanged plain boot chain
 /// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
 /// shell, FS/editor, surface, window, net, one real HMP key, scheduling).
-pub(crate) const SMOKE_USER_MARKERS: [&str; 45] = [
+pub(crate) const SMOKE_USER_MARKERS: [&str; 46] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -79,6 +79,9 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 45] = [
     // byte-exactly, observes the child's exit status and refuses the wrong
     // end / a foreign fd / a closed fd.
     "USER_PIPE_OK",
+    // Issue #78: a child started with a map (94) has pipes as its 0 and 1, sees
+    // its input end, and has no other pipe of its parent.
+    "USER_STDIO_OK",
     // D6 + UAL-8: PIT-preempted threads, per-thread FS bases, join and futex.
     "USER_THREAD_OK",
     "USER_FUTEX_OK",
@@ -977,7 +980,7 @@ mod tests {
     use crate::lane_smoke::BASE_MARKERS;
 
     /// The ring-3 half of [`SMOKE_USER_MARKERS`], after the boot chain.
-    const RING3_TAIL: [&str; 23] = [
+    const RING3_TAIL: [&str; 24] = [
         "ELF_OK",
         "gfx: ring-3 compositor installed",
         "USER_RUN_OK",
@@ -992,6 +995,7 @@ mod tests {
         "CLIPBOARD_OK",
         "USER_NET_OK",
         "USER_PIPE_OK",
+        "USER_STDIO_OK",
         "USER_THREAD_OK",
         "USER_FUTEX_OK",
         "USER_EVENT_WAITING",
