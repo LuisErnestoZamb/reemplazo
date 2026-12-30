@@ -12,7 +12,8 @@ use core::cell::UnsafeCell;
 use super::elf::{self, ElfError, ElfImage, PF_W, Segment};
 use super::module;
 use crate::gfx::compositor::CompositorError;
-use crate::memory::{self, Frame, USER_END, USER_STACK_SIZE, UserMapError, UserPageTable};
+use crate::memory::{self, Frame, USER_BASE, USER_END, UserMapError, UserPageTable};
+use mmpolicy::stack::Stack;
 
 /// Why loading failed. Fatal in the boot proof; returned to the future
 /// `spawn` syscall once one exists.
@@ -23,7 +24,8 @@ pub(crate) enum LoadError {
     NoFrames,
     Overflow,
     MissingMapping(u64),
-    /// A `PT_LOAD` range would overlap the reserved user stack.
+    /// A `PT_LOAD` range would overlap the reserved user stack or the guard page
+    /// below it, or there is no place for that stack.
     StackOverlap,
     /// The scratch is not `Free`: a load is still in flight (`Loading`) or a
     /// previous load was never released or destroyed (`Loaded`). Never
@@ -39,8 +41,8 @@ pub(crate) struct LoadedProcess {
     pub space: UserPageTable,
     /// `e_entry` inside the user region.
     pub entry: u64,
-    /// Top of the 16 KiB user stack (initial RSP for ring 3).
-    pub user_stack_top: u64,
+    /// Its stack, mapped whole.
+    pub stack: Stack,
 }
 
 impl LoadedProcess {
@@ -50,7 +52,7 @@ impl LoadedProcess {
         Self {
             space: memory::UserPageTable::EMPTY,
             entry: 0,
-            user_stack_top: 0,
+            stack: Stack::NONE,
         }
     }
 
@@ -182,11 +184,14 @@ impl Drop for IrqGuard {
 /// exactly like the old by-value handle) or [`destroy_loaded`] (failure —
 /// every page-table and data frame is returned).
 ///
+/// `stack_size` is that of its stack ([`memory::stack_size_now`]), which it gets
+/// whole or not at all: with too little memory the answer is `NoFrames`.
+///
 /// Fail-closed: any scratch that is not `Free` is `ScratchBusy`, never a
 /// silent overwrite, and a failed load frees exactly the frames it registered
 /// and leaves the scratch `Free`.
 #[inline(never)] // a row of the stack budget gate
-pub(crate) fn load(raw: &[u8]) -> Result<(), LoadError> {
+pub(crate) fn load(raw: &[u8], stack_size: u64) -> Result<(), LoadError> {
     let guard = IrqGuard::lock();
     guard.with_scratch(|scratch| {
         // Nested-entry refusal: `Loading` is an unfinished load, `Loaded` an
@@ -198,7 +203,7 @@ pub(crate) fn load(raw: &[u8]) -> Result<(), LoadError> {
         // Latch BEFORE the first operation that can fail, so re-entry cannot
         // overwrite `process.space` under the load that is still running.
         scratch.state = LoadState::Loading;
-        if let Err(error) = parse_and_map(scratch, raw) {
+        if let Err(error) = parse_and_map(scratch, raw, stack_size) {
             // Exact-once cleanup: `parse_and_map` registers every table and
             // page frame in `process.space` as it maps it, so one walk of that
             // inventory returns precisely the partial state and nothing else.
@@ -214,18 +219,23 @@ pub(crate) fn load(raw: &[u8]) -> Result<(), LoadError> {
 
 /// The fallible half of [`load`], separated so every error funnels through the
 /// caller's single cleanup. Precondition: the scratch is latched `Loading`.
-fn parse_and_map(scratch: &mut LoadedScratch, raw: &[u8]) -> Result<(), LoadError> {
+fn parse_and_map(
+    scratch: &mut LoadedScratch,
+    raw: &[u8],
+    stack_size: u64,
+) -> Result<(), LoadError> {
     let image = elf::parse(raw).map_err(LoadError::BadElf)?;
+    let stack = Stack::below(USER_END, stack_size, USER_BASE).ok_or(LoadError::StackOverlap)?;
     let space = &mut scratch.process.space;
     if !memory::init_user_page_table(space) {
         return Err(LoadError::NoFrames);
     }
     for seg in image.segments() {
-        map_segment(space, &image, seg)?;
+        map_segment(space, &image, seg, stack.guard())?;
     }
-    let user_stack_top = map_user_stack(space)?;
+    map_user_stack(space, stack)?;
     scratch.process.entry = image.entry;
-    scratch.process.user_stack_top = user_stack_top;
+    scratch.process.stack = stack;
     Ok(())
 }
 
@@ -317,17 +327,19 @@ fn copy_file_part(
     Ok(())
 }
 
-/// Map one segment's pages. `memsz > filesz` pages stay zeroed (`.bss`).
+/// Map one segment's pages, all below `limit`. `memsz > filesz` pages stay
+/// zeroed (`.bss`).
 fn map_segment(
     space: &mut UserPageTable,
     image: &ElfImage<'_>,
     seg: &Segment,
+    limit: u64,
 ) -> Result<(), LoadError> {
     let seg_end = seg
         .vaddr
         .checked_add(seg.memsz)
         .ok_or(LoadError::Overflow)?;
-    if seg_end > USER_END.saturating_sub(USER_STACK_SIZE) {
+    if seg_end > limit {
         return Err(LoadError::StackOverlap);
     }
     let first = seg.vaddr - (seg.vaddr % memory::FRAME_SIZE);
@@ -360,34 +372,30 @@ fn map_segment(
     Ok(())
 }
 
-/// Map the user stack (top-down, `USER_STACK_SIZE` bytes of zeroed RW pages).
+/// Map all of the user stack, zeroed RW pages, and make sure that the page below
+/// it is not mapped, so that a program that needs more faults there instead of
+/// writing on something else.
 /// Kernel stacks are not physical-frame allocations owned by the loader: the
 /// scheduler reserves one static 16 KiB stack per PID and publishes its top
 /// when the PCB is spawned.
-fn map_user_stack(space: &mut UserPageTable) -> Result<u64, LoadError> {
-    let top = USER_END;
-    let bottom = top
-        .checked_sub(USER_STACK_SIZE)
-        .ok_or(LoadError::Overflow)?;
-    let mut page = bottom;
-    while page < top {
+fn map_user_stack(space: &mut UserPageTable, stack: Stack) -> Result<(), LoadError> {
+    stack.map(|page| {
+        // As in `map_segment`: a stack may have two thousand pages.
+        crate::power::window();
         let frame = memory::alloc_zeroed_for_program().ok_or(LoadError::NoFrames)?;
         if let Err(e) = memory::map_user_page(space, page, frame, true) {
             memory::free(frame);
             return Err(LoadError::Map(e));
         }
-        if memory::user_page_frame(space, page)
-            .ok_or(LoadError::MissingMapping(page))?
-            .0
-            != frame
-        {
-            return Err(LoadError::MissingMapping(page));
+        match memory::user_page_frame(space, page) {
+            Some((mapped, _)) if mapped == frame => Ok(()),
+            _ => Err(LoadError::MissingMapping(page)),
         }
-        page = page
-            .checked_add(memory::FRAME_SIZE)
-            .ok_or(LoadError::Overflow)?;
+    })?;
+    if memory::user_page_frame(space, stack.guard()).is_some() {
+        return Err(LoadError::StackOverlap);
     }
-    Ok(top)
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -461,7 +469,7 @@ pub(crate) fn boot_proof(mirror: bool) {
         return;
     };
     let compositor_install = install_user_compositor();
-    match load(raw) {
+    match load(raw, memory::stack_size_now()) {
         Ok(()) => {
             // `load` latched the `Loaded` state, so this call is refused only
             // if the transition itself broke; the arm fails closed instead of
@@ -470,7 +478,7 @@ pub(crate) fn boot_proof(mirror: bool) {
                 serial_println!(
                     "elf: entry={:#x} user_stack={:#x} bytes={}",
                     process.entry,
-                    process.user_stack_top,
+                    process.stack.top,
                     raw.len()
                 );
                 serial_println!("ELF_OK"); // machine-checked by `cargo xtask smoke`
@@ -479,7 +487,7 @@ pub(crate) fn boot_proof(mirror: bool) {
                 crate::logdisk::log(0xA3, b"ELF mapped");
                 let cr3 = process.space.root.start_phys();
                 let entry = process.entry;
-                let ustack = process.user_stack_top;
+                let ustack = process.stack;
                 crate::userland::sched::spawn_with_stack(entry, cr3, ustack)
                     .map(|pid| (pid, cr3, entry))
             }) else {

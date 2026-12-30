@@ -97,7 +97,11 @@ mod tests {
                 "load::boot_proof hello-module early return",
             );
         let install = position(boot, "install_user_compositor()", "load::boot_proof");
-        let load = position(boot, "match load(raw)", "load::boot_proof");
+        let load = position(
+            boot,
+            "match load(raw, memory::stack_size_now())",
+            "load::boot_proof",
+        );
         assert_eq!(
             boot.matches("install_user_compositor()").count(),
             1,

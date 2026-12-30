@@ -19,7 +19,6 @@
 
 use crate::heap;
 use crate::idt::Frame as InterruptFrame;
-use crate::memory::USER_STACK_SIZE;
 use crate::userland::process::{MAX_FREE_FRAMES, PIDS, Process, State, decode_pid, encode_pid};
 use crate::userland::slots::Owned;
 use crate::userland::syscall::mm::{self, LoaderLayout};
@@ -28,6 +27,7 @@ use crate::userland::thread::{self, FRAME_SLOT_SIZE, OwnedThread, Thread, Thread
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use mmpolicy::priority::{self, Choice, Claim, Level, Loan, Lock, Share, Wake};
+use mmpolicy::stack::Stack;
 use mmpolicy::threads;
 use proctable::{FIRST_PLACES, Table};
 
@@ -289,23 +289,25 @@ fn read_cr3() -> u64 {
 /// These coarse extrema never become pointer-validation VMAs: `mm` reconstructs
 /// and owns the real PT_LOAD extents plus the stack and anonymous mappings.
 fn loader_layout(p: &Process) -> Option<LoaderLayout> {
-    if p.pid == 0 {
+    if p.pid == 0 || p.user_stack == Stack::NONE {
         return None;
     }
-    let stack_lo = p.user_stack_top.checked_sub(USER_STACK_SIZE)?;
     Some(LoaderLayout {
         brk_base: p.user_map_base,
         brk_end: p.brk_end,
-        stack_base: stack_lo,
-        stack_end: p.user_stack_top,
+        stack_base: p.user_stack.base,
+        stack_end: p.user_stack.top,
     })
 }
 
-/// The page-table root of `pid` and the end of its loaded image, which is what
-/// [`crate::memory::free_user_space`] needs once the process is gone.
-pub(super) fn address_space(pid: u32) -> Option<(u64, u64)> {
+/// The page-table root of `pid`, the end of its loaded image and the base of its
+/// stack, which is what [`crate::memory::free_user_space`] needs once the process
+/// is gone.
+pub(super) fn address_space(pid: u32) -> Option<(u64, u64, u64)> {
     let _guard = IrqGuard::lock();
-    sched_mut().proc(pid).map(|p| (p.cr3_phys, p.brk_end))
+    let s = sched_mut();
+    s.proc(pid)
+        .map(|p| (p.cr3_phys, p.brk_end, p.user_stack.base))
 }
 
 /// Publish the destination process's allocator-owned VMA list. PID0 and any
@@ -391,7 +393,7 @@ fn reset() {
         fatal("no memory for the first kernel stack");
     };
     thread.state = ThreadState::Running;
-    let idle = Owned::new(Process::new(encode_pid(0, 0), cr3, 0, 0));
+    let idle = Owned::new(Process::new(encode_pid(0, 0), cr3, 0, Stack::NONE));
     // The first place of a table without any.
     let place = s.procs.free_place(is_over, heap::admits_for_program);
     let (Some(idle), Some((0, 0))) = (idle, place) else {
@@ -426,17 +428,17 @@ pub fn init() {
 /// Create a process that can run, with a default user stack value. See
 /// [`spawn_with_stack`] for the full form.
 pub fn spawn(entry: u64, cr3_phys: u64) -> Option<u32> {
-    spawn_with_stack(entry, cr3_phys, 0)
+    spawn_with_stack(entry, cr3_phys, Stack::NONE)
 }
 
 /// Allocate a PCB and synthesize its first frame on its own kernel stack.
 /// Returns `None` when there is no memory or no PID ([`spawn_errno`]), and then
 /// nothing is left of it — never panics. The caller must have prepared `cr3_phys` (the ELF-loader
-/// milestone) and `user_stack_top`.
+/// milestone) and `user_stack`.
 ///
 /// PCB slots are recycled when a process is fully reaped. The PID encoding
 /// includes a generation counter to prevent stale references from misdelivering.
-pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Option<u32> {
+pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack: Stack) -> Option<u32> {
     let _guard = IrqGuard::lock();
     let s = sched_mut();
 
@@ -445,13 +447,13 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     let encoded_pid = encode_pid(slot as u32, generation);
     // One that ended and nobody has reaped loses its place.
     drop(s.procs.take(slot));
-    let process = Process::new(encoded_pid, cr3_phys, entry, user_stack_top);
+    let process = Process::new(encoded_pid, cr3_phys, entry, user_stack);
     let mut process = Owned::new(process)?;
     let mut thread = OwnedThread::new(0, QUANTUM_TICKS)?;
     let frame = thread.stack.first_frame();
     // SAFETY: the slot reserved at the top of a new stack that nobody runs on;
     // it covers the complete InterruptFrame.
-    unsafe { build_user_frame(frame.cast(), entry, user_stack_top) };
+    unsafe { build_user_frame(frame.cast(), entry, user_stack.start) };
     thread.frame = frame;
     // Last in turn, as whoever has just run.
     thread.turn = s.next_turn();
@@ -461,7 +463,7 @@ pub fn spawn_with_stack(entry: u64, cr3_phys: u64, user_stack_top: u64) -> Optio
     // the ELF loader actually mapped. Synthetic scheduler-proof processes
     // have no user stack or mappings and therefore retain the fail-closed
     // zero bounds; real boot/spawn processes use the same loader walk.
-    if let Some((map_base, brk_end)) = crate::memory::user_load_bounds(cr3_phys, user_stack_top) {
+    if let Some((map_base, brk_end)) = crate::memory::user_load_bounds(cr3_phys, user_stack) {
         process.user_map_base = map_base;
         process.brk_end = brk_end;
     }
@@ -485,7 +487,7 @@ pub(super) fn spawn_errno() -> i64 {
 pub(super) struct Program {
     pub(super) cr3: u64,
     pub(super) entry: u64,
-    pub(super) stack_top: u64,
+    pub(super) stack: Stack,
 }
 
 /// A process that starts in the kernel, at `work`, with interrupts off and
@@ -495,7 +497,7 @@ pub(crate) fn spawn_in_kernel(work: extern "C" fn() -> !) -> Option<u32> {
         let _guard = IrqGuard::lock();
         sched_mut().idle().cr3_phys
     };
-    let pid = spawn_with_stack(work as usize as u64, cr3, 0)?;
+    let pid = spawn_with_stack(work as usize as u64, cr3, Stack::NONE)?;
     let _guard = IrqGuard::lock();
     start_in_kernel(sched_mut().proc_mut(pid)?, work);
     Some(pid)
@@ -563,8 +565,8 @@ pub(super) fn become_program(program: Program) -> ! {
     };
     p.cr3_phys = program.cr3;
     p.user_entry = program.entry;
-    p.user_stack_top = program.stack_top;
-    if let Some((base, end)) = crate::memory::user_load_bounds(program.cr3, program.stack_top) {
+    p.user_stack = program.stack;
+    if let Some((base, end)) = crate::memory::user_load_bounds(program.cr3, program.stack) {
         p.user_map_base = base;
         p.brk_end = end;
     }
@@ -579,7 +581,7 @@ pub(super) fn become_program(program: Program) -> ! {
     // The program's registers start at zero.
     unsafe {
         core::ptr::write_bytes(frame.cast::<u8>(), 0, FRAME_SLOT_SIZE as usize);
-        build_user_frame(frame, program.entry, program.stack_top);
+        build_user_frame(frame, program.entry, program.stack.start);
     }
     install_context(s, pid);
     crate::idt::clear_fs_gs();
@@ -868,8 +870,8 @@ pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         // Release console ownership so the next process can claim it.
         super::console::release_pid(pid);
         let (cr3, entry, stack) = match s.proc(pid) {
-            Some(p) => (p.cr3_phys, p.user_entry, p.user_stack_top),
-            None => (0, 0, 0),
+            Some(p) => (p.cr3_phys, p.user_entry, p.user_stack),
+            None => (0, 0, Stack::NONE),
         };
         // PID0's resume slot is reused by `enter_user` for the fault proof;
         // preserve the original frame and its rip first.
@@ -932,7 +934,7 @@ pub fn exit_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
 /// Round-robin proof: two synthetic CPL3 processes, `QUANTUM_TICKS` real
 /// `on_tick` calls, one handoff. Returns `(first pid, second pid, second
 /// frame)` for the yield proof that follows.
-fn prove_rr(user_cr3: u64, user_entry: u64, user_stack: u64) -> (u32, u32, *mut InterruptFrame) {
+fn prove_rr(user_cr3: u64, user_entry: u64, user_stack: Stack) -> (u32, u32, *mut InterruptFrame) {
     let a = match spawn_with_stack(user_entry, user_cr3, user_stack) {
         Some(p) => p,
         None => fatal("rr proof: no PCB for A"),

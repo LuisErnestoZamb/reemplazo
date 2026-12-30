@@ -24,6 +24,7 @@ use super::slots;
 use super::thread::{self, OwnedThread, Thread};
 use crate::memory::{self, FRAME_SIZE};
 use mmpolicy::priority::Level;
+use mmpolicy::stack::Stack;
 use mmpolicy::threads::{List, Standing};
 use proctable::Pids;
 
@@ -101,9 +102,9 @@ pub struct Process {
 
     /// ELF `e_entry` (0 for PID0).
     pub user_entry: u64,
-    /// Top of the initial user stack, used when synthesizing the first
-    /// CPL3 `iretq` frame.
-    pub user_stack_top: u64,
+    /// The stack of its first thread: each process has its own size, chosen
+    /// when it was loaded.
+    pub user_stack: Stack,
     /// First PT_LOAD page mapped by the loader. The coarse heap/data VMA is
     /// `user_map_base..brk_end`; page-table validation rejects sparse holes.
     pub user_map_base: u64,
@@ -146,7 +147,7 @@ pub struct Process {
 
 impl Process {
     /// Alive, and without threads yet.
-    pub const fn new(pid: u32, cr3_phys: u64, user_entry: u64, user_stack_top: u64) -> Self {
+    pub const fn new(pid: u32, cr3_phys: u64, user_entry: u64, user_stack: Stack) -> Self {
         let (slot, generation) = decode_pid(pid);
         Self {
             pid,
@@ -157,7 +158,7 @@ impl Process {
             frames: [0; MAX_FREE_FRAMES],
             frame_count: 0,
             user_entry,
-            user_stack_top,
+            user_stack,
             user_map_base: 0,
             brk_end: 0,
             fds: [-1; MAX_FDS],

@@ -455,7 +455,7 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
     }
     let kernel_spawn = include_str!("../../kernel/src/userland/spawn.rs");
     for forbidden in [
-        "let proc = match super::load::load(raw)",
+        "let proc = match super::load::load(raw",
         "Ok(p) => p",
         "proc.destroy()",
     ] {
@@ -520,12 +520,12 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         "a new teardown_pid caller is an unenumerated per-PID chain"
     );
     assert_eq!(
-        count(kernel_spawn, "super::load::load(raw)"),
+        count(kernel_spawn, "super::load::load(raw, "),
         2,
         "`start` (rows spawn, spawn-file) and `load_into` (rows app-load, app-parse): a new loader call from the spawn path is an unenumerated per-PID chain"
     );
     assert_eq!(
-        count(kernel_load, "match load(raw)"),
+        count(kernel_load, "match load(raw, "),
         1,
         "a new loader call from the boot proof is an unenumerated chain"
     );

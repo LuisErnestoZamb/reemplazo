@@ -5,7 +5,7 @@
 //! registry; `SpawnPath` also takes a program of the store ([`super::apps`]) or
 //! a file of the user volume. Both reuse the hito-1 ELF loader ([`super::load::load`], which parses
 //! through `elf::parse`), writes the caller's `argv` into the child's own
-//! stack page and creates a fresh PCB with `sched::spawn_with_stack`. The
+//! stack and creates a fresh PCB with `sched::spawn_with_stack`. The
 //! child starts `Ready`, so the caller decides when it runs by yielding —
 //! there is no implicit context switch inside a syscall.
 //!
@@ -43,7 +43,8 @@ use super::sched::{self, current_pid};
 use super::syscall::{E2BIG, EAGAIN, EFAULT, EINVAL, ENOENT, ENOEXEC, ENOMEM, EPERM};
 use super::userptr;
 use super::vfs;
-use crate::memory::{self, USER_END, USER_STACK_SIZE, UserMapError};
+use crate::memory::{self, USER_END, UserMapError};
+use mmpolicy::stack::{self, Stack};
 
 // --- Stable syscall numbers (mirrored in `user/git`'s private ABI) --------
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -98,20 +99,17 @@ pub const GIT_IMAGE: &[u8] = b"/GIT.ELF";
 /// UAL-9 multi-ELF init: the init ELF module name (captured as `init`).
 pub const INIT_IMAGE: &[u8] = b"/INIT.ELF";
 
-/// Bottom-of-stack address where the child's argv block is written. The
-/// loader maps zeroed RW pages from `USER_END - USER_STACK_SIZE` on, so
-/// this is a real, user-accessible address in the child's own address space
-/// (and reads as `argc == 0` in the parent, which has never been spawned).
-pub const ARGV_BASE: u64 = USER_END - USER_STACK_SIZE + 0x100;
-/// Where the NUL-separated argv strings begin inside that block.
-const ARGV_STRINGS_OFF: usize = 0x60;
-/// The arguments are in the child's stack, and may take a quarter of it, as on
-/// Linux: the rest is for the program to run. How many they are does not matter.
-const ARGV_STRINGS_CAP: usize = USER_STACK_SIZE as usize / 4;
-// The largest record of `proc_args`, that of empty arguments only, fits in one
-// call, and its offsets in 16 bits.
-const _: () = assert!(ARGS_HEADER_LEN + 3 * ARGV_STRINGS_CAP <= userptr::MAX_IO_LEN);
-const _: () = assert!(ARGS_HEADER_LEN + 3 * ARGV_STRINGS_CAP <= u16::MAX as usize);
+/// Where the child's argv header is written ([`stack::HEADER_BYTES`]): the very
+/// top of its stack. Each process has a stack of its own size, but they all end
+/// at the same address, so this one is the same for every program; `userlib`
+/// has it too. The strings are right below, and the header says where.
+///
+/// The loader maps zeroed RW pages there, so a program that was never spawned
+/// reads `argc == 0`.
+pub const ARGV_BASE: u64 = USER_END - stack::HEADER_BYTES;
+// The largest record of `proc_args` fits in one call.
+const _: () = assert!(stack::MAX_RECORD as usize <= userptr::MAX_IO_LEN);
+const _: () = assert!(stack::RECORD_HEADER_BYTES as usize == ARGS_HEADER_LEN);
 
 /// One child record. `pid == 0` means free. It is found by its whole pid, so a
 /// stale pid can never alias another parent's child.
@@ -120,10 +118,12 @@ struct Child {
     parent: AtomicU32,
     state: AtomicU8,
     code: AtomicI64,
-    /// The process's page-table root and the end of its image. They are kept
-    /// here because its PCB may be in use again before it is reaped.
+    /// The process's page-table root, the end of its image and the base of its
+    /// stack. They are kept here because its PCB may be in use again before it is
+    /// reaped.
     root: AtomicU64,
     image_end: AtomicU64,
+    stack_base: AtomicU64,
     /// It is a program of the store.
     from_store: AtomicBool,
 }
@@ -137,6 +137,7 @@ impl Child {
             code: AtomicI64::new(0),
             root: AtomicU64::new(0),
             image_end: AtomicU64::new(0),
+            stack_base: AtomicU64::new(0),
             from_store: AtomicBool::new(false),
         }
     }
@@ -316,8 +317,9 @@ fn reap(child: &Child) -> Option<i64> {
     super::gfx_surface::release_dead();
     let root = child.root.swap(0, Ordering::Relaxed);
     let image_end = child.image_end.swap(0, Ordering::Relaxed);
+    let stack_base = child.stack_base.swap(0, Ordering::Relaxed);
     if root != 0 {
-        match memory::free_user_space(root, image_end) {
+        match memory::free_user_space(root, image_end, stack_base) {
             // The lane that opens and closes a program compares this count.
             Some(released) if child.from_store.load(Ordering::Relaxed) => serial_println!(
                 "apps: pid {pid} gave back {} frames, {} kept, {} free, heap {}",
@@ -380,38 +382,53 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
 }
 
 /// The arguments of a system call that starts a program, as [`write_argv`] takes
-/// them. `E2BIG`: they do not fit in the child, and nothing is cut off. `EFAULT`:
-/// the last one has no NUL.
-fn user_argv<'a>(argv: u64, len: u64) -> Result<&'a [u8], i64> {
-    if len > ARGV_STRINGS_CAP as u64 {
+/// them, for a child with a stack of `stack_size` bytes. `E2BIG`: they do not fit
+/// in it ([`stack::argv_fits`]), and nothing is cut off. `EFAULT`: the last one
+/// has no NUL.
+fn user_argv<'a>(argv: u64, len: u64, stack_size: u64) -> Result<&'a [u8], i64> {
+    // There is one at least, or `EFAULT` below. Before any byte is read.
+    if len > 0 && !stack::argv_fits(stack_size, 1, len) {
         return Err(E2BIG);
     }
     let argv = userptr::validated_slice(argv, len as usize)?;
     if argv.last() != Some(&0) {
         return Err(EFAULT);
     }
+    if !stack::argv_fits(stack_size, count_args(argv), len) {
+        return Err(E2BIG);
+    }
     Ok(argv)
 }
 
+fn count_args(argv: &[u8]) -> u64 {
+    argv.iter().filter(|byte| **byte == 0).count() as u64
+}
+
 /// Write `argc`, the first two argv pointers, the parent pid and the flat
-/// NUL-separated strings at the bottom of the child's stack. `argv` comes from
-/// [`user_argv`].
-fn write_argv(space: &memory::UserPageTable, argv: &[u8], parent: u32) -> Result<(), i64> {
-    let strings = ARGV_BASE + ARGV_STRINGS_OFF as u64;
-    let argc = argv.iter().filter(|b| **b == 0).count();
+/// NUL-separated strings at the top of the child's stack, which starts below them
+/// from now on. `argv` comes from [`user_argv`], for a stack of this size.
+fn write_argv(
+    space: &memory::UserPageTable,
+    stack: &mut Stack,
+    argv: &[u8],
+    parent: u32,
+) -> Result<(), i64> {
+    let (strings, started) = stack.with_strings(argv.len() as u64);
     let second = argv
         .iter()
         .position(|b| *b == 0)
         .map(|nul| nul + 1)
         .filter(|at| *at < argv.len())
         .map_or(0, |at| strings + at as u64);
-    let mut header = [0u8; ARGV_STRINGS_OFF];
-    let words = [argc as u64, strings, second, u64::from(parent)];
+    let mut header = [0u8; stack::HEADER_BYTES as usize];
+    let words = [count_args(argv), strings, second, u64::from(parent)];
     for (place, word) in header.as_chunks_mut::<8>().0.iter_mut().zip(words) {
         *place = word.to_le_bytes();
     }
     write_to_child(space, ARGV_BASE, &header)?;
-    write_to_child(space, strings, argv)
+    write_to_child(space, strings, argv)?;
+    *stack = started;
+    Ok(())
 }
 
 /// Copy `bytes` to the address `at` of a process that does not run yet.
@@ -470,6 +487,7 @@ fn load_errno(error: LoadError) -> i64 {
 fn start(
     raw: &[u8],
     argv: &[u8],
+    stack_size: u64,
     record: &Child,
     parent: u32,
     stdio: Option<&Stdio>,
@@ -478,15 +496,14 @@ fn start(
     // per-PID stack (the pre-scratch `NR_SPAWN` chain was the kernel's
     // deepest stack user). Fail-closed: a refused load leaves the scratch
     // untouched, so the outcome below always knows which cleanup to run.
-    super::load::load(raw).map_err(load_errno)?;
+    super::load::load(raw, stack_size).map_err(load_errno)?;
     let outcome = super::load::with_loaded(|proc| {
-        if write_argv(&proc.space, argv, parent).is_err() {
+        if write_argv(&proc.space, &mut proc.stack, argv, parent).is_err() {
             return Spawned::Fault;
         }
         let cr3 = proc.space.root.start_phys();
         let entry = proc.entry;
-        let stack = proc.user_stack_top;
-        match sched::spawn_with_stack(entry, cr3, stack) {
+        match sched::spawn_with_stack(entry, cr3, proc.stack) {
             Some(pid) => Spawned::Pid(pid),
             None => Spawned::NoPcb,
         }
@@ -525,15 +542,16 @@ pub(super) fn load_into(
     pid: u32,
     raw: &[u8],
     argv: &[u8],
+    stack_size: u64,
     parent: u32,
 ) -> Result<sched::Program, i64> {
-    super::load::load(raw).map_err(load_errno)?;
+    super::load::load(raw, stack_size).map_err(load_errno)?;
     let program = super::load::with_loaded(|process| {
-        write_argv(&process.space, argv, parent).ok()?;
+        write_argv(&process.space, &mut process.stack, argv, parent).ok()?;
         Some(sched::Program {
             cr3: process.space.root.start_phys(),
             entry: process.entry,
-            stack_top: process.user_stack_top,
+            stack: process.stack,
         })
     });
     let record = children().find(|child| child.pid.load(Ordering::Relaxed) == pid);
@@ -542,9 +560,12 @@ pub(super) fn load_into(
         return Err(EFAULT);
     };
     super::load::release_loaded();
-    let end = memory::user_load_bounds(program.cr3, program.stack_top).map_or(0, |(_, end)| end);
+    let end = memory::user_load_bounds(program.cr3, program.stack).map_or(0, |(_, end)| end);
     record.root.store(program.cr3, Ordering::Relaxed);
     record.image_end.store(end, Ordering::Relaxed);
+    record
+        .stack_base
+        .store(program.stack.base, Ordering::Relaxed);
     Ok(program)
 }
 
@@ -576,11 +597,12 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
         Some(bytes) => bytes,
         None => return EINVAL, // this boot carries no such executable module
     };
-    let argv = match user_argv(argv_ptr, argv_len) {
+    let stack_size = memory::stack_size_now();
+    let argv = match user_argv(argv_ptr, argv_len, stack_size) {
         Ok(b) => b,
         Err(e) => return e,
     };
-    match start(raw, argv, record, current_pid(), None) {
+    match start(raw, argv, stack_size, record, current_pid(), None) {
         Ok(pid) => i64::from(pid),
         // This number keeps the answers it always had: `EPERM` when there is no
         // PID and `EINVAL` for an image that cannot be loaded.
@@ -602,11 +624,12 @@ fn commit_child(child: &Child, pid: u32, parent: u32, stdio: Option<&Stdio>) {
     child.parent.store(parent, Ordering::Relaxed);
     child.code.store(0, Ordering::Relaxed);
     // A process that still has to load itself has none of its own yet.
-    let (root, image_end) = sched::address_space(pid)
-        .filter(|&(_, image_end)| image_end != 0)
-        .unwrap_or((0, 0));
+    let (root, image_end, stack_base) = sched::address_space(pid)
+        .filter(|&(_, image_end, _)| image_end != 0)
+        .unwrap_or((0, 0, 0));
     child.root.store(root, Ordering::Relaxed);
     child.image_end.store(image_end, Ordering::Relaxed);
+    child.stack_base.store(stack_base, Ordering::Relaxed);
     child.from_store.store(false, Ordering::Relaxed);
     child.state.store(CHILD_ALIVE, Ordering::Release);
 }
@@ -787,13 +810,14 @@ fn spawn_path(
     let record = free_record().ok_or(ENOMEM)?;
     let path = userptr::validated_slice(path_ptr, path_len as usize)?;
     vfs::validate_path(path)?;
-    let argv = user_argv(argv_ptr, argv_len)?;
+    let stack_size = memory::stack_size_now();
+    let argv = user_argv(argv_ptr, argv_len, stack_size)?;
     let parent = current_pid();
 
     // Before the user volume: a file there never stands in for a program.
     if mmpolicy::apps::in_store(path) {
         let name = apps::find(path)?;
-        let pid = launch::start(name, argv, parent)?;
+        let pid = launch::start(name, argv, stack_size, parent)?;
         commit_child(record, pid, parent, stdio);
         record.from_store.store(true, Ordering::Relaxed);
         if super::driver_work::is_desktop(parent) {
@@ -811,7 +835,7 @@ fn spawn_path(
         None
     };
     if let Some(raw) = raw_module {
-        return start(raw, argv, record, parent, stdio);
+        return start(raw, argv, stack_size, record, parent, stdio);
     }
 
     super::access::check(path)?;
@@ -820,32 +844,36 @@ fn spawn_path(
     with_elf_buf(|raw| {
         let bytes_read = vfs::read(file_slot, 0, raw);
         let image = raw.get(..bytes_read).ok_or(EINVAL)?;
-        start(image, argv, record, parent, stdio)
+        start(image, argv, stack_size, record, parent, stdio)
     })
     .unwrap_or(Err(EAGAIN))
 }
 
-/// How many arguments this process has, and the bytes of their strings.
+/// How many arguments this process has, and where their strings are: the address
+/// and the bytes.
 ///
 /// The block that `write_argv` left in the process's own stack is the single
 /// source of truth, so an argv edit made by the child is what it reads back. A
 /// process that was never spawned reads a zeroed block: no arguments.
-fn own_args() -> Result<(usize, usize), i64> {
-    let mut argc = [0u8; 8];
-    argc.copy_from_slice(userptr::validated_slice(ARGV_BASE, 8)?);
-    let argc = u64::from_le_bytes(argc);
+fn own_args() -> Result<(usize, u64, usize), i64> {
+    let header = userptr::validated_slice(ARGV_BASE, 16)?;
+    let (words, _) = header.as_chunks::<8>();
+    let [argc, at] = [0, 1].map(|word| u64::from_le_bytes(words[word]));
     if argc == 0 {
-        return Ok((0, 0));
+        return Ok((0, ARGV_BASE, 0));
     }
-    if argc > ARGV_STRINGS_CAP as u64 {
+    // The program may have changed both words: the strings end at the header, and
+    // no more of them than a record has are looked at.
+    let room = ARGV_BASE.checked_sub(at).ok_or(EINVAL)?;
+    if argc > room || room > stack::MAX_RECORD {
         return Err(EINVAL);
     }
     let argc = argc as usize;
-    let strings = userptr::validated_slice(ARGV_BASE + ARGV_STRINGS_OFF as u64, ARGV_STRINGS_CAP)?;
+    let strings = userptr::validated_slice(at, room as usize)?;
     let mut ends = (1..).zip(strings).filter(|(_, byte)| **byte == 0);
     // `EINVAL`: `argc` promised a string that the block lacks.
     let (len, _) = ends.nth(argc - 1).ok_or(EINVAL)?;
-    Ok((argc, len))
+    Ok((argc, at, len))
 }
 
 fn sys_proc_args(out: u64, out_len: u64) -> i64 {
@@ -855,7 +883,7 @@ fn sys_proc_args(out: u64, out_len: u64) -> i64 {
     if let Err(e) = userptr::validate_write(out, out_len as usize) {
         return e;
     }
-    let (argc, len) = match own_args() {
+    let (argc, strings, len) = match own_args() {
         Ok(args) => args,
         Err(e) => return e,
     };
@@ -870,8 +898,7 @@ fn sys_proc_args(out: u64, out_len: u64) -> i64 {
     // its own block as `out`, so the two may overlap, which `copy` allows. No
     // reference to either is alive. Single core, IF=0.
     unsafe {
-        let strings = (ARGV_BASE + ARGV_STRINGS_OFF as u64) as *const u8;
-        core::ptr::copy(strings, (out as *mut u8).add(table_len), len);
+        core::ptr::copy(strings as *const u8, (out as *mut u8).add(table_len), len);
     }
     let record = match userptr::validated_slice_mut(out, total) {
         Ok(record) => record,

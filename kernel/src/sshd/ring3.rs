@@ -391,16 +391,17 @@ fn spawn() -> Option<u32> {
         serial_println!("sshd3: this boot carries no `sshd3` module");
         return None;
     };
-    if let Err(error) = crate::userland::load::load(raw) {
+    if let Err(error) = crate::userland::load::load(raw, crate::memory::stack_size_now()) {
         serial_println!("sshd3: ELF load failed: {error:?}");
         return None;
     }
     let spawned = crate::userland::load::with_loaded(|process| {
         let cr3 = process.space.root.start_phys();
         let entry = process.entry;
-        let ustack = process.user_stack_top;
+        let ustack = process.stack;
         serial_println!(
-            "sshd3: entry={entry:#x} user_stack={ustack:#x} bytes={}",
+            "sshd3: entry={entry:#x} user_stack={:#x} bytes={}",
+            ustack.top,
             raw.len()
         );
         sched::spawn_with_stack(entry, cr3, ustack)

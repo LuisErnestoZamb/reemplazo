@@ -21,6 +21,8 @@ use super::{access, apps, sched, slots, turn};
 struct Order {
     name: Name,
     argv: Box<[u8]>,
+    /// The size of its stack, which `argv` fits in.
+    stack_size: u64,
     parent: u32,
 }
 
@@ -45,14 +47,19 @@ pub(super) fn runs(pid: u32, name: &Name) -> bool {
 
 /// Make a process that loads the program `name`. `ENOMEM` when there is no
 /// memory, `EAGAIN` when there is no PID.
-pub(super) fn start(name: Name, argv: &[u8], parent: u32) -> Result<u32, i64> {
+pub(super) fn start(name: Name, argv: &[u8], stack_size: u64, parent: u32) -> Result<u32, i64> {
     let argv = crate::heap::copy_for_program(argv).ok_or(ENOMEM)?;
     let pid = sched::spawn_in_kernel(load_myself).ok_or_else(sched::spawn_errno)?;
     slots::with_launch(pid, |launch| {
         // From now on, and not once it is loaded: others run meanwhile, and
         // what they may do to a program depends on which one it is.
         launch.name = Some(name);
-        launch.order = Some(Order { name, argv, parent });
+        launch.order = Some(Order {
+            name,
+            argv,
+            stack_size,
+            parent,
+        });
     });
     Ok(pid)
 }
@@ -96,7 +103,13 @@ fn program(pid: u32) -> Result<sched::Program, i64> {
     }
     drop(operation);
     // From here to ring 3 nobody else runs.
-    let program = spawn::load_into(pid, file.bytes(), &order.argv, order.parent)?;
+    let program = spawn::load_into(
+        pid,
+        file.bytes(),
+        &order.argv,
+        order.stack_size,
+        order.parent,
+    )?;
     let mut path = [0; MAX_PATH];
     let path = order.name.path(&mut path).as_bytes();
     apps::report_load(path, file.bytes().len(), read, clock);

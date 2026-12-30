@@ -489,6 +489,7 @@ pub fn selftest(info: &BootInfo) {
 mod user_space {
     use super::*;
     use mmpolicy::frames::{FrameList, Memory};
+    use mmpolicy::stack::Stack;
 
     // --- User address spaces (hito U1) -------------------------------------
     //
@@ -509,8 +510,13 @@ mod user_space {
     /// End of the user region: one PDPT entry (1 GiB) above [`USER_BASE`].
     pub const USER_END: u64 = USER_BASE + (1 << 30);
     const _: () = assert!(USER_END - USER_BASE == mmpolicy::USER_REGION_BYTES);
-    /// 16 KiB of zeroed, writable user stack at the top of that region.
-    pub const USER_STACK_SIZE: u64 = 64 * 1024;
+
+    /// The size of the stack of a program that is about to start, from the memory
+    /// that is free for programs now ([`mmpolicy::stack::size`]). The stack is at
+    /// the top of that region, and where exactly is in the process's PCB.
+    pub fn stack_size_now() -> u64 {
+        mmpolicy::stack::size(available_for_programs())
+    }
 
     /// Root + PDPT + PD + PT frames that the loader may use for one process: all
     /// that the user region can have. For its data pages the limit is the
@@ -820,9 +826,8 @@ mod user_space {
     /// The scheduler calls this with IF=0 before publishing the PCB. The new
     /// tables therefore cannot be mutated or freed during the walk, and no
     /// reference to them escapes this function.
-    pub fn user_load_bounds(root_phys: u64, user_stack_top: u64) -> Option<(u64, u64)> {
-        let stack_base = user_stack_top.checked_sub(USER_STACK_SIZE)?;
-        if stack_base < USER_BASE || user_stack_top > USER_END {
+    pub fn user_load_bounds(root_phys: u64, stack: Stack) -> Option<(u64, u64)> {
+        if stack.base < USER_BASE || stack.top > USER_END {
             return None;
         }
         let root = Frame::from_phys(root_phys & PHYS_MASK)?;
@@ -862,7 +867,7 @@ mod user_space {
                 }
                 Frame::from_phys(entry & PHYS_MASK)?;
                 let virt = USER_BASE + ((pd_index * 512 + pt_index) as u64) * FRAME_SIZE;
-                if virt >= stack_base {
+                if virt >= stack.base {
                     continue;
                 }
                 base = base.min(virt);
@@ -878,14 +883,19 @@ mod user_space {
     }
 
     /// Give back the memory of a process that ended ([`mmpolicy::teardown`]):
-    /// the program that ended at `image_end`, its stack and its page tables.
+    /// the program that ended at `image_end`, its stack from `stack_base` on, which
+    /// is where the loader put this one's, and its page tables.
     /// `None`, with nothing freed, when `root_phys` is no table or is the one
     /// loaded now.
     ///
     /// `#[inline(always)]`: the stack budget gate measures `reap`, the only
     /// caller, together with this.
     #[inline(always)]
-    pub fn free_user_space(root_phys: u64, image_end: u64) -> Option<mmpolicy::teardown::Released> {
+    pub fn free_user_space(
+        root_phys: u64,
+        image_end: u64,
+        stack_base: u64,
+    ) -> Option<mmpolicy::teardown::Released> {
         let root = Frame::from_phys(root_phys)?;
         if current_pml4()? == root {
             return None;
@@ -893,7 +903,7 @@ mod user_space {
         let loaded = mmpolicy::teardown::Loaded {
             user_base: USER_BASE,
             image_end,
-            stack_base: USER_END - USER_STACK_SIZE,
+            stack_base,
         };
         Some(mmpolicy::teardown::release(
             root_phys,

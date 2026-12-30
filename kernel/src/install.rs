@@ -1132,7 +1132,7 @@ pub(crate) fn urepo_fetch_run(stack: &mut Stack, source: Option<&ata::Disk>) {
     };
 
     // Load from buffer — no disk write (D-9 strongest form).
-    match crate::userland::load::load(elf.data) {
+    match crate::userland::load::load(elf.data, crate::memory::stack_size_now()) {
         Ok(()) => {
             // Proved loadable (parsed + mapped). The canary proof does not enter
             // ring 3; destroy the scratch mapping to return frames.
