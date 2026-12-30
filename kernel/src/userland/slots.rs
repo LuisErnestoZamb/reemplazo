@@ -94,10 +94,12 @@ impl Drop for Owned {
     fn drop(&mut self) {
         // SAFETY: allocated by `new` with this layout. The table forgets it
         // first, with interrupts off, and who borrows a part does so for one
-        // system call in which no process is reaped. Nothing in it needs to be
-        // dropped once the threads have ended.
+        // system call in which no process is reaped. Of its parts only `launch` has
+        // memory of its own, when the process ended before it loaded itself, once
+        // the threads have ended; `new` wrote it, and it is not used again.
         unsafe {
             (*addr_of_mut!(BLOCKS))[self.slot] = None;
+            addr_of_mut!((*self.block.as_ptr()).launch).drop_in_place();
             alloc::alloc::dealloc(self.block.as_ptr().cast(), Layout::new::<Block>());
         }
     }
