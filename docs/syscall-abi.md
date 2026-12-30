@@ -169,7 +169,7 @@ lists the errno values the handler can actually return.
 | 56 | `futex_wait` | `uaddr: *mut u32, expected: u32, timeout_ns: u64` | `0` on wake/value change; `timeout_ns` is relative: nanoseconds from the call (`0` = no deadline) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
 | 57 | `futex_wake` | `uaddr: *const u32, count: u32` | number of threads woken | `-1` `EINVAL`, `-2` `EFAULT` |
 | 59 | `wait_any` | `out_pid: *mut u8, out_len: u64, opts: u64` | reaped child's exit code, or `0` with `WNOHANG` and no exited child | `-1` `EINVAL`, `-2` `EFAULT`, `-16` `EBUSY` |
-| 60 | `pipe_create` | `out: *mut u8, out_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 60 | `pipe_create` | `out: *mut u8, out_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM` |
 | 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-7` `E2BIG`, `-8` `ENOEXEC`, `-11` `EAGAIN`, `-12` `ENOMEM`, `-13` `EPERM`, `-14` `ENOENT` |
 | 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 68 | `sock_listen` | `handle: i64, backlog: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
@@ -481,8 +481,8 @@ the table above records.
 - **60 `pipe_create`** requires `out_len == 16` and writes two little-endian
   `u64` descriptors, read end first and write end second. Each fd is tagged
   `0x8000_0000 | (index << 1) | end` (`end` 0 read / 1 write), disjoint from
-  volume descriptors. The bounded table holds eight 4096-byte rings; exhaustion
-  is `EPERM`. Spawn inheritance gives each end at most one creator plus one
+  volume descriptors. A pipe holds 4096 bytes. There is no limit of their number:
+  their memory is that for programs, and without any the call is `ENOMEM`. Spawn inheritance gives each end at most one creator plus one
   child owner. Pipe reads use `EAGAIN` while empty with a live writer and `0`
   at EOF; writes may be short, return `EAGAIN` when full, and return `EPERM`
   after every reader closes.

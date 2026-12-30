@@ -1,8 +1,8 @@
 //! Pipe-end ownership policy — who may use one end of an anonymous pipe.
 //!
-//! The kernel's pipe table (`kernel/src/userland/pipe.rs`) owns the 4 KiB
-//! rings, the descriptor encoding and the caller checks; the only part with
-//! interesting rules is *which processes hold an end*, and that is arithmetic
+//! The kernel (`kernel/src/userland/pipe.rs`) has the descriptor encoding, the
+//! caller checks and the memory. The table of the pipes and their rings are in
+//! [`pipes`]; here is *which processes hold an end*, and that is arithmetic
 //! on a bounded owner set. The kernel crate is never built for the host
 //! (`x86_64-unknown-none` only), so those rules live here to be machine-checked
 //! without a boot — the same rationale as `mmpolicy`.
@@ -34,6 +34,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+pub mod pipes;
 pub mod stdio;
 
 /// The empty owner slot.

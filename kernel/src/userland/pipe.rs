@@ -2,7 +2,7 @@
 //! stdio-piping primitive.
 //!
 //! **Additive by design**, exactly like `fs.rs`: the module owns its own
-//! bounded table and exposes one entry point, [`dispatch_pipe`], chained
+//! table and exposes one entry point, [`dispatch_pipe`], chained
 //! **before** `fs` in `syscall.rs`. It claims `pipe_create` (60) plus the
 //! `close`/`read`/`write` numbers (11..=13) **only** when the descriptor
 //! carries [`PIPE_FD_TAG`]; every other descriptor falls through to the volume
@@ -62,26 +62,25 @@
 //!
 //! # Bounds and fail-closed rules
 //!
-//! * `MAX_PIPES` (8) entries × `PIPE_CAP` (4 KiB) = 32 KiB of static BSS. The
-//!   plan is silent on the size; 4 KiB matches the page size and is the
-//!   smallest bound that keeps a `printf`-sized burst from returning `EAGAIN`
-//!   every other write.
+//! * There is no limit of their number (issue #92): a pipe takes a frame for its
+//!   4 KiB ring, and the table one for each hundred pipes, from the memory for
+//!   programs (`mmpolicy::budget`). Without any, `pipe_create` is `ENOMEM`. A pipe
+//!   that is closed gives its memory back ([`fdtable::pipes`]).
 //! * Every descriptor is owner-checked (PID **slot**, like `fs.rs`); a
 //!   foreign, stale or fully-closed fd is `EINVAL`.
-//! * No heap, no `unwrap`, no panicking arithmetic; every loop is bounded by
-//!   `PIPE_CAP` or `MAX_PIPES`.
+//! * No heap, no `unwrap`; every loop is bounded by the length of the call or
+//!   by the pipes that exist.
 
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-
-use fdtable::OwnerSet;
+use fdtable::pipes::{self, Chunk, End, Memory, Moved, Pipe, Ring, Table};
 use fdtable::stdio::{Closing, PIPE_FD_TAG, STDIO_COUNT, Std, StdTable};
 
 use super::process::decode_pid;
 use super::sched::current_pid;
 use super::slots;
 use super::spawn::EBUSY;
-use super::syscall::{EINVAL, EPERM};
+use super::syscall::{EINVAL, ENOMEM, EPERM};
 use super::userptr;
+use crate::memory::{self, Frame};
 
 /// D-15: `pipe_create` is syscall **60**.
 pub const NR_PIPE_CREATE: u64 = 60;
@@ -90,11 +89,6 @@ pub const NR_PIPE_CREATE: u64 = 60;
 /// The number matches `net.rs`'s `EAGAIN` and the ABI's `-11`.
 pub const EAGAIN: i64 = -11;
 
-/// Bytes in one pipe's ring buffer.
-pub const PIPE_CAP: usize = 4096;
-const _: () = assert!(PIPE_CAP.is_power_of_two());
-/// Concurrent pipes in the kernel. 32 KiB of BSS total.
-pub const MAX_PIPES: usize = 8;
 /// `pipe_create`'s output record: two little-endian `u64` fds.
 pub const PIPE_FDS_LEN: usize = 16;
 
@@ -104,87 +98,71 @@ pub const STDIO_MAP_LEN: usize = 8 * STDIO_COUNT;
 // Pipe fds are tagged so they can never be mistaken for a console fd or a
 // volume fd (`fs::FD_TAG` is `0x4000_0000`).
 const _: () = assert!(PIPE_FD_TAG == 0x8000_0000);
-const END_READ: u64 = 0;
-const END_WRITE: u64 = 1;
 
-struct Pipe {
-    used: AtomicU8,
-    /// Who may use each end (PID *slots*, like `fs.rs`, not generation-encoded
-    /// pids). Each end has `fdtable::MAX_END_OWNERS` slots: creator + one child.
-    read_owners: OwnerSet,
-    write_owners: OwnerSet,
-    /// Next byte the reader consumes.
-    head: AtomicUsize,
-    /// Next byte the writer fills.
-    tail: AtomicUsize,
-    buf: [AtomicU8; PIPE_CAP],
-}
+/// The memory of the pipes: frames of the budget for programs.
+struct Frames;
 
-impl Pipe {
-    const fn new() -> Self {
-        Self {
-            used: AtomicU8::new(0),
-            read_owners: OwnerSet::new(),
-            write_owners: OwnerSet::new(),
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-            buf: [const { AtomicU8::new(0) }; PIPE_CAP],
+impl Memory for Frames {
+    fn take(&self) -> Option<u64> {
+        memory::alloc_zeroed_for_program().map(Frame::start_phys)
+    }
+
+    fn give_back(&self, block: u64) {
+        // The table only has frames of this allocator.
+        if let Some(frame) = Frame::from_phys(block) {
+            memory::free(frame);
         }
+    }
+
+    fn chunk(&self, block: u64) -> &Chunk {
+        // SAFETY: the table asks only for a frame that `take` gave it and that it
+        // has not given back, so nobody else uses it; it is identity-mapped, as
+        // large and aligned as `Chunk` needs (asserted in `fdtable::pipes` and
+        // below), and zeroed at first. `Chunk` is only atomics, for which any
+        // bytes are a value. The table drops its references before `give_back`.
+        unsafe { &*(block as *const Chunk) }
+    }
+
+    fn ring(&self, block: u64) -> &Ring {
+        // SAFETY: as in `chunk`; `Ring` is 4096 atomic bytes.
+        unsafe { &*(block as *const Ring) }
     }
 }
 
-static PIPES: [Pipe; MAX_PIPES] = [const { Pipe::new() }; MAX_PIPES];
+const _: () = assert!(pipes::BLOCK as u64 == memory::FRAME_SIZE);
+const _: () = assert!(align_of::<Chunk>() <= pipes::BLOCK);
 
-fn encode_fd(index: usize, end: u64) -> u64 {
-    PIPE_FD_TAG | ((index as u64) << 1) | end
+static PIPES: Table = Table::new();
+
+fn encode_fd(index: usize, end: End) -> u64 {
+    PIPE_FD_TAG | ((index as u64) << 1) | u64::from(end == End::Write)
+}
+
+/// The number of the pipe and the end that a descriptor names. `None` for a
+/// number that is no pipe descriptor, no matter how the tag bit is set.
+fn decode_fd(fd: u64) -> Option<(usize, End)> {
+    let body = fd
+        .checked_sub(PIPE_FD_TAG)
+        .filter(|body| *body < PIPE_FD_TAG)?;
+    let end = if body & 1 == 0 { End::Read } else { End::Write };
+    Some(((body >> 1) as usize, end))
 }
 
 fn caller_slot() -> u32 {
     decode_pid(current_pid()).0
 }
 
-fn owners(pipe: &'static Pipe, end: u64) -> &'static OwnerSet {
-    if end == END_READ {
-        &pipe.read_owners
-    } else {
-        &pipe.write_owners
-    }
-}
-
 /// Resolve a pipe fd to its entry and end, or `None` if it is not a live
 /// descriptor of the calling process (stale, foreign, closed or not ours).
-fn find(fd: u64) -> Option<(&'static Pipe, u64)> {
+fn find(fd: u64) -> Option<(&'static Pipe, End)> {
     find_for(caller_slot(), fd)
 }
 
 /// [`find`] for the process in `slot`.
-fn find_for(slot: u32, fd: u64) -> Option<(&'static Pipe, u64)> {
-    let body = fd.checked_sub(PIPE_FD_TAG)?;
-    // Exactly `MAX_PIPES` entries × two ends: anything wider is not an fd this
-    // module ever minted, no matter how the tag bits are set.
-    if body >= (MAX_PIPES as u64) << 1 {
-        return None;
-    }
-    let end = body & 1;
-    let index = usize::try_from(body >> 1).ok()?;
-    let pipe = PIPES.get(index)?;
-    if pipe.used.load(Ordering::Relaxed) == 0 || !owners(pipe, end).holds(slot) {
-        return None;
-    }
-    Some((pipe, end))
-}
-
-/// Live bytes in the ring. `head`/`tail` are monotonic byte counters; only
-/// their low `PIPE_CAP` bits index the buffer, so the ring holds exactly
-/// `PIPE_CAP` bytes and the full/empty states never alias.
-fn ring_used(pipe: &Pipe) -> usize {
-    pipe.tail
-        .load(Ordering::Relaxed)
-        .wrapping_sub(pipe.head.load(Ordering::Relaxed))
-}
-
-fn free_pipe(pipe: &Pipe) {
-    pipe.used.store(0, Ordering::Relaxed);
+fn find_for(slot: u32, fd: u64) -> Option<(&'static Pipe, End)> {
+    let (index, end) = decode_fd(fd)?;
+    let pipe = PIPES.get(&Frames, index)?;
+    pipe.owners(end).holds(slot).then_some((pipe, end))
 }
 
 /// `pipe_create(out: *mut u8, out_len: u64) -> 0`.
@@ -195,22 +173,11 @@ pub fn sys_pipe_create(out: u64, out_len: u64) -> i64 {
     if let Err(e) = userptr::validate(out, PIPE_FDS_LEN) {
         return e;
     }
-    let slot = caller_slot();
-    let Some(index) = PIPES
-        .iter()
-        .position(|pipe| pipe.used.load(Ordering::Relaxed) == 0)
-    else {
-        return EPERM; // pipe table exhausted
+    let Some(index) = PIPES.create(&Frames, caller_slot()) else {
+        return ENOMEM;
     };
-    let pipe = &PIPES[index];
-    pipe.head.store(0, Ordering::Relaxed);
-    pipe.tail.store(0, Ordering::Relaxed);
-    pipe.read_owners.reset(slot);
-    pipe.write_owners.reset(slot);
-    pipe.used.store(1, Ordering::Relaxed);
-
-    let read_fd = encode_fd(index, END_READ).to_le_bytes();
-    let write_fd = encode_fd(index, END_WRITE).to_le_bytes();
+    let read_fd = encode_fd(index, End::Read).to_le_bytes();
+    let write_fd = encode_fd(index, End::Write).to_le_bytes();
     // SAFETY: `userptr::validate(out, 16)` proved the whole range lies in one
     // registered user VMA inside the user window. Single core with IF=0 in the
     // `int 0x80` gate, so CPL3 cannot run concurrently; no reference survives
@@ -235,14 +202,11 @@ pub fn inherit(parent: u32, child: u32) {
         return;
     }
     let given = table(parent_slot);
-    for (index, pipe) in PIPES.iter().enumerate() {
-        if pipe.used.load(Ordering::Relaxed) == 0 {
-            continue;
-        }
-        for end in [END_READ, END_WRITE] {
+    for (index, pipe) in PIPES.iter(&Frames) {
+        for end in [End::Read, End::Write] {
             let came_by_map = given.is_some_and(|table| table.has(encode_fd(index, end)));
-            if owners(pipe, end).contains(parent_slot) && !came_by_map {
-                owners(pipe, end).add(child_slot);
+            if pipe.owners(end).contains(parent_slot) && !came_by_map {
+                pipe.owners(end).add(child_slot);
             }
         }
     }
@@ -276,7 +240,7 @@ pub fn requested_stdio(map: u64, map_len: u64) -> Result<Stdio, i64> {
             if end != end_of(place) {
                 return Err(EPERM);
             }
-            if !owners(pipe, end).has_room() {
+            if !pipe.owners(end).has_room() {
                 return Err(EBUSY);
             }
         }
@@ -285,8 +249,8 @@ pub fn requested_stdio(map: u64, map_len: u64) -> Result<Stdio, i64> {
 }
 
 /// The end that a standard descriptor uses.
-fn end_of(place: usize) -> u64 {
-    if place == 0 { END_READ } else { END_WRITE }
+fn end_of(place: usize) -> End {
+    if place == 0 { End::Read } else { End::Write }
 }
 
 /// Make `child` an owner of the ends in `stdio`, and of nothing else. In the
@@ -303,7 +267,7 @@ pub fn give(parent: u32, child: u32, stdio: &Stdio) {
     for (place, &std) in stdio.iter().enumerate() {
         let given = match std {
             Std::Pipe(fd) => find_for(parent_slot, fd).is_some_and(|(pipe, end)| {
-                let owners = owners(pipe, end);
+                let owners = pipe.owners(end);
                 owners.contains(child_slot) || owners.add(child_slot)
             }),
             _ => true,
@@ -330,7 +294,7 @@ fn standard_call(nr: u64, place: usize, buf: u64, len: u64) -> Option<i64> {
         Std::Closed => EINVAL,
         Std::Pipe(fd) if reads => sys_read(fd, buf, len),
         Std::Pipe(fd) => sys_write(fd, buf, len),
-        Std::Null if reads != (end_of(place) == END_READ) => EPERM,
+        Std::Null if reads != (end_of(place) == End::Read) => EPERM,
         Std::Null => null_call(reads, buf, len),
     };
     Some(ret)
@@ -393,15 +357,12 @@ pub fn dispatch_pipe(nr: u64, args: [u64; 6]) -> Option<i64> {
 }
 
 fn sys_close(fd: u64) -> i64 {
-    let Some((pipe, end)) = find(fd) else {
+    let slot = caller_slot();
+    if !decode_fd(fd).is_some_and(|(index, end)| PIPES.close(&Frames, index, end, slot)) {
         return EINVAL;
-    };
-    owners(pipe, end).remove(caller_slot());
+    }
     if let Some(table) = table(caller_slot()) {
         table.forget(fd);
-    }
-    if pipe.read_owners.is_empty() && pipe.write_owners.is_empty() {
-        free_pipe(pipe);
     }
     0
 }
@@ -410,7 +371,7 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     let Some((pipe, end)) = find(fd) else {
         return EINVAL;
     };
-    if end != END_READ {
+    if end != End::Read {
         return EPERM;
     }
     if len > userptr::MAX_IO_LEN as u64 {
@@ -422,35 +383,22 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     if let Err(e) = userptr::validate(buf, len as usize) {
         return e;
     }
-    let available = ring_used(pipe);
-    if available == 0 {
-        // EOF is legal only once every writer has closed; a live writer means
-        // "try again", never a silent zero (that would truncate a pipeline).
-        return if pipe.write_owners.is_empty() {
-            0
-        } else {
-            EAGAIN
-        };
-    }
-    let n = available.min(len as usize);
     // SAFETY: `userptr::validate(buf, len)` proved the whole destination range
-    // is inside one registered user VMA; `n <= len`. Single core with IF=0 in
+    // is inside one registered, writable user VMA. Single core with IF=0 in
     // the syscall gate, so no CPL3 aliasing writer exists.
-    let dst = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, n) };
-    let mut head = pipe.head.load(Ordering::Relaxed);
-    for byte in dst.iter_mut() {
-        *byte = pipe.buf[head & (PIPE_CAP - 1)].load(Ordering::Relaxed);
-        head = head.wrapping_add(1);
+    let out = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
+    match pipe.read(&Frames, out) {
+        Moved::Bytes(count) => count as i64,
+        Moved::Wait => EAGAIN,
+        Moved::Never => 0,
     }
-    pipe.head.store(head, Ordering::Relaxed);
-    n as i64
 }
 
 fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
     let Some((pipe, end)) = find(fd) else {
         return EINVAL;
     };
-    if end != END_WRITE {
+    if end != End::Write {
         return EPERM;
     }
     if len > userptr::MAX_IO_LEN as u64 {
@@ -463,40 +411,17 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
         Ok(src) => src,
         Err(e) => return e,
     };
-    if pipe.read_owners.is_empty() {
-        return EPERM; // no reader can ever drain it (no EPIPE in the ABI)
+    match pipe.write(&Frames, src) {
+        Moved::Bytes(count) => count as i64,
+        Moved::Wait => EAGAIN,
+        Moved::Never => EPERM, // no reader can ever drain it (no EPIPE in the ABI)
     }
-    let used = ring_used(pipe);
-    if used > PIPE_CAP {
-        return EPERM; // impossible by construction; fail closed regardless
-    }
-    let free = PIPE_CAP - used;
-    if free == 0 {
-        return EAGAIN;
-    }
-    let n = free.min(src.len());
-    let mut tail = pipe.tail.load(Ordering::Relaxed);
-    for byte in &src[..n] {
-        pipe.buf[tail & (PIPE_CAP - 1)].store(*byte, Ordering::Relaxed);
-        tail = tail.wrapping_add(1);
-    }
-    pipe.tail.store(tail, Ordering::Relaxed);
-    n as i64
 }
 
 /// Close every pipe end a terminated process still owns. Mirrors
 /// `fs::release_pid`; called from `spawn::terminate` beside it. Removing a
-/// dead PID's slot is what lets a reader see EOF when its child is killed.
+/// dead PID's slot is what lets a reader see EOF when its child is killed, and
+/// it gives back the memory of the pipes that nobody else has.
 pub fn release_pid(pid: u32) {
-    let slot = decode_pid(pid).0;
-    for pipe in PIPES.iter() {
-        if pipe.used.load(Ordering::Relaxed) == 0 {
-            continue;
-        }
-        pipe.read_owners.remove(slot);
-        pipe.write_owners.remove(slot);
-        if pipe.read_owners.is_empty() && pipe.write_owners.is_empty() {
-            free_pipe(pipe);
-        }
-    }
+    PIPES.release(&Frames, decode_pid(pid).0);
 }
