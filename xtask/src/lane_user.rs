@@ -102,7 +102,7 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 45] = [
 /// marker. The consumer is `user/stdpal/examples/std-smoke.rs`, staged
 /// through `user/stdpal/link-harness/run.py --emit` — the ONE link gate
 /// (issue #11) — so a `e_entry=0` husk can never reach this chain.
-pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 24] = [
+pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 25] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -125,6 +125,7 @@ pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 24] = [
     "STD_STDIN_WAITING",
     "STD_STDIN_OK",
     "STD_ARGS_OK",
+    "STD_SYNC_OK",
     "STD_LINKED_EXIT_OK",
     "USER_RETURN_OK",
 ];
@@ -166,7 +167,8 @@ pub(crate) fn smoke_user(root: &Path) -> bool {
 /// Issue #17's step: boot a **patched-`std` ring-3 binary** end to end
 /// and observe `format!`, allocation, an FS write/read round-trip,
 /// `std::thread::spawn`/`join` with issue #2's per-thread key values,
-/// stderr, `HashMap`, a typed line on stdin, arguments and the exit path — the proof `smoke-user`'s own `hello` module (no `std`)
+/// stderr, `HashMap`, a typed line on stdin, arguments, the locks and channels
+/// between threads, and the exit path — the proof `smoke-user`'s own `hello` module (no `std`)
 /// can never give.
 ///
 /// The consumer (`user/stdpal/examples/std-smoke.rs`) is built by
@@ -1036,7 +1038,7 @@ mod tests {
     /// here or the consumer's `println!`s — turns this red.
     #[test]
     fn smoke_user_std_chain_is_pinned_in_emission_order() {
-        let expected: [&str; 24] = [
+        let expected: [&str; 25] = [
             "BOOT_OK",
             "VGA_OK",
             "FB_OK",
@@ -1059,6 +1061,7 @@ mod tests {
             "STD_STDIN_WAITING",
             "STD_STDIN_OK",
             "STD_ARGS_OK",
+            "STD_SYNC_OK",
             "STD_LINKED_EXIT_OK",
             "USER_RETURN_OK",
         ];
@@ -1080,7 +1083,7 @@ mod tests {
                 .iter()
                 .all(|marker| marker.starts_with("STD_"))
         );
-        assert_eq!(exit - run, 13);
+        assert_eq!(exit - run, 14);
     }
 
     /// The step must be **wired**, not merely implemented: `smoke_user`
