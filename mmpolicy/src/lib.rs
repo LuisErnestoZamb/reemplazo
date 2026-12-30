@@ -171,6 +171,7 @@ pub mod priority;
 pub mod rgb;
 pub mod setup;
 pub mod sockets;
+pub mod stack;
 pub mod steps;
 pub mod teardown;
 pub mod theme;

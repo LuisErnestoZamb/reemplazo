@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const USER_BASE: u64 = 1 << 39;
 const STACK_PAGES: u64 = 16;
-const STACK_BASE: u64 = USER_BASE + (1 << 30) - STACK_PAGES * PAGE_SIZE;
+const USER_END: u64 = USER_BASE + (1 << 30);
 const PRESENT_USER_RW: u64 = 0b111;
 /// The kernel's identity map in entry 0: present, not for ring 3.
 const KERNEL_ENTRY: u64 = 0x20_0000 | 0b011;
@@ -66,10 +66,15 @@ impl Memory {
 
     /// A program of `pages` pages and its stack, as the loader maps them.
     fn load(&mut self, pages: u64) -> (u64, Loaded) {
+        self.load_with_stack(pages, STACK_PAGES)
+    }
+
+    fn load_with_stack(&mut self, pages: u64, stack_pages: u64) -> (u64, Loaded) {
+        let stack_base = USER_END - stack_pages * PAGE_SIZE;
         let root = self.table();
         self.tables.get_mut(&root).unwrap()[0] = KERNEL_ENTRY;
         let image = (0..pages).map(|n| USER_BASE + n * PAGE_SIZE);
-        let stack = (0..STACK_PAGES).map(|n| STACK_BASE + n * PAGE_SIZE);
+        let stack = (0..stack_pages).map(|n| stack_base + n * PAGE_SIZE);
         for address in image.chain(stack) {
             let page = self.alloc();
             self.map(root, address, page);
@@ -77,7 +82,7 @@ impl Memory {
         let loaded = Loaded {
             user_base: USER_BASE,
             image_end: USER_BASE + pages * PAGE_SIZE,
-            stack_base: STACK_BASE,
+            stack_base,
         };
         (root, loaded)
     }
@@ -140,6 +145,26 @@ fn a_page_with_another_owner_is_not_freed() {
     assert_eq!(memory.free.len(), total + released.freed);
 }
 
+/// Each process has a stack of its own size (issue #95): with the size of another
+/// one, pages would be lost, or freed although they are somebody else's.
+#[test]
+fn a_stack_of_any_size_is_given_back_whole() {
+    let mut memory = Memory::new();
+    let before = memory.free.clone();
+    for stack_pages in [16, 17, 200, 16] {
+        let (root, loaded) = memory.load_with_stack(3, stack_pages);
+        let (after, released) = memory.end(root, loaded);
+        memory = after;
+        assert_eq!(released.kept, 0);
+        assert_eq!(memory.free, before);
+    }
+
+    let (root, mut loaded) = memory.load_with_stack(3, 200);
+    loaded.stack_base = USER_END - 16 * PAGE_SIZE;
+    let (_, released) = memory.end(root, loaded);
+    assert_eq!(released.kept, 200 - 16);
+}
+
 #[test]
 fn an_address_space_without_user_pages_is_only_its_root() {
     let mut memory = Memory::new();
@@ -148,7 +173,7 @@ fn an_address_space_without_user_pages_is_only_its_root() {
     let loaded = Loaded {
         user_base: USER_BASE,
         image_end: USER_BASE,
-        stack_base: STACK_BASE,
+        stack_base: USER_END - STACK_PAGES * PAGE_SIZE,
     };
     let (memory, released) = memory.end(root, loaded);
     assert_eq!(released, Released { freed: 1, kept: 0 });
