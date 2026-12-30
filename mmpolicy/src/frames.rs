@@ -1,4 +1,4 @@
-//! The list of frames that a process owns while it is being loaded.
+//! A list of frames: those of a process that is being loaded, or of a surface.
 //!
 //! It grows by blocks: each block is one more frame, so the list has no size of
 //! its own, and what bounds it is the limit of whoever records pages in it. The
@@ -23,60 +23,114 @@ pub const FRAMES_PER_BLOCK: usize = PAGE_SIZE as usize / 8 - 1;
 /// would free them twice.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FrameList {
-    /// The last block, or 0.
+    /// The last block, or 0. The blocks before it are full.
     last: u64,
-    /// Frames recorded in `last`; the blocks before it are full.
-    in_last: usize,
+    /// Frames recorded, in all the blocks.
+    len: usize,
 }
 
 impl FrameList {
-    pub const EMPTY: Self = Self {
-        last: 0,
-        in_last: 0,
-    };
+    pub const EMPTY: Self = Self { last: 0, len: 0 };
+
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 
     /// Record one frame. `false`, with nothing changed, when it needs one more
     /// block and there is no memory.
     #[must_use]
     pub fn push(&mut self, memory: &mut impl Memory, frame: u64) -> bool {
-        if self.last == 0 || self.in_last == FRAMES_PER_BLOCK {
+        let at = self.len % FRAMES_PER_BLOCK;
+        if at == 0 {
             let Some(block) = memory.alloc() else {
                 return false;
             };
             memory.write(block, 0, self.last);
             self.last = block;
-            self.in_last = 0;
         }
-        memory.write(self.last, 1 + self.in_last, frame);
-        self.in_last += 1;
+        memory.write(self.last, 1 + at, frame);
+        self.len += 1;
         true
+    }
+
+    /// Record `count` more frames that `take` gives. `false` when the memory ends
+    /// before: the list has those that it got, and its owner frees them with it.
+    #[must_use]
+    pub fn fill<M: Memory>(
+        &mut self,
+        memory: &mut M,
+        count: usize,
+        mut take: impl FnMut(&mut M) -> Option<u64>,
+    ) -> bool {
+        for _ in 0..count {
+            let Some(frame) = take(memory) else {
+                return false;
+            };
+            if !self.push(memory, frame) {
+                memory.free(frame);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Take out the last frame, which is the caller's now. A block without frames
+    /// goes back at once.
+    pub fn pop(&mut self, memory: &mut impl Memory) -> Option<u64> {
+        let index = self.len.checked_sub(1)?;
+        let at = index % FRAMES_PER_BLOCK;
+        let frame = memory.read(self.last, 1 + at);
+        if at == 0 {
+            let before = memory.read(self.last, 0);
+            // Not read again after this.
+            memory.free(self.last);
+            self.last = before;
+        }
+        self.len = index;
+        Some(frame)
+    }
+
+    /// Frame `index`, in the order they were recorded. It passes over the blocks
+    /// after the one that has it.
+    pub fn get(&self, memory: &impl Memory, index: usize) -> Option<u64> {
+        if index >= self.len {
+            return None;
+        }
+        let after = (self.len - 1) / FRAMES_PER_BLOCK - index / FRAMES_PER_BLOCK;
+        let block = (0..after).fold(self.last, |block, _| memory.read(block, 0));
+        Some(memory.read(block, 1 + index % FRAMES_PER_BLOCK))
+    }
+
+    /// Every frame with its index, from the last to the first: each block is read
+    /// once.
+    pub fn backwards<'a, M: Memory>(
+        &'a self,
+        memory: &'a M,
+    ) -> impl Iterator<Item = (usize, u64)> + 'a {
+        let mut block = self.last;
+        (0..self.len).rev().map(move |index| {
+            let at = index % FRAMES_PER_BLOCK;
+            let frame = memory.read(block, 1 + at);
+            if at == 0 {
+                block = memory.read(block, 0);
+            }
+            (index, frame)
+        })
     }
 
     /// Free every recorded frame and the list itself, which is empty afterwards.
     pub fn free_all(&mut self, memory: &mut impl Memory) {
-        self.empty(memory, true);
+        while let Some(frame) = self.pop(memory) {
+            memory.free(frame);
+        }
     }
 
     /// Free only the list: the recorded frames have another owner now.
     pub fn forget(&mut self, memory: &mut impl Memory) {
-        self.empty(memory, false);
-    }
-
-    fn empty(&mut self, memory: &mut impl Memory, with_frames: bool) {
-        let Self { mut last, in_last } = core::mem::replace(self, Self::EMPTY);
-        let mut count = in_last;
-        while last != 0 {
-            if with_frames {
-                for index in 1..=count {
-                    let frame = memory.read(last, index);
-                    memory.free(frame);
-                }
-            }
-            let before = memory.read(last, 0);
-            // Not read again after this.
-            memory.free(last);
-            last = before;
-            count = FRAMES_PER_BLOCK;
-        }
+        while self.pop(memory).is_some() {}
     }
 }

@@ -107,3 +107,43 @@ fn without_memory_for_a_block_nothing_changes() {
     list.free_all(&mut ram);
     assert!(ram.live.is_empty());
 }
+
+#[test]
+fn a_list_gives_each_frame_by_its_index_and_backwards() {
+    for count in [0, 1, 510, 511, 512, 1022, 1023, 5000] {
+        let mut ram = Ram::new(usize::MAX);
+        let mut list = FrameList::EMPTY;
+        let frames = record(&mut list, &mut ram, count);
+        assert_eq!((list.len(), list.is_empty()), (count, count == 0));
+        for (index, frame) in frames.iter().enumerate() {
+            assert_eq!(list.get(&ram, index), Some(*frame));
+        }
+        assert_eq!(list.get(&ram, count), None);
+        assert_eq!(list.get(&ram, usize::MAX), None);
+        let backwards: Vec<_> = list.backwards(&ram).collect();
+        assert!(
+            backwards
+                .into_iter()
+                .eq(frames.into_iter().enumerate().rev())
+        );
+        list.free_all(&mut ram);
+    }
+}
+
+#[test]
+fn what_is_taken_out_leaves_a_list_that_goes_on() {
+    let mut ram = Ram::new(usize::MAX);
+    let mut list = FrameList::EMPTY;
+    let mut frames = record(&mut list, &mut ram, 1023);
+    for _ in 0..600 {
+        let frame = list.pop(&mut ram);
+        assert_eq!(frame, frames.pop());
+        ram.free(frame.unwrap());
+    }
+    assert_eq!(ram.live.len(), 423 + 1, "a block without frames is gone");
+    frames.extend(record(&mut list, &mut ram, 200));
+    assert!((0..623).all(|index| list.get(&ram, index) == Some(frames[index])));
+    list.free_all(&mut ram);
+    assert_eq!(list.pop(&mut ram), None);
+    assert!(ram.live.is_empty());
+}
