@@ -172,5 +172,9 @@ Each line is a rule that still holds. The ledger's history is in `git log`.
 - **Pushes happen only at verified milestones** (D-45). Slices are complete
   features, not micro-slices (D-47). The git-guard rules in "Mistakes to avoid"
   are enforced by the harness (D-43 M5).
+- **Limits are dynamic** (operator, 2026-12-29): no fixed count of threads,
+  processes or pipes is a design value; a program is limited by the memory that
+  is free (issue #90) and by the address space it can still use, and that space
+  is reused. Each remaining fixed cap is a bug to remove, not a design.
 - **Lane exclusivity** is per lane, so two different lanes can run at once. Two
   of the same lane: the second one fails closed (D-43 M4).
