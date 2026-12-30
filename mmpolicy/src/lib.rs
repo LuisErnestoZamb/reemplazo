@@ -150,6 +150,7 @@ pub mod acpi;
 pub mod apps;
 pub mod cable;
 pub mod drivers;
+pub mod frames;
 pub mod installer;
 pub mod keys;
 pub mod klog;
