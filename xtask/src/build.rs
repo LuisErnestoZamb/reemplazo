@@ -455,6 +455,7 @@ pub(crate) fn check(root: &Path) -> bool {
             ],
         )
         && lint_lane_kernel(root)
+        && lint_temporary_kernel(root)
         // D-56: `user-hello` lives in the userland workspace (root workspace
         // member there) — the ring-3 cross-clippy pass must run in ITS
         // workspace, not the kernel's (where the package no longer resolves).
@@ -545,6 +546,13 @@ pub(crate) fn check(root: &Path) -> bool {
     // The stack budget gate reads the same release artifact: its frames
     // and call edges are measured from the binary, never transcribed
     // (D1b's F2-2), so a real codegen regression cannot pass it.
+}
+
+/// TEMPORARY (issue #96): lint the kernel of [`iso_temporary`].
+fn lint_temporary_kernel(root: &Path) -> bool {
+    let args = "clippy -p kernel --release --target x86_64-unknown-none \
+                --features temporary-install -- -D warnings";
+    sh(root, "cargo", &args.split_whitespace().collect::<Vec<_>>())
 }
 
 /// Lint the kernel of the lanes that sign in ([`super::account_mock`]). Any
@@ -1092,6 +1100,94 @@ fn no_remote_access(cfg: &str, iso: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// TEMPORARY (issue #96): what the kernel with `temporary-install` says.
+const TEMPORARY_READY: &str = "TEMPORARY_INSTALL_READY";
+
+/// The image for people installs on a whole disk only.
+fn no_temporary_install(iso: &[u8]) -> Result<(), String> {
+    let has = |text: &str| iso.windows(text.len()).any(|w| w == text.as_bytes());
+    if has(TEMPORARY_READY) {
+        return Err("the user ISO has the temporary install beside Debian".into());
+    }
+    Ok(())
+}
+
+/// TEMPORARY (issue #96): `core.img` of the temporary install. The menu is a
+/// file that the installer writes, so that the rollback removes it with the
+/// partition.
+const TEMPORARY_EARLY_CFG: &str = "\
+search --no-floppy --file /ROLLBACK.TXT --set=root
+normal ($root)/GRUB.CFG
+";
+/// `ext2` reads the ext4 with Debian's `/boot`; the others are what that menu
+/// runs. No other image has them.
+const TEMPORARY_MODULES: &str = "EXTRA_MODULES=vbe ext2 configfile regexp test";
+
+/// TEMPORARY (issue #96): `cargo xtask iso-temporary`, the user ISO whose
+/// install screen puts the system beside Debian, as
+/// `target/reemplazo-temporary.iso`. For the operator's own computer, until the
+/// permanent install is decided.
+pub(crate) fn iso_temporary(root: &Path) -> bool {
+    if !iso_user(root) {
+        return false;
+    }
+    if !sh(
+        root,
+        "cargo",
+        &[
+            "build",
+            "-p",
+            "kernel",
+            "--release",
+            "--target",
+            "x86_64-unknown-none",
+            "--features",
+            "temporary-install",
+        ],
+    ) {
+        return false;
+    }
+    let boot = root.join("target/iso-root/boot");
+    let cfg_path = boot.join("grub/grub.cfg");
+    let staged = std::fs::read(root.join("target/x86_64-unknown-none/release/kernel"))
+        .map_err(|e| e.to_string())
+        .and_then(|elf| {
+            if no_temporary_install(&elf).is_ok() {
+                return Err("cargo left the kernel for people there".into());
+            }
+            std::fs::write(boot.join("kernel.elf"), elf).map_err(|e| e.to_string())
+        })
+        .and_then(|()| std::fs::read_to_string(&cfg_path).map_err(|e| e.to_string()))
+        .and_then(|cfg| temporary_grub_config(&cfg))
+        .and_then(|cfg| std::fs::write(&cfg_path, cfg).map_err(|e| e.to_string()));
+    if let Err(e) = staged {
+        eprintln!("xtask: the temporary ISO: {e}");
+        return false;
+    }
+    if !grub_artifacts(root, TEMPORARY_EARLY_CFG, TEMPORARY_MODULES) || !repack_iso(root) {
+        return false;
+    }
+    let out = root.join("target/reemplazo-temporary.iso");
+    if let Err(e) = std::fs::copy(root.join("target/iso-root/os.iso"), &out) {
+        eprintln!("xtask: cannot write {}: {e}", out.display());
+        return false;
+    }
+    println!("iso-temporary: {}", out.display());
+    true
+}
+
+fn temporary_grub_config(user: &str) -> Result<String, String> {
+    let title = "menuentry \"Instalar reemplazo en el disco\" {";
+    if user.matches(title).count() != 1 {
+        return Err("the user ISO's menu has no install entry".into());
+    }
+    Ok(user.replace(
+        title,
+        "# TEMPORARY (issue #96): beside Debian, to be able to go back.\n\
+         menuentry \"Instalar reemplazo TEMPORALMENTE junto a Debian\" {",
+    ))
+}
+
 /// `cargo xtask iso-user`: the ISO for people, apart from the test ones, as
 /// `target/reemplazo.iso`. Its menu starts the desktop or the install screen,
 /// and a disk installed from it starts the desktop.
@@ -1122,6 +1218,7 @@ pub(crate) fn iso_user(root: &Path) -> bool {
             only_user_programs(&bytes)?;
             let cfg = std::fs::read_to_string(&cfg_path).map_err(|e| e.to_string())?;
             no_remote_access(&cfg, &bytes)?;
+            no_temporary_install(&bytes)?;
             super::account_mock::for_people(root, &bytes)
         });
     if let Err(e) = checked {
@@ -1639,33 +1736,7 @@ fn iso_inner_ex(
     } else {
         (GRUB_EARLY_CFG, "EXTRA_MODULES=")
     };
-    if let Err(e) = std::fs::write(iso_root.join("boot/early.cfg"), early_cfg) {
-        eprintln!("xtask: cannot write early.cfg: {e}");
-        return false;
-    }
-    // Image tag is cheap to rebuild; Docker layer cache makes re-runs fast.
-    if !sh(root, "docker", &["build", "-t", TOOLS_IMAGE, "tools"]) {
-        return false;
-    }
-    // I1b: GRUB's boot.img + core.img, concatenated as the `grubpayload`
-    // multiboot2 module (see GRUB_ARTIFACTS_SH). Runs before mkrescue so
-    // both files are inside the ISO.
-    if !sh(
-        root,
-        "docker",
-        &[
-            "run",
-            "--rm",
-            "-e",
-            extra_modules,
-            "-v",
-            &format!("{}:/work", iso_root.display()),
-            TOOLS_IMAGE,
-            "sh",
-            "-c",
-            GRUB_ARTIFACTS_SH,
-        ],
-    ) {
+    if !grub_artifacts(root, early_cfg, extra_modules) {
         return false;
     }
     sh(
@@ -1681,6 +1752,38 @@ fn iso_inner_ex(
             "-o",
             "/work/os.iso",
             "/work",
+        ],
+    )
+}
+
+/// Build `grubpayload.bin` in the ISO's tree with `early_cfg` inside.
+fn grub_artifacts(root: &Path, early_cfg: &str, extra_modules: &str) -> bool {
+    let iso_root = root.join("target/iso-root");
+    if let Err(e) = std::fs::write(iso_root.join("boot/early.cfg"), early_cfg) {
+        eprintln!("xtask: cannot write early.cfg: {e}");
+        return false;
+    }
+    // Image tag is cheap to rebuild; Docker layer cache makes re-runs fast.
+    if !sh(root, "docker", &["build", "-t", TOOLS_IMAGE, "tools"]) {
+        return false;
+    }
+    // I1b: GRUB's boot.img + core.img, concatenated as the `grubpayload`
+    // multiboot2 module (see GRUB_ARTIFACTS_SH). Runs before mkrescue so
+    // both files are inside the ISO.
+    sh(
+        root,
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "-e",
+            extra_modules,
+            "-v",
+            &format!("{}:/work", iso_root.display()),
+            TOOLS_IMAGE,
+            "sh",
+            "-c",
+            GRUB_ARTIFACTS_SH,
         ],
     )
 }
@@ -1753,6 +1856,32 @@ mod tests {
         let build = &build[build.find("pub(crate) fn iso_user(").expect("iso_user")..];
         let at = |text: &str| build.find(text).expect(text);
         assert!(at("no_remote_access(&cfg, &bytes)?") < at("target/reemplazo.iso"));
+    }
+
+    /// The temporary install (issue #96) is in one image only, and what its
+    /// menu starts is what a disk with this system only starts.
+    #[test]
+    fn the_temporary_install_is_in_no_image_for_people() {
+        assert!(no_temporary_install(b"..INSTALL_CONSOLE_OK..").is_ok());
+        assert!(no_temporary_install(b"..TEMPORARY_INSTALL_READY..").is_err());
+        let read = |path: &str| std::fs::read_to_string(crate::repo_root().join(path)).unwrap();
+        assert!(read("kernel/src/install/beside.rs").contains(TEMPORARY_READY));
+        assert!(
+            read("kernel/src/install.rs")
+                .contains("#[cfg(feature = \"temporary-install\")]\npub(crate) mod beside;")
+        );
+        assert!(read("kernel/Cargo.toml").contains("\ntemporary-install = []\n"));
+        for cfg in [GRUB_EARLY_CFG, DESKTOP_EARLY_CFG, GRUB_ARTIFACTS_SH] {
+            assert!(!cfg.contains("ext2") && !cfg.contains("GRUB.CFG"));
+        }
+        let mut menu = String::new();
+        mmpolicy::rollback::menu(&mut menu, true, &[2]).unwrap();
+        for line in DESKTOP_EARLY_CFG
+            .lines()
+            .filter(|l| l.contains("/DESKTOP.ELF"))
+        {
+            assert!(menu.contains(&format!("    {line}\n")), "{line}");
+        }
     }
 
     #[test]

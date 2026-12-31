@@ -18,6 +18,7 @@ pub(crate) mod remote;
 mod screen;
 mod stalls;
 mod system;
+pub(crate) mod temporary;
 pub(crate) mod trial;
 pub(crate) mod video;
 use std::process::ChildStdin;

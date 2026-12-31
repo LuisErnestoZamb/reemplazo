@@ -340,14 +340,14 @@ pub(crate) fn write_target_image(path: &Path) -> std::io::Result<()> {
 /// Interior mutability (`RefCell`) because both traits take `&self`
 /// for writes (the kernel's adapter writes hardware through `&self`
 /// too — same shape). Writes are plain bounds-checked copies.
-struct MemImage(RefCell<Vec<u8>>);
+pub(crate) struct MemImage(RefCell<Vec<u8>>);
 
 impl MemImage {
     fn new(len: usize) -> Self {
         Self(RefCell::new(vec![0u8; len]))
     }
 
-    fn from_vec(data: Vec<u8>) -> Self {
+    pub(crate) fn from_vec(data: Vec<u8>) -> Self {
         Self(RefCell::new(data))
     }
 
@@ -358,7 +358,7 @@ impl MemImage {
     /// Copy `[offset, offset+len)` out of the image, `None` when the
     /// range is outside it (the bounds stay checked here, like every
     /// block adapter's).
-    fn range(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+    pub(crate) fn range(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
         let data = self.0.borrow();
         let start = usize::try_from(offset).ok()?;
         let end = start.checked_add(len)?;
@@ -510,10 +510,10 @@ pub(crate) fn debian_image() -> Result<(Vec<u8>, std::ops::Range<usize>), gptwir
 
 /// One partition (a byte window) of a [`MemImage`], as a read-only
 /// `fat::BlockDevice` — the host verifier's p2 mount.
-struct PartSlice<'a>(
-    &'a MemImage,
-    /* first byte */ u64,
-    /* bytes */ u64,
+pub(crate) struct PartSlice<'a>(
+    pub(crate) &'a MemImage,
+    /* first byte */ pub(crate) u64,
+    /* bytes */ pub(crate) u64,
 );
 
 impl fat::BlockDevice for PartSlice<'_> {
@@ -1025,7 +1025,7 @@ fn host_git_accepts_pack(
 
 /// `/APPS` on the system partition has the programs of `archive`, byte by byte,
 /// and nothing else. Returns how many.
-fn installed_programs<D: fat::BlockDevice>(
+pub(crate) fn installed_programs<D: fat::BlockDevice>(
     fs: &fat::Fat16<'_, D>,
     archive: &[u8],
 ) -> Result<usize, String> {
@@ -1359,7 +1359,11 @@ impl filestore::Disk for FilesPart {
 ///   list `grub-setup` emits for a `bios_grub` partition.
 /// - The partition table is a hybrid one, written out here byte by byte: `0xEE`
 ///   up to p2, then p2 active.
-fn verify_grub_image(img: &MemImage, p1_first: u64, p2: &gptwire::Partition) -> Result<(), String> {
+pub(crate) fn verify_grub_image(
+    img: &MemImage,
+    p1_first: u64,
+    p2: &gptwire::Partition,
+) -> Result<(), String> {
     const BOOT_BYTES: usize = 512;
     const CORE_CAP: usize = 1 << 20;
     let path = repo_root().join("target/iso-root/boot/grubpayload.bin");

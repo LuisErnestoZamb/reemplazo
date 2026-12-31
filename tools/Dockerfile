@@ -33,3 +33,10 @@ RUN apt-get update \
         openssh-client \
         openssl \
     && rm -rf /var/lib/apt/lists/*
+
+# TEMPORARY, for `cargo xtask smoke-dualboot` (issue #96): the ext4 of its Debian
+# and the rollback's own commands. A layer apart, so that the one above stays
+# as it was built.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends e2fsprogs gdisk \
+    && rm -rf /var/lib/apt/lists/*

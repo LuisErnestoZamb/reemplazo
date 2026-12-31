@@ -540,7 +540,7 @@ pub(super) fn user_bench<'a>(
 /// The same invocation with the guest cut off from the outside (`restrict=on`):
 /// the kernel for people sends its list to the real service, and a test must
 /// never let it. `None` when there was no network to cut.
-fn restricted((prog, mut args, container, mock): Invocation) -> Option<Invocation> {
+pub(super) fn restricted((prog, mut args, container, mock): Invocation) -> Option<Invocation> {
     const NET: &str = "user,id=net0";
     let net = args.iter_mut().find(|arg| arg.starts_with(NET))?;
     net.insert_str(NET.len(), ",restrict=on");
@@ -610,7 +610,7 @@ fn asked_nothing(observer: &Observer) -> Result<(), String> {
 }
 
 /// The programs are the ones on the disk: this boot has no module with them.
-fn from_the_disk(observer: &mut Observer, count: usize) -> Result<(), String> {
+pub(super) fn from_the_disk(observer: &mut Observer, count: usize) -> Result<(), String> {
     let listed = format!("apps: {count} programs on the disk, 0 ignored");
     observer.wait_line(&listed, Instant::now())?;
     let module = |line: &String| line.contains("programs in the boot module");
