@@ -19,7 +19,7 @@
 
 use crate::heap;
 use crate::idt::Frame as InterruptFrame;
-use crate::userland::process::{MAX_FREE_FRAMES, PIDS, Process, State, decode_pid, encode_pid};
+use crate::userland::process::{PIDS, Process, State, decode_pid, encode_pid};
 use crate::userland::slots::Owned;
 use crate::userland::syscall::mm::{self, LoaderLayout};
 use crate::userland::syscall::{EAGAIN, ENOMEM};
@@ -1554,28 +1554,16 @@ fn prove_the_table_grows() {
 ///
 /// The faulting frame is abandoned on the killed process's own kernel stack
 /// (`idt` passes it in from `CURRENT_FRAME`); it is never resumed and never
-/// re-entered. Frames recorded in the PCB are freed here (the loader's frames
-/// are disjoint from mmap frames). The page table is **not** freed here: it is
-/// still the loaded one. `spawn::reap` frees a child's address space.
+/// re-entered. The page table is **not** freed here: it is still the loaded
+/// one. `spawn::reap` frees a child's address space.
 pub fn on_user_fault(frame: *mut InterruptFrame, kind: &str) -> *mut InterruptFrame {
     let (killed, resumed) = {
         let _guard = IrqGuard::lock();
         let s = sched_mut();
         let pid = s.current_pid;
-        if let Some(p) = s.proc_mut(pid) {
-            let count = p.frame_count.min(MAX_FREE_FRAMES);
-            for i in 0..count {
-                if let Some(f) = crate::memory::Frame::from_phys(p.frames[i]) {
-                    crate::memory::free(f);
-                }
-            }
-            p.frames = [0; MAX_FREE_FRAMES];
-            p.frame_count = 0;
-        }
         // `fault_hook` already terminated the process (tombstone, console and
         // waitable record); keep this branch for any direct caller and make
-        // the double termination idempotent. The loader frames above are
-        // freed by this function only, so they are never skipped.
+        // the double termination idempotent.
         if s.proc(pid).is_some_and(Process::is_alive) {
             // The helper drains the mmap frames while the faulting process's
             // CR3 is still loaded, invalidating every cleared mapping before

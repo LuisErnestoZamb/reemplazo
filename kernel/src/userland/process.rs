@@ -40,10 +40,6 @@ pub const KERNEL_STACK_SIZE: usize = 16 * 1024;
 /// Open-file table size (reserved for the syscall milestone).
 pub const MAX_FDS: usize = 16;
 
-/// Physical frames recorded for release on `exit` (reserved for the ELF
-/// loader / mm milestone).
-pub const MAX_FREE_FRAMES: usize = 16;
-
 /// What a process takes at least, and gets when it is made: its block and that
 /// of its first thread. Its program comes on top.
 const LEAST_BYTES: u64 = (slots::BLOCK_FRAMES + thread::BLOCK_FRAMES) * FRAME_SIZE;
@@ -94,11 +90,6 @@ pub struct Process {
     /// CR3 to load on switch-in. For PID0 this is the boot page table
     /// captured in `sched::init`; user processes carry their own.
     pub cr3_phys: u64,
-
-    /// Physical frame numbers to free on exit; `frame_count` is the used
-    /// prefix. Bounded so a hostile ELF cannot grow it past the PCB.
-    pub frames: [u64; MAX_FREE_FRAMES],
-    pub frame_count: usize,
 
     /// ELF `e_entry` (0 for PID0).
     pub user_entry: u64,
@@ -155,8 +146,6 @@ impl Process {
             generation,
             state: State::Alive,
             cr3_phys,
-            frames: [0; MAX_FREE_FRAMES],
-            frame_count: 0,
             user_entry,
             user_stack,
             user_map_base: 0,
