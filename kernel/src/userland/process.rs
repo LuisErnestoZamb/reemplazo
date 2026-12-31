@@ -37,9 +37,6 @@ use proctable::Pids;
 /// path without introducing an unbounded per-process allocation.
 pub const KERNEL_STACK_SIZE: usize = 16 * 1024;
 
-/// Open-file table size (reserved for the syscall milestone).
-pub const MAX_FDS: usize = 16;
-
 /// What a process takes at least, and gets when it is made: its block and that
 /// of its first thread. Its program comes on top.
 const LEAST_BYTES: u64 = (slots::BLOCK_FRAMES + thread::BLOCK_FRAMES) * FRAME_SIZE;
@@ -102,8 +99,6 @@ pub struct Process {
     /// Program break, initialized to the loader's highest PT_LOAD page end.
     pub brk_end: u64,
 
-    /// Negative means free. Filled in by the syscall milestone.
-    pub fds: [i32; MAX_FDS],
     /// The kernel shell uses this to avoid interfering with user processes.
     pub owns_console: bool,
 
@@ -150,7 +145,6 @@ impl Process {
             user_stack,
             user_map_base: 0,
             brk_end: 0,
-            fds: [-1; MAX_FDS],
             owns_console: false,
             last_errno: 0,
             exit_code: 0,

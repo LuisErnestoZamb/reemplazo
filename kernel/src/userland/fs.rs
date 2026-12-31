@@ -14,26 +14,28 @@
 //! The kernel keeps `fat` + ATA/AHCI in ring 0. User code supplies only
 //! bounded buffers (checked by [`userptr`]) and receives an **opaque**
 //! fd: the caller never sees a slot index, and a stale or foreign fd is
-//! refused with `EINVAL`. The open-file table is indexed by the current
-//! PCB's PID (the scheduler's `current_pid()`), so descriptors are per
-//! process even though this file cannot touch `Process.fds` directly.
+//! refused with `EINVAL`. All processes share one table of open files, and each
+//! entry knows whose it is. It grows while there is memory for programs, so no
+//! number of files is written anywhere (issue #87).
 //!
 //! Errnos are the ABI's existing set — `EINVAL` for a bad path/fd/flags,
 //! `EFAULT` for a refused user buffer, `EPERM` for a path escape, a path that
-//! the process may not use ([`access`]) or a permission violation, `ENOSYS` for
-//! an unowned number. `EEXIST`, `ENOTDIR` and `ENOTEMPTY` are for exclusive
-//! create and for directories.
+//! the process may not use ([`access`]) or a permission violation, `ENOMEM` when
+//! there is no memory for one more open file, `ENOSYS` for an unowned number.
+//! `EEXIST`, `ENOTDIR` and `ENOTEMPTY` are for exclusive create and for
+//! directories.
 
-use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use core::ptr::addr_of_mut;
+
+use proctable::handles::Handles;
 
 use super::driver_work::is_desktop;
-use super::process::{MAX_FDS, PIDS, decode_pid};
 use super::sched::current_pid;
-use super::slots;
 use super::spawn::EBUSY;
-use super::syscall::{EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, EPERM};
+use super::syscall::{EEXIST, EINVAL, EIO, ENOENT, ENOMEM, ENOTDIR, EPERM};
 use super::userptr;
 use super::{access, storage, vfs};
+use crate::heap;
 
 // --- Stable syscall numbers (mirrored in `userlib`) ----------------------
 /// `open(path: *const u8, len: u64, flags: u64) -> fd`
@@ -82,71 +84,84 @@ const FLAG_MASK: u64 = ACCESS_MASK | O_CREAT | O_EXCL | O_TRUNC | O_APPEND;
 /// Fds are tagged so a random integer (including 0/1/2 from the console
 /// ABI) can never alias a volume descriptor.
 const FD_TAG: u64 = 0x4000_0000;
-// The descriptors of all processes that can have a PID, one after another, end
+// The descriptors of as many files as the kernel's heap could ever hold end
 // before the IPC handles, which are the next tag.
-const _: () = assert!(FD_TAG + (PIDS.places() * MAX_FDS) as u64 <= super::ipc::IPC_TAG as u64);
+const _: () = assert!(
+    FD_TAG + heap::HEAP_BYTES / Handles::<OpenFile>::BYTES_EACH as u64
+        <= super::ipc::IPC_TAG as u64
+);
 
-/// One entry in the kernel-owned open file table, a part of each process's
-/// block (`slots.rs`), whose zeros close them all. Nothing here is ever exposed
-/// to user memory; the fd is a lookup key: the slot of the process and the place
-/// in its table.
-pub(super) struct OpenFile {
-    used: AtomicU8,
-    pid: AtomicU32,
-    vslot: AtomicU8,
-    /// Wide enough for every bit of `FLAG_MASK`, `O_APPEND` included.
-    flags: AtomicU16,
-    off: AtomicUsize,
+/// One entry in the kernel-owned open file table. Nothing here is ever exposed
+/// to user memory; the fd is a lookup key, the place in the table.
+#[derive(Clone, Copy)]
+struct OpenFile {
+    /// Its slot of the volume, or [`ROOT_SLOT`].
+    slot: usize,
+    flags: u64,
+    off: usize,
 }
 
 /// Volume slot of the root directory's descriptors. `/` has no slot (it is not
-/// a valid entry path), and no slot index can be this: `filestore::SLOTS` is 32.
-const ROOT_SLOT: u8 = u8::MAX;
+/// a valid entry path), and no slot index can be this.
+const ROOT_SLOT: usize = usize::MAX;
 
-fn is_root(entry: &OpenFile) -> bool {
-    entry.vslot.load(Ordering::Relaxed) == ROOT_SLOT
-}
-
-fn encode_fd(index: usize) -> u64 {
-    FD_TAG | index as u64
-}
-
-/// Every descriptor of every process.
-fn all() -> impl Iterator<Item = &'static OpenFile> {
-    (0..slots::count()).filter_map(slots::files).flatten()
-}
-
-fn find_fd(fd: u64, pid: u32) -> Option<&'static OpenFile> {
-    if fd < FD_TAG {
-        return None;
+impl OpenFile {
+    fn is_root(&self) -> bool {
+        self.slot == ROOT_SLOT
     }
-    let index = (fd - FD_TAG) as usize;
-    let entry = slots::files(index / MAX_FDS)?.get(index % MAX_FDS)?;
-    // Compare against the PID's slot, not the full encoded PID
-    let (slot_decoded, _generation) = decode_pid(pid);
-    if entry.used.load(Ordering::Relaxed) == 0 || entry.pid.load(Ordering::Relaxed) != slot_decoded
-    {
-        return None;
+
+    fn readable(&self) -> bool {
+        let access = self.flags & ACCESS_MASK;
+        access == O_RDONLY || access == O_RDWR
     }
-    Some(entry)
+
+    fn writable(&self) -> bool {
+        writable(self.flags)
+    }
+}
+
+/// The open files of all processes.
+static mut FILES: Handles<OpenFile> = Handles::new();
+
+/// `f` on the table. It must neither wait nor come here again.
+fn with_files<R>(f: impl FnOnce(&mut Handles<OpenFile>) -> R) -> R {
+    // SAFETY: one processor. System calls and the end of a process come here with
+    // interrupts off, and the boot path before there are any; no interrupt
+    // handler does. `f` neither waits nor calls this function, by the rule
+    // above, so this is the only reference to the table.
+    f(unsafe { &mut *addr_of_mut!(FILES) })
+}
+
+fn encode_fd(index: usize) -> i64 {
+    (FD_TAG | index as u64) as i64
+}
+
+/// The place of an open file of the calling process, and a copy of its entry.
+fn find_fd(fd: u64) -> Option<(usize, OpenFile)> {
+    let index = usize::try_from(fd.checked_sub(FD_TAG)?).ok()?;
+    let file = with_files(|files| files.open(index, current_pid()).copied())?;
+    Some((index, file))
+}
+
+/// The next `read` or `write` of the open file at `index` starts at `off`.
+fn set_offset(index: usize, off: usize) {
+    with_files(|files| {
+        if let Some(file) = files.get_mut(index) {
+            file.off = off;
+        }
+    });
 }
 
 /// Unlink/replace must not recycle storage underneath any live descriptor.
 /// Source rename is different: its slot survives, so source fds stay valid.
 fn slot_is_open(slot: usize) -> bool {
-    all().any(|entry| {
-        entry.used.load(Ordering::Relaxed) != 0
-            && entry.vslot.load(Ordering::Relaxed) as usize == slot
-    })
+    with_files(|files| files.iter().any(|(.., file)| file.slot == slot))
 }
 
 /// Some program has the slot open for writing.
 pub(super) fn is_being_written(slot: usize) -> bool {
-    all().any(|entry| {
-        entry.used.load(Ordering::Relaxed) != 0
-            && entry.vslot.load(Ordering::Relaxed) as usize == slot
-            && writable(entry.flags.load(Ordering::Relaxed))
-    })
+    let writes = |file: &OpenFile| file.slot == slot && file.writable();
+    with_files(|files| files.iter().any(|(.., file)| writes(file)))
 }
 
 /// `EIO` when the change to `slot` did not reach the disk.
@@ -154,13 +169,8 @@ fn stored(saved: bool) -> i64 {
     if saved { 0 } else { EIO }
 }
 
-fn readable(flags: u16) -> bool {
-    let access = u64::from(flags) & ACCESS_MASK;
-    access == O_RDONLY || access == O_RDWR
-}
-
-fn writable(flags: u16) -> bool {
-    let access = u64::from(flags) & ACCESS_MASK;
+fn writable(flags: u64) -> bool {
+    let access = flags & ACCESS_MASK;
     access == O_WRONLY || access == O_RDWR
 }
 
@@ -169,12 +179,19 @@ fn create(path: &[u8]) -> Result<usize, i64> {
     vfs::create(path)
 }
 
-/// Can the current process open one more file? Asked before a file is made, so
-/// that a refused `open` leaves none behind for the next exclusive create.
-fn has_free_fd() -> bool {
-    let (slot, _generation) = decode_pid(current_pid());
-    let is_free = |entry: &OpenFile| entry.used.load(Ordering::Relaxed) == 0;
-    slot > 0 && slots::files(slot as usize).is_some_and(|files| files.iter().any(is_free))
+/// Is there memory for one more open file? Asked before a file is made, so that
+/// a refused `open` leaves none behind for the next exclusive create.
+fn has_room() -> bool {
+    with_files(|files| files.make_room(heap::admits_for_program))
+}
+
+/// Give the calling process an open file.
+fn add(file: OpenFile) -> Result<usize, i64> {
+    let pid = current_pid();
+    if pid == 0 {
+        return Err(EINVAL); // the kernel itself opens none
+    }
+    with_files(|files| files.add(pid, file, heap::admits_for_program)).ok_or(ENOMEM)
 }
 
 /// The root opens read-only and lists the top-level names; it has no slot, so
@@ -183,24 +200,12 @@ fn open_root(flags: u64) -> i64 {
     if flags & ACCESS_MASK != O_RDONLY || flags & (O_CREAT | O_TRUNC | O_APPEND) != 0 {
         return EPERM;
     }
-    let (slot_decoded, _generation) = decode_pid(current_pid());
-    let pid_slot = match usize::try_from(slot_decoded) {
-        Ok(s) if s > 0 => s,
-        _ => return EINVAL,
+    let root = OpenFile {
+        slot: ROOT_SLOT,
+        flags,
+        off: 0,
     };
-    let files = slots::files(pid_slot).into_iter().flatten();
-    for (local, entry) in files.enumerate() {
-        if entry.used.load(Ordering::Relaxed) != 0 {
-            continue;
-        }
-        entry.vslot.store(ROOT_SLOT, Ordering::Relaxed);
-        entry.flags.store(flags as u16, Ordering::Relaxed);
-        entry.off.store(0, Ordering::Relaxed);
-        entry.pid.store(slot_decoded, Ordering::Relaxed);
-        entry.used.store(1, Ordering::Relaxed);
-        return encode_fd(pid_slot * MAX_FDS + local) as i64;
-    }
-    EPERM
+    add(root).map_or_else(|errno| errno, encode_fd)
 }
 
 #[inline(never)]
@@ -233,7 +238,7 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     let slot = match vfs::lookup(bytes) {
         Ok(_) if flags & O_EXCL != 0 => return EEXIST,
         Ok(s) => s,
-        Err(ENOENT) if flags & O_CREAT != 0 && !has_free_fd() => return EPERM,
+        Err(ENOENT) if flags & O_CREAT != 0 && !has_room() => return ENOMEM,
         Err(ENOENT) if flags & O_CREAT != 0 => match create(bytes) {
             Ok(s) => {
                 storage::forget_name(s);
@@ -246,59 +251,44 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     if vfs::kind(slot) == Some(vfs::Kind::Dir) && flags & ACCESS_MASK != O_RDONLY {
         return EPERM;
     }
-    if flags & O_TRUNC != 0 && !writable(flags as u16) {
+    if flags & O_TRUNC != 0 && !writable(flags) {
         return EPERM;
     }
-    let (slot_decoded, _generation) = decode_pid(current_pid());
-    let pid_slot = match usize::try_from(slot_decoded) {
-        Ok(s) if s > 0 => s,
-        _ => return EINVAL,
+    let index = match add(OpenFile {
+        slot,
+        flags,
+        off: 0,
+    }) {
+        Ok(index) => index,
+        Err(errno) => return errno,
     };
-    let files = slots::files(pid_slot).into_iter().flatten();
-    for (local, entry) in files.enumerate() {
-        if entry.used.load(Ordering::Relaxed) != 0 {
-            continue;
-        }
-        // Truncate only after a free fd is secured, and before computing an
-        // append offset: O_TRUNC|O_APPEND must append at the new (zero) EOF,
-        // never preserve the old tail or the old length.
-        if flags & O_TRUNC != 0 {
-            vfs::truncate(slot);
-        }
-        let off = if flags & O_APPEND != 0 {
-            vfs::size(slot)
-        } else {
-            0
-        };
-        // Store the slot (not the full encoded pid) for future release_pid comparison
-        entry.vslot.store(slot as u8, Ordering::Relaxed);
-        entry.flags.store(flags as u16, Ordering::Relaxed);
-        entry.off.store(off, Ordering::Relaxed);
-        entry.pid.store(slot_decoded, Ordering::Relaxed);
-        entry.used.store(1, Ordering::Relaxed);
-        return encode_fd(pid_slot * MAX_FDS + local) as i64;
+    // Truncate only after the fd is secured, and before computing an append
+    // offset: O_TRUNC|O_APPEND must append at the new (zero) EOF, never preserve
+    // the old tail or the old length.
+    if flags & O_TRUNC != 0 {
+        vfs::truncate(slot);
     }
-    EPERM // per-process fd table full
+    if flags & O_APPEND != 0 {
+        set_offset(index, vfs::size(slot));
+    }
+    encode_fd(index)
 }
 
 #[inline(never)]
 fn sys_close(fd: u64) -> i64 {
-    let Some(entry) = find_fd(fd, current_pid()) else {
+    let Some((index, file)) = find_fd(fd) else {
         return EINVAL;
     };
-    entry.used.store(0, Ordering::Relaxed);
-    if is_root(entry) {
+    with_files(|files| {
+        files.take(index);
+        files.trim();
+    });
+    if file.is_root() || is_being_written(file.slot) || storage::is_saved(file.slot) {
         return 0;
     }
-    let slot = entry.vslot.load(Ordering::Relaxed) as usize;
-    if is_being_written(slot) || storage::is_saved(slot) {
-        return 0;
-    }
-    // Read before the wait: a process that opens a file may take the entry.
-    let flags = entry.flags.load(Ordering::Relaxed);
-    let saved = storage::commit(Some(slot));
+    let saved = storage::commit(Some(file.slot));
     // A reader is not to blame for what somebody else could not save.
-    if writable(flags) || u64::from(flags) & O_CREAT != 0 {
+    if file.writable() || file.flags & O_CREAT != 0 {
         stored(saved)
     } else {
         0
@@ -306,14 +296,13 @@ fn sys_close(fd: u64) -> i64 {
 }
 
 fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
-    let Some(entry) = find_fd(fd, current_pid()) else {
+    let Some((index, file)) = find_fd(fd) else {
         return EINVAL;
     };
-    if is_root(entry) {
+    if file.is_root() {
         return EPERM;
     }
-    let flags = entry.flags.load(Ordering::Relaxed);
-    if !readable(flags) {
+    if !file.readable() {
         return EPERM;
     }
     if len > userptr::MAX_IO_LEN as u64 {
@@ -325,32 +314,28 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     if let Err(e) = userptr::validate(buf, len as usize) {
         return e;
     }
-    let off = entry.off.load(Ordering::Relaxed);
-    let slot = entry.vslot.load(Ordering::Relaxed) as usize;
     // SAFETY: `userptr::validate` proved `buf..buf+len` lies wholly in one
     // registered user VMA inside the user window and within 64 KiB. The
     // CPL3 process cannot run concurrently (single core, IF=0 in the
     // int 0x80 gate), so the bytes cannot change during this copy. No
     // reference survives the syscall.
     let dst = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
-    let n = vfs::read(slot, off, dst);
-    entry.off.store(off.saturating_add(n), Ordering::Relaxed);
+    let n = vfs::read(file.slot, file.off, dst);
+    set_offset(index, file.off.saturating_add(n));
     n as i64
 }
 
 fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
-    let Some(entry) = find_fd(fd, current_pid()) else {
+    let Some((index, file)) = find_fd(fd) else {
         return EINVAL;
     };
-    let flags = entry.flags.load(Ordering::Relaxed);
-    if !writable(flags) {
+    if !file.writable() {
         return EPERM;
     }
-    let off = if u64::from(flags) & O_APPEND != 0 {
-        let slot = entry.vslot.load(Ordering::Relaxed) as usize;
-        vfs::size(slot)
+    let off = if file.flags & O_APPEND != 0 {
+        vfs::size(file.slot)
     } else {
-        entry.off.load(Ordering::Relaxed)
+        file.off
     };
     if len > userptr::MAX_IO_LEN as u64 {
         return EINVAL;
@@ -363,20 +348,19 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
     if off.saturating_add(bytes.len()) > vfs::FILE_CAP {
         return EPERM;
     }
-    let slot = entry.vslot.load(Ordering::Relaxed) as usize;
-    let n = vfs::write(slot, off, bytes);
+    let n = vfs::write(file.slot, off, bytes);
     if n != bytes.len() {
         return EPERM;
     }
-    entry.off.store(off + n, Ordering::Relaxed);
+    set_offset(index, off + n);
     n as i64
 }
 
 fn sys_stat(fd: u64, out: u64, len: u64) -> i64 {
-    let Some(entry) = find_fd(fd, current_pid()) else {
+    let Some((_, file)) = find_fd(fd) else {
         return EINVAL;
     };
-    if is_root(entry) {
+    if file.is_root() {
         return EPERM;
     }
     if len < vfs::STAT_LEN as u64 || len > userptr::MAX_IO_LEN as u64 {
@@ -385,31 +369,27 @@ fn sys_stat(fd: u64, out: u64, len: u64) -> i64 {
     if let Err(e) = userptr::validate(out, len as usize) {
         return e;
     }
-    let slot = entry.vslot.load(Ordering::Relaxed) as usize;
     // SAFETY: `userptr::validate` proved the whole `out..out+len` range is
     // inside one registered user VMA; single-core IF=0 dispatch means no
     // aliasing writer. The slice is dropped before this call returns.
     let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u8, len as usize) };
-    if !vfs::encode_stat(slot, storage::is_temporary(slot), dst) {
+    if !vfs::encode_stat(file.slot, storage::is_temporary(file.slot), dst) {
         return EINVAL;
     }
     vfs::STAT_LEN as i64
 }
 
 fn sys_seek(fd: u64, offset: i64, whence: u64) -> i64 {
-    let Some(entry) = find_fd(fd, current_pid()) else {
+    let Some((index, file)) = find_fd(fd) else {
         return EINVAL;
     };
-    if is_root(entry) {
+    if file.is_root() {
         return EPERM;
     }
     let base = match whence {
         SEEK_SET => 0,
-        SEEK_CUR => entry.off.load(Ordering::Relaxed) as i64,
-        SEEK_END => {
-            let slot = entry.vslot.load(Ordering::Relaxed) as usize;
-            vfs::size(slot) as i64
-        }
+        SEEK_CUR => file.off as i64,
+        SEEK_END => vfs::size(file.slot) as i64,
         _ => return EINVAL,
     };
     let Some(next) = base.checked_add(offset) else {
@@ -421,25 +401,24 @@ fn sys_seek(fd: u64, offset: i64, whence: u64) -> i64 {
     if next < 0 || next as usize > vfs::FILE_CAP {
         return EINVAL;
     }
-    entry.off.store(next as usize, Ordering::Relaxed);
+    set_offset(index, next as usize);
     next
 }
 
 fn sys_truncate(fd: u64, len: u64) -> i64 {
-    let Some(entry) = find_fd(fd, current_pid()) else {
+    let Some((_, file)) = find_fd(fd) else {
         return EINVAL;
     };
-    if is_root(entry) {
+    if file.is_root() {
         return EPERM;
     }
-    if !writable(entry.flags.load(Ordering::Relaxed)) {
+    if !file.writable() {
         return EPERM;
     }
     if len > vfs::FILE_CAP as u64 {
         return EINVAL;
     }
-    let slot = entry.vslot.load(Ordering::Relaxed) as usize;
-    match vfs::set_len(slot, len as usize) {
+    match vfs::set_len(file.slot, len as usize) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -569,7 +548,7 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> i64 {
 /// `fd` names a directory that [`sys_open`] let this process open.
 #[inline(never)]
 fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
-    let Some(entry) = find_fd(fd, current_pid()) else {
+    let Some((_, file)) = find_fd(fd) else {
         return EINVAL;
     };
     if len > userptr::MAX_IO_LEN as u64 {
@@ -582,11 +561,10 @@ fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
     // hostile user length cannot inflate kernel work or allocate memory.
     let mut staged = [0u8; vfs::MAX_FILES * vfs::DIRENT_LEN];
     let cap = (len as usize).min(staged.len());
-    let slot = entry.vslot.load(Ordering::Relaxed) as usize;
-    let listed = if is_root(entry) {
+    let listed = if file.is_root() {
         vfs::readdir_root(&mut staged[..cap])
     } else {
-        vfs::readdir(slot, &mut staged[..cap])
+        vfs::readdir(file.slot, &mut staged[..cap])
     };
     let n = match listed {
         Ok(n) => n,
@@ -635,29 +613,22 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
     Some(ret)
 }
 
-/// Close every descriptor a terminated process still owns. The
-/// integrator can call this from its `Exit` path; without it the table
-/// simply keeps a tombstoned PID's entries, which no other PID can use.
-/// Uses slot-based indexing (decoded from PID) to match entries created
-/// during sys_open.
+/// Close every descriptor of a process that ends. `true`: it had one open that
+/// the disk does not have as it is now.
 pub fn release_pid(pid: u32) -> bool {
     access::release_pid(pid);
     let wrote = has_unsaved(pid);
-    for entry in open_files(pid) {
-        entry.used.store(0, Ordering::Relaxed);
-    }
+    with_files(|files| {
+        while let Some(index) = files.position(|owner, _, _| owner == pid) {
+            files.take(index);
+        }
+        files.trim();
+    });
     wrote
 }
 
 /// Has `pid` a file open that the disk does not have as it is now?
 pub(super) fn has_unsaved(pid: u32) -> bool {
-    open_files(pid).any(|entry| vfs::is_dirty(entry.vslot.load(Ordering::Relaxed) as usize))
-}
-
-fn open_files(pid: u32) -> impl Iterator<Item = &'static OpenFile> {
-    let (slot, _generation) = decode_pid(pid);
-    let files = slots::files(slot as usize).into_iter().flatten();
-    files.filter(move |entry| {
-        entry.pid.load(Ordering::Relaxed) == slot && entry.used.load(Ordering::Relaxed) != 0
-    })
+    let unsaved = |owner, file: &OpenFile| owner == pid && vfs::is_dirty(file.slot);
+    with_files(|files| files.iter().any(|(_, owner, _, file)| unsaved(owner, file)))
 }

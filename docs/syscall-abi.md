@@ -120,7 +120,7 @@ lists the errno values the handler can actually return.
 | 7 | `vga_clear` | — | `0` | `-13` `EPERM` |
 | 8 | `vga_flush` | — | `0` | `-13` `EPERM` |
 | 9 | `vga_peek` | `x: u64, y: u64` | `glyph \| (attr << 8)` | `-1` `EINVAL`, `-13` `EPERM` |
-| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST` |
+| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST` |
 | 11 | `close` (fs) | `fd: u64` | `0` | `-1` `EINVAL`, `-5` `EIO` |
 | 12 | `fs_read` | `fd: u64, buf: *mut u8, len: u64` | bytes read | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 13 | `fs_write` | `fd: u64, buf: *const u8, len: u64` | bytes written | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
@@ -242,7 +242,11 @@ the table above records.
   (`kernel/src/userland/vfs.rs::validate_path`), and so does one that the
   process may not use (89). A name that is not there, without `O_CREAT`, or a
   parent directory that is not there, is `ENOENT`, which `std` reads as
-  `io::ErrorKind::NotFound`.
+  `io::ErrorKind::NotFound`. No number of open files is fixed, for a program or for
+  all of them: the table grows, and `ENOMEM` means that the kernel's heap has no
+  memory left for programs. Then no file was made or truncated. The fd is the lowest free
+  place of the one table, so a closed number is given out again at once, also to
+  another process; a number is only good for the process that got it.
 - **16 `dns_resolve`** resolves an IPv4 literal locally and only resolves a named
   host that is on the pinned-root whitelist (`github.com`, `api.github.com`);
   anything else is `EPERM`. A named lookup that fails is `EAGAIN`.

@@ -762,7 +762,7 @@ pub(crate) mod tests {
     fn audit_fixes_stay_in_place() {
         let fs = code("kernel/src/userland/fs.rs");
         assert!(
-            fs.contains("flags: AtomicU16"),
+            fs.contains("flags: u64,"),
             "eight bits cannot hold O_APPEND"
         );
 

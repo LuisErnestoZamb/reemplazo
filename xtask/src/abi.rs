@@ -1302,6 +1302,8 @@ mod tests {
                 "MAX_HEIGHT",
                 "MAX_WINDOWS",
                 "TooManyWindows",
+                "MAX_FDS",
+                "MAX_FREE_FRAMES",
             ] {
                 assert!(!source.contains(cap), "{file}.rs: {cap} is back");
             }
@@ -1316,6 +1318,7 @@ mod tests {
                 "gfx_surface.rs",
             ),
             (&code("kernel/src/gfx/compositor.rs"), "compositor.rs"),
+            (&code("kernel/src/userland/fs.rs"), "fs.rs"),
         ] {
             index_of(source, "heap::admits_for_program)", name);
         }

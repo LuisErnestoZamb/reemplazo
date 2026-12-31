@@ -174,7 +174,7 @@ mod tests {
         let taken = "Ok(_) if flags & O_EXCL != 0 => return EEXIST,";
         let taken = index_of(create, taken, "sys_open");
         assert!(taken < index_of(create, "Ok(s) => s,", "sys_open"));
-        let room = index_of(create, "!has_free_fd() => return EPERM,", "sys_open");
+        let room = index_of(create, "!has_room() => return ENOMEM,", "sys_open");
         assert!(room < index_of(create, "match create(bytes)", "sys_open"));
         let vfs = code("kernel/src/userland/vfs.rs");
         let rmdir = block_after(&vfs, "pub fn rmdir(", "vfs.rs");

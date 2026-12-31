@@ -17,10 +17,9 @@ use alloc::vec::Vec;
 use fdtable::stdio::StdTable;
 use mmpolicy::access::Roots;
 
-use super::fs::OpenFile;
 use super::ipc::Inbox;
 use super::launch::Launch;
-use super::process::{MAX_FDS, Process, decode_pid};
+use super::process::{Process, decode_pid};
 use super::syscall::mm::ProcessMm;
 use crate::heap;
 use crate::memory::{self, FRAME_SIZE, Frame};
@@ -31,7 +30,6 @@ struct Block {
     mm: ProcessMm,
     launch: Launch,
     inbox: Inbox,
-    files: [OpenFile; MAX_FDS],
     roots: Roots,
     stdio: StdTable,
 }
@@ -54,11 +52,6 @@ fn blocks() -> &'static [Option<NonNull<Block>>] {
 
 fn block(slot: usize) -> Option<NonNull<Block>> {
     blocks().get(slot).copied().flatten()
-}
-
-/// One past the last slot that a process ever had.
-pub(super) fn count() -> usize {
-    blocks().len()
 }
 
 /// Make the table long enough for `slot`. `false`: there is no memory.
@@ -104,9 +97,8 @@ impl Owned {
         // SAFETY: new frames in one piece, as many as a block needs and aligned
         // for it, that nobody else knows. They are below 4 GiB, which every page
         // table maps for ring 0 at its own address. All zeros is a value of
-        // `Inbox`, `OpenFile`, `Roots` and `StdTable`: they
-        // are numbers, `bool`s and atomics, and it says closed, unused, empty
-        // and the console. The other parts get theirs here, before anybody reads
+        // `Inbox`, `Roots` and `StdTable`: they are numbers, `bool`s and
+        // atomics, and it says unused, empty and the console. The other parts get theirs here, before anybody reads
         // them.
         unsafe {
             core::ptr::write_bytes(at, 0, 1);
@@ -199,11 +191,4 @@ pub(super) fn inbox(slot: usize) -> Option<&'static Inbox> {
 pub(super) fn stdio(slot: usize) -> Option<&'static StdTable> {
     // SAFETY: as in `inbox`.
     block(slot).map(|block| unsafe { &(*block.as_ptr()).stdio })
-}
-
-/// The open files of the process in `slot`. The rule of [`inbox`], except for a
-/// process's own while its thread is in an operation: it is not reaped before.
-pub(super) fn files(slot: usize) -> Option<&'static [OpenFile; MAX_FDS]> {
-    // SAFETY: as in `inbox`.
-    block(slot).map(|block| unsafe { &(*block.as_ptr()).files })
 }
