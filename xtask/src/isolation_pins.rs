@@ -41,10 +41,11 @@ mod tests {
     }
 
     #[test]
-    fn the_server_socket_has_one_owner_system_wide() {
-        let socket = code("kernel/src/userland/socket.rs");
-        let open = block_after(&socket, "pub fn sys_open(", "socket.rs");
-        index_of(open, ".any(|entry| entry.used", "sys_open");
+    fn a_listening_port_has_one_owner_system_wide() {
+        let table = code("socktable/src/programs.rs");
+        let bind = block_after(&table, "pub fn bind<", "programs.rs");
+        let taken = index_of(bind, "self.is_taken(set, port)", "bind");
+        assert!(taken < index_of(bind, "self.arm(", "bind"));
     }
 
     /// A yes to a driver comes from the person: no other program can type it,
@@ -382,13 +383,7 @@ mod tests {
     /// no socket is touched while somebody is in the middle of using the stack.
     #[test]
     fn a_dead_server_leaves_no_socket_listening() {
-        let socket = code("kernel/src/userland/socket.rs");
-        let release = block_after(&socket, "pub fn release_pid(", "socket.rs");
-        index_of(release, "net::abort_listener()", "release_pid");
         let net = code("kernel/src/userland/net.rs");
-        let abort = block_after(&net, "fn abort_listener(", "net.rs");
-        let noted = index_of(abort, "LISTENER_OVER.store(true", "abort_listener");
-        assert!(noted < index_of(abort, "settle();", "abort_listener"));
         let settle = block_after(&net, "fn settle(", "net.rs");
         let free = block_after(settle, "if !crate::netstack::in_use() {", "settle");
         index_of(free, "with_stack(abort_leftovers)", "settle");
@@ -404,12 +399,6 @@ mod tests {
         ];
         let steps = steps.map(|step| index_of(both, step, "abort_leftovers"));
         assert!(steps.is_sorted());
-        let both = block_after(&net, "fn abort_leftovers(", "net.rs");
-        index_of(
-            both,
-            "[stack.listen_handle, stack.next_handle]",
-            "abort_leftovers",
-        );
     }
 
     /// A lent level goes back when the lock is released or the operation of the

@@ -579,11 +579,6 @@ pub struct Storage {
     /// 49167): the client VM dials the peer VM's sshd.
     pub tcp9_rx: [u8; RX_BUFFER],
     pub tcp9_tx: [u8; 4096],
-    /// The sshd listener (S5): created closed, `listen(2222)` is called
-    /// only when a disk carries a server key — a diskless boot never
-    /// touches a port, so the 27-marker `smoke` chain is neutral.
-    pub tcp10_rx: [u8; RX_BUFFER],
-    pub tcp10_tx: [u8; 4096],
     /// The netlog listener (serial over TCP, port 2224): created
     /// closed; `netlog_listen` is called **only** by the hardware
     /// bring-up mode (`kernel/src/hwtest.rs`), so a normal boot never
@@ -595,10 +590,6 @@ pub struct Storage {
     /// disarmed after one transfer. Normal boots never listen on it.
     pub tcp12_rx: [u8; RX_BUFFER],
     pub tcp12_tx: [u8; 4096],
-    /// The server socket that waits for the next connection
-    /// ([`Stack::next_handle`]).
-    pub tcp13_rx: [u8; RX_BUFFER],
-    pub tcp13_tx: [u8; 4096],
     pub icmp_rx_pkts: [icmp::PacketMetadata; 1],
     pub icmp_rx: [u8; 256],
     pub icmp_tx_pkts: [icmp::PacketMetadata; 1],
@@ -659,14 +650,10 @@ impl Storage {
             tcp8_tx: [0; 4096],
             tcp9_rx: [0; RX_BUFFER],
             tcp9_tx: [0; 4096],
-            tcp10_rx: [0; RX_BUFFER],
-            tcp10_tx: [0; 4096],
             tcp11_rx: [0; RX_BUFFER],
             tcp11_tx: [0; 4096],
             tcp12_rx: [0; RX_BUFFER],
             tcp12_tx: [0; 4096],
-            tcp13_rx: [0; RX_BUFFER],
-            tcp13_tx: [0; 4096],
             icmp_rx_pkts: [icmp::PacketMetadata::EMPTY; 1],
             icmp_rx: [0; 256],
             icmp_tx_pkts: [icmp::PacketMetadata::EMPTY; 1],
@@ -702,12 +689,6 @@ pub struct Stack {
     pub tcp8_handle: SocketHandle,
     /// S5 sshd harness probe client (local port 49167).
     pub tcp9_handle: SocketHandle,
-    /// The one server socket of the socket system calls: `Closed` until
-    /// `sock_bind` puts it in `Listen`.
-    pub listen_handle: SocketHandle,
-    /// Takes the next connection while that one is busy with its own. The next
-    /// `sock_bind` exchanges them, so the port is never without a listener.
-    pub next_handle: SocketHandle,
     /// netlog listener (serial over TCP, :2224): a socket that stays
     /// `Closed` until [`Stack::netlog_listen`] puts it in `Listen` —
     /// which only the hardware bring-up mode does.
@@ -785,14 +766,10 @@ impl Stack {
             tcp8_tx,
             tcp9_rx,
             tcp9_tx,
-            tcp10_rx,
-            tcp10_tx,
             tcp11_rx,
             tcp11_tx,
             tcp12_rx,
             tcp12_tx,
-            tcp13_rx,
-            tcp13_tx,
             icmp_rx_pkts,
             icmp_rx,
             icmp_tx_pkts,
@@ -869,22 +846,8 @@ impl Stack {
                 tcp::SocketBuffer::new(&mut tcp9_tx[..]),
             ),
         );
-        let listen_handle = add_own(
-            &mut sockets,
-            tcp::Socket::new(
-                tcp::SocketBuffer::new(&mut tcp10_rx[..]),
-                tcp::SocketBuffer::new(&mut tcp10_tx[..]),
-            ),
-        );
-        let next_handle = add_own(
-            &mut sockets,
-            tcp::Socket::new(
-                tcp::SocketBuffer::new(&mut tcp13_rx[..]),
-                tcp::SocketBuffer::new(&mut tcp13_tx[..]),
-            ),
-        );
-        // netlog (serial over TCP): same closed-until-listen shape as
-        // the sshd listener, one buffer pair more. Deliberately **not**
+        // netlog (serial over TCP): closed until
+        // `netlog_listen`. Deliberately **not**
         // in the timeout/congestion loop below: a netlog client may sit
         // quiet between lines, so the connection must live until the
         // client hangs up — no smoltcp idle timeout.
@@ -952,8 +915,6 @@ impl Stack {
             tcp7_handle,
             tcp8_handle,
             tcp9_handle,
-            listen_handle,
-            next_handle,
             netlog_handle,
             netlog_enabled: false,
             netlog_streaming: false,

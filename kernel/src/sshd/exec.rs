@@ -5,7 +5,8 @@ use alloc::string::ToString;
 use smoltcp::socket::tcp;
 
 use crate::netstack::Stack;
-use crate::userland::turn;
+use crate::userland::sched::current_pid;
+use crate::userland::{net, turn};
 
 /// The self-terminating shell builtins the remote console may run. Must
 /// stay in sync with the arms of `shell::execute` (a name here that the
@@ -198,17 +199,13 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
         // one-shot port for the authenticated peer; the 3 MB PPM streams
         // afterwards on :2226, peer-bound and single-transfer, so the image
         // never goes through the exec output. `run_command` is reachable only after `USERAUTH_SUCCESS`.
-        let peer = stack
-            .sockets
-            .get::<tcp::Socket>(stack.listen_handle)
-            .remote_endpoint();
+        let connection = net::only_accepted(current_pid())
+            .map(|socket| stack.sockets.get::<tcp::Socket>(socket));
+        let peer = connection.and_then(|socket| socket.remote_endpoint());
         // The operator dials OUR address (the local side of this authenticated
         // connection), never the peer's: the old hint echoed the client's IP
         // back and `nc <client> 2226` could only ever fail.
-        let local = stack
-            .sockets
-            .get::<tcp::Socket>(stack.listen_handle)
-            .local_endpoint();
+        let local = connection.and_then(|socket| socket.local_endpoint());
         let text = match peer {
             Some(endpoint) => {
                 if crate::screenshot::arm(stack, endpoint.addr) {

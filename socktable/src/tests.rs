@@ -450,6 +450,8 @@ fn several_listeners_get_their_own_connections() {
     }
     // A listener is no connection, and it is not somebody else's.
     assert_eq!(machine.programs.find_accepted(web, ME), None);
+    assert!(machine.programs.find_server(web, ME).is_some());
+    assert_eq!(machine.programs.find_server(web, OTHER), None);
     assert_eq!(machine.accept(web, OTHER), Err(Refused::Handle));
     machine.programs.release(ME);
     machine.settle();
@@ -473,7 +475,13 @@ fn the_backlog_waits_and_is_accepted_in_order() {
             end => break end,
         }
     };
+    assert_eq!(machine.programs.missing(server, ME, 4), Ok(4));
     assert_eq!(arm(&mut machine, 4), Ok(true));
+    assert_eq!(machine.programs.missing(server, ME, 4), Ok(0));
+    assert_eq!(
+        machine.programs.missing(server, OTHER, 4),
+        Err(Refused::Handle)
+    );
     let mut clients = Vec::new();
     for _ in 0..6 {
         clients.push(machine.call(OTHER, 80).unwrap().0);
@@ -525,6 +533,8 @@ fn a_listener_outlives_what_peers_do_before_they_are_accepted() {
         machine.poll();
         machine.close(client);
         assert_eq!(machine.accept(server, ME), Ok(None));
+        assert_eq!(machine.programs.take_lost(), 1);
+        assert_eq!(machine.programs.take_lost(), 0);
     }
     let (client, _) = machine.call(OTHER, 80).unwrap();
     machine.poll();

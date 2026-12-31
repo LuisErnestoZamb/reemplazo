@@ -770,12 +770,12 @@ pub(crate) mod tests {
         );
 
         let socket = code("kernel/src/userland/socket.rs");
-        let open = live_block_after(&socket, "fn sys_open(", "socket.rs");
-        let owned = index_of(&open, "!crate::sshd::may_listen(pid)", "sys_open");
-        let take = index_of(&open, "listen_handle", "sys_open");
+        let bind = live_block_after(&socket, "fn sys_bind(", "socket.rs");
+        let owned = index_of(&bind, "!crate::sshd::may_bind(pid, port)", "sys_bind");
+        let take = index_of(&bind, "programs.bind(", "sys_bind");
         assert!(
-            owned < take && open[owned..take].contains("return EPERM"),
-            "a program must not take the SSH service's listener"
+            owned < take && bind[owned..take].contains("return EPERM"),
+            "a program must not take the SSH service's port"
         );
 
         let windows = code("kernel/src/userland/gfx_window.rs");

@@ -721,7 +721,7 @@ mod tests {
 
         let socket = code("kernel/src/userland/socket.rs");
         let bind = block_after(&socket, "pub fn sys_bind(", "socket.rs");
-        let listening = index_of(bind, "if !listen(stack, port) {", "sys_bind");
+        let listening = index_of(bind, "programs.bind(", "sys_bind");
         assert!(listening < index_of(bind, "stack.online()", "sys_bind"));
     }
 

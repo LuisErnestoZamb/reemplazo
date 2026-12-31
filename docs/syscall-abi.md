@@ -171,13 +171,13 @@ lists the errno values the handler can actually return.
 | 59 | `wait_any` | `out_pid: *mut u8, out_len: u64, opts: u64` | reaped child's exit code, or `0` with `WNOHANG` and no exited child | `-1` `EINVAL`, `-2` `EFAULT`, `-16` `EBUSY` |
 | 60 | `pipe_create` | `out: *mut u8, out_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM` |
 | 61 | `spawn_path` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | pid | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-7` `E2BIG`, `-8` `ENOEXEC`, `-11` `EAGAIN`, `-12` `ENOMEM`, `-13` `EPERM`, `-14` `ENOENT` |
-| 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 68 | `sock_listen` | `handle: i64, backlog: u64` | `0` | `-1` `EINVAL`, `-13` `EPERM` |
-| 69 | `sock_accept` | `handle: i64` | fd (opaque handle), or `-11` `EAGAIN` if no connection pending | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 67 | `sock_bind` | `handle: i64, ip: *const u8, ip_len: u64, port: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-12` `ENOMEM`, `-13` `EPERM` |
+| 68 | `sock_listen` | `handle: i64, backlog: u64` | `0` | `-11` `EAGAIN`, `-12` `ENOMEM`, `-13` `EPERM` |
+| 69 | `sock_accept` | `handle: i64` | fd (a new opaque handle for the connection), or `-11` `EAGAIN` if no connection pending | `-11` `EAGAIN`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 70 | `sock_send2` | `fd: i64, buf: *const u8, len: u64` | bytes sent | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 71 | `sock_recv2` | `fd: i64, buf: *mut u8, len: u64` | bytes copied, `0` on close | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
-| 72 | `sock_close2` | `fd: i64` | `0` | `-1` `EINVAL` |
-| 73 | `sock_open` | `()` | fd (the system's one server-mode listener handle) | `-1` `EINVAL`, `-13` `EPERM` (also while any process holds it) |
+| 72 | `sock_close2` | `fd: i64` | `0` | `-1` `EINVAL`, `-11` `EAGAIN` |
+| 73 | `sock_open` | `()` | fd (the handle of a new listener) | `-12` `ENOMEM`, `-13` `EPERM` |
 | 74 | `clip_set` | `buf: *const u8, len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT` |
 | 75 | `clip_get` | `buf: *mut u8, len: u64` | bytes copied (`0` when the selection is empty) | `-1` `EINVAL`, `-2` `EFAULT` |
 | 76 | `clip_clear` | `()` | `0` | — |
@@ -671,38 +671,38 @@ the table above records.
   `sock_send2`, `sock_recv2`, `sock_close2`, `sock_open`) implement the
   server-mode TCP interface. They are dispatched when `socket::register(stack)`
   is called: in desktop mode, and wherever the SSH server (`user/sshd`) runs —
-  as the only process of a boot, or next to the desktop. The stack has one
-  server socket. **On the ordinary boot path socket syscalls are NOT
+  as the only process of a boot, or next to the desktop. **On the ordinary boot path socket syscalls are NOT
   registered.**
 
-  **`sock_open`** (73) allocates the process's single server-mode slot and
-  returns its handle; it refuses (`EPERM`) when the netstack was not registered
-  or the slot is already live. Once the SSH server has been started, only that
-  process may open the socket, also while it is closed between two connections.
+  A process can have as many listeners and accepted connections as there is
+  memory for: each socket takes 20 KiB, which go back at once when it is closed or
+  its process ends. `ENOMEM` means that there was none for one more, and nothing
+  changed. Handles have the form of those of 17 (`0x8000_0000 | (generation << 32)
+  | index`) and are good only for the process that got them, each for its own
+  calls: a listener's for `sock_bind`, `sock_listen`, `sock_accept` and
+  `sock_close2`, an accepted connection's for `sock_send2`, `sock_recv2` and
+  `sock_close2`. Any other is `EPERM`, and `EINVAL` from `sock_close2`.
 
-  Handles are tagged `0x8002_0000 | (generation << 32) | index`, with the index
-  always 0: the stack has one server socket for all processes, and a handle is
-  good only for the process that opened it. One connection is served at a time;
-  one more can wait meanwhile, and the owner gets it when it closes the first,
-  opens and binds again. The port listens all the time from the first
-  `sock_bind` until that process ends.
+  **`sock_open`** (73) makes a listener without a port. A second one is not
+  refused. `EPERM` means that the netstack was not registered.
 
-  **`sock_bind`** (67) validates the handle and attempts to bind the shared
-  `listen_handle` to the specified port. Per ABI, `port` is passed as a **value**
-  (`u64`), not a pointer. The handle must be valid for the current PID with
-  matching generation. The IP pointer validates to exactly 4 bytes for IPv4
-  (currently **ignored** — the local IP is always used). A refused
-  `sock.listen` is reported as `EINVAL`; a missing netstack is `EPERM`. The
-  earlier revision returned 0 regardless and left a half-armed listener that
-  looked healthy, which the SSH server cannot tolerate.
+  **`sock_bind`** (67) makes it listen on `port`, which is passed as a **value**
+  (`u64`), not a pointer. The IP pointer validates to exactly 4 bytes for IPv4
+  (currently **ignored** — the local IP is always used). `EINVAL` too when
+  somebody listens on the port, or the listener has one already. Once the SSH
+  server has been started, its port and those of the log and the screenshot
+  (2222, 2224, 2226) are `EPERM` for every other process.
 
-  **`sock_accept`** (69) uses the smoltcp 0.14 semantics where the listening socket
-  transitions to `Established` state when a connection is fully accepted. There
-  is no separate accept handle — the same handle is used for both listening and
-  data transfer. The syscall polls once. It returns EAGAIN while the
-  socket is in `Listen` or `SynReceived`, accepts `Established` and `CloseWait`,
-  and returns `EINVAL` in any other state: the peer reset or timed out, so the
-  caller must close the handle and open a new one. On success, the handle now works for `sock_send2`/`sock_recv2`.
+  **`sock_listen`** (68) lets `backlog` connections wait besides the one that is
+  accepted next. Without it only that one can; what comes when all are taken is
+  refused. The backlog only grows, and it is not cut to a maximum.
+
+  **`sock_accept`** (69) polls once and returns a **new handle** for the
+  connection that waits for longest. The listener keeps its handle and goes on
+  listening, also while there are accepted connections; closing it ends those
+  that nobody accepted, and no accepted one. `EAGAIN` when none waits. A peer
+  that went away before the accept is no error: the listener waits for the next
+  one. With `ENOMEM` the connection goes on waiting, so the caller can try again.
 
 - **77 `sshd_keys`** (`kernel/src/sshd/ring3.rs`) is the key-material primitive
   the SSH server needs and no earlier syscall provided. The FAT16 key volume is

@@ -64,11 +64,16 @@ static KEYS_TAKEN: AtomicBool = AtomicBool::new(false);
 const NO_PID: u32 = u32::MAX;
 static SERVICE_PID: AtomicU32 = AtomicU32::new(NO_PID);
 
-/// May `pid` take the stack's one server socket? Once the service exists,
-/// nobody else may: it closes and opens that socket between two connections.
-pub(crate) fn may_listen(pid: u32) -> bool {
+/// May `pid` listen on `port`? Once the service exists, nobody else gets the ports
+/// that whoever administers this machine trusts, also while they are free.
+pub(crate) fn may_bind(pid: u32, port: u16) -> bool {
     let service = SERVICE_PID.load(Ordering::Acquire);
-    service == NO_PID || service == pid
+    let trusted = [
+        super::LISTEN_PORT,
+        crate::netlog::PORT,
+        crate::screenshot::PORT,
+    ];
+    service == NO_PID || service == pid || !trusted.contains(&port)
 }
 
 /// Stage the boot's key material for the service's one ABI-77 read.

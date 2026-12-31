@@ -311,8 +311,11 @@ mod tests {
         assert!(beside.contains("start(cfg)"));
         let start = block_after(&ring3, "fn start(cfg", "ring3.rs");
         assert!(start.contains("if !processes::adopt(pid) {"));
-        let owner = block_after(&ring3, "fn may_listen(", "ring3.rs");
-        assert!(owner.contains("service == NO_PID || service == pid"));
+        let owner = block_after(&ring3, "fn may_bind(", "ring3.rs");
+        assert!(owner.contains("service == NO_PID || service == pid || !trusted.contains(&port)"));
+        for port in ["super::LISTEN_PORT", "netlog::PORT", "screenshot::PORT"] {
+            index_of(owner, port, "may_bind");
+        }
         let run = block_after(&ring3, "pub(crate) fn run(", "ring3.rs");
         let reboot = index_of(run, "sched::reboot_on_exit()", "run");
         assert!(reboot < index_of(run, "spawn()", "run"));

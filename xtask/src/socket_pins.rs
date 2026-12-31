@@ -1,75 +1,84 @@
-//! Host-side source pins for the socket slot lifecycle (ABI 73, issue #13).
+//! Host-side source pins for the server sockets of programs (ABI 67-73, issues
+//! #13 and #87).
 //!
-//! The kernel is never host-tested (D-11) and its own `#[cfg(test)]` module
-//! does not run in any gate, so `sock_open`'s slot bookkeeping had no
-//! executed guard: deleting `mark_used(slot)` left every gate green while
-//! `decode_socket` rejected the very handle `sock_open` had just minted, so
-//! `sock_bind` returned EPERM for the rest of the process's life.
-//!
-//! These pins project `kernel/src/userland/socket.rs` through the shared
-//! comment- and literal-aware projection (`f15_pins`): a comment or a string
-//! cannot satisfy a needle, and brace matching scopes each check to the
-//! function it names. They pin **where** the lifecycle calls are, not that
-//! the netstack behaves — that stays the QEMU lane's job.
+//! Which program has which socket is host-tested in `socktable`, with real
+//! connections. The kernel itself is never host-tested (D-11): these pins say
+//! that its system calls ask that table, and in the right order. They project
+//! `kernel/src/userland/socket.rs` through the shared comment- and literal-aware
+//! projection (`f15_pins`), so a comment or a string cannot satisfy a needle.
 
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::f15_pins::tests::{block_after, code, index_of};
 
-    /// `sock_open` must refuse a live slot, then publish the handle **and**
-    /// mark the slot used before returning it. Without `mark_used`, the
-    /// returned handle is already dead: `sock_bind` → `decode_socket` sees
-    /// `used == 0` and refuses with EPERM. ABI 73 must also stay wired to it.
+    /// Every call names what its handle must be, for the calling process.
     #[test]
-    fn sock_open_marks_its_slot_used_before_returning_the_handle() {
+    fn every_socket_call_asks_whose_handle_it_is() {
         let source = code("kernel/src/userland/socket.rs");
-        let body = block_after(&source, "pub fn sys_open()", "socket.rs");
-        let guard = index_of(
-            body,
-            ".any(|entry| entry.used.load(Ordering::Relaxed) == 1)",
-            "sys_open",
-        );
-        let store = index_of(body, "store_handle(slot, listen_handle)", "sys_open");
-        let used = index_of(body, "mark_used(slot)", "sys_open");
-        assert!(
-            guard < store && store < used,
-            "sys_open must refuse a live slot, then store the handle and mark the slot used"
-        );
-        assert!(
-            body.contains(
-                "encode_socket(slot, SOCK_TABLE[slot].generation.load(Ordering::Relaxed))"
+        for (call, asks) in [
+            (
+                "pub fn sys_open(",
+                "programs.listener(pid, heap::admits_for_program)",
             ),
-            "sys_open must return the slot's own generation-tagged handle"
+            ("pub fn sys_bind(", "programs.find_listener(handle, pid)"),
+            (
+                "pub fn sys_listen(",
+                "programs.missing(handle, pid, backlog)",
+            ),
+            ("pub fn sys_accept(", "let listener = (handle, pid);"),
+            ("pub fn sys_send(", "= accepted(fd) else {"),
+            ("pub fn sys_recv(", "= accepted(fd) else {"),
+            ("pub fn sys_close(", "programs.find_server(fd, pid)"),
+        ] {
+            index_of(block_after(&source, call, "socket.rs"), asks, call);
+        }
+        let accepted = block_after(&source, "fn accepted(", "socket.rs");
+        index_of(
+            accepted,
+            "programs.find_accepted(fd, current_pid())",
+            "accepted",
         );
         let dispatch = block_after(&source, "pub fn dispatch_socket(", "socket.rs");
+        index_of(dispatch, "73 => sys_open(),", "dispatch_socket");
+        // The listener and the connection are two things.
+        for gone in [
+            "listen_handle",
+            "next_handle",
+            "SOCK_HANDLES",
+            "static mut SOCK",
+        ] {
+            assert!(!source.contains(gone), "{gone} is back");
+        }
+    }
+
+    /// `sock_listen` lets the others run between two steps, and they may use the
+    /// network then. What it cannot finish it takes back.
+    #[test]
+    fn a_long_backlog_neither_stops_the_machine_nor_stays_half_done() {
+        let source = code("kernel/src/userland/socket.rs");
+        let listen = block_after(&source, "pub fn sys_listen(", "socket.rs");
+        let fits = index_of(listen, "> memory::available_for_programs()", "sys_listen");
+        let step = index_of(listen, "programs.wait_for(", "sys_listen");
+        let share = index_of(listen, "turn::share();", "sys_listen");
+        let free = index_of(listen, "netstack::wait_until_free()", "sys_listen");
+        assert!(fits < step && step < share && share < free);
+        let undo = index_of(listen, "programs.disarm(handle, pid, turn)", "sys_listen");
         assert!(
-            dispatch.contains("73 => sys_open(),"),
-            "ABI 73 must dispatch to sys_open"
+            undo < index_of(
+                listen,
+                "return errno(refused);\n            }\n            None",
+                "sys_listen"
+            )
         );
     }
 
-    /// The slot must be released on both exits the ring-3 sshd relies on —
-    /// `sock_close2` and process reaping — and retirement must clear `used`
-    /// **and** bump the generation, which is what makes a re-`open` after a
-    /// session a fresh handle instead of a reused retired one.
+    /// The end of a process ends all its sockets, whatever they are.
     #[test]
-    fn the_slot_is_released_on_close_and_on_exit() {
-        let source = code("kernel/src/userland/socket.rs");
-        let close = block_after(&source, "pub fn sys_close(", "socket.rs");
-        assert!(
-            close.contains("release_socket(index)"),
-            "sock_close2 must retire the slot it was handed"
-        );
-        let reap = block_after(&source, "pub fn release_pid(", "socket.rs");
-        assert!(
-            reap.contains("release_socket(slot)"),
-            "a dying process must release its socket slot"
-        );
-        let retire = block_after(&source, "fn release_socket(", "socket.rs");
-        assert!(
-            retire.contains("entry.used.store(0")
-                && retire.contains("entry.generation.fetch_add(1"),
-            "retirement must clear `used` and bump the generation"
-        );
+    fn a_dying_process_leaves_no_socket() {
+        let spawn = code("kernel/src/userland/spawn.rs");
+        assert_eq!(spawn.matches("net::release_pid(pid);").count(), 1);
+        let net = code("kernel/src/userland/net.rs");
+        let release = block_after(&net, "pub fn release_pid(", "net.rs");
+        index_of(release, "programs.release(pid)", "release_pid");
     }
 }

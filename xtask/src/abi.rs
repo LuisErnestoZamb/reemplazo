@@ -1292,6 +1292,7 @@ mod tests {
             "../gfx/compositor",
             "mm",
             "net",
+            "socket",
             "../netstack",
         ] {
             let source = code(&format!("kernel/src/userland/{file}.rs"));
@@ -1306,6 +1307,7 @@ mod tests {
                 "TooManyWindows",
                 "MAX_FDS",
                 "MAX_FREE_FRAMES",
+                "SOCK_HANDLES",
                 "POOL_PLAIN",
                 "POOL_LEN",
                 "tls_busy",
@@ -1325,6 +1327,7 @@ mod tests {
             (&code("kernel/src/gfx/compositor.rs"), "compositor.rs"),
             (&code("kernel/src/userland/fs.rs"), "fs.rs"),
             (&code("kernel/src/userland/net.rs"), "net.rs"),
+            (&code("kernel/src/userland/socket.rs"), "socket.rs"),
         ] {
             index_of(source, "heap::admits_for_program)", name);
         }

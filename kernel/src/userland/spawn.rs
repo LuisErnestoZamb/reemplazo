@@ -372,7 +372,6 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
     pipe::release_pid(pid);
     super::ipc::release_pid(pid);
     super::console::release_pid(pid);
-    super::socket::release_pid(pid);
     publish_exit(pid, code);
     // Its own children that ended before it have nobody to wait for them now.
     reap_orphans();

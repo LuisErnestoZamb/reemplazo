@@ -475,8 +475,8 @@ fn run_remote_commands(container: &str, serial: &Path) -> bool {
                 break;
             }
             // 255 is ssh's own failure. Retry it only if the command never
-            // started (the one listener was still closing the previous
-            // session): a drop after that point is a server bug.
+            // started (more connections came than can wait): a drop after that
+            // point is a server bug.
             if out.status.code() == Some(255) && attempt < 3 {
                 std::thread::sleep(Duration::from_secs(1));
                 if requests() == before {
@@ -495,11 +495,11 @@ fn run_remote_commands(container: &str, serial: &Path) -> bool {
     true
 }
 
-/// Dropped connections the ring-3 service has reported: ended before the
-/// accept, or accepted and closed before a banner.
+/// Dropped connections in the server's log: ended before the accept, which the
+/// kernel says, or accepted and closed before a banner, which the service says.
 fn drops_seen(serial: &Path) -> usize {
     let text = std::fs::read_to_string(serial).unwrap_or_default();
-    text.matches("sshd: peer gone before accept").count()
+    text.matches("sock: peer gone before accept").count()
         + text
             .matches("sshd: session dropped: connection closed before the client banner")
             .count()
@@ -629,7 +629,7 @@ pub(crate) const INTEROP_KEY_FILE: &str = "interop_key";
 pub(crate) const INTEROP_KEY_CONTAINER: &str = "/iso/interop_key";
 /// Connections opened and dropped at once against the ring-3 service.
 const DROPS: usize = 20;
-/// How many of them must show up in the service's own log.
+/// How many of them must show up in the server's log.
 const DROPS_SEEN_MIN: usize = 5;
 /// Hard limit on one `ssh` run (seconds). `ConnectTimeout` stops at the key
 /// exchange, so a server that goes silent later would hang the lane. The
@@ -1757,32 +1757,25 @@ mod tests {
         assert!(channel.contains("req.recipient_channel != SERVER_CHANNEL"));
     }
 
-    /// A listener whose peer vanished must be reported, never waited on.
+    /// A peer that vanished before the accept costs the service nothing: its socket
+    /// listens again, the lane counts the drop, and the service keeps its one
+    /// listener from the first connection to the last.
     #[test]
-    fn a_dead_listener_is_reported_and_reopened() {
+    fn a_vanished_peer_is_reported_and_the_port_keeps_listening() {
         use crate::f15_pins::tests::{block_after, code, index_of};
         let socket = code("kernel/src/userland/socket.rs");
         let accept = block_after(&socket, "pub fn sys_accept(", "socket.rs");
-        assert!(
-            accept.contains("tcp::State::Listen | tcp::State::SynReceived => return EAGAIN,")
-                && accept.contains("_ => return EINVAL,")
-                && accept.matches("return EAGAIN").count() == 1,
-            "only a socket that can still connect answers EAGAIN"
-        );
-        assert!(accept.contains("CONNECTED_TIMEOUT_SECS"));
-        // smoltcp gives a connection to either of the two sockets.
-        assert!(
-            index_of(accept, "take_connected(stack);", "sys_accept")
-                < index_of(
-                    accept,
-                    "store_handle(index, stack.listen_handle)",
-                    "sys_accept"
-                )
-        );
+        let taken = index_of(accept, "programs.accept(", "sys_accept");
+        assert!(taken < index_of(accept, "programs.take_lost()", "sys_accept"));
+        assert!(accept.contains("Ok(None) => return EAGAIN,"));
+        let said = "sock: peer gone before accept";
+        let text = std::fs::read_to_string(repo_root().join("kernel/src/userland/socket.rs"));
+        assert_eq!(text.unwrap().matches(said).count(), 1);
         let close = block_after(&socket, "pub fn sys_close(", "socket.rs");
-        let abort = index_of(close, ".abort();", "sys_close");
+        let flushed = index_of(close, "stack.poll()", "sys_close");
+        let closed = index_of(close, "programs.close(index)", "sys_close");
         assert!(
-            close[..abort].contains("stack.poll();") && close[abort..].contains("stack.poll();"),
+            flushed < closed && closed < index_of(close, "settle();", "sys_close"),
             "close flushes queued data, then puts the reset on the wire"
         );
         let send = block_after(&socket, "pub fn sys_send(", "socket.rs");
@@ -1791,32 +1784,24 @@ mod tests {
             send[queued..].contains("stack.poll();"),
             "the last chunk is offered to the wire before returning"
         );
-        let again = block_after(&socket, "fn listen_again(", "socket.rs");
+        // Every listening socket is made in the tested table.
+        assert_eq!(socket.matches(".listen(").count(), 0);
+        let table = code("socktable/src/programs.rs");
+        assert_eq!(table.matches("socket.listen(").count(), 1);
+        let listen = block_after(&table, "fn listen<", "programs.rs");
         assert!(
-            index_of(again, "set_timeout(", "listen_again")
-                < index_of(again, "sock.listen(", "listen_again"),
+            index_of(listen, "set_timeout(Some(LISTEN_TIMEOUT))", "listen")
+                < index_of(listen, "socket.listen(", "listen"),
             "a half-open peer cannot hold a listener"
         );
-        // Every listener is made there, and the last step always makes one.
-        assert_eq!(socket.matches(".listen(").count(), 1);
-        let listen = block_after(&socket, "fn listen(", "socket.rs");
-        assert!(
-            listen
-                .trim_end()
-                .ends_with("listen_again(stack, stack.next_handle, port)"),
-            "somebody listens while a connection is served"
-        );
-        let net = code("kernel/src/userland/net.rs");
-        let abort = block_after(&net, "fn abort_leftovers(", "net.rs");
-        assert!(abort.contains("[stack.listen_handle, stack.next_handle]"));
         let sshd = code("user/sshd/src/main.rs");
         let main = block_after(&sshd, "fn main(", "user/sshd");
-        assert!(
-            block_after(main, "if conn == sys::EINVAL {", "main").contains("break None;")
-                && block_after(main, "let Some(conn) = conn else {", "main")
-                    .contains("sys::sock_close2(handle);"),
-            "the service closes the dead listener and opens another"
-        );
+        assert_eq!(main.matches("listen_once()").count(), 1);
+        let opened = index_of(main, "let listener = listen_once();", "main");
+        let serving = &main[opened..];
+        index_of(serving, "sys::sock_accept(listener)", "main");
+        assert!(!serving.contains("sock_close2(listener)"));
+        assert_eq!(serving.matches("sys::sock_close2(conn);").count(), 2);
     }
 
     /// The server's markers are the service's own lines: a kernel that printed

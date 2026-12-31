@@ -76,6 +76,7 @@ pub struct Programs<S> {
     table: Handles<Entry<S>>,
     port: u16,
     turn: u64,
+    lost: u32,
 }
 
 impl<S> Default for Programs<S> {
@@ -90,6 +91,7 @@ impl<S> Programs<S> {
             table: Handles::new(),
             port: FIRST_PORT,
             turn: 0,
+            lost: 0,
         }
     }
 
@@ -274,6 +276,17 @@ impl<S> Programs<S> {
         })
     }
 
+    /// Sockets that [`wait_for`](Self::wait_for) still has to add, one with each
+    /// step.
+    pub fn missing(&self, handle: i64, pid: u32, backlog: u64) -> Result<u64, Refused> {
+        let (listener, port) = self.find_listener(handle, pid).ok_or(Refused::Handle)?;
+        if port == 0 {
+            return Err(Refused::Handle);
+        }
+        let there = self.waiting(listener).count() as u64;
+        Ok(backlog.saturating_add(1).saturating_sub(there))
+    }
+
     /// Whatever begins to wait from now on has at least this turn.
     pub fn next_turn(&self) -> u64 {
         self.turn
@@ -289,13 +302,10 @@ impl<S> Programs<S> {
         backlog: u64,
         admits: impl FnOnce(usize) -> bool,
     ) -> Result<bool, Refused> {
-        let (listener, port) = self.find_listener(handle, pid).ok_or(Refused::Handle)?;
-        if port == 0 {
-            return Err(Refused::Handle);
-        }
-        if self.waiting(listener).count() as u64 > backlog {
+        if self.missing(handle, pid, backlog)? == 0 {
             return Ok(true);
         }
+        let (listener, port) = self.find_listener(handle, pid).ok_or(Refused::Handle)?;
         self.arm(set, pid, (listener, port), admits)?;
         Ok(false)
     }
@@ -332,6 +342,7 @@ impl<S> Programs<S> {
         }
         let mut first: Option<(u64, usize, SocketHandle)> = None;
         let mut nobody = true;
+        let mut lost = 0;
         for (index, turn, socket) in self.waiting(listener) {
             nobody = false;
             match set.get::<tcp::Socket>(socket).state() {
@@ -344,9 +355,13 @@ impl<S> Programs<S> {
                 }
                 tcp::State::Listen | tcp::State::SynReceived => {}
                 // The peer reset or timed out before anybody accepted it.
-                _ => _ = listen(set, socket, port),
+                _ => {
+                    listen(set, socket, port);
+                    lost += 1;
+                }
             }
         }
+        self.lost += lost;
         if nobody || first.is_some() {
             self.arm(set, pid, (listener, port), admits)?;
         }
@@ -359,6 +374,19 @@ impl<S> Programs<S> {
             entry.kind = Kind::Accepted;
         }
         Ok(self.connected(index))
+    }
+
+    /// How many peers were gone before [`accept`](Self::accept), since the last
+    /// time this was asked.
+    pub fn take_lost(&mut self) -> u32 {
+        core::mem::take(&mut self.lost)
+    }
+
+    /// The listener or the accepted connection that `handle` names.
+    pub fn find_server(&self, handle: i64, pid: u32) -> Option<usize> {
+        self.find(handle, pid, |kind| {
+            matches!(kind, Kind::Listener { .. } | Kind::Accepted)
+        })
     }
 
     /// The accepted connection that `handle` names.

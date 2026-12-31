@@ -40,7 +40,7 @@
 
 use core::cell::UnsafeCell;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
@@ -143,11 +143,11 @@ const TLS_HOSTS: &[&str] = &["github.com", "api.github.com"];
 // --- Kernel stack registry ------------------------------------------------
 static STACK_PTR: AtomicU64 = AtomicU64::new(0);
 
-/// The connections of all programs.
+/// The connections and the listeners of all programs.
 static mut PROGRAMS: Programs<Session> = Programs::new();
 
 /// `f` on them. It must neither wait nor come here again.
-fn programs<R>(f: impl FnOnce(&mut Programs<Session>) -> R) -> R {
+pub(super) fn programs<R>(f: impl FnOnce(&mut Programs<Session>) -> R) -> R {
     // SAFETY: one processor. System calls and the end of a process come here with
     // interrupts off. So does the timer, which cannot interrupt them there: the
     // waits, and the handshake with interrupts on, are outside of every `f`. By
@@ -186,19 +186,10 @@ fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
     Some(f(stack))
 }
 
-/// Both server sockets are to be aborted.
-static LISTENER_OVER: AtomicBool = AtomicBool::new(false);
-
-/// End the connections of a server that ended.
-pub(super) fn abort_listener() {
-    LISTENER_OVER.store(true, Ordering::Relaxed);
-    settle();
-}
-
 /// End what was closed. It never waits, so that closing a program does not
 /// either: while somebody is in the middle of using the stack, this is left to
 /// whoever uses it next, or to the timer.
-fn settle() {
+pub(super) fn settle() {
     if !crate::netstack::in_use() {
         let _ = with_stack(abort_leftovers);
         programs(Programs::trim);
@@ -208,11 +199,6 @@ fn settle() {
 /// Reset the closed connections, tell the peers and give the memory back. Also in
 /// the timer's handler, so it leaves the kernel's heap alone.
 pub(crate) fn abort_leftovers(stack: &mut Stack) {
-    if LISTENER_OVER.swap(false, Ordering::Relaxed) {
-        for handle in [stack.listen_handle, stack.next_handle] {
-            stack.sockets.get_mut::<tcp::Socket>(handle).abort();
-        }
-    }
     if programs(|programs| programs.abort_over(&mut stack.sockets)) {
         stack.poll();
         programs(|programs| programs.remove_over(&mut stack.sockets));
@@ -231,13 +217,18 @@ pub(super) fn enter(waits: bool) -> Option<Option<Operation>> {
     Some(operation)
 }
 
+/// The socket of the only connection that `pid` accepted and has not closed.
+pub(crate) fn only_accepted(pid: u32) -> Option<SocketHandle> {
+    programs(|programs| programs.only_accepted(pid))
+}
+
 /// The connection that `handle` names, if it is of `pid`.
 fn find(handle: i64, pid: u32) -> Option<usize> {
     programs(|programs| programs.find_client(handle, pid))
 }
 
 /// Its socket.
-fn socket(index: usize) -> Option<SocketHandle> {
+pub(super) fn socket(index: usize) -> Option<SocketHandle> {
     programs(|programs| programs.socket(index))
 }
 
@@ -648,7 +639,7 @@ pub fn dispatch_net(nr: u64, args: [u64; 6]) -> Option<i64> {
     Some(ret)
 }
 
-/// End every connection a terminated process still has. All its operations are
+/// End every connection and listener a terminated process still has. All its operations are
 /// over, so no thread is inside a session.
 pub fn release_pid(pid: u32) {
     programs(|programs| programs.release(pid));
