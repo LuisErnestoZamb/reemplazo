@@ -68,7 +68,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod add;
 mod crc32;
+pub use add::{MAX_NEW, Numbers, Run, add, check_add, largest_free, numbered, place};
 pub use crc32::crc32;
 
 /// Device sector size — the ATA PIO layer moves 512-byte sectors, so
@@ -145,8 +147,11 @@ pub enum Error {
     BadPartition,
     /// Two partitions overlap.
     Overlap,
-    /// More than [`MAX_ENTRIES`] partitions handed to [`write`].
+    /// More than [`MAX_ENTRIES`] partitions handed to [`write`], or more than
+    /// [`add`] takes or has unused entries for.
     TooManyPartitions,
+    /// A partition handed to [`add`] has the GUID of another one.
+    DuplicateGuid,
     /// A partition name is longer than 36 units or not ASCII (names
     /// are written as UTF-16; this crate accepts plain ASCII only).
     Name,
