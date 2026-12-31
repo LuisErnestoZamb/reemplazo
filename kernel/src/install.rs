@@ -131,6 +131,8 @@
 //!   semantics: boot the only entry), and no second TLS root (which is
 //!   what release-asset downloads would need).
 
+#[cfg(feature = "temporary-install")]
+pub(crate) mod beside;
 mod disk;
 mod mock;
 mod offline;

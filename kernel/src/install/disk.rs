@@ -17,11 +17,11 @@ const P1_LAST_LBA: u64 = 4095;
 pub(super) const P2_FIRST_LBA: u64 = 4096;
 /// FAT16 ends at 65524 clusters of 32 KiB (just under 2 GiB); p2 stops at a
 /// round number below that and the rest of a larger disk stays unallocated.
-const P2_MAX_SECTORS: u64 = 4_000_000;
+pub(super) const P2_MAX_SECTORS: u64 = 4_000_000;
 /// p2 in the hybrid MBR: FAT16, found by sector number.
 const P2_MBR_TYPE: u8 = 0x0E;
-const P3_SECTORS: u64 = filestore::PARTITION_SECTORS as u64;
-const DRIVERS_TYPE: Guid = Guid::from_bytes(driver_wire::store::PARTITION_TYPE);
+pub(super) const P3_SECTORS: u64 = filestore::PARTITION_SECTORS as u64;
+pub(super) const DRIVERS_TYPE: Guid = Guid::from_bytes(driver_wire::store::PARTITION_TYPE);
 /// Refuse anything smaller than this: GPT's fixed layout needs 34
 /// sectors of bookkeeping at each end, and p2 must reach FAT16's
 /// 4085-cluster window at 512 B/cluster (≈4218 sectors). 16384
@@ -34,12 +34,12 @@ const MIN_TARGET_SECTORS: u64 = 16_384;
 /// the FAT once per cluster — at 1 KiB clusters that is ~1700 scans
 /// of a growing prefix (O(n²) sector reads, measured too slow for the
 /// smoke budget), at 8 KiB clusters it is ~210.
-const MIN_SECTORS_PER_CLUSTER: u32 = 16;
+pub(super) const MIN_SECTORS_PER_CLUSTER: u32 = 16;
 /// Installed volume's label/id — fixed, so installs are
 /// byte-reproducible (v1 stance, `gptwire`'s docs say the same about
 /// the GUIDs).
-const VOLUME_LABEL: [u8; 11] = *b"REEMPLAZO  ";
-const VOLUME_ID: u32 = 0x2026_1122;
+pub(super) const VOLUME_LABEL: [u8; 11] = *b"REEMPLAZO  ";
+pub(super) const VOLUME_ID: u32 = 0x2026_1122;
 /// Fixed GUIDs (v1: deterministic; per-install randomness is future
 /// work — documented in `gptwire`).
 const DISK_GUID: Guid = Guid::from_bytes([0xA5; 16]);
@@ -79,14 +79,14 @@ const GRUB_BLOCKLIST_TERM: usize = 488;
 const GRUB_BLOCKLIST_SEGMENT: u16 = 0x0820;
 
 /// The desktop on the installed disk, where its GRUB looks for it.
-const DESKTOP_FILE: &str = "DESKTOP.ELF";
+pub(super) const DESKTOP_FILE: &str = "DESKTOP.ELF";
 
 /// Read-back scratch for [`install_payload`]'s byte-exact verify — a
 /// second buffer because the network path's *source* bytes live in
 /// [`DOWNLOAD`] and must survive the comparison (the offline path
 /// could use its stack buffers, but one uniform `verify` parameter
 /// keeps the proof identical for both). The largest program fits too.
-static mut VERIFY: [u8; DOWNLOAD_CAP] = [0; DOWNLOAD_CAP];
+pub(super) static mut VERIFY: [u8; DOWNLOAD_CAP] = [0; DOWNLOAD_CAP];
 
 /// Whole-disk adapter for `gptwire` — sector reads/writes straight
 /// through the ATA driver, same contract as `fs::AtaDisk` (aligned
@@ -186,7 +186,7 @@ impl fat::BlockDevice for Part<'_> {
 /// The window describing p2 on `target` — one value built from the
 /// validated GPT and reused for format, copy and verify (so all three
 /// steps address the *same* byte range by construction).
-fn p2_window(target: &ata::Disk, first_lba: u64, last_lba: u64) -> Part<'_> {
+pub(super) fn p2_window(target: &ata::Disk, first_lba: u64, last_lba: u64) -> Part<'_> {
     let bytes = (last_lba - first_lba + 1) * 512;
     Part(target, first_lba * 512, bytes)
 }
@@ -234,7 +234,15 @@ pub(super) fn check_room(
     files: &[PayloadFile<'_>],
     payloads: &Payloads,
 ) -> Result<(), alloc::string::String> {
-    let geometry = p2_geometry(target)?;
+    fits(p2_geometry(target)?, files, payloads)
+}
+
+/// The same for a volume of any size.
+pub(super) fn fits(
+    geometry: fat::Geometry,
+    files: &[PayloadFile<'_>],
+    payloads: &Payloads,
+) -> Result<(), alloc::string::String> {
     let cluster = geometry.sectors_per_cluster as usize * 512;
     let needed: usize = files
         .iter()
@@ -542,105 +550,140 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
 /// configs are `GRUB_EARLY_CFG` and `DESKTOP_EARLY_CFG` in
 /// `xtask/src/build.rs`), so p2 needs no `/boot/grub` directory at all.
 fn install_grub(target: &ata::Disk, payloads: &Payloads) {
-    let Some((boot, core)) = payloads.grub() else {
-        fatal_msg("grubpayload module missing (ISO built without GRUB artifacts?)");
-    };
-    if boot.len() != GRUB_BOOT_BYTES
-        || boot.first() != Some(&0xEB)
-        || boot.get(510..512) != Some(&[0x55, 0xAA][..])
-    {
-        fatal_msg("grubpayload: boot.img is not a GRUB MBR sector");
-    }
-    // Non-empty, fits p1, and is really GRUB's diskboot sector: the
-    // block-list terminator + default segment are fixed artifacts.
-    if core.len() < 2 * 512 || core.len() > GRUB_CORE_CAP {
-        fatal_msg("grubpayload: core.img size out of range");
-    }
-    if core[GRUB_BLOCKLIST_TERM..GRUB_BLOCKLIST] != [0u8; 12] {
-        fatal_msg("grubpayload: core.img has no block-list terminator");
-    }
-    if core[510..512] != GRUB_BLOCKLIST_SEGMENT.to_le_bytes() {
-        fatal_msg("grubpayload: core.img is not a diskboot image");
-    }
-    let Some(records) = p2_last_lba(u64::from(target.sectors()))
-        .and_then(|last| gptwire::hybrid_records(P2_FIRST_LBA, last, P2_MBR_TYPE))
-    else {
+    let Some(p2_last) = p2_last_lba(u64::from(target.sectors())) else {
         fatal_msg("p2 does not fit the boot sector's table");
     };
-    let core_sectors = core.len().div_ceil(512);
-    let p1_sectors = P1_LAST_LBA - P1_FIRST_LBA + 1;
-    if core_sectors as u64 > p1_sectors || core_sectors < 2 {
-        fatal_msg("grubpayload: core.img does not fit the bios_grub partition");
+    let written = write_grub(
+        target,
+        payloads,
+        (P1_FIRST_LBA, P1_LAST_LBA),
+        (P2_FIRST_LBA, p2_last),
+    );
+    if let Err(e) = written {
+        fatal_msg(e);
     }
+}
+
+/// [`install_grub`] with the first and last sector of the `bios_grub` partition
+/// and of the one to start from.
+pub(super) fn write_grub(
+    target: &ata::Disk,
+    payloads: &Payloads,
+    (p1_first, p1_last): (u64, u64),
+    (p2_first, p2_last): (u64, u64),
+) -> Result<(), &'static str> {
+    let (boot, core) = checked_grub(payloads, p1_last - p1_first + 1)?;
+    let Some(records) = gptwire::hybrid_records(p2_first, p2_last, P2_MBR_TYPE) else {
+        return Err("p2 does not fit the boot sector's table");
+    };
+    let core_sectors = core.len().div_ceil(512);
     // `len` counts the sectors after the first; p1's 2048 sectors keep
-    // this far below u16::MAX (asserted by the fit check above).
+    // this far below u16::MAX (see `checked_grub`).
     let rest = match u16::try_from(core_sectors - 1) {
         Ok(n) => n,
-        Err(_) => fatal_msg("grubpayload: core.img block list too long"),
+        Err(_) => return Err("grubpayload: core.img block list too long"),
     };
 
     // (1) core.img: first sector patched, the rest written as-is.
     let mut first = [0u8; 512];
     first.copy_from_slice(&core[..512]);
     first[GRUB_BLOCKLIST_TERM..GRUB_BLOCKLIST].fill(0); // terminator
-    first[GRUB_BLOCKLIST..GRUB_BLOCKLIST + 8].copy_from_slice(&(P1_FIRST_LBA + 1).to_le_bytes());
+    first[GRUB_BLOCKLIST..GRUB_BLOCKLIST + 8].copy_from_slice(&(p1_first + 1).to_le_bytes());
     first[GRUB_BLOCKLIST + 8..GRUB_BLOCKLIST + 10].copy_from_slice(&rest.to_le_bytes());
     first[GRUB_BLOCKLIST + 10..GRUB_BLOCKLIST + 12]
         .copy_from_slice(&GRUB_BLOCKLIST_SEGMENT.to_le_bytes());
-    if !write_sectors_at(target, P1_FIRST_LBA, &first) {
-        fatal_msg("writing core.img's first sector to p1");
+    if !write_sectors_at(target, p1_first, &first) {
+        return Err("writing core.img's first sector to p1");
     }
     let body = &core[512..];
     let full = body.len() / 512 * 512;
-    if full > 0 && !write_sectors_at(target, P1_FIRST_LBA + 1, &body[..full]) {
-        fatal_msg("writing core.img to p1");
+    if full > 0 && !write_sectors_at(target, p1_first + 1, &body[..full]) {
+        return Err("writing core.img to p1");
     }
     let tail = &body[full..];
     if !tail.is_empty() {
         let mut pad = [0u8; 512];
         pad[..tail.len()].copy_from_slice(tail);
-        if !write_sectors_at(target, P1_FIRST_LBA + 1 + (full / 512) as u64, &pad) {
-            fatal_msg("writing core.img's tail to p1");
+        if !write_sectors_at(target, p1_first + 1 + (full / 512) as u64, &pad) {
+            return Err("writing core.img's tail to p1");
         }
     }
 
     // (2) boot.img → LBA0, preserving what grub-setup preserves.
     let mut mbr = [0u8; 512];
     if !target.read_sectors(0, &mut mbr) {
-        fatal_msg("reading LBA0 before writing boot.img");
+        return Err("reading LBA0 before writing boot.img");
     }
     let mut out = [0u8; 512];
     out.copy_from_slice(boot);
     out[GRUB_BPB_START..GRUB_BPB_END].copy_from_slice(&mbr[GRUB_BPB_START..GRUB_BPB_END]);
     out[GRUB_NT_MAGIC..GRUB_PART_START].copy_from_slice(&mbr[GRUB_NT_MAGIC..GRUB_PART_START]);
     out[GRUB_PART_START..GRUB_PART_END].copy_from_slice(&records);
-    out[GRUB_KERNEL_SECTOR..GRUB_KERNEL_SECTOR + 8].copy_from_slice(&P1_FIRST_LBA.to_le_bytes());
+    out[GRUB_KERNEL_SECTOR..GRUB_KERNEL_SECTOR + 8].copy_from_slice(&p1_first.to_le_bytes());
     out[GRUB_BOOT_DRIVE] = 0xFF;
     out[GRUB_DRIVE_CHECK] = 0x90; // nop out the jmp → run the hard-disk
     out[GRUB_DRIVE_CHECK + 1] = 0x90; // drive-number workaround
     if !target.write_sectors(0, &out) {
-        fatal_msg("writing boot.img to LBA0");
+        return Err("writing boot.img to LBA0");
     }
 
     // (3) Read back: LBA0 byte-exact, p1's first sector byte-exact, and
     // the GPT still found behind the new table.
     let mut check = [0u8; 512];
     if !target.read_sectors(0, &mut check) || check != out {
-        fatal_msg("boot.img read back from LBA0 differs");
+        return Err("boot.img read back from LBA0 differs");
     }
     if gptwire::read(&GptDev(target)).is_err() {
-        fatal_msg("the GPT is no longer found after boot.img");
+        return Err("the GPT is no longer found after boot.img");
     }
     let mut check_core = [0u8; 512];
-    if !target.read_sectors(P1_FIRST_LBA as u32, &mut check_core) || check_core != first {
-        fatal_msg("core.img's first sector read back from p1 differs");
+    if !read_sector_at(target, p1_first, &mut check_core) || check_core != first {
+        return Err("core.img's first sector read back from p1 differs");
     }
     serial_println!(
         "install: GRUB on disk (boot.img {} B at LBA0, core.img {} B at LBA {})",
         GRUB_BOOT_BYTES,
         core.len(),
-        P1_FIRST_LBA
+        p1_first
     );
+    Ok(())
+}
+
+/// GRUB's two images, looked at before anything is written: they are what they
+/// should be, and `core.img` fits a partition of `p1_sectors`.
+pub(super) fn checked_grub(
+    payloads: &Payloads,
+    p1_sectors: u64,
+) -> Result<(&'static [u8], &'static [u8]), &'static str> {
+    let Some((boot, core)) = payloads.grub() else {
+        return Err("grubpayload module missing (ISO built without GRUB artifacts?)");
+    };
+    if boot.len() != GRUB_BOOT_BYTES
+        || boot.first() != Some(&0xEB)
+        || boot.get(510..512) != Some(&[0x55, 0xAA][..])
+    {
+        return Err("grubpayload: boot.img is not a GRUB MBR sector");
+    }
+    // Non-empty, fits p1, and is really GRUB's diskboot sector: the
+    // block-list terminator + default segment are fixed artifacts.
+    if core.len() < 2 * 512 || core.len() > GRUB_CORE_CAP {
+        return Err("grubpayload: core.img size out of range");
+    }
+    if core[GRUB_BLOCKLIST_TERM..GRUB_BLOCKLIST] != [0u8; 12] {
+        return Err("grubpayload: core.img has no block-list terminator");
+    }
+    if core[510..512] != GRUB_BLOCKLIST_SEGMENT.to_le_bytes() {
+        return Err("grubpayload: core.img is not a diskboot image");
+    }
+    let core_sectors = core.len().div_ceil(512);
+    if core_sectors as u64 > p1_sectors || core_sectors < 2 {
+        return Err("grubpayload: core.img does not fit the bios_grub partition");
+    }
+    Ok((boot, core))
+}
+
+pub(super) fn read_sector_at(target: &ata::Disk, lba: u64, out: &mut [u8; 512]) -> bool {
+    u32::try_from(lba).is_ok_and(|lba| target.read_sectors(lba, out))
 }
 
 /// Write whole sectors at `lba` in ≤256-sector commands (the ATA
@@ -667,7 +710,7 @@ fn write_sectors_at(target: &ata::Disk, lba: u64, bytes: &[u8]) -> bool {
 /// Length of the [`VERIFY`] scratch, checked against every payload
 /// file before the read-back (a file bigger than the scratch is a
 /// `FATAL`, never a truncated "pass").
-const VERIFY_LEN: usize = DOWNLOAD_CAP;
+pub(super) const VERIFY_LEN: usize = DOWNLOAD_CAP;
 const _: () = assert!(VERIFY_LEN >= mmpolicy::apps::APP_FILE_CAP);
 
 /// Fail-closed: name the refusal and stop the machine, so a broken

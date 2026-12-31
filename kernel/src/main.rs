@@ -45,6 +45,8 @@ mod hwtest;
 mod idle;
 mod idt;
 mod install;
+// The temporary install (issue #96) has a screen of its own.
+#[cfg_attr(feature = "temporary-install", allow(dead_code))]
 mod install_console;
 mod keyboard;
 mod keyfile;
@@ -739,6 +741,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     if boot.modules.contains(ModuleKind::Setup) {
         // Before the desktop, so that no program has a disk in use.
         keyboard::init();
+        #[cfg(feature = "temporary-install")]
+        install::beside::run(&payloads);
+        #[cfg(not(feature = "temporary-install"))]
         install_console::run(&payloads);
     }
 

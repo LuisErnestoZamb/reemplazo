@@ -111,6 +111,7 @@ pub(crate) enum Permit<'a> {
     Marked,
     /// The person allowed it on the install screen (D-62). These are its first
     /// bytes when the screen listed it.
+    #[cfg_attr(feature = "temporary-install", allow(dead_code))]
     Shown(&'a [u8; SHOWN_BYTES]),
 }
 
@@ -211,7 +212,7 @@ pub(crate) fn guided_install(
 /// The disk's start, up to where the new system's files go: the old boot
 /// sector, partition table and boot loader. It stays on the installed disk, so
 /// that partitions the installer did not reach can be found again.
-fn old_start(target: &ata::Disk) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+pub(super) fn old_start(target: &ata::Disk) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
     let mut bytes = alloc::vec::Vec::new();
     bytes
         .try_reserve_exact(OLD_START_BYTES)

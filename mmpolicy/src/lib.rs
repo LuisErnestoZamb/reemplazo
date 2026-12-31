@@ -140,6 +140,7 @@ pub mod mappings;
 pub mod priority;
 pub mod remote;
 pub mod rgb;
+pub mod rollback;
 pub mod setup;
 pub mod stack;
 pub mod steps;
