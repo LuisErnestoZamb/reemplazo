@@ -65,7 +65,8 @@ const NO_PID: u32 = u32::MAX;
 static SERVICE_PID: AtomicU32 = AtomicU32::new(NO_PID);
 
 /// May `pid` listen on `port`? Once the service exists, nobody else gets the ports
-/// that whoever administers this machine trusts, also while they are free.
+/// that whoever administers this machine trusts, also while they are free. The
+/// rule is `mmpolicy::remote::may_bind`.
 pub(crate) fn may_bind(pid: u32, port: u16) -> bool {
     let service = SERVICE_PID.load(Ordering::Acquire);
     let trusted = [
@@ -73,7 +74,8 @@ pub(crate) fn may_bind(pid: u32, port: u16) -> bool {
         crate::netlog::PORT,
         crate::screenshot::PORT,
     ];
-    service == NO_PID || service == pid || !trusted.contains(&port)
+    let service = (service != NO_PID).then_some(service);
+    mmpolicy::remote::may_bind(service, pid, &trusted, port)
 }
 
 /// Stage the boot's key material for the service's one ABI-77 read.

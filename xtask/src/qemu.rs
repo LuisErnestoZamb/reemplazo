@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 ///
 /// [`qemu_std_args_ex`] with the serial destination and an optional
 /// `hostfwd` rule (S5's two-VM harness: the server VM publishes guest
-/// :2222 on the container's loopback, so the client VM's slirp gateway
-/// `10.0.2.2:2222` reaches it). `serial` is a QEMU chardev spec —
+/// :22 on the container's loopback, so the client VM's slirp gateway
+/// `10.0.2.2:2223` reaches it). `serial` is a QEMU chardev spec —
 /// `stdio` for the observed VM, `file:/path` for the background one.
 pub(crate) fn qemu_std_args_ex(
     iso: &str,
@@ -35,7 +35,7 @@ pub(crate) fn qemu_std_args_ex(
 }
 
 /// [`qemu_std_args_ex`] with **any number of** `hostfwd` rules
-/// (hwtest needs two: the sshd forward :2223→:2222 *and* the netlog
+/// (hwtest needs two: the sshd forward :2223→:22 *and* the netlog
 /// forward :2224→:2224 on the same slirp netdev). Empty slice = no
 /// forwards, exactly like `None`.
 pub(crate) fn qemu_std_args_fw(
@@ -195,7 +195,7 @@ pub(crate) fn qemu_invocation(
 }
 
 /// [`qemu_invocation`] with slirp `hostfwd` rules: they publish the
-/// guest's :2222/:2226 on the container loopback, so that the lane's real
+/// guest's :22/:2226 on the container loopback, so that the lane's real
 /// OpenSSH client and the PPM fetch reach the guest. Empty slice = the established invocation, byte-identical.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn qemu_invocation_fw(

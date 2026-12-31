@@ -8,7 +8,7 @@
 #
 # openssh-client is not a build tool: it is the *interop peer* of
 # `cargo xtask smoke-ssh` — a real OpenSSH client runs inside the
-# container (its loopback is where VM1 publishes guest :2222) against
+# container (its loopback is where VM1 publishes guest :22) against
 # our sshd. ssh-keygen ships with it and is what generates the per-run
 # keypair's OpenSSH-format private key on the host.
 #

@@ -57,7 +57,7 @@
 //!
 //! S5 adds the **client half of the two-VM sshd proof**:
 //! [`probe_server`] dials a peer `sshd` at the slirp gateway
-//! (`10.0.2.2:2222`, QEMU `hostfwd`), trusts that peer's host key
+//! (`10.0.2.2:2223`, QEMU `hostfwd`), trusts that peer's host key
 //! **for the session only** (TOFU — the signature is verified against
 //! the presented key and the key plus its SHA-256 fingerprint are
 //! printed, but nothing is persisted), authenticates with the seed on
@@ -103,8 +103,9 @@ use x25519_dalek::{PublicKey, StaticSecret};
 const LOCAL_PORT: u16 = 49162;
 /// The IANA `ssh` port.
 const REMOTE_PORT: u16 = 22;
-/// The sshd harness' guest-side listener port (S5).
-const SSHD_PROBE_PORT: u16 = 2222;
+/// Where the sshd harness (S5) forwards to the server VM's port 22: not the
+/// server's own port, but `SSHD_HOST_PORT` in `xtask/src/lane_ssh.rs`.
+const SSHD_PROBE_PORT: u16 = 2223;
 /// Local port of the S5 probe connection: its own socket (TIME-WAIT),
 /// like every sequential connection here.
 const PROBE_LOCAL_PORT: u16 = 49167;
@@ -221,8 +222,8 @@ pub fn auth_cmd(stack: &mut Stack, seed: [u8; 32]) {
 
 /// The SSH server proof harness' client (S5):
 /// connect to the peer VM's sshd at the slirp gateway
-/// (`10.0.2.2:2222` — QEMU's `hostfwd` on the container loopback
-/// forwards it to the server VM's guest :2222), authenticate with the
+/// (`10.0.2.2:2223` — QEMU's `hostfwd` on the container loopback
+/// forwards it to the server VM's guest :22), authenticate with the
 /// key on this VM's disk, `exec echo SSHD_EXEC_OK` and print the
 /// returned bytes. Prints `SSHD_OK` once authenticated and
 /// `SSHD_EXEC_OK` once the exec output came back intact — the
@@ -414,7 +415,7 @@ impl Endpoint {
     }
 
     /// The sshd harness peer: QEMU's slirp gateway is the container's
-    /// loopback, where the server VM's `hostfwd` listens on :2222.
+    /// loopback, where the server VM's `hostfwd` listens on :2223.
     fn loopback_sshd(handle: SocketHandle) -> Self {
         Endpoint {
             ip: Ipv4Address::new(

@@ -691,7 +691,7 @@ the table above records.
   (currently **ignored** — the local IP is always used). `EINVAL` too when
   somebody listens on the port, or the listener has one already. Once the SSH
   server has been started, its port and those of the log and the screenshot
-  (2222, 2224, 2226) are `EPERM` for every other process.
+  (22, 2224, 2226) are `EPERM` for every other process.
 
   **`sock_listen`** (68) lets `backlog` connections wait besides the one that is
   accepted next. Without it only that one can; what comes when all are taken is

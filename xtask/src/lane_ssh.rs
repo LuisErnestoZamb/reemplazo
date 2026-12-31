@@ -26,11 +26,11 @@ use crate::{TOOLS_IMAGE, sh};
 /// - **VM1 (server)** boots the `sshd3` ISO with a FAT16 disk carrying
 ///   `/HOST.BIN` (a generated ed25519 host-key seed) and `/AUTH.KEY` (the
 ///   *client* key's `ssh-ed25519 <blob>` line). Its kernel hands the machine to
-///   the sshd, which listens on guest :2222.
+///   the sshd, which listens on guest :22.
 /// - **VM2 (client)** boots the ordinary ISO with a disk carrying
 ///   `/CLIENT.BIN` (the matching seed). After its normal boot chain it connects
-///   to `10.0.2.2:2222` — slirp's gateway is the container's loopback, where
-///   VM1's `hostfwd=tcp:0.0.0.0:2222-:2222` listens — authenticates with
+///   to `10.0.2.2:2223` — slirp's gateway is the container's loopback, where
+///   VM1's `hostfwd=tcp:0.0.0.0:2223-:22` listens — authenticates with
 ///   `publickey`, execs `echo SSHD_EXEC_OK` and prints `SSHD_OK` /
 ///   `SSHD_EXEC_OK`.
 /// - Then xtask `docker exec`s a **real OpenSSH client** against the same
@@ -573,8 +573,12 @@ pub(crate) const SSH_SERVER_MARKERS: [&str; 5] = [
     "SSHD_INTEROP_OK",
 ];
 
-/// The server's port, the same in the guest and on the container's loopback.
-pub(crate) const SSHD_HOST_PORT: u16 = 2222;
+/// The server's port in the guest, `LISTEN_PORT` of the kernel and `user/sshd`.
+pub(crate) const SSHD_GUEST_PORT: u16 = 22;
+
+/// Where QEMU publishes it on the container's loopback, `SSHD_PROBE_PORT` of the
+/// kernel's client.
+pub(crate) const SSHD_HOST_PORT: u16 = 2223;
 
 /// The server's banner, sent before its KEXINIT.
 pub(crate) const SSHD_BANNER: &[u8] = b"SSH-2.0-reemplazo_0.1\r\n";
@@ -644,7 +648,7 @@ pub(crate) const INTEROP_COMMAND: &str = "echo INTEROP_OK";
 /// The token the remote `echo` must produce back on the client's
 /// stdout.
 pub(crate) const INTEROP_TOKEN: &str = "INTEROP_OK";
-/// Packet 46: the one-shot PPM port the server VM publishes beside :2222.
+/// Packet 46: the one-shot PPM port the server VM publishes beside :22.
 pub(crate) const SHOT_PORT: u16 = 2226;
 /// Budget for arming the screenshot exec (the sshd may still be closing the
 /// previous session or opening its next window).
@@ -1075,7 +1079,7 @@ pub(crate) fn run_two_vm_ssh(
     client_disk: &Path,
 ) -> bool {
     if host_qemu() {
-        // Two VMs need a shared `hostfwd` on :2222; the documented
+        // Two VMs need a shared `hostfwd` on :2223; the documented
         // backend for the smokes is the tools container (AGENTS.md).
         eprintln!(
             "xtask: smoke-ssh runs the two VMs inside {TOOLS_IMAGE}; \
@@ -1108,7 +1112,7 @@ pub(crate) fn run_two_vm_ssh(
         None => return false,
     };
 
-    // VM1: serial to the bind-mounted iso dir, guest :2222 published on
+    // VM1: serial to the bind-mounted iso dir, guest :22 published on
     // the container's loopback (VM2's slirp gateway), plus packet 46's
     // one-shot screenshot port :2226.
     let mut server_args = qemu_std_args_fw(
@@ -1116,7 +1120,7 @@ pub(crate) fn run_two_vm_ssh(
         &format!("tcp:0.0.0.0:{},server,nowait", monitor_port_n(root, 1)),
         "file:/iso/sshd-server-serial.log",
         &[
-            ("0.0.0.0", SSHD_HOST_PORT, 2222),
+            ("0.0.0.0", SSHD_HOST_PORT, SSHD_GUEST_PORT),
             ("0.0.0.0", SHOT_PORT, SHOT_PORT),
         ],
     );
@@ -1384,8 +1388,8 @@ pub(crate) fn docker_ssh_command_with_key(
 /// VM1's sshd as its *second* connection, and require the exec output
 /// to come back.
 ///
-/// Why `docker exec`: VM1's `-netdev user,...,hostfwd=tcp:0.0.0.0:2222`
-/// publishes guest :2222 on the **container's** loopback (that is
+/// Why `docker exec`: VM1's `-netdev user,...,hostfwd=tcp:0.0.0.0:2223-:22`
+/// publishes guest :22 on the **container's** loopback (that is
 /// where VM2's slirp gateway leads too), and on Docker Desktop the
 /// container's loopback is not reachable from the host — so the
 /// client must run inside that network namespace. The container is
@@ -1831,6 +1835,21 @@ mod tests {
         }
         assert_eq!(SSHD_BANNER, b"SSH-2.0-reemplazo_0.1\r\n");
         assert_eq!(SSHD_BANNER.len(), 23);
-        assert_eq!(SSHD_HOST_PORT, 2222);
+        // The lanes forward to the port that the service has, and the kernel's
+        // client dials the forward.
+        assert_eq!(SSHD_GUEST_PORT, 22);
+        let has = |file: &str, line: String| {
+            assert!(
+                crate::f15_pins::tests::code(file).contains(&line),
+                "{file}: {line}"
+            );
+        };
+        for file in ["kernel/src/sshd.rs", "user/sshd/src/main.rs"] {
+            has(file, format!("const LISTEN_PORT: u16 = {SSHD_GUEST_PORT};"));
+        }
+        has(
+            "kernel/src/ssh.rs",
+            format!("const SSHD_PROBE_PORT: u16 = {SSHD_HOST_PORT};"),
+        );
     }
 }

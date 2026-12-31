@@ -14,7 +14,7 @@ use crate::disk::write_disk_image;
 use crate::lane_common::{
     MarkerAction, SMOKE_USER_TIMEOUT, boot_assert, monitor_port, spawn_line_reader, vm_container,
 };
-use crate::lane_ssh::{run_openssh_interop, run_openssh_sh};
+use crate::lane_ssh::{SSHD_GUEST_PORT, SSHD_HOST_PORT, run_openssh_interop, run_openssh_sh};
 use crate::qemu::{qemu_std_args_ex, qemu_std_args_fw, rm_container};
 use crate::{TOOLS_IMAGE, sh};
 
@@ -328,10 +328,10 @@ fn smoke_user_std(root: &Path) -> bool {
 /// `cargo xtask hwtest` — prove the **hardware bring-up path** in
 /// QEMU: the ISO carries the `sshd` multiboot2 module, so the kernel
 /// skips the smoke chain, takes a static address (plus the slirp one,
-/// so `hostfwd` reaches it), serves sshd on guest :2222 and serves
+/// so `hostfwd` reaches it), serves sshd on guest :22 and serves
 /// **netlog** on guest :2224 (the serial ring over TCP); xtask then
 /// runs the container's **real OpenSSH client** through
-/// `hostfwd=tcp:0.0.0.0:2223-:2222` and requires the exec output,
+/// `hostfwd=tcp:0.0.0.0:2223-:22` and requires the exec output,
 /// and connects to `hostfwd=tcp:0.0.0.0:2224-:2224` to require the
 /// known boot lines out of the netlog stream (`hwtest: netlog PASS
 /// — <n> bytes`). Both are required for this harness to PASS. The
@@ -352,9 +352,12 @@ pub(crate) fn hwtest(root: &Path) -> bool {
         &format!("tcp:127.0.0.1:{},server,nowait", monitor_port(root)),
         "stdio",
         // Two forwards on the same slirp netdev: the sshd repro
-        // harness (:2223 → guest :2222) and netlog (:2224 → guest
+        // harness (:2223 → guest :22) and netlog (:2224 → guest
         // :2224, the serial ring over TCP).
-        &[("0.0.0.0", 2223, 2222), ("0.0.0.0", 2224, 2224)],
+        &[
+            ("0.0.0.0", SSHD_HOST_PORT, SSHD_GUEST_PORT),
+            ("0.0.0.0", 2224, 2224),
+        ],
     );
     let mut docker_args: Vec<String> = vec![
         "run".into(),

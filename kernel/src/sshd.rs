@@ -14,4 +14,4 @@ pub(crate) use ring3::{
 };
 
 /// The port the service listens on (`LISTEN_PORT` in `user/sshd`).
-pub(crate) const LISTEN_PORT: u16 = 2222;
+pub(crate) const LISTEN_PORT: u16 = 22;

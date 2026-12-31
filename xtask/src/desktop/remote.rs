@@ -17,7 +17,7 @@ use super::screen::{self, View};
 use super::video::{Console, Place, boot};
 use super::*;
 use crate::account_mock::{self, GOOD, OLD_CREDENTIAL, TYPED};
-use crate::lane_ssh::{self, SHOT_PORT, SSH_REBOOT_SERIAL, SSHD_HOST_PORT};
+use crate::lane_ssh::{self, SHOT_PORT, SSH_REBOOT_SERIAL, SSHD_GUEST_PORT, SSHD_HOST_PORT};
 
 const LABEL: &str = "desktop-ssh";
 const NETLOG_PORT: u16 = 2224;
@@ -202,7 +202,12 @@ fn run(root: &Path, iso_dir: &Path, label: &str, drive: Drive) -> Result<(), Str
     std::fs::write(&logged, &with_region)
         .and_then(|()| std::fs::write(&empty, vec![0; 1 << 20]))
         .map_err(|e| format!("cannot write the disks: {e}"))?;
-    let ports = [SSHD_HOST_PORT, SHOT_PORT, NETLOG_PORT].map(|port| ("0.0.0.0", port, port));
+    let ports = [
+        (SSHD_HOST_PORT, SSHD_GUEST_PORT),
+        (SHOT_PORT, SHOT_PORT),
+        (NETLOG_PORT, NETLOG_PORT),
+    ]
+    .map(|(host, guest)| ("0.0.0.0", host, guest));
     let (program, args, named, mock) = crate::qemu::qemu_invocation_fw(
         root,
         &iso_dir.join("os.iso"),
