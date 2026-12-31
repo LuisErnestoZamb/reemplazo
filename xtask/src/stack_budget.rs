@@ -31,6 +31,10 @@
 //! graph from the per-PID entry points and proves `open_soft` is not
 //! reachable without passing through `on_big_stack` (the switch), so no
 //! per-PID chain can enter the handshake unswitched.
+//!
+//! TEMPORARY (issue #96): the kernel of the temporary install is measured too,
+//! with the same rows, and its install screen, which runs on the boot stack.
+//! See [`install_screen`].
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +50,8 @@ pub(crate) const STOP_THRESHOLD_BYTES: usize = STOP_PERCENT * KERNEL_STACK_BYTES
 const CPU_ENTRY_BYTES: usize = 5 * 8;
 /// One return address per call level.
 const RETURN_ADDRESS_BYTES: usize = 8;
+/// What a stack probe reserves at a time.
+const PROBE_BYTES: usize = 4096;
 /// Worst case for `isr_common`'s `andq $-16, %rsp` after its pushes.
 const ENTRY_ALIGN_SLACK: usize = 15;
 
@@ -917,6 +923,8 @@ const CHAINS: &[ChainSpec] = &[
 struct Function {
     frame: usize,
     callees: BTreeSet<String>,
+    /// The ones it ends in with a jump. The rows only take calls.
+    tails: BTreeSet<String>,
 }
 
 /// Every function in the release disassembly, keyed by canonical name.
@@ -1064,19 +1072,26 @@ fn parse_disassembly(text: &str) -> Result<Tables, String> {
     let mut pushes = 0usize;
     let mut subs = 0usize;
     let mut callees: BTreeSet<String> = BTreeSet::new();
+    let mut tails: BTreeSet<String> = BTreeSet::new();
+    // `%r11` is a copy of `%rsp`: a frame that takes a loop to reserve begins.
+    let mut probe = false;
 
     let flush = |tables: &mut Tables,
                  current: &Option<String>,
                  pushes: usize,
                  subs: usize,
-                 callees: BTreeSet<String>| {
+                 callees: BTreeSet<String>,
+                 tails: BTreeSet<String>| {
         if let Some(name) = current {
             let frame = pushes + subs;
             match tables.functions.get_mut(name) {
                 None => {
-                    tables
-                        .functions
-                        .insert(name.clone(), Function { frame, callees });
+                    let function = Function {
+                        frame,
+                        callees,
+                        tails,
+                    };
+                    tables.functions.insert(name.clone(), function);
                 }
                 Some(existing) => {
                     // Several codegen instances of one canonical name: the
@@ -1084,6 +1099,7 @@ fn parse_disassembly(text: &str) -> Result<Tables, String> {
                     tables.ambiguous.insert(name.clone());
                     existing.frame = existing.frame.max(frame);
                     existing.callees.extend(callees);
+                    existing.tails.extend(tails);
                 }
             }
         }
@@ -1100,10 +1116,12 @@ fn parse_disassembly(text: &str) -> Result<Tables, String> {
                 pushes,
                 subs,
                 std::mem::take(&mut callees),
+                std::mem::take(&mut tails),
             );
             current = Some(canonical_name(name).to_string());
             pushes = 0;
             subs = 0;
+            probe = false;
             continue;
         }
         let Some((mnemonic, operands)) = instruction(line) else {
@@ -1128,6 +1146,14 @@ fn parse_disassembly(text: &str) -> Result<Tables, String> {
             {
                 subs += bytes;
             }
+            // A frame of many pages: `%r11` gets where it ends, and one
+            // `subq $4096, %rsp` runs until there. That one is counted above.
+            if probe
+                && registers.contains("r11")
+                && let Some(bytes) = immediate(operands)
+            {
+                subs += bytes.saturating_sub(PROBE_BYTES);
+            }
         }
         if mnemonic.starts_with("call")
             && let Some(target) = call_target(operands)
@@ -1135,8 +1161,19 @@ fn parse_disassembly(text: &str) -> Result<Tables, String> {
         {
             callees.insert(callee.to_string());
         }
+        if mnemonic.starts_with('j')
+            && let Some(next) = call_target(operands).and_then(owner)
+            && current.as_deref() != Some(next)
+        {
+            tails.insert(next.to_string());
+        }
+        probe = mnemonic.starts_with("mov")
+            && matches!(
+                operands.replace([' ', '%'], "").as_str(),
+                "rsp,r11" | "r11,rsp"
+            );
     }
-    flush(&mut tables, &current, pushes, subs, callees);
+    flush(&mut tables, &current, pushes, subs, callees, tails);
     Ok(tables)
 }
 
@@ -1384,6 +1421,127 @@ fn evaluate_with_threshold(text: &str, threshold: usize) -> Result<BudgetReport,
     })
 }
 
+/// TEMPORARY (issue #96): the screen of the temporary install, which runs on
+/// the boot stack below `kernel_main`.
+const INSTALL_SCREEN: &str = "kernel::install::beside::run";
+const KERNEL_MAIN: &str = "kernel_main";
+/// `stack_bottom` in `kernel/src/entry.S`.
+const BOOT_STACK_BYTES: usize = 128 * 1024;
+/// Half of it: the measure already counts circles whole, but not what is behind
+/// a pointer.
+const BOOT_THRESHOLD_BYTES: usize = BOOT_STACK_BYTES / 2;
+
+/// The install screen, with all it calls.
+#[derive(Debug)]
+struct ScreenReport {
+    /// The largest frame.
+    largest: (String, usize),
+    /// From the top of the boot stack, with a tick at the deepest place.
+    bytes: usize,
+}
+
+impl ScreenReport {
+    fn refusal(&self) -> Option<String> {
+        let (name, frame) = &self.largest;
+        if *frame > STOP_THRESHOLD_BYTES {
+            return Some(format!(
+                "the frame of `{name}` is {frame} B, above {STOP_THRESHOLD_BYTES} B"
+            ));
+        }
+        (self.bytes > BOOT_THRESHOLD_BYTES).then(|| {
+            format!(
+                "it goes {} B down the boot stack, above {BOOT_THRESHOLD_BYTES} B",
+                self.bytes
+            )
+        })
+    }
+}
+
+/// Follow every call and tail jump from [`INSTALL_SCREEN`]. A call through a
+/// pointer has no target in the disassembly, so what is behind one is missing.
+fn install_screen(tables: &Tables) -> Result<ScreenReport, String> {
+    let above = resolve(tables, KERNEL_MAIN)?;
+    resolve(tables, INSTALL_SCREEN)?;
+    if !above.callees.contains(INSTALL_SCREEN) {
+        return Err(format!(
+            "`{KERNEL_MAIN}` does not call `{INSTALL_SCREEN}` in this kernel"
+        ));
+    }
+    let interrupt = [ISR_SYSCALL_STUB, ISR_COMMON, INTERRUPT_DISPATCH, TICK_STACK]
+        .iter()
+        .try_fold(CPU_ENTRY_BYTES + ENTRY_ALIGN_SLACK, |sum, name| {
+            Ok::<_, String>(sum + resolve(tables, name)?.frame + RETURN_ADDRESS_BYTES)
+        })?;
+    let reached = reached_from(tables, INSTALL_SCREEN);
+    let largest = reached
+        .iter()
+        .map(|name| (name.to_string(), tables.functions[*name].frame))
+        .max_by_key(|(_, frame)| *frame)
+        .expect("the screen reaches itself");
+    let all: BTreeMap<_, _> = reached
+        .iter()
+        .map(|name| (*name, reached_from(tables, name)))
+        .collect();
+    let below = deepest(tables, &all, &mut BTreeMap::new(), INSTALL_SCREEN);
+    Ok(ScreenReport {
+        largest,
+        bytes: above.frame + RETURN_ADDRESS_BYTES + below + interrupt,
+    })
+}
+
+fn next_of<'a>(tables: &'a Tables, name: &str) -> impl Iterator<Item = &'a str> {
+    let function = tables.functions.get(name);
+    function
+        .into_iter()
+        .flat_map(|function| function.callees.iter().chain(&function.tails))
+        .map(String::as_str)
+}
+
+/// `root`, and what it ends up calling.
+fn reached_from<'a>(tables: &'a Tables, root: &'a str) -> BTreeSet<&'a str> {
+    let mut pending = vec![root];
+    let mut reached = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if reached.insert(name) {
+            pending.extend(next_of(tables, name));
+        }
+    }
+    reached
+}
+
+/// The bytes that `name` and what it calls can have on the stack. Functions
+/// that call each other in a circle count once each, all of them together.
+fn deepest<'a>(
+    tables: &'a Tables,
+    all: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    known: &mut BTreeMap<&'a str, usize>,
+    name: &'a str,
+) -> usize {
+    if let Some(bytes) = known.get(name) {
+        return *bytes;
+    }
+    let circle: Vec<&str> = all[name]
+        .iter()
+        .copied()
+        .filter(|other| all[other].contains(name))
+        .collect();
+    let own: usize = circle
+        .iter()
+        .map(|member| tables.functions[*member].frame + RETURN_ADDRESS_BYTES)
+        .sum();
+    let below = circle
+        .iter()
+        .flat_map(|member| next_of(tables, member))
+        .filter(|next| !circle.contains(next))
+        .map(|next| deepest(tables, all, known, next))
+        .max()
+        .unwrap_or(0);
+    for member in circle {
+        known.insert(member, own + below);
+    }
+    own + below
+}
+
 /// Production evaluation: the repository's STOP-6 threshold.
 fn evaluate(text: &str) -> Result<BudgetReport, String> {
     evaluate_with_threshold(text, STOP_THRESHOLD_BYTES)
@@ -1420,6 +1578,41 @@ fn disassemble(elf: &Path) -> Result<String, String> {
 /// STOP 6. Wired right after the kernel ISA scan, so it always reads the
 /// artifact `build_kernel` produced.
 pub(crate) fn release_stack_budget(root: &Path) -> bool {
+    built_kernel(root).is_some_and(|text| within_budget(&text))
+}
+
+/// TEMPORARY (issue #96): the same for the kernel with `temporary-install`,
+/// which has to be the one just built, and then its install screen.
+pub(crate) fn temporary_stack_budget(root: &Path) -> bool {
+    println!("xtask check: stack budget of the kernel with `temporary-install`:");
+    let Some(text) = built_kernel(root) else {
+        return false;
+    };
+    if !within_budget(&text) {
+        return false;
+    }
+    let screen = parse_disassembly(&text).and_then(|tables| install_screen(&tables));
+    let refusal = match &screen {
+        Ok(report) => report.refusal(),
+        Err(e) => Some(e.clone()),
+    };
+    if let Some(e) = refusal {
+        eprintln!("xtask check: stack budget gate FAILED — the install screen: {e}");
+        return false;
+    }
+    if let Ok(report) = screen {
+        println!(
+            "xtask check: stack budget of the install screen PASSED — largest frame {} B \
+             of {STOP_THRESHOLD_BYTES} B (`{}`), {} B of {BOOT_THRESHOLD_BYTES} B down the \
+             boot stack",
+            report.largest.1, report.largest.0, report.bytes
+        );
+    }
+    true
+}
+
+/// The disassembly of the kernel that was built last.
+fn built_kernel(root: &Path) -> Option<String> {
     let elf = root.join("target/x86_64-unknown-none/release/kernel");
     if !elf.is_file() {
         eprintln!(
@@ -1427,19 +1620,21 @@ pub(crate) fn release_stack_budget(root: &Path) -> bool {
              (build_kernel must run first)",
             elf.display()
         );
-        return false;
+        return None;
     }
-    let text = match disassemble(&elf) {
-        Ok(text) => text,
-        Err(e) => {
+    disassemble(&elf)
+        .inspect_err(|e| {
             eprintln!(
                 "xtask check: stack budget gate FAILED for {}: {e}",
                 elf.display()
             );
-            return false;
-        }
-    };
-    let report = match evaluate(&text) {
+        })
+        .ok()
+}
+
+/// Measure the rows and say them.
+fn within_budget(text: &str) -> bool {
+    let report = match evaluate(text) {
         Ok(report) => report,
         Err(e) => {
             eprintln!("xtask check: stack budget gate FAILED: {e}");
@@ -1693,6 +1888,110 @@ mod tests {
 ";
         let tables = parse_disassembly(text).expect("parses");
         assert_eq!(tables.functions["demo::f"].frame, 8 + 4096 + 88);
+    }
+
+    /// Above 4 pages LLVM reserves in a loop. Counting its body once hid a
+    /// frame of 49 KiB in the temporary install (issue #96).
+    #[test]
+    fn a_frame_reserved_in_a_loop_is_counted_whole() {
+        let text = "\
+0000000000001000 <demo::f>:
+  1000:\tpushq\t%rbp
+  1001:\tmovq\t%rsp, %r11
+  1004:\tsubq\t$49152, %r11            # imm = 0xC000
+  100b:\tsubq\t$4096, %rsp             # imm = 0x1000
+  1012:\tmovq\t$0, (%rsp)
+  101a:\tcmpq\t%r11, %rsp
+  101d:\tjne\t0x100b <demo::f+0xb>
+  101f:\tsubq\t$40, %rsp
+  1023:\tsubq\t$64, %r11
+  1027:\tretq
+";
+        let tables = parse_disassembly(text).expect("parses");
+        assert_eq!(tables.functions["demo::f"].frame, 8 + 49_152 + 40);
+        assert!(tables.functions["demo::f"].tails.is_empty());
+    }
+
+    /// The screen, one deep branch with a circle in it, and a shallow one.
+    fn screen(leaf: usize) -> Result<ScreenReport, String> {
+        let fake = |name, sub, calls| Fake {
+            name,
+            pushes: 0,
+            sub,
+            calls,
+        };
+        let text = synthetic(&[
+            fake(ISR_COMMON, 120, &[]),
+            fake(ISR_SYSCALL_STUB, 16, &[]),
+            fake(INTERRUPT_DISPATCH, 100, &[]),
+            fake(TICK_STACK, 100, &[]),
+            fake(KERNEL_MAIN, 1000, &[INSTALL_SCREEN]),
+            fake(INSTALL_SCREEN, 200, &["demo::a", "demo::leaf"]),
+            fake("demo::a", 300, &["demo::b"]),
+            fake("demo::b", 400, &["demo::a", "demo::c"]),
+            fake("demo::c", 500, &[]),
+            fake("demo::leaf", leaf, &[]),
+        ]);
+        install_screen(&parse_disassembly(&text)?)
+    }
+
+    #[test]
+    fn the_install_screen_is_measured_down_to_its_deepest_call() {
+        let interrupt = 40 + 15 + 120 + 16 + 100 + 100 + 4 * 8;
+        let report = screen(50).unwrap();
+        assert_eq!(report.largest, ("demo::c".into(), 500));
+        assert_eq!(
+            report.bytes,
+            1000 + 200 + 300 + 400 + 500 + 5 * 8 + interrupt
+        );
+        assert_eq!(report.refusal(), None);
+        // One frame is enough to refuse it, and so are many small ones.
+        assert_eq!(screen(STOP_THRESHOLD_BYTES).unwrap().refusal(), None);
+        let refusal = screen(STOP_THRESHOLD_BYTES + 1).unwrap().refusal();
+        assert!(refusal.unwrap().contains("demo::leaf"));
+        let deep = |bytes| ScreenReport {
+            largest: (String::new(), 0),
+            bytes,
+        };
+        assert_eq!(deep(BOOT_THRESHOLD_BYTES).refusal(), None);
+        assert!(deep(BOOT_THRESHOLD_BYTES + 1).refusal().is_some());
+        // A kernel without the screen is not one that passes.
+        let normal = parse_disassembly(&Fixture::baseline().text()).unwrap();
+        assert!(install_screen(&normal).is_err());
+    }
+
+    #[test]
+    fn a_jump_to_another_function_is_followed() {
+        let text = "\
+0000000000001000 <demo::f>:
+  1000:\tjne\t0x1010 <demo::f+0x10>
+  1010:\tjmp\t0x2000 <demo::g>
+0000000000002000 <demo::g>:
+  2000:\tretq
+";
+        let tables = parse_disassembly(text).expect("parses");
+        assert!(tables.functions["demo::f"].callees.is_empty());
+        assert_eq!(
+            reached_from(&tables, "demo::f"),
+            BTreeSet::from(["demo::f", "demo::g"])
+        );
+    }
+
+    #[test]
+    fn the_boot_stack_is_the_one_of_entry_s() {
+        let entry = include_str!("../../kernel/src/entry.S");
+        assert!(entry.contains(&format!("stack_bottom: .skip {BOOT_STACK_BYTES}\n")));
+    }
+
+    /// The other kernel is built last, because what follows takes that one.
+    #[test]
+    fn check_measures_both_kernels() {
+        let build = include_str!("build.rs");
+        let at = |text: &str| build.find(text).unwrap_or_else(|| panic!("no {text}"));
+        let temporary = at("&& stack_budget::temporary_stack_budget(root)");
+        assert!(at("&& build_temporary_kernel(root)") < temporary);
+        assert!(temporary < at("&& build_kernel(root)\n"));
+        assert!(at("&& build_kernel(root)\n") < at("&& stack_budget::release_stack_budget(root)"));
     }
 
     #[test]

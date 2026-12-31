@@ -535,6 +535,8 @@ pub(crate) fn check(root: &Path) -> bool {
         )
         && check_ring3_builds(root)
         && driver_module::check(root)
+        && build_temporary_kernel(root)
+        && stack_budget::temporary_stack_budget(root)
         && build_kernel(root)
         && stdhello_test::kernel_isa_scan(root)
         && stack_budget::release_stack_budget(root)
@@ -546,6 +548,14 @@ pub(crate) fn check(root: &Path) -> bool {
     // The stack budget gate reads the same release artifact: its frames
     // and call edges are measured from the binary, never transcribed
     // (D1b's F2-2), so a real codegen regression cannot pass it.
+}
+
+/// TEMPORARY (issue #96): build the kernel of [`iso_temporary`], in the place of
+/// the other one.
+fn build_temporary_kernel(root: &Path) -> bool {
+    let args = "build -p kernel --release --target x86_64-unknown-none \
+                --features temporary-install";
+    sh(root, "cargo", &args.split_whitespace().collect::<Vec<_>>())
 }
 
 /// TEMPORARY (issue #96): lint the kernel of [`iso_temporary`].
@@ -1128,23 +1138,7 @@ const TEMPORARY_MODULES: &str = "EXTRA_MODULES=vbe ext2 configfile regexp test";
 /// `target/reemplazo-temporary.iso`. For the operator's own computer, until the
 /// permanent install is decided.
 pub(crate) fn iso_temporary(root: &Path) -> bool {
-    if !iso_user(root) {
-        return false;
-    }
-    if !sh(
-        root,
-        "cargo",
-        &[
-            "build",
-            "-p",
-            "kernel",
-            "--release",
-            "--target",
-            "x86_64-unknown-none",
-            "--features",
-            "temporary-install",
-        ],
-    ) {
+    if !iso_user(root) || !build_temporary_kernel(root) {
         return false;
     }
     let boot = root.join("target/iso-root/boot");
