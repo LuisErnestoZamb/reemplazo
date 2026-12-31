@@ -55,7 +55,7 @@ struct Case {
     files: &'static str,
     /// Then a key for TESTAPP, and what it says it did.
     command: Option<(&'static str, &'static str)>,
-    /// What is left on the disk, besides the seeds and TESTAPP's own files:
+    /// What is left on the disk, besides the seeds, `/remote` and TESTAPP's own files:
     /// paths and contents.
     left: &'static [(&'static str, &'static str)],
 }
@@ -82,7 +82,7 @@ const CASES: [Case; 3] = [
         dhcp: Some("dhcp: no answer"),
         types: "two-",
         stalls: None,
-        files: "files: 7 loaded from ide0, 0 damaged copies",
+        files: "files: 8 loaded from ide0, 0 damaged copies",
         command: Some(("down", "testapp: deleted /DOC/README.TXT")),
         left: &[("/DOC", "")],
     },
@@ -94,7 +94,7 @@ const CASES: [Case; 3] = [
         dhcp: None,
         types: "three-",
         stalls: None,
-        files: "files: 6 loaded from ide0, 1 damaged copies",
+        files: "files: 7 loaded from ide0, 1 damaged copies",
         command: None,
         left: &[("/DOC", "")],
     },
@@ -162,7 +162,7 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
                 .left
                 .iter()
                 .chain(&SEEDS)
-                .chain(&[("/APP", ""), ("/APP/TESTAPP", "")])
+                .chain(&[("/APP", ""), ("/APP/TESTAPP", ""), ("/remote", "")])
                 .map(|(path, data)| (path.to_string(), data.as_bytes().to_vec()))
                 .collect();
             want.insert(NOTES.into(), notes.clone().into_bytes());

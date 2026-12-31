@@ -19,6 +19,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use mmpolicy::access;
+use mmpolicy::remote::ROOT;
 
 use super::syscall::{EEXIST, EINVAL, ENOENT, ENOTDIR, ENOTEMPTY, EPERM};
 
@@ -313,6 +314,16 @@ pub fn finish_restore(new: bool) {
     } else if !INIT.swap(true, Ordering::Relaxed) && find(b"/DOC").is_none() {
         // The editor lists this one, so it comes back even if it was removed.
         seed(b"/DOC", Kind::Dir, b"");
+    }
+}
+
+/// Make the folder of the SSH sessions when nothing has its name. It stays empty:
+/// what is in it is what the person put there to share, and nothing of the system
+/// belongs to that. `false` when there is no directory with that name after all.
+pub fn make_remote_root() -> bool {
+    match lookup(ROOT) {
+        Ok(slot) => kind(slot) == Some(Kind::Dir),
+        Err(_) => mkdir(ROOT).is_ok(),
     }
 }
 

@@ -175,6 +175,11 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
         vfs::reserve(slot);
     }
     vfs::finish_restore(store.is_new());
+    // Only here, on the disk that keeps this system's files: without one there is
+    // no such folder, and an SSH session has no files at all.
+    if !vfs::make_remote_root() {
+        serial_println!("files: no place for /remote, SSH sessions have no files");
+    }
     serial_println!(
         "files: {count} loaded from {id}, {} damaged copies",
         store.damaged()
