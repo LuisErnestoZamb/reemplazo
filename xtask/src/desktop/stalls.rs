@@ -303,9 +303,13 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
     desk.line(mark, "desktop: TESTAPP crashed")?;
     desk.crashed(CRASHED);
     desk.back_to_plus()?;
-    same_memory("abandoned", desk.returned(mark)?, alone)?;
+    // Only "0 kept" for TESTAPP here, not the count of free frames: the orphan
+    // may still be in a disk read, and its memory comes back at the first reap
+    // after that.
+    desk.returned(mark)?;
     throttle(desk, FAST)?;
-    // The next program loads after the orphan is done with the disk.
+    // The next program loads after the orphan is done with the disk. By the
+    // time it closes, every frame must be back: a real leak fails here.
     open(desk, "opens-after-abandoned", notes)?;
     same_memory("after-abandoned", desk.close_tab(1)?, alone)?;
 
