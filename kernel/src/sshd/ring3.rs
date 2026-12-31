@@ -78,6 +78,14 @@ pub(crate) fn may_bind(pid: u32, port: u16) -> bool {
     mmpolicy::remote::may_bind(service, pid, &trusted, port)
 }
 
+/// The folder that `pid` takes for the whole volume, when it is the service: its
+/// sessions see nothing outside it. The service cannot change that, and it keeps
+/// it for as long as it lives. `None` for every other process.
+pub(crate) fn session_root(pid: u32) -> Option<&'static [u8]> {
+    let service = SERVICE_PID.load(Ordering::Acquire);
+    (service != NO_PID && service == pid).then_some(mmpolicy::remote::ROOT)
+}
+
 /// Stage the boot's key material for the service's one ABI-77 read.
 fn stage_keys(cfg: &ServerConfig) {
     // SAFETY: no reader exists: `SERVICE_PID` names nobody, or a service that

@@ -133,7 +133,7 @@ mod tests {
             let body = block_after(&fs, call, "fs.rs");
             assert!(index_of(body, check, call) < index_of(body, "vfs::check_parent(", call));
         }
-        let directory = block_after(&fs, "fn directory_path<", "fs.rs");
+        let directory = block_after(&fs, "fn directory_path(", "fs.rs");
         let check = index_of(directory, "access::check(path)?;", "directory_path");
         assert!(check < index_of(directory, "vfs::check_parent(", "directory_path"));
         for (call, act) in [
@@ -161,6 +161,49 @@ mod tests {
         let program = block_after(&launch, "fn program(", "launch.rs");
         let wait = index_of(program, "access::wait_for_roots(", "program");
         assert!(wait < index_of(program, "turn::dying()", "program"));
+    }
+
+    /// Every path of an SSH session becomes one of its folder before anything
+    /// looks at it, and the service starts no program.
+    #[test]
+    fn an_ssh_session_has_only_its_folder() {
+        let fs = code("kernel/src/userland/fs.rs");
+        for (call, resolve, check) in [
+            ("fn sys_open(", "access::resolve(bytes,", "open_root(flags)"),
+            ("fn sys_unlink(", "access::resolve(path,", "access::check("),
+            ("fn sys_rename(", "access::resolve(old,", "access::check("),
+            ("fn sys_rename(", "access::resolve(new,", "access::check("),
+            ("fn directory_path(", "access::resolve(", "access::check("),
+        ] {
+            let body = block_after(&fs, call, "fs.rs");
+            assert!(index_of(body, resolve, call) < index_of(body, check, call));
+        }
+        // No other call of this file takes a path.
+        assert_eq!(fs.matches("userptr::validated_slice(").count(), 6);
+        let rmdir = block_after(&fs, "fn sys_rmdir(", "fs.rs");
+        let refused = index_of(rmdir, "access::check_remove(path)", "sys_rmdir");
+        assert!(refused < index_of(rmdir, "vfs::rmdir(path)", "sys_rmdir"));
+
+        let access = code("kernel/src/userland/access.rs");
+        let check = block_after(&access, "fn check(", "access.rs");
+        let session = index_of(check, "sshd::session_root(pid)", "check");
+        assert!(session < index_of(check, "is_desktop(pid) ||", "check"));
+
+        let spawn = code("kernel/src/userland/spawn.rs");
+        for (call, act) in [
+            ("fn sys_spawn(", "hello_bytes()"),
+            ("fn spawn_path(", "in_store(path)"),
+        ] {
+            let body = block_after(&spawn, call, "spawn.rs");
+            let refused = index_of(body, "access::check_spawn()", call);
+            assert!(refused < index_of(body, act, call));
+        }
+
+        // The remote commands know no other way to a file.
+        let exec = code("kernel/src/sshd/exec.rs");
+        for way in ["vfs", "crate::fs", "userland::fs", "fat::", "read_sectors"] {
+            assert!(!exec.contains(way), "exec.rs: {way}");
+        }
     }
 
     /// The slot of an open directory or of one with files is never given away,

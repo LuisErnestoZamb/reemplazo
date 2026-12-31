@@ -4,14 +4,19 @@
 //! block (`slots.rs`). A program begins without any, and only the desktop gives
 //! or takes them. The desktop itself, which nobody started, may use every file.
 //! A program that another program starts gets none.
+//!
+//! The SSH service is the exception: its sessions take the folder `/remote` for
+//! the whole volume. [`resolve`] turns their paths into the volume's, whatever the
+//! service, which runs in ring 3, checks itself.
 
-use mmpolicy::access::{ROOT_CAP, Refused, is_app_dir};
+use mmpolicy::access::{ROOT_CAP, Refused, is_app_dir, is_below};
 use mmpolicy::priority::Wake;
+use mmpolicy::remote;
 
 use super::driver_work::is_desktop;
-use super::syscall::{EINVAL, ENOMEM, EPERM};
+use super::syscall::{EINVAL, ENOENT, ENOMEM, EPERM};
 use super::{sched, slots, turn, userptr, vfs};
-use crate::{clock, pit};
+use crate::{clock, pit, sshd};
 
 /// `fs_grant(pid: u64, root: *const u8, root_len: u64) -> 0` (89).
 pub const NR_FS_GRANT: u64 = 89;
@@ -22,11 +27,55 @@ pub const NR_FS_REVOKE: u64 = 90;
 /// goes on without any file.
 const GRANT_MS: u64 = 2_000;
 
-/// `EPERM` when the current process may not use `path`.
+/// Room for a path that [`resolve`] writes.
+pub(super) type Place = [u8; vfs::MAX_PATH];
+pub(super) const NO_PLACE: Place = [0; vfs::MAX_PATH];
+
+/// The path on the volume of what the current process calls `path`: the same one,
+/// except in an SSH session. There `ENOENT` is the answer to all that is outside
+/// its folder, and to everything while the folder is not there.
+#[inline(never)]
+pub(super) fn resolve<'a>(path: &'a [u8], place: &'a mut Place) -> Result<&'a [u8], i64> {
+    let Some(root) = sshd::session_root(sched::current_pid()) else {
+        return Ok(path);
+    };
+    let there = vfs::lookup(root).ok().and_then(vfs::kind);
+    if there != Some(vfs::Kind::Dir) {
+        return Err(ENOENT);
+    }
+    remote::resolve(root, path, place).map_err(|refused| match refused {
+        remote::Refused::Outside => ENOENT,
+        remote::Refused::Invalid => EINVAL,
+    })
+}
+
+/// `ENOENT` in an SSH session: no program is in its folder.
+pub(super) fn check_spawn() -> Result<(), i64> {
+    match sshd::session_root(sched::current_pid()) {
+        Some(_) => Err(ENOENT),
+        None => Ok(()),
+    }
+}
+
+/// `EPERM` for the folder of an SSH session itself, which it may not remove.
+pub(super) fn check_remove(path: &[u8]) -> Result<(), i64> {
+    match sshd::session_root(sched::current_pid()) {
+        Some(root) if root == path => Err(EPERM),
+        _ => Ok(()),
+    }
+}
+
+/// `EPERM` when the current process may not use `path`, which [`resolve`] gave.
 #[inline(never)]
 pub(super) fn check(path: &[u8]) -> Result<(), i64> {
     vfs::validate_path(path)?;
     let pid = sched::current_pid();
+    // Before the others: neither a root from the desktop nor being the only
+    // process gives a session more than its folder.
+    if let Some(root) = sshd::session_root(pid) {
+        let inside = path == root || is_below(root, path);
+        return if inside { Ok(()) } else { Err(ENOENT) };
+    }
     let allowed = is_desktop(pid) || slots::with_roots(pid, |r| r.allows(path)).unwrap_or(false);
     if allowed { Ok(()) } else { Err(EPERM) }
 }

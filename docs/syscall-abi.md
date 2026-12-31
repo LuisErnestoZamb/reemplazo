@@ -607,6 +607,15 @@ the table above records.
   (`kernel/src/userland/access.rs`). An open descriptor keeps working after a
   90, and `readdir` and `stat` take descriptors. A process that nobody started, as the
   desktop, may use every file.
+  The SSH service is the exception, whoever started it. Its sessions take the folder
+  `/remote` for the whole volume: the kernel reads every path of the calls above as
+  one below it, so `/` is `/remote`, which it may open and list but not remove, and
+  `/DOC` is `/remote/DOC`. Here `.` and `..` are resolved, and a path that would
+  leave the folder, or does not begin with `/`, is `ENOENT`, as is every path while
+  there is no such folder. A root from 89 gives it nothing more, and `spawn`,
+  `spawn_path` and `spawn_stdio` are `ENOENT` for it. The kernel makes `/remote`,
+  empty, when it loads the files of a disk that has none; without such a disk there
+  is no folder.
   The desktop gives each program `/APP/<NAME>` as soon as 57 answers, and a program
   that the desktop starts waits up to 2 s for it before its first instruction. The
   kernel makes that directory with the first file in it. Any other folder needs the

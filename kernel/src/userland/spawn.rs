@@ -577,7 +577,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
         Ok(b) => b,
         Err(e) => return e,
     };
-    if let Err(e) = vfs::validate_path(path) {
+    if let Err(e) = vfs::validate_path(path).and_then(|()| super::access::check_spawn()) {
         return e;
     }
     // Only registered executable module names are spawnable (UAL-9
@@ -807,6 +807,7 @@ fn spawn_path(
     let record = free_record().ok_or(ENOMEM)?;
     let path = userptr::validated_slice(path_ptr, path_len as usize)?;
     vfs::validate_path(path)?;
+    super::access::check_spawn()?;
     let stack_size = memory::stack_size_now();
     let argv = user_argv(argv_ptr, argv_len, stack_size)?;
     let parent = current_pid();

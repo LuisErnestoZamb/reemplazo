@@ -220,6 +220,11 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
         Ok(b) => b,
         Err(e) => return e,
     };
+    let mut place = access::NO_PLACE;
+    let bytes = match access::resolve(bytes, &mut place) {
+        Ok(bytes) => bytes,
+        Err(errno) => return errno,
+    };
     // First, so that the answer does not tell what exists.
     // The root is refused before the path is validated: `/` is not an entry.
     if bytes == b"/" {
@@ -433,6 +438,11 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> i64 {
         Ok(bytes) => bytes,
         Err(errno) => return errno,
     };
+    let mut place = access::NO_PLACE;
+    let path = match access::resolve(path, &mut place) {
+        Ok(path) => path,
+        Err(errno) => return errno,
+    };
     if let Err(errno) = access::check(path) {
         return errno;
     }
@@ -454,11 +464,11 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> i64 {
 
 /// The path of `fs_mkdir` or `fs_rmdir`, which this process may use and which
 /// has no file on the way to it.
-fn directory_path<'a>(ptr: u64, len: u64) -> Result<&'a [u8], i64> {
+fn directory_path(ptr: u64, len: u64, place: &mut access::Place) -> Result<&[u8], i64> {
     if len == 0 || len > vfs::MAX_PATH as u64 {
         return Err(EINVAL);
     }
-    let path = userptr::validated_slice(ptr, len as usize)?;
+    let path = access::resolve(userptr::validated_slice(ptr, len as usize)?, place)?;
     access::check(path)?;
     // The path is good, so this refuses only a file where a directory must be.
     vfs::check_parent(path).map_err(|_| ENOTDIR)?;
@@ -467,7 +477,8 @@ fn directory_path<'a>(ptr: u64, len: u64) -> Result<&'a [u8], i64> {
 
 #[inline(never)]
 fn sys_mkdir(path_ptr: u64, path_len: u64) -> i64 {
-    match directory_path(path_ptr, path_len).and_then(vfs::mkdir) {
+    let mut place = access::NO_PLACE;
+    match directory_path(path_ptr, path_len, &mut place).and_then(vfs::mkdir) {
         Ok(slot) => {
             storage::forget_name(slot);
             stored(storage::commit(Some(slot)))
@@ -478,10 +489,14 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> i64 {
 
 #[inline(never)]
 fn sys_rmdir(path_ptr: u64, path_len: u64) -> i64 {
-    let path = match directory_path(path_ptr, path_len) {
+    let mut place = access::NO_PLACE;
+    let path = match directory_path(path_ptr, path_len, &mut place) {
         Ok(path) => path,
         Err(errno) => return errno,
     };
+    if let Err(errno) = access::check_remove(path) {
+        return errno;
+    }
     let slot = match vfs::lookup(path) {
         Ok(slot) => slot,
         Err(errno) => return errno,
@@ -510,6 +525,16 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> i64 {
     };
     let new = match userptr::validated_slice(new_ptr, new_len as usize) {
         Ok(bytes) => bytes,
+        Err(errno) => return errno,
+    };
+    let mut places = [access::NO_PLACE; 2];
+    let [old_place, new_place] = &mut places;
+    let old = match access::resolve(old, old_place) {
+        Ok(path) => path,
+        Err(errno) => return errno,
+    };
+    let new = match access::resolve(new, new_place) {
+        Ok(path) => path,
         Err(errno) => return errno,
     };
     if let Err(errno) = access::check(old).and_then(|()| access::check_new(new)) {

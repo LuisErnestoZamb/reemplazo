@@ -90,7 +90,7 @@ impl Roots {
 /// An absolute path with one way to write it: no empty component (so no slash
 /// at the end, and not `/` alone), no `.` nor `..`, and only the bytes that the
 /// volume takes.
-fn is_normal(path: &[u8]) -> bool {
+pub(crate) fn is_normal(path: &[u8]) -> bool {
     let plain = |byte: &u8| byte.is_ascii_graphic() && *byte != b'\\';
     path.strip_prefix(b"/").is_some_and(|rest| {
         rest.iter().all(plain)
@@ -106,7 +106,8 @@ pub fn is_below(dir: &[u8], path: &[u8]) -> bool {
     path != dir && covers(dir, path)
 }
 
-fn covers(root: &[u8], path: &[u8]) -> bool {
+/// Is `path` the directory `root` or below it?
+pub(crate) fn covers(root: &[u8], path: &[u8]) -> bool {
     path.strip_prefix(root)
         .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
 }

@@ -1,4 +1,9 @@
 //! The commands an authenticated SSH session may run, through ABI 80.
+//!
+//! None of them opens a file, and a session has no more of the volume than
+//! `/remote`. One that takes a path has to ask `userland::access::resolve` for
+//! its place first, as the file system calls do: the current process is still the
+//! service here.
 
 use alloc::string::ToString;
 
