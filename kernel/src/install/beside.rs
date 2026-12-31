@@ -1,24 +1,27 @@
-//! TEMPORARY (issue #96, feature `temporary-install`): install in the free
-//! space of a disk that has Debian, so that the operator can go back if this
-//! system fails. It is not a feature of the system: no image for people has it,
+//! TEMPORARY (issue #96, feature `temporary-install`): install on a disk that
+//! has Debian, so that the operator can go back if this system fails. It is not a feature of the system: no image for people has it,
 //! and this file goes away when the permanent install is decided.
 //!
-//! What it writes, and nothing else: new partitions in the largest free range,
-//! their entries in the GPT (the ones there stay byte by byte), `core.img` in
-//! the `bios_grub` partition that Debian's GRUB used, and the boot sector.
-//! Everything goes into the free space first and is read back; only then does
-//! the table name it, and the boot code goes last. Until the boot code, Debian
-//! starts as before.
+//! Where: in the partition called `reemplazo-temp`, if the operator made one.
+//! It has to be empty, and then the table does not change at all: the system,
+//! the files and the drivers are pieces of that partition, and [`own_parts`]
+//! finds them. With that name on the disk and any doubt about it, nothing is
+//! installed. Only without that name: in new partitions, in the largest free
+//! range, and the entries of the GPT that are there stay byte by byte.
+//!
+//! What else it writes: `core.img` in the `bios_grub` partition that Debian's
+//! GRUB used, and the boot sector. The boot code goes last, after everything
+//! was read back. Until then, Debian starts as before.
 //!
 //! # Going back
 //!
 //! It needs none of this project's code. `/ROLLBACK.TXT` on the new partition
-//! has the numbers and the sectors of what was created, and the commands with
+//! has the numbers and the sectors of what was created or used, and the commands with
 //! those numbers. From Debian, as root, with DISK the whole disk:
 //!
-//! 1. copy `/OLDSTART.BIN` and `/ROLLBACK.TXT` from the partition `system`,
+//! 1. copy `/OLDSTART.BIN` and `/ROLLBACK.TXT` from the system's partition,
 //! 2. `grub-install --target=i386-pc DISK` and `update-grub`: Debian's own boot,
-//! 3. `sgdisk -d N` for each line `created N`,
+//! 3. `sgdisk -d N` for each line `created N` or `used N`,
 //! 4. `dd if=OLDSTART.BIN of=DISK bs=1 skip=446 seek=446 count=64
 //!    conv=notrunc,fsync`: the boot sector's own table, as it was.
 
@@ -26,7 +29,8 @@ use alloc::{format, string::String, vec::Vec};
 
 use fat::BlockDevice;
 use mmpolicy::rollback::{
-    MAGIC, MAGIC_AT, MENU_FILE, OLD_START_FILE, RECORD_FILE, Range, magic_sum, menu, record,
+    MAGIC, MAGIC_AT, MENU_FILE, OLD_START_FILE, PARTITION_NAME, Place, RECORD_FILE, Range,
+    magic_sum, menu, record,
 };
 
 use super::disk::{
@@ -47,7 +51,8 @@ const SYSTEM_GUID: Guid = Guid::from_bytes([0xC2; 16]);
 const FILES_GUID: Guid = Guid::from_bytes([0xC3; 16]);
 const DRIVERS_GUID: Guid = Guid::from_bytes([0xC4; 16]);
 
-type Created = (&'static str, Range);
+/// What a piece is for, and where it is.
+type Piece = (&'static str, Range);
 
 /// All that will be written, decided before the first write.
 struct Plan {
@@ -57,9 +62,78 @@ struct Plan {
     kept: Vec<Range>,
     /// The ones of `kept` with an ext filesystem.
     others: Vec<u32>,
-    /// The system's is the first one.
+    /// The partition that was there for this. Without it, `new` has the ones to
+    /// add to the table.
+    used: Option<Range>,
     new: Vec<Partition>,
-    created: Vec<Created>,
+    /// The system's is the first one.
+    pieces: Vec<Piece>,
+}
+
+/// First and last sector of each piece of the partition [`PARTITION_NAME`].
+pub(crate) struct Parts {
+    pub(crate) system: (u32, u32),
+    pub(crate) files: (u32, u32),
+    pub(crate) drivers: (u32, u32),
+}
+
+/// How the partition is divided. It depends only on its limits, because nothing
+/// on the disk says it.
+fn divide(first: u64, last: u64) -> Option<Parts> {
+    let rest = [P3_SECTORS, drivers_sectors(last.checked_sub(first)?)];
+    let (system, [files, drivers]) =
+        gptwire::place((first, last), ALIGN, (SYSTEM_MIN, P2_MAX_SECTORS), rest)?;
+    // The driver takes 32-bit sector numbers.
+    let run = |(a, b)| Some((u32::try_from(a).ok()?, u32::try_from(b).ok()?));
+    Some(Parts {
+        system: run(system)?,
+        files: run(files?)?,
+        drivers: run(drivers?)?,
+    })
+}
+
+fn drivers_sectors(room: u64) -> u64 {
+    use driver_wire::store::{LARGE_DISK_SECTORS, LARGE_SECTORS, SMALL_SECTORS};
+    u64::from(if room >= LARGE_DISK_SECTORS {
+        LARGE_SECTORS
+    } else {
+        SMALL_SECTORS
+    })
+}
+
+/// The pieces of the partition [`PARTITION_NAME`] of `disk`, once this install
+/// put its magic there. The name alone says nothing about what is inside.
+pub(crate) fn own_parts(disk: &ata::Disk) -> Option<Parts> {
+    let part = gptwire::named(&GptDev(disk), PARTITION_NAME).ok()?;
+    let mut boot = [0u8; 512];
+    (read_sector_at(disk, part.first_lba, &mut boot) && has_magic(&boot))
+        .then(|| divide(part.first_lba, part.last_lba))?
+}
+
+fn has_magic(boot: &[u8; 512]) -> bool {
+    boot[MAGIC_AT..][..MAGIC.len()] == *MAGIC && boot[MAGIC_AT + MAGIC.len()] == magic_sum()
+}
+
+/// The empty partition [`PARTITION_NAME`]. `None` when no partition has that
+/// name; any other doubt is an error, never a reason to install elsewhere.
+fn prepared(disk: &ata::Disk) -> Result<Option<Range>, String> {
+    use gptwire::Unfit;
+    let why = match gptwire::empty_named(&GptDev(disk), PARTITION_NAME) {
+        Ok(part) => {
+            return Ok(Some(Range {
+                number: part.number,
+                first: part.first_lba,
+                last: part.last_lba,
+            }));
+        }
+        Err(Unfit::Missing) => return Ok(None),
+        Err(Unfit::Disk(e)) => format!("no se puede leer: {e:?}"),
+        Err(Unfit::Repeated) => "hay mas de una con ese nombre".into(),
+        Err(Unfit::Type) => "no es de tipo Linux (8300)".into(),
+        Err(Unfit::Filesystem(kind)) => format!("ya tiene {kind}"),
+        Err(Unfit::NotEmpty(at)) => format!("no esta vacia: hay algo en su sector {at}"),
+    };
+    Err(format!("la particion {PARTITION_NAME}: {why}"))
 }
 
 /// The screen of the temporary install.
@@ -120,13 +194,21 @@ fn show(entry: &Entry, plan: &Plan) {
     {
         serial_println!("  se queda  {number}: {first}..{last}");
     }
-    for (name, at) in &plan.created {
+    if let Some(at) = &plan.used {
         serial_println!(
-            "  se crea   {}: {}..{} {name}",
+            "  se usa    {}: {}..{} {PARTITION_NAME}, que esta vacia",
             at.number,
             at.first,
             at.last
         );
+    }
+    let verb = if plan.used.is_some() {
+        "  dentro de"
+    } else {
+        "  se crea  "
+    };
+    for (name, at) in &plan.pieces {
+        serial_println!("{verb} {}: {}..{} {name}", at.number, at.first, at.last);
     }
     serial_println!(
         "En {} tambien cambian el sector de arranque y la particion {} (GRUB).",
@@ -218,6 +300,7 @@ fn plan(entry: &Entry, payloads: &Payloads) -> Result<Plan, String> {
     if of_type(TYPE_BASIC_DATA).next().is_some() {
         return Err("ya tiene una particion de datos, o reemplazo: deshazlo antes".into());
     }
+    let used = prepared(disk)?;
     let mut others = Vec::new();
     for at in &kept {
         if is_ext(disk, at)? {
@@ -233,6 +316,24 @@ fn plan(entry: &Entry, payloads: &Payloads) -> Result<Plan, String> {
         .sectors()
         .checked_sub(crate::logdisk::LOG_LBA_FROM_END + 1)
         .ok_or("es demasiado pequeno")?;
+    if let Some(partition) = used {
+        if partition.last > u64::from(limit) {
+            return Err(format!(
+                "la particion {PARTITION_NAME} llega a los sectores del registro"
+            ));
+        }
+        let pieces = pieces_of(&partition)?;
+        kept.retain(|at| at.number != partition.number);
+        return Ok(Plan {
+            start,
+            bios_grub,
+            kept,
+            others,
+            used,
+            new: Vec::new(),
+            pieces,
+        });
+    }
     let free =
         gptwire::largest_free(&gpt, ALIGN, u64::from(limit)).ok_or("no hay espacio libre")?;
     // One made by `tools/files-partition.sh` is used as it is.
@@ -241,17 +342,12 @@ fn plan(entry: &Entry, payloads: &Payloads) -> Result<Plan, String> {
         Some(at) if at.last - at.first + 1 >= sectors => Ok(0),
         Some(_) => Err("la particion de archivos o de drivers es demasiado pequena"),
     };
-    use driver_wire::store::{LARGE_DISK_SECTORS, LARGE_SECTORS, SMALL_SECTORS};
-    let drivers = if free.1 - free.0 >= LARGE_DISK_SECTORS {
-        LARGE_SECTORS
-    } else {
-        SMALL_SECTORS
-    };
+    use driver_wire::store::SMALL_SECTORS;
     let rest = [
         missing(filestore::PARTITION_TYPE, P3_SECTORS)?,
         match missing(DRIVERS_TYPE, u64::from(SMALL_SECTORS))? {
             0 => 0,
-            _ => u64::from(drivers),
+            _ => drivers_sectors(free.1 - free.0),
         },
     ];
     let (system, [files, drivers]) =
@@ -287,7 +383,7 @@ fn plan(entry: &Entry, payloads: &Payloads) -> Result<Plan, String> {
         names.push(name);
     }
     let numbers = gptwire::check_add(&dev, &new).map_err(gpt_error)?;
-    let created = names
+    let pieces = names
         .into_iter()
         .zip(&new)
         .zip(numbers)
@@ -306,9 +402,29 @@ fn plan(entry: &Entry, payloads: &Payloads) -> Result<Plan, String> {
         bios_grub,
         kept,
         others,
+        used,
         new,
-        created,
+        pieces,
     })
+}
+
+/// The pieces of the partition that was there, all with its number.
+fn pieces_of(partition: &Range) -> Result<Vec<Piece>, String> {
+    let parts = divide(partition.first, partition.last)
+        .ok_or_else(|| format!("la particion {PARTITION_NAME} es demasiado pequena"))?;
+    let piece = |name, (first, last): (u32, u32)| {
+        let at = Range {
+            number: partition.number,
+            first: first.into(),
+            last: last.into(),
+        };
+        (name, at)
+    };
+    Ok(Vec::from([
+        piece("system", parts.system),
+        piece("files", parts.files),
+        piece("drivers", parts.drivers),
+    ]))
 }
 
 fn read_start(disk: &ata::Disk) -> Result<[u8; SHOWN_BYTES], String> {
@@ -343,7 +459,12 @@ fn install(
     if read_start(disk)? != plan.start {
         return Err("no es el disco que se mostro".into());
     }
-    let [(_, system), rest @ ..] = &plan.created[..] else {
+    if prepared(disk)? != plan.used {
+        return Err(format!(
+            "la particion {PARTITION_NAME} no es la que se mostro"
+        ));
+    }
+    let [(_, system), rest @ ..] = &plan.pieces[..] else {
         return Err("no hay particion para el sistema".into());
     };
     let kernel = payloads
@@ -355,7 +476,14 @@ fn install(
     menu(&mut menu_text, desktop.is_some(), &plan.others)
         .and_then(|()| {
             let sectors = u64::from(disk.sectors());
-            record(&mut record_text, sectors, plan.bios_grub, &plan.created)
+            let place = match plan.used {
+                Some(partition) => Place::Used {
+                    partition,
+                    parts: &plan.pieces,
+                },
+                None => Place::Created(&plan.pieces),
+            };
+            record(&mut record_text, sectors, plan.bios_grub, place)
         })
         .map_err(|_| "cannot write the texts")?;
     let mut files = Vec::from([
@@ -381,7 +509,7 @@ fn install(
         data,
     }));
 
-    // Free space until the table names it.
+    // An empty partition, or free space until the table names it.
     write_system(disk, system, &files, payloads)?;
     for (name, at) in rest {
         let first = u32::try_from(at.first).map_err(|_| "the partition is too far")?;
@@ -395,17 +523,11 @@ fn install(
     }
     flush(disk)?;
 
-    let numbers = gptwire::add(&GptDev(disk), &plan.new).map_err(|e| format!("GPT: {e:?}"))?;
-    if !plan
-        .created
-        .iter()
-        .zip(numbers)
-        .all(|((_, at), number)| at.number == number)
-    {
-        return Err("the partitions got other numbers than the record says".into());
+    if plan.used.is_some() {
+        table_is_the_same(disk, plan)?;
+    } else {
+        add_partitions(disk, plan)?;
     }
-    flush(disk)?;
-    serial_println!("install: GPT ok ({} partitions added)", plan.new.len());
 
     *boot_code = true;
     write_grub(
@@ -415,6 +537,31 @@ fn install(
         (system.first, system.last),
     )?;
     flush(disk)
+}
+
+/// Nothing was written there, and the boot code only goes in if that is so.
+fn table_is_the_same(disk: &ata::Disk, plan: &Plan) -> Result<(), String> {
+    gptwire::read(&GptDev(disk)).map_err(|e| format!("GPT: {e:?}"))?;
+    if read_start(disk)? != plan.start {
+        return Err("the partition table changed during the install".into());
+    }
+    serial_println!("install: GPT ok (not changed)");
+    Ok(())
+}
+
+fn add_partitions(disk: &ata::Disk, plan: &Plan) -> Result<(), String> {
+    let numbers = gptwire::add(&GptDev(disk), &plan.new).map_err(|e| format!("GPT: {e:?}"))?;
+    if !plan
+        .pieces
+        .iter()
+        .zip(numbers)
+        .all(|((_, at), number)| at.number == number)
+    {
+        return Err("the partitions got other numbers than the record says".into());
+    }
+    flush(disk)?;
+    serial_println!("install: GPT ok ({} partitions added)", plan.new.len());
+    Ok(())
 }
 
 fn flush(disk: &ata::Disk) -> Result<(), String> {
@@ -508,7 +655,7 @@ fn write_system(
         same_on_disk(&volume, name.path(&mut path), data)?;
     }
     let mut boot = [0u8; 512];
-    if !read_sector_at(disk, at.first, &mut boot) || boot[MAGIC_AT..][..MAGIC.len()] != *MAGIC {
+    if !read_sector_at(disk, at.first, &mut boot) || !has_magic(&boot) {
         return Err("the partition does not have its magic".into());
     }
     serial_println!("install: copied {} files", files.len());

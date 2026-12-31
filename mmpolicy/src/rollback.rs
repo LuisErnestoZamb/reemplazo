@@ -22,6 +22,10 @@ pub const fn magic_sum() -> u8 {
     sum
 }
 
+/// The GPT name of the only partition that is already there and that the install
+/// may write. The operator makes it, empty, with this name.
+pub const PARTITION_NAME: &str = "reemplazo-temp";
+
 /// The boot menu and the record, at the root of that partition.
 pub const MENU_FILE: &str = "GRUB.CFG";
 pub const RECORD_FILE: &str = "ROLLBACK.TXT";
@@ -37,6 +41,19 @@ pub struct Range {
     pub number: u32,
     pub first: u64,
     pub last: u64,
+}
+
+/// Where the system went.
+#[derive(Debug, Clone, Copy)]
+pub enum Place<'a> {
+    /// Into partitions that the install made. The first one has the system.
+    Created(&'a [(&'a str, Range)]),
+    /// Into one that was there, called [`PARTITION_NAME`]. The table did not
+    /// change. `parts` are its pieces, and the system's is the first one.
+    Used {
+        partition: Range,
+        parts: &'a [(&'a str, Range)],
+    },
 }
 
 /// The boot menu. `others` are the numbers of the partitions that may have the
@@ -80,28 +97,43 @@ pub fn menu(out: &mut dyn Write, desktop: bool, others: &[u32]) -> Result {
 }
 
 /// What the install wrote and how to undo it from the other system, with none
-/// of this project's code. The first of `created` is the system's partition.
-pub fn record(
-    out: &mut dyn Write,
-    sectors: u64,
-    bios_grub: Range,
-    created: &[(&str, Range)],
-) -> Result {
+/// of this project's code.
+pub fn record(out: &mut dyn Write, sectors: u64, bios_grub: Range, place: Place<'_>) -> Result {
     write!(
         out,
         "# reemplazo: TEMPORARY install beside another system (issue #96).\n\
          # What it wrote, in sectors of 512 bytes, the last one included. No other\n\
          # partition was changed. The lines \"created\" have the partition's number,\n\
-         # its first and last sector, and what it is for.\n\
+         # its first and last sector, and what it is for. A line \"used\" says the\n\
+         # same of one that was there, and the lines \"inside\" what each piece of it is.\n\
          disk-sectors {sectors}\n\
          boot-sector 0\n\
          bios-grub {} {} {}\n",
         bios_grub.number, bios_grub.first, bios_grub.last
     )?;
-    for (name, at) in created {
-        writeln!(out, "created {} {} {} {name}", at.number, at.first, at.last)?;
-    }
-    let system = created.first().map_or(0, |(_, at)| at.number);
+    let used;
+    let partitions = match place {
+        Place::Created(created) => {
+            for (name, at) in created {
+                writeln!(out, "created {} {} {} {name}", at.number, at.first, at.last)?;
+            }
+            created
+        }
+        Place::Used { partition, parts } => {
+            let Range {
+                number,
+                first,
+                last,
+            } = partition;
+            writeln!(out, "used {number} {first} {last} {PARTITION_NAME}")?;
+            for (name, at) in parts {
+                writeln!(out, "inside {} {} {name}", at.first, at.last)?;
+            }
+            used = [(PARTITION_NAME, partition)];
+            &used
+        }
+    };
+    let system = partitions.first().map_or(0, |(_, at)| at.number);
     write!(
         out,
         "# To go back, start Debian and do this as root. DISK is the whole disk, for\n\
@@ -115,7 +147,7 @@ pub fn record(
          #   update-grub\n\
          #   sgdisk"
     )?;
-    for (_, at) in created {
+    for (_, at) in partitions {
         write!(out, " -d {}", at.number)?;
     }
     write!(
@@ -172,7 +204,7 @@ mod tests {
             ("system", range(4, 1000, 1999)),
             ("files", range(6, 2000, 2099)),
         ];
-        let record = text(|out| record(out, 5000, range(1, 34, 99), &created));
+        let record = text(|out| record(out, 5000, range(1, 34, 99), Place::Created(&created)));
         let facts: std::vec::Vec<_> = record.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(
             facts,
@@ -186,6 +218,36 @@ mod tests {
         );
         assert!(record.contains("#   mount -o ro DISK4 /mnt\n"));
         assert!(record.contains("#   sgdisk -d 4 -d 6 DISK\n"));
+    }
+
+    #[test]
+    fn the_record_of_a_partition_that_was_there_has_its_number_and_its_pieces() {
+        let range = |first, last| Range {
+            number: 4,
+            first,
+            last,
+        };
+        let place = Place::Used {
+            partition: range(1000, 2999),
+            parts: &[("system", range(1000, 1999)), ("files", range(2000, 2099))],
+        };
+        let grub = Range {
+            number: 1,
+            first: 34,
+            last: 99,
+        };
+        let record = text(|out| record(out, 5000, grub, place));
+        let facts: std::vec::Vec<_> = record.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            facts[3..],
+            [
+                "used 4 1000 2999 reemplazo-temp",
+                "inside 1000 1999 system",
+                "inside 2000 2099 files",
+            ]
+        );
+        assert!(record.contains("#   mount -o ro DISK4 /mnt\n"));
+        assert!(record.contains("#   sgdisk -d 4 DISK\n"));
     }
 
     #[test]

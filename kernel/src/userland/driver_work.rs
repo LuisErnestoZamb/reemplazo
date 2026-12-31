@@ -110,6 +110,13 @@ impl Place {
     /// there was such a partition.
     fn find() -> Option<Self> {
         let disk = storage::disk()?;
+        #[cfg(feature = "temporary-install")]
+        if let Some(parts) = crate::install::beside::own_parts(disk) {
+            let (first, last) = parts.drivers;
+            let part = Part { disk, first };
+            let table = Table::mount(&part, last - first + 1)?;
+            return Some(Place { part, table });
+        }
         let gpt = gptwire::read(&crate::install::GptDev(disk)).ok()?;
         let part = gpt
             .partitions()

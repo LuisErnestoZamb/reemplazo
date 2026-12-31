@@ -9,8 +9,8 @@ publish.workspace = true
 # root certificate is the file that REEMPLAZO_LANE_ROOT names. `iso-user`
 # refuses an image with such a kernel (xtask/src/account_mock.rs).
 lane-account = []
-# TEMPORARY (issue #96): the install screen puts the system in the free space of
-# a disk that has Debian, so that the operator can go back. `iso-user` refuses an
+# TEMPORARY (issue #96): the install screen puts the system on a disk that has
+# Debian, in the partition `reemplazo-temp` or else in the free space, so that the operator can go back. `iso-user` refuses an
 # image with such a kernel; only `cargo xtask iso-temporary` makes one.
 temporary-install = []
 

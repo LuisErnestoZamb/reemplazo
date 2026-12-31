@@ -116,6 +116,10 @@ pub(crate) fn format(disk: &ata::Disk, first: u32) -> bool {
 
 /// First sector of the files' partition on `disk`.
 fn find(disk: &ata::Disk) -> Option<u32> {
+    #[cfg(feature = "temporary-install")]
+    if let Some(parts) = crate::install::beside::own_parts(disk) {
+        return Some(parts.files.0);
+    }
     let gpt = gptwire::read(&crate::install::GptDev(disk)).ok()?;
     let part = gpt
         .partitions()

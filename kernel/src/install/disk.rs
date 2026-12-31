@@ -193,6 +193,11 @@ pub(super) fn p2_window(target: &ata::Disk, first_lba: u64, last_lba: u64) -> Pa
 
 /// The partition an installed system starts from (p2) on `disk`.
 pub(crate) fn system_partition(disk: &ata::Disk) -> Option<Part<'_>> {
+    #[cfg(feature = "temporary-install")]
+    if let Some(parts) = super::beside::own_parts(disk) {
+        let (first, last) = parts.system;
+        return Some(p2_window(disk, u64::from(first), u64::from(last)));
+    }
     let gpt = gptwire::read(&GptDev(disk)).ok()?;
     let p2 = gpt
         .partitions()
