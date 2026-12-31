@@ -27,9 +27,10 @@
 //! the smoke (the framer itself trusts the declared `Content-Length`).
 
 use crate::clock;
-use crate::netstack::{E1000Phy, OP_DEADLINE_MS, Sockets, Stack, is_late, wait_for_network};
+use crate::netstack::{OP_DEADLINE_MS, Stack, is_late, wait_for_network};
 use crate::userland::turn;
 use core::cmp::min;
+use core::marker::PhantomData;
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
 use embedded_io::{ErrorKind, Read, Write};
@@ -40,9 +41,13 @@ use embedded_tls::blocking::{
 use embedded_tls::webpki::CertVerifier;
 use net::http::{self, ResponseParser};
 use net::trust::next_root;
-use smoltcp::iface::{Interface, SocketHandle};
+use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use smoltcp::wire::Ipv4Address;
+
+mod session;
+
+pub(crate) use session::Session;
 
 /// Pinned trust anchor: USERTrust ECC Certification Authority (DER).
 /// sha256 = 4ff460d54b9c86dabfbcfc5712e0400d2bed3fbc4d4fbdaa86e06adcd2a9ad7a
@@ -101,12 +106,28 @@ const SCRATCH: usize = 1460;
 /// own port and its own socket).
 const LOCAL_PORT: u16 = 49160;
 
-/// Record buffers and parser state live in `static`s: 21+ KiB would
+/// Record buffers and parser state of the kernel's own connections live in
+/// `static`s (those of a program are in its [`Session`]): 21+ KiB would
 /// not fit the stack alongside the handshake frames. Written only
 /// from `https_smoke`, which runs once on a single core — the only
 /// handler in play (IRQ0) does not touch these statics.
 static mut READ_STORAGE: [u8; READ_BUF] = [0; READ_BUF];
 static mut WRITE_STORAGE: [u8; WRITE_BUF] = [0; WRITE_BUF];
+/// The two buffers of one connection.
+#[derive(Clone, Copy)]
+pub(crate) struct Records {
+    read: *mut [u8; READ_BUF],
+    write: *mut [u8; WRITE_BUF],
+}
+
+/// Those of the kernel's own connections, of which there is one at a time.
+fn own_records() -> Records {
+    Records {
+        read: addr_of_mut!(READ_STORAGE),
+        write: addr_of_mut!(WRITE_STORAGE),
+    }
+}
+
 static mut PARSER: ResponseParser = ResponseParser::new();
 static mut STAGING: [u8; SCRATCH] = [0; SCRATCH];
 static mut BODY_HEAD: [u8; BODY_HEAD_CAP] = [0; BODY_HEAD_CAP];
@@ -140,21 +161,50 @@ impl TlsClock for RtcClock {
 /// loop iteration and honors a per-operation deadline. smoltcp owns
 /// retransmission, reassembly, windows and Reno congestion control —
 /// no stash, no ACK-wait, no retransmit bookkeeping here.
+///
+/// It takes the stack anew for every step and keeps no reference to it, so that
+/// the sessions of the programs and everybody else can take turns.
 pub(crate) struct Stream<'a> {
-    iface: &'a mut Interface,
-    dev: &'a mut E1000Phy,
-    socks: &'a mut Sockets,
+    stack: *mut Stack,
     handle: SocketHandle,
+    /// The kernel's own connections have the stack for themselves.
+    borrow: PhantomData<&'a mut Stack>,
 }
 
-impl Stream<'_> {
+impl<'a> Stream<'a> {
+    fn new(stack: &'a mut Stack, handle: SocketHandle) -> Self {
+        Self::over(stack, handle)
+    }
+
+    /// Only for [`new`](Self::new) and [`Session::transport`], which promise what
+    /// [`stack`](Self::stack) needs.
+    fn over(stack: *mut Stack, handle: SocketHandle) -> Self {
+        Self {
+            stack,
+            handle,
+            borrow: PhantomData,
+        }
+    }
+
+    fn stack(&mut self) -> &mut Stack {
+        // SAFETY: either `new` borrowed the stack for `'a`, or the caller of
+        // `Session::transport` said that it lives for good and that nobody else has
+        // a reference while this connection is used. This one ends before the next
+        // wait, in which others may use the machine but not the stack.
+        unsafe { &mut *self.stack }
+    }
+
     fn pump(&mut self) {
-        self.dev.refill();
-        self.iface.poll(clock::now(), self.dev, self.socks);
+        let stack = self.stack();
+        stack.dev.refill();
+        stack
+            .iface
+            .poll(clock::now(), &mut stack.dev, &mut stack.sockets);
     }
 
     fn tcp(&mut self) -> &mut tcp::Socket<'static> {
-        self.socks.get_mut(self.handle)
+        let handle = self.handle;
+        self.stack().sockets.get_mut(handle)
     }
 
     fn read_now(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
@@ -255,10 +305,12 @@ fn connect(stream: &mut Stream<'_>, ip: Ipv4Address, local_port: u16) -> Result<
         stream.tcp().abort();
         stream.pump();
     }
-    if stream
-        .socks
-        .get_mut::<tcp::Socket>(stream.handle)
-        .connect(stream.iface.context(), (ip, 443u16), local_port)
+    let handle = stream.handle;
+    let stack = stream.stack();
+    if stack
+        .sockets
+        .get_mut::<tcp::Socket>(handle)
+        .connect(stack.iface.context(), (ip, 443u16), local_port)
         .is_err()
     {
         return Err("tcp connect rejected");
@@ -285,16 +337,18 @@ fn connect(stream: &mut Stream<'_>, ip: Ipv4Address, local_port: u16) -> Result<
 /// A failure gives the stream back with its connection reset.
 fn handshake<'a>(
     stream: Stream<'a>,
+    records: Records,
     host: &str,
     root: &[u8],
 ) -> Result<Connection<'a>, (TlsError, Stream<'a>)> {
-    // SAFETY: single-use record buffers (see `READ_STORAGE`), taken through raw
-    // pointers to avoid `static_mut_refs`. Sessions are sequential on the
-    // single core, IRQ0 never touches the buffers, and the session of an
-    // earlier root was consumed by `close` below before the next one starts.
-    let read_buf = unsafe { &mut *addr_of_mut!(READ_STORAGE) };
-    // SAFETY: as for `read_buf`; the two statics do not overlap.
-    let write_buf = unsafe { &mut *addr_of_mut!(WRITE_STORAGE) };
+    // SAFETY: the buffers are the statics of this module or those of a `Session`,
+    // valid for as long as the connection is. They have one connection at a time:
+    // the kernel's own are sequential, a `Session` has only one, and that of an
+    // earlier root was consumed by `close` below before the next one starts. No
+    // interrupt handler touches them.
+    let read_buf = unsafe { &mut *records.read };
+    // SAFETY: as for `read_buf`; the two do not overlap.
+    let write_buf = unsafe { &mut *records.write };
     let mut tls: Connection<'a> = TlsConnection::new(stream, read_buf, write_buf);
 
     let verifier: CertVerifier<'_, Aes128GcmSha256, RtcClock, CERT_SIZE> =
@@ -336,13 +390,14 @@ enum Failed {
 /// root, so a server that does not answer is waited for once.
 fn handshake_any<'a>(
     mut stream: Stream<'a>,
+    records: Records,
     ip: Ipv4Address,
     host: &str,
     local_port: u16,
 ) -> Result<Connection<'a>, Failed> {
     let (mut root, mut rest) = trust_anchors(host);
     loop {
-        let (why, back) = match handshake(stream, host, root) {
+        let (why, back) = match handshake(stream, records, host, root) {
             Ok(tls) => return Ok(tls),
             Err(failed) => failed,
         };
@@ -390,21 +445,8 @@ pub(crate) fn tls_open<'a>(
     }
     serial_println!("tls: connected to {ip}:443");
 
-    // Split the stack into the three fields the Stream needs.
-    let Stack {
-        iface,
-        dev,
-        sockets,
-        ..
-    } = stack;
-    let stream = Stream {
-        iface,
-        dev,
-        socks: sockets,
-        handle,
-    };
-
-    let tls = match handshake_any(stream, ip, host, local_port) {
+    let stream = Stream::new(stack, handle);
+    let tls = match handshake_any(stream, own_records(), ip, host, local_port) {
         Ok(tls) => tls,
         Err(Failed::Connect(why)) => fatal(why),
         Err(Failed::Handshake(e)) => {
@@ -576,20 +618,21 @@ pub(crate) fn tls_open_soft<'a>(
     host: &str,
     local_port: u16,
 ) -> Result<TlsConnection<'a, Stream<'a>, Aes128GcmSha256>, &'static str> {
-    let Stack {
-        iface,
-        dev,
-        sockets,
-        ..
-    } = stack;
-    let mut stream = Stream {
-        iface,
-        dev,
-        socks: sockets,
-        handle,
-    };
+    let stream = Stream::new(stack, handle);
+    open_soft(stream, own_records(), ip, host, local_port)
+}
+
+/// [`tls_open_soft`], also for the sessions of programs.
+#[inline(never)] // the stack budget gate looks for whoever reaches it
+pub(crate) fn open_soft<'a>(
+    mut stream: Stream<'a>,
+    records: Records,
+    ip: Ipv4Address,
+    host: &str,
+    local_port: u16,
+) -> Result<Connection<'a>, &'static str> {
     connect(&mut stream, ip, local_port)?;
-    let tls = match handshake_any(stream, ip, host, local_port) {
+    let tls = match handshake_any(stream, records, ip, host, local_port) {
         Ok(tls) => tls,
         Err(Failed::Connect(why)) => return Err(why),
         Err(Failed::Handshake(e)) => {

@@ -635,36 +635,42 @@ fn worst_kernel_path_stack_budget_sums_every_reachable_per_pid_chain() {
         "a new map_surface caller is an unenumerated per-PID chain"
     );
 
-    // F1: TLS chain dispatch_net → sys_tls_upgrade → tls_open_soft.
+    // F1: TLS chain dispatch_net → sys_tls_upgrade → open_soft.
     // Count call sites in net.rs (the dispatch function file).
     let kernel_net = include_str!("../../kernel/src/userland/net.rs");
     assert_eq!(
-        count(kernel_net, "tls_open_soft("),
+        count(kernel_net, "open_soft("),
         1,
-        "a new tls_open_soft call site is an unenumerated per-PID chain"
+        "a new open_soft call site is an unenumerated per-PID chain"
+    );
+    // The kernel's own connections go through it too, but not from here.
+    assert_eq!(
+        count(kernel_net, "tls_open"),
+        0,
+        "a handshake off the budget"
     );
 
-    // F1b: Pin assertion that every tls_open_soft call site is wrapped by
+    // F1b: Pin assertion that every open_soft call site is wrapped by
     // on_big_stack. This ensures the TLS handshake always runs on the dedicated
     // 64 KiB stack, not on the caller's 16 KiB per-PID stack.
     // Count actual stack-switch calls: on_big_stack() is the switch function.
     assert_eq!(
         count(kernel_net, "on_big_stack()"),
         1,
-        "every tls_open_soft call must be wrapped by one on_big_stack stack switch"
+        "every open_soft call must be wrapped by one on_big_stack stack switch"
     );
 
-    // F1c: Pin assertion that no tls_open_soft call exists outside an
-    // on_big_stack wrapper. Check that all tls_open_soft calls are inside
+    // F1c: Pin assertion that no open_soft call exists outside an
+    // on_big_stack wrapper. Check that all open_soft calls are inside
     // an on_big_stack call (structural verification).
     // A simple heuristic: if on_big_stack wraps it, the pattern
-    // "on_big_stack()" followed by "tls_open_soft" is present.
+    // "on_big_stack()" followed by "open_soft" is present.
     // We verify the call sites match.
     let on_bigstack_calls = kernel_net.matches("on_big_stack()").count();
-    let tls_open_calls = kernel_net.matches("tls_open_soft(").count();
+    let tls_open_calls = kernel_net.matches("open_soft(").count();
     assert_eq!(
         on_bigstack_calls, tls_open_calls,
-        "every tls_open_soft call must be wrapped by exactly one on_big_stack stack switch"
+        "every open_soft call must be wrapped by exactly one on_big_stack stack switch"
     );
 
     // --- entry terms and the pinned rows --------------------------------------

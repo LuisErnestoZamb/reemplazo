@@ -368,8 +368,6 @@ pub(crate) fn terminate(pid: u32, code: i64) -> bool {
         return false;
     }
 
-    // `net::release_pid` owns the required TLS-before-plain-socket ordering:
-    // dropping the session ends its exclusive `Stack` borrow before aborts.
     super::net::release_pid(pid);
     pipe::release_pid(pid);
     super::ipc::release_pid(pid);

@@ -345,41 +345,65 @@ mod tests {
     fn closing_a_tls_connection_sends_what_was_accepted() {
         let net = code("kernel/src/userland/net.rs");
         let close = block_after(&net, "fn sys_close(", "net.rs");
-        let refused = "if let Err(errno) = send_the_rest(handle) {";
+        let refused = "if secure && let Err(errno) = send_the_rest(handle) {";
         let sent = index_of(close, refused, "sys_close");
-        let dropped = index_of(close, "drop_session()", "sys_close");
-        assert!(sent < dropped);
+        assert!(sent < index_of(close, "programs.close(index)", "sys_close"));
         assert!(block_after(close, refused, "sys_close").contains("return errno;"));
         let rest = block_after(&net, "fn send_the_rest(", "net.rs");
         // Another thread of the program may be inside the session, or have
         // closed it. Neither may end with the session dropped here.
         let network = block_after(rest, "if !crate::netstack::wait_until_free() {", "net.rs");
         assert!(network.contains("return Err(EAGAIN);"));
-        let gone = block_after(rest, "if find(handle, current_pid()).is_none() {", "net.rs");
+        // Others run in the wait, so every turn of the loop asks again.
+        let turn = block_after(rest, "loop {", "send_the_rest");
+        let looked = "let Some(index) = find(handle, current_pid()) else {";
+        let gone = block_after(turn, looked, "send_the_rest");
         assert!(gone.contains("return Err(EINVAL);"));
-        let borrowed = index_of(rest, "SESSION.0.get()", "send_the_rest");
-        assert!(index_of(rest, "is_none() {", "send_the_rest") < borrowed);
-        // The other two: a process whose operations are over, and a session
-        // that got no handle.
-        assert_eq!(net.matches("drop_session();").count(), 3);
-        for part in ["Operation::begin()", "conn.flush()", "is_late(deadline)"] {
+        let used = index_of(turn, "on_session(index,", "send_the_rest");
+        assert!(index_of(turn, looked, "send_the_rest") < used);
+        assert!(used < index_of(turn, "wait_for_network(", "send_the_rest"));
+        for part in [
+            "Operation::begin()",
+            "connection.flush()",
+            "is_late(deadline)",
+        ] {
             index_of(rest, part, "send_the_rest");
         }
+        // A session that got no handle.
+        let upgrade = block_after(&net, "fn sys_tls_upgrade(", "net.rs");
+        index_of(
+            upgrade,
+            "if find(handle, pid) != Some(index) => EINVAL,",
+            "sys_tls_upgrade",
+        );
     }
 
     /// Whoever has the port next gets no connection made for a dead server, and
-    /// no socket is touched beside a TLS session, which has the stack.
+    /// no socket is touched while somebody is in the middle of using the stack.
     #[test]
     fn a_dead_server_leaves_no_socket_listening() {
         let socket = code("kernel/src/userland/socket.rs");
         let release = block_after(&socket, "pub fn release_pid(", "socket.rs");
-        index_of(release, "net::abort(super::net::LISTENER)", "release_pid");
+        index_of(release, "net::abort_listener()", "release_pid");
         let net = code("kernel/src/userland/net.rs");
-        let abort = block_after(&net, "fn abort(", "net.rs");
-        let noted = index_of(abort, "LEFTOVERS.fetch_or(bit", "abort");
-        let free = "if !crate::netstack::in_use() && !tls_busy() {";
-        assert!(noted < index_of(abort, free, "abort"));
-        assert!(block_after(abort, free, "abort").contains("with_stack(abort_leftovers)"));
+        let abort = block_after(&net, "fn abort_listener(", "net.rs");
+        let noted = index_of(abort, "LISTENER_OVER.store(true", "abort_listener");
+        assert!(noted < index_of(abort, "settle();", "abort_listener"));
+        let settle = block_after(&net, "fn settle(", "net.rs");
+        let free = block_after(settle, "if !crate::netstack::in_use() {", "settle");
+        index_of(free, "with_stack(abort_leftovers)", "settle");
+        let own = block_after(&net, "pub fn release_pid(", "net.rs");
+        let over = index_of(own, "programs.release(pid)", "release_pid");
+        assert!(over < index_of(own, "settle();", "release_pid"));
+        // The peers hear of it before the sockets are gone.
+        let both = block_after(&net, "fn abort_leftovers(", "net.rs");
+        let steps = [
+            "programs.abort_over(",
+            "stack.poll();",
+            "programs.remove_over(",
+        ];
+        let steps = steps.map(|step| index_of(both, step, "abort_leftovers"));
+        assert!(steps.is_sorted());
         let both = block_after(&net, "fn abort_leftovers(", "net.rs");
         index_of(
             both,

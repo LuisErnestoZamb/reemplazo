@@ -101,7 +101,7 @@ impl Work {
     pub(super) fn mind_the_trial(&mut self) {
         let due = self.trials.minute_ms;
         if due.is_some_and(|due| due <= clock::now_ms()) {
-            self.deep(Work::minute_is_over, false);
+            self.deep(Work::minute_is_over);
         }
     }
 

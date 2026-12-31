@@ -67,8 +67,7 @@ pub(crate) fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
     // alone while `netstack::in_use`. The sign-in calls this from the boot path
     // with interrupts on, and holds the stack (`netstack::hold`) meanwhile. So
     // nothing else uses the stack during `f`. An open TLS session (`net.rs`)
-    // stores a borrow of its parts, used only inside that module's own system
-    // calls.
+    // only has a reference to it inside that module's own system calls.
     unsafe { Some(f(&mut *(ptr as *mut Stack))) }
 }
 
@@ -648,7 +647,7 @@ pub fn release_pid(pid: u32) {
     if entry.used.load(Ordering::Relaxed) != 0 && entry.pid.load(Ordering::Relaxed) == pid {
         // Both server sockets: the next owner of the port must not get a
         // connection that was made for this one.
-        super::net::abort(super::net::LISTENER);
+        super::net::abort_listener();
         release_socket(slot);
     }
 }

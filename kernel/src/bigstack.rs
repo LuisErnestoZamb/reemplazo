@@ -28,8 +28,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 const STACK_LEN: usize = 64 * 1024;
 
 /// Reserved deep-work stack: 64 KiB in .bss. Only one consumer at a time,
-/// enforced by the BUSY latch below (TLS upgrades are already serialized by
-/// `tls_busy()`, but the latch makes the invariant local and fail-closed).
+/// enforced by the BUSY latch below (whoever has the network is alone already,
+/// but the latch makes the invariant local and fail-closed).
 /// SAFETY: Accessed only under the BUSY latch (set before entry, cleared on
 /// all non-panic paths). The stack is writable (hence `.bss`, not `.rodata`)
 /// and zero-initialized.
@@ -135,8 +135,8 @@ pub(crate) fn guarded_range_intact() -> bool {
 
 /// Latch ensuring exclusive access to BIG_STACK.
 /// True when a switch is in progress or has completed (the stack is "busy").
-/// TLS upgrades are already serialized by `tls_busy()` in net.rs, so this
-/// is a fail-closed invariant that catches any unexpected reuse.
+/// Its users have the network already, one at a time, so this is a fail-closed
+/// invariant that catches any unexpected reuse.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Result indicator: 0 = not ready, 1 = success, 2 = failure.
@@ -373,4 +373,10 @@ pub(crate) fn set_failure() {
 #[inline]
 pub(crate) fn try_acquire_busy() -> bool {
     !BUSY.swap(true, Ordering::Acquire)
+}
+
+/// Give up a latch from [`try_acquire_busy`] without [`on_big_stack`].
+#[inline]
+pub(crate) fn release_busy() {
+    BUSY.store(false, Ordering::Release);
 }

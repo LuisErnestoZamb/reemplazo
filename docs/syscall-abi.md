@@ -127,11 +127,11 @@ lists the errno values the handler can actually return.
 | 14 | `stat` | `fd: u64, out: *mut u8, len: u64` | `vfs::STAT_LEN` (16); bit 0 of byte 9 means that the file is not on a disk | `-1` `EINVAL`, `-2` `EFAULT` |
 | 15 | `readdir` | `fd: u64, out: *mut u8, len: u64` | bytes written, `0` for an empty directory | `-1` `EINVAL`, `-2` `EFAULT` |
 | 16 | `dns_resolve` | `name: *const u8, name_len: u64, out: *mut u8, out_len: u64` | packed IPv4 (`u32` big-endian) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
-| 17 | `sock_connect` | `ip: *const u8, ip_len: u64, port: u64` | opaque socket handle | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
-| 18 | `sock_send` | `handle: i64, buf: *const u8, len: u64` | bytes sent (a short count is possible) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
-| 19 | `sock_recv` | `handle: i64, buf: *mut u8, len: u64` | bytes copied, `0` on an orderly close | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
-| 20 | `sock_close` | `handle: i64` | `0` | `-1` `EINVAL` |
-| 21 | `tls_upgrade` | `handle: i64, host: *const u8, host_len: u64` | the same handle, now TLS-flagged | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 17 | `sock_connect` | `ip: *const u8, ip_len: u64, port: u64` | opaque socket handle | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-12` `ENOMEM`, `-13` `EPERM` |
+| 18 | `sock_send` | `handle: i64, buf: *const u8, len: u64` | bytes sent (a short count is possible) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
+| 19 | `sock_recv` | `handle: i64, buf: *mut u8, len: u64` | bytes copied, `0` on an orderly close | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
+| 20 | `sock_close` | `handle: i64` | `0` | `-1` `EINVAL`, `-11` `EAGAIN` |
+| 21 | `tls_upgrade` | `handle: i64, host: *const u8, host_len: u64` | the same handle, now TLS-flagged | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 22 | `spawn` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64` | child pid | `-1` `EINVAL`, `-2` `EFAULT`, `-7` `E2BIG`, `-13` `EPERM` |
 | 23 | `waitpid` | `pid: u32, opts: u64` | the child's exit code, or `0` with `WNOHANG` | `-1` `EINVAL`, `-16` `EBUSY` |
 | 24 | `kill` | `pid: u32` | `0`; killing oneself (`0` or the own pid) is `exit(0)` and does not return | `-13` `EPERM` |
@@ -252,8 +252,12 @@ the table above records.
   anything else is `EPERM`. A named lookup that fails is `EAGAIN`.
 - **17–21** use opaque handles tagged `0x8000_0000` with a generation counter, so
   a stale handle can never address a replacement socket
-  (`kernel/src/userland/net.rs`). While a TLS session is live, the plain-socket
-  calls are refused with `EPERM` so no two `&mut Stack` borrows can coexist.
+  (`kernel/src/userland/net.rs`). A program can have as many connections, with TLS
+  or without, as there is memory for: a connection takes 20 KiB and its TLS session
+  about as much again, both back at once when it is closed or its program ends.
+  `ENOMEM` from `sock_connect` made no connection, and from `tls_upgrade` it left the
+  plain one as it was. `tls_upgrade` calls port 443 of the same peer anew, and answers
+  `EPERM` for a handle that has TLS already. Handshakes are made one after another.
   `sock_send` and `sock_recv` never wait, with TLS neither: `EAGAIN` when there
   is nothing to read or no room, and a short count when only a part fits.
   A count is what the kernel took, not what the other end has: with TLS the rest
@@ -737,7 +741,7 @@ the table above records.
 | `-7` | `E2BIG` | `kernel/src/userland/syscall.rs` | the program is larger than the limits (`spawn_path`), or its arguments do not fit in its stack (`spawn`, `spawn_path`, `spawn_stdio`) |
 | `-8` | `ENOEXEC` | `kernel/src/userland/syscall.rs` | the file is not a valid ELF program (`spawn_path`) |
 | `-11` | `EAGAIN` | `kernel/src/userland/{net,syscall}.rs` | no data / no answer yet; retry — or a futex deadline expired, or there is no PID for a process (`spawn_path`) |
-| `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | a bounded resource is exhausted |
+| `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | there is no memory for what the call needs, above what the kernel keeps for itself (`mmap`, `open`, a socket); nothing changed |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
 | `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no such file or parent directory (`open`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`), or no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
 | `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`), or a process has the directory open (`fs_rmdir`), or a pipe end already has two owners (`spawn_stdio`) |

@@ -345,15 +345,15 @@ impl Work {
     #[inline(never)] // a row of the stack budget gate
     fn go_on(&mut self) {
         if self.place.is_some() {
-            self.deep(Work::judge, false);
-            self.deep(Work::check_stored, false);
-            self.deep(Work::plan_and_start, false);
+            self.deep(Work::judge);
+            self.deep(Work::check_stored);
+            self.deep(Work::plan_and_start);
         }
         loop {
             self.mind_the_trial();
             self.answer = shared(Rows::take_answer);
             if self.answer.is_some() {
-                self.deep(Work::obey, false);
+                self.deep(Work::obey);
                 // Others ran meanwhile, and may have left another one.
                 continue;
             }
@@ -405,16 +405,11 @@ impl Work {
         }
     }
 
-    /// Run `f` on the big stack, once nobody uses that or the network. An open
-    /// session of a program has the buffers of `tls`, so what needs the
-    /// `network` waits for its end too.
+    /// Run `f` on the big stack, once nobody uses that or the network.
     #[inline(never)] // a row of the stack budget gate
-    fn deep(&mut self, f: fn(&mut Work), network: bool) {
+    fn deep(&mut self, f: fn(&mut Work)) {
         let _operation = Operation::begin();
-        while !netstack::wait_until_free()
-            || (network && super::net::tls_busy())
-            || !bigstack::try_acquire_busy()
-        {
+        while !netstack::wait_until_free() || !bigstack::try_acquire_busy() {
             turn::pause(pit::ticks() + 5, Wake::Event);
         }
         // SAFETY: the latch is held, and nobody else writes the order. The
@@ -656,7 +651,7 @@ impl Work {
     /// One round: the question, and what the answer offers.
     fn ask_and_fetch(&mut self) {
         self.cut = false;
-        self.deep(Work::ask, true);
+        self.deep(Work::ask);
         while !self.jobs.is_empty() {
             let written = |work: &Work| match &work.partial {
                 Some((_, _, download)) => download.written(),
@@ -665,7 +660,7 @@ impl Work {
             let mut useless = 0;
             while useless < FETCHES {
                 let before = written(self);
-                self.deep(Work::fetch, true);
+                self.deep(Work::fetch);
                 self.mind_the_trial();
                 if self.jobs.first().is_none_or(|job| job.size == 0) {
                     break;

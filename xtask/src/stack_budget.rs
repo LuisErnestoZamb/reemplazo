@@ -28,7 +28,7 @@
 //! The TLS handshake is deliberately *not* summed here: it runs on the 64 KiB
 //! bigstack after the switch, guarded at runtime by its canary and depth
 //! probe (`kernel/src/bigstack.rs`). This gate instead walks the release call
-//! graph from the per-PID entry points and proves `tls_open_soft` is not
+//! graph from the per-PID entry points and proves `open_soft` is not
 //! reachable without passing through `on_big_stack` (the switch), so no
 //! per-PID chain can enter the handshake unswitched.
 
@@ -151,7 +151,7 @@ const HASH_RANGE: &str = "kernel::bigstack::hash_range";
 const DRIVER_RUN: &str = "kernel::userland::driver_work::run";
 const DRIVER_LOOP: &str = "<kernel::userland::driver_work::Work>::go_on";
 const DRIVER_DEEP: &str = "<kernel::userland::driver_work::Work>::deep";
-const TLS_OPEN: &str = "kernel::tls::tls_open_soft";
+const TLS_OPEN: &str = "kernel::tls::open_soft";
 const TLS_WORKER: &str = "kernel::userland::net::tls_worker";
 /// It gives back the memory and the threads of a process that ends.
 const PUBLISH_EXITED: &str = "kernel::userland::sched::publish_exited";
@@ -1351,7 +1351,7 @@ fn evaluate_with_threshold(text: &str, threshold: usize) -> Result<BudgetReport,
 
     // The TLS handshake must be unreachable from every per-PID entry without
     // the bigstack switch: the rows above stop at `on_big_stack`, so a direct
-    // call path into `tls_open_soft` would leave a whole chain unaccounted.
+    // call path into `open_soft` would leave a whole chain unaccounted.
     for root in [DISPATCH_INNER, SYSCALL_HOOK, INTERRUPT_DISPATCH, DRIVER_RUN] {
         if reachable_without_switch(&tables, root, TLS_OPEN) {
             return Err(format!(

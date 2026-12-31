@@ -1291,6 +1291,8 @@ mod tests {
             "gfx_window",
             "../gfx/compositor",
             "mm",
+            "net",
+            "../netstack",
         ] {
             let source = code(&format!("kernel/src/userland/{file}.rs"));
             for cap in [
@@ -1304,6 +1306,9 @@ mod tests {
                 "TooManyWindows",
                 "MAX_FDS",
                 "MAX_FREE_FRAMES",
+                "POOL_PLAIN",
+                "POOL_LEN",
+                "tls_busy",
             ] {
                 assert!(!source.contains(cap), "{file}.rs: {cap} is back");
             }
@@ -1319,6 +1324,7 @@ mod tests {
             ),
             (&code("kernel/src/gfx/compositor.rs"), "compositor.rs"),
             (&code("kernel/src/userland/fs.rs"), "fs.rs"),
+            (&code("kernel/src/userland/net.rs"), "net.rs"),
         ] {
             index_of(source, "heap::admits_for_program)", name);
         }

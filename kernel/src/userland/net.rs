@@ -28,136 +28,81 @@
 //!
 //! `register` stores a raw pointer; single core + the `int 0x80` gate's
 //! interrupt masking mean no second `&mut Stack` can be live while a
-//! syscall runs. The five pool sockets are the boot-chain sockets that are
-//! already in `Closed`/`TimeWait` by the time a user process runs (AI,
-//! AI, git and ssh phases all precede it). Each plain pool socket has
-//! one exclusive live handle owner; a process cannot recycle another
-//! process's connection. A TLS session owns its socket until `SockClose`;
-//! while one is open, plain-socket calls are refused so no aliasing
-//! `&mut Stack` is created.
+//! syscall runs. Every connection has a socket, buffers and, after
+//! `TlsUpgrade`, a TLS session of its own on page frames, so a program can
+//! have as many as there is memory for (issue #87); [`socktable::programs`]
+//! says whose they are. TLS handshakes are made one after another, on the one
+//! big stack.
 //!
 //! Errnos reuse the ABI set plus `EAGAIN` (`-11`) for a non-blocking
-//! `SockRecv`: the caller yields and retries.
+//! `SockRecv`: the caller yields and retries. `ENOMEM` is for one more
+//! connection or session without memory for it.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use embedded_tls::blocking::Aes128GcmSha256;
-use mmpolicy::sockets::{Refused, Sockets};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use smoltcp::wire::Ipv4Address;
+use socktable::programs::{Programs, Refused};
 
-use crate::bigstack;
-use crate::clock;
 use crate::netstack::Stack;
+use crate::tls::{Connection, Session};
+use crate::{bigstack, clock, heap};
 
 use super::sched::current_pid;
-use super::syscall::{EINVAL, EPERM};
+use super::syscall::{EINVAL, ENOMEM, EPERM};
 use super::turn::Operation;
 use super::userptr;
 
-// --- Static parameter slots for bigstack TLS handshake ------------------
-// These are written while BUSY is latched by this syscall call, read only
-// by the worker function on the big stack. No borrow held across stack switch.
+// --- The handshake on the big stack ----------------------------------------
 
-// SAFETY: These statics are written only while BUSY is latched by this call
-// (IF=0, syscall path), read only by the worker function on the big stack.
-// No concurrent access exists because the BUSY latch serializes syscalls.
-struct U16Slot(UnsafeCell<u16>);
-unsafe impl Sync for U16Slot {}
-static TLS_POOL_INDEX_SLOT: U16Slot = U16Slot(UnsafeCell::new(0));
+/// What [`tls_worker`] works on.
+struct Upgrade {
+    /// Gets the connection.
+    session: Session,
+    socket: SocketHandle,
+    peer: Ipv4Address,
+    port: u16,
+    host: [u8; NAME_CAP],
+    host_len: usize,
+}
 
-struct U32Slot(UnsafeCell<u32>);
-unsafe impl Sync for U32Slot {}
-static TLS_IP_SLOT: U32Slot = U32Slot(UnsafeCell::new(0));
+struct UpgradeSlot(UnsafeCell<Option<Upgrade>>);
 
-struct U16Slot2(UnsafeCell<u16>);
-unsafe impl Sync for U16Slot2 {}
-static TLS_PORT_SLOT: U16Slot2 = U16Slot2(UnsafeCell::new(0));
+// SAFETY: only `sys_tls_upgrade` and the worker that it starts use it, while the
+// latch of the big stack keeps every other thread out, and on one processor.
+unsafe impl Sync for UpgradeSlot {}
 
-/// Static buffer for hostname - max 128 bytes + 1 for null terminator
-struct HostBufSlot(UnsafeCell<[u8; NAME_CAP + 1]>);
-unsafe impl Sync for HostBufSlot {}
-static TLS_HOST_BUF: HostBufSlot = HostBufSlot(UnsafeCell::new([0u8; NAME_CAP + 1]));
-/// Exact validated hostname length; the buffer's NUL padding is not wire data.
-static TLS_HOST_LEN_SLOT: U16Slot = U16Slot(UnsafeCell::new(0));
+static UPGRADE: UpgradeSlot = UpgradeSlot(UnsafeCell::new(None));
 
-/// Worker function for the bigstack TLS handshake.
-/// Reads parameters from the static slots, calls tls_open_soft, and stores result.
+/// Make the TLS connection of [`UPGRADE`]. It has its session only after success.
 fn tls_worker() {
     // Verify we're actually on the big stack (runtime safety check)
     bigstack::verify_bigstack_sp();
-
-    // SAFETY: sys_tls_upgrade acquired BUSY before publishing these slots and
-    // keeps it held until after this worker returns, so no writer can race the
-    // four plain-value reads.
-    let (pool_index, ip_raw, port, host_len) = unsafe {
-        (
-            *TLS_POOL_INDEX_SLOT.0.get(),
-            *TLS_IP_SLOT.0.get(),
-            *TLS_PORT_SLOT.0.get(),
-            *TLS_HOST_LEN_SLOT.0.get() as usize,
-        )
-    };
-
-    // SAFETY: BUSY excludes every other writer while this worker reads the
-    // slot. sys_tls_upgrade validated exactly host_len UTF-8 bytes before
-    // publishing them; re-check both rather than trusting the static's state.
-    let host_buf = unsafe { &*TLS_HOST_BUF.0.get() };
-    let Some(host_bytes) = host_buf.get(..host_len) else {
-        bigstack::set_failure();
+    bigstack::set_failure();
+    // SAFETY: `sys_tls_upgrade` wrote the order before it started this worker, and
+    // does not look at it before this returns.
+    let Some(order) = (unsafe { &mut *UPGRADE.0.get() }) else {
         return;
     };
-    let host = match core::str::from_utf8(host_bytes) {
-        Ok(host) if !host.is_empty() => host,
-        _ => {
-            bigstack::set_failure();
-            return;
-        }
-    };
-
-    // Get the socket handle and construct IP address
-    let Some(handle) = pool_handle(pool_index as usize) else {
-        bigstack::set_failure();
+    let name = order.host.get(..order.host_len);
+    let Some(Ok(host)) = name.map(core::str::from_utf8) else {
         return;
     };
-    let ip = Ipv4Address::new(
-        ((ip_raw >> 24) & 0xFF) as u8,
-        ((ip_raw >> 16) & 0xFF) as u8,
-        ((ip_raw >> 8) & 0xFF) as u8,
-        (ip_raw & 0xFF) as u8,
-    );
-
-    // Get the stack pointer from the global registry.
-    // STACK_PTR is set by register() which runs on the single boot core.
-    // Use the same pattern as with_stack(): ptr.load() returns u64, cast to *mut Stack
-    let stack_ptr = STACK_PTR.load(Ordering::Relaxed) as *mut Stack;
-    if stack_ptr.is_null() {
-        bigstack::set_failure();
+    let stack = STACK_PTR.load(Ordering::Relaxed) as *mut Stack;
+    if stack.is_null() {
         return;
     }
-    // SAFETY: register() published a live Stack before any socket handle could
-    // exist. BUSY excludes other bigstack users and tls_busy excludes a second
-    // network-session borrow; the pointer was checked for null immediately above.
-    let stack = unsafe { &mut *stack_ptr };
-
-    // SAFETY: The stack is the dedicated 64 KiB stack, no borrow held across.
-    // This runs on the big stack, so the handshake can use enough stack space.
-    let session_result = crate::tls::tls_open_soft(stack, handle, ip, host, port);
-
-    match session_result {
-        Ok(session) => {
-            // Store the session in the global slot so subsequent operations can use it
-            // SAFETY: single core, IF=0, and we're the only TLS operation in flight
-            unsafe {
-                *SESSION.0.get() = Some(session);
-            }
-            bigstack::set_success();
-        }
-        Err(_) => {
-            bigstack::set_failure();
-        }
+    // SAFETY: `register` got the stack that lives as long as the machine runs. The
+    // caller has the network (`enter`), and `bigstack` holds it for the handshake.
+    // Later every call on the connection has it too, and the timer leaves the
+    // stack alone meanwhile.
+    let (stream, records) = unsafe { order.session.transport(stack, order.socket) };
+    if let Ok(connection) = crate::tls::open_soft(stream, records, order.peer, host, order.port) {
+        order.session.set(connection);
+        bigstack::set_success();
     }
 }
 
@@ -188,17 +133,8 @@ const IP_CAP: usize = 4;
 const RECV_STAGE: usize = 2048;
 /// Per-operation deadline (wall clock ms), bounded even if the mock dies.
 const OP_MS: u64 = 5_000;
-/// Local ports for the user sockets begin above every boot-chain port
-/// (49152..=49167), so a lingering TIME-WAIT never collides.
-const LOCAL_PORT_BASE: u16 = 49_200;
-/// Each range stays below u16::MAX while leaving thousands of distinct
-/// tuples for sequential connections from the same handle slot.
-const LOCAL_PORT_SPAN: u16 = 8_000;
-const TLS_LOCAL_PORT_BASE: u16 = LOCAL_PORT_BASE + LOCAL_PORT_SPAN;
-/// The plain sockets, which all processes share. The fifth pool socket is
-/// reserved for TLS.
-const POOL_PLAIN: usize = 4;
-const POOL_LEN: usize = POOL_PLAIN + 1;
+/// The port of the TLS servers.
+const TLS_PORT: u16 = 443;
 
 /// Hosts whose chains end in a root that `tls.rs` pins for them. Nothing else may be handed to an embedded-tls
 /// handshake: a user-supplied hostname cannot widen the trust anchor.
@@ -207,40 +143,23 @@ const TLS_HOSTS: &[&str] = &["github.com", "api.github.com"];
 // --- Kernel stack registry ------------------------------------------------
 static STACK_PTR: AtomicU64 = AtomicU64::new(0);
 
-/// Pool of kernel-owned `SocketHandle`s, captured from the live stack by
-/// [`register`]. `SocketHandle`'s field is private to smoltcp, so handles
-/// are copied by value instead of reconstructed from an integer.
-struct HandlePool(UnsafeCell<[Option<SocketHandle>; POOL_LEN]>);
+/// The connections of all programs.
+static mut PROGRAMS: Programs<Session> = Programs::new();
 
-// SAFETY: written once by `register` on the single boot core with
-// interrupts off, read only from hito-5 syscalls on that same core while
-// the `int 0x80` gate has IF=0. No concurrent access exists.
-unsafe impl Sync for HandlePool {}
-
-static POOL: HandlePool = HandlePool(UnsafeCell::new([None; POOL_LEN]));
+/// `f` on them. It must neither wait nor come here again.
+fn programs<R>(f: impl FnOnce(&mut Programs<Session>) -> R) -> R {
+    // SAFETY: one processor. System calls and the end of a process come here with
+    // interrupts off. So does the timer, which cannot interrupt them there: the
+    // waits, and the handshake with interrupts on, are outside of every `f`. By
+    // the rule above no `f` is inside another, so this is the only reference.
+    f(unsafe { &mut *addr_of_mut!(PROGRAMS) })
+}
 
 /// Give this module access to the kernel-owned network stack. Called once
 /// from `main.rs`, before any user process can issue a syscall. The pointer
 /// is stored as an integer (no `&mut` outlives this call).
 pub fn register(stack: &mut Stack) {
     STACK_PTR.store(stack as *mut Stack as u64, Ordering::Relaxed);
-    // SAFETY: single-core boot, IF=0, `register` is called once before any
-    // reader. All five source handles belong to this stack's socket set.
-    let pool = unsafe { &mut *POOL.0.get() };
-    pool[0] = Some(stack.tcp5_handle);
-    pool[1] = Some(stack.tcp6_handle);
-    pool[2] = Some(stack.tcp7_handle);
-    pool[3] = Some(stack.tcp8_handle);
-    pool[4] = Some(stack.tcp9_handle);
-}
-
-fn pool_handle(index: usize) -> Option<SocketHandle> {
-    if index >= POOL_LEN {
-        return None;
-    }
-    // SAFETY: `register` filled the pool before any user syscall can run;
-    // single core, IF=0 in the gate, and the entries are `Copy`.
-    unsafe { (*POOL.0.get())[index] }
 }
 
 /// Drive one stack iteration so netlog (and any other socket-backed
@@ -261,44 +180,42 @@ fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
     // SAFETY: `register` received `&mut Stack` from `main.rs` and stored
     // only its address. The stack is a pinned local that outlives every
     // user syscall; one core and IF=0 in the `int 0x80` gate guarantee no
-    // other `&mut Stack` is live during `f`. A live TLS session is checked
-    // by `tls_busy()` before any plain-socket call creates a second borrow.
+    // other `&mut Stack` is live during `f`: a TLS session has none either
+    // while it is not used, and its own calls do not come here.
     let stack = unsafe { &mut *(ptr as *mut Stack) };
     Some(f(stack))
 }
 
-/// Sockets closed while another program was waiting in the middle of using the
-/// stack: one bit per entry of the pool, and [`LISTENER`].
-static LEFTOVERS: AtomicU8 = AtomicU8::new(0);
-pub(super) const LISTENER: u8 = 1 << POOL_LEN;
+/// Both server sockets are to be aborted.
+static LISTENER_OVER: AtomicBool = AtomicBool::new(false);
 
-/// End the connection of the socket whose bit is `bit`. It never waits, so that
-/// closing a program does not either: while somebody has the stack, also through
-/// a TLS session, this is left to whoever uses it next.
-pub(super) fn abort(bit: u8) {
-    LEFTOVERS.fetch_or(bit, Ordering::Relaxed);
-    if !crate::netstack::in_use() && !tls_busy() {
+/// End the connections of a server that ended.
+pub(super) fn abort_listener() {
+    LISTENER_OVER.store(true, Ordering::Relaxed);
+    settle();
+}
+
+/// End what was closed. It never waits, so that closing a program does not
+/// either: while somebody is in the middle of using the stack, this is left to
+/// whoever uses it next, or to the timer.
+fn settle() {
+    if !crate::netstack::in_use() {
         let _ = with_stack(abort_leftovers);
+        programs(Programs::trim);
     }
 }
 
-/// What [`abort`] could not do. Before anybody uses those sockets again.
+/// Reset the closed connections, tell the peers and give the memory back. Also in
+/// the timer's handler, so it leaves the kernel's heap alone.
 pub(crate) fn abort_leftovers(stack: &mut Stack) {
-    let bits = LEFTOVERS.swap(0, Ordering::Relaxed);
-    if bits == 0 {
-        return;
-    }
-    for index in 0..POOL_LEN {
-        if bits & 1 << index != 0
-            && let Some(handle) = pool_handle(index)
-        {
-            stack.sockets.get_mut::<tcp::Socket>(handle).abort();
-        }
-    }
-    if bits & LISTENER != 0 {
+    if LISTENER_OVER.swap(false, Ordering::Relaxed) {
         for handle in [stack.listen_handle, stack.next_handle] {
             stack.sockets.get_mut::<tcp::Socket>(handle).abort();
         }
+    }
+    if programs(|programs| programs.abort_over(&mut stack.sockets)) {
+        stack.poll();
+        programs(|programs| programs.remove_over(&mut stack.sockets));
     }
 }
 
@@ -310,91 +227,27 @@ pub(super) fn enter(waits: bool) -> Option<Option<Operation>> {
     if waits && !crate::netstack::wait_until_free() || crate::netstack::in_use() {
         return None;
     }
-    if !tls_busy() {
-        let _ = with_stack(abort_leftovers);
-    }
+    settle();
     Some(operation)
 }
 
-// --- Handle table ---------------------------------------------------------
-/// Entry `i` is about `POOL[i]`, so no two processes ever use the same one, nor
-/// do two threads that connect at once. System calls change it with interrupts
-/// off, on the one processor.
-static SOCKS: Sockets<POOL_PLAIN> = Sockets::new();
-
-/// What else the kernel keeps for each of them.
-struct Peer {
-    /// Remote address, retained so `TlsUpgrade` can reconnect to the same
-    /// peer on the dedicated TLS pool socket.
-    ip: AtomicU32,
-    /// 1 once the handle refers to the TLS session (TLS owns its socket).
-    tls: AtomicU8,
-}
-
-static PEERS: [Peer; POOL_PLAIN] = [const {
-    Peer {
-        ip: AtomicU32::new(0),
-        tls: AtomicU8::new(0),
-    }
-}; POOL_PLAIN];
-
-/// Give the entry back. No handle to it is valid after this.
-fn retire(index: usize) {
-    PEERS[index].tls.store(0, Ordering::Relaxed);
-    SOCKS.retire(index);
-}
-
-/// Reusing one local port for every generation can make a quick page-to-page
-/// navigation inherit the previous tuple's closing state. Rotate within a
-/// bounded ephemeral range; different entries remain distinct and a retired
-/// generation cannot collide with its immediate successor.
-fn connection_port(base: u16, index: usize, generation: u32) -> u16 {
-    let offset = (index as u32).wrapping_add(generation.wrapping_mul(POOL_PLAIN as u32))
-        % u32::from(LOCAL_PORT_SPAN);
-    base + offset as u16
-}
-
+/// The connection that `handle` names, if it is of `pid`.
 fn find(handle: i64, pid: u32) -> Option<usize> {
-    SOCKS.find(handle, pid)
+    programs(|programs| programs.find_client(handle, pid))
 }
 
-/// Take a free socket for `pid`. [`retire`] gives it back, also after a failed
-/// connect.
-fn claim(pid: u32) -> Result<usize, i64> {
-    SOCKS.claim(pid).map_err(|refused| match refused {
-        Refused::Kernel | Refused::HasAll => EPERM,
-        Refused::Busy => EAGAIN,
-    })
+/// Its socket.
+fn socket(index: usize) -> Option<SocketHandle> {
+    programs(|programs| programs.socket(index))
 }
 
-// --- TLS session ----------------------------------------------------------
-type Session =
-    embedded_tls::blocking::TlsConnection<'static, crate::tls::Stream<'static>, Aes128GcmSha256>;
-
-struct SessionSlot(UnsafeCell<Option<Session>>);
-
-// SAFETY: one core, IF=0 in the gate, and `tls_busy()` prevents a second
-// borrow of the stack while a TLS session is live. The slot is touched
-// only from these syscalls on the single boot core.
-unsafe impl Sync for SessionSlot {}
-
-static SESSION: SessionSlot = SessionSlot(UnsafeCell::new(None));
-
-pub(crate) fn tls_busy() -> bool {
-    // SAFETY: see `SessionSlot`. The Option tag is read atomically-ish on
-    // one core with interrupts masked by the gate; no writer races it.
-    unsafe { (*SESSION.0.get()).is_some() }
-}
-
-/// Close and forget any live TLS session. Called from `SockClose` and
-/// `release_pid`; the connection borrows the kernel stack, so it must be
-/// dropped before any other socket syscall creates a fresh `&mut Stack`.
-fn drop_session() {
-    // SAFETY: single core, IF=0 in the gate, and the calling PID owns the TLS
-    // handle. No thread is parked with a borrow of the session: `sys_close` has
-    // the network, which such a thread keeps, and `release_pid` runs after all
-    // operations of the process are over.
-    unsafe { *SESSION.0.get() = None };
+fn errno(refused: Refused) -> i64 {
+    match refused {
+        Refused::Handle => EINVAL,
+        Refused::Memory => ENOMEM,
+        // All of them go to that peer. Some will be closed.
+        Refused::Port => EAGAIN,
+    }
 }
 
 // --- Buffer helpers -------------------------------------------------------
@@ -444,13 +297,8 @@ fn sys_dns(name_ptr: u64, name_len: u64, out_ptr: u64, out_len: u64) -> i64 {
     // proof stays offline. Named hosts go through the kernel resolver,
     // but only if they are on the pinned-root whitelist.
     let octets = match net::parse_ipv4(name) {
-        Some(ip) => ip, // local: no stack borrow, safe beside a TLS session
+        Some(ip) => ip,
         None if whitelisted(name) => {
-            // A live TLS session owns the only `&mut Stack`; a named DNS
-            // query would alias it. Fail closed instead.
-            if tls_busy() {
-                return EPERM;
-            }
             let Some(ip) = with_stack(|s| s.lookup(name)).flatten() else {
                 return EAGAIN;
             };
@@ -469,9 +317,6 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     if ip_len != IP_CAP as u64 || port == 0 || port > u16::MAX as u64 {
         return EINVAL;
     }
-    if tls_busy() {
-        return EPERM;
-    }
     let bytes = match userptr::validated_slice(ip_ptr, IP_CAP) {
         Ok(b) => b,
         Err(e) => return e,
@@ -480,61 +325,68 @@ fn sys_connect(ip_ptr: u64, ip_len: u64, port: u64) -> i64 {
     octets.copy_from_slice(bytes);
     let ip = Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);
     let pid = current_pid();
-    let index = match claim(pid) {
-        Ok(claimed) => claimed,
-        Err(e) => return e,
-    };
-    let Some(handle) = pool_handle(index) else {
-        retire(index);
-        return EPERM; // integrator did not register the stack
-    };
-    let local_port = connection_port(LOCAL_PORT_BASE, index, SOCKS.generation(index));
-    let connected = with_stack(|stack| {
-        if !stack.online() {
-            return false;
-        }
-        {
-            let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
-            if sock.is_open() {
-                // Exclusive ownership proves this cannot be another live
-                // process's connection; only an abandoned attempt is reset.
-                sock.abort();
-            }
-        }
-        stack.poll();
-        if stack
-            .sockets
-            .get_mut::<tcp::Socket>(handle)
-            .connect(stack.iface.context(), (ip, port as u16), local_port)
-            .is_err()
-        {
-            return false;
-        }
-        let deadline = clock::now_ms() + OP_MS;
-        let mut idle = 0;
-        loop {
-            stack.poll();
-            if stack.sockets.get::<tcp::Socket>(handle).state() == tcp::State::Established {
-                return true;
-            }
-            if crate::netstack::is_late(deadline) {
-                return false;
-            }
-            crate::netstack::wait_for_network(&mut idle);
-        }
-    })
-    .unwrap_or(false);
-    if !connected {
-        let _ = with_stack(|stack| {
-            stack.sockets.get_mut::<tcp::Socket>(handle).abort();
-        });
-        retire(index);
-        return EAGAIN;
+    if pid == 0 {
+        return EPERM; // the kernel itself has no handles
     }
-    PEERS[index]
-        .ip
-        .store(u32::from_be_bytes(octets), Ordering::Relaxed);
-    SOCKS.open(index)
+    let port = port as u16;
+    with_stack(|stack| {
+        if !stack.online() {
+            return EAGAIN;
+        }
+        let claimed = programs(|programs| {
+            let peer = (ip, port);
+            programs.client(&mut stack.sockets, pid, peer, heap::admits_for_program)
+        });
+        let (index, local_port) = match claimed {
+            Ok(claimed) => claimed,
+            Err(refused) => return errno(refused),
+        };
+        if connect(stack, index, (ip, port), local_port)
+            && let Some(handle) = programs(|programs| programs.connected(index))
+        {
+            return handle;
+        }
+        programs(|programs| programs.close(index));
+        abort_leftovers(stack);
+        programs(Programs::trim);
+        EAGAIN
+    })
+    .unwrap_or(EPERM) // integrator did not register the stack
+}
+
+/// Call `peer` with the socket at `index`, and wait until it answers.
+fn connect(stack: &mut Stack, index: usize, peer: (Ipv4Address, u16), local_port: u16) -> bool {
+    let Some(handle) = socket(index) else {
+        return false;
+    };
+    let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
+    if socket
+        .connect(stack.iface.context(), peer, local_port)
+        .is_err()
+    {
+        return false;
+    }
+    let deadline = clock::now_ms() + OP_MS;
+    let mut idle = 0;
+    loop {
+        stack.poll();
+        if stack.sockets.get::<tcp::Socket>(handle).state() == tcp::State::Established {
+            return true;
+        }
+        if crate::netstack::is_late(deadline) {
+            return false;
+        }
+        crate::netstack::wait_for_network(&mut idle);
+    }
+}
+
+/// `f` on the TLS connection at `index`, without any wait in it. `None`: the
+/// connection is a plain one.
+fn on_session<R>(index: usize, f: impl FnOnce(&mut Connection<'static>) -> R) -> Option<R> {
+    programs(|programs| {
+        let connection = programs.secure(index)?.connection()?;
+        Some(crate::tls::at_once(|| f(connection)))
+    })
 }
 
 fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
@@ -545,36 +397,22 @@ fn sys_send(handle: i64, buf: u64, len: u64) -> i64 {
     let Some(index) = find(handle, pid) else {
         return EINVAL;
     };
-    let entry = &PEERS[index];
-    if entry.tls.load(Ordering::Relaxed) != 0 {
-        let bytes = match userptr::validated_slice(buf, len as usize) {
-            Ok(b) => b,
-            Err(e) => return e,
-        };
-        // SAFETY: the only live `Session` was created by `TlsUpgrade` for
-        // this PID; single core, IF=0, and `copy_out`/plain calls refuse
-        // to touch the stack while it is live.
-        let session = unsafe { &mut *SESSION.0.get() };
-        let Some(conn) = session.as_mut() else {
-            return EINVAL;
-        };
-        return crate::tls::at_once(|| {
-            let Ok(n) = conn.write(bytes) else {
-                return EAGAIN;
-            };
-            // What does not leave now goes with the next call.
-            let _ = conn.flush();
-            n as i64
-        });
-    }
-    if tls_busy() {
-        return EPERM;
-    }
     let bytes = match userptr::validated_slice(buf, len as usize) {
         Ok(b) => b,
         Err(e) => return e,
     };
-    let Some(socket_handle) = pool_handle(index) else {
+    let secure = on_session(index, |connection| {
+        let Ok(n) = connection.write(bytes) else {
+            return EAGAIN;
+        };
+        // What does not leave now goes with the next call.
+        let _ = connection.flush();
+        n as i64
+    });
+    if let Some(sent) = secure {
+        return sent;
+    }
+    let Some(socket_handle) = socket(index) else {
         return EINVAL;
     };
     with_stack(|stack| {
@@ -598,39 +436,27 @@ fn sys_recv(handle: i64, buf: u64, len: u64) -> i64 {
     let Some(index) = find(handle, pid) else {
         return EINVAL;
     };
-    let entry = &PEERS[index];
     if len == 0 {
         return 0;
     }
     if let Err(e) = userptr::validate(buf, len as usize) {
         return e;
     }
-    if entry.tls.load(Ordering::Relaxed) != 0 {
-        // SAFETY: see `sys_send`. The session belongs to this PID's handle.
-        let session = unsafe { &mut *SESSION.0.get() };
-        let Some(conn) = session.as_mut() else {
-            return EINVAL;
-        };
-        let mut staged = [0u8; RECV_STAGE];
-        let take = staged.len().min(len as usize);
-        let read = crate::tls::at_once(|| {
-            let _ = conn.flush(); // the rest of a record that did not fit
-            conn.read(&mut staged[..take])
-        });
+    let mut staged = [0u8; RECV_STAGE];
+    let take = staged.len().min(len as usize);
+    let secure = on_session(index, |connection| {
+        let _ = connection.flush(); // the rest of a record that did not fit
+        connection.read(&mut staged[..take])
+    });
+    if let Some(read) = secure {
         return match read {
             // orderly TLS close
             Ok(0) | Err(embedded_tls::TlsError::ConnectionClosed) => 0,
-            Ok(n) => {
-                let w = copy_out(buf, &staged[..n]);
-                if w < 0 { w } else { n as i64 }
-            }
+            Ok(n) => copy_out(buf, &staged[..n]),
             Err(_) => EAGAIN,
         };
     }
-    if tls_busy() {
-        return EPERM;
-    }
-    let Some(socket_handle) = pool_handle(index) else {
+    let Some(socket_handle) = socket(index) else {
         return EINVAL;
     };
     // Bounded internal polling (≤64 iterations / 2 ms): short enough to
@@ -638,13 +464,11 @@ fn sys_recv(handle: i64, buf: u64, len: u64) -> i64 {
     // a just-sent request's reply normally arrives in the same syscall —
     // so the process rarely has to `Yield` and retry. Staging in kernel
     // memory keeps no `&mut` to user pages alive across `stack.poll()`.
-    let mut staged = [0u8; RECV_STAGE];
     let got = with_stack(|stack| {
         let deadline = clock::now_ms() + 10;
         for _ in 0..64 {
             stack.poll();
             let sock = stack.sockets.get_mut::<tcp::Socket>(socket_handle);
-            let take = staged.len().min(len as usize);
             let n = sock.recv_slice(&mut staged[..take]).unwrap_or(0);
             let fin = !sock.may_recv() && sock.recv_queue() == 0;
             if n > 0 || fin || clock::now_ms() > deadline {
@@ -671,55 +495,46 @@ const CLOSE_MS: u64 = 2_000;
 /// `sys_send` accepts bytes that do not leave at once. Before the connection
 /// goes they get a last, short chance; other programs run meanwhile.
 ///
-/// `Err` when the caller must leave the session alone. Two threads may close the
-/// same `handle`: the second one to get the network finds it closed, and the
-/// session may already be somebody else's. One that does not get the network
-/// (its process was ended) may have the other one inside the session still;
-/// [`release_pid`] drops it when all of them are out.
+/// `Err` when the caller must leave the connection alone. Two threads may close
+/// the same `handle`: the second one to get the network finds it closed. One that
+/// does not get the network (its process was ended) leaves the session to
+/// [`release_pid`].
 #[inline(never)]
 fn send_the_rest(handle: i64) -> Result<(), i64> {
     let _operation = Operation::begin();
     if !crate::netstack::wait_until_free() {
         return Err(EAGAIN);
     }
-    if find(handle, current_pid()).is_none() {
-        return Err(EINVAL);
-    }
-    // SAFETY: as in `sys_send`. The caller owns the session, and while it waits
-    // here nobody else gets to it: every call on it is refused to others, and
-    // the operation puts off the end of this process.
-    let Some(conn) = (unsafe { &mut *SESSION.0.get() }).as_mut() else {
-        return Ok(());
-    };
     let deadline = clock::now_ms() + CLOSE_MS;
     let mut idle = 0;
-    // Any other error is a connection that ended: nobody would get the rest.
-    while let Err(embedded_tls::TlsError::Io(embedded_io::ErrorKind::TimedOut)) =
-        crate::tls::at_once(|| conn.flush())
-    {
-        if crate::netstack::is_late(deadline) {
-            break;
+    loop {
+        // Others run in the wait below, so the connection is looked up again.
+        let Some(index) = find(handle, current_pid()) else {
+            return Err(EINVAL);
+        };
+        match on_session(index, |connection| connection.flush()) {
+            Some(Err(embedded_tls::TlsError::Io(embedded_io::ErrorKind::TimedOut)))
+                if !crate::netstack::is_late(deadline) =>
+            {
+                crate::netstack::wait_for_network(&mut idle);
+            }
+            // Any other error is a connection that ended: nobody would get the
+            // rest.
+            _ => return Ok(()),
         }
-        crate::netstack::wait_for_network(&mut idle);
     }
-    Ok(())
 }
 
 fn sys_close(handle: i64) -> i64 {
-    let pid = current_pid();
-    let Some(index) = find(handle, pid) else {
+    let Some(index) = find(handle, current_pid()) else {
         return EINVAL;
     };
-    let entry = &PEERS[index];
-    if entry.tls.load(Ordering::Relaxed) != 0 {
-        if let Err(errno) = send_the_rest(handle) {
-            return errno;
-        }
-        drop_session();
-    } else {
-        abort(1 << index);
+    let secure = programs(|programs| programs.secure(index).is_some());
+    if secure && let Err(errno) = send_the_rest(handle) {
+        return errno;
     }
-    retire(index);
+    programs(|programs| programs.close(index));
+    settle();
     0
 }
 
@@ -731,111 +546,76 @@ fn sys_tls_upgrade(handle: i64, host_ptr: u64, host_len: u64) -> i64 {
         Ok(b) => b,
         Err(e) => return e,
     };
-    let host = match core::str::from_utf8(bytes) {
-        Ok(h) => h,
-        Err(_) => return EINVAL,
-    };
     // Trust is fixed: only hosts whose pinned-root chain the existing TLS
     // milestone validates may be upgraded. No wildcard, no suffix match.
-    if !whitelisted(host) {
-        return EPERM;
+    match core::str::from_utf8(bytes) {
+        Ok(host) if whitelisted(host) => {}
+        Ok(_) => return EPERM,
+        Err(_) => return EINVAL,
     }
-    // Check TLS busy early - already protects against concurrent upgrades.
+    // Another thread may unmap the name during the handshake.
+    let mut host = [0; NAME_CAP];
+    host[..bytes.len()].copy_from_slice(bytes);
     let pid = current_pid();
     let Some(index) = find(handle, pid) else {
         return EINVAL;
     };
-    if tls_busy() {
-        // Per docs/syscall-abi.md:104-105, errno 21's busy/unavailable case
-        // uses EPERM (-13).
-        return EPERM;
+    let secure = programs(|programs| programs.secure(index).is_some());
+    let Some(socket) = socket(index) else {
+        return EINVAL;
+    };
+    if secure {
+        return EPERM; // it has its session
     }
-    let entry = &PEERS[index];
-    let ip_packed = entry.ip.load(Ordering::Relaxed);
-    let Some(handle_plain) = pool_handle(index) else {
-        return EINVAL;
+    // Until here, and with these refusals, the plain connection goes on.
+    let Some(session) = Session::new() else {
+        return ENOMEM;
     };
-    // Verify the TLS pool handle exists
-    let _handle_tls = pool_handle(POOL_PLAIN);
-    let Some(_handle_tls) = _handle_tls else {
-        return EINVAL;
-    };
-    let raw = ip_packed.to_be_bytes();
-    // IP stored as u32 in the entry, reconstructed for reference
-    let _ip = Ipv4Address::new(raw[0], raw[1], raw[2], raw[3]);
-    let local_port = connection_port(TLS_LOCAL_PORT_BASE, index, SOCKS.generation(index));
-    // The plain connection is dropped: `tls_open_soft` connects its own
-    // socket to :443 against the same IP. The old handle is no longer usable.
-    let _ = with_stack(|stack| {
-        stack.sockets.get_mut::<tcp::Socket>(handle_plain).abort();
-    });
-
-    // Take the BUSY latch FIRST before writing any shared state.
-    // This ensures proper ordering: latch -> parameters -> worker -> execution.
-    // The latch prevents races with other syscalls using the big stack.
     if !bigstack::try_acquire_busy() {
-        // Per docs/syscall-abi.md:104-105, return EPERM (-13) for busy/unavailable.
         return EPERM;
     }
-
-    // Store parameters in static slots for the worker function on the big stack.
-    // SAFETY: These are written only after BUSY is latched by this call
-    // (IF=0, syscall path), read only by the worker function on the big stack.
-    // The hostname is copied to a static buffer to provide 'static lifetime.
-    let host_bytes = host.as_bytes();
-    let copy_len = host_bytes.len().min(NAME_CAP);
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            host_bytes.as_ptr(),
-            (*TLS_HOST_BUF.0.get()).as_mut_ptr(),
-            copy_len,
-        );
-        // Null-terminate
-        core::ptr::write((*TLS_HOST_BUF.0.get()).as_mut_ptr().add(copy_len), 0u8);
-    }
-
-    unsafe {
-        *TLS_POOL_INDEX_SLOT.0.get() = POOL_PLAIN as u16;
-        *TLS_IP_SLOT.0.get() = ip_packed;
-        *TLS_PORT_SLOT.0.get() = local_port;
-        *TLS_HOST_LEN_SLOT.0.get() = copy_len as u16;
+    // The same socket connects to the TLS port of the peer, from a new port.
+    let (peer, port) = match programs(|programs| programs.call_again(index, TLS_PORT)) {
+        Ok(called) => called,
+        Err(refused) => {
+            bigstack::release_busy();
+            return errno(refused);
+        }
     };
-
+    // SAFETY: the latch of the big stack, taken above, keeps every other upgrade
+    // out, and the worker does not run yet.
+    unsafe {
+        *UPGRADE.0.get() = Some(Upgrade {
+            session,
+            socket,
+            peer,
+            port,
+            host,
+            host_len: bytes.len(),
+        });
+    }
     // SAFETY: The int 0x80 syscall uses a DPL3 interrupt gate (idt.rs line 24-27),
     // so IF=0 on entry. The worker lets other processes run while it waits for
     // the network; BUSY, taken above, keeps them off this stack until it ends.
-    // The worker reads parameters from TLS_*_SLOT statics, calls tls_open_soft,
-    // and writes result via bigstack::set_success/failure.
+    // The worker reads its order from `UPGRADE` and writes its result there and
+    // via bigstack::set_success/failure.
     unsafe { bigstack::set_worker(tls_worker) };
-
-    let bigstack_result = bigstack::on_big_stack();
-
-    match bigstack_result {
-        None => {
-            // BUSY latch was set - another operation is using the big stack.
-            // Per docs/syscall-abi.md:104-105, return EPERM (-13) for busy/unavailable.
-            EPERM
+    let result = bigstack::on_big_stack();
+    // SAFETY: the worker is done, and nobody ran since: the next upgrade cannot
+    // have begun.
+    let order = unsafe { (*UPGRADE.0.get()).take() };
+    match (result, order) {
+        // Another thread closed the handle meanwhile: nobody could use the
+        // session, which ends here.
+        (Some(1), Some(_)) if find(handle, pid) != Some(index) => EINVAL,
+        (Some(1), Some(order)) => {
+            programs(|programs| programs.set_secure(index, order.session));
+            handle
         }
-        // Another thread closed the handle meanwhile: nobody could use or close
-        // the session.
-        Some(1) if find(handle, pid) != Some(index) => {
-            drop_session();
-            EINVAL
-        }
-        Some(1) => {
-            // Worker reported success - handle the session storage
-            entry.tls.store(1, Ordering::Relaxed);
-            SOCKS.handle(index)
-        }
-        Some(2) => {
-            // The worker ran and the ordinary bounded handshake was refused.
-            EAGAIN
-        }
-        Some(_) => {
-            // Status zero means the worker never published a verdict; any
-            // other value is invalid. Neither may borrow success's handle path.
-            EPERM
-        }
+        // The worker ran and the ordinary bounded handshake was refused.
+        (Some(2), _) => EAGAIN,
+        // No worker, or one without a verdict. Neither may borrow success's path.
+        _ => EPERM,
     }
 }
 
@@ -868,22 +648,9 @@ pub fn dispatch_net(nr: u64, args: [u64; 6]) -> Option<i64> {
     Some(ret)
 }
 
-/// Release every socket a terminated process still owns. Optional
-/// integrator line in the `Exit` path (without it the table keeps a
-/// dead PID's entries, which no other PID can use).
+/// End every connection a terminated process still has. All its operations are
+/// over, so no thread is inside a session.
 pub fn release_pid(pid: u32) {
-    for (index, entry) in PEERS.iter().enumerate() {
-        if !SOCKS.belongs_to(index, pid) {
-            continue;
-        }
-        if entry.tls.load(Ordering::Relaxed) != 0 {
-            // `find` gives every TLS handle one PID, so this cannot drop a
-            // different process's session. Dropping first releases its
-            // exclusive stack borrow before any later plain-socket abort.
-            drop_session();
-        } else {
-            abort(1 << index);
-        }
-        retire(index);
-    }
+    programs(|programs| programs.release(pid));
+    settle();
 }

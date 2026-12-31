@@ -84,9 +84,7 @@ pub(crate) fn report_timer() {
 /// uses it runs with interrupts off.
 pub fn tick_timer() {
     let ptr = STACK_PTR.load(Ordering::Relaxed);
-    // An open TLS session keeps a borrow of the stack's parts, and its own calls
-    // step the network.
-    if ptr == 0 || crate::netstack::in_use() || crate::userland::net::tls_busy() {
+    if ptr == 0 || crate::netstack::in_use() {
         return;
     }
     // SAFETY: `keep_moving` stored the address of the stack that lives as long

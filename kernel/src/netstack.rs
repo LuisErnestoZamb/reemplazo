@@ -263,11 +263,6 @@ impl Nic {
     }
 }
 
-/// Historical name of the stack's device type, kept as an alias of
-/// [`Nic`] so `tls.rs` — frozen for the sky2 milestone — compiles
-/// untouched. New code should name [`Nic`].
-pub type E1000Phy = Nic;
-
 /// RX token: one frame copied out of the ring (the slot is reclaimed
 /// inside `E1000::receive`, before the token is even handed over).
 pub struct Rx {
@@ -569,10 +564,6 @@ pub struct Storage {
     /// same TIME-WAIT reason — each sequential connection needs its own.
     pub tcp5_rx: [u8; RX_BUFFER],
     pub tcp5_tx: [u8; 4096],
-    /// Sixth connection (plain HTTP, local port 49164): intermediate
-    /// redirects abort (RST, no TIME-WAIT) so this socket recycles.
-    pub tcp6_rx: [u8; RX_BUFFER],
-    pub tcp6_tx: [u8; 4096],
     /// Seventh connection (TLS, local port 49165), recycled the same way
     /// between sequential exchanges.
     pub tcp7_rx: [u8; RX_BUFFER],
@@ -662,8 +653,6 @@ impl Storage {
             tcp4_tx: [0; 4096],
             tcp5_rx: [0; RX_BUFFER],
             tcp5_tx: [0; 4096],
-            tcp6_rx: [0; RX_BUFFER],
-            tcp6_tx: [0; 4096],
             tcp7_rx: [0; RX_BUFFER],
             tcp7_tx: [0; 4096],
             tcp8_rx: [0; RX_BUFFER],
@@ -705,8 +694,6 @@ pub struct Stack {
     pub tcp4_handle: SocketHandle,
     /// AI chat POST against the mock (A3).
     pub tcp5_handle: SocketHandle,
-    /// Browser fetch (B1): plain-HTTP redirect hop, local port 49164.
-    pub tcp6_handle: SocketHandle,
     /// Browser fetch (B1): TLS hop, local port 49165.
     pub tcp7_handle: SocketHandle,
     /// git fetch (G3): the smart-HTTP POST that carries the pack,
@@ -792,8 +779,6 @@ impl Stack {
             tcp4_tx,
             tcp5_rx,
             tcp5_tx,
-            tcp6_rx,
-            tcp6_tx,
             tcp7_rx,
             tcp7_tx,
             tcp8_rx,
@@ -861,13 +846,6 @@ impl Stack {
             tcp::Socket::new(
                 tcp::SocketBuffer::new(&mut tcp5_rx[..]),
                 tcp::SocketBuffer::new(&mut tcp5_tx[..]),
-            ),
-        );
-        let tcp6_handle = add_own(
-            &mut sockets,
-            tcp::Socket::new(
-                tcp::SocketBuffer::new(&mut tcp6_rx[..]),
-                tcp::SocketBuffer::new(&mut tcp6_tx[..]),
             ),
         );
         let tcp7_handle = add_own(
@@ -947,7 +925,6 @@ impl Stack {
             tcp3_handle,
             tcp4_handle,
             tcp5_handle,
-            tcp6_handle,
             tcp7_handle,
             tcp8_handle,
             tcp9_handle,
@@ -972,7 +949,6 @@ impl Stack {
             tcp3_handle,
             tcp4_handle,
             tcp5_handle,
-            tcp6_handle,
             tcp7_handle,
             tcp8_handle,
             tcp9_handle,

@@ -720,8 +720,11 @@ pub(crate) mod tests {
         }
         let net = code("kernel/src/userland/net.rs");
         for call in ["fn sys_send(", "fn sys_recv("] {
-            assert!(live_block_after(&net, call, "net.rs").contains("tls::at_once("));
+            assert!(live_block_after(&net, call, "net.rs").contains("on_session(index,"));
         }
+        // The only way to a session, and the pointer to all of them stays there.
+        assert!(live_block_after(&net, "fn on_session<", "net.rs").contains("tls::at_once("));
+        assert_eq!(net.matches(".connection()").count(), 1);
 
         let services = code("kernel/src/services.rs");
         let tick = live_block_after(&services, "pub fn tick_timer(", "services.rs");

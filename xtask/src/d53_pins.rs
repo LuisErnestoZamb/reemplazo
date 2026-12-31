@@ -219,12 +219,10 @@ pub(crate) mod tests {
         let services = code("kernel/src/services.rs");
         let irq_step = block_after(&services, "pub fn tick_timer(", "services.rs");
         let step = index_of(irq_step, "stack.poll()", "services.rs");
-        for busy in ["crate::netstack::in_use()", "net::tls_busy()"] {
-            assert!(
-                index_of(irq_step, busy, "services.rs") < step,
-                "the timer keeps off a stack that a system call is using"
-            );
-        }
+        assert!(
+            index_of(irq_step, "crate::netstack::in_use()", "services.rs") < step,
+            "the timer keeps off a stack that a system call is using"
+        );
         assert!(irq_step.contains("TIMER_STEPS.fetch_add(1"));
         // `smoke-desktop-ssh` waits for this marker. It is not printed from the
         // timer, which could be in the middle of another line.
