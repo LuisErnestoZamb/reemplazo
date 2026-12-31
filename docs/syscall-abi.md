@@ -727,7 +727,8 @@ the table above records.
 
 - **80 `sshd_exec`** (`kernel/src/sshd/ring3.rs`) runs one remote command for
   the SSH server, from a closed list
-  (`kernel/src/sshd/exec.rs`: `echo`, `sh` and its allowed builtins, `logstatus`,
+  (`kernel/src/sshd/exec.rs`: `echo`, `ls [path]` and `cat <path>`, which only read
+  and only in `/remote`, `sh` and its allowed builtins, `logstatus`,
   `showcase`, `usbdebug`, `kbdtest`, `screenshot`, `reboot`). Only the PID the
   kernel started as that server may call it; everyone else gets `EPERM`, and so
   does a boot with no network stack. While a command waits, other programs run,
@@ -738,7 +739,7 @@ the table above records.
   `EINVAL`; both ranges are validated before anything runs. The command runs on
   the 64 KiB deep-work stack with IRQ0 enabled, because several commands wait on
   the PIT clock, and blocks the caller until it ends (`showcase` takes about
-  24 s). Longer output ends in `[truncated]`. `reboot` does not return.
+  24 s). Longer output ends in `[output truncated]`. `reboot` does not return.
 
 ## 5. Errno values
 

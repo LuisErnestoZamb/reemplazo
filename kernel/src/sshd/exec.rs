@@ -1,17 +1,18 @@
 //! The commands an authenticated SSH session may run, through ABI 80.
 //!
-//! None of them opens a file, and a session has no more of the volume than
-//! `/remote`. One that takes a path has to ask `userland::access::resolve` for
-//! its place first, as the file system calls do: the current process is still the
-//! service here.
+//! `ls` and `cat` are the only ones that open a file (`userland::remote_files`),
+//! and a session has no more of the volume than `/remote`. One that takes a path has
+//! to ask `userland::access::resolve` for its place first, as the file system calls
+//! do: the current process is still the service here.
 
 use alloc::string::ToString;
 
+use mmpolicy::remote::Reply;
 use smoltcp::socket::tcp;
 
 use crate::netstack::Stack;
 use crate::userland::sched::current_pid;
-use crate::userland::{net, turn};
+use crate::userland::{net, remote_files, turn};
 
 /// The self-terminating shell builtins the remote console may run. Must
 /// stay in sync with the arms of `shell::execute` (a name here that the
@@ -22,16 +23,9 @@ const SSH_EXECUTABLE: [&str; 10] = [
 
 /// Copy one reply into `out`, marking a cut instead of hiding it.
 fn put(out: &mut [u8], text: &[u8]) -> usize {
-    const CUT: &[u8] = b"[truncated]\n";
-    if text.len() <= out.len() {
-        out[..text.len()].copy_from_slice(text);
-        return text.len();
-    }
-    let keep = out.len().saturating_sub(CUT.len());
-    out[..keep].copy_from_slice(&text[..keep]);
-    let tail = CUT.len().min(out.len() - keep);
-    out[keep..keep + tail].copy_from_slice(&CUT[..tail]);
-    keep + tail
+    let mut reply = Reply::new(out);
+    reply.push(text);
+    reply.len()
 }
 
 /// The diagnostics that take the whole screen or read the keyboard themselves,
@@ -47,7 +41,7 @@ pub(super) fn needs_the_devices(command: &[u8]) -> bool {
 /// here lets the other programs run, except what [`needs_the_devices`].
 pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> (usize, u32) {
     const UNKNOWN: &[u8] =
-        b"sshd: unknown command (echo|sh|logstatus|showcase|screenshot|reboot)\n";
+        b"sshd: unknown command (echo|ls|cat|sh|logstatus|showcase|screenshot|reboot)\n";
     let rest = command.trim_ascii();
     if let Some(args) = rest.strip_prefix(b"echo")
         && (args.is_empty() || args[0] == b' ')
@@ -57,6 +51,9 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
         out[..len].copy_from_slice(&msg[..len]);
         out[len] = b'\n';
         return (len + 1, 0);
+    }
+    if let Some(done) = remote_files::run(rest, out) {
+        return done;
     }
     if rest == b"logstatus" {
         // Bring-up diagnostic over the one channel this machine has.

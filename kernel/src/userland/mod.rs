@@ -33,6 +33,7 @@ pub mod module;
 pub mod net;
 pub mod pipe;
 pub mod process;
+pub(crate) mod remote_files;
 pub mod sched;
 mod slots;
 pub mod socket;

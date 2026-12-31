@@ -1,5 +1,5 @@
 //! What an SSH session gets: the ports of its service, and one folder that it
-//! takes for the whole volume.
+//! takes for the whole volume; and the output of its commands.
 
 use crate::access::{covers, is_normal};
 
@@ -65,4 +65,54 @@ fn append(out: &mut [u8], len: usize, part: &[u8]) -> Result<usize, Refused> {
     let free = out.get_mut(len..end).ok_or(Refused::Invalid)?;
     free.copy_from_slice(part);
     Ok(end)
+}
+
+/// The end of an output that did not fit.
+pub const CUT: &[u8] = b"\n[output truncated]\n";
+
+/// The output of a remote command in a buffer of fixed size. What does not fit is
+/// left out, and then the output ends in [`CUT`].
+pub struct Reply<'a> {
+    out: &'a mut [u8],
+    len: usize,
+    cut: bool,
+}
+
+impl<'a> Reply<'a> {
+    pub fn new(out: &'a mut [u8]) -> Self {
+        Self {
+            out,
+            len: 0,
+            cut: false,
+        }
+    }
+
+    pub fn push(&mut self, part: &[u8]) {
+        if self.cut {
+            return;
+        }
+        let free = &mut self.out[self.len..];
+        let fits = part.len().min(free.len());
+        free[..fits].copy_from_slice(&part[..fits]);
+        self.len += fits;
+        if fits < part.len() {
+            // The buffer is full: the mark takes the place of its last bytes.
+            self.cut = true;
+            let mark = CUT.len().min(self.len);
+            self.out[self.len - mark..].copy_from_slice(&CUT[..mark]);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Was something left out?
+    pub fn is_cut(&self) -> bool {
+        self.cut
+    }
 }

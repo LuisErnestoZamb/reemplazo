@@ -776,13 +776,16 @@ mod tests {
         assert!(begin.contains("if netlog && !stack.netlog_listen("));
     }
 
-    /// A command reads no file and no session, and gets neither the screen of the
-    /// sign-in nor its keys. The lane tries them; this covers the ones after.
+    /// A command reads no file but those of `/remote`, and no session, and gets
+    /// neither the screen of the sign-in nor its keys. The lane tries them; this
+    /// covers the ones after.
     #[test]
     fn no_command_reaches_the_sign_in() {
         let exec = code("kernel/src/sshd/exec.rs");
+        let files = code("kernel/src/userland/remote_files.rs");
         for part in ["session", "storage::FILES", "account", "keyboard::"] {
             assert!(!exec.contains(part), "{part}");
+            assert!(!files.contains(part), "{part}");
         }
         let run = block_after(&exec, "pub(super) fn run_command(", "exec.rs");
         let refused = index_of(run, "needs_the_devices(rest) &&", "run_command");

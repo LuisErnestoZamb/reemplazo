@@ -1,6 +1,6 @@
 //! The SSH service's ports, and the folder that its sessions cannot leave.
 
-use mmpolicy::remote::{ROOT, Refused, may_bind, resolve};
+use mmpolicy::remote::{CUT, ROOT, Refused, Reply, may_bind, resolve};
 
 /// Those that the kernel passes (`kernel/src/sshd/ring3.rs`): the service, the
 /// log and the screenshot.
@@ -118,4 +118,30 @@ fn a_path_that_does_not_fit_is_refused() {
     assert_eq!(resolve(ROOT, b"/AB", &mut out), Ok(&b"/remote/AB"[..]));
     assert_eq!(resolve(ROOT, b"/ABC", &mut out), Err(Refused::Invalid));
     assert_eq!(resolve(ROOT, b"/", &mut [0; 6]), Err(Refused::Invalid));
+}
+
+fn reply(cap: usize, parts: &[&[u8]]) -> (Vec<u8>, bool) {
+    let mut out = vec![0; cap];
+    let mut reply = Reply::new(&mut out);
+    for part in parts {
+        reply.push(part);
+    }
+    let (len, cut) = (reply.len(), reply.is_cut());
+    out.truncate(len);
+    (out, cut)
+}
+
+#[test]
+fn an_output_that_does_not_fit_says_so() {
+    assert_eq!(reply(4, &[]), (vec![], false));
+    assert_eq!(reply(4, &[b"ab", b"cd", b""]), (b"abcd".to_vec(), false));
+    let long = [b'x'; 40];
+    let mut wanted = vec![b'x'; 40 - CUT.len()];
+    wanted.extend(CUT);
+    assert_eq!(reply(40, &[&long]), (long.to_vec(), false));
+    assert_eq!(reply(40, &[&long, b"y"]), (wanted.clone(), true));
+    assert_eq!(reply(40, &[&long[..39], b"yz", b"w"]), (wanted, true));
+    // Not even room for the mark.
+    assert_eq!(reply(3, &[&long]), (CUT[..3].to_vec(), true));
+    assert_eq!(reply(0, &[&long]), (vec![], true));
 }

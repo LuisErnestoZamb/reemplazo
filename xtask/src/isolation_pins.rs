@@ -204,6 +204,20 @@ mod tests {
         for way in ["vfs", "crate::fs", "userland::fs", "fat::", "read_sectors"] {
             assert!(!exec.contains(way), "exec.rs: {way}");
         }
+        let files = code("kernel/src/userland/remote_files.rs");
+        let find = block_after(&files, "fn find(", "remote_files.rs");
+        let steps = [
+            "access::resolve(path,",
+            "access::check(path)?;",
+            "vfs::lookup(path)",
+        ];
+        assert!(steps.map(|step| index_of(find, step, "find")).is_sorted());
+        assert_eq!(files.matches("vfs::lookup(").count(), 1);
+        for way in [
+            "write(", "create(", "unlink(", "rename(", "mkdir(", "rmdir(",
+        ] {
+            assert!(!files.contains(way), "remote_files.rs: {way}");
+        }
     }
 
     /// The slot of an open directory or of one with files is never given away,

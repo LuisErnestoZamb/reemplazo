@@ -2657,6 +2657,19 @@ pub fn channel_data_payload(channel: u32, data: &[u8], out: &mut [u8]) -> Option
     Some(5 + n)
 }
 
+/// Encode `SSH_MSG_CHANNEL_EXTENDED_DATA` for the client's stderr, the one type
+/// that RFC4254 §5.2 has.
+pub fn channel_stderr_payload(channel: u32, data: &[u8], out: &mut [u8]) -> Option<usize> {
+    const STDERR: u32 = 1;
+    let total = 13usize.checked_add(data.len())?;
+    let dst = out.get_mut(..total)?;
+    dst[0] = SSH_MSG_CHANNEL_EXTENDED_DATA;
+    dst[1..5].copy_from_slice(&channel.to_be_bytes());
+    dst[5..9].copy_from_slice(&STDERR.to_be_bytes());
+    let n = encode_string(data, &mut dst[9..])?;
+    Some(9 + n)
+}
+
 /// Encode the `exit-status` channel request (RFC4254 §6.10) — no reply
 /// is wanted, the channel is ending either way.
 pub fn channel_exit_status_payload(channel: u32, status: u32, out: &mut [u8]) -> Option<usize> {
@@ -5279,6 +5292,10 @@ mod tests {
             parse_channel_data(&buf[..n]),
             Ok((0, &b"SSHD_EXEC_OK\n"[..]))
         );
+
+        let n = channel_stderr_payload(7, b"no\n", &mut buf).expect("fits");
+        assert_eq!(&buf[..n], b"\x5f\0\0\0\x07\0\0\0\x01\0\0\0\x03no\n");
+        assert_eq!(channel_stderr_payload(7, b"no\n", &mut buf[..15]), None);
 
         let n = channel_number_payload(SSH_MSG_CHANNEL_EOF, 0, &mut buf).expect("fits");
         assert_eq!(parse_channel_number(&buf[..n], SSH_MSG_CHANNEL_EOF), Ok(0));
