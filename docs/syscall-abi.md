@@ -198,7 +198,7 @@ lists the errno values the handler can actually return.
 | 91 | `fs_mkdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST`, `-20` `ENOTDIR` |
 | 92 | `fs_rmdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-16` `EBUSY`, `-20` `ENOTDIR`, `-39` `ENOTEMPTY` |
 | 93 | `thread_detach` | `tid: u32` | `0` | `-1` `EINVAL` |
-| 94 | `spawn_stdio` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64, stdio: *const u8, stdio_len: u64` | pid | those of `spawn_path`, and `-16` `EBUSY` |
+| 94 | `spawn_stdio` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64, stdio: *const u8, stdio_len: u64` | pid | those of `spawn_path`, and `-12` `ENOMEM` when a pipe is passed and no memory is left for an owner |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -754,7 +754,7 @@ the table above records.
 | `-12` | `ENOMEM` | `kernel/src/userland/syscall.rs` | there is no memory for what the call needs, above what the kernel keeps for itself (`mmap`, `open`, a socket); nothing changed |
 | `-13` | `EPERM` | `kernel/src/userland/syscall.rs` | permission, ownership, or a resource-table refusal |
 | `-14` | `ENOENT` | `kernel/src/userland/syscall.rs` | no such file or parent directory (`open`, `fs_unlink`, `fs_rename`, `fs_mkdir`, `fs_rmdir`), or no real framebuffer is active (`gfx_framebuffer_size`), or no such program or file (`spawn_path`), or this boot has no SSH service (`sshd_state`) |
-| `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`), or a process has the directory open (`fs_rmdir`), or a pipe end already has two owners (`spawn_stdio`) |
+| `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`), or a process has the directory open (`fs_rmdir`), or nothing else (`spawn_stdio` no longer refuses an end for its owners) |
 | `-17` | `EEXIST` | `kernel/src/userland/syscall.rs` | the name is taken (`open` with `O_EXCL`, `fs_mkdir`) |
 | `-20` | `ENOTDIR` | `kernel/src/userland/syscall.rs` | a file is where a directory must be (`fs_mkdir`, `fs_rmdir`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |

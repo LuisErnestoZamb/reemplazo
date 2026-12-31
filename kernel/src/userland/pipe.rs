@@ -36,9 +36,9 @@
 //! * Descriptors are **process-independent**: the same `PIPE_FD_TAG | index |
 //!   end` number names the same end in the child, so the parent can pass the
 //!   write end's fd number in the child's `argv` and the child writes to it
-//!   directly. No `dup2`, no stdout remap, no fd table: an end carries at most
-//!   two owners (`fdtable::MAX_END_OWNERS` = creator + one child), so a
-//!   grandchild inherits nothing this slice.
+//!   directly. No `dup2`, no stdout remap, no fd table. An end has as many
+//!   owners as there are processes it was handed to, up to the memory for their
+//!   blocks (`fdtable::owners`), so a grandchild gets the ends its parent owns.
 //! * Ownership rules: `close` clears **only the caller's** slot, so the parent
 //!   closing its copy cannot cut the child off and vice versa. A read sees EOF
 //!   when the write end has **no** owners left; a write is `EPERM` once the
@@ -75,13 +75,13 @@
 
 use core::sync::atomic::AtomicU8;
 
+use fdtable::owners::{OwnerBlock, OwnerMemory};
 use fdtable::pipes::{self, Chunk, End, Memory, Moved, Pipe, Table};
 use fdtable::stdio::{Closing, PIPE_FD_TAG, STDIO_COUNT, Std, StdTable};
 
 use super::process::decode_pid;
 use super::sched::current_pid;
 use super::slots;
-use super::spawn::EBUSY;
 use super::syscall::{EINVAL, ENOMEM, EPERM};
 use super::userptr;
 use crate::memory::{self, Frame};
@@ -105,6 +105,29 @@ const _: () = assert!(PIPE_FD_TAG == 0x8000_0000);
 
 /// The memory of the pipes: frames of the budget for programs.
 struct Frames;
+
+impl OwnerMemory for Frames {
+    fn take_owners(&self) -> Option<u64> {
+        memory::alloc_zeroed_for_program().map(Frame::start_phys)
+    }
+
+    fn give_back_owners(&self, block: u64) {
+        // The owner sets only have frames of this allocator, as the table has.
+        if let Some(frame) = Frame::from_phys(block) {
+            memory::free(frame);
+        }
+    }
+
+    fn owner_block(&self, block: u64) -> &OwnerBlock {
+        // SAFETY: the set asks only for a frame that `take_owners` gave it and
+        // that it has not given back, so nobody else uses it; it is identity-
+        // mapped, as large and aligned as `OwnerBlock` needs (asserted in
+        // `fdtable::owners`), and zeroed at first. `OwnerBlock` is only atomics,
+        // for which any bytes are a value. The set drops its references before
+        // `give_back_owners`.
+        unsafe { &*(block as *const OwnerBlock) }
+    }
+}
 
 impl Memory for Frames {
     fn take(&self) -> Option<u64> {
@@ -199,7 +222,7 @@ fn find(fd: u64) -> Option<(&'static Pipe, End)> {
 fn find_for(slot: u32, fd: u64) -> Option<(&'static Pipe, End)> {
     let (index, end) = decode_fd(fd)?;
     let pipe = PIPES.get(&Frames, index)?;
-    pipe.owners(end).holds(slot).then_some((pipe, end))
+    pipe.owners(end).holds(&Frames, slot).then_some((pipe, end))
 }
 
 /// `pipe_create(out: *mut u8, out_len: u64) -> 0`.
@@ -242,8 +265,8 @@ pub fn inherit(parent: u32, child: u32) {
     for (index, pipe) in PIPES.iter(&Frames) {
         for end in [End::Read, End::Write] {
             let came_by_map = given.is_some_and(|table| table.has(encode_fd(index, end)));
-            if pipe.owners(end).contains(parent_slot) && !came_by_map {
-                pipe.owners(end).add(child_slot);
+            if pipe.owners(end).contains(&Frames, parent_slot) && !came_by_map {
+                pipe.owners(end).add(&Frames, child_slot);
             }
         }
     }
@@ -259,12 +282,13 @@ fn table(slot: u32) -> Option<&'static StdTable> {
 /// Read the map of `spawn_stdio` and check it for the calling process, before
 /// anything is made. `EINVAL`: not 24 bytes, or a value that is neither a
 /// request nor an open pipe descriptor of the caller. `EPERM`: the wrong end.
-/// `EBUSY`: that end already has its two owners.
+/// `ENOMEM`: a pipe is in it and no memory is left for an owner of it.
 #[inline(never)] // keep it out of the frame of `dispatch_spawn`
 pub fn requested_stdio(map: u64, map_len: u64) -> Result<Stdio, i64> {
     if map_len != STDIO_MAP_LEN as u64 {
         return Err(EINVAL);
     }
+    let mut pipes = false;
     let bytes = userptr::validated_slice(map, STDIO_MAP_LEN)?;
     let own = table(caller_slot());
     let mut stdio = [Std::Closed; STDIO_COUNT];
@@ -273,14 +297,17 @@ pub fn requested_stdio(map: u64, map_len: u64) -> Result<Stdio, i64> {
         let mine = own.map_or(Std::Console, |table| table.get(place));
         *std = Std::requested(u64::from_le_bytes(*value), mine).ok_or(EINVAL)?;
         if let Std::Pipe(fd) = *std {
-            let (pipe, end) = find(fd).ok_or(EINVAL)?;
+            let (_, end) = find(fd).ok_or(EINVAL)?;
             if end != end_of(place) {
                 return Err(EPERM);
             }
-            if !pipe.owners(end).has_room() {
-                return Err(EBUSY);
-            }
+            pipes = true;
         }
+    }
+    // An owner needs a block, which the child takes in `give`. Without one, the
+    // spawn is refused here rather than given a closed end.
+    if pipes && memory::available_for_programs() == 0 {
+        return Err(ENOMEM);
     }
     Ok(stdio)
 }
@@ -305,7 +332,7 @@ pub fn give(parent: u32, child: u32, stdio: &Stdio) {
         let given = match std {
             Std::Pipe(fd) => find_for(parent_slot, fd).is_some_and(|(pipe, end)| {
                 let owners = pipe.owners(end);
-                owners.contains(child_slot) || owners.add(child_slot)
+                owners.contains(&Frames, child_slot) || owners.add(&Frames, child_slot)
             }),
             _ => true,
         };

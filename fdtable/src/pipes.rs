@@ -18,6 +18,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::OwnerSet;
+use crate::owners::{NO_OWNER, OwnerMemory};
 
 /// The least that a pipe holds, also when little memory is free.
 pub const MIN_CAPACITY: usize = 4096;
@@ -54,7 +55,7 @@ const MAX_INDEX: usize = 1 << 30;
 const PER_CHUNK: usize = (BLOCK - 2 * size_of::<u64>()) / size_of::<Pipe>();
 
 /// Where the blocks come from. 0 is no block.
-pub trait Memory {
+pub trait Memory: OwnerMemory {
     /// A block that nobody else uses, or `None` when programs get no more.
     fn take(&self) -> Option<u64>;
     /// The table does not use this block from here on.
@@ -218,10 +219,15 @@ impl Table {
             memory.give_back_ring(ring, capacity);
             return None;
         };
+        let owned = pipe.read_owners.reset(memory, owner) && pipe.write_owners.reset(memory, owner);
+        if !owned {
+            pipe.read_owners.reset(memory, NO_OWNER);
+            pipe.write_owners.reset(memory, NO_OWNER);
+            memory.give_back_ring(ring, capacity);
+            return None;
+        }
         pipe.head.store(0, Ordering::Relaxed);
         pipe.tail.store(0, Ordering::Relaxed);
-        pipe.read_owners.reset(owner);
-        pipe.write_owners.reset(owner);
         pipe.capacity.store(capacity, Ordering::Relaxed);
         pipe.ring.store(ring, Ordering::Relaxed);
         chunk.used.fetch_add(1, Ordering::Relaxed);
@@ -274,7 +280,7 @@ impl Table {
             return false;
         };
         let pipe = &chunk.pipes[index % PER_CHUNK];
-        if !pipe.in_use() || !pipe.owners(end).remove(owner) {
+        if !pipe.in_use() || !pipe.owners(end).remove(memory, owner) {
             return false;
         }
         if pipe.is_closed() {
@@ -288,8 +294,8 @@ impl Table {
     pub fn release(&self, memory: &impl Memory, owner: u32) {
         for chunk in self.chunks(memory) {
             for pipe in chunk.pipes.iter().filter(|pipe| pipe.in_use()) {
-                pipe.read_owners.remove(owner);
-                pipe.write_owners.remove(owner);
+                pipe.read_owners.remove(memory, owner);
+                pipe.write_owners.remove(memory, owner);
                 if pipe.is_closed() {
                     chunk.free(memory, pipe);
                 }
@@ -318,6 +324,7 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owners::OwnerBlock;
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
@@ -337,6 +344,7 @@ mod tests {
         piece: Cell<usize>,
         last: Cell<u64>,
         chunks: RefCell<BTreeMap<u64, &'static Chunk>>,
+        owners: RefCell<BTreeMap<u64, &'static OwnerBlock>>,
         rings: RefCell<BTreeMap<u64, &'static [AtomicU8]>>,
     }
 
@@ -347,6 +355,7 @@ mod tests {
                 piece: Cell::new(usize::MAX),
                 last: Cell::new(0),
                 chunks: RefCell::default(),
+                owners: RefCell::default(),
                 rings: RefCell::default(),
             }
         }
@@ -372,6 +381,26 @@ mod tests {
             }; PER_CHUNK],
             used: AtomicUsize::new(0),
             next: AtomicU64::new(0),
+        }
+    }
+
+    impl OwnerMemory for Blocks {
+        // The owners have their own tests (`owners`), with a limit of their own:
+        // here they do not take from the blocks that the pipes are counted in.
+        fn take_owners(&self) -> Option<u64> {
+            let block = self.number(0)?;
+            self.owners
+                .borrow_mut()
+                .insert(block, Box::leak(Box::new(OwnerBlock::new())));
+            Some(block)
+        }
+
+        fn give_back_owners(&self, block: u64) {
+            assert!(self.owners.borrow_mut().remove(&block).is_some());
+        }
+
+        fn owner_block(&self, block: u64) -> &OwnerBlock {
+            self.owners.borrow()[&block]
         }
     }
 
@@ -598,7 +627,7 @@ mod tests {
         let (memory, table) = (Blocks::new(2), Table::new());
         assert_eq!(table.create(&memory, PARENT), Some(0));
         let pipe = table.get(&memory, 0).unwrap();
-        assert!(pipe.owners(End::Write).add(CHILD));
+        assert!(pipe.owners(End::Write).add(&memory, CHILD));
         assert!(!table.close(&memory, 0, End::Read, CHILD), "not its end");
         assert!(!table.close(&memory, 1, End::Read, PARENT), "no such pipe");
         assert!(table.close(&memory, 0, End::Write, PARENT));
