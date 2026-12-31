@@ -28,6 +28,9 @@ fdtable = { path = "../fdtable" }
 # What a PID means and how the table of the processes grows (issue #93):
 # host-tested, for the same reason.
 proctable = { path = "../proctable" }
+# The kernel's sockets, whose number only memory limits (issue #87): which
+# program has which, over the same `smoltcp`, host-tested with real connections.
+socktable = { path = "../socktable" }
 # The scalable text stack (packet 50 §2): a bounded TrueType parser + software
 # antialiased rasterizer + glyph cache. `no_std`, `forbid(unsafe_code)`, zero
 # dependencies, host-tested (golden grids + the D-57 fuzz target) and consumed

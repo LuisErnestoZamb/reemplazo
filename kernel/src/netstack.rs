@@ -21,22 +21,25 @@ use crate::clock;
 use crate::e1000::E1000;
 use crate::sky2::Sky2;
 use crate::userland::turn;
-use core::ptr::addr_of_mut;
+use core::ptr::{NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use mmpolicy::priority::Wake;
 use net::http;
 use net::{SLIRP_GATEWAY, SLIRP_GUEST_IP};
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketStorage};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::dhcpv4::{self, Event as DhcpEvent};
 use smoltcp::socket::dns::{self, GetQueryResultError};
-use smoltcp::socket::{icmp, tcp};
+use smoltcp::socket::{AnySocket, icmp, tcp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
     DnsQueryType, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr,
     Ipv4Address, Ipv4Cidr,
 };
+use socktable::{RECEIVE as RX_BUFFER, Whose};
+
+use crate::memory;
 
 /// Link state reported by the active NIC (re-exported so the shell
 /// and `netinfo` only need this module) — see `crate::sky2::LinkState`.
@@ -500,13 +503,52 @@ pub(crate) fn in_use() -> bool {
 static RX_LEFT: AtomicU32 = AtomicU32::new(0);
 const RX_PER_POLL: u32 = 64;
 
-/// One TCP receive buffer. It caps a download at one buffer per round trip,
-/// and stays below what the NIC rings hold between two polls.
-const RX_BUFFER: usize = 16 * 1024;
+/// Page frames for the sockets that are not in [`Storage`].
+pub struct Frames;
+
+const _: () = assert!(socktable::FRAME as u64 == memory::FRAME_SIZE);
+
+// SAFETY: the allocator hands out frames in one piece that nobody else has, and
+// they are RAM below 4 GiB, which every page table maps for ring 0 at its own
+// address. Only `give_back` returns them.
+unsafe impl socktable::Memory for Frames {
+    fn take(&self, frames: usize, whose: Whose) -> Option<NonNull<u8>> {
+        // Where a handler can interrupt this, before the first program, it only
+        // gives frames back, which the search does not mind.
+        let start = match whose {
+            Whose::Program => memory::alloc_contiguous_for_program(frames as u64),
+            Whose::Kernel => memory::alloc_contiguous(frames as u64),
+        }?;
+        NonNull::new(start as *mut u8)
+    }
+
+    unsafe fn give_back(&self, at: NonNull<u8>, frames: usize) {
+        for index in 0..frames as u64 {
+            let start = at.as_ptr() as u64 + index * memory::FRAME_SIZE;
+            if let Some(frame) = memory::Frame::from_phys(start) {
+                memory::free(frame);
+            }
+        }
+    }
+}
+
+/// The sockets of the stack: as many as there is memory for.
+pub type Sockets = socktable::Set<Frames>;
+
+/// Add one of the sockets that the stack always has. The places for them are in
+/// [`Storage`].
+fn add_own<T: AnySocket<'static>>(sockets: &mut Sockets, socket: T) -> SocketHandle {
+    let Some(handle) = sockets.add(socket, Whose::Kernel) else {
+        fatal("no memory for a socket");
+    };
+    handle
+}
 
 /// Everything the stack lives in, `const`-constructible for a
 /// `static mut` (the same idiom as the TLS record buffers).
 pub struct Storage {
+    /// Enough for the sockets that the stack always has. With more of them
+    /// [`Sockets`] moves all to page frames, and back here afterwards.
     pub slots: [SocketStorage<'static>; 16],
     /// First connection (the plain-HTTP proof).
     pub tcp_rx: [u8; RX_BUFFER],
@@ -656,7 +698,7 @@ static mut STORAGE: Storage = Storage::new();
 pub struct Stack {
     pub iface: Interface,
     pub dev: Nic,
-    pub sockets: SocketSet<'static>,
+    pub sockets: Sockets,
     pub tcp_handle: SocketHandle,
     pub tcp2_handle: SocketHandle,
     pub tcp3_handle: SocketHandle,
@@ -785,68 +827,107 @@ impl Stack {
         config.random_seed = random_seed; // R1 condition
         let iface = Interface::new(config, &mut dev, clock::now());
 
-        let mut sockets = SocketSet::new(&mut slots[..]);
-        let tcp_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp_tx[..]),
-        ));
-        let tcp2_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp2_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp2_tx[..]),
-        ));
-        let tcp3_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp3_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp3_tx[..]),
-        ));
-        let tcp4_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp4_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp4_tx[..]),
-        ));
-        let tcp5_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp5_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp5_tx[..]),
-        ));
-        let tcp6_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp6_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp6_tx[..]),
-        ));
-        let tcp7_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp7_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp7_tx[..]),
-        ));
-        let tcp8_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp8_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp8_tx[..]),
-        ));
-        let tcp9_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp9_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp9_tx[..]),
-        ));
-        let listen_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp10_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp10_tx[..]),
-        ));
-        let next_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp13_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp13_tx[..]),
-        ));
+        let mut sockets = Sockets::new(&mut slots[..], Frames);
+        let tcp_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp_tx[..]),
+            ),
+        );
+        let tcp2_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp2_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp2_tx[..]),
+            ),
+        );
+        let tcp3_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp3_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp3_tx[..]),
+            ),
+        );
+        let tcp4_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp4_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp4_tx[..]),
+            ),
+        );
+        let tcp5_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp5_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp5_tx[..]),
+            ),
+        );
+        let tcp6_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp6_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp6_tx[..]),
+            ),
+        );
+        let tcp7_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp7_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp7_tx[..]),
+            ),
+        );
+        let tcp8_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp8_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp8_tx[..]),
+            ),
+        );
+        let tcp9_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp9_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp9_tx[..]),
+            ),
+        );
+        let listen_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp10_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp10_tx[..]),
+            ),
+        );
+        let next_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp13_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp13_tx[..]),
+            ),
+        );
         // netlog (serial over TCP): same closed-until-listen shape as
         // the sshd listener, one buffer pair more. Deliberately **not**
         // in the timeout/congestion loop below: a netlog client may sit
         // quiet between lines, so the connection must live until the
         // client hangs up — no smoltcp idle timeout.
-        let netlog_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp11_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp11_tx[..]),
-        ));
+        let netlog_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp11_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp11_tx[..]),
+            ),
+        );
         // The one-shot screenshot listener (packet 46): same
         // closed-until-armed shape. It is deliberately **not** in the
         // timeout loop below — its own arm deadline and bounded row
         // batches are the whole lifecycle.
-        let shot_handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut tcp12_rx[..]),
-            tcp::SocketBuffer::new(&mut tcp12_tx[..]),
-        ));
+        let shot_handle = add_own(
+            &mut sockets,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut tcp12_rx[..]),
+                tcp::SocketBuffer::new(&mut tcp12_tx[..]),
+            ),
+        );
         let icmp_buffers = IcmpBuffers {
             rx_pkts: icmp_rx_pkts,
             rx: icmp_rx,
@@ -855,8 +936,11 @@ impl Stack {
         };
         // SAFETY: the pointers were just made from the exclusive `'static`
         // borrows of `storage`, and no socket uses them yet.
-        let icmp_handle = sockets.add(unsafe { icmp_buffers.socket() });
-        let dns_handle = sockets.add(dns::Socket::new(&dns_servers[..], &mut dns_queries[..]));
+        let icmp_handle = add_own(&mut sockets, unsafe { icmp_buffers.socket() });
+        let dns_handle = add_own(
+            &mut sockets,
+            dns::Socket::new(&dns_servers[..], &mut dns_queries[..]),
+        );
         for handle in [
             tcp_handle,
             tcp2_handle,
@@ -1067,7 +1151,7 @@ impl Stack {
     /// parser tests did (they are parser regression tests).
     /// Prints `DHCP_OK`.
     pub fn wait_lease(&mut self) {
-        let handle = self.sockets.add(dhcpv4::Socket::new());
+        let handle = add_own(&mut self.sockets, dhcpv4::Socket::new());
         self.dhcp_handle = Some(handle);
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         loop {
@@ -1225,7 +1309,10 @@ impl Stack {
         let mut retry = socket.get_retry_config();
         retry.discover_timeout = smoltcp::time::Duration::from_millis(OP_DEADLINE_MS / 4);
         socket.set_retry_config(retry);
-        let handle = self.sockets.add(socket);
+        let Some(handle) = self.sockets.add(socket, Whose::Kernel) else {
+            serial_println!("dhcp: no memory to ask for an address");
+            return false;
+        };
         let deadline = clock::now_ms() + OP_DEADLINE_MS;
         let mut lease = None;
         let mut idle = 0;
@@ -1363,9 +1450,11 @@ impl Stack {
     /// `ping` has room for one packet, and the retry takes the one ARP request
     /// per second the interface allows, so DNS could not find its server.
     fn reset_icmp(&mut self) {
-        drop(self.sockets.remove(self.icmp_handle));
-        // SAFETY: the only socket over these buffers was dropped just above.
-        self.icmp_handle = self.sockets.add(unsafe { self.icmp_buffers.socket() });
+        let buffers = &self.icmp_buffers;
+        // SAFETY: `replace` drops the only socket over these buffers before it
+        // makes this one.
+        let fresh = || unsafe { buffers.socket() };
+        self.icmp_handle = self.sockets.replace(self.icmp_handle, fresh);
     }
 
     fn icmp_can_send(&mut self) -> bool {

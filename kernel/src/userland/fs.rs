@@ -619,9 +619,7 @@ pub fn release_pid(pid: u32) -> bool {
     access::release_pid(pid);
     let wrote = has_unsaved(pid);
     with_files(|files| {
-        while let Some(index) = files.position(|owner, _, _| owner == pid) {
-            files.take(index);
-        }
+        files.take_all(|owner, _| owner == pid, drop);
         files.trim();
     });
     wrote

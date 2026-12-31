@@ -155,6 +155,26 @@ impl<T> Handles<T> {
         Some(self.places.get_mut(index)?.take()?.value)
     }
 
+    /// [`take`](Self::take) every entry for which `which` holds, in one pass, and
+    /// give it to `end`.
+    pub fn take_all(&mut self, which: impl Fn(u32, Stage) -> bool, mut end: impl FnMut(T)) {
+        for place in &mut self.places {
+            if let Some(entry) = place.take_if(|entry| which(entry.pid, entry.stage)) {
+                end(entry.value);
+            }
+        }
+    }
+
+    /// Change every entry of `pid` that is not over, in one pass.
+    pub fn end_all(&mut self, pid: u32, mut end: impl FnMut(&mut T)) {
+        for entry in self.places.iter_mut().flatten() {
+            if entry.pid == pid && entry.stage != Stage::Over {
+                entry.stage = Stage::Over;
+                end(&mut entry.value);
+            }
+        }
+    }
+
     /// Every entry with its place, its owner and its stage.
     pub fn iter(&self) -> impl Iterator<Item = (usize, u32, Stage, &T)> {
         let places = self.places.iter().enumerate();
@@ -276,6 +296,24 @@ mod tests {
         table.set_stage(index, Stage::Over);
         assert_eq!(table.find(guess, ME), None);
         assert_ne!(table.reserve(ME, (), yes), Some(index));
+    }
+
+    #[test]
+    fn the_end_of_a_process_takes_all_that_it_has_and_nothing_else() {
+        let mut table = Handles::new();
+        for n in 0..6 {
+            table.reserve(if n % 2 == 0 { ME } else { OTHER }, n, yes);
+        }
+        table.set_stage(2, Stage::Open);
+        let mut ended = Vec::new();
+        table.end_all(ME, |n| ended.push(*n));
+        assert_eq!(ended, [0, 2, 4]);
+        assert_eq!(table.open(2, ME), None);
+        // Only once, however often it is asked.
+        table.end_all(ME, |_| panic!("ended twice"));
+        table.take_all(|pid, stage| pid == ME && stage == Stage::Over, |_| ());
+        let left: Vec<_> = table.iter().map(|(index, ..)| index).collect();
+        assert_eq!(left, [1, 3, 5]);
     }
 
     #[test]

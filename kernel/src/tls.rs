@@ -27,7 +27,7 @@
 //! the smoke (the framer itself trusts the declared `Content-Length`).
 
 use crate::clock;
-use crate::netstack::{E1000Phy, OP_DEADLINE_MS, Stack, is_late, wait_for_network};
+use crate::netstack::{E1000Phy, OP_DEADLINE_MS, Sockets, Stack, is_late, wait_for_network};
 use crate::userland::turn;
 use core::cmp::min;
 use core::ptr::addr_of_mut;
@@ -40,7 +40,7 @@ use embedded_tls::blocking::{
 use embedded_tls::webpki::CertVerifier;
 use net::http::{self, ResponseParser};
 use net::trust::next_root;
-use smoltcp::iface::{Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Interface, SocketHandle};
 use smoltcp::socket::tcp;
 use smoltcp::wire::Ipv4Address;
 
@@ -143,7 +143,7 @@ impl TlsClock for RtcClock {
 pub(crate) struct Stream<'a> {
     iface: &'a mut Interface,
     dev: &'a mut E1000Phy,
-    socks: &'a mut SocketSet<'static>,
+    socks: &'a mut Sockets,
     handle: SocketHandle,
 }
 

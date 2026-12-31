@@ -903,6 +903,7 @@ dependencies = [
  "sha2",
  "sky2-wire",
  "smoltcp",
+ "socktable",
  "ssh-wire",
  "uart_16550",
  "url",
@@ -1477,6 +1478,14 @@ dependencies = [
  "heapless",
  "log",
  "managed",
+]
+
+[[package]]
+name = "socktable"
+version = "0.1.0"
+dependencies = [
+ "proctable",
+ "smoltcp",
 ]
 
 [[package]]

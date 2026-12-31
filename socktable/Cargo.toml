@@ -1,0 +1,17 @@
+[package]
+name = "socktable"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# How the kernel's sockets get memory, and which program has which of them
+# (issue #87). Apart from the kernel, which is only built for
+# x86_64-unknown-none, so that it is host-tested with the same smoltcp.
+proctable = { path = "../proctable" }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "medium-ethernet",
+    "proto-ipv4",
+    "socket-tcp",
+    "socket-tcp-reno",
+] }
