@@ -4,6 +4,8 @@ use super::payload::{PayloadFile, qualify};
 use super::payloads::{GRUB_BOOT_BYTES, GRUB_CORE_CAP, Payloads};
 use super::*;
 use crate::userland::apps;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use mmpolicy::apps::MAX_PATH;
 
 /// p1 starts at 1 MiB and spans 1 MiB — the
@@ -87,6 +89,39 @@ pub(super) const DESKTOP_FILE: &str = "DESKTOP.ELF";
 /// could use its stack buffers, but one uniform `verify` parameter
 /// keeps the proof identical for both). The largest program fits too.
 pub(super) static mut VERIFY: [u8; DOWNLOAD_CAP] = [0; DOWNLOAD_CAP];
+
+struct TableCell(UnsafeCell<gptwire::Gpt>);
+
+// SAFETY: only `with_table` makes a reference to it, and `TABLE_TAKEN` lets
+// one caller at a time have it.
+unsafe impl Sync for TableCell {}
+
+static TABLE: TableCell = TableCell(UnsafeCell::new(gptwire::Gpt::empty()));
+static TABLE_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Run `f` with a place for a partition table, which is 15 KiB: with several of
+/// them, the temporary install (issue #96) went past the end of the boot stack.
+/// `None`, and `f` does not run, inside another call.
+pub(super) fn with_table<R>(f: impl FnOnce(&mut gptwire::Gpt) -> R) -> Option<R> {
+    if TABLE_TAKEN.swap(true, Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: `TABLE_TAKEN` was false, so no other reference is alive, and it
+    // stays true until `f` ends. The reference cannot leave `f`: its lifetime
+    // is in no part of `R`.
+    let result = f(unsafe { &mut *TABLE.0.get() });
+    TABLE_TAKEN.store(false, Ordering::Release);
+    Some(result)
+}
+
+/// Read the table of `disk`, check it all, and give it to `f`.
+pub(crate) fn read_table<R>(
+    disk: &ata::Disk,
+    f: impl FnOnce(&gptwire::Gpt) -> R,
+) -> Result<R, gptwire::Error> {
+    with_table(|gpt| gptwire::read_into(&GptDev(disk), gpt).map(|()| f(gpt)))
+        .unwrap_or(Err(gptwire::Error::Read))
+}
 
 /// Whole-disk adapter for `gptwire` — sector reads/writes straight
 /// through the ATA driver, same contract as `fs::AtaDisk` (aligned
@@ -198,12 +233,13 @@ pub(crate) fn system_partition(disk: &ata::Disk) -> Option<Part<'_>> {
         let (first, last) = parts.system;
         return Some(p2_window(disk, u64::from(first), u64::from(last)));
     }
-    let gpt = gptwire::read(&GptDev(disk)).ok()?;
-    let p2 = gpt
-        .partitions()
-        .iter()
-        .find(|p| p.type_guid == TYPE_BASIC_DATA)?;
-    Some(p2_window(disk, p2.first_lba, p2.last_lba))
+    let (first, last) = read_table(disk, |gpt| {
+        let mut parts = gpt.partitions().iter();
+        let p2 = parts.find(|p| p.type_guid == TYPE_BASIC_DATA)?;
+        Some((p2.first_lba, p2.last_lba))
+    })
+    .ok()??;
+    Some(p2_window(disk, first, last))
 }
 
 /// Capacity check shared by every install path (the boot proofs and the
@@ -638,7 +674,7 @@ pub(super) fn write_grub(
     if !target.read_sectors(0, &mut check) || check != out {
         return Err("boot.img read back from LBA0 differs");
     }
-    if gptwire::read(&GptDev(target)).is_err() {
+    if read_table(target, |_| ()).is_err() {
         return Err("the GPT is no longer found after boot.img");
     }
     let mut check_core = [0u8; 512];

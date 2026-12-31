@@ -95,18 +95,26 @@ pub fn numbered<D: Device + ?Sized>(
 }
 
 /// The numbers that [`add`] would give `new`. Writes nothing, and refuses what
-/// `add` refuses.
-pub fn check_add<D: Device + ?Sized>(dev: &D, new: &[Partition]) -> Result<Numbers, Error> {
-    prepare(dev, new).map(|(numbers, _)| numbers)
+/// `add` refuses. `gpt` is the place for the table, as in [`read_into`].
+pub fn check_add<D: Device + ?Sized>(
+    dev: &D,
+    gpt: &mut Gpt,
+    new: &[Partition],
+) -> Result<Numbers, Error> {
+    prepare(dev, gpt, new).map(|(numbers, _)| numbers)
 }
 
 /// Put `new` in the first unused entries. What was there stays as it is:
 /// entries, sizes, GUIDs, and the boot sector too. Returns the numbers.
 ///
 /// The backup copy goes first, then the primary one, so one of the two is right
-/// at any moment. Then everything is read again.
-pub fn add<D: Device + ?Sized>(dev: &D, new: &[Partition]) -> Result<Numbers, Error> {
-    let (numbers, crc) = prepare(dev, new)?;
+/// at any moment. Then everything is read again, into `gpt`.
+pub fn add<D: Device + ?Sized>(
+    dev: &D,
+    gpt: &mut Gpt,
+    new: &[Partition],
+) -> Result<Numbers, Error> {
+    let (numbers, crc) = prepare(dev, gpt, new)?;
     for lba in [last_lba(dev)?, 1] {
         let header = read_header(dev, lba)?;
         for_sectors(dev, &header, |index, sector, _| {
@@ -124,7 +132,7 @@ pub fn add<D: Device + ?Sized>(dev: &D, new: &[Partition]) -> Result<Numbers, Er
         sector[16..20].copy_from_slice(&own.to_le_bytes());
         dev.write_at(lba_bytes(lba)?, &sector)?;
     }
-    read(dev)?;
+    read_into(dev, gpt)?;
     let mut found = 0;
     numbered(dev, |number, entry| {
         found += new
@@ -144,8 +152,12 @@ pub fn add<D: Device + ?Sized>(dev: &D, new: &[Partition]) -> Result<Numbers, Er
 }
 
 /// Every check of [`add`], the numbers, and the checksum of the new array.
-fn prepare<D: Device + ?Sized>(dev: &D, new: &[Partition]) -> Result<(Numbers, u32), Error> {
-    let gpt = read(dev)?;
+fn prepare<D: Device + ?Sized>(
+    dev: &D,
+    gpt: &mut Gpt,
+    new: &[Partition],
+) -> Result<(Numbers, u32), Error> {
+    read_into(dev, gpt)?;
     if new.is_empty() {
         return Err(Error::BadPartition);
     }

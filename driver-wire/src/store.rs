@@ -152,8 +152,9 @@ pub struct Table {
 impl Table {
     /// Forget everything that was in the partition.
     pub fn format(disk: &impl Disk) -> bool {
-        let empty = [0; TABLE_BYTES];
-        disk.write(0, &empty) && disk.write(TABLE_SECTORS, &empty) && disk.flush()
+        // Not on the stack: the installer has others above it.
+        static EMPTY: [u8; TABLE_BYTES] = [0; TABLE_BYTES];
+        disk.write(0, &EMPTY) && disk.write(TABLE_SECTORS, &EMPTY) && disk.flush()
     }
 
     /// Read the table of a partition of `sectors`. `None` when the disk does

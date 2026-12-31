@@ -51,9 +51,10 @@ pub enum Unfit {
     NotEmpty(u64),
 }
 
-/// The only partition of `dev` whose name is exactly `name`.
-pub fn named<D: Device + ?Sized>(dev: &D, name: &str) -> Result<Existing, Unfit> {
-    read(dev).map_err(Unfit::Disk)?;
+/// The only partition of `dev` whose name is exactly `name`. `gpt` is the place
+/// for the table, as in [`read_into`].
+pub fn named<D: Device + ?Sized>(dev: &D, gpt: &mut Gpt, name: &str) -> Result<Existing, Unfit> {
+    read_into(dev, gpt).map_err(Unfit::Disk)?;
     let header = read_header(dev, 1).map_err(Unfit::Disk)?;
     let mut found = None;
     let mut repeated = false;
@@ -95,8 +96,12 @@ fn is_name(units: &[[u8; 2]], name: &str) -> bool {
 
 /// [`named`], when it is of [`TYPE_LINUX`] and its first [`BLANK_SECTORS`] are
 /// all zeros. What a deleted partition left further on does not matter.
-pub fn empty_named<D: Device + ?Sized>(dev: &D, name: &str) -> Result<Existing, Unfit> {
-    let part = named(dev, name)?;
+pub fn empty_named<D: Device + ?Sized>(
+    dev: &D,
+    gpt: &mut Gpt,
+    name: &str,
+) -> Result<Existing, Unfit> {
+    let part = named(dev, gpt, name)?;
     if part.type_guid != TYPE_LINUX {
         return Err(Unfit::Type);
     }

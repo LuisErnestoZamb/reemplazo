@@ -149,7 +149,7 @@ fn debian(ext4: &[u8], named: bool) -> Result<Vec<u8>, String> {
         let (first, last) = TEMPORARY;
         let part = gptwire::Partition::new(gptwire::TYPE_LINUX, guid(4), first, last)
             .with_name(PARTITION_NAME.as_bytes());
-        let added = part.and_then(|part| gptwire::add(&image, &[part]));
+        let added = part.and_then(|part| gptwire::add(&image, &mut gptwire::Gpt::empty(), &[part]));
         added.map_err(|e| format!("GPT: {e:?}"))?;
     }
     let mut bytes = image
@@ -340,7 +340,7 @@ fn check(before: &[u8], after: &[u8], iso_dir: &Path) -> Result<String, String> 
     gptwire::read(&image).map_err(|e| format!("GPT: {e:?}"))?;
     // The system is at the start of the operator's partition, or it is the only
     // one of its type.
-    let named = gptwire::named(&image, PARTITION_NAME).ok();
+    let named = gptwire::named(&image, &mut gptwire::Gpt::empty(), PARTITION_NAME).ok();
     let first = match named {
         Some(part) => part.first_lba,
         None => only_system(&image)?,
@@ -624,7 +624,7 @@ mod tests {
         let image = MemImage::from_vec(before.clone());
         let id = gptwire::Guid::from_bytes([7; 16]);
         let new = gptwire::Partition::new(gptwire::TYPE_BASIC_DATA, id, first, last);
-        gptwire::add(&image, &[new]).unwrap();
+        gptwire::add(&image, &mut gptwire::Gpt::empty(), &[new]).unwrap();
         let mut after = image.range(0, before.len()).unwrap();
         let created = Placed {
             used: None,
@@ -659,7 +659,7 @@ mod tests {
             assert_eq!(free.0, first);
             assert!(gptwire::place(free, 2048, sizes, [6144, 16_384]).is_some());
 
-            let found = gptwire::empty_named(&image, PARTITION_NAME);
+            let found = gptwire::empty_named(&image, &mut gptwire::Gpt::empty(), PARTITION_NAME);
             if !named {
                 assert_eq!(found, Err(gptwire::Unfit::Missing));
                 continue;

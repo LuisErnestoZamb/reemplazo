@@ -4,9 +4,9 @@
 use std::cell::{Cell, RefCell};
 
 use gptwire::{
-    BLANK_SECTORS, Device, Error, Existing, Guid, Partition, TYPE_BASIC_DATA, TYPE_BIOS_GRUB,
+    BLANK_SECTORS, Device, Error, Existing, Gpt, Guid, Partition, TYPE_BASIC_DATA, TYPE_BIOS_GRUB,
     TYPE_LINUX, Unfit, add, check_add, crc32, empty_named, largest_free, named, numbered, place,
-    read, write,
+    read, read_into, write,
 };
 
 const SECTORS: usize = 65_536;
@@ -99,9 +99,9 @@ fn only_the_new_entries_and_the_checksums_change() {
     let mem = debian();
     let before = mem.bytes.borrow().clone();
     let more = [new(4, 28_672, 40_959), new(5, 40_960, 41_983)];
-    assert_eq!(check_add(&mem, &more), Ok([4, 5, 0, 0]));
+    assert_eq!(check_add(&mem, &mut Gpt::empty(), &more), Ok([4, 5, 0, 0]));
     assert_eq!(*mem.bytes.borrow(), before, "checking writes nothing");
-    assert_eq!(add(&mem, &more), Ok([4, 5, 0, 0]));
+    assert_eq!(add(&mem, &mut Gpt::empty(), &more), Ok([4, 5, 0, 0]));
 
     let after = mem.bytes.borrow().clone();
     for (at, (old, new)) in before.iter().zip(&after).enumerate() {
@@ -131,7 +131,7 @@ fn a_number_in_the_middle_is_used_again_and_the_others_stay() {
     numbered(&mem, |number, entry| seen.push((number, entry.first_lba))).unwrap();
     assert_eq!(seen, [(1, 2048), (3, 24_576)]);
     let more = [new(4, 4096, 8191), new(5, 30_720, 32_767)];
-    assert_eq!(add(&mem, &more), Ok([2, 4, 0, 0]));
+    assert_eq!(add(&mem, &mut Gpt::empty(), &more), Ok([2, 4, 0, 0]));
     seen.clear();
     numbered(&mem, |number, entry| seen.push((number, entry.first_lba))).unwrap();
     assert_eq!(seen, [(1, 2048), (2, 4096), (3, 24_576), (4, 30_720)]);
@@ -155,13 +155,13 @@ fn what_does_not_fit_is_refused_and_nothing_is_written() {
         (&[new(4, 30_000, 30_001); 5], Error::TooManyPartitions),
     ];
     for (more, error) in cases {
-        assert_eq!(add(&mem, more), Err(error));
+        assert_eq!(add(&mem, &mut Gpt::empty(), more), Err(error));
         assert_eq!(*mem.bytes.borrow(), before);
     }
     // A table that is already damaged is not touched either.
     mem.bytes.borrow_mut()[LAST * 512 + 60] ^= 1;
     let before = mem.bytes.borrow().clone();
-    assert!(add(&mem, &[new(4, 30_000, 31_000)]).is_err());
+    assert!(add(&mem, &mut Gpt::empty(), &[new(4, 30_000, 31_000)]).is_err());
     assert_eq!(*mem.bytes.borrow(), before);
 }
 
@@ -173,7 +173,10 @@ fn a_table_without_an_unused_entry_is_refused() {
         .collect();
     write(&mem, Guid::from_bytes([200; 16]), &full).unwrap();
     let more = [new(201, 30_000, 31_000)];
-    assert_eq!(add(&mem, &more), Err(Error::TooManyPartitions));
+    assert_eq!(
+        add(&mem, &mut Gpt::empty(), &more),
+        Err(Error::TooManyPartitions)
+    );
 }
 
 /// One whole copy of the table, the old or the new, survives a cut anywhere.
@@ -190,7 +193,11 @@ fn a_cut_leaves_one_good_copy() {
     for writes in 0..6 {
         let mem = debian();
         mem.writes.set(writes);
-        assert_eq!(add(&mem, &more), Err(Error::Write), "{writes}");
+        assert_eq!(
+            add(&mem, &mut Gpt::empty(), &more),
+            Err(Error::Write),
+            "{writes}"
+        );
         let bytes = mem.bytes.borrow();
         assert!(
             whole(&bytes, 1, 2) || whole(&bytes, LAST, LAST - 32),
@@ -199,7 +206,7 @@ fn a_cut_leaves_one_good_copy() {
     }
     let mem = debian();
     mem.writes.set(6);
-    assert!(add(&mem, &more).is_ok());
+    assert!(add(&mem, &mut Gpt::empty(), &more).is_ok());
 }
 
 #[test]
@@ -263,7 +270,7 @@ fn temporary(id: u8, name: &str) -> Partition {
 /// [`debian`] with `parts` more, which start blank.
 fn prepared(parts: &[Partition]) -> Mem {
     let mem = debian();
-    add(&mem, parts).unwrap();
+    add(&mem, &mut Gpt::empty(), parts).unwrap();
     for part in parts {
         let from = part.first_lba as usize * 512;
         mem.bytes.borrow_mut()[from..][..BLANK_SECTORS as usize * 512].fill(0);
@@ -282,19 +289,25 @@ fn the_partition_with_the_name_is_found_and_nothing_is_written() {
         first_lba: FIRST,
         last_lba: FIRST + 8191,
     };
-    assert_eq!(empty_named(&mem, NAME), Ok(found));
+    assert_eq!(empty_named(&mem, &mut Gpt::empty(), NAME), Ok(found));
     assert_eq!(*mem.bytes.borrow(), before, "all entries are as they were");
     // The number is the one of the entry, not how many there are before it.
     mem.writes.set(usize::MAX);
     delete(&mem, 2);
-    assert_eq!(empty_named(&mem, NAME), Ok(found));
+    assert_eq!(empty_named(&mem, &mut Gpt::empty(), NAME), Ok(found));
     let fifth = prepared(&[temporary(4, "other"), temporary(5, NAME)]);
-    assert_eq!(empty_named(&fifth, NAME).map(|part| part.number), Ok(5));
+    assert_eq!(
+        empty_named(&fifth, &mut Gpt::empty(), NAME).map(|part| part.number),
+        Ok(5)
+    );
 }
 
 #[test]
 fn only_the_exact_name_counts() {
-    assert_eq!(empty_named(&debian(), NAME), Err(Unfit::Missing));
+    assert_eq!(
+        empty_named(&debian(), &mut Gpt::empty(), NAME),
+        Err(Unfit::Missing)
+    );
     for name in [
         "",
         "reemplazo",
@@ -303,17 +316,27 @@ fn only_the_exact_name_counts() {
         " reemplazo-temp",
     ] {
         let mem = prepared(&[temporary(4, name)]);
-        assert_eq!(empty_named(&mem, NAME), Err(Unfit::Missing), "{name:?}");
+        assert_eq!(
+            empty_named(&mem, &mut Gpt::empty(), NAME),
+            Err(Unfit::Missing),
+            "{name:?}"
+        );
     }
     let mem = prepared(&[temporary(4, NAME), temporary(5, NAME)]);
-    assert_eq!(empty_named(&mem, NAME), Err(Unfit::Repeated));
+    assert_eq!(
+        empty_named(&mem, &mut Gpt::empty(), NAME),
+        Err(Unfit::Repeated)
+    );
     let mut other = temporary(4, NAME);
     other.type_guid = TYPE_BASIC_DATA;
-    assert_eq!(empty_named(&prepared(&[other]), NAME), Err(Unfit::Type));
+    assert_eq!(
+        empty_named(&prepared(&[other]), &mut Gpt::empty(), NAME),
+        Err(Unfit::Type)
+    );
     // The name of an unused entry is not a name.
     let mem = prepared(&[temporary(4, NAME)]);
     delete(&mem, 4);
-    assert_eq!(named(&mem, NAME), Err(Unfit::Missing));
+    assert_eq!(named(&mem, &mut Gpt::empty(), NAME), Err(Unfit::Missing));
 }
 
 #[test]
@@ -321,7 +344,7 @@ fn a_partition_with_a_filesystem_or_with_anything_is_refused() {
     let with = |at: usize, bytes: &[u8]| {
         let mem = prepared(&[temporary(4, NAME)]);
         mem.bytes.borrow_mut()[FIRST as usize * 512 + at..][..bytes.len()].copy_from_slice(bytes);
-        empty_named(&mem, NAME)
+        empty_named(&mem, &mut Gpt::empty(), NAME)
     };
     let filesystems: [(usize, &[u8], &str); 7] = [
         (0, b"LUKS\xBA\xBE", "LUKS"),
@@ -357,7 +380,10 @@ fn a_partition_with_a_filesystem_or_with_anything_is_refused() {
 fn a_damaged_table_gives_no_partition() {
     let mem = prepared(&[temporary(4, NAME)]);
     mem.bytes.borrow_mut()[LAST * 512 + 60] ^= 1;
-    assert!(matches!(empty_named(&mem, NAME), Err(Unfit::Disk(_))));
+    assert!(matches!(
+        empty_named(&mem, &mut Gpt::empty(), NAME),
+        Err(Unfit::Disk(_))
+    ));
 }
 
 /// The partition of the MacBook, with the sizes that the installer uses.
@@ -374,4 +400,18 @@ fn a_partition_of_two_gib_holds_the_system_the_files_and_the_drivers() {
         ]
     );
     assert!(rest[1].unwrap().1 <= last);
+}
+
+/// The caller's place is used again, so nothing of the last table may stay.
+#[test]
+fn a_table_that_does_not_read_leaves_none_of_the_last_one() {
+    let mem = debian();
+    let mut gpt = Gpt::empty();
+    assert!(gpt.partitions().is_empty());
+    read_into(&mem, &mut gpt).unwrap();
+    assert_eq!(gpt, read(&mem).unwrap());
+    assert_eq!(gpt.partitions().len(), 3);
+    mem.bytes.borrow_mut()[LAST * 512 + 60] ^= 1;
+    assert_eq!(read_into(&mem, &mut gpt), read(&mem).map(drop));
+    assert!(gpt.partitions().is_empty());
 }

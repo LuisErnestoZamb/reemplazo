@@ -315,6 +315,19 @@ pub struct Gpt {
 }
 
 impl Gpt {
+    /// A table without partitions, to give [`read_into`] its place.
+    pub const fn empty() -> Self {
+        Self {
+            disk_guid: Guid::ZERO,
+            first_usable: 0,
+            last_usable: 0,
+            header_lba: 0,
+            backup_lba: 0,
+            partitions: [Partition::empty(); MAX_ENTRIES],
+            count: 0,
+        }
+    }
+
     /// Every non-empty partition, in entry-array order.
     pub fn partitions(&self) -> &[Partition] {
         &self.partitions[..self.count]
@@ -606,6 +619,15 @@ fn check_overlap(partitions: &[Partition]) -> Result<(), Error> {
 /// table that does not check out *exactly* is refused, never mounted
 /// with hedges.
 pub fn read<D: Device + ?Sized>(dev: &D) -> Result<Gpt, Error> {
+    let mut gpt = Gpt::empty();
+    read_into(dev, &mut gpt)?;
+    Ok(gpt)
+}
+
+/// [`read`] into a place of the caller's. A [`Gpt`] is 15 KiB, too much for a
+/// stack that has others above. After an error `gpt` has no partitions.
+pub fn read_into<D: Device + ?Sized>(dev: &D, gpt: &mut Gpt) -> Result<(), Error> {
+    gpt.count = 0;
     let size = dev.size_bytes();
     // Arithmetic floor: MBR + primary header + ≥1 entry sector + ≥1
     // usable sector + ≥1 backup entry sector + backup header.
@@ -662,16 +684,15 @@ pub fn read<D: Device + ?Sized>(dev: &D) -> Result<Gpt, Error> {
     if array_crc != primary.entries_crc {
         return Err(Error::BadEntriesCrc);
     }
-    let mut partitions = [Partition::empty(); MAX_ENTRIES];
     let count = parse_entries(
         dev,
         primary.entries_start,
         primary.num_entries,
         primary.first_usable,
         primary.last_usable,
-        &mut partitions,
+        &mut gpt.partitions,
     )?;
-    check_overlap(&partitions[..count])?;
+    check_overlap(&gpt.partitions[..count])?;
 
     // --- Backup header at the last LBA: must mirror the primary ---
     let backup = read_header(dev, last)?;
@@ -705,15 +726,13 @@ pub fn read<D: Device + ?Sized>(dev: &D) -> Result<Gpt, Error> {
         return Err(Error::BadBackup);
     }
 
-    Ok(Gpt {
-        disk_guid: primary.disk_guid,
-        first_usable: primary.first_usable,
-        last_usable: primary.last_usable,
-        header_lba: 1,
-        backup_lba: last,
-        partitions,
-        count,
-    })
+    gpt.disk_guid = primary.disk_guid;
+    gpt.first_usable = primary.first_usable;
+    gpt.last_usable = primary.last_usable;
+    gpt.header_lba = 1;
+    gpt.backup_lba = last;
+    gpt.count = count;
+    Ok(())
 }
 
 /// The variable half of a header sector (everything [`build_header`]

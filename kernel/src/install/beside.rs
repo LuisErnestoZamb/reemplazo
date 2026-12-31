@@ -35,7 +35,8 @@ use mmpolicy::rollback::{
 
 use super::disk::{
     DESKTOP_FILE, DRIVERS_TYPE, MIN_SECTORS_PER_CLUSTER, P2_MAX_SECTORS, P3_SECTORS, VERIFY,
-    VERIFY_LEN, VOLUME_ID, VOLUME_LABEL, checked_grub, fits, p2_window, read_sector_at, write_grub,
+    VERIFY_LEN, VOLUME_ID, VOLUME_LABEL, checked_grub, fits, p2_window, read_sector_at, read_table,
+    with_table, write_grub,
 };
 use super::offline::old_start;
 use super::*;
@@ -104,7 +105,7 @@ fn drivers_sectors(room: u64) -> u64 {
 /// The pieces of the partition [`PARTITION_NAME`] of `disk`, once this install
 /// put its magic there. The name alone says nothing about what is inside.
 pub(crate) fn own_parts(disk: &ata::Disk) -> Option<Parts> {
-    let part = gptwire::named(&GptDev(disk), PARTITION_NAME).ok()?;
+    let part = with_table(|gpt| gptwire::named(&GptDev(disk), gpt, PARTITION_NAME))?.ok()?;
     let mut boot = [0u8; 512];
     (read_sector_at(disk, part.first_lba, &mut boot) && has_magic(&boot))
         .then(|| divide(part.first_lba, part.last_lba))?
@@ -118,7 +119,8 @@ fn has_magic(boot: &[u8; 512]) -> bool {
 /// name; any other doubt is an error, never a reason to install elsewhere.
 fn prepared(disk: &ata::Disk) -> Result<Option<Range>, String> {
     use gptwire::Unfit;
-    let why = match gptwire::empty_named(&GptDev(disk), PARTITION_NAME) {
+    let found = with_table(|gpt| gptwire::empty_named(&GptDev(disk), gpt, PARTITION_NAME));
+    let why = match found.unwrap_or(Err(Unfit::Disk(gptwire::Error::Read))) {
         Ok(part) => {
             return Ok(Some(Range {
                 number: part.number,
@@ -264,6 +266,9 @@ fn word_typed() -> bool {
 }
 
 /// Only reads. Any doubt about the disk is an error.
+///
+/// `#[inline(never)]`, as [`install`]: the two are never on the stack together.
+#[inline(never)]
 fn plan(entry: &Entry, payloads: &Payloads) -> Result<Plan, String> {
     if entry.marker != Marker::Unmarked {
         return Err("lleva una marca del instalador, o no se puede leer".into());
@@ -272,7 +277,7 @@ fn plan(entry: &Entry, payloads: &Payloads) -> Result<Plan, String> {
     let start = read_start(disk)?;
     let dev = GptDev(disk);
     let gpt_error = |e: gptwire::Error| format!("GPT: {e:?}");
-    let gpt = gptwire::read(&dev).map_err(gpt_error)?;
+    read_table(disk, |_| ()).map_err(gpt_error)?;
 
     let mut kept = Vec::new();
     let mut types = Vec::new();
@@ -334,8 +339,11 @@ fn plan(entry: &Entry, payloads: &Payloads) -> Result<Plan, String> {
             pieces,
         });
     }
-    let free =
-        gptwire::largest_free(&gpt, ALIGN, u64::from(limit)).ok_or("no hay espacio libre")?;
+    let free = read_table(disk, |gpt| {
+        gptwire::largest_free(gpt, ALIGN, u64::from(limit))
+    })
+    .map_err(gpt_error)?
+    .ok_or("no hay espacio libre")?;
     // One made by `tools/files-partition.sh` is used as it is.
     let missing = |kind: Guid, sectors: u64| match of_type(kind).next() {
         None => Ok(sectors),
@@ -382,7 +390,9 @@ fn plan(entry: &Entry, payloads: &Payloads) -> Result<Plan, String> {
         new.push(part);
         names.push(name);
     }
-    let numbers = gptwire::check_add(&dev, &new).map_err(gpt_error)?;
+    let numbers = with_table(|gpt| gptwire::check_add(&dev, gpt, &new))
+        .unwrap_or(Err(gptwire::Error::Read))
+        .map_err(gpt_error)?;
     let pieces = names
         .into_iter()
         .zip(&new)
@@ -449,6 +459,7 @@ fn is_ext(disk: &ata::Disk, at: &Range) -> Result<bool, String> {
 
 /// Write what `plan` says. `boot_code` is set right before the other system's
 /// boot code starts to change.
+#[inline(never)]
 fn install(
     disk: &ata::Disk,
     plan: &Plan,
@@ -541,7 +552,7 @@ fn install(
 
 /// Nothing was written there, and the boot code only goes in if that is so.
 fn table_is_the_same(disk: &ata::Disk, plan: &Plan) -> Result<(), String> {
-    gptwire::read(&GptDev(disk)).map_err(|e| format!("GPT: {e:?}"))?;
+    read_table(disk, |_| ()).map_err(|e| format!("GPT: {e:?}"))?;
     if read_start(disk)? != plan.start {
         return Err("the partition table changed during the install".into());
     }
@@ -550,7 +561,9 @@ fn table_is_the_same(disk: &ata::Disk, plan: &Plan) -> Result<(), String> {
 }
 
 fn add_partitions(disk: &ata::Disk, plan: &Plan) -> Result<(), String> {
-    let numbers = gptwire::add(&GptDev(disk), &plan.new).map_err(|e| format!("GPT: {e:?}"))?;
+    let numbers = with_table(|gpt| gptwire::add(&GptDev(disk), gpt, &plan.new))
+        .unwrap_or(Err(gptwire::Error::Read))
+        .map_err(|e| format!("GPT: {e:?}"))?;
     if !plan
         .pieces
         .iter()

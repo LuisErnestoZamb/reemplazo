@@ -120,11 +120,11 @@ fn find(disk: &ata::Disk) -> Option<u32> {
     if let Some(parts) = crate::install::beside::own_parts(disk) {
         return Some(parts.files.0);
     }
-    let gpt = gptwire::read(&crate::install::GptDev(disk)).ok()?;
-    let part = gpt
-        .partitions()
-        .iter()
-        .find(|part| part.type_guid == PARTITION_TYPE)?;
+    let part = crate::install::read_table(disk, |gpt| {
+        let mut parts = gpt.partitions().iter();
+        parts.find(|part| part.type_guid == PARTITION_TYPE).copied()
+    })
+    .ok()??;
     // The driver takes 32-bit sector numbers, so the end has to fit too.
     u32::try_from(part.last_lba).ok()?;
     (part.last_lba - part.first_lba + 1 >= u64::from(PARTITION_SECTORS))
