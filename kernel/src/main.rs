@@ -867,6 +867,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // A boot carrying the `sshd3` ELF (the SSH lane's server VM) hands the
     // machine to the ring-3 sshd and never resumes this chain.
     if crate::userland::module::sshd3_bytes().is_some() {
+        // Its sessions read `/remote`, which is on the disk that keeps the files.
+        crate::userland::storage::mount(ata::inventory(scan));
         match stack.as_mut() {
             Some(stack) => {
                 serial_println!("sshd3: ring-3 sshd mode — handing the stack to CPL3");

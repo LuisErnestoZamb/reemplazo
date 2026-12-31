@@ -5,11 +5,11 @@
 //! serial predicate that keeps installer/push output out of the lane.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::build::iso;
-use crate::disk::{README_CONTENT, write_fat16_image};
+use crate::disk::{README_CONTENT, write_fat16_image, write_files_image};
 use crate::lane_common::{
     guest_halt_diagnostic, ignore_marker, monitor_port, monitor_port_n, spawn_line_reader,
     vm_container, wait_for_markers,
@@ -26,7 +26,8 @@ use crate::{TOOLS_IMAGE, sh};
 /// - **VM1 (server)** boots the `sshd3` ISO with a FAT16 disk carrying
 ///   `/HOST.BIN` (a generated ed25519 host-key seed) and `/AUTH.KEY` (the
 ///   *client* key's `ssh-ed25519 <blob>` line). Its kernel hands the machine to
-///   the sshd, which listens on guest :22.
+///   the sshd, which listens on guest :22. A second disk has the files'
+///   partition with [`SERVER_FILES`], where `/remote` is.
 /// - **VM2 (client)** boots the ordinary ISO with a disk carrying
 ///   `/CLIENT.BIN` (the matching seed). After its normal boot chain it connects
 ///   to `10.0.2.2:2223` — slirp's gateway is the container's loopback, where
@@ -35,7 +36,7 @@ use crate::{TOOLS_IMAGE, sh};
 ///   `SSHD_EXEC_OK`.
 /// - Then xtask `docker exec`s a **real OpenSSH client** against the same
 ///   server: sessions, an unauthorized key, dropped connections, every remote
-///   command, the screenshot and, last, the reboot. Only a third-party client
+///   command, `ls` and `cat` in `/remote`, the screenshot and, last, the reboot. Only a third-party client
 ///   can expose a bug both of our ends share (the 2026-11-22 finding: Debian's
 ///   OpenSSH got `Permission denied (publickey)` from the real MacBook while
 ///   our own client passed).
@@ -87,6 +88,10 @@ pub(crate) fn smoke_ssh(root: &Path) -> bool {
     server_seed.fill(0);
     if let Err(e) = written {
         eprintln!("xtask: smoke-ssh: cannot create the disk images: {e}");
+        return false;
+    }
+    if let Err(e) = write_files_image(&iso_dir.join(FILES_DISK), &SERVER_FILES) {
+        eprintln!("xtask: smoke-ssh: cannot create the server's files: {e}");
         return false;
     }
 
@@ -215,6 +220,7 @@ pub(crate) fn build_sshd3_iso(root: &Path) -> Option<PathBuf> {
     for excluded in [
         "sshd-server.img",
         "sshd-client.img",
+        FILES_DISK,
         "disk.img",
         "target.img",
         "disk-ahci.img",
@@ -448,8 +454,9 @@ const REMOTE_COMMANDS: [(&str, &str, i32); 19] = [
     ("nonsense", "sshd: unknown command", 127),
 ];
 
-/// Run every command of [`REMOTE_COMMANDS`] through the real OpenSSH client.
-fn run_remote_commands(container: &str, serial: &Path) -> bool {
+/// Run `command` through the real OpenSSH client: what it gave, and the attempts it
+/// took. `None` after one line when ssh cannot run.
+fn remote_output(container: &str, serial: &Path, command: &str) -> Option<(Output, usize)> {
     let port = SSHD_HOST_PORT.to_string();
     let requests = || {
         std::fs::read_to_string(serial)
@@ -457,32 +464,38 @@ fn run_remote_commands(container: &str, serial: &Path) -> bool {
             .matches("sshd: exec request:")
             .count()
     };
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let before = requests();
+        let out = match docker_ssh_command(container, &port, command).output() {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("smoke-ssh: cannot run ssh: {e}");
+                return None;
+            }
+        };
+        // 255 is ssh's own failure. Retry it only if the command never
+        // started (more connections came than can wait): a drop after that
+        // point is a server bug.
+        if out.status.code() == Some(255) && attempt < 3 {
+            std::thread::sleep(Duration::from_secs(1));
+            if requests() == before {
+                continue;
+            }
+        }
+        return Some((out, attempt));
+    }
+}
+
+/// Run every command of [`REMOTE_COMMANDS`] through the real OpenSSH client.
+fn run_remote_commands(container: &str, serial: &Path) -> bool {
     for (command, expect, status) in REMOTE_COMMANDS {
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let before = requests();
-            let out = match docker_ssh_command(container, &port, command).output() {
-                Ok(out) => out,
-                Err(e) => {
-                    eprintln!("smoke-ssh: cannot run ssh: {e}");
-                    return false;
-                }
-            };
-            let text = String::from_utf8_lossy(&out.stdout);
-            if out.status.code() == Some(status) && text.contains(expect) {
-                println!("smoke-ssh: `{command}` PASS (exit {status}, attempt {attempt})");
-                break;
-            }
-            // 255 is ssh's own failure. Retry it only if the command never
-            // started (more connections came than can wait): a drop after that
-            // point is a server bug.
-            if out.status.code() == Some(255) && attempt < 3 {
-                std::thread::sleep(Duration::from_secs(1));
-                if requests() == before {
-                    continue;
-                }
-            }
+        let Some((out, attempt)) = remote_output(container, serial, command) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        if out.status.code() != Some(status) || !text.contains(expect) {
             eprintln!(
                 "smoke-ssh: FAIL — `{command}` exited {:?}, wanted {status} and \
                  {expect:?}: {text}{}",
@@ -491,6 +504,73 @@ fn run_remote_commands(container: &str, serial: &Path) -> bool {
             );
             return false;
         }
+        println!("smoke-ssh: `{command}` PASS (exit {status}, attempt {attempt})");
+    }
+    true
+}
+
+/// The server's second disk, in `target/iso-root`.
+const FILES_DISK: &str = "sshd-files.img";
+
+/// What the server's files partition holds. `/HOST.BIN` is a decoy with no key in
+/// it: a file of the volume, outside `/remote`, that no session may read.
+const SERVER_FILES: [(&str, Option<&[u8]>); 5] = [
+    ("/remote", None),
+    ("/remote/HELLO.TXT", Some(b"hello from /remote\n")),
+    ("/remote/SUB", None),
+    ("/remote/SUB/INSIDE.TXT", Some(b"inside SUB\n")),
+    ("/HOST.BIN", Some(b"outside /remote\n")),
+];
+
+/// `ls` and `cat` on [`SERVER_FILES`]: command, its exact stdout, a line of its
+/// stderr, exit status. The messages are those of
+/// `kernel/src/userland/remote_files.rs`. A path starts with `/`, which is
+/// `/remote` itself; a relative one names nothing.
+const FILE_COMMANDS: [(&str, &str, &str, i32); 8] = [
+    ("ls", "HELLO.TXT\nSUB/\n", "", 0),
+    ("ls /SUB", "INSIDE.TXT\n", "", 0),
+    ("cat /HELLO.TXT", "hello from /remote\n", "", 0),
+    ("cat /SUB/INSIDE.TXT", "inside SUB\n", "", 0),
+    ("cat /SUB", "", "cat: /SUB: is a directory", 1),
+    (
+        "cat HELLO.TXT",
+        "",
+        "cat: HELLO.TXT: no such file or directory (/ is the folder /remote)",
+        1,
+    ),
+    (
+        "cat /HOST.BIN",
+        "",
+        "cat: /HOST.BIN: no such file or directory (/ is the folder /remote)",
+        1,
+    ),
+    (
+        "cat /../HOST.BIN",
+        "",
+        "cat: /../HOST.BIN: no such file or directory (/ is the folder /remote)",
+        1,
+    ),
+];
+
+/// Run every command of [`FILE_COMMANDS`] through the real OpenSSH client.
+fn run_file_commands(container: &str, serial: &Path) -> bool {
+    for (command, stdout, message, status) in FILE_COMMANDS {
+        let Some((out, _)) = remote_output(container, serial, command) else {
+            return false;
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // ssh writes lines of its own there, so one has to be the message.
+        let told = message.is_empty() || stderr.lines().any(|line| line == message);
+        if out.status.code() != Some(status) || out.stdout != stdout.as_bytes() || !told {
+            eprintln!(
+                "smoke-ssh: FAIL — `{command}` exited {:?} with stdout {:?} and stderr \
+                 {stderr:?}; wanted {status}, {stdout:?} and {message:?}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return false;
+        }
+        println!("smoke-ssh: {command} OK");
     }
     true
 }
@@ -1126,6 +1206,8 @@ pub(crate) fn run_two_vm_ssh(
     );
     server_args.push("-drive".into());
     server_args.push(format!("file=/iso/{server_name},if=ide,format=raw"));
+    server_args.push("-drive".into());
+    server_args.push(format!("file=/iso/{FILES_DISK},if=ide,format=raw"));
 
     // VM2: serial on the container's stdout (the markers xtask reads).
     let mut client_args = qemu_std_args_ex(
@@ -1200,6 +1282,7 @@ pub(crate) fn run_two_vm_ssh(
         run_banner_probe(&container, &server_log)
             && run_sessions(&container, &server_log)
             && run_remote_commands(&container, &server_log)
+            && run_file_commands(&container, &server_log)
             && run_screenshot_probe(&container, iso_dir, &port, SHOT_PORT)
             && run_reboot_probe(&container, &server_log, &port, server_name)
     } else {
@@ -1583,6 +1666,33 @@ mod tests {
             assert_eq!(&boot[510..512], &[0x55, 0xAA]);
         }
         std::fs::remove_dir_all(&dir).expect("remove temporary SSH volumes");
+    }
+
+    /// The server's second disk, read as the kernel reads it: `ls` gives the
+    /// entries in the order of their slots.
+    #[test]
+    fn the_server_disk_has_the_files_of_the_sessions() {
+        let path = std::env::temp_dir().join(format!(
+            "reemplazo-ssh-lane-files-{:016x}-{}.img",
+            checkout_hash(&repo_root()),
+            std::process::id()
+        ));
+        write_files_image(&path, &SERVER_FILES).expect("the lane's own image");
+        let part = crate::disk::FilesPart::open(&path).expect("a files' partition");
+        let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
+        let mut found = Vec::new();
+        let store = filestore::Store::mount(&part, &mut buf, |slot, record| {
+            let data = (record.kind == filestore::Kind::File).then(|| record.data.to_vec());
+            found.push((slot, record.path.to_vec(), data));
+        });
+        std::fs::remove_file(&path).expect("remove the temporary image");
+        assert_eq!(store.damaged(), 0);
+        let wanted: Vec<_> = SERVER_FILES
+            .iter()
+            .enumerate()
+            .map(|(slot, (path, data))| (slot, path.as_bytes().to_vec(), data.map(<[u8]>::to_vec)))
+            .collect();
+        assert_eq!(found, wanted);
     }
 
     /// The script asserted here is the same function `run_two_vm_ssh` invokes.

@@ -419,6 +419,44 @@ impl gptwire::Device for MemImage {
     }
 }
 
+/// Write a disk that only has a files' partition, with `entries` on it: absolute
+/// paths, a folder before what is in it, and `None` for a folder. The kernel lists
+/// them in this order.
+pub(crate) fn write_files_image(
+    path: &Path,
+    entries: &[(&str, Option<&[u8]>)],
+) -> Result<(), String> {
+    const FIRST: u64 = 2048;
+    let image = MemImage::new(DISK_IMAGE_BYTES as usize);
+    let part = gptwire::Partition::new(
+        filestore::PARTITION_TYPE,
+        gptwire::Guid::from_bytes([1; 16]),
+        FIRST,
+        FIRST + u64::from(filestore::PARTITION_SECTORS) - 1,
+    );
+    gptwire::write(&image, gptwire::Guid::from_bytes([2; 16]), &[part])
+        .map_err(|e| format!("GPT: {e:?}"))?;
+    std::fs::write(path, &*image.0.borrow())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+
+    let part = FilesPart::open(path)?;
+    let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
+    let mut store = filestore::Store::mount(&part, &mut buf, |_, _| {});
+    for (slot, (name, data)) in entries.iter().enumerate() {
+        let (kind, data) = match data {
+            Some(data) => (filestore::Kind::File, *data),
+            None => (filestore::Kind::Dir, &[][..]),
+        };
+        buf.get_mut(filestore::SECTOR..filestore::SECTOR + data.len())
+            .ok_or_else(|| format!("{name} is too large"))?
+            .copy_from_slice(data);
+        if !store.save(&part, &mut buf, slot, kind, name.as_bytes(), data.len()) {
+            return Err(format!("cannot save {name}"));
+        }
+    }
+    Ok(())
+}
+
 /// A disk with a Debian, small, but with the partitions and the hybrid boot
 /// sector of the MacBook2,1's, after `tools/files-partition.sh`: the end of the
 /// swap is the files' partition, still full of what was swapped out. Returns
