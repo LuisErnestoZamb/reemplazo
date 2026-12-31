@@ -70,8 +70,10 @@
 
 mod add;
 mod crc32;
+mod existing;
 pub use add::{MAX_NEW, Numbers, Run, add, check_add, largest_free, numbered, place};
 pub use crc32::crc32;
+pub use existing::{BLANK_SECTORS, Existing, TYPE_LINUX, Unfit, empty_named, named};
 
 /// Device sector size — the ATA PIO layer moves 512-byte sectors, so
 /// the whole format is defined on them (4K-native disks are refused by

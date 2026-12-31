@@ -7,7 +7,7 @@ use super::*;
 pub const MAX_NEW: usize = 4;
 
 const SECTOR_BYTES: usize = SECTOR as usize;
-const PER_SECTOR: usize = SECTOR_BYTES / ENTRY_BYTES;
+pub(crate) const PER_SECTOR: usize = SECTOR_BYTES / ENTRY_BYTES;
 
 /// The numbers that new partitions get, in their order: what Linux and GRUB
 /// call them (`sda4`, `gpt4`). The unused ones are 0.
@@ -225,7 +225,7 @@ fn put(index: usize, sector: &mut [u8; SECTOR_BYTES], new: &[Partition], to: &Nu
 
 /// Read the array of `header` sector by sector. `each` gets the index of the
 /// sector, its bytes, and how many of them are entries.
-fn for_sectors<D: Device + ?Sized>(
+pub(crate) fn for_sectors<D: Device + ?Sized>(
     dev: &D,
     header: &Header,
     mut each: impl FnMut(usize, &mut [u8; SECTOR_BYTES], usize) -> Result<(), Error>,

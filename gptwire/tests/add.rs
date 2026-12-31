@@ -1,10 +1,12 @@
-//! `add` on a disk that already has another system.
+//! `add`, and the search for a partition by its name, on a disk that already has
+//! another system.
 
 use std::cell::{Cell, RefCell};
 
 use gptwire::{
-    Device, Error, Guid, Partition, TYPE_BASIC_DATA, TYPE_BIOS_GRUB, add, check_add, crc32,
-    largest_free, numbered, place, read, write,
+    BLANK_SECTORS, Device, Error, Existing, Guid, Partition, TYPE_BASIC_DATA, TYPE_BIOS_GRUB,
+    TYPE_LINUX, Unfit, add, check_add, crc32, empty_named, largest_free, named, numbered, place,
+    read, write,
 };
 
 const SECTORS: usize = 65_536;
@@ -246,4 +248,130 @@ fn new_partitions_stay_in_the_free_run_or_are_refused() {
             assert!(all.windows(2).all(|two| two[0].1 + 1 == two[1].0));
         }
     }
+}
+
+const NAME: &str = "reemplazo-temp";
+const FIRST: u64 = 30_720;
+
+fn temporary(id: u8, name: &str) -> Partition {
+    let first = FIRST + u64::from(id - 4) * 8192;
+    Partition::new(TYPE_LINUX, Guid::from_bytes([id; 16]), first, first + 8191)
+        .with_name(name.as_bytes())
+        .unwrap()
+}
+
+/// [`debian`] with `parts` more, which start blank.
+fn prepared(parts: &[Partition]) -> Mem {
+    let mem = debian();
+    add(&mem, parts).unwrap();
+    for part in parts {
+        let from = part.first_lba as usize * 512;
+        mem.bytes.borrow_mut()[from..][..BLANK_SECTORS as usize * 512].fill(0);
+    }
+    mem
+}
+
+#[test]
+fn the_partition_with_the_name_is_found_and_nothing_is_written() {
+    let mem = prepared(&[temporary(4, NAME)]);
+    mem.writes.set(0);
+    let before = mem.bytes.borrow().clone();
+    let found = Existing {
+        number: 4,
+        type_guid: TYPE_LINUX,
+        first_lba: FIRST,
+        last_lba: FIRST + 8191,
+    };
+    assert_eq!(empty_named(&mem, NAME), Ok(found));
+    assert_eq!(*mem.bytes.borrow(), before, "all entries are as they were");
+    // The number is the one of the entry, not how many there are before it.
+    mem.writes.set(usize::MAX);
+    delete(&mem, 2);
+    assert_eq!(empty_named(&mem, NAME), Ok(found));
+    let fifth = prepared(&[temporary(4, "other"), temporary(5, NAME)]);
+    assert_eq!(empty_named(&fifth, NAME).map(|part| part.number), Ok(5));
+}
+
+#[test]
+fn only_the_exact_name_counts() {
+    assert_eq!(empty_named(&debian(), NAME), Err(Unfit::Missing));
+    for name in [
+        "",
+        "reemplazo",
+        "reemplazo-temp2",
+        "Reemplazo-temp",
+        " reemplazo-temp",
+    ] {
+        let mem = prepared(&[temporary(4, name)]);
+        assert_eq!(empty_named(&mem, NAME), Err(Unfit::Missing), "{name:?}");
+    }
+    let mem = prepared(&[temporary(4, NAME), temporary(5, NAME)]);
+    assert_eq!(empty_named(&mem, NAME), Err(Unfit::Repeated));
+    let mut other = temporary(4, NAME);
+    other.type_guid = TYPE_BASIC_DATA;
+    assert_eq!(empty_named(&prepared(&[other]), NAME), Err(Unfit::Type));
+    // The name of an unused entry is not a name.
+    let mem = prepared(&[temporary(4, NAME)]);
+    delete(&mem, 4);
+    assert_eq!(named(&mem, NAME), Err(Unfit::Missing));
+}
+
+#[test]
+fn a_partition_with_a_filesystem_or_with_anything_is_refused() {
+    let with = |at: usize, bytes: &[u8]| {
+        let mem = prepared(&[temporary(4, NAME)]);
+        mem.bytes.borrow_mut()[FIRST as usize * 512 + at..][..bytes.len()].copy_from_slice(bytes);
+        empty_named(&mem, NAME)
+    };
+    let filesystems: [(usize, &[u8], &str); 7] = [
+        (0, b"LUKS\xBA\xBE", "LUKS"),
+        (0, b"XFSB", "XFS"),
+        (510, &[0x55, 0xAA], "FAT, NTFS or a boot sector"),
+        (512, b"LABELONE", "LVM"),
+        (1080, &[0x53, 0xEF], "ext2, ext3 or ext4"),
+        (4086, b"SWAPSPACE2", "swap"),
+        (65_600, b"_BHRfS_M", "btrfs"),
+    ];
+    for (at, bytes, kind) in filesystems {
+        assert_eq!(with(at, bytes), Err(Unfit::Filesystem(kind)));
+    }
+    let end = BLANK_SECTORS as usize * 512;
+    assert_eq!(with(0, &[1]), Err(Unfit::NotEmpty(0)));
+    assert_eq!(with(5000, &[1]), Err(Unfit::NotEmpty(9)));
+    assert_eq!(with(end - 1, &[1]), Err(Unfit::NotEmpty(BLANK_SECTORS - 1)));
+    assert!(
+        with(end, &[1]).is_ok(),
+        "old bytes further on do not matter"
+    );
+    // With other bytes before it, it is still named.
+    assert_eq!(with(1000, &[7; 82]), Err(Unfit::NotEmpty(1)));
+    let mut ext = [7; 82];
+    ext[80..].copy_from_slice(&[0x53, 0xEF]);
+    assert_eq!(
+        with(1000, &ext),
+        Err(Unfit::Filesystem("ext2, ext3 or ext4"))
+    );
+}
+
+#[test]
+fn a_damaged_table_gives_no_partition() {
+    let mem = prepared(&[temporary(4, NAME)]);
+    mem.bytes.borrow_mut()[LAST * 512 + 60] ^= 1;
+    assert!(matches!(empty_named(&mem, NAME), Err(Unfit::Disk(_))));
+}
+
+/// The partition of the MacBook, with the sizes that the installer uses.
+#[test]
+fn a_partition_of_two_gib_holds_the_system_the_files_and_the_drivers() {
+    let (first, last) = (229_527_552, 233_721_855);
+    let (system, rest) = place((first, last), 2048, (70_000, 4_000_000), [6144, 16_384]).unwrap();
+    assert_eq!(system, (first, 233_527_295));
+    assert_eq!(
+        rest,
+        [
+            Some((233_527_296, 233_533_439)),
+            Some((233_533_440, 233_549_823))
+        ]
+    );
+    assert!(rest[1].unwrap().1 <= last);
 }
