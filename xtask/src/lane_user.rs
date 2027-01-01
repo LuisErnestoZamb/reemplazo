@@ -21,7 +21,7 @@ use crate::{TOOLS_IMAGE, sh};
 /// The `smoke-user` chain, in emission order: the unchanged plain boot chain
 /// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
 /// shell, FS/save, surface, window, net, one real HMP key, scheduling).
-pub(crate) const SMOKE_USER_MARKERS: [&str; 46] = [
+pub(crate) const SMOKE_USER_MARKERS: [&str; 47] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -87,6 +87,8 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 46] = [
     "USER_THREADS_TALLY_OK",
     // Issue #88: two threads write their own records into one file.
     "USER_THREADS_FILE_OK",
+    // Issue #88: a disk load does not stop a sibling thread.
+    "USER_THREADS_DISK_OK",
     // UAL-6: an empty-queue bounded wait, then a real HMP `a` key.
     "USER_EVENT_WAITING",
     "USER_EVENT_OK",
@@ -186,6 +188,12 @@ pub(crate) fn smoke_user(root: &Path) -> bool {
     if !iso_inner(root, false, true, false, false) {
         return false;
     }
+    // Issue #88: a disk attached, so a file read can really wait for the disk.
+    let disk = root.join("target/iso-root/disk.img");
+    if let Err(e) = write_disk_image(&disk) {
+        eprintln!("smoke-user: cannot create the disk image: {e}");
+        return false;
+    }
     // Issue #17: after the ordinary ring-3 chain passes, the same lane
     // boots a patched-`std` consumer end to end (`smoke_user_std` below);
     // the two boots are one `smoke-user` run, so the gate hole cannot
@@ -197,7 +205,7 @@ pub(crate) fn smoke_user(root: &Path) -> bool {
         &[],
         &actions,
         SMOKE_USER_TIMEOUT,
-        &[],
+        &[disk.as_path()],
         &[],
         true,
     ) && smoke_user_std(root)
@@ -1026,7 +1034,7 @@ mod tests {
     use crate::lane_smoke::BASE_MARKERS;
 
     /// The ring-3 half of [`SMOKE_USER_MARKERS`], after the boot chain.
-    const RING3_TAIL: [&str; 26] = [
+    const RING3_TAIL: [&str; 27] = [
         "ELF_OK",
         "gfx: ring-3 compositor installed",
         "USER_RUN_OK",
@@ -1046,6 +1054,8 @@ mod tests {
         "USER_FUTEX_OK",
         "USER_THREADS_TALLY_OK",
         "USER_THREADS_FILE_OK",
+        // Issue #88: a disk load does not stop a sibling thread.
+        "USER_THREADS_DISK_OK",
         "USER_EVENT_WAITING",
         "USER_EVENT_OK",
         "USER_RETURN_OK",

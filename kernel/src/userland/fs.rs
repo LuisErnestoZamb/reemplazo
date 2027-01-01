@@ -40,9 +40,9 @@ use proctable::shared::Shared;
 use super::driver_work::is_desktop;
 use super::sched::current_pid;
 use super::spawn::EBUSY;
-use super::syscall::{EEXIST, EINVAL, EIO, ENOENT, ENOMEM, ENOSPC, ENOTDIR, EPERM};
+use super::syscall::{EAGAIN, EEXIST, EINVAL, EIO, ENOENT, ENOMEM, ENOSPC, ENOTDIR, EPERM};
 use super::userptr;
-use super::{access, storage, vfs};
+use super::{access, storage, turn, vfs};
 use crate::heap;
 
 // --- Stable syscall numbers (mirrored in `userlib`) ----------------------
@@ -385,6 +385,32 @@ pub(super) fn let_go(fd: u64) {
     }
 }
 
+/// Issue #88: a disk load of a file takes one chunk per call, and the other
+/// programs run between two chunks, as a system call that waits lets them run
+/// (D-66). `EAGAIN` from the disk is retried a few times, then given back.
+fn ensure_yielding(slot: usize) -> Result<(), i64> {
+    if vfs::is_resident(slot) {
+        return Ok(());
+    }
+    let mut busy = 0u32;
+    loop {
+        match storage::load_chunk(slot) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                busy = 0;
+                turn::pause_for_others();
+            }
+            Err(EAGAIN) if busy < BUSY_RETRIES => {
+                busy += 1;
+                turn::pause_for_others();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+const BUSY_RETRIES: u32 = 64;
+
 pub(super) fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     let Some((index, file)) = find_fd(fd) else {
         return EINVAL;
@@ -409,7 +435,7 @@ pub(super) fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     // CPL3 process cannot run concurrently (single core, IF=0 in the
     // int 0x80 gate), so the bytes cannot change during this copy. No
     // reference survives the syscall.
-    if let Err(e) = vfs::ensure(file.slot) {
+    if let Err(e) = ensure_yielding(file.slot) {
         return e;
     }
     let dst = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
@@ -442,7 +468,7 @@ pub(super) fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
         Ok(end) => end,
         Err(errno) => return errno,
     };
-    if let Err(e) = vfs::ensure(file.slot) {
+    if let Err(e) = ensure_yielding(file.slot) {
         return e;
     }
     // All of it or nothing: it fits, so what is missing now is memory.
@@ -516,7 +542,7 @@ fn sys_truncate(fd: u64, len: u64) -> i64 {
     if len > vfs::FILE_CAP as u64 {
         return EINVAL;
     }
-    if let Err(e) = vfs::ensure(file.slot) {
+    if let Err(e) = ensure_yielding(file.slot) {
         return e;
     }
     match vfs::set_len(file.slot, len as usize) {
