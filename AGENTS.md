@@ -105,6 +105,11 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 - **A failing lane is fixed before it runs again.** If the fix would change a
   fail-closed guarantee, the lane stays red, the two options go to the issue, and
   the rest of the queue keeps moving.
+- **Idle means review the open issues.** When no lane, subagent or PR is in
+  flight and the conversation has nothing left, the agent reads the open issues
+  (`gh issue list`), takes the first one it can advance without an operator-only
+  decision, and works it to a verified close: fix, lanes, close with a comment
+  citing the commit.
 - **Stop only when the queue is empty** or every open issue waits on an
   operator-only decision. Then say which issue, and what decision, in one line.
 
