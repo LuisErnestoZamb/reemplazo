@@ -74,6 +74,11 @@ struct Slot {
     dirty: AtomicBool,
     /// Has a new name that the disk does not know (`filestore::Waiting`).
     renamed: AtomicBool,
+    /// The bytes are in memory, or the file is empty. A file the disk has and
+    /// memory does not hold waits for [`ensure`].
+    resident: AtomicBool,
+    /// The disk has this file as it is now, so its bytes may leave memory.
+    backed: AtomicBool,
 }
 
 impl Slot {
@@ -87,6 +92,8 @@ impl Slot {
             len: AtomicUsize::new(0),
             dirty: AtomicBool::new(false),
             renamed: AtomicBool::new(false),
+            resident: AtomicBool::new(true),
+            backed: AtomicBool::new(false),
         }
     }
 
@@ -110,6 +117,7 @@ impl Slot {
 
     fn touch(&self) {
         self.dirty.store(true, Ordering::Relaxed);
+        self.backed.store(false, Ordering::Relaxed);
     }
 
     fn path_eq(&self, path: &[u8]) -> bool {
@@ -123,7 +131,7 @@ impl Slot {
 
     fn read(&self, off: usize, out: &mut [u8]) -> usize {
         let len = self.len.load(Ordering::Relaxed).min(FILE_CAP);
-        if off >= len {
+        if off >= len || !self.resident.load(Ordering::Relaxed) {
             return 0;
         }
         let n = out.len().min(len - off);
@@ -139,7 +147,7 @@ impl Slot {
             Some(e) => e.min(FILE_CAP),
             None => return 0,
         };
-        if off >= FILE_CAP || end <= off {
+        if off >= FILE_CAP || end <= off || !self.resident.load(Ordering::Relaxed) {
             return 0;
         }
         let n = end - off;
@@ -156,12 +164,17 @@ impl Slot {
     fn truncate(&self) {
         self.data.cut(0);
         self.len.store(0, Ordering::Relaxed);
+        self.resident.store(true, Ordering::Relaxed);
         self.touch();
     }
 
     /// Set the length. A grow reads as zeros, and a shrink clears the tail, so a
     /// later grow cannot resurrect bytes the file no longer owns.
     fn set_len(&self, len: usize) {
+        if !self.resident.load(Ordering::Relaxed) {
+            // `ensure` comes first; a length without bytes would read garbage.
+            return;
+        }
         let new = len.min(FILE_CAP);
         self.data.cut(new);
         self.len.store(new, Ordering::Relaxed);
@@ -176,6 +189,8 @@ impl Slot {
             byte.store(0, Ordering::Relaxed);
         }
         self.len.store(0, Ordering::Relaxed);
+        self.resident.store(true, Ordering::Relaxed);
+        self.backed.store(false, Ordering::Relaxed);
         self.path_len.store(0, Ordering::Relaxed);
         self.kind.store(Kind::File as u8, Ordering::Relaxed);
         self.used.store(0, Ordering::Relaxed);
@@ -311,22 +326,74 @@ pub fn init() {
     seed(b"/DOC/README.TXT", Kind::File, b"nested userland file\n");
 }
 
-/// Put back what the disk had in `slot`. Before any program runs. `ENOSPC` when
-/// there is no memory for it, `EINVAL` for what no volume of ours has.
-pub fn restore(slot: usize, kind: Kind, path: &[u8], data: &[u8]) -> Result<(), i64> {
+/// Put back a file of the disk in `slot`, before any program runs: its name and
+/// its size, not its bytes. The bytes come in with [`ensure`] when a program needs
+/// them. `EINVAL` for what no volume of ours has.
+pub fn restore_lazy(slot: usize, kind: Kind, path: &[u8], size: usize) -> Result<(), i64> {
     let entry = slots().get(slot).ok_or(EINVAL)?;
-    if validate_path(path).is_err() || data.len() > FILE_CAP {
+    if validate_path(path).is_err() || size > FILE_CAP {
         return Err(EINVAL);
-    }
-    if entry.write(0, data) != data.len() {
-        entry.data.cut(0);
-        return Err(files::ENOSPC);
     }
     entry.store_path(path);
     entry.kind.store(kind as u8, Ordering::Relaxed);
+    entry.len.store(size, Ordering::Relaxed);
+    entry.resident.store(size == 0, Ordering::Relaxed);
     entry.used.store(1, Ordering::Relaxed);
+    entry.backed.store(true, Ordering::Relaxed);
     set_dirty(slot, false);
     Ok(())
+}
+
+/// Make the bytes of `slot` ready before a program reads or changes them. A file
+/// the disk has is loaded now. `ENOSPC` without memory for it, `EAGAIN` when the
+/// disk cannot be used at this moment.
+pub fn ensure(slot: usize) -> Result<(), i64> {
+    let entry = slots().get(slot).ok_or(EINVAL)?;
+    if entry.resident.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    super::storage::load(slot)
+}
+
+/// Put the bytes the disk had for `slot` into memory. `ENOSPC` without memory.
+pub fn fill(slot: usize, bytes: &[u8]) -> Result<(), i64> {
+    let entry = slots().get(slot).ok_or(EINVAL)?;
+    if entry.resident.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if bytes.len() != entry.len.load(Ordering::Relaxed) || !entry.data.write(0, bytes) {
+        entry.data.cut(0);
+        return Err(files::ENOSPC);
+    }
+    entry.resident.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Drop the bytes of `slot` from memory, when the disk has the same file and no
+/// program has it open (the caller checks that). The next [`ensure`] loads them.
+pub fn evict(slot: usize) {
+    let Some(entry) = slots().get(slot) else {
+        return;
+    };
+    let clean = entry.backed.load(Ordering::Relaxed) && !entry.dirty.load(Ordering::Relaxed);
+    if clean && entry.kind() == Some(Kind::File) && entry.used.load(Ordering::Relaxed) != 0 {
+        entry.data.cut(0);
+        entry.resident.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Whether the bytes of `slot` are in memory (or the file is empty).
+pub fn is_resident(slot: usize) -> bool {
+    slots()
+        .get(slot)
+        .is_some_and(|s| s.resident.load(Ordering::Relaxed))
+}
+
+/// The disk has `slot` as it is now (`true`), or not (`false`).
+pub fn set_backed(slot: usize, backed: bool) {
+    if let Some(slot) = slots().get(slot) {
+        slot.backed.store(backed, Ordering::Relaxed);
+    }
 }
 
 /// Keep `slot` out of use: no path finds it and no new file takes it.

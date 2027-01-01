@@ -311,15 +311,25 @@ fn close_at(index: usize, file: OpenFile) -> i64 {
         files.close(index);
         files.trim();
     });
-    if file.is_root() || is_being_written(file.slot) || storage::is_saved(file.slot) {
+    if file.is_root() {
         return 0;
     }
-    let saved = storage::commit(Some(file.slot));
+    let pending = !is_being_written(file.slot) && !storage::is_saved(file.slot);
+    let saved = !pending || storage::commit(Some(file.slot));
+    release_if_unopened(file.slot);
     // A reader is not to blame for what somebody else could not save.
-    if file.writable() || file.flags & O_CREAT != 0 {
+    if pending && (file.writable() || file.flags & O_CREAT != 0) {
         stored(saved)
     } else {
         0
+    }
+}
+
+/// Drop the bytes of `slot` from memory when the disk has them and no descriptor
+/// is open on it. Nothing is lost: the next read loads them again.
+pub(super) fn release_if_unopened(slot: usize) {
+    if !slot_is_open(slot) {
+        vfs::evict(slot);
     }
 }
 
@@ -399,6 +409,9 @@ pub(super) fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     // CPL3 process cannot run concurrently (single core, IF=0 in the
     // int 0x80 gate), so the bytes cannot change during this copy. No
     // reference survives the syscall.
+    if let Err(e) = vfs::ensure(file.slot) {
+        return e;
+    }
     let dst = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
     let n = vfs::read(file.slot, file.off, dst);
     set_offset(index, file.off.saturating_add(n));
@@ -429,6 +442,9 @@ pub(super) fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
         Ok(end) => end,
         Err(errno) => return errno,
     };
+    if let Err(e) = vfs::ensure(file.slot) {
+        return e;
+    }
     // All of it or nothing: it fits, so what is missing now is memory.
     let n = vfs::write(file.slot, off, bytes);
     if n != bytes.len() {
@@ -499,6 +515,9 @@ fn sys_truncate(fd: u64, len: u64) -> i64 {
     }
     if len > vfs::FILE_CAP as u64 {
         return EINVAL;
+    }
+    if let Err(e) = vfs::ensure(file.slot) {
+        return e;
     }
     match vfs::set_len(file.slot, len as usize) {
         Ok(()) => 0,

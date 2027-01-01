@@ -16,7 +16,7 @@ use filestore::{Kind, MIN_SECTORS, PARTITION_TYPE, Waiting};
 
 use mmpolicy::priority::Wake;
 
-use super::syscall::ENOSPC;
+use super::syscall::{EAGAIN, EIO, ENOSPC};
 use super::turn::{self, Lock, Operation};
 use super::{file_memory, fs, sched, vfs};
 use crate::{ata, heap};
@@ -164,6 +164,26 @@ fn usable(id: &str, disk: &'static ata::Disk) -> Option<(Part<'static>, u32)> {
 
 /// The slot table and the mirror, both with `slots` slots. `None` without memory
 /// for them: a part of the files would look like all of them.
+/// Bytes read at a time when a file is checked at boot.
+const CHECK_BYTES: usize = 4096;
+
+/// Whether the whole file can be read from the volume. Nothing is kept.
+fn readable<D: filestore::Disk>(
+    volume: &Volume<'_, D>,
+    path: &[u8],
+    size: u64,
+    buf: &mut [u8],
+) -> bool {
+    let mut at = 0u64;
+    while at < size {
+        match volume.read(path, at, buf) {
+            Ok(n) if n > 0 => at += n as u64,
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn make_tables(slots: usize) -> Option<(Vec<Option<Mirror>>, Vec<bool>)> {
     let bytes = slots.saturating_mul(size_of::<Option<Mirror>>() + 1);
     let mut mirror = Vec::new();
@@ -238,6 +258,8 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
     let mut count = 0;
     let mut slot = 0;
     let mut not_in_memory = 0;
+    let mut damaged = 0;
+    let mut check = vec![0u8; CHECK_BYTES];
     for entry in volume.entries() {
         if entry.path == SESSION {
             continue;
@@ -253,22 +275,25 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
             path: entry.path.clone(),
             dir,
         });
-        let restored = if dir {
-            vfs::restore(slot, vfs::Kind::Dir, &entry.path, &[])
+        // The whole file is read once here and kept nowhere: RZFILE3 has no
+        // checksum per file, so an unreadable one is what "damaged" means.
+        let restored = if !dir && !readable(&volume, &entry.path, entry.size, &mut check) {
+            damaged += 1;
+            Err(EIO)
         } else {
-            let mut data = vec![0u8; entry.size as usize];
-            match volume.read(&entry.path, 0, &mut data) {
-                Ok(len) if len == data.len() => {
-                    vfs::restore(slot, vfs::Kind::File, &entry.path, &data)
-                }
-                _ => Err(ENOSPC),
+            // Only the name and the size come now; the bytes load when a program
+            // first needs them (`vfs::ensure`).
+            match (dir, usize::try_from(entry.size)) {
+                (true, _) => vfs::restore_lazy(slot, vfs::Kind::Dir, &entry.path, 0),
+                (false, Ok(size)) => vfs::restore_lazy(slot, vfs::Kind::File, &entry.path, size),
+                (false, Err(_)) => Err(ENOSPC),
             }
         };
         match restored {
             Ok(()) => count += 1,
             Err(_) => {
-                // Perhaps it can be read the next time: nothing may take its
-                // place, and the volume keeps it.
+                // Too large for a file of this system: nothing may take its place,
+                // and the volume keeps it.
                 vfs::reserve(slot);
                 held[slot] = true;
                 not_in_memory += 1;
@@ -285,8 +310,7 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
     if !vfs::make_remote_root() {
         serial_println!("files: no place for /remote, SSH sessions have no files");
     }
-    let held_count = held.iter().filter(|&&h| h).count();
-    serial_println!("files: {count} loaded from {id}, {held_count} kept on the disk");
+    serial_println!("files: {count} loaded from {id}, {damaged} damaged copies");
     // SAFETY: the boot path, single core: no program runs yet, and
     // `with_state` gives no reference while `MOUNTED` is not set.
     unsafe {
@@ -386,6 +410,7 @@ fn capture(slot: usize) -> Option<Want> {
         data = vec![0u8; vfs::size(slot)];
         let read = vfs::read(slot, 0, &mut data);
         data.truncate(read);
+        debug_assert!(read == data.len(), "a resident file reads whole");
     }
     Some(Want {
         path: path[..len].to_vec(),
@@ -394,12 +419,42 @@ fn capture(slot: usize) -> Option<Want> {
     })
 }
 
+/// Bring the bytes of `slot` back from the disk, for [`vfs::ensure`]. `EAGAIN`
+/// when the disk cannot be used at this moment.
+pub(super) fn load(slot: usize) -> Result<(), i64> {
+    with_state(|state| state.make_resident(slot)).unwrap_or(Err(EAGAIN))
+}
+
 impl State {
+    /// Read the bytes of `slot` from the volume into memory, unless they are
+    /// there already.
+    fn make_resident(&mut self, slot: usize) -> Result<(), i64> {
+        if vfs::is_resident(slot) {
+            return Ok(());
+        }
+        let path = self
+            .mirror
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(|m| m.path.clone())
+            .ok_or(EIO)?;
+        let mut bytes = vec![0u8; vfs::size(slot)];
+        match self.volume.read(&path, 0, &mut bytes) {
+            Ok(read) if read == bytes.len() => vfs::fill(slot, &bytes),
+            _ => Err(EIO),
+        }
+    }
+
     #[inline(never)]
     fn save(&mut self, slot: usize) -> bool {
         if self.held.get(slot).copied().unwrap_or(true) {
             vfs::set_dirty(slot, false);
             return true;
+        }
+        // A renamed file may have left memory: its bytes come back first.
+        if self.make_resident(slot).is_err() {
+            serial_println!("files: a file to save is not in memory, it stays unsaved");
+            return false;
         }
         let want = capture(slot);
         // What is in `want` is all there is to save. A change made from here on,
@@ -412,6 +467,8 @@ impl State {
         let saved = self.apply(want.as_ref(), old.as_ref());
         SAVING.store(usize::MAX, Relaxed);
         if saved {
+            let file = want.as_ref().is_some_and(|w| !w.dir);
+            vfs::set_backed(slot, file);
             self.mirror[slot] = want.map(|w| Mirror {
                 path: w.path,
                 dir: w.dir,

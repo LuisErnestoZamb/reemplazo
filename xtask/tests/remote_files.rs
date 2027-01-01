@@ -20,6 +20,19 @@ mod remote_files;
 #[path = "../../kernel/src/userland/vfs.rs"]
 mod vfs;
 
+// The kernel's storage module, as far as the volume needs it: nothing is on a
+// disk in these tests, so a file that is not in memory cannot be loaded.
+mod storage {
+    pub fn load(_slot: usize) -> Result<(), i64> {
+        Err(-11) // EAGAIN
+    }
+}
+
+// The reading of a file drops its bytes again when no descriptor has it.
+mod fs {
+    pub fn release_if_unopened(_slot: usize) {}
+}
+
 #[allow(dead_code)]
 mod syscall {
     pub const EINVAL: i64 = -1;

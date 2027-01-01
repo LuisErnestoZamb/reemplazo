@@ -15,6 +15,14 @@ mod memory;
 #[path = "../../kernel/src/userland/vfs.rs"]
 mod vfs;
 
+// The kernel's storage module, as far as the volume needs it: nothing is on a
+// disk in these tests, so a file that is not in memory cannot be loaded.
+mod storage {
+    pub fn load(_slot: usize) -> Result<(), i64> {
+        Err(-11) // EAGAIN
+    }
+}
+
 #[allow(dead_code)]
 mod syscall {
     pub const EINVAL: i64 = -1;
@@ -108,10 +116,34 @@ fn bytes_take_memory_only_while_a_file_has_them() {
     vfs::unlink(b"/A.TXT").unwrap();
     assert_eq!(file_memory::held(), before);
 
-    // A file that the disk has and the memory does not.
+    // A file that the disk has: its size comes back, its bytes take no memory
+    // until they are loaded, and they leave again while the disk has them.
+    memory::limit(3);
+    let before = file_memory::held();
+    assert_eq!(
+        vfs::restore_lazy(slot, vfs::Kind::File, b"/BIG", 10_000),
+        Ok(())
+    );
+    assert_eq!(file_memory::held(), before);
+    assert!(!vfs::is_resident(slot));
+    assert_eq!(vfs::size(slot), 10_000);
+    assert_eq!(vfs::read(slot, 0, &mut out), 0);
+    assert_eq!(vfs::fill(slot, &data), Ok(()));
+    assert!(vfs::is_resident(slot));
+    assert_eq!(vfs::read(slot, 0, &mut out), 10_000);
+    assert_eq!(out[..10_000], data[..]);
+    // Changed since the disk has it: it stays in memory.
+    assert_eq!(vfs::write(slot, 0, &data[..1]), 1);
+    vfs::evict(slot);
+    assert!(vfs::is_resident(slot));
+    vfs::set_dirty(slot, false);
+    vfs::set_backed(slot, true);
+    vfs::evict(slot);
+    assert!(!vfs::is_resident(slot));
+    assert_eq!(file_memory::held(), before);
+    // Without memory for the bytes, they stay on the disk.
     memory::limit(1);
-    let refused = vfs::restore(slot, vfs::Kind::File, b"/BIG", &data);
-    assert_eq!(refused, Err(ENOSPC));
-    assert!(!vfs::is_used(slot) && vfs::lookup(b"/BIG").is_err());
-    assert_eq!(memory::available_for_programs(), 1);
+    assert_eq!(vfs::fill(slot, &data), Err(ENOSPC));
+    assert!(!vfs::is_resident(slot));
+    assert!(vfs::restore_lazy(slot, vfs::Kind::File, b"/TOO", vfs::FILE_CAP + 1).is_err());
 }
