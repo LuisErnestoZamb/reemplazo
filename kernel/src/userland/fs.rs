@@ -26,19 +26,21 @@
 //! Errnos are the ABI's existing set — `EINVAL` for a bad path/fd/flags,
 //! `EFAULT` for a refused user buffer, `EPERM` for a path escape, a path that
 //! the process may not use ([`access`]) or a permission violation, `ENOMEM` when
-//! there is no memory for one more open file, `ENOSYS` for an unowned number.
+//! there is no memory for one more open file, `ENOSPC` for a write that the file
+//! cannot hold, `ENOSYS` for an unowned number.
 //! `EEXIST`, `ENOTDIR` and `ENOTEMPTY` are for exclusive create and for
 //! directories.
 
 use core::ptr::addr_of_mut;
 
+use fdtable::files;
 use fdtable::stdio::{FILE_FD_BITS, FILE_FD_TAG, Std};
 use proctable::shared::Shared;
 
 use super::driver_work::is_desktop;
 use super::sched::current_pid;
 use super::spawn::EBUSY;
-use super::syscall::{EEXIST, EINVAL, EIO, ENOENT, ENOMEM, ENOTDIR, EPERM};
+use super::syscall::{EEXIST, EINVAL, EIO, ENOENT, ENOMEM, ENOSPC, ENOTDIR, EPERM};
 use super::userptr;
 use super::{access, storage, vfs};
 use crate::heap;
@@ -94,6 +96,8 @@ const _: () = assert!(
     heap::HEAP_BYTES / Shared::<OpenFile>::BYTES_EACH as u64 <= 1 << FILE_FD_BITS
         && FILE_FD_TAG + (1 << FILE_FD_BITS) <= super::ipc::IPC_TAG as u64
 );
+
+const _: () = assert!(files::ENOSPC == ENOSPC);
 
 /// One open file, with its position, for all the descriptors that name it. Nothing
 /// here is ever exposed to user memory; the fd is a lookup key, the place of the
@@ -421,14 +425,15 @@ pub(super) fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
         Err(e) => return e,
     };
     // Fail closed instead of silently truncating a full volume slot.
-    if off.saturating_add(bytes.len()) > vfs::FILE_CAP {
-        return EPERM;
-    }
+    let end = match files::end_of_write(off, bytes.len(), vfs::FILE_CAP) {
+        Ok(end) => end,
+        Err(errno) => return errno,
+    };
     let n = vfs::write(file.slot, off, bytes);
     if n != bytes.len() {
-        return EPERM;
+        return ENOSPC;
     }
-    set_offset(index, off + n);
+    set_offset(index, end);
     n as i64
 }
 

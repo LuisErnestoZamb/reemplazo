@@ -144,6 +144,8 @@ pub const EPERM: i64 = -13;
 /// The name is taken (`O_EXCL`, `fs_mkdir`).
 pub const EEXIST: i64 = -17;
 pub const ENOTDIR: i64 = -20;
+/// A regular file cannot hold what a write has; nothing was written.
+pub const ENOSPC: i64 = -28;
 pub const ENOTEMPTY: i64 = -39;
 pub const ENOSYS: i64 = -38;
 

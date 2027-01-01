@@ -110,7 +110,7 @@ lists the errno values the handler can actually return.
 
 | # | Name | Args (SysV order) | Success | Failure |
 | --- | --- | --- | --- | --- |
-| 0 | `write` (console) | `fd: u64, buf: *const u8, len: u64` | bytes written (`len`) | `-1` `EINVAL`, `-2` `EFAULT`; with a map (94) also `-11` `EAGAIN`, `-13` `EPERM` |
+| 0 | `write` (console) | `fd: u64, buf: *const u8, len: u64` | bytes written (`len`) | `-1` `EINVAL`, `-2` `EFAULT`; with a map (94) also `-11` `EAGAIN`, `-13` `EPERM`, `-28` `ENOSPC` |
 | 1 | `exit` | `code: i64` | never returns to user space | — |
 | 2 | `yield` | — | `0` | — |
 | 3 | `time` | — | milliseconds since boot (`crate::clock::now_ms()`) | — |
@@ -123,7 +123,7 @@ lists the errno values the handler can actually return.
 | 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST` |
 | 11 | `close` (fs) | `fd: u64` | `0` | `-1` `EINVAL`, `-5` `EIO` |
 | 12 | `fs_read` | `fd: u64, buf: *mut u8, len: u64` | bytes read | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 13 | `fs_write` | `fd: u64, buf: *const u8, len: u64` | bytes written | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
+| 13 | `fs_write` | `fd: u64, buf: *const u8, len: u64` | bytes written | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM`, `-28` `ENOSPC` |
 | 14 | `stat` | `fd: u64, out: *mut u8, len: u64` | `vfs::STAT_LEN` (16); bit 0 of byte 9 means that the file is not on a disk | `-1` `EINVAL`, `-2` `EFAULT` |
 | 15 | `readdir` | `fd: u64, out: *mut u8, len: u64` | bytes written, `0` for an empty directory | `-1` `EINVAL`, `-2` `EFAULT` |
 | 16 | `dns_resolve` | `name: *const u8, name_len: u64, out: *mut u8, out_len: u64` | packed IPv4 (`u32` big-endian) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
@@ -233,6 +233,10 @@ the table above records.
   (`kernel/src/userland/fs.rs`), so a random integer can never alias a volume
   descriptor. `read` is non-blocking and returns `0` when no complete line is
   waiting.
+- **13 `fs_write`** puts all the bytes into a regular file or none: a file holds
+  32 KiB, and a write that would end past that is `ENOSPC` and moves nothing.
+  `EPERM` is a descriptor that is not open for writing, or a pipe that nobody
+  reads (60).
 - **10 `open`** accepts only the known flag bits (`O_RDONLY`/`O_WRONLY`/`O_RDWR`,
   `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`); an unknown bit is refused with
   `EINVAL`, and so is `O_EXCL` (`0x80`) without `O_CREAT`. With both, a name that
@@ -664,7 +668,7 @@ the table above records.
   `write` (0) and `read` (4) follow the map too, so that a program that prints reaches
   the pipe: there they take any bytes, may be short, and return `EAGAIN`, and `EPERM`
   when nobody reads. With a file they are 13 and 12: never `EAGAIN`, `0` at its end,
-  and `EPERM` when it cannot hold more. A closed one is `EINVAL`. An end that came through a map is not
+  and `ENOSPC` when it cannot hold what is written. A closed one is `EINVAL`. An end that came through a map is not
   handed on by 22 or 61, only by another map. A process that was not started with a
   map sees no change in any call, so `ABI_VERSION` stays 1.
 - **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the
@@ -766,6 +770,7 @@ the table above records.
 | `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`), or a process has the directory open (`fs_rmdir`), or nothing else (`spawn_stdio` no longer refuses an end for its owners) |
 | `-17` | `EEXIST` | `kernel/src/userland/syscall.rs` | the name is taken (`open` with `O_EXCL`, `fs_mkdir`) |
 | `-20` | `ENOTDIR` | `kernel/src/userland/syscall.rs` | a file is where a directory must be (`fs_mkdir`, `fs_rmdir`) |
+| `-28` | `ENOSPC` | `kernel/src/userland/syscall.rs` | the file cannot hold what the write has; nothing was written (`fs_write`, and `write` when the stream is a file) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
 | `-39` | `ENOTEMPTY` | `kernel/src/userland/syscall.rs` | the directory has something in it (`fs_rmdir`) |
 
@@ -867,7 +872,7 @@ had moved on; the code wins in every one of these cases.
 | Previous claim | Live code | Followed |
 | --- | --- | --- |
 | 4 syscalls (`write`, `exit`, `yield`, `time`) | 89 handled numbers spanning `0..=94` (58 and `62..=66` unassigned) | code |
-| errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -17, -20, -38, -39 }` | code |
+| errno set `{ -1, -2, -13, -38 }` | `{ -1, -2, -5, -7, -8, -11, -12, -13, -14, -16, -17, -20, -28, -38, -39 }` | code |
 | "two VMAs — `brk` or stack" as the validation envelope | one real per-process VMA list | code |
 | `write` fd `0` refused with `EINVAL`, fd `1`/`2` the console | unchanged | code |
 | `SYSCALL_OK` gate "to be wired by the integrator" | wired: `kernel/src/userland/syscall.rs::selftest` runs from the first dispatch and prints `SYSCALL_OK` | code |

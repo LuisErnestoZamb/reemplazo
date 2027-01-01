@@ -25,6 +25,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod files;
 pub mod owners;
 pub mod pipes;
 pub mod stdio;
