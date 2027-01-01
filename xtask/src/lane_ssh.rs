@@ -1665,16 +1665,20 @@ mod tests {
         ));
         write_files_image(&path, &SERVER_FILES).expect("the lane's own image");
         let part = crate::disk::FilesPart::open(&path).expect("a files' partition");
-        let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
+        let volume = filestore::volume::Volume::mount(&part, part.sectors)
+            .expect("a volume of this version");
         let mut found = Vec::new();
-        let mut table = part.table().expect("large enough");
-        let store = filestore::Store::mount(&part, &mut table, &mut buf, |slot, record| {
-            let data = (record.kind == filestore::Kind::File).then(|| record.data.to_vec());
-            found.push((slot, record.path.to_vec(), data));
-        })
-        .expect("a store of this version");
+        for (slot, entry) in volume.entries().iter().enumerate() {
+            let data = (entry.kind == filestore::Kind::File).then(|| {
+                let mut out = vec![0u8; entry.size as usize];
+                volume
+                    .read(&entry.path, 0, &mut out)
+                    .expect("a file reads back");
+                out
+            });
+            found.push((slot, entry.path.clone(), data));
+        }
         std::fs::remove_file(&path).expect("remove the temporary image");
-        assert_eq!(store.damaged(), 0);
         let wanted: Vec<_> = SERVER_FILES
             .iter()
             .enumerate()

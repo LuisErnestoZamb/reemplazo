@@ -22,6 +22,10 @@ use gptwire::crc32;
 
 use crate::{Disk, Kind, PATH_CAP, SECTOR};
 
+/// The sign-in session is an entry with this name. No path starts without a
+/// slash, so no file of a program can have it.
+pub const SESSION: &[u8] = b"session";
+
 /// One block of the partition, in sectors.
 pub const BLOCK_SECTORS: u32 = 8;
 /// One block, in bytes.
@@ -227,7 +231,7 @@ fn parse(blob: &[u8], total: u32) -> Result<Vec<Entry>, VolumeError> {
                 .map_err(|_| VolumeError::Corrupt)?,
         );
         let path = take(&mut at, len as usize)?.to_vec();
-        if !valid_path(&path) {
+        if !valid_path(&path) && path != SESSION {
             return Err(VolumeError::Corrupt);
         }
         let size = u64::from_le_bytes(
@@ -373,17 +377,43 @@ impl<'a, D: Disk> Volume<'a, D> {
     /// must exist. A cut at any point leaves the old file or the new one.
     pub fn write(&mut self, path: &[u8], data: &[u8]) -> Result<(), VolumeError> {
         self.check_new_file(path)?;
+        self.put(path, data)
+    }
+
+    /// The sign-in session a previous boot saved, if there is one.
+    pub fn read_session(&self) -> Result<Option<Vec<u8>>, VolumeError> {
+        let Some(entry) = self.entry(SESSION) else {
+            return Ok(None);
+        };
+        let mut out = alloc::vec![0u8; entry.size as usize];
+        let len = self.read(SESSION, 0, &mut out)?;
+        out.truncate(len);
+        Ok(Some(out))
+    }
+
+    /// Save the sign-in session, replacing the one there is.
+    pub fn write_session(&mut self, data: &[u8]) -> Result<(), VolumeError> {
+        self.put(SESSION, data)
+    }
+
+    /// Write `data` as the entry at `path`, whose parent is already checked.
+    fn put(&mut self, path: &[u8], data: &[u8]) -> Result<(), VolumeError> {
         let mut used = self.used();
         let need = blocks_for(data.len());
         let blocks = alloc(&mut used, need).ok_or(VolumeError::NoSpace)?;
         let extents = runs(&blocks);
-        let mut block = [0u8; BLOCK];
         for (i, &at) in blocks.iter().enumerate() {
             let from = i * BLOCK;
             let to = (from + BLOCK).min(data.len());
-            block.fill(0);
-            block[..to - from].copy_from_slice(&data[from..to]);
-            self.write_block(at, &block)?;
+            if to - from == BLOCK {
+                self.write_block(at, &data[from..to])?;
+            } else {
+                // The last block is padded; a whole block is written from `data`
+                // itself, so the stack holds no block-sized buffer.
+                let mut last = alloc::vec![0u8; BLOCK];
+                last[..to - from].copy_from_slice(&data[from..to]);
+                self.write_block(at, &last)?;
+            }
         }
         if !self.disk.flush() {
             return Err(VolumeError::Io);

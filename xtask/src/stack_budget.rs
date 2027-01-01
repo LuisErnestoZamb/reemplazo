@@ -123,7 +123,9 @@ const REQUESTED_STDIO: &str = "kernel::userland::pipe::requested_stdio";
 const LET_GO: &str = "kernel::userland::pipe::let_go";
 const COMMIT: &str = "kernel::userland::storage::commit";
 const SAVE: &str = "<kernel::userland::storage::State>::save";
-const FILESTORE_WRITE: &str = "filestore::write::<kernel::userland::storage::Part>";
+/// The volume's write step (RZFILE3, issue #97 I3a0): what `save` calls to put a
+/// file on the disk.
+const FILESTORE_WRITE: &str = "<filestore::volume::Volume<kernel::userland::storage::Part>>::put";
 const AHCI_WRITE: &str = "<kernel::ahci::AhciDisk>::write_sectors";
 /// Where a system call lets the others run: from here an interrupt enters the
 /// kernel again on the same stack, and the rest is on the timer's. A tick let

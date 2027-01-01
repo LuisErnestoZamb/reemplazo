@@ -1,23 +1,24 @@
-//! Keeps the programs' files on the disk (issue #40).
+//! Keeps the programs' files on the disk (issue #40, #97 I3a0).
 //!
-//! `vfs` holds them in memory; here every changed one goes to the partition
-//! the installer made for them. `filestore` owns the format and what a power
-//! cut may do to it. Without such a partition the files are temporary, and
+//! `vfs` holds them in memory, one slot each; here every changed one goes to
+//! the partition the installer made for them, an RZFILE3 volume
+//! (`filestore::volume`), which keeps files by path. `mirror` remembers, per
+//! slot, the path and kind the volume has for it, so a save knows what to
+//! replace or remove. Without such a partition the files are temporary, and
 //! `stat` says so.
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
-use filestore::{
-    Buffer, Error, Kind, PARTITION_TYPE, RECORD_BYTES, SECTOR, Slot, Store, Waiting, slots_in,
-};
+use filestore::volume::{self, SESSION, Volume, VolumeError};
+use filestore::{Kind, MIN_SECTORS, PARTITION_TYPE, Waiting};
 
 use mmpolicy::priority::Wake;
 
 use super::syscall::ENOSPC;
 use super::turn::{self, Lock, Operation};
-use super::{fs, sched, vfs};
+use super::{file_memory, fs, sched, vfs};
 use crate::{ata, heap};
 
 struct Part<'a> {
@@ -41,10 +42,28 @@ impl filestore::Disk for Part<'_> {
     }
 }
 
+/// What the volume has under one slot's name.
+#[derive(Clone)]
+struct Mirror {
+    path: Vec<u8>,
+    dir: bool,
+}
+
+/// What a slot should be on the volume, as it was when the save began.
+struct Want {
+    path: Vec<u8>,
+    dir: bool,
+    data: Vec<u8>,
+}
+
 struct State {
-    part: Part<'static>,
-    store: Store<'static>,
-    buf: Box<Buffer>,
+    disk: &'static ata::Disk,
+    volume: Volume<'static, Part<'static>>,
+    /// Per slot, what the volume has under that slot's name.
+    mirror: Vec<Option<Mirror>>,
+    /// Slots whose file the volume keeps but memory does not hold: never
+    /// saved over, and never removed.
+    held: Vec<bool>,
 }
 
 /// One save or load at a time, with everything it does on the disk: other
@@ -103,13 +122,13 @@ pub(crate) fn disks() -> &'static [(String, ata::Disk)] {
 
 /// The disk that keeps the files, once [`mount`] found it.
 pub(super) fn disk() -> Option<&'static ata::Disk> {
-    with_state(|state| state.part.disk)
+    with_state(|state| state.disk)
 }
 
-/// Make the partition of `sectors` that starts at `first` an empty store.
+/// Make the partition of `sectors` that starts at `first` an empty volume.
 /// `false` too when it is too small for one.
 pub(crate) fn format(disk: &ata::Disk, first: u32, sectors: u32) -> bool {
-    slots_in(sectors).is_ok_and(|slots| Store::format(&Part { disk, first }, slots))
+    volume::format(&Part { disk, first }, sectors).is_ok()
 }
 
 /// First sector of the files' partition on `disk`, and how many it has.
@@ -130,38 +149,32 @@ fn find(disk: &ata::Disk) -> Option<(u32, u32)> {
     Some((first, last - first + 1))
 }
 
-/// The files' partition on `disk` and its slots. One that is too small is not
-/// used, and the boot says so.
-fn usable(id: &str, disk: &'static ata::Disk) -> Option<(Part<'static>, usize)> {
+/// The files' partition on `disk`. One that is too small is not used, and the
+/// boot says so.
+fn usable(id: &str, disk: &'static ata::Disk) -> Option<(Part<'static>, u32)> {
     let (first, sectors) = find(disk)?;
-    match slots_in(sectors) {
-        Ok(slots) => Some((Part { disk, first }, slots)),
-        Err(_) => {
-            serial_println!(
-                "files: the partition on {id} has {sectors} sectors and needs {}, not used",
-                filestore::MIN_SECTORS
-            );
-            None
-        }
+    if sectors < MIN_SECTORS {
+        serial_println!(
+            "files: the partition on {id} has {sectors} sectors and needs {MIN_SECTORS}, not used"
+        );
+        return None;
     }
+    Some((Part { disk, first }, sectors))
 }
 
-/// The volume in memory and the store's table, both with `slots` slots. `None`
-/// without memory for them: a part of the files would look like all of them.
-fn make_tables(slots: usize) -> Option<&'static mut [Slot]> {
-    let bytes = slots
-        .saturating_mul(size_of::<Slot>())
-        .saturating_add(vfs::volume_bytes(slots));
-    let mut table = Vec::new();
+/// The slot table and the mirror, both with `slots` slots. `None` without memory
+/// for them: a part of the files would look like all of them.
+fn make_tables(slots: usize) -> Option<(Vec<Option<Mirror>>, Vec<bool>)> {
+    let bytes = slots.saturating_mul(size_of::<Option<Mirror>>() + 1);
+    let mut mirror = Vec::new();
     if !heap::admits_for_program(bytes)
-        || table.try_reserve_exact(slots).is_err()
+        || mirror.try_reserve_exact(slots).is_err()
         || !vfs::make_volume(slots)
     {
         return None;
     }
-    table.resize(slots, Slot::default());
-    // As long as the machine runs, like the volume.
-    Some(table.leak())
+    mirror.resize(slots, None);
+    Some((mirror, vec![false; slots]))
 }
 
 /// Load the files from the disk that has a place for them. The others are only
@@ -175,106 +188,127 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
     crate::logdisk::replace_handle(disks.iter().map(|(_, disk)| disk));
     let mut found = disks
         .iter()
-        .filter_map(|(id, disk)| usable(id, disk).map(|(part, slots)| (id, part, slots)));
+        .filter_map(|(id, disk)| usable(id, disk).map(|(part, sectors)| (id, part, sectors)));
     let first = found.next();
     if found.next().is_some() {
         // Nothing says which one this system started from.
         serial_println!("files: more than one disk has files, using none");
         return;
     }
-    let Some((id, part, slots)) = first else {
+    let Some((id, part, sectors)) = first else {
         serial_println!("files: no disk to keep them on, they are temporary");
         return;
     };
-    // Made out of a piece of another partition, and never used: its type says
-    // that it is for this, and `is_foreign` that it holds nothing of ours.
-    if filestore::is_foreign(&part, slots) {
-        if !Store::format(&part, slots) {
-            serial_println!("files: {id} did not take an empty store, they are temporary");
+    let disk = part.disk;
+    // The part lives as long as the machine: the volume borrows it.
+    let part: &'static Part<'static> = Box::leak(Box::new(part));
+    let mounted = match Volume::mount(part, sectors) {
+        Err(VolumeError::Unformatted) => {
+            // A partition that holds nothing of ours becomes an empty volume.
+            if volume::format(part, sectors).is_err() {
+                serial_println!("files: {id} did not take an empty volume, they are temporary");
+                return;
+            }
+            serial_println!("files: the partition on {id} was new, now it is empty");
+            Volume::mount(part, sectors)
+        }
+        other => other,
+    };
+    let volume = match mounted {
+        Ok(volume) => volume,
+        Err(VolumeError::OtherVersion) => {
+            serial_println!(
+                "files: those on {id} were saved by another version of reemplazo: they stay there, unread, and new ones are temporary"
+            );
             return;
         }
-        serial_println!("files: the partition on {id} was new, now it is empty");
-    }
-    let Ok(mut buf) = Box::<Buffer>::try_from(alloc::vec![0u8; RECORD_BYTES].into_boxed_slice())
-    else {
-        return;
-    };
-    let Some(table) = make_tables(slots) else {
-        serial_println!("files: no memory for the {slots} files of {id}, they are temporary");
-        return;
-    };
-    let mut count = 0;
-    let mut without_memory = 0;
-    let store = Store::mount(&part, table, &mut buf, |slot, record| {
-        let kind = match record.kind {
-            Kind::Dir => vfs::Kind::Dir,
-            _ => vfs::Kind::File,
-        };
-        match vfs::restore(slot, kind, record.path, record.data) {
-            Ok(()) => count += 1,
-            Err(ENOSPC) => {
-                // It stays on the disk: nothing may take its place.
-                vfs::reserve(slot);
-                without_memory += 1;
-            }
-            Err(_) => {}
-        }
-    });
-    let store = match store {
-        Ok(store) => store,
-        Err(error) => {
-            let why = match error {
-                Error::OtherVersion => "were saved by another version of reemplazo",
-                Error::TooSmall => "have no place",
-            };
+        Err(_) => {
             serial_println!(
-                "files: those on {id} {why}: they stay there, unread, and new ones are temporary"
+                "files: those on {id} are damaged: they stay there, unread, and new ones are temporary"
             );
             return;
         }
     };
-    if without_memory > 0 {
-        serial_println!("files: no memory for {without_memory} files of {id}, they stay there");
+    let fresh = volume.entries().is_empty();
+    let slots = file_memory::slots_without_disk();
+    let Some((mut mirror, mut held)) = make_tables(slots) else {
+        serial_println!("files: no memory for the files of {id}, they are temporary");
+        return;
+    };
+    let mut count = 0;
+    let mut slot = 0;
+    let mut not_in_memory = 0;
+    for entry in volume.entries() {
+        if entry.path == SESSION {
+            continue;
+        }
+        if slot == slots {
+            // More than the slots: the volume keeps them, and nothing is
+            // removed or saved over them, because they are not mirrored.
+            not_in_memory += 1;
+            continue;
+        }
+        let dir = entry.kind == Kind::Dir;
+        mirror[slot] = Some(Mirror {
+            path: entry.path.clone(),
+            dir,
+        });
+        let restored = if dir {
+            vfs::restore(slot, vfs::Kind::Dir, &entry.path, &[])
+        } else {
+            let mut data = vec![0u8; entry.size as usize];
+            match volume.read(&entry.path, 0, &mut data) {
+                Ok(len) if len == data.len() => {
+                    vfs::restore(slot, vfs::Kind::File, &entry.path, &data)
+                }
+                _ => Err(ENOSPC),
+            }
+        };
+        match restored {
+            Ok(()) => count += 1,
+            Err(_) => {
+                // Perhaps it can be read the next time: nothing may take its
+                // place, and the volume keeps it.
+                vfs::reserve(slot);
+                held[slot] = true;
+                not_in_memory += 1;
+            }
+        }
+        slot += 1;
     }
-    for slot in (0..slots).filter(|&slot| store.is_unreadable(slot)) {
-        // Perhaps it can be read the next time: nothing may take its place.
-        vfs::reserve(slot);
+    if not_in_memory > 0 {
+        serial_println!("files: {not_in_memory} of {id} are not in memory, they stay on the disk");
     }
-    vfs::finish_restore(store.is_new());
+    vfs::finish_restore(fresh);
     // Only here, on the disk that keeps this system's files: without one there is
     // no such folder, and an SSH session has no files at all.
     if !vfs::make_remote_root() {
         serial_println!("files: no place for /remote, SSH sessions have no files");
     }
-    serial_println!(
-        "files: {count} loaded from {id}, {} damaged copies",
-        store.damaged()
-    );
+    let held_count = held.iter().filter(|&&h| h).count();
+    serial_println!("files: {count} loaded from {id}, {held_count} kept on the disk");
     // SAFETY: the boot path, single core: no program runs yet, and
     // `with_state` gives no reference while `MOUNTED` is not set.
-    unsafe { *addr_of_mut!(STATE) = Some(State { part, store, buf }) };
+    unsafe {
+        *addr_of_mut!(STATE) = Some(State {
+            disk,
+            volume,
+            mirror,
+            held,
+        })
+    };
     MOUNTED.store(true, Relaxed);
     commit(None);
 }
 
 /// The sign-in session a previous boot saved. Programs have no way to it.
 pub(crate) fn load_session() -> Option<Vec<u8>> {
-    with_state(|state| {
-        let session = filestore::load_session(&state.part, &mut state.buf).map(<[u8]>::to_vec);
-        crate::tls::wipe(&mut state.buf[..]);
-        session
-    })
-    .flatten()
+    with_state(|state| state.volume.read_session().ok().flatten()).flatten()
 }
 
 /// `false` when there is no disk for it or the disk did not take it.
 pub(crate) fn save_session(session: &[u8]) -> bool {
-    with_state(|state| {
-        let saved = filestore::save_session(&state.part, &mut state.buf, session);
-        crate::tls::wipe(&mut state.buf[..]);
-        saved
-    })
-    .unwrap_or(false)
+    with_state(|state| state.volume.write_session(session).is_ok()).unwrap_or(false)
 }
 
 /// Whether `slot` would be lost if the machine went off. A file still being
@@ -341,42 +375,164 @@ fn next_to_save(first: Option<usize>) -> Option<usize> {
     })
 }
 
+/// What `slot` is now, read before the disk works on it. `None` when it is free.
+fn capture(slot: usize) -> Option<Want> {
+    let kind = vfs::kind(slot).filter(|_| vfs::is_used(slot))?;
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = vfs::path(slot, &mut path);
+    let dir = matches!(kind, vfs::Kind::Dir);
+    let mut data = Vec::new();
+    if !dir {
+        data = vec![0u8; vfs::size(slot)];
+        let read = vfs::read(slot, 0, &mut data);
+        data.truncate(read);
+    }
+    Some(Want {
+        path: path[..len].to_vec(),
+        dir,
+        data,
+    })
+}
+
 impl State {
     #[inline(never)]
     fn save(&mut self, slot: usize) -> bool {
-        let mut path = [0u8; vfs::MAX_PATH];
-        let (kind, path_len, data_len) = match vfs::kind(slot).filter(|_| vfs::is_used(slot)) {
-            None => (Kind::Free, 0, 0),
-            Some(kind) => (
-                match kind {
-                    vfs::Kind::File => Kind::File,
-                    vfs::Kind::Dir => Kind::Dir,
-                },
-                vfs::path(slot, &mut path),
-                vfs::read(slot, 0, &mut self.buf[SECTOR..]),
-            ),
-        };
-        // `buf` has all of it. What a program changes from here on, while the
-        // disk works, marks the slot again.
+        if self.held.get(slot).copied().unwrap_or(true) {
+            vfs::set_dirty(slot, false);
+            return true;
+        }
+        let want = capture(slot);
+        // What is in `want` is all there is to save. A change made from here on,
+        // while the disk works, marks the slot again.
         vfs::set_dirty(slot, false);
         let renamed = vfs::is_renamed(slot);
         vfs::set_renamed(slot, false);
         SAVING.store(slot, Relaxed);
-        let saved = self.store.save(
-            &self.part,
-            &mut self.buf,
-            slot,
-            kind,
-            &path[..path_len],
-            data_len,
-        );
+        let old = self.mirror[slot].clone();
+        let saved = self.apply(want.as_ref(), old.as_ref());
         SAVING.store(usize::MAX, Relaxed);
-        if !saved {
+        if saved {
+            self.mirror[slot] = want.map(|w| Mirror {
+                path: w.path,
+                dir: w.dir,
+            });
+        } else {
             vfs::set_dirty(slot, true);
             // A name that it got meanwhile counts too.
             vfs::set_renamed(slot, renamed || vfs::is_renamed(slot));
             serial_println!("files: the disk did not take a file");
         }
         saved
+    }
+
+    /// Make the volume say what `want` says, then drop what `old` had under its
+    /// old name. Each step is one volume save, so a cut at any point leaves every
+    /// file either as it was or as it is now, and running the steps again is
+    /// harmless: a failed save is tried again.
+    fn apply(&mut self, want: Option<&Want>, old: Option<&Mirror>) -> bool {
+        if want.is_some_and(|want| !self.put(want)) {
+            return false;
+        }
+        match old {
+            Some(old) if want.is_none_or(|w| w.path != old.path) => self.retire(old),
+            _ => true,
+        }
+    }
+
+    /// Write `want` on the volume, making its folders first. An entry of the
+    /// other kind under the same name is stale: vfs has this one there now.
+    fn put(&mut self, want: &Want) -> bool {
+        if !self.ensure_parents(&want.path) {
+            return false;
+        }
+        let same_kind = match self.volume.entry(&want.path) {
+            Some(entry) => (entry.kind == Kind::Dir) == want.dir,
+            None => true,
+        };
+        if !same_kind && !self.remove_tree(&want.path) {
+            return false;
+        }
+        if want.dir {
+            return self.volume.entry(&want.path).is_some()
+                || self.volume.mkdir(&want.path).is_ok();
+        }
+        self.volume.write(&want.path, &want.data).is_ok()
+    }
+
+    /// The folders above `path` are on the volume, made when they are missing.
+    /// `false` when one of them is a file.
+    fn ensure_parents(&mut self, path: &[u8]) -> bool {
+        let slashes = path[1..]
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'/')
+            .map(|(at, _)| at + 1);
+        for at in slashes {
+            let prefix = &path[..at];
+            match self.volume.entry(prefix) {
+                Some(entry) if entry.kind == Kind::Dir => {}
+                Some(_) => return false,
+                None => {
+                    if self.volume.mkdir(prefix).is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Take `old` off the volume, unless vfs has an entry under the same name
+    /// now: that one is written by its own slot, and removing it here would lose
+    /// it.
+    fn retire(&mut self, old: &Mirror) -> bool {
+        if vfs::lookup(&old.path).is_ok() {
+            return true;
+        }
+        if old.dir {
+            self.remove_known_below(&old.path);
+        }
+        match self.volume.remove(&old.path) {
+            Ok(()) | Err(VolumeError::NotFound) => true,
+            // A folder that still holds what this boot does not know stays.
+            Err(VolumeError::NotEmpty) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Remove the entries under `path` that this boot knows, that are not held
+    /// and that vfs no longer has, deepest first. Entries this boot does not
+    /// know are kept.
+    fn remove_known_below(&mut self, path: &[u8]) {
+        let mut known: Vec<Vec<u8>> = self
+            .mirror
+            .iter()
+            .zip(&self.held)
+            .filter(|(_, held)| !**held)
+            .filter_map(|(mirror, _)| mirror.as_ref())
+            .filter(|m| m.path.len() > path.len() + 1 && m.path.starts_with(path))
+            .filter(|m| m.path[path.len()] == b'/')
+            .map(|m| m.path.clone())
+            .collect();
+        known.sort_by_key(|p| core::cmp::Reverse(p.iter().filter(|b| **b == b'/').count()));
+        for child in known {
+            if vfs::lookup(&child).is_err() {
+                // A child that stays makes its folder stay too, which is safe.
+                let _ = self.volume.remove(&child);
+            }
+        }
+    }
+
+    /// Remove the entry of the other kind at `path`, with the known entries under
+    /// it. `false` when the disk refuses.
+    fn remove_tree(&mut self, path: &[u8]) -> bool {
+        let dir = self.volume.entry(path).is_some_and(|e| e.kind == Kind::Dir);
+        if dir {
+            self.remove_known_below(path);
+        }
+        match self.volume.remove(path) {
+            Ok(()) | Err(VolumeError::NotFound) | Err(VolumeError::NotEmpty) => true,
+            Err(_) => false,
+        }
     }
 }

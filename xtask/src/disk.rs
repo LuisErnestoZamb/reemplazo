@@ -418,21 +418,15 @@ pub(crate) fn write_files_image(
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
 
     let part = FilesPart::open(path)?;
-    let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
-    let mut table = part.table()?;
-    let mut store = filestore::Store::mount(&part, &mut table, &mut buf, |_, _| {})
+    filestore::volume::format(&part, part.sectors).map_err(|e| format!("the files: {e:?}"))?;
+    let mut volume = filestore::volume::Volume::mount(&part, part.sectors)
         .map_err(|e| format!("the files: {e:?}"))?;
-    for (slot, (name, data)) in entries.iter().enumerate() {
-        let (kind, data) = match data {
-            Some(data) => (filestore::Kind::File, *data),
-            None => (filestore::Kind::Dir, &[][..]),
-        };
-        buf.get_mut(filestore::SECTOR..filestore::SECTOR + data.len())
-            .ok_or_else(|| format!("{name} is too large"))?
-            .copy_from_slice(data);
-        if !store.save(&part, &mut buf, slot, kind, name.as_bytes(), data.len()) {
-            return Err(format!("cannot save {name}"));
+    for (name, data) in entries {
+        match data {
+            Some(data) => volume.write(name.as_bytes(), data),
+            None => volume.mkdir(name.as_bytes()),
         }
+        .map_err(|e| format!("cannot save {name}: {e:?}"))?;
     }
     Ok(())
 }
@@ -721,7 +715,7 @@ pub(crate) fn old_start(path: &Path) -> Result<Vec<u8>, String> {
 pub(crate) struct FilesPart {
     path: std::path::PathBuf,
     first: u64,
-    sectors: u32,
+    pub(crate) sectors: u32,
 }
 
 impl FilesPart {
@@ -755,12 +749,6 @@ impl FilesPart {
         Ok((part, sectors))
     }
 
-    /// Room to mount the files.
-    pub(crate) fn table(&self) -> Result<Vec<filestore::Slot>, String> {
-        let slots = filestore::slots_in(self.sectors).map_err(|e| format!("the files: {e:?}"))?;
-        Ok(vec![filestore::Slot::default(); slots])
-    }
-
     fn at(&self, sector: u32) -> std::io::Result<std::fs::File> {
         let mut file = std::fs::OpenOptions::new()
             .read(true)
@@ -770,35 +758,47 @@ impl FilesPart {
         Ok(file)
     }
 
-    /// Every file on it.
+    /// The volume on it, mounted. Every method of this type takes its own mount.
+    fn volume(&self) -> Result<filestore::volume::Volume<'_, FilesPart>, String> {
+        filestore::volume::Volume::mount(self, self.sectors)
+            .map_err(|e| format!("the files: {e:?}"))
+    }
+
+    /// Every file and folder on it (a folder with no data), by path.
     pub(crate) fn files(&self) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+        let volume = self.volume()?;
         let mut files = std::collections::BTreeMap::new();
-        let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
-        let mut table = self.table()?;
-        filestore::Store::mount(self, &mut table, &mut buf, |_, record| {
-            files.insert(
-                String::from_utf8_lossy(record.path).into_owned(),
-                record.data.to_vec(),
-            );
-        })
-        .map_err(|e| format!("the files: {e:?}"))?;
+        for entry in volume.entries() {
+            if entry.path == filestore::volume::SESSION {
+                continue;
+            }
+            let mut data = vec![0u8; entry.size as usize];
+            if entry.kind == filestore::Kind::File {
+                volume
+                    .read(&entry.path, 0, &mut data)
+                    .map_err(|e| format!("the files: {e:?}"))?;
+            } else {
+                data.clear();
+            }
+            files.insert(String::from_utf8_lossy(&entry.path).into_owned(), data);
+        }
         Ok(files)
     }
 
     /// What the system keeps of the account, as `driver_wire::record` has it.
     pub(crate) fn session(&self) -> Option<Vec<u8>> {
-        let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
-        filestore::load_session(self, &mut buf).map(<[u8]>::to_vec)
+        self.volume().ok()?.read_session().ok().flatten()
     }
 
     pub(crate) fn save_session(&self, session: &[u8]) -> Result<(), String> {
-        let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
-        filestore::save_session(self, &mut buf, session)
-            .then_some(())
-            .ok_or("cannot save a session on the disk".into())
+        let mut volume = self.volume()?;
+        volume
+            .write_session(session)
+            .map_err(|e| format!("cannot save a session on the disk: {e:?}"))
     }
 
-    /// Cut the power in the middle of saving `path`.
+    /// Cut the power in the middle of saving `path`: the disk takes one sector of
+    /// the first write and then refuses everything. The old file must stay.
     pub(crate) fn cut_save(&self, path: &str) -> Result<(), String> {
         struct Cut<'a>(&'a FilesPart);
         impl filestore::Disk for Cut<'_> {
@@ -813,19 +813,13 @@ impl FilesPart {
                 false
             }
         }
-        let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
-        let mut slot = None;
-        let mut table = self.table()?;
-        let mut store = filestore::Store::mount(self, &mut table, &mut buf, |at, record| {
-            if record.path == path.as_bytes() {
-                slot = Some(at);
-            }
-        })
-        .map_err(|e| format!("the files: {e:?}"))?;
-        let slot = slot.ok_or_else(|| format!("{path} is not on the disk"))?;
-        buf[filestore::SECTOR..].fill(b'?');
-        let kind = filestore::Kind::File;
-        if store.save(&Cut(self), &mut buf, slot, kind, path.as_bytes(), 900) {
+        let cut = Cut(self);
+        let mut volume = filestore::volume::Volume::mount(&cut, self.sectors)
+            .map_err(|e| format!("the files: {e:?}"))?;
+        if volume.entry(path.as_bytes()).is_none() {
+            return Err(format!("{path} is not on the disk"));
+        }
+        if volume.write(path.as_bytes(), &[b'?'; 900]).is_ok() {
             return Err("the interrupted save went through".into());
         }
         Ok(())
