@@ -211,8 +211,7 @@ impl Table {
     /// Make a pipe with both ends of `owner`, and give its number. `None`: there is
     /// no memory for it, and nothing changed.
     pub fn create(&self, memory: &impl Memory, owner: u32) -> Option<usize> {
-        // First of all, so that a new block of the table is never left without a
-        // pipe.
+        // First of all: without it there is no need for a block of the table.
         let capacity = capacity(memory.available());
         let ring = memory.take_ring(capacity)?;
         let Some((index, chunk, pipe)) = self.free_place(memory) else {
@@ -224,6 +223,8 @@ impl Table {
             pipe.read_owners.reset(memory, NO_OWNER);
             pipe.write_owners.reset(memory, NO_OWNER);
             memory.give_back_ring(ring, capacity);
+            // The place may be in a block that was taken for it.
+            self.trim(memory);
             return None;
         }
         pipe.head.store(0, Ordering::Relaxed);
@@ -340,6 +341,8 @@ mod tests {
     /// is no longer found, so any later use of it fails the test.
     struct Blocks {
         left: Cell<usize>,
+        /// Blocks that owners may still get, apart from `left`.
+        owners_left: Cell<usize>,
         /// The longest piece there is.
         piece: Cell<usize>,
         last: Cell<u64>,
@@ -352,6 +355,7 @@ mod tests {
         fn new(limit: usize) -> Self {
             Self {
                 left: Cell::new(limit),
+                owners_left: Cell::new(usize::MAX),
                 piece: Cell::new(usize::MAX),
                 last: Cell::new(0),
                 chunks: RefCell::default(),
@@ -388,6 +392,7 @@ mod tests {
         // The owners have their own tests (`owners`), with a limit of their own:
         // here they do not take from the blocks that the pipes are counted in.
         fn take_owners(&self) -> Option<u64> {
+            self.owners_left.set(self.owners_left.get().checked_sub(1)?);
             let block = self.number(0)?;
             self.owners
                 .borrow_mut()
@@ -397,6 +402,7 @@ mod tests {
 
         fn give_back_owners(&self, block: u64) {
             assert!(self.owners.borrow_mut().remove(&block).is_some());
+            self.owners_left.set(self.owners_left.get() + 1);
         }
 
         fn owner_block(&self, block: u64) -> &OwnerBlock {
@@ -597,6 +603,29 @@ mod tests {
         }
         assert_eq!(table.create(&memory, PARENT), None);
         assert_eq!(memory.left.get(), 1);
+    }
+
+    #[test]
+    fn without_memory_for_the_owners_nothing_is_left_behind() {
+        // None for either end, and then one for the read end only.
+        for owners in [0, 1] {
+            let (memory, table) = (Blocks::new(FEW), Table::new());
+            memory.owners_left.set(owners);
+            assert_eq!(table.create(&memory, PARENT), None);
+            assert_eq!(memory.left.get(), FEW, "the ring and the table's block");
+            assert_eq!(memory.owners_left.get(), owners);
+            // With a pipe in the table, its block stays and a new one does not.
+            memory.owners_left.set(2 * PER_CHUNK + owners);
+            for number in 0..PER_CHUNK {
+                assert_eq!(table.create(&memory, PARENT), Some(number));
+            }
+            let left = memory.left.get();
+            assert_eq!(table.create(&memory, PARENT), None);
+            assert_eq!(memory.left.get(), left);
+            assert_eq!(table.iter(&memory).count(), PER_CHUNK);
+            memory.owners_left.set(2);
+            assert_eq!(table.create(&memory, PARENT), Some(PER_CHUNK));
+        }
     }
 
     #[test]

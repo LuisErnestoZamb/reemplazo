@@ -523,8 +523,8 @@ the table above records.
   the largest one in 1/256 of the memory that is free for programs when it is made
   (65536 from 16 MiB free), and it does not change. There is no limit of their
   number: their memory is that for programs, and the call is `ENOMEM` when that
-  many bytes cannot be had in one piece. Spawn inheritance gives each end at most one creator plus one
-  child owner. Pipe reads use `EAGAIN` while empty with a live writer and `0`
+  many bytes cannot be had in one piece. An end has as many owners as
+  processes it was handed to, limited by memory alone. Pipe reads use `EAGAIN` while empty with a live writer and `0`
   at EOF; writes may be short, return `EAGAIN` when full, and return `EPERM`
   after every reader closes.
 - **61 `spawn_path`** starts, in this order: a program of the store when the path

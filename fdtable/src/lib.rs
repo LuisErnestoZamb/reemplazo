@@ -1,7 +1,7 @@
 //! Pipe-end ownership policy — who may use one end of an anonymous pipe.
 //!
-//! The kernel's pipe table (`kernel/src/userland/pipe.rs`) owns the 4 KiB
-//! rings, the descriptor encoding and the caller checks; the only part with
+//! The kernel's pipe table (`kernel/src/userland/pipe.rs`) gives the
+//! memory of the rings ([`pipes`]), the descriptor encoding and the caller checks; the only part with
 //! interesting rules is *which processes hold an end*. That is arithmetic on
 //! an owner set ([`owners`]), kept in blocks taken from the memory for
 //! programs, so the number of owners is limited by memory alone (issue #78).

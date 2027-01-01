@@ -31,7 +31,7 @@
 //! S3 flow work without touching the spawn ABI:
 //!
 //! * At `spawn`/`spawn_path` commit time the kernel adds the child as a
-//!   **second owner** of every pipe end the caller holds (`inherit`, called
+//!   **further owner** of every pipe end the caller holds (`inherit`, called
 //!   from `spawn::commit_child`). The caller keeps its own handle.
 //! * Descriptors are **process-independent**: the same `PIPE_FD_TAG | index |
 //!   end` number names the same end in the child, so the parent can pass the
@@ -65,8 +65,8 @@
 //! # Bounds and fail-closed rules
 //!
 //! * There is no limit of their number (issue #92): a pipe takes the frames
-//!   of its ring, and the table one for each eighty pipes, from the memory for
-//!   programs (`mmpolicy::budget`). A ring has 4 to 64 KiB, in one piece: 1/256 of
+//!   of its ring and one for the owners of each end, and the table one for some
+//!   sixty pipes, from the memory for programs (`mmpolicy::budget`). A ring has 4 to 64 KiB, in one piece: 1/256 of
 //!   what is free when the pipe is made ([`pipes::capacity`]). If that cannot be
 //!   had, `pipe_create` is `ENOMEM`; it does not try a smaller one. A pipe that is
 //!   closed gives its memory back ([`fdtable::pipes`]).
@@ -254,9 +254,10 @@ pub fn sys_pipe_create(out: u64, out_len: u64) -> i64 {
 /// inheritance, see the module docs). Called from `spawn::commit_child` after
 /// the PCB exists and before the child can run (it starts `Ready`).
 ///
-/// The parent keeps its own handle; the child gets a second owner slot. An end
-/// whose owner set is already full is skipped, so a grandchild inherits
-/// nothing rather than stealing the slot from a live process.
+/// The parent keeps its own handle; the child becomes one more owner. There
+/// is no limit of owners (`fdtable::owners`), but an end whose owners need a new
+/// block when no memory is left is skipped: the child does not have that end, and
+/// the spawn does not report it.
 pub fn inherit(parent: u32, child: u32) {
     let parent_slot = decode_pid(parent).0;
     let child_slot = decode_pid(child).0;
