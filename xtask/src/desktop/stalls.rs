@@ -339,7 +339,11 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
     let mark = desk.mark();
     desk.key("ret")?;
     still_waits(desk, "cut-save", mark, "testapp: saved")?;
-    let returned = desk.close_tab_nearby(1)?;
+    // The tab is gone at once; its program ends when the save under the slow
+    // disk is over, so the close line comes late (SLOW_SAVE).
+    desk.leave_tab_nearby(1)?;
+    desk.wait_line(mark, "desktop: closed TESTAPP", SLOW_SAVE)?;
+    let returned = desk.returned(mark)?;
     still_waits(desk, "cut-save", mark, "testapp: saved")?;
     same_memory("cut-save", returned, alone)?;
     throttle(desk, FAST)?;
