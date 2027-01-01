@@ -21,7 +21,7 @@ use crate::{TOOLS_IMAGE, sh};
 /// The `smoke-user` chain, in emission order: the unchanged plain boot chain
 /// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
 /// shell, FS/save, surface, window, net, one real HMP key, scheduling).
-pub(crate) const SMOKE_USER_MARKERS: [&str; 44] = [
+pub(crate) const SMOKE_USER_MARKERS: [&str; 45] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -83,6 +83,8 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 44] = [
     // D6 + UAL-8: PIT-preempted threads, per-thread FS bases, join and futex.
     "USER_THREAD_OK",
     "USER_FUTEX_OK",
+    // Issue #88: two threads of one program add into one counter; the total is exact.
+    "USER_THREADS_TALLY_OK",
     // UAL-6: an empty-queue bounded wait, then a real HMP `a` key.
     "USER_EVENT_WAITING",
     "USER_EVENT_OK",
@@ -1022,7 +1024,7 @@ mod tests {
     use crate::lane_smoke::BASE_MARKERS;
 
     /// The ring-3 half of [`SMOKE_USER_MARKERS`], after the boot chain.
-    const RING3_TAIL: [&str; 24] = [
+    const RING3_TAIL: [&str; 25] = [
         "ELF_OK",
         "gfx: ring-3 compositor installed",
         "USER_RUN_OK",
@@ -1040,6 +1042,7 @@ mod tests {
         "USER_STDIO_OK",
         "USER_THREAD_OK",
         "USER_FUTEX_OK",
+        "USER_THREADS_TALLY_OK",
         "USER_EVENT_WAITING",
         "USER_EVENT_OK",
         "USER_RETURN_OK",
