@@ -189,5 +189,10 @@ Each line is a rule that still holds. The ledger's history is in `git log`.
   processes or pipes is a design value; a program is limited by the memory that
   is free (issue #90) and by the address space it can still use, and that space
   is reused. Each remaining fixed cap is a bug to remove, not a design.
+- **A child can take a file as its stream (operator, 2026-12-31).** Padre e hijo
+  comparten el mismo objeto de fichero abierto del kernel, con una sola posición y un
+  contador de referencias, como en Unix. No se reabre la ruta en el hijo (issue #78).
+- **Thread-local keys are dynamic (operator, 2026-12-31).** La tabla de claves crece
+  con páginas pedidas al hacer falta. No hay un tope fijo de 256 (issue #78).
 - **Lane exclusivity** is per lane, so two different lanes can run at once. Two
   of the same lane: the second one fails closed (D-43 M4).
