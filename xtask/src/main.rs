@@ -111,7 +111,7 @@ pub(crate) use lane_ssh::{INTEROP_KEY_FILE, generate_ssh_smoke_keys, parse_opens
 pub(crate) use lane_user::key_names;
 pub(crate) use lane_user::type_line;
 pub(crate) use log::{logtest, provision_log, read_log};
-pub(crate) use mocks::serve_chat_mock;
+pub(crate) use mocks::serve_mocks;
 pub(crate) use qemu::{
     Invocation, host_qemu, qemu_invocation, qemu_std_args_ex, qemu_std_args_fw, rm_container,
     stop_vm,
@@ -127,11 +127,11 @@ const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smo
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
     let root = repo_root();
-    if cmd == "chat-mock" {
+    if cmd == "mock-server" {
         // Internal subcommand: the host-backend mock server (spawned
-        // by qemu_invocation, see spawn_chat_mock). Never fails the
+        // by qemu_invocation, see spawn_mock_server). Never fails the
         // caller's argument check.
-        serve_chat_mock(&root);
+        serve_mocks(&root);
         return;
     }
     let ok = match cmd.as_str() {

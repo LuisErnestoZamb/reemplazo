@@ -1,5 +1,5 @@
 //! Pure HTTP/1.1 response handling for the client milestones (installer,
-//! AI client): head parsing on top of `httparse` — a known,
+//! account and driver services): head parsing on top of `httparse` — a known,
 //! battle-tested, `no_std` crate (skill policy: use known crates) —
 //! plus the incremental **body framer** the clients need.
 //!
@@ -704,7 +704,7 @@ pub fn build_post_head(
 /// `Content-Length: <body.len()>`, the extra headers (each a complete
 /// `Name: value` line), `Connection: close` and the body after the
 /// blank line — returning the total length, `None` when `buf` is too
-/// small (never a partial request). Added for the AI client (A3):
+/// small (never a partial request).
 /// [`build_get`]/[`build_request`] stay byte-identical GETs (their
 /// tests pin that). The head is the same bytes as [`build_post_head`].
 pub fn build_post(
@@ -1130,21 +1130,21 @@ mod tests {
     #[test]
     fn build_post_assembles_head_and_body() {
         let mut buf = [0u8; 512];
-        let body = br#"{"model":"m","messages":[]}"#;
+        let body = br#"{"email":"m","code":"12345"}"#;
         let n = build_post(
             &mut buf,
-            "10.0.2.2:8099",
-            "/v1/chat/completions",
+            "10.0.2.2:8080",
+            "/v1/login",
             "application/json",
             body,
             &[],
         )
         .expect("fits");
         let req = &buf[..n];
-        assert!(req.starts_with(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 10.0.2.2:8099\r\n"));
+        assert!(req.starts_with(b"POST /v1/login HTTP/1.1\r\nHost: 10.0.2.2:8080\r\n"));
         assert!(has(req, b"\r\nContent-Type: application/json\r\n"));
-        assert!(has(req, b"\r\nContent-Length: 27\r\n"));
-        assert!(req.ends_with(b"Connection: close\r\n\r\n{\"model\":\"m\",\"messages\":[]}"));
+        assert!(has(req, b"\r\nContent-Length: 28\r\n"));
+        assert!(req.ends_with(b"Connection: close\r\n\r\n{\"email\":\"m\",\"code\":\"12345\"}"));
         // The body sits exactly after the head terminator.
         let head_end = req
             .windows(4)
@@ -1224,12 +1224,12 @@ mod tests {
             "/x",
             "application/json",
             b"{}",
-            &["User-Agent: reemplazo-ai/0.1"],
+            &["User-Agent: reemplazo/0.1"],
         )
         .expect("fits");
         let req = &buf[..n];
-        assert!(has(req, b"\r\nUser-Agent: reemplazo-ai/0.1\r\n"));
-        assert!(req.ends_with(b"User-Agent: reemplazo-ai/0.1\r\n\r\n{}"));
+        assert!(has(req, b"\r\nUser-Agent: reemplazo/0.1\r\n"));
+        assert!(req.ends_with(b"User-Agent: reemplazo/0.1\r\n\r\n{}"));
         // Too-small buffer: `None`, never a partial request.
         let mut tiny = [0u8; 32];
         assert_eq!(

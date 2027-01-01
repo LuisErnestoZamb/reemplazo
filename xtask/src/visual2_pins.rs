@@ -1,5 +1,5 @@
 //! Host-side source projections for the visual modernization, part 2 (packet
-//! 52: the complete desktop, the pointer, the chrome, the real editor).
+//! 52: the complete desktop, the pointer, the chrome).
 //!
 //! Same discipline as `visual_pins`: the kernel is never host-tested (D-11),
 //! so these tests inspect the shipped source through the comment/literal-aware

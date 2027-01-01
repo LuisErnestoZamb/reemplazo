@@ -52,9 +52,6 @@ use alloc::vec::Vec;
 use smoltcp::wire::Ipv4Address;
 
 /// Bytes accepted per input line; the rest is refused with a bell.
-/// A4 raised this from 128 to 512 so one typed line can carry a key up
-/// to the config's 512-byte bound (`ai key <token>`); no marker or
-/// builtin depends on the old cap.
 const LINE_CAP: usize = 512;
 
 const PROMPT: &str = "reemplazo> ";
@@ -376,14 +373,6 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
              apps & demos:\n\
              \x20 apps                        application launcher (top bar)\n\
              \x20 tui                         full-screen TUI demo (Esc quits)\n\
-             \x20 edit                        in-memory text editor (Esc quits)\n\
-             \x20 ai <message>                chat: mock, or the configured endpoint over TLS\n\
-             \x20 ai stream <msg>             streaming SSE demo against the in-container mock\n\
-             \x20 ai apply                    insert a chat completion into the editor\n\
-             \x20 ai endpoint <url>           https endpoint (RAM only)\n\
-             \x20 ai model <name>             model name (RAM only)\n\
-             \x20 ai key <token>              API key (RAM only, never printed)\n\
-             \x20 ai config                   show the chat config (key never shown)\n\
              thermal:\n\
              \x20 fan                         SMC fan status (fan <rpm> | fan auto)\n\
              \x20 pstate                      EIST P-state status (cur/max MHz)\n\
@@ -504,12 +493,6 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
         "netinstall-real" => guided_cmd(stack, payloads, "netinstall-real", rest),
         "apps" => crate::apps::launcher::run(stack, payloads),
         "tui" => crate::apps::tui::run(),
-        "edit" => crate::apps::editor::run(),
-        // A5: `ai apply` is the editor-integration builtin (quote the
-        // retained document → mock exchange → insert at its cursor);
-        // anything else after `ai` is a chat message, exactly as before.
-        "ai" if rest == "apply" => crate::apps::ai::apply_cmd(stack),
-        "ai" => crate::apps::ai::chat_cmd(stack, rest),
         // S3 manual verification path: `ssh-auth <64-hex-seed>` or
         // `ssh-auth /KEY.BIN` on a mounted FAT volume (keyfile.rs
         // parses the argument, fail-soft; ssh.rs runs the same

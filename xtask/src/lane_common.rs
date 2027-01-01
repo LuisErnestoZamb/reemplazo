@@ -21,7 +21,7 @@ use crate::qemu::{Invocation, qemu_invocation, rm_container, stop_vm};
 /// [`KEYBOARD_PHASE_TIMEOUT`] because it starts only once the shell is up.
 pub(crate) const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Budget for `smoke_user`, which includes real GitHub/SSH/AI phases.
+/// Budget for `smoke_user`, which includes real GitHub/SSH phases.
 /// 60 s gives headroom over the base 30 s smoke; pinned below by
 /// `smoke_user_budget_exceeds_smoke_budget`.
 pub(crate) const SMOKE_USER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -335,7 +335,7 @@ pub(crate) fn ignore_marker(_observed: usize) -> bool {
 
 /// Format a halt with both the last matched marker and the exact progress
 /// through the chain. The count keeps `after boot` and adjacent phases
-/// unambiguous in the 25-marker and two-VM lanes.
+/// unambiguous in the 22-marker and two-VM lanes.
 pub(crate) fn guest_halt_diagnostic(markers: &[&str], next_marker: usize, line: &str) -> String {
     let after = next_marker
         .checked_sub(1)
@@ -351,7 +351,7 @@ pub(crate) fn guest_halt_diagnostic(markers: &[&str], next_marker: usize, line: 
 /// **substrings** of a serial line.
 ///
 /// * `FATAL:` — the kernel's deliberate-failure prefix (`fatal()` helpers) and
-///   the ring-3 apps' own failure writes (`user/net`, `user/edit`, …).
+///   the ring-3 apps' own failure writes (`user/net`, `user/shell`, …).
 /// * `PANIC:` — the kernel's panic handler (`kernel/src/main.rs`), which is
 ///   also the heap's out-of-memory signature.
 /// * `tcp: connect rejected` — the refused-connect halt
@@ -1498,7 +1498,7 @@ mod tests {
     }
 
     /// The `smoke_user` budget must stay strictly above the base `smoke`
-    /// budget: the user lane carries the full GitHub/SSH/AI chain plus the
+    /// budget: the user lane carries the full GitHub/SSH chain plus the
     /// userland proofs, and was measurably starved at 30 s (the operator's
     /// RED run timed out at `USER_RUN_OK`). Mutating `SMOKE_USER_TIMEOUT`
     /// back to 30 s must turn this red.

@@ -3,11 +3,10 @@
 **A from-scratch operating system in Rust for a 2007 MacBook2,1.**
 
 *reemplazo* (Spanish for "replacement") replaces the Debian 13 install on a 2007
-MacBook with an OS written from zero — kernel, network stack, shell, ssh,
-and an AI-assisted editor. The goal is not to mimic a modern distribution, but
+MacBook with an OS written from zero — kernel, network stack, shell,
+and ssh. The goal is not to mimic a modern distribution, but
 to prove that one focused Rust codebase can take aging hardware from power-on
-to a usable, network-connected developer machine. opencode itself cannot run on
-the target; bringing an opencode-like client there *is* the point of the project.
+to a usable, network-connected developer machine.
 
 ## Target hardware
 
@@ -36,7 +35,6 @@ All in Rust:
   ICMP → TLS 1.3 (pinned root certificate) → HTTP/1.1, plus modern ssh
   (GitHub rejects legacy sha1 `ssh-rsa`).
 - **Shell** — minimal builtins only; grows on demand (no BusyBox/GNU parity).
-- **opencode-like AI client** with a VSCode-like editor.
 - **ssh** — client and server.
 - **Installer** — bootable ISO **plus** a network installer that fetches the
   system over the network with the OS's own stack.
@@ -50,7 +48,7 @@ All in Rust:
 | `mbi/`, `pci/`, `rtc/`, `net/` | Multiboot2 handoff contract, PCI IDs, CMOS clock, HTTP/1.1 parsing |
 | `ahci-wire/`, `sky2-wire/`, `usbwire/` | `no_std` wire-level driver logic |
 | `fat/`, `gptwire/` | FAT16 reader/writer/formatter, GPT reader/writer |
-| `ssh-wire/`, `aiwire/`, `editorbuf/`, `fontkit/`, `fdtable/`, `proctable/`, `mmpolicy/` | Protocol, editor, font, descriptor, process-table, and memory-policy crates |
+| `ssh-wire/`, `aiwire/`, `fontkit/`, `fdtable/`, `proctable/`, `mmpolicy/` | Protocol, account-service JSON, font, descriptor, process-table, and memory-policy crates |
 | `iso/`, `tools/` | Bootable ISO assembly; Docker image with grub + xorriso + qemu |
 | `docs/syscall-abi.md` | The syscall table (checked by `cargo xtask check`) |
 
@@ -81,8 +79,8 @@ Full subcommand list is in `xtask/src/main.rs` (`USAGE`). Notes:
   Run `stty raw -echo` in the terminal first for live echo.
 - Verify against QEMU first; validate on real hardware via Option/C DVD or USB.
 
-`cargo xtask smoke` asserts the ordered 25-marker chain
-(`BOOT_OK → VGA_OK → FB_OK → MEM_OK → ALLOC_OK → RTC_OK → PCI_OK → USB_KBD_OK → E1000_OK → NET_OK → PING_OK → DHCP_OK → DNS_OK → TCP_OK → TLS_OK → HTTP_OK → SSH_KEXINIT_OK → SSH_KEX_OK → INT_OK → TUI_OK → EDITOR_OK → AI_CHAT_OK → AI_EDIT_OK → SHELL_OK → KEYBOARD_OK`);
+`cargo xtask smoke` asserts the ordered 22-marker chain
+(`BOOT_OK → VGA_OK → FB_OK → MEM_OK → ALLOC_OK → RTC_OK → PCI_OK → USB_KBD_OK → E1000_OK → NET_OK → PING_OK → DHCP_OK → DNS_OK → TCP_OK → TLS_OK → HTTP_OK → SSH_KEXINIT_OK → SSH_KEX_OK → INT_OK → TUI_OK → SHELL_OK → KEYBOARD_OK`);
 timings, mock services, and `KEYBOARD_OK`'s HMP `sendkey` proof are in `AGENTS.md`.
 
 `cargo xtask smoke-install` attaches FAT16 source, marked target, and AHCI images
@@ -104,7 +102,7 @@ Proven in QEMU (`cargo xtask check` and the smoke lanes):
 
 - Boot chain, framebuffer, memory/heap, interrupts, RTC, PCI, PS/2 keyboard.
 - Networking over smoltcp: e1000, DHCP, DNS, TCP, TLS 1.3, HTTP/1.1.
-- Shell, AI client + editor, ssh client + server with real OpenSSH interop.
+- Shell, ssh client + server with real OpenSSH interop.
 - Installer: ATA PIO + AHCI probes, FAT16 R/W + LFN, GPT, offline and network
   install, bootable installed disk via GRUB I1b, guided shell builtins.
 - Ring-3 userland and a desktop whose programs are separate processes, each in a tab (`smoke-user`, `desktoptest`).
@@ -113,8 +111,8 @@ Still open: real-hardware validation of sky2, GMA950, AR5418, and the
 install on the ICH7's disk ([issues #27](https://github.com/LuisErnestoZamb/reemplazo/issues/27),
 [#28](https://github.com/LuisErnestoZamb/reemplazo/issues/28)); physical install
 over Debian, gated on explicit operator confirmation
-([issue #19](https://github.com/LuisErnestoZamb/reemplazo/issues/19)); real
-AI credentials and a published netinstall payload
+([issue #19](https://github.com/LuisErnestoZamb/reemplazo/issues/19)); a
+published netinstall payload
 ([issue #20](https://github.com/LuisErnestoZamb/reemplazo/issues/20));
 and the portability milestones ([issue #79](https://github.com/LuisErnestoZamb/reemplazo/issues/79)).
 

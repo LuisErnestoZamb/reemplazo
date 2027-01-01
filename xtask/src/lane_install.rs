@@ -32,8 +32,8 @@ pub(crate) const DISK_BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 /// - `E1000_OK` — the NIC the chain needs (this is the marker missing
 ///   if the disk-boot QEMU's device set ever drifts);
 /// - `SHELL_OK` — the kernel reached its idle shell *after* the full
-///   fail-closed boot chain (DHCP/DNS/TLS/SSH, TUI/editor/AI).
-///   The markers not listed (`NET_OK`… `AI_EDIT_OK`) are still asserted
+///   fail-closed boot chain (DHCP/DNS/TLS/SSH, TUI).
+///   The markers not listed (`NET_OK`… `TUI_OK`) are still asserted
 ///   implicitly: `SHELL_OK` cannot print unless every
 ///   earlier phase passed (each one halts on failure), and the dump on
 ///   failure shows exactly where it stopped.

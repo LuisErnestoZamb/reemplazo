@@ -239,7 +239,7 @@ fn pump() {
 /// both wires are polled registers, one read each, never a spin.
 fn sys_key_read() -> i64 {
     // Console input is owned too (L8): a background process must not
-    // steal the foreground editor's raw key events.
+    // steal the foreground program's raw key events.
     let perm = claim_or_check();
     if perm != 0 {
         return perm;
@@ -296,7 +296,7 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
         return ret;
     }
     // Console input is owned too (L8): a background process must not
-    // steal the foreground editor's keyboard/serial stream.
+    // steal the foreground program's keyboard/serial stream.
     let perm = claim_or_check();
     if perm != 0 {
         return perm;

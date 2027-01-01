@@ -43,7 +43,7 @@ impl BootProfile {
                 Machine::QemuI440Fx,
                 Console::Com1AndVgaCells,
                 QEMU_SMOKE_DEVICES,
-                GITHUB_AND_CHAT_PROOFS,
+                GITHUB_PROOFS,
             ),
             Self::InstallerSmoke => (
                 "installer-smoke",
@@ -64,7 +64,7 @@ impl BootProfile {
                 Machine::QemuI440Fx,
                 Console::Com1AndVgaCells,
                 QEMU_SMOKE_DEVICES,
-                GITHUB_AND_CHAT_PROOFS,
+                GITHUB_PROOFS,
             ),
             Self::DesktopSmoke => (
                 "desktop-smoke",
@@ -207,7 +207,6 @@ pub enum Device {
 pub enum ExternalService {
     Slirp,
     GitHub,
-    ChatMocks,
     PayloadMock,
     InstallerDiskFixtures,
     SshDiskFixtures,
@@ -279,22 +278,16 @@ const Q35_DEVICES: &[Device] = &[
 ];
 
 const NO_EXTERNAL_PROOFS: &[ExternalService] = &[];
-const GITHUB_AND_CHAT_PROOFS: &[ExternalService] = &[
-    ExternalService::Slirp,
-    ExternalService::GitHub,
-    ExternalService::ChatMocks,
-];
+const GITHUB_PROOFS: &[ExternalService] = &[ExternalService::Slirp, ExternalService::GitHub];
 const INSTALLER_PROOFS: &[ExternalService] = &[
     ExternalService::Slirp,
     ExternalService::GitHub,
-    ExternalService::ChatMocks,
     ExternalService::PayloadMock,
     ExternalService::InstallerDiskFixtures,
 ];
 const SSH_PROOFS: &[ExternalService] = &[
     ExternalService::Slirp,
     ExternalService::GitHub,
-    ExternalService::ChatMocks,
     ExternalService::PayloadMock,
     ExternalService::SshDiskFixtures,
     ExternalService::SshPeerAndOpenSSH,

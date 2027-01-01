@@ -2867,17 +2867,6 @@ pub fn poll_debug(iters: u32) -> (bool, bool, u32, u32, Option<&'static str>, Op
     )
 }
 
-/// Is the keyboard's interrupt pipe unavailable or latched dead?
-/// Interactive apps use this to bail out of their input loop instead of
-/// spinning forever on a machine with no other input path.
-pub fn is_dead() -> bool {
-    if !AVAILABLE.load(Ordering::Relaxed) {
-        return true;
-    }
-    // SAFETY: as `poll` — single consumer, read-only.
-    unsafe { (*core::ptr::addr_of!(KBD)).as_ref().is_none_or(|k| k.dead) }
-}
-
 /// Carry out one special key. It works the same in the shell and under any
 /// ring-3 program, because it never reaches either of them. It does need
 /// something to be reading the keyboard, which is what polls the device.

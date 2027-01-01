@@ -36,8 +36,7 @@
 //! [`netprove`] runs **after the boot network chain** (it needs the
 //! NIC), with the same target rules: no marked target → silent
 //! `return`. It fetches `payload.tar` (ustar) from
-//! `10.0.2.2:8080` — xtask's in-container `nc` responder, the chat
-//! mock's pattern — **over our own stack** (smoltcp + `net::http`'s
+//! `10.0.2.2:8080` — xtask's in-container `nc` responder — **over our own stack** (smoltcp + `net::http`'s
 //! incremental `ResponseParser`, streamed into a bounded 2 MiB
 //! [`DOWNLOAD`] static), walks the tar headers (bounded, checksum-
 //! validated), then runs the *same* [`install_payload`] the offline
@@ -201,7 +200,7 @@ const HTTPS_REQ_CAP: usize = 1024;
 const HTTPS_LOC_CAP: usize = 512;
 const MAX_HTTPS_HOPS: usize = 3; // first request + at most two redirects
 
-/// Single-use statics for the real-HTTPS path (the `tls.rs`/`ai.rs`
+/// Single-use statics for the real-HTTPS path (the `tls.rs`
 /// `READ_STORAGE` idiom): written only by [`netprove_https`], on the
 /// single core, sequentially; the PIT handler never touches them.
 static mut JSON_BUF: [u8; JSON_CAP] = [0; JSON_CAP];

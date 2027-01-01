@@ -648,8 +648,8 @@ the table above records.
   makes on the way as it does for a file. `fs_rmdir` removes an empty directory:
   `ENOTEMPTY` when anything is below it, `EBUSY` while any process has it open.
   A file in the place of the directory (92) or of one on the way to it (both) is
-  `ENOTDIR`. `/DOC` comes back when the machine starts, because the editor lists
-  it. After `EIO` the change stays in memory, as for `fs_unlink`.
+  `ENOTDIR`. `/DOC` comes back when the machine starts, because `user/net`'s
+  proof lists it. After `EIO` the change stays in memory, as for `fs_unlink`.
 
 - **93 `thread_detach`**: nobody will join `tid`, a thread of the calling process
   and possibly the caller itself. Its place among the four is free as soon as it

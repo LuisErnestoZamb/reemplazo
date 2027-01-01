@@ -66,12 +66,9 @@ const Q35_FORBIDDEN: &[&str] = &[
     "dhcp:",
     "tls:",
     "ssh:",
-    "chat:",
     "payload.tar",
     ":8080",
-    ":8097",
-    ":8098",
-    ":8099",
+    ":8081",
     "NET_OK",
     "PING_OK",
     "DHCP_OK",
@@ -82,13 +79,11 @@ const Q35_FORBIDDEN: &[&str] = &[
     "SSH_",
     "SSHD_",
     "TUI_OK",
-    "EDITOR_OK",
     "BROWSER_",
     "KEYBOARD_OK",
     "USB_KBD_OK",
     "UHCI_OK",
     "USB_OK",
-    "AI_",
 ];
 
 /// Entry point for the q35 smoke test lane.
