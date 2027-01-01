@@ -552,10 +552,6 @@ pub struct Storage {
     /// reused for ten seconds — the smoke has no budget for that.
     pub tcp2_rx: [u8; RX_BUFFER],
     pub tcp2_tx: [u8; 4096],
-    /// Third connection (`git ls-remote` over TLS): same TIME-WAIT
-    /// reason — each sequential connection needs its own socket.
-    pub tcp3_rx: [u8; RX_BUFFER],
-    pub tcp3_tx: [u8; 4096],
     /// Fourth connection (SSH banner + KEXINIT, milestone S1): same
     /// TIME-WAIT reason — each sequential connection needs its own.
     pub tcp4_rx: [u8; RX_BUFFER],
@@ -568,11 +564,9 @@ pub struct Storage {
     /// between sequential exchanges.
     pub tcp7_rx: [u8; RX_BUFFER],
     pub tcp7_tx: [u8; 4096],
-    /// Eighth connection (git fetch, milestone G3): the smart-HTTP
-    /// POST carrying the want/deepen/done request and the pack reply
-    /// (local port 49166). The pack is far larger than this buffer —
-    /// smoltcp refills it as [`tls::tls_post`] drains, so its size is
-    /// throughput, not a limit.
+    /// Eighth connection: a hop of the network installer's HTTPS fetch
+    /// (`install.rs`, local port 49169). The download is far larger than this
+    /// buffer, which smoltcp refills as the reader drains it.
     pub tcp8_rx: [u8; RX_BUFFER],
     pub tcp8_tx: [u8; 4096],
     /// Ninth connection (S5 sshd harness probe client, local port
@@ -638,8 +632,6 @@ impl Storage {
             tcp_tx: [0; 4096],
             tcp2_rx: [0; RX_BUFFER],
             tcp2_tx: [0; 4096],
-            tcp3_rx: [0; RX_BUFFER],
-            tcp3_tx: [0; 4096],
             tcp4_rx: [0; RX_BUFFER],
             tcp4_tx: [0; 4096],
             tcp5_rx: [0; RX_BUFFER],
@@ -677,15 +669,12 @@ pub struct Stack {
     pub sockets: Sockets,
     pub tcp_handle: SocketHandle,
     pub tcp2_handle: SocketHandle,
-    pub tcp3_handle: SocketHandle,
     pub tcp4_handle: SocketHandle,
     /// AI chat POST against the mock (A3).
     pub tcp5_handle: SocketHandle,
     /// Browser fetch (B1): TLS hop, local port 49165.
     pub tcp7_handle: SocketHandle,
-    /// git fetch (G3): the smart-HTTP POST that carries the pack,
-    /// local port 49166 — like every sequential smoke connection it
-    /// needs its own socket (TIME-WAIT).
+    /// A hop of the network installer's HTTPS fetch (`install.rs`).
     pub tcp8_handle: SocketHandle,
     /// S5 sshd harness probe client (local port 49167).
     pub tcp9_handle: SocketHandle,
@@ -754,8 +743,6 @@ impl Stack {
             tcp_tx,
             tcp2_rx,
             tcp2_tx,
-            tcp3_rx,
-            tcp3_tx,
             tcp4_rx,
             tcp4_tx,
             tcp5_rx,
@@ -802,13 +789,6 @@ impl Stack {
             tcp::Socket::new(
                 tcp::SocketBuffer::new(&mut tcp2_rx[..]),
                 tcp::SocketBuffer::new(&mut tcp2_tx[..]),
-            ),
-        );
-        let tcp3_handle = add_own(
-            &mut sockets,
-            tcp::Socket::new(
-                tcp::SocketBuffer::new(&mut tcp3_rx[..]),
-                tcp::SocketBuffer::new(&mut tcp3_tx[..]),
             ),
         );
         let tcp4_handle = add_own(
@@ -885,7 +865,6 @@ impl Stack {
         for handle in [
             tcp_handle,
             tcp2_handle,
-            tcp3_handle,
             tcp4_handle,
             tcp5_handle,
             tcp7_handle,
@@ -909,7 +888,6 @@ impl Stack {
             sockets,
             tcp_handle,
             tcp2_handle,
-            tcp3_handle,
             tcp4_handle,
             tcp5_handle,
             tcp7_handle,

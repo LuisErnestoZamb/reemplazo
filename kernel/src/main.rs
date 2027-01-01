@@ -34,11 +34,6 @@ mod e1000;
 mod entropy;
 mod fs;
 mod gfx;
-mod git;
-mod git_fetch;
-mod git_push;
-mod git_ssh;
-mod git_store;
 mod heap;
 mod hwdetect;
 mod hwtest;
@@ -383,26 +378,18 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // The read must **not** depend on the installer's source magic: the
     // SSH lane's volumes are ordinary volumes (a real MacBook's boot
     // disk has no marker either), and marking them would make the
-    // kernel run the installer's git checkout/store/push proofs on both
-    // of the lane's VMs — two 1.8 MB pushes against one serial mock.
+    // kernel run the installer's proofs on both of the lane's VMs.
     // So: the magic-filtered probe first (the install lane's source
     // disk holds no key files, hence silence), then the IDE units
     // without the filter. `ata::list` prints nothing.
     let mut sshd_config = None;
     let mut probe_seed = None;
-    // G7: the real SSH push's opt-in (key + repository path on the
-    // source volume). Read from **the installer source drive** — the
-    // same disk the checkout/store proofs write `.git` to, so a push
-    // config always implies the store exists, and every other lane's
-    // volumes (no `PUSH.CFG`) stay silent and keep the mock push.
-    let mut push_config = None;
     if !production {
         if let Some(drive) = ide_drive.as_ref() {
             sshd_config = crate::keyfile::server_config(drive);
             if sshd_config.is_none() {
                 probe_seed = crate::keyfile::client_seed(drive);
             }
-            push_config = crate::keyfile::push_config(drive);
         }
         // The SSH lane's volumes are **ordinary** volumes: they carry the
         // key files, not the installer's source magic, so the key read
@@ -901,7 +888,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         stack.set_static_ipv4();
         stack.prove_ping(); // NET_OK (ARP sniff) + PING_OK
         stack.wait_lease(); // DHCP_OK — slirp values asserted
-        // git's host, per AGENTS.md.
+        // A public host that answers on HTTP, HTTPS and SSH: the proofs below.
         let Some(github_ip) = stack.resolve("github.com") else {
             serial_println!(
                 "FATAL: dns: no answer for github.com (internet up? server reachable?)"
@@ -911,38 +898,6 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         serial_println!("DNS_OK"); // machine-checked by `cargo xtask smoke`
         stack.plain_get_smoke(github_ip, "github.com"); // TCP_OK
         tls::https_smoke(stack, github_ip, "github.com"); // TLS_OK + HTTP_OK
-        let head = git::ls_remote(stack, github_ip); // GIT_LSREMOTE_OK
-        // G3: the same repo, a second TLS connection: v0 upload-pack
-        // want/deepen=1/done → raw pack → `git-pack` decode + tree
-        // walk (GIT_FETCH_OK), then — only with a disk attached — the
-        // FAT16 checkout + re-mount read-back (GIT_CHECKOUT_OK).
-        git_fetch::fetch(stack, github_ip, head, source_disk.as_ref());
-        // G6 push: only with an IDE
-        // source disk — the push sends the local commit G5 wrote into
-        // `.git` (its trees and blobs, read back from the volume), so
-        // without a store there is nothing to push and the diskless
-        // `smoke` stays exactly 30 markers. Runs **after** `fetch`
-        // returns, so the decoded fetch pack is already dropped (peak
-        // heap is the push pack + one object). Prints GIT_PUSH_OK only
-        // after the mock's `unpack ok` / `ok refs/heads/main` report;
-        // every violation is `FATAL: git: push:` + halt. (`git_push`
-        // takes the IDE `Drive` — an AHCI-only source skips the store
-        // and the push, the documented S5/G-store limitation.)
-        //
-        // G7 (additive): with a push config on that disk the same
-        // store goes out over **SSH to github.com** instead
-        // (`git_ssh::receive_pack`, markers GIT_SSH_DIAL_OK …
-        // GIT_SSH_REPORT_OK) — the mock path runs only when no config
-        // is present, exactly like every other opt-in in this file.
-        if let Some(cfg) = push_config.as_ref() {
-            let Some(drive) = source_disk.as_ref().and_then(ata::Disk::ide) else {
-                serial_println!("FATAL: git: push: SSH push configured without an IDE source disk");
-                halt();
-            };
-            crate::ssh::receive_pack(stack, github_ip, cfg, drive); // GIT_SSH_* …
-        } else if let Some(drive) = source_disk.as_ref().and_then(ata::Disk::ide) {
-            crate::git_push::push(stack, drive); // GIT_PUSH_OK
-        }
         ssh::kex_smoke(stack, github_ip); // SSH_KEXINIT_OK + SSH_KEX_OK
         // S5: the client VM's half of the two-VM proof — connect to the
         // peer sshd through slirp → hostfwd, authenticate, exec.
@@ -967,7 +922,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // (10.0.2.2:8099 via slirp), JSON parsed with aiwire, the reply
     // rendered in the chat pane and read back from 0xb8000
     // (AI_CHAT_OK — between EDITOR_OK and SHELL_OK), then another
-    // clean text screen for the shell. Like the TLS/git/SSH phases it
+    // clean text screen for the shell. Like the TLS/SSH phases it
     // needs the network stack; without one it is skipped (and the
     // smoke, which always has a NIC, fails on the missing marker).
     if let Some(stack) = stack.as_mut() {

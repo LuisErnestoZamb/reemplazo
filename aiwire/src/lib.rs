@@ -6,7 +6,7 @@
 //! # Why this crate exists (dependency policy)
 //!
 //! Everything with wire input lives in a pure, host-tested crate — the
-//! same split as `git-pktline`/`ssh-wire`/`editorbuf`. JSON itself is
+//! same split as `ssh-wire`/`editorbuf`. JSON itself is
 //! **not** hand-rolled: `serde_json` + `serde` are the reviewed
 //! adoptation (official `no_std` + `alloc`,
 //! de-facto standard, RustSec-clean, MIT/Apache-2.0), pinned in

@@ -1,6 +1,4 @@
-use super::mocks::{
-    mock_loop, spawn_chat_mock, write_chat_mock, write_payload_mock, write_push_mock,
-};
+use super::mocks::{mock_loop, spawn_chat_mock, write_chat_mock, write_payload_mock};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -217,14 +215,6 @@ pub(crate) fn qemu_invocation_fw(
         );
         return None;
     }
-    if let Err(e) = write_push_mock(iso_dir) {
-        eprintln!("xtask: cannot write the push mock: {e}");
-        return None;
-    }
-    // A new VM means a new capture; the previous boot's file must not
-    // be read back as this one's. (The installed-disk phase is a boot
-    // too, but it validates first.)
-    let _ = std::fs::remove_file(iso_dir.join("push-capture.bin"));
     if let Err(e) = write_payload_mock(root, iso_dir) {
         eprintln!("xtask: cannot build the payload mock: {e}",);
         return None;
@@ -324,13 +314,6 @@ pub(crate) fn qemu_invocation_disk(
             "xtask: cannot write {}: {e}",
             iso_dir.join("chat-mock-response.txt").display()
         );
-        return None;
-    }
-    // Responses only: the capture of the *install* boot is validated
-    // before this phase ever runs, and this boot has no source disk, so
-    // deleting it here would only destroy evidence.
-    if let Err(e) = write_push_mock(iso_dir) {
-        eprintln!("xtask: cannot write the push mock: {e}");
         return None;
     }
     if let Err(e) = write_payload_mock(root, iso_dir) {

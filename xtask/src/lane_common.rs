@@ -5,7 +5,7 @@
 //! channel (`sendkey` plus its reply verdict).
 //!
 //! Every item is `pub(crate)`: the lane modules and the pre-existing
-//! `build`/`qemu`/`git`/`desktop` submodules all drive QEMU through here.
+//! `build`/`qemu`/`desktop` submodules all drive QEMU through here.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -34,22 +34,11 @@ pub(crate) const SMOKE_USER_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const KEYBOARD_PHASE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Budget for `smoke-install`'s boot phase: everything the plain smoke does
-/// **plus** the two-disk work (a full depth-1 git checkout of ~114 files onto
-/// FAT16, the I1 install, and the I2 network install writing a ~2 MiB kernel
-/// through single-sector PIO — the multi-sector DRQ handshake is deliberately
-/// never assumed). 30 s proved too tight the day the kernel crossed 2 MiB;
-/// 60 s keeps the failure mode honest (the guest is still *working*, not hung
-/// — every poll/socket wait has its own bound).
-///
-/// The installer chain's cost grows with the repository's file count.
-/// Measured guest phases on the current tree were ≈ 55 s for boot, network and
-/// a git fetch (a 1,644,690-byte pack over TLS), ≈ 34 s for checkout (333
-/// files / 94 dirs), ≈ 11 s for the store (426 loose objects, the index, and
-/// 95 rebuilt trees), ≈ 3 s for fresh-mount verification, and ≈ 4 s to encode
-/// the push pack before the refusal at 108.1 s. The push POST, network
-/// installer, host `git index-pack --strict`, and second QEMU boot still
-/// follow. 300 s leaves headroom; each poll/socket wait retains its own
-/// deadline, so a genuinely hung guest still fails loudly.
+/// **plus** the two-disk work (the I1 install, and the I2 network install
+/// writing a ~2 MiB kernel through single-sector PIO — the multi-sector DRQ
+/// handshake is deliberately never assumed). 30 s proved too tight the day the
+/// kernel crossed 2 MiB. 300 s leaves headroom; each poll/socket wait in the
+/// guest has its own deadline, so a genuinely hung guest still fails loudly.
 pub(crate) const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Hash of the checkout path — the stable per-checkout discriminator.
@@ -162,7 +151,7 @@ pub(crate) fn boot_assert(
 }
 /// Spawn `invocation`, drain its serial output, and require `markers` in
 /// order (plus the optional keyboard phase). This compatibility wrapper keeps
-/// `smoke-git` and the disk-boot lane on the original no-forbidden-output API.
+/// the disk-boot lane on the original no-forbidden-output API.
 pub(crate) fn drive_vm(
     root: &Path,
     label: &str,
@@ -346,7 +335,7 @@ pub(crate) fn ignore_marker(_observed: usize) -> bool {
 
 /// Format a halt with both the last matched marker and the exact progress
 /// through the chain. The count keeps `after boot` and adjacent phases
-/// unambiguous in the 27-marker and two-VM lanes.
+/// unambiguous in the 25-marker and two-VM lanes.
 pub(crate) fn guest_halt_diagnostic(markers: &[&str], next_marker: usize, line: &str) -> String {
     let after = next_marker
         .checked_sub(1)
@@ -1002,7 +991,7 @@ mod tests {
     #[test]
     fn marker_wait_fatal_returns_early_and_preserves_serial() {
         let (tx, rx) = mpsc::channel();
-        let fatal = "FATAL: git: store: push: pack object refused: PackTooLarge";
+        let fatal = "FATAL: fs: write refused: NoSpace";
         tx.send("BOOT_OK".to_string()).unwrap();
         tx.send(fatal.to_string()).unwrap();
         let mut next_marker = 0;
@@ -1147,12 +1136,12 @@ mod tests {
 
     #[test]
     fn marker_wait_fatal_prefix_is_a_halt_token() {
-        assert_halt_line("FATAL: git: push: refused");
+        assert_halt_line("FATAL: fs: mount refused");
     }
 
     #[test]
     fn marker_wait_midline_halts_return_early() {
-        assert_halt_line("reemplazo> FATAL: git: store: push: pack object refused: PackTooLarge");
+        assert_halt_line("reemplazo> FATAL: fs: write refused: NoSpace");
         assert_halt_line("USER_NET_OK polls=3 PANIC: memory allocation failed");
         // The **halting** ring-3 exit carries the `— no process scheduler
         // yet` suffix; the routine one says `-> back to idle` and is pinned
@@ -1203,7 +1192,7 @@ mod tests {
     #[test]
     fn every_halting_emission_is_a_halt() {
         for halting in [
-            "FATAL: git: push: refused",
+            "FATAL: fs: mount refused",
             "FATAL: unet: recv errno 5",
             "PANIC: memory allocation of 8388608 bytes failed",
             "tcp: connect rejected: ConnectionRefused",

@@ -452,8 +452,7 @@ fn a_full_subdirectory_grows_by_a_cluster() {
         let fs = mount(&mem);
         fs.create_dir_all("/MANY", STAMP).expect("mkdir");
         // 200 entries exceed one 4 KiB cluster's 128 slots, so the
-        // directory must grow (FS4 extension): git's object fan-out
-        // needs the same.
+        // directory must grow (FS4 extension).
         for i in 0..200u32 {
             let name = format!("/MANY/F{i:03}.BIN");
             fs.write_file_all(&name, b"x", STAMP)

@@ -1,6 +1,6 @@
 //! FS3: directories (`mkdir`) and long-file-name (LFN) writes — the
-//! filesystem half of the full-tree checkout (`FS_TREE_OK`, then
-//! `GIT_CHECKOUT_OK` in `cargo xtask smoke-install`).
+//! filesystem half of a whole-tree copy (`FS_TREE_OK` in
+//! `cargo xtask smoke-install`).
 //!
 //! # What FS3 adds to FS2
 //!
@@ -10,7 +10,7 @@
 //!   then write the directory entry in the parent. The fixed root never
 //!   gets `.`/`..` (it has no cluster and the spec says so).
 //! - [`Fat16::write_file_all`]: create missing parents, then write the
-//!   file — the `mkdir -p $(dirname) && write` primitive the checkout
+//!   file — the `mkdir -p $(dirname) && write` primitive a tree copy
 //!   uses.
 //! - **LFN writes** for names that are not 8.3-representable: a unique
 //!   uppercase 8.3 alias (`NAME~N.EXT`, numeric tail probed `1..=9999`)
@@ -378,7 +378,7 @@ impl<'a, D: BlockDevice + ?Sized> Fat16<'a, D> {
     }
 
     /// Create the file at `path`, creating any missing parent directories
-    /// first (the checkout's write primitive). Existing files are
+    /// first (a tree copy's write primitive). Existing files are
     /// overwritten through [`Fat16::write_file`]'s semantics. The whole
     /// path is validated before any directory is created.
     pub fn write_file_all(&self, path: &str, data: &[u8], stamp: Stamp) -> Result<(), Error> {
@@ -551,9 +551,8 @@ impl<'a, D: BlockDevice + ?Sized> Fat16<'a, D> {
     /// ([`Error::NoSpace`]).
     ///
     /// This lifts FS3's documented "directories are never grown" limit,
-    /// which a real workload needs: git's `.git/objects` fan-out creates
-    /// up to 256 two-hex subdirectories, and a 4 KiB cluster holds only
-    /// 128 slots. Growth zeroes the new cluster (every slot reads as the
+    /// which a real workload needs: a 4 KiB cluster holds only 128 slots.
+    /// Growth zeroes the new cluster (every slot reads as the
     /// `0x00` end marker), marks it end-of-chain, and only then links it
     /// from the old tail — an interrupted growth leaks one free cluster
     /// instead of corrupting a chain (FAT-first discipline, same as the

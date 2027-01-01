@@ -1,4 +1,4 @@
-//! The plain boot lanes: `smoke` (the 27-marker chain, with the HMP keyboard
+//! The plain boot lanes: `smoke` (the 25-marker chain, with the HMP keyboard
 //! echo) and `run` (the same ISO booted interactively on the serial console).
 
 use std::path::Path;
@@ -9,8 +9,8 @@ use crate::lane_common::{SMOKE_TIMEOUT, boot_assert, monitor_port, vm_container}
 use crate::qemu::{qemu_invocation, rm_container};
 
 /// The plain lane's full marker chain, in emission order: the boot proofs,
-/// the network/git/SSH chain, the A1/A2/A3 screens and the HMP keyboard echo.
-pub(crate) const BASE_MARKERS: [&str; 27] = [
+/// the network/SSH chain, the A1/A2/A3 screens and the HMP keyboard echo.
+pub(crate) const BASE_MARKERS: [&str; 25] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -27,8 +27,6 @@ pub(crate) const BASE_MARKERS: [&str; 27] = [
     "TCP_OK",
     "TLS_OK",
     "HTTP_OK",
-    "GIT_LSREMOTE_OK",
-    "GIT_FETCH_OK",
     "SSH_KEXINIT_OK",
     "SSH_KEX_OK",
     "INT_OK",
@@ -43,7 +41,7 @@ pub(crate) const BASE_MARKERS: [&str; 27] = [
 /// Machine-checked boot test: boot the ISO headless and require each
 /// milestone's serial marker in order: Multiboot2/framebuffer/memory/heap,
 /// RTC/PCI/UHCI keyboard, e1000/ARP/IPv4/ICMP/DHCP/DNS/TCP/TLS/HTTP,
-/// git fetch/push, SSH KEX/auth, interrupts, the A1 screen layer, the A2
+/// SSH KEX/auth, interrupts, the A1 screen layer, the A2
 /// editor, the A3/A5 AI chat+editor integration, the serial shell and the
 /// HMP-injected keyboard echo. The four former browser markers were removed
 /// by explicit user request; all other assertions remain fail-closed.
@@ -58,9 +56,9 @@ pub(crate) const BASE_MARKERS: [&str; 27] = [
 pub(crate) fn smoke(root: &Path) -> bool {
     // The U1 marker is only meaningful when the ISO actually carries the
     // `hello` module. Before `user/hello/` lands (or on a boot without it)
-    // the chain stays exactly the original 27 markers.
+    // the chain stays exactly the original 25 markers.
     // The normal smoke never stages the hello module, so its marker
-    // chain is the original 27 — byte-identical, no ELF_OK.
+    // chain is the original 25 — byte-identical, no ELF_OK.
     let markers: Vec<&str> = BASE_MARKERS.to_vec();
     if !iso(root) {
         return false;

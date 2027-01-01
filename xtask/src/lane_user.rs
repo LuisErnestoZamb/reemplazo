@@ -21,7 +21,7 @@ use crate::{TOOLS_IMAGE, sh};
 /// The `smoke-user` chain, in emission order: the unchanged plain boot chain
 /// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
 /// shell, FS/editor, surface, window, net, one real HMP key, scheduling).
-pub(crate) const SMOKE_USER_MARKERS: [&str; 46] = [
+pub(crate) const SMOKE_USER_MARKERS: [&str; 44] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -38,8 +38,6 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 46] = [
     "TCP_OK",
     "TLS_OK",
     "HTTP_OK",
-    "GIT_LSREMOTE_OK",
-    "GIT_FETCH_OK",
     "SSH_KEXINIT_OK",
     "SSH_KEX_OK",
     "INT_OK",
@@ -1036,16 +1034,16 @@ mod tests {
         "USER_FAULT_NOPARENT",
     ];
 
-    /// The user lane must carry the **unchanged** plain boot chain (the 21
+    /// The user lane must carry the **unchanged** plain boot chain (the 19
     /// boot markers through `INT_OK`, then `SHELL_OK`) followed by exactly
     /// [`RING3_TAIL`] in emission order. Mutating any single entry of either
     /// half turns this red — the lane's proof value is the chain itself, so a
     /// silent edit to it is a regression, not a rename.
     #[test]
     fn smoke_user_chain_is_the_boot_chain_plus_the_ring3_proofs() {
-        let mut boot: Vec<&str> = BASE_MARKERS[..21].to_vec();
+        let mut boot: Vec<&str> = BASE_MARKERS[..19].to_vec();
         boot.push("SHELL_OK");
-        assert_eq!(BASE_MARKERS[20], "INT_OK");
+        assert_eq!(BASE_MARKERS[18], "INT_OK");
         assert_eq!(&SMOKE_USER_MARKERS[..boot.len()], boot.as_slice());
         assert_eq!(&SMOKE_USER_MARKERS[boot.len()..], RING3_TAIL.as_slice());
     }

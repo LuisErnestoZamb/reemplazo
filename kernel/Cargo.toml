@@ -46,23 +46,6 @@ fontkit = { path = "../fontkit" }
 # plan): MIT, `no_std` with default features off (basic latin only — the
 # console is ASCII). No runtime allocation.
 font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
-# pkt-line codec + upload-pack advertisement parser (G1):
-# from-scratch under dependency-policy
-# exception (a) — `gix-packetline` is std-only; rationale and the
-# adversarial test suite live in the crate's docs.
-git-pktline = { path = "../git-pktline" }
-# Packfile v2 decoder (G3a): from-scratch
-# under dependency-policy exception (a) — `gix-pack` is std-only; the
-# format review and adversarial suite live in the crate's docs. G3's
-# `git fetch` decodes the upload-pack reply with it.
-git-pack = { path = "../git-pack" }
-# Local object store formats (G4/G5):
-# loose-object encode/decode (sha1 + miniz_oxide, both reviewed in G3a),
-# tree/commit/index/refs writers — `no_std`, forbid(unsafe_code), no
-# dependency beyond those two crates. The kernel writes the fetched
-# repo's `.git` and one local commit with it; adversarial suite in
-# `git-store/tests/hostile.rs`.
-git-store = { path = "../git-store" }
 # SSH wire codec (S1/S2): from-scratch
 # under dependency-policy exception (a) — `russh` is std-only with an
 # advisory history, `ssh-protocol` is a WIP facade; rationale and the

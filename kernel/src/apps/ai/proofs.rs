@@ -43,7 +43,7 @@ const STREAM_STATUS: &str = "ai sse (mock) · Esc quit";
 /// serial output is never reordered or suppressed.
 ///
 /// Needs the network stack (the mock exchange is the proof); without
-/// one it skips with a note, exactly as the TLS/git/SSH boot phases do
+/// one it skips with a note, exactly as the TLS/SSH boot phases do
 /// — and the smoke, which always has a NIC, then fails on the missing
 /// marker.
 pub fn boot_proof(stack: &mut Stack) {

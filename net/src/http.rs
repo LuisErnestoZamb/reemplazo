@@ -1,5 +1,5 @@
-//! Pure HTTP/1.1 response handling for the client milestones (browser,
-//! git, AI client): head parsing on top of `httparse` — a known,
+//! Pure HTTP/1.1 response handling for the client milestones (installer,
+//! AI client): head parsing on top of `httparse` — a known,
 //! battle-tested, `no_std` crate (skill policy: use known crates) —
 //! plus the incremental **body framer** the clients need.
 //!
@@ -564,7 +564,7 @@ fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
 /// (each a complete `Name: value` line, no CRLF), and
 /// `Connection: close` into `buf`, returning its length — `None` when
 /// `buf` is too small (the caller decides whether that is a bug).
-/// Shared by the plain-HTTP, TLS-smoke and git paths.
+/// Shared by the plain-HTTP and TLS paths.
 pub fn build_request(buf: &mut [u8], host: &str, path: &str, headers: &[&str]) -> Option<usize> {
     const MIDDLE: &[u8] = b" HTTP/1.1\r\nHost: ";
     const CONN: &[u8] = b"\r\nConnection: close";
@@ -736,7 +736,7 @@ pub fn build_post(
 /// Value of `name` (ASCII case-insensitive) in a **complete** raw
 /// response head (status line … blank line), with surrounding OWS
 /// trimmed — `None` when absent or the head is malformed. Used to
-/// assert the git advertisement's `Content-Type`.
+/// check the `Content-Type` and `Location` of a response.
 pub fn header_value<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     // Skip the status line.
     let mut rest = &head[head.iter().position(|&b| b == b'\n')? + 1..];
@@ -801,7 +801,7 @@ mod tests {
         // Regression: the kernel keeps ONE parser static and runs
         // sequential exchanges through it — without reset, the second
         // response inherited the first one's status/Content-Type and
-        // validated the wrong head (caught in the git smoke).
+        // validated the wrong head (caught in a smoke run).
         let mut parser = ResponseParser::new();
         let first =
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
@@ -818,14 +818,14 @@ mod tests {
         assert_eq!(parser.status(), None);
         assert_eq!(parser.head(), b"");
 
-        let second = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: 2\r\n\r\nok";
+        let second = b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.example+json\r\nContent-Length: 2\r\n\r\nok";
         let (body, progress) = feed_whole(&mut parser, second);
         assert!(progress.complete);
         assert_eq!(&body[..], b"ok");
         assert_eq!(parser.status(), Some(200));
         assert_eq!(
             header_value(parser.head(), b"content-type"),
-            Some(&b"application/x-git-upload-pack-advertisement"[..])
+            Some(&b"application/vnd.example+json"[..])
         );
     }
 
@@ -1163,9 +1163,9 @@ mod tests {
             let mut combined = [0u8; 4096];
             let combined_len = build_post(
                 &mut combined,
-                "example.com:8091",
-                "/git-receive-pack",
-                "application/x-git-receive-pack-request",
+                "example.com:8080",
+                "/upload",
+                "application/octet-stream",
                 &body,
                 &extra,
             )
@@ -1174,9 +1174,9 @@ mod tests {
             let mut split = [0u8; 4096];
             let head_len = build_post_head(
                 &mut split,
-                "example.com:8091",
-                "/git-receive-pack",
-                "application/x-git-receive-pack-request",
+                "example.com:8080",
+                "/upload",
+                "application/octet-stream",
                 body.len(),
                 &extra,
             )
@@ -1279,15 +1279,13 @@ mod tests {
         let n = build_request(
             &mut buf,
             "github.com",
-            "/repo.git/info/refs?service=git-upload-pack",
-            &["User-Agent: reemplazo-git/0.1", "X-Test: yes"],
+            "/files/list?kind=all",
+            &["User-Agent: reemplazo-test/0.1", "X-Test: yes"],
         )
         .expect("fits");
         let req = &buf[..n];
-        assert!(req.starts_with(
-            b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: github.com\r\n"
-        ));
-        assert!(req.ends_with(b"User-Agent: reemplazo-git/0.1\r\nX-Test: yes\r\n\r\n"));
+        assert!(req.starts_with(b"GET /files/list?kind=all HTTP/1.1\r\nHost: github.com\r\n"));
+        assert!(req.ends_with(b"User-Agent: reemplazo-test/0.1\r\nX-Test: yes\r\n\r\n"));
         // Every header line is CRLF-terminated and the blank line closes.
         assert!(headers_complete(req));
         // Overflow: `None`, never truncated.
@@ -1300,10 +1298,10 @@ mod tests {
 
     #[test]
     fn header_value_finds_case_insensitively_with_ows_trimmed() {
-        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\ncontent-type:  Application/x-Git-Upload-Pack-Advertisement ; charset=utf-8\r\nX-A: 1\r\n\r\n";
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\ncontent-type:  Application/Vnd.Example+Json ; charset=utf-8\r\nX-A: 1\r\n\r\n";
         assert_eq!(
             header_value(head, b"content-type"),
-            Some(&b"Application/x-Git-Upload-Pack-Advertisement ; charset=utf-8"[..])
+            Some(&b"Application/Vnd.Example+Json ; charset=utf-8"[..])
         );
         assert_eq!(header_value(head, b"Content-Length"), Some(&b"5"[..]));
         assert_eq!(header_value(head, b"CONTENT-LENGTH"), Some(&b"5"[..]));

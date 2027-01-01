@@ -13,10 +13,8 @@ use smoltcp::iface::SocketHandle;
 /// user-auth step borrows one value instead of six; the counters belong
 /// to the connection and are never reset (RFC4253 §6.4).
 ///
-/// `pub(crate)` (was `pub(super)`) because the G7 push
-/// ([`crate::git_ssh`]) drives a session channel through this state;
-/// its fields stay `pub(super)`, so only this module and the channel
-/// below touch them.
+/// Its fields are `pub(super)`, so only this module and the channel below
+/// touch them.
 pub(crate) struct AuthWire<'a, 'b> {
     pub(super) handle: SocketHandle,
     pub(super) tx_dir: &'a mut Direction,
@@ -120,9 +118,8 @@ impl AuthWire<'_, '_> {
 }
 
 /// A bounded receive stream for one channel's **stdout**: the caller
-/// owns the storage (a `static` for the G7 push, a stack array for the
-/// S5 exec proof) and every byte the peer sends is copied in until it
-/// fills. A full buffer is [`fatal`], never a silent truncation.
+/// owns the storage (a stack array for the S5 exec proof) and every byte
+/// the peer sends is copied in until it fills. A full buffer is [`fatal`], never a silent truncation.
 pub(crate) struct Stream<'a> {
     buf: &'a mut [u8],
     len: usize,
@@ -133,16 +130,9 @@ impl<'a> Stream<'a> {
         Self { buf, len: 0 }
     }
 
-    /// Everything received so far (a complete pkt-line section once the
-    /// caller's parse succeeds).
+    /// Everything received so far.
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.buf[..self.len]
-    }
-
-    /// Drop what was consumed (the advertisement is done before the
-    /// report starts accumulating in the same storage).
-    pub(crate) fn clear(&mut self) {
-        self.len = 0;
     }
 
     fn push(&mut self, data: &[u8]) {
@@ -191,27 +181,15 @@ pub(crate) enum Event {
     Ignored,
 }
 
-/// Payload ceiling for one outgoing `CHANNEL_DATA`: fits
-/// `transport::send_sealed`'s 512-byte transmit buffer together with
-/// the 9-byte channel header, the 4/1 length fields, padding (≤ 16) and
-/// the 32-byte HMAC tag — asserted below, so the two buffers cannot
-/// drift apart.
-const CHANNEL_CHUNK: usize = 448;
-const _: () = assert!(CHANNEL_CHUNK + 9 + 5 + 32 + 16 <= 512);
-
-/// RFC4254 §5.1 session channel with **our** send-side flow control.
+/// RFC4254 §5.1 session channel. It runs one command and receives; this
+/// client sends no channel data.
 ///
 /// One instance per connection: `peer` is the server's channel number,
-/// `window` is the credit its `CHANNEL_OPEN_CONFIRMATION` (plus every
-/// `WINDOW_ADJUST`) gave us for `SSH_MSG_CHANNEL_DATA`, and
-/// `max_packet` bounds one payload we send. The receive side needs no
+/// and `window` is the credit its `CHANNEL_OPEN_CONFIRMATION` (plus every
+/// `WINDOW_ADJUST`) gave us, kept to refuse an overflow. The receive side needs no
 /// accounting beyond what [`Stream`] copies (we advertise our own
 /// window and never exceed it in practice; the receive window's
 /// enforcement stays a documented TODO for a peer that fills it).
-///
-/// `pub(crate)`: [`crate::git_ssh`] drives it for the real push; the
-/// S5 exec proof below uses the same code, so the generic path is the
-/// proven one.
 pub(crate) struct Channel {
     /// **Our** channel id — the `sender` we put in `CHANNEL_OPEN`,
     /// echoed back as the confirmation's `recipient_channel`, and the
@@ -223,29 +201,23 @@ pub(crate) struct Channel {
     /// **The server's** channel id (the confirmation's
     /// `sender_channel`) — the recipient of everything *we* send.
     ///
-    /// Comparing incoming messages against this id is what made the
-    /// real push's `CHANNEL_SUCCESS` (the reply to our `exec`) look
-    /// like "another channel": the check read the server's id where
-    /// the RFC puts ours. Both ids are 0 against our own sshd
+    /// Never compare an incoming message against this id: the RFC puts
+    /// ours there. Both ids are 0 against our own sshd
     /// (`SERVER_CHANNEL = 0`), so `smoke-ssh` could never exhibit the
     /// confusion — only a third-party peer with a non-zero id does,
     /// the same shape as the session-id signing bug this client
     /// already carries in its history.
     peer: u32,
-    /// Remaining send credit (RFC4254 §5.2): never send more than this
-    /// without a `WINDOW_ADJUST`.
+    /// The credit the peer has given us (RFC4254 §5.2).
     window: u32,
-    /// The peer's advertised maximum channel-data payload.
-    max_packet: u32,
     /// The last `exit-status` the peer sent, if any.
     exit_status: Option<u32>,
 }
 
 impl Channel {
-    /// Open a `session` channel and wait for the confirmation. The
-    /// advertised `window`/`max_packet` are ours to honour later;
-    /// `max_packet == 0` (or an absurd value) is refused here so
-    /// [`Self::send`] can never compute a zero chunk.
+    /// Open a `session` channel and wait for the confirmation. A
+    /// peer that advertises `max_packet == 0` (or an absurd value) is
+    /// refused.
     pub(crate) fn open(
         stack: &mut Stack,
         wire: &mut AuthWire<'_, '_>,
@@ -316,7 +288,6 @@ impl Channel {
             local: conf.recipient_channel,
             peer: conf.sender_channel,
             window: conf.initial_window,
-            max_packet: conf.max_packet,
             exit_status: None,
         }
     }
@@ -353,52 +324,6 @@ impl Channel {
             return Err("exec CHANNEL_REQUEST does not fit the buffer");
         };
         wire.send(stack, &buf[..n]);
-        Ok(())
-    }
-
-    /// Seal and send `bytes` as `SSH_MSG_CHANNEL_DATA`, in chunks that
-    /// respect both the peer's `max_packet` and its remaining window.
-    /// A zero window is refilled by receiving (typically
-    /// `WINDOW_ADJUST`); every receive inside [`Self::recv`] is
-    /// deadline-bounded by `recv_enc`, so a peer that stops granting
-    /// credit fails loudly instead of hanging the push.
-    pub(crate) fn send(
-        &mut self,
-        stack: &mut Stack,
-        wire: &mut AuthWire<'_, '_>,
-        bytes: &[u8],
-        stream: &mut Stream<'_>,
-    ) -> Result<(), &'static str> {
-        let mut sent = 0usize;
-        while sent < bytes.len() {
-            if self.window == 0 {
-                match self.recv(stack, wire, stream) {
-                    Event::ExitStatus(status) if status != 0 => {
-                        return Err("the remote exited before the push finished (exit-status)");
-                    }
-                    Event::Failure | Event::Closed => {
-                        return Err("the channel closed while the pack was being sent");
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            let want = bytes.len() - sent;
-            let chunk = want
-                .min(CHANNEL_CHUNK)
-                .min(self.window as usize)
-                .min(self.max_packet as usize);
-            let mut buf = [0u8; 512];
-            let Some(n) =
-                ssh_wire::channel_data_payload(self.peer, &bytes[sent..sent + chunk], &mut buf)
-            else {
-                return Err("CHANNEL_DATA does not fit the transmit buffer");
-            };
-            send_sealed(stack, wire.handle, &buf[..n], wire.tx_dir, *wire.seq_tx);
-            *wire.seq_tx += 1;
-            self.window -= chunk as u32;
-            sent += chunk;
-        }
         Ok(())
     }
 
@@ -569,35 +494,6 @@ impl Channel {
                 crate::halt();
             }
         }
-    }
-
-    /// RFC4254 §5.3 half-close: tell the peer that no more data will
-    /// arrive **on our side** of the channel. This is not optional
-    /// politeness — the canonical git-over-SSH client (OpenSSH's `ssh`,
-    /// when its local stdin hits EOF) sends it, and `git-receive-pack`
-    /// behind a gateway that drains its stdin pipe takes the end of the
-    /// input as the signal that the command section and pack are
-    /// complete, which is when it finalizes and writes report-status.
-    /// A client that keeps its half open can watch the remote close
-    /// stdout with no report at all (`smoke-git-real` run #4:
-    /// "the remote closed stdout before report-status").
-    ///
-    /// The message names the *recipient* — the server's channel id
-    /// (`peer`) — exactly like `CHANNEL_DATA` and the `CHANNEL_CLOSE`
-    /// answer below.
-    pub(crate) fn send_eof(
-        &mut self,
-        stack: &mut Stack,
-        wire: &mut AuthWire<'_, '_>,
-    ) -> Result<(), &'static str> {
-        let mut buf = [0u8; 16];
-        let Some(n) =
-            ssh_wire::channel_number_payload(ssh_wire::SSH_MSG_CHANNEL_EOF, self.peer, &mut buf)
-        else {
-            return Err("CHANNEL_EOF does not fit the buffer");
-        };
-        wire.send(stack, &buf[..n]);
-        Ok(())
     }
 
     /// RFC4254 §5.1/§5.2 close handshake: answer the peer's
@@ -921,8 +817,7 @@ pub(super) fn publickey_step(
 /// fail-closed (`FATAL`) — this leg exists to prove bytes crossed the
 /// channel, not to be lenient about what crossed it.
 ///
-/// The channel mechanics live in [`Channel`]/[`Stream`] (shared with
-/// the G7 push, [`crate::git_ssh`]): this function is only the
+/// The channel mechanics live in [`Channel`]/[`Stream`]: this function is only the
 /// verdicts specific to the echo proof.
 pub(super) fn exec_step(stack: &mut Stack, wire: &mut AuthWire<'_, '_>, command: &[u8]) {
     const WINDOW: u32 = 64 * 1024;

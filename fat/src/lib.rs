@@ -1,7 +1,6 @@
 //! **FAT16** reader (FS1, `FAT_OK`), writer (FS2, `FS_WRITE_OK`) and
 //! directories + long names (FS3, `FS_TREE_OK`) — the filesystem half of
-//! the installer milestones (`cargo xtask smoke-install`), and the write
-//! target of the git checkout (`GIT_CHECKOUT_OK`).
+//! the installer milestones (`cargo xtask smoke-install`).
 //!
 //! # Why this crate exists (dependency policy exception (a))
 //!

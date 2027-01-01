@@ -1,6 +1,5 @@
 //! The installer lanes: `smoke-install` (two IDE disks plus the AHCI copy, the
-//! host-side verification of the pushed pack and of the installed image, then
-//! the standalone disk boot) and `smoke-netinstall-real` (the host preflight
+//! host-side verification of the installed image, then the standalone disk boot) and `smoke-netinstall-real` (the host preflight
 //! of the real HTTPS payload endpoint).
 
 use std::path::Path;
@@ -8,15 +7,13 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::build::iso;
-use crate::disk::{
-    verify_installed_image, verify_pushed_pack, write_disk_image, write_target_image,
-};
+use crate::disk::{verify_installed_image, write_disk_image, write_target_image};
 use crate::lane_common::{INSTALL_TIMEOUT, boot_assert, drive_vm, vm_container};
 use crate::qemu::qemu_invocation_disk;
 
 /// Budget for the I1b **disk-boot phase**: boot `target.img` alone (no
 /// ISO), GRUB from disk, then the installed kernel's whole boot chain
-/// up to `SHELL_OK` — the network phases (DNS/git fetch/TLS/SSH) are
+/// up to `SHELL_OK` — the network phases (DNS/TLS/SSH) are
 /// the slow part and dominate, exactly as in the ISO smoke's 30 s. 45 s
 /// is that budget plus the slower CD-less disk read and margin; the
 /// failure mode stays loud (the marker dump) rather than a silent hang.
@@ -35,7 +32,7 @@ pub(crate) const DISK_BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 /// - `E1000_OK` — the NIC the chain needs (this is the marker missing
 ///   if the disk-boot QEMU's device set ever drifts);
 /// - `SHELL_OK` — the kernel reached its idle shell *after* the full
-///   fail-closed boot chain (DHCP/DNS/TLS/git/SSH, TUI/editor/AI).
+///   fail-closed boot chain (DHCP/DNS/TLS/SSH, TUI/editor/AI).
 ///   The markers not listed (`NET_OK`… `AI_EDIT_OK`) are still asserted
 ///   implicitly: `SHELL_OK` cannot print unless every
 ///   earlier phase passed (each one halts on failure), and the dump on
@@ -75,22 +72,14 @@ pub(crate) const DISK_BOOT_MARKERS: [&str; 9] = [
 /// GPT written and re-read through `gptwire`, p2 formatted FAT16 with
 /// the shared `fat::format_fat16`, payload copied from the source
 /// volume, p2 re-mounted and read back byte-exact — see
-/// `kernel/src/install.rs`), `GIT_STORE_OK` (G5's `.git` + local commit
-/// proved from a fresh mount) and `GIT_PUSH_OK` (G6: the local commit's
-/// graph encoded as a full-object pack, POSTed to the in-container
-/// receive-pack mock, whose `unpack ok` / `ok refs/heads/main` report
-/// the guest asserts), and `NETINST_OK` (I2: after the boot
+/// `kernel/src/install.rs`), and `NETINST_OK` (I2: after the boot
 /// network chain, the kernel fetches `payload.tar` (the built kernel
 /// and README, served by the in-container responder on `10.0.2.2:8080`
 /// from `payload-http.txt`, written by [`write_payload_mock`]) over
 /// its own stack, walks the ustar headers, reinstalls onto the target
 /// and reads every file back byte-exact).
 ///
-/// After the VM passes, [`verify_pushed_pack`] proves the **upload**
-/// on the host: the request bytes the mock captured are decoded with
-/// `git-pack`, compared object-for-object against the `.git` on
-/// `disk.img`, and finally handed to real `git index-pack
-/// --strict`/`cat-file`/`ls-tree`. Then [`verify_installed_image`]
+/// After the VM passes, [`verify_installed_image`]
 /// re-checks `target.img` **on the host**,
 /// after QEMU exits: GPT parsed independently of the running
 /// kernel, layout checked, and the installed `/KERNEL.ELF` compared
@@ -139,9 +128,6 @@ pub(crate) fn smoke_install(root: &Path) -> bool {
             "FS_WRITE_OK",
             "FS_TREE_OK",
             "INST_OK",
-            "GIT_CHECKOUT_OK",
-            "GIT_STORE_OK",
-            "GIT_PUSH_OK",
             "NETINST_OK",
         ],
         &[],
@@ -151,14 +137,6 @@ pub(crate) fn smoke_install(root: &Path) -> bool {
         &ahci_disks,
         false,
     ) {
-        return false;
-    }
-    // G6: the push's host-side proof — the pack the mock actually
-    // received (captured by the in-container `nc`) is decoded and
-    // compared against the `.git` on the source volume, then handed to
-    // real host `git`. The guest already asserted the server's
-    // `unpack ok` / `ok refs/heads/main` report (`GIT_PUSH_OK`).
-    if !verify_pushed_pack(root, &disk) {
         return false;
     }
     if !verify_installed_image(&target, true) {

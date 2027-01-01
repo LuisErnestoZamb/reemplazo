@@ -414,9 +414,8 @@ fn handshake_any<'a>(
 
 /// Open a TLS 1.3 connection to `ip:443` from `local_port` on socket
 /// `handle` and complete the handshake against a pinned root —
-/// shared by [`https_smoke`] and the `git ls-remote` fetch. The
-/// returned connection borrows the stack and the static record
-/// buffers until [`tls_fetch`] consumes it (sequential connections:
+/// used by [`https_smoke`]. The returned connection borrows the stack
+/// and the static record buffers until [`tls_fetch`] consumes it (sequential connections:
 /// TIME-WAIT forbids reusing a socket for10 s, so each caller owns a
 /// different handle and local port).
 pub(crate) fn tls_open<'a>(
@@ -460,13 +459,10 @@ pub(crate) fn tls_open<'a>(
 
 /// Validation policy for one exchange through [`exchange`] — the
 /// legacy strict mode ([`tls_fetch`]: status must be 200 at head-parse
-/// time, optional `Content-Type` assertion, [`READ_CAP`] bound), or a
-/// caller-handled status when redirects are implemented by that caller.
+/// time, [`READ_CAP`] bound), or a caller-handled status when redirects are implemented by that caller.
 struct Policy<'a> {
     /// Refuse any status ≠ 200 as soon as the head parses.
     require_200: bool,
-    /// Assert `Content-Type` starts with these bytes (legacy only).
-    expect_ct: Option<&'a [u8]>,
     /// Total-body bound: bytes past it are fatal, never truncated.
     cap: usize,
     /// `FATAL: {who}: …` prefix for failures inside the exchange
@@ -477,22 +473,18 @@ struct Policy<'a> {
 /// One full HTTPS exchange over an open connection: send the GET
 /// (with `headers` inserted before the terminating blank line), frame
 /// the whole response into `body` — bytes past `body.len()` are
-/// validated and counted, not stored — assert `expect_ct` against the
-/// `Content-Type` when given, then close both layers cleanly.
-/// Returns `(status, total_body_bytes)`; a non-200 status, a missing
-/// or mismatched `Content-Type`, a truncated body or a shutdown that
-/// never settles is `fatal`, never a partial result.
+/// validated and counted, not stored — then close both layers cleanly.
+/// Returns `(status, total_body_bytes)`; a non-200 status, a
+/// truncated body or a shutdown that never settles is `fatal`, never a partial result.
 pub(crate) fn tls_fetch(
     tls: TlsConnection<'_, Stream<'_>, Aes128GcmSha256>,
     host: &str,
     path: &str,
     headers: &[&str],
-    expect_ct: Option<&[u8]>,
     body: &mut [u8],
 ) -> (u16, usize) {
     let policy = Policy {
         require_200: true,
-        expect_ct,
         cap: READ_CAP,
         who: "tls",
     };
@@ -504,64 +496,22 @@ pub(crate) fn tls_fetch(
     (status, body_total)
 }
 
-/// A smart-HTTP request body and its media type (the `tls_post`
+/// A request body and its media type (the `tls_post_soft`
 /// argument bundle — keeps the call under clippy's argument budget).
 pub(crate) struct Post<'a> {
-    /// Request path (`/owner/repo.git/git-upload-pack`).
+    /// Request path.
     pub path: &'a str,
     /// `Content-Type` of the request body.
     pub content_type: &'a str,
-    /// The pkt-line request stream.
+    /// The body itself.
     pub body: &'a [u8],
-}
-
-/// POST variant of [`tls_fetch`] for the smart-HTTP git fetch (G3):
-/// the identical framing/validation policy, but the request is a
-/// `POST` whose body is the pkt-line want/deepen/done stream
-/// (http-protocol: "the client can request ... POST ... with the
-/// body"), and the response bound is the caller's — a pack is far
-/// larger than [`READ_CAP`]. Always requires a 200 and the
-/// `application/x-git-upload-pack-result` media type; any other
-/// response is fatal (see [`crate::git_fetch`]).
-pub(crate) fn tls_post(
-    tls: TlsConnection<'_, Stream<'_>, Aes128GcmSha256>,
-    host: &str,
-    post: Post<'_>,
-    expect_ct: &[u8],
-    cap: usize,
-    body: &mut [u8],
-) -> (u16, usize) {
-    let policy = Policy {
-        require_200: true,
-        expect_ct: Some(expect_ct),
-        cap,
-        who: "git",
-    };
-    let mut req = [0u8; 1024];
-    // The accept header is what tells http-backend to hand back the
-    // raw `git-upload-pack-result` rather than anything re-encoded.
-    let Some(req_len) = http::build_post(
-        &mut req,
-        host,
-        post.path,
-        post.content_type,
-        post.body,
-        &[
-            "Accept: application/x-git-upload-pack-result",
-            "User-Agent: reemplazo-git/0.1",
-        ],
-    ) else {
-        fatal_as(policy.who, "POST request does not fit the buffer");
-    };
-    let (status, body_total, _loc_len) = exchange(tls, &req[..req_len], policy, body, &mut []);
-    (status, body_total)
 }
 
 /// One event from a **fallible** POST (A4's user-driven chat): the
 /// response head as soon as it parses, then each decoded body chunk in
 /// arrival order. Wire bytes (`content_type`, `Body`) are valid only
 /// for the duration of the callback — callers copy what they keep and
-/// never log them raw (the `ct_matches`/`sanitize` rule).
+/// never log them raw.
 pub(crate) enum PostEvent<'a> {
     /// The head parsed: status code and the raw `Content-Type` value.
     Head {
@@ -599,9 +549,8 @@ pub(crate) type Connection<'a> = TlsConnection<'a, Stream<'a>, Aes128GcmSha256>;
 
 /// Fallible [`tls_open`] for **user-driven** work (A4's chat).
 ///
-/// Why a second entry exists: [`tls_open`] (and [`tls_fetch`] /
-/// [`tls_post`]) are **fail-closed by design** — they `FATAL:` + halt,
-/// which is right for every boot proof (a broken TLS chain must stop
+/// Why a second entry exists: [`tls_open`] (and
+/// [`tls_fetch`]) are **fail-closed by design** — they `FATAL:` + halt, which is right for every boot proof (a broken TLS chain must stop
 /// the smoke loudly) but wrong for a shell builtin, where the contract
 /// is "print/render one error and return to the prompt"
 /// (`shell.rs`). This entry returns every failure as `Err`, aborting the
@@ -646,7 +595,7 @@ pub(crate) fn open_soft<'a>(
 }
 
 /// Fallible POST for **user-driven** work (A4): identical framing and
-/// validation to [`tls_post`], but every failure is an `Err` instead of
+/// validation to [`tls_fetch`], but every failure is an `Err` instead of
 /// `FATAL:` + halt, the status is returned rather than required to be
 /// 200 (the caller renders it), and the decoded body streams into
 /// `on` as it arrives — that is what makes SSE rendering incremental
@@ -896,7 +845,6 @@ fn exchange(
     let staging = unsafe { &mut *addr_of_mut!(STAGING) };
     let mut status = 0u16;
     let mut status_checked = false;
-    let mut ct_checked = policy.expect_ct.is_none();
     let mut body_total = 0usize;
     let mut body_stored = 0usize;
     let mut loc_len = 0usize;
@@ -923,16 +871,6 @@ fn exchange(
                     serial_println!("http: status {s}");
                     if policy.require_200 && s != 200 {
                         fatal_as(policy.who, "unexpected HTTP status (expected 200)");
-                    }
-                    if let Some(expected) = policy.expect_ct {
-                        // Header values come off the wire: compared,
-                        // never logged.
-                        match http::header_value(parser.head(), b"content-type") {
-                            Some(value) if ct_matches(value, expected) => {}
-                            Some(_) => fatal_as(policy.who, "unexpected Content-Type"),
-                            None => fatal_as(policy.who, "response has no Content-Type"),
-                        }
-                        ct_checked = true;
                     }
                     // Redirect resolution input (B1): copy the raw
                     // `Location` value out of the head while it is
@@ -973,13 +911,6 @@ fn exchange(
             }
         }
     }
-    if !ct_checked {
-        fatal_as(
-            policy.who,
-            "response head never parsed (Content-Type unchecked)",
-        );
-    }
-
     // Orderly TLS shutdown: close_notify (best-effort — the server's
     // own close_notify already authenticated everything we read; a
     // failure here cannot retroactively corrupt it), then the TCP
@@ -1022,18 +953,6 @@ fn exchange(
     }
 }
 
-/// Content-Type match with parameters allowed: the value must start
-/// with `expected` (ASCII case-insensitive) and continue with `;` /
-/// whitespace, or end there.
-fn ct_matches(value: &[u8], expected: &[u8]) -> bool {
-    value.len() >= expected.len()
-        && value[..expected.len()].eq_ignore_ascii_case(expected)
-        && matches!(
-            value.get(expected.len()),
-            None | Some(&b';') | Some(&b' ') | Some(&b'\t')
-        )
-}
-
 /// Prove the whole HTTPS client path on the smoltcp stack: connect
 /// the second TCP socket to `ip:443` and handshake ([`tls_open`]),
 /// GET `/robots.txt` and frame the response ([`tls_fetch`]), validate
@@ -1048,7 +967,7 @@ pub fn https_smoke(stack: &mut Stack, ip: Ipv4Address, host: &str) {
     // (bytes past `BODY_HEAD` are counted by tls_fetch, not stored).
     // SAFETY: single-use static (see `BODY_HEAD`).
     let body_head = unsafe { &mut *addr_of_mut!(BODY_HEAD) };
-    let (_status, body_total) = tls_fetch(tls, host, "/robots.txt", &[], None, body_head);
+    let (_status, body_total) = tls_fetch(tls, host, "/robots.txt", &[], body_head);
     if body_total == 0 {
         fatal("empty response body");
     }

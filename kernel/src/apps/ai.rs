@@ -5,10 +5,10 @@
 //!   response + SSE + `StreamText` accumulation, host-tested —
 //!   exceptions/review in that crate and in the A3/A4 commits). This
 //!   module is the transport + pane glue, the same split as
-//!   `git-pktline` ↔ `git.rs`.
+//!   `ssh-wire` ↔ `ssh.rs`.
 //! - Transport, A3 (smoke): **plain HTTP** on a fifth TCP socket
-//!   (`tcp5`, local port 49163 — 49152 plain, 49160 robots-TLS, 49161
-//!   git, 49162 ssh), `net::http::build_post` + `ResponseParser`
+//!   (`tcp5`, local port 49163 — 49152 plain, 49160 robots-TLS,
+//!   49162 ssh), `net::http::build_post` + `ResponseParser`
 //!   (`reset()` per response, the sequential-exchange discipline from
 //!   `tls.rs`), then `aiwire::ChatResponse`. Status must be 200 and
 //!   `Content-Type` `application/json` — fail-closed, compared via
@@ -109,8 +109,8 @@ const MOCK_SSE_HOST: &str = "10.0.2.2:8098";
 /// OpenAI-compatible path.
 const PATH: &str = "/v1/chat/completions";
 /// Local port of the chat connection (TIME-WAIT: every sequential
-/// connection owns a port — 49152 plain, 49160 robots-TLS, 49161 git,
-/// 49162 ssh, 49163 chat).
+/// connection owns a port — 49152 plain, 49160 robots-TLS, 49162 ssh,
+/// 49163 chat).
 const LOCAL_PORT: u16 = 49163;
 /// A4: local port of the user-driven TLS chat (`tcp5` again, a
 /// different remote). Kept apart from the mock's 49163 so a stray
@@ -153,7 +153,7 @@ const MIN_COLS: usize = 40;
 const MIN_ROWS: usize = 4;
 
 /// HTTP response parser shared by sequential exchanges — the
-/// `tls.rs`/git discipline: one `static`, `reset()` before each
+/// `tls.rs` discipline: one `static`, `reset()` before each
 /// response so a previous head (status, `Content-Type`) can never
 /// validate the current one. `ResponseParser` is ~8 KiB, so it must
 /// not live on the boot stack.

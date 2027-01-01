@@ -22,7 +22,6 @@ const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
     ("edit", Some("user-edit")),
     ("logger", Some("user-logger")),
     ("net", Some("user-net")),
-    ("git", Some("user-git")),
     ("desktop", Some("user-desktop")),
     ("app", None),
     ("drivers", Some("user-drivers")),
@@ -33,8 +32,8 @@ const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
 ];
 
 /// Pre-existing formatting drift that H2 may not repair because `user/**` is
-/// outside its file scope. This is formatting-only: `user/git` remains in
-/// [`RING3_GATE_CRATES`] and is compiled by every host check.
+/// outside its file scope. This is formatting-only: an excluded crate
+/// remains in [`RING3_GATE_CRATES`] and is compiled by every host check.
 ///
 /// Drift-scoped (H2b): the exclusion holds ONLY while every listed Rust source
 /// file still matches its recorded upstream git blob hash AND no unlisted
@@ -50,9 +49,8 @@ type Ring3FmtExclusion = (
 );
 
 const RING3_FMT_EXCLUSIONS: &[Ring3FmtExclusion] = &[
-    // Empty since the user/git ARGV_BASE correction (64 KiB stack): that
-    // crate was formatted wholesale, ending the pre-existing drift this
-    // exclusion existed for. Re-adding an entry requires a whole-crate
+    // Empty: no crate has the pre-existing drift this exclusion existed
+    // for. Re-adding an entry requires a whole-crate
     // blob baseline plus updating the pin test below.
 ];
 
@@ -396,8 +394,6 @@ pub(crate) fn check(root: &Path) -> bool {
                 "-p",
                 "driver-wire",
                 "-p",
-                "git-pktline",
-                "-p",
                 "ssh-wire",
                 "-p",
                 "editorbuf",
@@ -424,15 +420,11 @@ pub(crate) fn check(root: &Path) -> bool {
                 "-p",
                 "socktable",
                 "-p",
-                "git-pack",
-                "-p",
                 "gptwire",
                 "-p",
                 "filestore",
                 "-p",
                 "ide-wire",
-                "-p",
-                "git-store",
                 "--all-targets",
                 "--",
                 "-D",
@@ -494,8 +486,6 @@ pub(crate) fn check(root: &Path) -> bool {
                 "-p",
                 "driver-wire",
                 "-p",
-                "git-pktline",
-                "-p",
                 "ssh-wire",
                 "-p",
                 "editorbuf",
@@ -522,15 +512,11 @@ pub(crate) fn check(root: &Path) -> bool {
                 "-p",
                 "socktable",
                 "-p",
-                "git-pack",
-                "-p",
                 "gptwire",
                 "-p",
                 "filestore",
                 "-p",
                 "ide-wire",
-                "-p",
-                "git-store",
             ],
         )
         && check_ring3_builds(root)
@@ -698,35 +684,6 @@ fn build_user_desktop(root: &Path) -> Option<PathBuf> {
         return None;
     }
     println!("xtask desktop: built and validated {}", elf.display());
-    Some(elf)
-}
-
-/// Build the hito-6 parent/child executable in its own workspace and target
-/// directory. Reusing the desktop's strict ELF validator enforces the same
-/// seeded-static contract: exactly one writable, fully file-backed PT_LOAD
-/// and no non-empty NOBITS/.bss section for the U1 loader to trip over.
-fn build_user_git(root: &Path) -> Option<PathBuf> {
-    let uroot = userland_src(root)?;
-    let elf = build_ring3(root, "git", "user-git", &uroot.join("user/git/target"))?;
-    let bytes = match std::fs::read(&elf) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("xtask user-git: cannot read {}: {e}", elf.display());
-            return None;
-        }
-    };
-    if let Err(e) = super::desktop::validate_user_elf(&bytes) {
-        eprintln!("xtask user-git: invalid user ELF {}: {e}", elf.display());
-        return None;
-    }
-    if bytes.len() as u64 > HELLO_MODULE_CAP {
-        eprintln!(
-            "xtask user-git: ELF is {} B, above the {HELLO_MODULE_CAP} B module cap",
-            bytes.len()
-        );
-        return None;
-    }
-    println!("xtask user-git: built and validated {}", elf.display());
     Some(elf)
 }
 
@@ -913,9 +870,7 @@ pub(crate) fn iso(root: &Path) -> bool {
 /// entry's full proof chain and printed `NETINST_OK`, so the `install.flag`
 /// branch (whose `NETINSTALL_MODE_OK` the lane asserts) never ran.
 pub(crate) fn iso_netinstall(root: &Path) -> bool {
-    iso_inner_ex(
-        root, false, false, false, false, None, false, false, false, true,
-    )
+    iso_inner_ex(root, false, false, false, false, None, false, false, true)
 }
 
 /// Dedicated ISO whose one GRUB entry is `reemplazo-desktop` and whose
@@ -948,7 +903,6 @@ fn iso_desktop_with(root: &Path, programs: &[ImageProgram]) -> bool {
         false,
         false,
         Some(programs),
-        false,
         false,
         false,
         false,
@@ -1231,21 +1185,7 @@ pub(crate) fn iso_user(root: &Path) -> bool {
 /// Dedicated kernel-compositor ISO. Only the exact `wm` module argument opts
 /// into the WM boot path; the ordinary ISO and all of its assertions stay put.
 pub(crate) fn iso_wm(root: &Path) -> bool {
-    iso_inner_ex(
-        root, false, false, false, false, None, false, true, false, false,
-    )
-}
-
-/// Hito 6: stage the actual `user-git` ELF in the loader's one `hello`
-/// slot. `Spawn("/GIT.ELF")` then reloads this same captured image into a
-/// second address space; no VFS launcher redesign or second module is needed.
-/// The existing direct ring-3 (`desktop` flag) lane registers the user network
-/// stack without running unrelated internet proofs; the staged image is still
-/// exclusively user-git, not user-desktop.
-pub(crate) fn iso_git(root: &Path) -> bool {
-    iso_inner_ex(
-        root, false, false, false, false, None, true, false, false, false,
-    )
+    iso_inner_ex(root, false, false, false, false, None, true, false, false)
 }
 
 /// Dedicated ALLOC_P0 ISO: the real `user/stdhello` ELF in the loader's one
@@ -1258,9 +1198,7 @@ pub(crate) fn iso_git(root: &Path) -> bool {
 /// (`kernel/src/userland/module.rs`), exactly like `smoke-user`'s `user-net`
 /// image and the desktop's `user-desktop` image.
 pub(crate) fn iso_stdhello(root: &Path) -> bool {
-    iso_inner_ex(
-        root, false, false, true, false, None, false, false, true, false,
-    )
+    iso_inner_ex(root, false, false, true, false, None, false, true, false)
 }
 
 /// Hard cap on the `hello` module: the kernel's capture buffer is 4 MiB
@@ -1349,7 +1287,7 @@ pub(crate) fn iso_inner(
     shell: bool,
 ) -> bool {
     iso_inner_ex(
-        root, hwtest, user_mode, demo, shell, None, false, false, false, false,
+        root, hwtest, user_mode, demo, shell, None, false, false, false,
     )
 }
 
@@ -1361,7 +1299,6 @@ fn iso_inner_ex(
     demo: bool,
     shell: bool,
     desktop: Option<&[ImageProgram]>,
-    git: bool,
     wm: bool,
     stdhello: bool,
     netinstall: bool,
@@ -1386,14 +1323,6 @@ fn iso_inner_ex(
     };
     let desktop_elf = if desktop.is_some() {
         match build_user_desktop(root) {
-            Some(elf) => Some(elf),
-            None => return false,
-        }
-    } else {
-        None
-    };
-    let git_elf = if git {
-        match build_user_git(root) {
             Some(elf) => Some(elf),
             None => return false,
         }
@@ -1490,39 +1419,6 @@ fn iso_inner_ex(
         && !stage_net_module(&elf, &iso_root, &boot_dir.join("grub.cfg"))
     {
         return false;
-    }
-    if let Some(elf) = git_elf {
-        if let Err(e) = std::fs::copy(&elf, iso_root.join("boot/hello.elf")) {
-            eprintln!("xtask user-git: cannot stage {}: {e}", elf.display());
-            return false;
-        }
-        let cfg_path = boot_dir.join("grub.cfg");
-        let cfg = match std::fs::read_to_string(&cfg_path) {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                eprintln!("xtask user-git: cannot read {}: {e}", cfg_path.display());
-                return false;
-            }
-        };
-        if let Err(e) = std::fs::write(iso_root.join("boot/desktop.flag"), b"desktop") {
-            eprintln!("xtask user-git: cannot write direct-user boot flag: {e}");
-            return false;
-        }
-        let cfg = cfg.replacen(
-            "    boot\n",
-            "    module2 /boot/hello.elf hello\n    module2 /boot/desktop.flag desktop\n    boot\n",
-            1,
-        );
-        if !cfg.contains("module2 /boot/hello.elf hello")
-            || !cfg.contains("module2 /boot/desktop.flag desktop")
-        {
-            eprintln!("xtask user-git: base grub.cfg has no boot insertion point");
-            return false;
-        }
-        if let Err(e) = std::fs::write(&cfg_path, cfg) {
-            eprintln!("xtask user-git: cannot write {}: {e}", cfg_path.display());
-            return false;
-        }
     }
     if let Some(elf) = desktop_elf {
         if let Err(e) = std::fs::copy(&elf, iso_root.join("boot/desktop.elf")) {
@@ -1629,7 +1525,7 @@ fn iso_inner_ex(
             }
         }
         // The `demo` flag puts the kernel in its network-free userland mode:
-        // no DHCP/DNS/TLS/git/SSH proofs, so the lane needs no external
+        // no DHCP/DNS/TLS/SSH proofs, so the lane needs no external
         // network, no credentials and no mocks.
         let _ = std::fs::write(iso_root.join("boot/demo.flag"), b"demo");
         let cfg_path = boot_dir.join("grub.cfg");
@@ -1940,8 +1836,8 @@ mod tests {
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .collect();
-        assert_eq!(args.len(), 10, "root + nine mode flags");
-        assert_eq!(args[9], "true", "the netinstall flag must be set");
+        assert_eq!(args.len(), 9, "root + eight mode flags");
+        assert_eq!(args[8], "true", "the netinstall flag must be set");
 
         // `iso_inner_ex`: the default rewrite precedes grub-mkrescue.
         let build_fn = source.find("fn iso_inner_ex(").expect("iso_inner_ex");
@@ -2056,8 +1952,7 @@ mod tests {
         assert_eq!(
             fmt_excluded,
             BTreeSet::<&str>::new(),
-            "no fmt exclusions remain: user/git was formatted wholesale with \
-             its ARGV_BASE correction, ending the drift this list existed for"
+            "no fmt exclusions remain: every ring-3 crate is formatted"
         );
         assert!(
             fmt_excluded.is_subset(&covered),
@@ -2189,7 +2084,7 @@ mod tests {
             std::fs::remove_dir_all(&root).expect("stale H2b fmt scratch root must be removable");
         }
         let uroot = root.join("vendor/userland");
-        let crate_root = uroot.join("user/git");
+        let crate_root = uroot.join("user/scratch");
         std::fs::create_dir_all(crate_root.join("src")).expect("scratch crate dirs");
         std::fs::create_dir_all(uroot.join("user/hello")).expect("scratch hello dir");
         std::fs::write(
@@ -2220,14 +2115,14 @@ mod tests {
             ("src/empty.rs", empty_hash.as_str()),
         ];
         assert!(
-            ring3_fmt_exclusion_holds(&root, "git", &baseline),
+            ring3_fmt_exclusion_holds(&root, "scratch", &baseline),
             "an exact baseline must hold"
         );
 
         // A new unlisted source file is drift.
         std::fs::write(crate_root.join("src/extra.rs"), "").expect("scratch extra.rs");
         assert!(
-            !ring3_fmt_exclusion_holds(&root, "git", &baseline),
+            !ring3_fmt_exclusion_holds(&root, "scratch", &baseline),
             "an extra .rs source must re-enable the fmt gate"
         );
         std::fs::remove_file(crate_root.join("src/extra.rs")).expect("scratch extra.rs");
@@ -2237,7 +2132,7 @@ mod tests {
         std::fs::write(crate_root.join("target/debug/generated.rs"), "")
             .expect("scratch generated.rs");
         assert!(
-            ring3_fmt_exclusion_holds(&root, "git", &baseline),
+            ring3_fmt_exclusion_holds(&root, "scratch", &baseline),
             "target/ contents must not count as sources"
         );
 
@@ -2245,7 +2140,7 @@ mod tests {
         std::fs::write(crate_root.join("build.rs"), "fn main() { let _ = 1; }\n")
             .expect("scratch build.rs drift");
         assert!(
-            !ring3_fmt_exclusion_holds(&root, "git", &baseline),
+            !ring3_fmt_exclusion_holds(&root, "scratch", &baseline),
             "a changed baseline hash must re-enable the fmt gate"
         );
 
@@ -2254,7 +2149,7 @@ mod tests {
             .expect("scratch build.rs restore");
         std::fs::remove_file(crate_root.join("src/empty.rs")).expect("scratch empty.rs removal");
         assert!(
-            !ring3_fmt_exclusion_holds(&root, "git", &baseline),
+            !ring3_fmt_exclusion_holds(&root, "scratch", &baseline),
             "a missing baseline source must re-enable the fmt gate"
         );
 

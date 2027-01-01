@@ -75,8 +75,7 @@
 //!   directories are created with [`crate::tree`]'s `create_dir`/
 //!   `create_dir_all` (FS3) and a full subdirectory grows by one
 //!   zeroed cluster on demand (the FS4 extension
-//!   [`crate::tree`]'s `alloc_run_or_grow` provides — git's
-//!   `.git/objects` fan-out needs it). The fixed root directory cannot
+//!   [`crate::tree`]'s `alloc_run_or_grow` provides). The fixed root directory cannot
 //!   grow (`NoSpace` when full, per the FAT specification).
 //! - **No delete/unlink** — freeing happens only inside truncate of the
 //!   file being written (tail or whole chain), never on another file's
@@ -496,7 +495,7 @@ impl<'a, D: BlockDevice + ?Sized> Fat16<'a, D> {
 
     /// First free (`0x0000`) FAT entry in the data region — the
     /// allocator. It starts from the mount's allocation hint (the last
-    /// search position), which turns a sequential checkout into a linear
+    /// search position), which turns a sequential tree copy into a linear
     /// scan instead of an O(n²) one, and wraps to `2..hint` when the
     /// tail is exhausted so a cluster freed behind the hint is still
     /// reused. Every candidate is re-verified against the FAT, so the

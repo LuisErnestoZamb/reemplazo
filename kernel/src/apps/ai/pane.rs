@@ -20,7 +20,7 @@ const REPLY_CAP: usize = aiwire::STREAM_TEXT_CAP;
 const SANITIZE_CAP: usize = 512;
 
 /// Printable-ASCII policy for text that came off the wire or from the
-/// user before it reaches the pane or the serial log — the `git.rs`
+/// user before it reaches the pane or the serial log — this
 /// sanitizing rule: graphic ASCII and space pass, everything else
 /// (controls, CRLF, non-ASCII → no log-injection, no surprise glyphs)
 /// becomes `?`. UTF-8 display is a documented later refinement.

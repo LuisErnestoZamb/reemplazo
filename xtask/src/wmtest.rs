@@ -877,7 +877,7 @@ fn drive(
 }
 
 /// Boot the dedicated `reemplazo-wm` ISO and prove real pixels plus real input.
-/// No disks, internet service, chat/push/payload mocks, or credentials are used.
+/// No disks, internet service, chat/payload mocks, or credentials are used.
 pub(crate) fn wmtest(root: &Path) -> bool {
     let evidence = root.join("target/wmtest");
     let _ = std::fs::remove_dir_all(&evidence);

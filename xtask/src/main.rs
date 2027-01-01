@@ -9,14 +9,10 @@
 //!           then type a command through QEMU's monitor (KEYBOARD_OK)
 //!   smoke-install  boot with a FAT16 source disk + a blank target disk;
 //!           assert BLK_OK + FAT_OK + FS_WRITE_OK + FS_TREE_OK + INST_OK
-//!           + GIT_CHECKOUT_OK + GIT_STORE_OK + GIT_PUSH_OK + NETINST_OK,
-//!           verify the pushed pack on the host (git-pack + real git),
-//!           then re-verify target.img on the host
+//!           + NETINST_OK, then re-verify target.img on the host
 //!   smoke-ssh  boot TWO VMs in one container: the first runs the sshd
 //!           from its disk, the second authenticates and execs through
 //!           QEMU's hostfwd (SSHD_OK + SSHD_EXEC_OK)
-//!   smoke-git  boot the real user-git ELF; assert spawn/wait/IPC plus
-//!           foreign-PID socket denial and stale generations
 //!   run     build + iso + boot interactively (serial on stdio; keys
 //!           can also be injected via the printed monitor address)
 //!   lowmem       the desktop on a machine with little memory, and a program
@@ -40,7 +36,7 @@
 //! falls back to the same container (Homebrew can't build QEMU on macOS 13).
 
 // The crate root's shared prelude. The sibling submodules (`build`, `qemu`,
-// `desktop`, `wmtest`, `log`, `production`, `stdhello_test`, `disk`, `git`,
+// `desktop`, `wmtest`, `log`, `production`, `stdhello_test`, `disk`,
 // `mocks`) reach these through `use super::*`, so after the lane split the
 // std surface they depend on stays exported here instead of being stranded in
 // whichever lane used to import it.
@@ -68,11 +64,8 @@ mod driver_module;
 mod driver_service;
 mod exit_guard;
 mod f15_pins;
-mod git;
-mod git_real;
 mod gpui_font_guard;
 mod hwauto_pins;
-mod install_pins;
 mod isolation_pins;
 mod lane_common;
 mod lane_install;
@@ -99,7 +92,7 @@ mod visual_pins;
 mod wmtest;
 
 // Every crate-root name the pre-existing submodules inherit through
-// `use super::*` (and `git_real` through `crate::`) is re-exported here, so the
+// `use super::*` is re-exported here, so the
 // lane split leaves all of their call sites untouched.
 pub(crate) use build::iso;
 pub(crate) use build::{build_kernel, build_user, check, iso_inner};
@@ -109,8 +102,7 @@ pub(crate) use disk::{DISK_IMAGE_BYTES, README_CONTENT, write_disk_image};
 #[cfg(test)]
 pub(crate) use lane_common::checkout_hash;
 pub(crate) use lane_common::{
-    INSTALL_TIMEOUT, boot_assert, drive_vm, is_guest_halt, monitor_port, monitor_port_n,
-    spawn_line_reader, vm_container,
+    INSTALL_TIMEOUT, is_guest_halt, monitor_port, monitor_port_n, spawn_line_reader, vm_container,
 };
 pub(crate) use lane_smoke::smoke;
 pub(crate) use lane_ssh::{INTEROP_KEY_FILE, generate_ssh_smoke_keys, parse_openssh_ed25519};
@@ -130,7 +122,7 @@ const TOOLS_IMAGE: &str = "reemplazo-tools";
 
 /// The user-facing subcommand list; the usage line and the dispatch `match`
 /// below must agree (pinned by `usage_lists_every_dispatch_word`).
-const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smoke-user|smoke-git|smoke-git-real|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-desktop-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|lowmem|smoke-desktop-install|smoke-drivers|smoke-driver-load|smoke-trial|smoke-dualboot|iso-temporary|videotest|wmtest|stdhello-test|stdsrc|stdharness|provisionlog|readlog|logtest>";
+const USAGE: &str = "usage: cargo xtask <check|build|user|iso|iso-user|smoke|smoke-user|smoke-production|smoke-install|smoke-q35|smoke-urepo|smoke-ssh|smoke-desktop-ssh|smoke-netinstall-real|run|hwtest|demo|shelltest|desktoptest|lowmem|smoke-desktop-install|smoke-drivers|smoke-driver-load|smoke-trial|smoke-dualboot|iso-temporary|videotest|wmtest|stdhello-test|stdsrc|stdharness|provisionlog|readlog|logtest>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -147,7 +139,6 @@ fn main() {
         "build" => build_kernel(&root),
         "user" => build_user(&root),
         "smoke-user" => lane_user::smoke_user(&root),
-        "smoke-git" => git::smoke_git(&root),
         "smoke-production" => production::smoke_production(&root),
         "demo" => lane_user::demo_qemu(&root),
         "shelltest" => lane_user::shelltest(&root),
@@ -173,7 +164,6 @@ fn main() {
         "smoke-urepo" => lane_install::smoke_urepo(&root),
         "smoke-ssh" => lane_ssh::smoke_ssh(&root),
         "smoke-desktop-ssh" => desktop::remote::smoke_desktop_ssh(&root),
-        "smoke-git-real" => git_real::smoke_git_real(&root),
         "smoke-netinstall-real" => lane_install::smoke_netinstall_real(&root),
         "run" => lane_smoke::run(&root),
         "hwtest" => lane_user::hwtest(&root),
@@ -231,8 +221,6 @@ mod tests {
             "iso-user",
             "smoke",
             "smoke-user",
-            "smoke-git",
-            "smoke-git-real",
             "smoke-production",
             "smoke-install",
             "smoke-q35",

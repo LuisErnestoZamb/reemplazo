@@ -5,7 +5,7 @@
 //! 2. Add `"smoke-production" => production::smoke_production(&root),` to the command match.
 //!
 //! This module deliberately does not use `qemu_invocation`: that helper always
-//! creates chat/push/payload mocks and attaches slirp. The production proof
+//! creates chat/payload mocks and attaches slirp. The production proof
 //! builds a minimal ISO, attaches no disks, starts no mocks, and uses `-nic
 //! none` with an e1000 so the existing shell has its required local NIC without
 //! any outbound network path.
@@ -53,13 +53,10 @@ const FORBIDDEN_OUTPUT: &[&str] = &[
     "dns:",
     "dhcp:",
     "tls:",
-    "git:",
     "ssh:",
     "chat:",
     "payload.tar",
     ":8080",
-    ":8090",
-    ":8091",
     ":8097",
     ":8098",
     ":8099",
@@ -70,7 +67,6 @@ const FORBIDDEN_OUTPUT: &[&str] = &[
     "TCP_OK",
     "TLS_OK",
     "HTTP_OK",
-    "GIT_",
     "SSH_",
     "SSHD_",
     "INT_OK",

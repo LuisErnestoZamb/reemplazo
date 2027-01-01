@@ -1,8 +1,7 @@
 //! FAT filesystem — installer milestones FS1 (`FAT_OK`), FS2
-//! (`FS_WRITE_OK`) and FS3 (`FS_TREE_OK`), plus the full-tree git
-//! checkout write target (`GIT_CHECKOUT_OK`).
+//! (`FS_WRITE_OK`) and FS3 (`FS_TREE_OK`).
 //!
-//! Four pieces:
+//! Two pieces:
 //!
 //! - [`BlockDisk`], the block adapter: the block layer's sector reads
 //!   *and writes* behind `fat::BlockDevice`'s byte-range interface —
@@ -21,11 +20,6 @@
 //!   re-check `/README.TXT`, print `FS_WRITE_OK`; then (FS3) create a
 //!   nested long-name tree, re-mount and read it back, print
 //!   `FS_TREE_OK`.
-//! - [`checkout_tree`] + [`read_back`], G3/G4's disk write target:
-//!   write the fetched repo's **whole** tree (directories created as
-//!   needed, long names through the LFN writer), then re-mount and read
-//!   back a root file and a nested file (the `GIT_CHECKOUT_OK` proof in
-//!   `crate::git_fetch`).
 //!
 //! ## Fail-closed, silent-when-absent
 //!
@@ -59,7 +53,6 @@
 //! the FS2 payloads.
 
 use crate::ata;
-use alloc::vec::Vec;
 
 /// Files are read in a fixed buffer sized to the expected content —
 /// `prove`'s proof is "exactly these bytes", so anything larger is a
@@ -84,10 +77,6 @@ const TREE_LONG_PATH: &str = "/sub/dir/deep/nested-long-name-file.txt";
 const TREE_LONG_CONTENT: &[u8] = b"reemplazo fs tree ok: nested long name\n";
 const TREE_83_PATH: &str = "/SUB/DIR/PLAIN.TXT";
 const TREE_83_CONTENT: &[u8] = b"reemplazo fs tree ok: nested 8.3\n";
-
-/// Longest UTF-8 path the checkout builds (the git walk caps paths at
-/// 255 bytes; this leaves room for the leading `/`).
-const TREE_PATH_CAP: usize = 512;
 
 /// The kernel's ATA drive as a cached `fat::BlockDevice`.
 ///
@@ -364,69 +353,6 @@ fn read_check<D: fat::BlockDevice + ?Sized>(fs: &fat::Fat16<'_, D>, path: &str, 
             expected.len()
         );
         crate::halt();
-    }
-}
-
-/// Write the fetched repo's **whole** tree into the FAT16 volume
-/// (milestone FS3/G4): one mount, one `write_file_all` per blob —
-/// directories are created as needed (`mkdir -p` semantics) and long
-/// names go through the LFN writer — returning `(written, skipped)`.
-/// `skipped` counts names this crate still cannot represent: a path
-/// longer than [`TREE_PATH_CAP`], invalid UTF-8 (git tree names are
-/// bytes), or a `fat::Error::Path`/`InvalidName`/`NameConflict` refusal.
-/// Every other failure (mount, I/O, disk full) is `FATAL: fs:` — a
-/// checkout that silently drops a write would be a lying checkout.
-pub(crate) fn checkout_tree(dev: &ata::Disk, files: &[(Vec<u8>, &[u8])]) -> (usize, usize) {
-    let stamp = stamp();
-    let disk = BlockDisk::new(dev);
-    let fs = mount_or_fatal(&disk);
-    let (mut written, mut skipped) = (0usize, 0usize);
-    let mut path = [0u8; TREE_PATH_CAP];
-    for (name, data) in files {
-        let Some(len) = name.len().checked_add(1) else {
-            skipped += 1;
-            continue;
-        };
-        if len > path.len() {
-            skipped += 1;
-            continue;
-        }
-        path[0] = b'/';
-        let Some(dst) = path.get_mut(1..len) else {
-            skipped += 1;
-            continue;
-        };
-        dst.copy_from_slice(name);
-        let path_str = match core::str::from_utf8(&path[..len]) {
-            Ok(path) => path,
-            Err(_) => {
-                skipped += 1;
-                continue;
-            }
-        };
-        match fs.write_file_all(path_str, data, stamp) {
-            Ok(()) => written += 1,
-            Err(fat::Error::InvalidName)
-            | Err(fat::Error::NameConflict)
-            | Err(fat::Error::Path) => skipped += 1,
-            Err(e) => fatal(e),
-        }
-    }
-    (written, skipped)
-}
-
-/// Re-mount from scratch and read `path` back into `out` (the G3
-/// checkout proof). A fresh mount means the bytes can only come from
-/// the device; any failure is `FATAL: fs:`.
-pub(crate) fn read_back(dev: &ata::Disk, path: &str, out: &mut [u8]) -> usize {
-    let disk = BlockDisk::new(dev);
-    let fs = match fat::Fat16::mount(&disk) {
-        Ok(fs) => fs,
-        Err(e) => fatal(e),
-    };
-    match fs.read_file(path, out) {
-        Ok(n) => n,
-        Err(e) => fatal(e),
     }
 }
 

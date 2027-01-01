@@ -700,18 +700,6 @@ impl Disk {
             Disk::PciIde(_) => "pci-ide",
         }
     }
-
-    /// The legacy-IDE drive behind this disk, if any. The S5 key-file
-    /// reader and G3's checkout adapter still take `&Drive` (their
-    /// modules are IDE-only by design: `smoke-ssh` attaches IDE disks
-    /// and the checkout proof is the IDE path's), so a source disk that
-    /// came through AHCI simply has no key file and no extra checkout.
-    pub(crate) fn ide(&self) -> Option<&Drive> {
-        match self {
-            Disk::Ide(drive) => Some(drive),
-            Disk::Ahci(_) | Disk::PciIde(_) => None,
-        }
-    }
 }
 
 /// Every disk of the machine with the id the user types: `ide0`/`ide1`,

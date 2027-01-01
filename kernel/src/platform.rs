@@ -208,7 +208,6 @@ pub enum ExternalService {
     Slirp,
     GitHub,
     ChatMocks,
-    PushMock,
     PayloadMock,
     InstallerDiskFixtures,
     SshDiskFixtures,
@@ -289,7 +288,6 @@ const INSTALLER_PROOFS: &[ExternalService] = &[
     ExternalService::Slirp,
     ExternalService::GitHub,
     ExternalService::ChatMocks,
-    ExternalService::PushMock,
     ExternalService::PayloadMock,
     ExternalService::InstallerDiskFixtures,
 ];
@@ -297,7 +295,6 @@ const SSH_PROOFS: &[ExternalService] = &[
     ExternalService::Slirp,
     ExternalService::GitHub,
     ExternalService::ChatMocks,
-    ExternalService::PushMock,
     ExternalService::PayloadMock,
     ExternalService::SshDiskFixtures,
     ExternalService::SshPeerAndOpenSSH,

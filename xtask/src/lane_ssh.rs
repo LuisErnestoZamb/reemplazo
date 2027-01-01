@@ -2,7 +2,7 @@
 //! The server VM runs the sshd (`user/sshd`); its clients are the
 //! kernel's own SSH client in the other VM and the container's **real**
 //! OpenSSH. Here are also the key material both VMs are built from and the
-//! serial predicate that keeps installer/push output out of the lane.
+//! serial predicate that keeps installer output out of the lane.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -109,7 +109,7 @@ pub(crate) fn smoke_ssh(root: &Path) -> bool {
 /// Build the SSH lane's two ordinary FAT16 key volumes. Keeping both actual
 /// call sites in one helper lets the host suite prove that neither volume can
 /// reacquire the installer source magic: a marked volume would run the
-/// checkout/store/push proofs in both VMs, which this lane explicitly forbids.
+/// installer's proofs in both VMs, which this lane explicitly forbids.
 pub(crate) fn write_ssh_smoke_volumes(
     server_disk: &Path,
     client_disk: &Path,
@@ -636,7 +636,7 @@ pub(crate) fn run_wrong_key(container: &str, port: &str) -> bool {
     }
 }
 
-/// The client VM's chain: its normal boot still resolves/fetches GitHub
+/// The client VM's chain: its normal boot still resolves GitHub
 /// (DNS_OK, SSH_KEX_OK), then the S5 leg prints SSHD_OK after auth and
 /// SSHD_EXEC_OK after the exec output came back.
 pub(crate) const SSH_CLIENT_MARKERS: [&str; 4] =
@@ -663,28 +663,24 @@ pub(crate) const SSHD_HOST_PORT: u16 = 2223;
 /// The server's banner, sent before its KEXINIT.
 pub(crate) const SSHD_BANNER: &[u8] = b"SSH-2.0-reemplazo_0.1\r\n";
 
-/// Output that proves an SSH-lane VM ran installer or push work. The lane's
+/// Output that proves an SSH-lane VM ran installer work. The lane's
 /// volumes are ordinary key volumes, so none of these strings is legitimate in
 /// either serial stream. `NETINST_OK` precedes `INST_OK` because the former
 /// contains the latter; reporting the more specific marker keeps failures
-/// actionable. Network/git-fetch markers (`E1000_OK`, `NET_OK`, `PING_OK`,
-/// `DHCP_OK`, `DNS_OK`, `TCP_OK`, `TLS_OK`, `HTTP_OK`, `GIT_LSREMOTE_OK`,
-/// `GIT_FETCH_OK`, and `AHCI_OK`) are intentionally absent: they are valid in
+/// actionable. Network markers (`E1000_OK`, `NET_OK`, `PING_OK`,
+/// `DHCP_OK`, `DNS_OK`, `TCP_OK`, `TLS_OK`, `HTTP_OK`, and
+/// `AHCI_OK`) are intentionally absent: they are valid in
 /// this lane and must never be rejected.
-pub(crate) const SSH_FORBIDDEN_SERIAL_MARKERS: [&str; 10] = [
-    "git: push:",
+pub(crate) const SSH_FORBIDDEN_SERIAL_MARKERS: [&str; 6] = [
     "BLK_OK",
     "FAT_OK",
     "FS_WRITE_OK",
     "FS_TREE_OK",
-    "GIT_CHECKOUT_OK",
-    "GIT_STORE_OK",
-    "GIT_PUSH_OK",
     "NETINST_OK",
     "INST_OK",
 ];
 
-/// Return the first forbidden installer/push string in one captured serial
+/// Return the first forbidden installer string in one captured serial
 /// stream. Both the lane and its hostile-input tests call this exact predicate,
 /// so the tests cannot pass against a different rule from the live assertion.
 pub(crate) fn forbidden_ssh_serial_marker(serial: &str) -> Option<&'static str> {
@@ -695,7 +691,7 @@ pub(crate) fn forbidden_ssh_serial_marker(serial: &str) -> Option<&'static str> 
 }
 
 /// Budget for the whole two-VM exchange (both boots + KEX + auth +
-/// exec). The client's own boot chain (GitHub TLS/git/ssh) is the bulk.
+/// exec). The client's own boot chain (GitHub TLS/ssh) is the bulk.
 pub(crate) const SSH_SMOKE_TIMEOUT: Duration = Duration::from_secs(90);
 /// The OpenSSH interop phase's own budget: it starts only after VM2's
 /// chain finished, and retries `ssh` while the server is still closing
@@ -1171,9 +1167,6 @@ pub(crate) fn run_two_vm_ssh(
         eprintln!("xtask: smoke-ssh: cannot write the chat mock: {e}");
         return false;
     }
-    // Deliberately no push responses and no push-capture cleanup: :8090 and
-    // :8091 stay closed in this lane, so any installer/push regression fails
-    // loudly instead of occasionally serialising behind a responder.
     let container = vm_container(root, "smoke-ssh");
     rm_container(&container); // stale VM from a killed session
     if !sh(root, "docker", &["build", "-t", TOOLS_IMAGE, "tools"]) {
@@ -1370,14 +1363,10 @@ pub(crate) fn run_two_vm_ssh(
         );
     }
     if let Some(marker) = client_forbidden {
-        eprintln!(
-            "smoke-ssh: FAIL — client serial contains forbidden installer/push output {marker:?}"
-        );
+        eprintln!("smoke-ssh: FAIL — client serial contains forbidden installer output {marker:?}");
     }
     if let Some(marker) = server_forbidden {
-        eprintln!(
-            "smoke-ssh: FAIL — server serial contains forbidden installer/push output {marker:?}"
-        );
+        eprintln!("smoke-ssh: FAIL — server serial contains forbidden installer output {marker:?}");
     }
     for line in &collected {
         eprintln!("smoke-ssh| {line}");
@@ -1575,10 +1564,7 @@ pub(crate) fn run_openssh_sh(container: &str, port: &str) -> bool {
 /// The A3/A5 chat mock without the `exec` tail: the two-VM script needs
 /// it in the background beside the server VM (same five connections
 /// per port, same `/iso` response files — VM2 is the only VM that
-/// posts; `:8098` keeps the A4 SSE proof alive on both VMs). Both VMs boot
-/// ordinary, unmarked key volumes and push nothing. There is deliberately no
-/// G6 push responder here: `:8090` and `:8091` stay closed so a reintroduced
-/// push fails immediately instead of racing a serial mock.
+/// posts; `:8098` keeps the A4 SSE proof alive on both VMs).
 pub(crate) fn mock_loop_prefix() -> String {
     "for i in 1 2 3 4 5; do \
      nc -l -s 127.0.0.1 -p 8099 < /iso/chat-mock-response.txt > /dev/null 2>&1 || true; \
@@ -1625,7 +1611,6 @@ mod tests {
     use super::*;
     use std::io::Read;
 
-    use crate::mocks;
     use crate::{checkout_hash, repo_root};
 
     /// Pin the two *actual* volume-builder call sites used by `smoke_ssh`, not
@@ -1696,33 +1681,17 @@ mod tests {
     }
 
     /// The script asserted here is the same function `run_two_vm_ssh` invokes.
-    /// The install lane uses `mocks::mock_loop`; its push pair must remain.
     #[test]
-    fn ssh_mock_script_excludes_push_ports_and_install_script_retains_them() {
+    fn ssh_mock_script_serves_both_chat_ports() {
         let ssh_script = mock_loop_prefix();
-        for port in ["8090", "8091"] {
-            assert!(
-                !ssh_script.contains(port),
-                "smoke-ssh mock script unexpectedly contains push port {port}: {ssh_script}"
-            );
-        }
         assert!(ssh_script.contains("-p 8099"));
         assert!(ssh_script.contains("-p 8098"));
-
-        let install_script = mocks::mock_loop();
-        for port in ["8090", "8091"] {
-            assert!(
-                install_script.contains(&format!("-p {port}")),
-                "smoke-install lost its push responder on port {port}"
-            );
-        }
     }
 
     /// Hostile serial input goes through the lane's own predicate. Every
-    /// forbidden string is independently rejected, including the four shapes
-    /// that originally hid behind the two-push setup.
+    /// forbidden string is independently rejected.
     #[test]
-    fn ssh_serial_rejects_git_push_and_every_installer_marker() {
+    fn ssh_serial_rejects_every_installer_marker() {
         for marker in SSH_FORBIDDEN_SERIAL_MARKERS {
             let serial = format!("BOOT_OK\nsmoke| {marker}\nSSHD_OK\n");
             assert_eq!(
@@ -1734,7 +1703,7 @@ mod tests {
     }
 
     /// The negative gate must not reject the SSH lane's legitimate network,
-    /// fetch, boot, client, server, or OpenSSH-interop evidence.
+    /// boot, client, server, or OpenSSH-interop evidence.
     #[test]
     fn ssh_serial_accepts_all_allowed_markers() {
         let allowed = [
@@ -1755,8 +1724,6 @@ mod tests {
             "TCP_OK",
             "TLS_OK",
             "HTTP_OK",
-            "GIT_LSREMOTE_OK",
-            "GIT_FETCH_OK",
             "SSH_KEXINIT_OK",
             "SSH_KEX_OK",
             "SSHD_LISTEN_OK",
