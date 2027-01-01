@@ -27,9 +27,9 @@
 //! `EFAULT` for a refused user buffer, `EPERM` for a path escape, a path that
 //! the process may not use ([`access`]) or a permission violation, `ENOMEM` when
 //! there is no memory for one more open file, `ENOSPC` for a write that the file
-//! cannot hold, `ENOSYS` for an unowned number.
-//! `EEXIST`, `ENOTDIR` and `ENOTEMPTY` are for exclusive create and for
-//! directories.
+//! cannot hold or a new file or directory that the volume cannot, `ENOSYS` for an
+//! unowned number. `EEXIST`, `ENOTDIR` and `ENOTEMPTY` are for exclusive create and
+//! for directories.
 
 use core::ptr::addr_of_mut;
 

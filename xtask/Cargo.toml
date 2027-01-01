@@ -45,6 +45,8 @@ aiwire = { path = "../aiwire" }
 sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
+# `vfs.rs` of the kernel, which some tests run as it is, asks it for a free slot.
+fdtable = { path = "../fdtable" }
 # The kernel's side of the IPC handle, compared with `userlib::ipc_handle`.
 proctable = { path = "../proctable" }
 # The ABI guard calls the pure user-side helpers directly. `ipc_handle`'s

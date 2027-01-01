@@ -120,7 +120,7 @@ lists the errno values the handler can actually return.
 | 7 | `vga_clear` | — | `0` | `-13` `EPERM` |
 | 8 | `vga_flush` | — | `0` | `-13` `EPERM` |
 | 9 | `vga_peek` | `x: u64, y: u64` | `glyph \| (attr << 8)` | `-1` `EINVAL`, `-13` `EPERM` |
-| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST` |
+| 10 | `open` | `path: *const u8, path_len: u64, flags: u64` | tagged fd (`0x4000_0000 \| index`) | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST`, `-28` `ENOSPC` |
 | 11 | `close` (fs) | `fd: u64` | `0` | `-1` `EINVAL`, `-5` `EIO` |
 | 12 | `fs_read` | `fd: u64, buf: *mut u8, len: u64` | bytes read | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 13 | `fs_write` | `fd: u64, buf: *const u8, len: u64` | bytes written | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM`, `-28` `ENOSPC` |
@@ -195,7 +195,7 @@ lists the errno values the handler can actually return.
 | 88 | `kernel_log_read` | `seq: u64, buf: *mut u8, len: u64` | bytes written (whole records), `0` when no line is newer | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 89 | `fs_grant` | `pid: u64, root: *const u8, root_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 90 | `fs_revoke` | `pid: u64, root: *const u8, root_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
-| 91 | `fs_mkdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST`, `-20` `ENOTDIR` |
+| 91 | `fs_mkdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST`, `-20` `ENOTDIR`, `-28` `ENOSPC` |
 | 92 | `fs_rmdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-16` `EBUSY`, `-20` `ENOTDIR`, `-39` `ENOTEMPTY` |
 | 93 | `thread_detach` | `tid: u32` | `0` | `-1` `EINVAL` |
 | 94 | `spawn_stdio` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64, stdio: *const u8, stdio_len: u64` | pid | those of `spawn_path`, and `-12` `ENOMEM` when a pipe or a file is passed and no memory is left for an owner |
@@ -246,8 +246,9 @@ the table above records.
   (`kernel/src/userland/vfs.rs::validate_path`), and so does one that the
   process may not use (89). A name that is not there, without `O_CREAT`, or a
   parent directory that is not there, is `ENOENT`, which `std` reads as
-  `io::ErrorKind::NotFound`. No number of open files is fixed, for a program or for
-  all of them: the table grows, and `ENOMEM` means that the kernel's heap has no
+  `io::ErrorKind::NotFound`. A new file takes one of the volume's 32 slots, and
+  `ENOSPC` means that none is free; a file that is there still opens. No number of
+  open files is fixed, for a program or for all of them: the table grows, and `ENOMEM` means that the kernel's heap has no
   memory left for programs. Then no file was made or truncated. The fd is the lowest free
   place of the one table, so a closed number is given out again at once, also to
   another process; a number is only good for the process that got it.
@@ -626,7 +627,7 @@ the table above records.
   person's yes in the desktop's question, which a program asks for with a message
   (`user/app/src/protocol.rs`), and lasts until the program ends.
 - **91 `fs_mkdir` and 92 `fs_rmdir`** take the paths of `open`. A directory takes
-  one of the volume's 32 slots, and `fs_mkdir` is `EPERM` when none is free. Its
+  one of the volume's 32 slots, and `fs_mkdir` is `ENOSPC` when none is free. Its
   parent has to exist (`ENOENT`), except `/APP` and `/APP/<NAME>`, which the kernel
   makes on the way as it does for a file. `fs_rmdir` removes an empty directory:
   `ENOTEMPTY` when anything is below it, `EBUSY` while any process has it open.
@@ -770,7 +771,7 @@ the table above records.
 | `-16` | `EBUSY` | `kernel/src/userland/spawn.rs` | no requested child status is currently reapable (`waitpid`/`wait_any`), or a process has the directory open (`fs_rmdir`), or nothing else (`spawn_stdio` no longer refuses an end for its owners) |
 | `-17` | `EEXIST` | `kernel/src/userland/syscall.rs` | the name is taken (`open` with `O_EXCL`, `fs_mkdir`) |
 | `-20` | `ENOTDIR` | `kernel/src/userland/syscall.rs` | a file is where a directory must be (`fs_mkdir`, `fs_rmdir`) |
-| `-28` | `ENOSPC` | `kernel/src/userland/syscall.rs` | the file cannot hold what the write has; nothing was written (`fs_write`, and `write` when the stream is a file) |
+| `-28` | `ENOSPC` | `kernel/src/userland/syscall.rs` | the file cannot hold what the write has; nothing was written (`fs_write`, and `write` when the stream is a file); or the volume has no slot for a new file or directory (`open`, `fs_mkdir`) |
 | `-38` | `ENOSYS` | `kernel/src/userland/syscall.rs` | unknown syscall number |
 | `-39` | `ENOTEMPTY` | `kernel/src/userland/syscall.rs` | the directory has something in it (`fs_rmdir`) |
 

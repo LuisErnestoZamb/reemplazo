@@ -1779,6 +1779,7 @@ dependencies = [
  "driver-wire",
  "ed25519-dalek",
  "fat",
+ "fdtable",
  "filestore",
  "fontkit",
  "gptwire",

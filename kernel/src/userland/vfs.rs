@@ -18,6 +18,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
+use fdtable::files;
 use mmpolicy::access;
 use mmpolicy::remote::ROOT;
 
@@ -366,7 +367,8 @@ pub fn lookup(path: &[u8]) -> Result<usize, i64> {
 
 /// Create a new file slot. Only `Open(O_CREAT)` reaches this; the parent
 /// must be an existing directory (or the volume root), or that of a program's
-/// own files. A path whose parent is a file is refused with `EPERM`.
+/// own files. A path whose parent is a file is refused with `EPERM`, and any new
+/// one with `ENOSPC` when no slot is free.
 pub fn create(path: &[u8]) -> Result<usize, i64> {
     init();
     validate_path(path)?;
@@ -401,16 +403,13 @@ fn make(path: &[u8], kind: Kind) -> Result<usize, i64> {
             return Err(EPERM);
         }
     }
-    for slot in SLOTS.iter() {
-        if slot.used.load(Ordering::Relaxed) == 0 {
-            slot.store_path(path);
-            slot.kind.store(kind as u8, Ordering::Relaxed);
-            slot.len.store(0, Ordering::Relaxed);
-            slot.used.store(1, Ordering::Relaxed);
-            return find(path).ok_or(EINVAL);
-        }
-    }
-    Err(EPERM) // volume full — bounded by MAX_FILES
+    let used = SLOTS.iter().map(|s| s.used.load(Ordering::Relaxed) != 0);
+    let slot = &SLOTS[files::free_slot(used)?];
+    slot.store_path(path);
+    slot.kind.store(kind as u8, Ordering::Relaxed);
+    slot.len.store(0, Ordering::Relaxed);
+    slot.used.store(1, Ordering::Relaxed);
+    find(path).ok_or(EINVAL)
 }
 
 /// Refuse a path that tries to leave its volume through a file slot.
@@ -487,6 +486,7 @@ pub fn unlink(path: &[u8]) -> Result<(), i64> {
 
 /// Create an empty directory; its parent must be there. A program's own
 /// directory, and the one that holds those, are made on the way, as for a file.
+/// `ENOSPC` when no slot is free.
 pub fn mkdir(path: &[u8]) -> Result<usize, i64> {
     init();
     validate_path(path)?;
