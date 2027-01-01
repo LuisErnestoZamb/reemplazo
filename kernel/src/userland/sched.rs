@@ -61,7 +61,7 @@ static mut SAVED_IDLE_FRAME: [u8; core::mem::size_of::<InterruptFrame>()] =
 /// Set by the boot mode a person uses, the desktop: when its
 /// ring-3 process ends, the machine reboots instead of running the boot
 /// proofs, whose last step halts by design. Off everywhere else, so
-/// `smoke-user` and `smoke-git` keep their chains.
+/// `smoke-user` keeps its chain.
 static REBOOT_ON_EXIT: AtomicBool = AtomicBool::new(false);
 
 /// Make the end of the boot process's life reboot the machine.

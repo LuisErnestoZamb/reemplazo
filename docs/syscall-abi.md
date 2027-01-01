@@ -271,8 +271,8 @@ the table above records.
   `EFAULT` then. One thread at a time uses the network that
   way: `sock_send` and the other calls that do not wait answer `EAGAIN` until it
   is done, and the calls that do wait take their turn.
-- **22 `spawn`** resolves only the one registered executable, `/GIT.ELF`
-  (`kernel/src/userland/spawn.rs::GIT_IMAGE`); an unknown path is `EINVAL`, not a
+- **22 `spawn`** resolves only the one registered executable, `/CHILD.ELF`
+  (`kernel/src/userland/spawn.rs::CHILD_IMAGE`); an unknown path is `EINVAL`, not a
   silent fallback to whatever image happens to be staged.
 - **23 `waitpid`** is a bounded poll: an alive child is `-16` (`EBUSY`) unless
   `WNOHANG` is set, in which case the call returns `0`.
@@ -508,7 +508,7 @@ the table above records.
   at EOF; writes may be short, return `EAGAIN` when full, and return `EPERM`
   after every reader closes.
 - **61 `spawn_path`** starts, in this order: a program of the store when the path
-  begins with `/APPS/`, a boot module (`/GIT.ELF`, `/INIT.ELF`), or a file of the
+  begins with `/APPS/`, a boot module (`/CHILD.ELF`, `/INIT.ELF`), or a file of the
   user volume. The store is read-only and apart from the user's files, which never
   stand in for a program: `/APPS/<NAME>.ELF`, with a name of 1 to 8 `A-Z` and
   `0-9`, comes from the boot module `apps` (a ustar archive), or without that

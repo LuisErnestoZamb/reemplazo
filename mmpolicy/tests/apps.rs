@@ -70,7 +70,7 @@ fn only_the_exact_path_form_names_a_program() {
         "/APPS/DRIVERS.elf",
         "/APPS/drivers.ELF",
         "/APPS/X/Y.ELF",
-        "/APPS/../GIT.ELF",
+        "/APPS/../CHILD.ELF",
         "/APPS/A.ELF.ELF",
         "/apps/DRIVERS.ELF",
         "/DRIVERS.ELF",
@@ -85,7 +85,7 @@ fn everything_below_the_directory_belongs_to_the_store() {
     for inside in ["/APPS/A.ELF", "/APPS/a.elf", "/APPS/X/Y"] {
         assert!(in_store(inside.as_bytes()), "{inside}");
     }
-    for outside in ["/APPS", "/APPSX/A.ELF", "/GIT.ELF", "/DOC/APPS/A.ELF"] {
+    for outside in ["/APPS", "/APPSX/A.ELF", "/CHILD.ELF", "/DOC/APPS/A.ELF"] {
         assert!(!in_store(outside.as_bytes()), "{outside}");
     }
 }

@@ -32,7 +32,7 @@ use super::slots;
 use super::syscall::{EINVAL, EPERM};
 use super::userptr;
 
-// --- Stable syscall numbers (mirrored in `user/git`'s private ABI) --------
+// --- Stable syscall numbers (mirrored in `userlib`) ------------------------
 /// `IpcSend(handle: u64, buf: *const u8, len: u64) -> i64`
 pub const NR_IPC_SEND: u64 = 25;
 /// `IpcRecv(buf: *mut u8, len: u64) -> i64`

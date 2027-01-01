@@ -143,7 +143,7 @@ pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 34] = [
 ];
 
 /// The examples of `user/stdpal` in the std step's image, and the module file of
-/// each. The kernel boots `init` and leaves `hello` to be started as `/GIT.ELF`.
+/// each. The kernel boots `init` and leaves `hello` to be started as `/CHILD.ELF`.
 const SMOKE_USER_STD_MODULES: [(&str, &str); 2] =
     [("std-smoke", "init.elf"), ("std-rt", "hello.elf")];
 
@@ -211,7 +211,7 @@ pub(crate) fn smoke_user(root: &Path) -> bool {
 /// the only accepted script) and the ISA scan before the ELF is written
 /// as the `init` module, which the kernel boots before `hello`. The `hello`
 /// slot gets `examples/std-rt.rs`, a program with an ordinary `fn main` that
-/// the consumer starts as `/GIT.ELF`. The ISO is then restaged with the
+/// the consumer starts as `/CHILD.ELF`. The ISO is then restaged with the
 /// network-free `demo` flag — the same flag `iso_stdhello` uses — and
 /// reassembled by `grub-mkrescue` in the tools container, because a
 /// module added after `grub-mkrescue` is not in the image (the build.rs

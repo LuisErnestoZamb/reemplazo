@@ -10,7 +10,7 @@
 //! there is no implicit context switch inside a syscall.
 //!
 //! `Waitpid(pid, opts)` is a bounded poll: it returns [`EBUSY`] (`-16`) while
-//! the child is alive, and the `user/git` wrapper loops with `Yield` until the
+//! the child is alive, and its caller loops with `Yield` until the
 //! child terminates. Each exited child can be reaped only once. `Kill(0)` is
 //! `Exit(0)` (`syscall_hook` routes it there) and never returns. Every termination releases the process's owned resources
 //! before publishing its waitable status.
@@ -46,7 +46,7 @@ use super::vfs;
 use crate::memory::{self, USER_END, UserMapError};
 use mmpolicy::stack::{self, Stack};
 
-// --- Stable syscall numbers (mirrored in `user/git`'s private ABI) --------
+// --- Stable syscall numbers (mirrored in `userlib`) ------------------------
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
 pub const NR_SPAWN: u64 = 22;
 /// `Waitpid(pid: u32, opts: u64) -> exit_code`
@@ -91,11 +91,11 @@ pub const EBUSY: i64 = -16;
 /// Non-blocking `Waitpid`: return `0` instead of [`EBUSY`].
 pub const WNOHANG: u64 = 1;
 
-/// The only executable the smoke's user volume carries. The ISO stages the
-/// `user/git` ELF as the `hello` multiboot module, which is the single image
-/// the U1 loader captures — spawning again with the same image is what makes
-/// parent and child share one code base while keeping separate PCBs/CR3s.
-pub const GIT_IMAGE: &[u8] = b"/GIT.ELF";
+/// The name of the boot module `hello`, whatever program the image stages
+/// there. In the first boot of `smoke-user` that is `user/net`, which starts
+/// itself again: parent and child share one code base with separate PCBs/CR3s.
+/// In the std boot it is `std-rt`, the child that `std-smoke` starts.
+pub const CHILD_IMAGE: &[u8] = b"/CHILD.ELF";
 /// UAL-9 multi-ELF init: the init ELF module name (captured as `init`).
 pub const INIT_IMAGE: &[u8] = b"/INIT.ELF";
 
@@ -583,7 +583,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, argv_ptr: u64, argv_len: u64) -> i64 
     // Only registered executable module names are spawnable (UAL-9
     // multi-ELF init substrate: hello + init). An unknown path is a lookup
     // failure, not a silent fallback to whatever module was staged.
-    let raw = if path == GIT_IMAGE {
+    let raw = if path == CHILD_IMAGE {
         super::module::hello_bytes()
     } else if path == INIT_IMAGE {
         super::module::init_bytes()
@@ -828,7 +828,7 @@ fn spawn_path(
     }
 
     // Boot-module names are also accepted so spawn_path is a superset of spawn.
-    let raw_module = if path == GIT_IMAGE {
+    let raw_module = if path == CHILD_IMAGE {
         super::module::hello_bytes()
     } else if path == INIT_IMAGE {
         super::module::init_bytes()
