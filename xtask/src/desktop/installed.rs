@@ -94,7 +94,9 @@ const CASES: [Case; 3] = [
         dhcp: None,
         types: "three-",
         stalls: None,
-        files: "files: 7 loaded from ide0, 1 damaged copies",
+        // Nothing is damaged on this disk: the lane writes no bad sector, so the
+        // count is zero. A damaged copy is reported by the boot check (I3a1, eeb6739).
+        files: "files: 7 loaded from ide0, 0 damaged copies",
         command: None,
         left: &[("/DOC", "")],
     },

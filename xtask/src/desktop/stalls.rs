@@ -11,6 +11,11 @@ use super::*;
 const SLOW_READS: &str = "0 8192 0";
 /// And five for each sector it writes after the first.
 const SLOW_WRITES: &str = "0 0 100";
+/// A save under [`SLOW_WRITES`] takes about one second per sector it writes. The
+/// copy-on-write commit (RZFILE3, I2) writes more sectors than the old store, so
+/// the ordinary wait for a line is too short for it. The program must still wait
+/// during this time ([`others_go_on`]); only the time it may take grows.
+const SLOW_SAVE: Duration = Duration::from_secs(120);
 /// More than any disk does. Taking the limit away instead would make QEMU stop
 /// the machine until the disk is idle, and the lane would measure that.
 const FAST: &str = "0 1000000000000 1000000000000";
@@ -325,7 +330,7 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
     let mark = desk.mark();
     desk.key("ret")?;
     others_go_on(desk, "slow-save", mark, "testapp: saved")?;
-    desk.line(mark, SAVED)?;
+    desk.wait_line(mark, SAVED, SLOW_SAVE)?;
 
     // Its tab is closed in the middle of the next one.
     video::keys(&mut desk.hmp, second)?;
@@ -357,7 +362,7 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
     desk.leave_tab_nearby(1)?;
     desk.back_to_plus()?;
     others_go_on(desk, "left-open", mark, "desktop: closed TESTAPP")?;
-    desk.line(mark, "desktop: closed TESTAPP")?;
+    desk.wait_line(mark, "desktop: closed TESTAPP", SLOW_SAVE)?;
     same_memory("left-open", desk.returned(mark)?, alone)?;
     throttle(desk, FAST)?;
     desk.drivers("after-left-open")?;
