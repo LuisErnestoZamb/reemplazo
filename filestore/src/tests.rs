@@ -15,9 +15,9 @@ const SLOTS: usize = 46;
 
 /// A disk whose power goes after `left` more sectors. Within one write the
 /// sectors land from either end, as a drive's cache may order them.
-struct Ram {
-    bytes: RefCell<Vec<u8>>,
-    left: Cell<usize>,
+pub(crate) struct Ram {
+    pub(crate) bytes: RefCell<Vec<u8>>,
+    pub(crate) left: Cell<usize>,
     backwards: bool,
     /// Written since the last flush.
     cached: Cell<bool>,
@@ -30,7 +30,7 @@ impl Ram {
         Self::of(SECTORS)
     }
 
-    fn of(sectors: u32) -> Self {
+    pub(crate) fn of(sectors: u32) -> Self {
         Self::with(vec![0; sectors as usize * SECTOR], usize::MAX, false)
     }
 
@@ -38,7 +38,7 @@ impl Ram {
         (self.bytes.borrow().len() / SECTOR) as u32
     }
 
-    fn with(bytes: Vec<u8>, left: usize, backwards: bool) -> Self {
+    pub(crate) fn with(bytes: Vec<u8>, left: usize, backwards: bool) -> Self {
         Self {
             bytes: RefCell::new(bytes),
             left: Cell::new(left),

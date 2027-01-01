@@ -564,5 +564,9 @@ pub fn next_to_save(
         .map(|(_, slot)| slot)
 }
 
+pub mod volume;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod volume_tests;
