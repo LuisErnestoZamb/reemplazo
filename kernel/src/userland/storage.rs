@@ -164,6 +164,26 @@ fn usable(id: &str, disk: &'static ata::Disk) -> Option<(Part<'static>, u32)> {
 
 /// The slot table and the mirror, both with `slots` slots. `None` without memory
 /// for them: a part of the files would look like all of them.
+/// Bytes read at a time when a file is checked at boot.
+const CHECK_BYTES: usize = 4096;
+
+/// Whether the whole file can be read from the volume. Nothing is kept.
+fn readable<D: filestore::Disk>(
+    volume: &Volume<'_, D>,
+    path: &[u8],
+    size: u64,
+    buf: &mut [u8],
+) -> bool {
+    let mut at = 0u64;
+    while at < size {
+        match volume.read(path, at, buf) {
+            Ok(n) if n > 0 => at += n as u64,
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn make_tables(slots: usize) -> Option<(Vec<Option<Mirror>>, Vec<bool>)> {
     let bytes = slots.saturating_mul(size_of::<Option<Mirror>>() + 1);
     let mut mirror = Vec::new();
@@ -238,6 +258,8 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
     let mut count = 0;
     let mut slot = 0;
     let mut not_in_memory = 0;
+    let mut damaged = 0;
+    let mut check = vec![0u8; CHECK_BYTES];
     for entry in volume.entries() {
         if entry.path == SESSION {
             continue;
@@ -253,12 +275,19 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
             path: entry.path.clone(),
             dir,
         });
-        // Only the name and the size come now; the bytes load when a program
-        // first needs them (`vfs::ensure`).
-        let restored = match (dir, usize::try_from(entry.size)) {
-            (true, _) => vfs::restore_lazy(slot, vfs::Kind::Dir, &entry.path, 0),
-            (false, Ok(size)) => vfs::restore_lazy(slot, vfs::Kind::File, &entry.path, size),
-            (false, Err(_)) => Err(ENOSPC),
+        // The whole file is read once here and kept nowhere: RZFILE3 has no
+        // checksum per file, so an unreadable one is what "damaged" means.
+        let restored = if !dir && !readable(&volume, &entry.path, entry.size, &mut check) {
+            damaged += 1;
+            Err(EIO)
+        } else {
+            // Only the name and the size come now; the bytes load when a program
+            // first needs them (`vfs::ensure`).
+            match (dir, usize::try_from(entry.size)) {
+                (true, _) => vfs::restore_lazy(slot, vfs::Kind::Dir, &entry.path, 0),
+                (false, Ok(size)) => vfs::restore_lazy(slot, vfs::Kind::File, &entry.path, size),
+                (false, Err(_)) => Err(ENOSPC),
+            }
         };
         match restored {
             Ok(()) => count += 1,
@@ -281,8 +310,7 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
     if !vfs::make_remote_root() {
         serial_println!("files: no place for /remote, SSH sessions have no files");
     }
-    let held_count = held.iter().filter(|&&h| h).count();
-    serial_println!("files: {count} loaded from {id}, {held_count} kept on the disk");
+    serial_println!("files: {count} loaded from {id}, {damaged} damaged copies");
     // SAFETY: the boot path, single core: no program runs yet, and
     // `with_state` gives no reference while `MOUNTED` is not set.
     unsafe {
