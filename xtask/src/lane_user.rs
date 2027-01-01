@@ -909,16 +909,14 @@ pub(crate) fn demo_qemu(root: &Path) -> bool {
         // The echo of the typed line has the command before the text.
         if ok && !typed && line.contains("USER_SHELL_OK") {
             std::thread::sleep(Duration::from_millis(1500));
-            typed = type_line(
+            typed = type_line_paced(
                 root,
                 "echo DEMO_SHELL_OK",
+                RING3_KEY_PAUSE,
                 Instant::now() + Duration::from_secs(10),
             );
         }
-        // The shell writes its prompt without a newline, so its answer comes on
-        // the same serial line after "ushell> ". The typed command itself is the
-        // line that ends with "echo DEMO_SHELL_OK", and it does not count.
-        if typed && ends_with_answer(&line) {
+        if typed && is_demo_answer(&line) {
             answered = true;
             break;
         }
@@ -935,11 +933,18 @@ pub(crate) fn demo_qemu(root: &Path) -> bool {
     ok && answered
 }
 
-/// Whether a serial line ends with the demo's answer, and is not the typed command.
-fn ends_with_answer(line: &str) -> bool {
-    let line = line.trim_end();
-    line.ends_with("DEMO_SHELL_OK") && !line.contains("echo DEMO_SHELL_OK")
+/// Whether a serial line is the demo's answer. The kernel echoes the typed
+/// line after the prompt and ends it at Enter, so the answer is alone on its
+/// line; a line with more in it is the echo, also when a key of it was lost.
+fn is_demo_answer(line: &str) -> bool {
+    line.trim_end() == "DEMO_SHELL_OK"
 }
+
+/// The pause after each key for a ring-3 program that reads the console and
+/// sleeps between reads. The user shell reads one key event every 20 ms, QEMU
+/// sends one every 10 ms, and its USB keyboard keeps 16: a line sent at once
+/// loses keys, Enter among them.
+const RING3_KEY_PAUSE: Duration = Duration::from_millis(250);
 
 /// Map one ASCII char to QEMU's `QKeyCode` name (`sendkey <key>`):
 /// letters and digits as-is, `spc` space, `minus`/`dot`/`slash`, `:`
@@ -968,6 +973,12 @@ pub(crate) fn key_names(line: &str) -> Option<Vec<String>> {
 /// (bounded connect — the monitor may not be listening yet). Unlike
 /// [`type_echo_command`] this is not hardcoded to one command.
 pub(crate) fn type_line(root: &Path, line: &str, deadline: Instant) -> bool {
+    type_line_paced(root, line, Duration::ZERO, deadline)
+}
+
+/// [`type_line`] with a pause after each key. `deadline` is for the connection
+/// alone.
+fn type_line_paced(root: &Path, line: &str, pause: Duration, deadline: Instant) -> bool {
     let Some(keys) = key_names(line) else {
         eprintln!("shelltest: no QKeyCode for a character in {line:?}");
         return false;
@@ -990,6 +1001,7 @@ pub(crate) fn type_line(root: &Path, line: &str, deadline: Instant) -> bool {
             eprintln!("shelltest: monitor write failed: {e}");
             return false;
         }
+        std::thread::sleep(pause);
     }
     true
 }
@@ -999,11 +1011,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_demo_answer_counts_after_the_prompt_and_the_typed_line_does_not() {
-        assert!(ends_with_answer("DEMO_SHELL_OK"));
-        assert!(ends_with_answer("ushell> DEMO_SHELL_OK\r"));
-        assert!(!ends_with_answer("ushell> echo DEMO_SHELL_OK"));
-        assert!(!ends_with_answer("DEMO_SHELL_OK is typed"));
+    fn the_demo_answer_is_alone_on_its_line() {
+        assert!(is_demo_answer("DEMO_SHELL_OK"));
+        assert!(is_demo_answer("DEMO_SHELL_OK\r"));
+        assert!(!is_demo_answer("ushell> echo DEMO_SHELL_OK"));
+        // The echo of a line that lost its space.
+        assert!(!is_demo_answer("ushell> echoDEMO_SHELL_OK"));
+        assert!(!is_demo_answer("DEMO_SHELL_OK is typed"));
     }
     use crate::lane_smoke::BASE_MARKERS;
 
