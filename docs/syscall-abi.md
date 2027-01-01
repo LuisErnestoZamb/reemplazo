@@ -856,8 +856,7 @@ including kind/flags/reserved-field validation).
 
 The raw `int $0x80` wrapper is the crate's only `unsafe` code, isolated in a
 private `arch` module; the crate root is `#![deny(unsafe_code)]` (`forbid` cannot
-be scoped to allow the asm wrapper — the documented deviation). `user/git` now
-uses these wrappers instead of its own private ABI copy.
+be scoped to allow the asm wrapper — the documented deviation).
 
 ## 8. Differences from the previous revision of this document
 

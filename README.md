@@ -3,7 +3,7 @@
 **A from-scratch operating system in Rust for a 2007 MacBook2,1.**
 
 *reemplazo* (Spanish for "replacement") replaces the Debian 13 install on a 2007
-MacBook with an OS written from zero — kernel, network stack, shell, git, ssh,
+MacBook with an OS written from zero — kernel, network stack, shell, ssh,
 and an AI-assisted editor. The goal is not to mimic a modern distribution, but
 to prove that one focused Rust codebase can take aging hardware from power-on
 to a usable, network-connected developer machine. opencode itself cannot run on
@@ -37,7 +37,6 @@ All in Rust:
   (GitHub rejects legacy sha1 `ssh-rsa`).
 - **Shell** — minimal builtins only; grows on demand (no BusyBox/GNU parity).
 - **opencode-like AI client** with a VSCode-like editor.
-- **git** — clone/commit/fetch/push against GitHub over ssh or https.
 - **ssh** — client and server.
 - **Installer** — bootable ISO **plus** a network installer that fetches the
   system over the network with the OS's own stack.
@@ -51,7 +50,6 @@ All in Rust:
 | `mbi/`, `pci/`, `rtc/`, `net/` | Multiboot2 handoff contract, PCI IDs, CMOS clock, HTTP/1.1 parsing |
 | `ahci-wire/`, `sky2-wire/`, `usbwire/` | `no_std` wire-level driver logic |
 | `fat/`, `gptwire/` | FAT16 reader/writer/formatter, GPT reader/writer |
-| `git-pack/`, `git-pktline/`, `git-store/` | Packfile v2 decode/encode, pkt-line, local git object store |
 | `ssh-wire/`, `aiwire/`, `editorbuf/`, `fontkit/`, `fdtable/`, `proctable/`, `mmpolicy/` | Protocol, editor, font, descriptor, process-table, and memory-policy crates |
 | `iso/`, `tools/` | Bootable ISO assembly; Docker image with grub + xorriso + qemu |
 | `docs/syscall-abi.md` | The syscall table (checked by `cargo xtask check`) |
@@ -64,7 +62,7 @@ Ring-3 applications and `userlib` live in the sibling `userland` repository;
 ```sh
 cargo xtask check           # fmt + clippy (host and kernel) + tests + cross-build
 cargo xtask smoke           # build ISO, boot headless, assert ordered serial markers
-cargo xtask smoke-install   # installer, FAT/GPT, git store/push, network install, disk boot
+cargo xtask smoke-install   # installer, FAT/GPT, network install, disk boot
 cargo xtask smoke-ssh       # ssh client + server + real OpenSSH interop
 cargo xtask run             # interactive boot in QEMU (Ctrl-C quits)
 cargo test -p mbi <name>    # single host test
@@ -83,8 +81,8 @@ Full subcommand list is in `xtask/src/main.rs` (`USAGE`). Notes:
   Run `stty raw -echo` in the terminal first for live echo.
 - Verify against QEMU first; validate on real hardware via Option/C DVD or USB.
 
-`cargo xtask smoke` asserts the ordered 27-marker chain
-(`BOOT_OK → VGA_OK → FB_OK → MEM_OK → ALLOC_OK → RTC_OK → PCI_OK → USB_KBD_OK → E1000_OK → NET_OK → PING_OK → DHCP_OK → DNS_OK → TCP_OK → TLS_OK → HTTP_OK → GIT_LSREMOTE_OK → GIT_FETCH_OK → SSH_KEXINIT_OK → SSH_KEX_OK → INT_OK → TUI_OK → EDITOR_OK → AI_CHAT_OK → AI_EDIT_OK → SHELL_OK → KEYBOARD_OK`);
+`cargo xtask smoke` asserts the ordered 25-marker chain
+(`BOOT_OK → VGA_OK → FB_OK → MEM_OK → ALLOC_OK → RTC_OK → PCI_OK → USB_KBD_OK → E1000_OK → NET_OK → PING_OK → DHCP_OK → DNS_OK → TCP_OK → TLS_OK → HTTP_OK → SSH_KEXINIT_OK → SSH_KEX_OK → INT_OK → TUI_OK → EDITOR_OK → AI_CHAT_OK → AI_EDIT_OK → SHELL_OK → KEYBOARD_OK`);
 timings, mock services, and `KEYBOARD_OK`'s HMP `sendkey` proof are in `AGENTS.md`.
 
 `cargo xtask smoke-install` attaches FAT16 source, marked target, and AHCI images
@@ -106,8 +104,7 @@ Proven in QEMU (`cargo xtask check` and the smoke lanes):
 
 - Boot chain, framebuffer, memory/heap, interrupts, RTC, PCI, PS/2 keyboard.
 - Networking over smoltcp: e1000, DHCP, DNS, TCP, TLS 1.3, HTTP/1.1.
-- Shell, AI client + editor, git (HTTPS fetch, local object store, v2 pack push
-  against a local mock), ssh client + server with real OpenSSH interop.
+- Shell, AI client + editor, ssh client + server with real OpenSSH interop.
 - Installer: ATA PIO + AHCI probes, FAT16 R/W + LFN, GPT, offline and network
   install, bootable installed disk via GRUB I1b, guided shell builtins.
 - Ring-3 userland and a desktop whose programs are separate processes, each in a tab (`smoke-user`, `desktoptest`).
@@ -117,7 +114,7 @@ install on the ICH7's disk ([issues #27](https://github.com/LuisErnestoZamb/reem
 [#28](https://github.com/LuisErnestoZamb/reemplazo/issues/28)); physical install
 over Debian, gated on explicit operator confirmation
 ([issue #19](https://github.com/LuisErnestoZamb/reemplazo/issues/19)); real
-GitHub/AI credentials, published netinstall payload, and full push protocol
+AI credentials and a published netinstall payload
 ([issue #20](https://github.com/LuisErnestoZamb/reemplazo/issues/20));
 and the portability milestones ([issue #79](https://github.com/LuisErnestoZamb/reemplazo/issues/79)).
 
