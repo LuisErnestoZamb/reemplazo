@@ -26,13 +26,18 @@
 //! commit's tree iteratively and — on a machine with a FAT16 disk —
 //! checks the representable blobs out.
 //!
-//! # Bounds (the kernel heap is 16 MiB)
+//! # Bounds
 //!
-//! - response body ≤ [`RESPONSE_CAP`] (2 MiB pack + pkt overhead);
+//! The reply and the objects inflated from it live in page frames, not in the
+//! kernel heap. Their sizes come from the memory that is free when the fetch
+//! starts ([`PackRoom`], issue #90), up to one ceiling
+//! (`mmpolicy::budget::PACK_CEILING`).
+//!
+//! - response body ≤ [`PackRoom::response`];
 //! - pack object count ≤ [`MAX_OBJECTS`] *before* `git-pack` allocates
 //!   (the decoder's own cap only rejects counts the input cannot
 //!   hold);
-//! - decompressed pack output ≤ [`MAX_TOTAL_OUTPUT`], one object
+//! - decompressed pack output ≤ [`PackRoom::output`], one object
 //!   ≤ [`MAX_OBJECT_SIZE`] (both handed to `git-pack`);
 //! - tree walk: depth ≤ [`MAX_DEPTH`], entries ≤ [`MAX_TREE_ENTRIES`],
 //!   files ≤ [`MAX_FILES`], path ≤ [`PATH_CAP`], blob ≤
@@ -59,13 +64,15 @@
 
 use crate::fs;
 use crate::git::sanitize;
+use crate::memory::{self, FRAME_SIZE};
 use crate::netstack::Stack;
 use crate::tls;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::ptr::addr_of_mut;
-use git_pack::{Kind, Limits, PackIndex};
+use core::ptr::{NonNull, addr_of_mut};
+use git_pack::{Kind, Limits};
 use git_pktline::{Pkt, Step, decode, encode_data, encode_flush};
+use mmpolicy::budget::PackRoom;
 use smoltcp::wire::Ipv4Address;
 
 /// Local port of the fetch connection (plain HTTP 49152, robots TLS
@@ -82,15 +89,6 @@ const REQ_CT: &str = "application/x-git-upload-pack-request";
 /// http-protocol requires this media type on the reply; asserting it
 /// proves the bytes are a pack answer, not an HTML error page.
 const EXPECT_CT: &[u8] = b"application/x-git-upload-pack-result";
-/// Raw-pack cap (this repo's depth-1 pack is ~540 KiB; 2 MiB leaves
-/// ~4× headroom and keeps the static response buffer, the decoded
-/// objects and the heap well inside 16 MiB).
-const PACK_CAP: usize = 2 * 1024 * 1024;
-/// Response-body cap: the pack plus the small pkt-line section.
-const RESPONSE_CAP: usize = PACK_CAP + 8 * 1024;
-/// Decompressed pack output cap handed to `git-pack` (objects held in
-/// RAM while deltas resolve).
-const MAX_TOTAL_OUTPUT: usize = 8 * 1024 * 1024;
 /// Per-object cap handed to `git-pack`.
 const MAX_OBJECT_SIZE: usize = 4 * 1024 * 1024;
 /// Object-count cap checked on the pack header before decoding: bounds
@@ -127,11 +125,55 @@ const NESTED_PROOF_FRAGMENT: &[u8] = b"ABI_VERSION";
 /// A fragment that must appear in the checked-out `README.md`.
 const README_FRAGMENT: &[u8] = b"AGPL";
 
-/// Response storage (the `READ_STORAGE` idiom of `tls.rs`/`git.rs`):
-/// written once by [`fetch`] on a single core; IRQ0 never touches it.
-static mut RESPONSE: [u8; RESPONSE_CAP] = [0; RESPONSE_CAP];
-/// Checkout read-back buffer (single use, same reasoning).
+/// Checkout read-back buffer (the `READ_STORAGE` idiom of `tls.rs`/`git.rs`):
+/// used once by [`checkout`] on a single core; IRQ0 never touches it.
 static mut READ_BACK: [u8; READ_BACK_CAP] = [0; READ_BACK_CAP];
+
+/// Page frames in one piece, given back when it is dropped.
+struct Buffer {
+    start: NonNull<u8>,
+    frames: u64,
+}
+
+impl Buffer {
+    /// `frames` zeroed frames. `None`: programs may not have that many now, or
+    /// there is no piece of that size.
+    fn new(frames: u64) -> Option<Self> {
+        let len = usize::try_from(frames.checked_mul(FRAME_SIZE)?).ok()?;
+        let start = memory::alloc_contiguous_for_program(frames)?;
+        let start = NonNull::new(start as *mut u8)?;
+        // SAFETY: the allocator just gave these `len` bytes, in one piece, to
+        // this call alone. They are RAM below 4 GiB, which every page table maps
+        // for ring 0 at its own address.
+        unsafe { start.as_ptr().write_bytes(0, len) };
+        Some(Self { start, frames })
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: `new` owns these frames until `Drop`, gave every byte a value,
+        // and checked that their length is a `usize`. `self` is the only way to
+        // them and stays borrowed as long as the slice lives.
+        unsafe {
+            core::slice::from_raw_parts_mut(
+                self.start.as_ptr(),
+                (self.frames * FRAME_SIZE) as usize,
+            )
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        for index in 0..self.frames {
+            // Of the allocator, from `new`, and no slice of them lives any more.
+            if let Some(frame) =
+                memory::Frame::from_phys(self.start.as_ptr() as u64 + index * FRAME_SIZE)
+            {
+                memory::free(frame);
+            }
+        }
+    }
+}
 
 fn fatal(msg: &str) -> ! {
     serial_println!("FATAL: git: {msg}");
@@ -153,13 +195,28 @@ pub fn fetch(stack: &mut Stack, ip: Ipv4Address, head: [u8; 20], drive: Option<&
         fatal("upload-pack request does not fit the buffer");
     };
 
-    // 2. POST it over TLS. `tls_post` asserts 200 +
-    //    `application/x-git-upload-pack-result` and caps the body;
-    //    anything outside that is `FATAL: git: …`.
+    // 2. Room for the reply and its objects, then POST the request over
+    //    TLS. `tls_post` asserts 200 + `application/x-git-upload-pack-result`
+    //    and caps the body; anything outside that is `FATAL: git: …`.
+    let available = memory::available_for_programs();
+    let Some(room) = PackRoom::of(available) else {
+        fatal("no free memory for the fetch");
+    };
+    let (Some(mut reply), Some(mut output)) =
+        (Buffer::new(room.response), Buffer::new(room.output))
+    else {
+        fatal("no free memory in one piece for the fetch");
+    };
+    let response = reply.bytes();
+    let output = output.bytes();
+    serial_println!(
+        "git: fetch: room for a reply of {} bytes and {} bytes of objects ({} KiB available)",
+        response.len(),
+        output.len(),
+        available * (FRAME_SIZE / 1024)
+    );
     let handle = stack.tcp8_handle;
     let tls = tls::tls_open(stack, handle, ip, HOST, LOCAL_PORT);
-    // SAFETY: single-use static (see `RESPONSE`).
-    let response = unsafe { &mut *addr_of_mut!(RESPONSE) };
     let (status, body_total) = tls::tls_post(
         tls,
         HOST,
@@ -169,7 +226,7 @@ pub fn fetch(stack: &mut Stack, ip: Ipv4Address, head: [u8; 20], drive: Option<&
             body: &request[..request_len],
         },
         EXPECT_CT,
-        RESPONSE_CAP,
+        response.len(),
         response,
     );
     debug_assert_eq!(status, 200); // tls_post already refuses anything else
@@ -187,9 +244,6 @@ pub fn fetch(stack: &mut Stack, ip: Ipv4Address, head: [u8; 20], drive: Option<&
         shallow,
         pack.len()
     );
-    if pack.len() > PACK_CAP {
-        fatal("pack exceeds the pack bound");
-    }
 
     // 4. Decode: header count bound first (before `git-pack` builds
     //    its per-object tables), then the full decode with explicit
@@ -206,17 +260,16 @@ pub fn fetch(stack: &mut Stack, ip: Ipv4Address, head: [u8; 20], drive: Option<&
     }
     let limits = Limits {
         max_object_size: MAX_OBJECT_SIZE,
-        max_total_output: MAX_TOTAL_OUTPUT,
+        max_total_output: output.len(),
         max_delta_chain: 50,
     };
-    let (objects, index): (Vec<git_pack::Object>, PackIndex) =
-        match git_pack::decode_with_limits_and_index(pack, &limits) {
-            Ok(decoded) => decoded,
-            Err(e) => {
-                serial_println!("FATAL: git: pack refused: {e:?}");
-                crate::halt();
-            }
-        };
+    let (objects, index) = match git_pack::decode_into(pack, &limits, output) {
+        Ok(decoded) => decoded,
+        Err(e) => {
+            serial_println!("FATAL: git: pack refused: {e:?}");
+            crate::halt();
+        }
+    };
     if index.len() != objects.len() {
         fatal("pack index does not cover every object");
     }
@@ -452,7 +505,7 @@ fn parse_upload_pack(body: &[u8]) -> (usize, &[u8]) {
 /// hex>\n`). Any other layout is refused — a commit without a tree is
 /// not a commit.
 fn commit_tree(
-    objects: &[git_pack::Object],
+    objects: &[git_pack::Object<&[u8]>],
     by_oid: &BTreeMap<[u8; 20], usize>,
     head: &[u8; 20],
 ) -> [u8; 20] {
@@ -465,7 +518,7 @@ fn commit_tree(
     if commit.kind != Kind::Commit {
         fatal("advertised HEAD is not a commit object");
     }
-    match git_pack::parse_commit_tree(&commit.data) {
+    match git_pack::parse_commit_tree(commit.data) {
         Ok(tree) => tree,
         Err(e) => {
             serial_println!("FATAL: git: malformed commit object: {e:?}");
@@ -499,7 +552,7 @@ struct Frame {
 /// as its full relative path (bytes, `Vec`) plus the blob — the
 /// checkout's input; symlinks and gitlinks are counted only.
 fn walk<'a>(
-    objects: &'a [git_pack::Object],
+    objects: &[git_pack::Object<&'a [u8]>],
     by_oid: &BTreeMap<[u8; 20], usize>,
     root_tree: &[u8; 20],
     files: &mut Vec<(Vec<u8>, &'a [u8])>,
@@ -526,7 +579,7 @@ fn walk<'a>(
 
     while let Some(frame) = frames.last_mut() {
         let tree_data = match objects.get(frame.tree) {
-            Some(tree) if tree.kind == Kind::Tree => tree.data.as_slice(),
+            Some(tree) if tree.kind == Kind::Tree => tree.data,
             Some(_) => fatal("tree entry points at a non-tree object"),
             None => fatal("tree object index out of range"),
         };
@@ -596,7 +649,7 @@ fn walk<'a>(
                         // created by `fat::write_file_all`); the path is
                         // copied because `path` is reused for the next
                         // entry.
-                        files.push((path.clone(), blob.data.as_slice()));
+                        files.push((path.clone(), blob.data));
                         if stats.samples[0].is_none() {
                             stats.samples[0] = Some(path.clone());
                         } else if stats.samples[1].is_none() && path != b"README.md" {

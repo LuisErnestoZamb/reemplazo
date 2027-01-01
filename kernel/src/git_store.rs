@@ -120,7 +120,7 @@ const INDEX_PATH: &str = "/.git/index";
 /// Sanitizer buffer for one logged path.
 const SANITIZE_CAP: usize = 128;
 
-/// Single-use read-back storage (the `RESPONSE`/`READ_BACK` idiom): the
+/// Single-use read-back storage (the `READ_BACK` idiom of `git_fetch`): the
 /// boot path is single-core and interrupt 0 never touches it.
 static mut SCRATCH: [u8; READ_CAP] = [0; READ_CAP];
 
@@ -259,7 +259,7 @@ struct Frame {
 /// one must also see the entries the checkout skips: the index and the
 /// rebuilt trees have to match git's tree exactly, symlinks included.
 fn collect_entries(
-    objects: &[git_pack::Object],
+    objects: &[git_pack::Object<&[u8]>],
     by_oid: &BTreeMap<[u8; 20], usize>,
     root: &[u8; 20],
 ) -> Vec<Entry> {
@@ -277,7 +277,7 @@ fn collect_entries(
 
     while let Some(frame) = frames.last_mut() {
         let tree_data = match objects.get(frame.tree) {
-            Some(tree) if tree.kind == PackKind::Tree => tree.data.as_slice(),
+            Some(tree) if tree.kind == PackKind::Tree => tree.data,
             Some(_) => fatal("tree entry points at a non-tree object"),
             None => fatal("tree object index out of range"),
         };
@@ -382,7 +382,7 @@ fn pack_kind(kind: PackKind) -> StoreKind {
 /// The blob's size, read from the pack object the tree points at
 /// (the checkout wrote those exact bytes, so this is the on-disk size).
 fn blob_size(
-    objects: &[git_pack::Object],
+    objects: &[git_pack::Object<&[u8]>],
     by_oid: &BTreeMap<[u8; 20], usize>,
     oid: &[u8; 20],
 ) -> u32 {
@@ -405,7 +405,7 @@ fn blob_size(
 fn verify_checkout(
     entries: &[Entry],
     files: &[(Vec<u8>, &[u8])],
-    objects: &[git_pack::Object],
+    objects: &[git_pack::Object<&[u8]>],
     by_oid: &BTreeMap<[u8; 20], usize>,
 ) {
     let mut checked = 0usize;
@@ -442,7 +442,7 @@ pub(crate) fn realize(
     drive: &ata::Drive,
     head: &[u8; 20],
     root: &[u8; 20],
-    objects: &[git_pack::Object],
+    objects: &[git_pack::Object<&[u8]>],
     by_oid: &BTreeMap<[u8; 20], usize>,
     files: &[(Vec<u8>, &[u8])],
 ) {
@@ -506,7 +506,7 @@ pub(crate) fn realize(
         let mut loose_count = 0usize;
         let mut loose_bytes = 0usize;
         for object in objects {
-            let loose = match encode_loose(pack_kind(object.kind), &object.data) {
+            let loose = match encode_loose(pack_kind(object.kind), object.data) {
                 Ok(loose) => loose,
                 Err(e) => {
                     serial_println!("FATAL: git: store: loose encode refused: {e:?}");
