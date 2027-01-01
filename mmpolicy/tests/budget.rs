@@ -1,7 +1,7 @@
 //! Issue #90: programs may have what is free, but for the kernel's reserve.
 
 use mmpolicy::PAGE_SIZE;
-use mmpolicy::budget::{KERNEL_PART, Reserve};
+use mmpolicy::budget::{KERNEL_PART, PACK_CEILING, PackRoom, Reserve};
 
 const MIB: u64 = (1 << 20) / PAGE_SIZE;
 
@@ -59,4 +59,42 @@ fn the_kernel_may_go_into_its_reserve_and_programs_not() {
 #[test]
 fn before_the_memory_is_known_programs_get_nothing() {
     assert_eq!(Reserve::EVERYTHING.available(u64::MAX), 0);
+}
+
+#[test]
+fn a_pack_gets_more_room_on_a_larger_machine_up_to_the_ceiling() {
+    let mut before = 0;
+    for mib in [1, 8, 64, 100, 128] {
+        let room = PackRoom::of(mib * MIB).unwrap();
+        assert_eq!(room.response + room.output, mib * MIB);
+        assert_eq!(room.response, mib * MIB / 4);
+        assert!(room.response > before);
+        before = room.response;
+    }
+    let most = PackRoom::of(PACK_CEILING).unwrap();
+    assert_eq!(most.response + most.output, PACK_CEILING);
+    for available in [PACK_CEILING + 1, 2900 * MIB, u64::MAX] {
+        assert_eq!(PackRoom::of(available), Some(most));
+    }
+}
+
+#[test]
+fn a_pack_never_gets_more_than_is_available() {
+    for available in 0..4 {
+        assert_eq!(PackRoom::of(available), None);
+    }
+    for available in 4..2000 {
+        let room = PackRoom::of(available).unwrap();
+        assert!(room.response > 0 && room.output > 0);
+        assert_eq!(room.response + room.output, available);
+    }
+}
+
+/// The reply of 2026-12-31 that the fixed limits refused, on the lanes' 256 MiB.
+#[test]
+fn the_pack_that_was_refused_fits_in_a_lane_machine() {
+    let free = 200 * MIB;
+    let room = PackRoom::of(Reserve::at_boot(free).available(free)).unwrap();
+    assert!(room.response * PAGE_SIZE > 2_107_117);
+    assert!(room.output * PAGE_SIZE > 8 << 20);
 }

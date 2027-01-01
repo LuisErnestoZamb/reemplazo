@@ -157,18 +157,21 @@ pub enum Error {
 
 /// A decoded object: its type and **decompressed** content, in pack
 /// order.
+///
+/// `D` holds the content: a `Vec` of its own, or a piece of the caller's
+/// buffer ([`decode_into`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Object {
+pub struct Object<D = Vec<u8>> {
     /// The object's type (a delta resolves to its base's type).
     pub kind: Kind,
     /// The full, decompressed object content.
-    pub data: Vec<u8>,
+    pub data: D,
 }
 
-impl Object {
+impl<D: AsRef<[u8]>> Object<D> {
     /// The git object id: SHA-1 over `"<type> <len>\0<data>"`.
     pub fn oid(&self) -> [u8; 20] {
-        object_id(self.kind, &self.data)
+        object_id(self.kind, self.data.as_ref())
     }
 }
 
@@ -446,8 +449,48 @@ pub fn parse_object_header(buf: &[u8]) -> ObjHeaderStep {
     })
 }
 
+/// Where decompressed bytes go.
+trait Storage {
+    type Buf: AsRef<[u8]> + AsMut<[u8]>;
+
+    /// Room for exactly `len` bytes, or `None`. What is in it does not matter:
+    /// whoever asks writes all of it or refuses the pack.
+    fn take(&mut self, len: usize) -> Option<Self::Buf>;
+}
+
+/// An allocation for each object.
+struct Allocated;
+
+impl Storage for Allocated {
+    type Buf = Vec<u8>;
+
+    fn take(&mut self, len: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        out.try_reserve(len).ok()?;
+        out.resize(len, 0);
+        Some(out)
+    }
+}
+
+/// The part of the caller's buffer that is still unused. Nothing is given back,
+/// which matches how [`Limits::max_total_output`] counts.
+struct Region<'o>(&'o mut [u8]);
+
+impl<'o> Storage for Region<'o> {
+    type Buf = &'o mut [u8];
+
+    fn take(&mut self, len: usize) -> Option<&'o mut [u8]> {
+        if len > self.0.len() {
+            return None;
+        }
+        let (taken, rest) = core::mem::take(&mut self.0).split_at_mut(len);
+        self.0 = rest;
+        Some(taken)
+    }
+}
+
 /// One parsed object, before/while/after resolution.
-struct Entry {
+struct Entry<D> {
     /// Absolute pack position of the object's type byte.
     pos: u64,
     /// `Some` once the entry is fully resolved (always `Some` for
@@ -458,14 +501,14 @@ struct Entry {
     base: BaseRef,
     /// Full object content (resolved entries) or the raw delta data
     /// (unresolved deltas; replaced by the content on resolution).
-    data: Vec<u8>,
+    data: D,
     /// Delta chain depth (0 for full objects).
     depth: usize,
     /// Parsed delta header (delta entries only).
     delta: Option<DeltaHeader>,
 }
 
-impl Entry {
+impl<D> Entry<D> {
     fn is_resolved(&self) -> bool {
         self.kind.is_some()
     }
@@ -523,13 +566,14 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, Error> {
 /// from `base`. Every read of `delta` and every slice bound is
 /// checked; the result is allocated only after the declared size has
 /// been validated against both caps.
-fn apply_delta(
+fn apply_delta<S: Storage>(
+    storage: &mut S,
     base: &[u8],
     delta: &[u8],
     dh: &DeltaHeader,
     limits: &Limits,
     total: &mut usize,
-) -> Result<Vec<u8>, Error> {
+) -> Result<S::Buf, Error> {
     if dh.base_size != base.len() as u64 {
         return Err(Error::DeltaMalformed);
     }
@@ -543,9 +587,8 @@ fn apply_delta(
     {
         return Err(Error::TotalTooLarge);
     }
-    let mut out = Vec::new();
-    out.try_reserve(result_size)
-        .map_err(|_| Error::TotalTooLarge)?;
+    let mut buf = storage.take(result_size).ok_or(Error::TotalTooLarge)?;
+    let out = buf.as_mut();
     let mut pos = dh.instr_start;
     let mut written = 0usize;
     while written < result_size {
@@ -590,12 +633,7 @@ fn apply_delta(
                         ..usize::try_from(end).map_err(|_| Error::DeltaMalformed)?,
                 )
                 .ok_or(Error::DeltaMalformed)?;
-            let copy_len = src.len();
-            written = written.checked_add(copy_len).ok_or(Error::DeltaMalformed)?;
-            if written > result_size {
-                return Err(Error::DeltaMalformed);
-            }
-            out.extend_from_slice(src);
+            written = append(out, written, src)?;
         } else if cmd == 0 {
             // Reserved opcode (pack-format).
             return Err(Error::DeltaMalformed);
@@ -605,11 +643,7 @@ fn apply_delta(
             let end = pos.checked_add(n).ok_or(Error::DeltaMalformed)?;
             let src = delta.get(pos..end).ok_or(Error::DeltaMalformed)?;
             pos = end;
-            written = written.checked_add(n).ok_or(Error::DeltaMalformed)?;
-            if written > result_size {
-                return Err(Error::DeltaMalformed);
-            }
-            out.extend_from_slice(src);
+            written = append(out, written, src)?;
         }
     }
     // The instruction stream must be consumed exactly.
@@ -617,23 +651,34 @@ fn apply_delta(
         return Err(Error::DeltaMalformed);
     }
     *total += result_size;
-    Ok(out)
+    Ok(buf)
+}
+
+/// Copy `src` to `out` at `at` and return where it ends. Bytes past the declared
+/// result size are refused.
+fn append(out: &mut [u8], at: usize, src: &[u8]) -> Result<usize, Error> {
+    let end = at.checked_add(src.len()).ok_or(Error::DeltaMalformed)?;
+    out.get_mut(at..end)
+        .ok_or(Error::DeltaMalformed)?
+        .copy_from_slice(src);
+    Ok(end)
 }
 
 /// Inflate one zlib stream from the front of `input`, expecting
 /// exactly `declared` decompressed bytes (the size from the object
 /// header). Returns the content and the number of input bytes the
 /// stream consumed, so the caller can advance to the next object.
-fn inflate_exact(input: &[u8], declared: usize) -> Result<(Vec<u8>, usize), Error> {
-    let mut out = Vec::new();
-    out.try_reserve(declared)
-        .map_err(|_| Error::TotalTooLarge)?;
-    out.resize(declared, 0);
+fn inflate_exact<S: Storage>(
+    storage: &mut S,
+    input: &[u8],
+    declared: usize,
+) -> Result<(S::Buf, usize), Error> {
+    let mut out = storage.take(declared).ok_or(Error::TotalTooLarge)?;
     let mut decompressor = DecompressorOxide::new();
     let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
         | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let (status, in_consumed, out_consumed) =
-        decompress(&mut decompressor, input, &mut out, 0, flags);
+        decompress(&mut decompressor, input, out.as_mut(), 0, flags);
     if in_consumed > input.len() {
         return Err(Error::CorruptZlib);
     }
@@ -701,8 +746,9 @@ impl PackIndex {
 
 /// Mutable state of one decode run: entries plus the indexes and
 /// dependents that drive resolution.
-struct Decoder<'a> {
-    entries: Vec<Entry>,
+struct Decoder<'a, S: Storage> {
+    storage: S,
+    entries: Vec<Entry<S::Buf>>,
     limits: &'a Limits,
     /// Object-header position → entry index (OFS base lookup).
     pos_map: BTreeMap<u64, usize>,
@@ -722,7 +768,7 @@ struct Decoder<'a> {
     index: PackIndex,
 }
 
-impl Decoder<'_> {
+impl<S: Storage> Decoder<'_, S> {
     /// Try to resolve one delta. `Ok(())` means either "resolved" or
     /// "base not ready yet" (the dependent is notified when the base
     /// resolves); `Err` is a hard failure of the pack.
@@ -763,7 +809,14 @@ impl Decoder<'_> {
             let base = self.entries.get(base_idx).ok_or(Error::OfsOutOfRange)?;
             let entry = self.entries.get(idx).ok_or(Error::Truncated)?;
             let dh = entry.delta.as_ref().ok_or(Error::DeltaMalformed)?;
-            apply_delta(&base.data, &entry.data, dh, self.limits, &mut self.total)?
+            apply_delta(
+                &mut self.storage,
+                base.data.as_ref(),
+                entry.data.as_ref(),
+                dh,
+                self.limits,
+                &mut self.total,
+            )?
         };
         let oid = {
             let entry = self.entries.get_mut(idx).ok_or(Error::Truncated)?;
@@ -773,7 +826,7 @@ impl Decoder<'_> {
             entry.delta = None;
             // Index the freshly resolved id: a REF delta woken by the
             // notification below looks its base up in oid_map.
-            object_id(base_kind, &entry.data)
+            object_id(base_kind, entry.data.as_ref())
         };
         self.oid_map.insert(oid, idx);
         self.queue.push_back(idx);
@@ -786,7 +839,7 @@ impl Decoder<'_> {
     fn drain(&mut self) -> Result<(), Error> {
         while let Some(idx) = self.queue.pop_front() {
             let (pos, oid) = match self.entries.get(idx) {
-                Some(e) => (e.pos, e.kind.map(|kind| object_id(kind, &e.data))),
+                Some(e) => (e.pos, e.kind.map(|kind| object_id(kind, e.data.as_ref()))),
                 None => return Err(Error::Truncated),
             };
             if let Some(oid) = oid {
@@ -814,14 +867,14 @@ impl Decoder<'_> {
 /// Every [`Error`] variant — decoding is fail-closed: any malformed,
 /// hostile, or out-of-scope pack is refused as a whole.
 pub fn decode(pack: &[u8]) -> Result<Vec<Object>, Error> {
-    decode_core(pack, &Limits::default()).map(|(objects, _)| objects)
+    decode_core(pack, &Limits::default(), Allocated).map(|(objects, _)| objects)
 }
 
 /// Like [`decode`], but also returns the sha1 → offset [`PackIndex`]
 /// built while resolving (the in-memory `.idx` main table; see
 /// [`PackIndex`]).
 pub fn decode_with_index(pack: &[u8]) -> Result<(Vec<Object>, PackIndex), Error> {
-    decode_core(pack, &Limits::default())
+    decode_core(pack, &Limits::default(), Allocated)
 }
 
 /// Decode a complete packfile under caller-supplied [`Limits`] (the
@@ -832,22 +885,40 @@ pub fn decode_with_index(pack: &[u8]) -> Result<(Vec<Object>, PackIndex), Error>
 /// positions) → exact body consumption → delta resolution worklist →
 /// stall classification → objects in pack order.
 pub fn decode_with_limits(pack: &[u8], limits: &Limits) -> Result<Vec<Object>, Error> {
-    decode_core(pack, limits).map(|(objects, _)| objects)
+    decode_core(pack, limits, Allocated).map(|(objects, _)| objects)
 }
 
-/// Like [`decode_with_limits`], but also returns the sha1 → offset
-/// [`PackIndex`] — needed by the kernel's `git fetch` (G3), which
-/// decodes under its own heap-bounded [`Limits`] *and* wants the
-/// in-memory `.idx` main table. Additive (no behaviour change to the
-/// existing entry points).
-pub fn decode_with_limits_and_index(
+/// Like [`decode_with_limits`], but also returns the [`PackIndex`], and the
+/// decompressed bytes go into `output` instead of the heap. For the kernel's
+/// `git fetch`: its heap is small and a pack is not. Only the tables, which the object count bounds, are
+/// allocated.
+///
+/// # Errors
+///
+/// [`Error::TotalTooLarge`] also when the objects do not fit in `output`. Deltas
+/// take room for their instructions and for their result, as they do in
+/// [`Limits::max_total_output`].
+pub fn decode_into<'o>(
     pack: &[u8],
     limits: &Limits,
-) -> Result<(Vec<Object>, PackIndex), Error> {
-    decode_core(pack, limits)
+    output: &'o mut [u8],
+) -> Result<Decoded<&'o [u8]>, Error> {
+    let (objects, index) = decode_core(pack, limits, Region(output))?;
+    let objects = objects
+        .into_iter()
+        .map(|Object { kind, data }| Object { kind, data: &*data })
+        .collect();
+    Ok((objects, index))
 }
 
-fn decode_core(pack: &[u8], limits: &Limits) -> Result<(Vec<Object>, PackIndex), Error> {
+/// The objects of a pack, in pack order, and their index.
+pub type Decoded<D = Vec<u8>> = (Vec<Object<D>>, PackIndex);
+
+fn decode_core<S: Storage>(
+    pack: &[u8],
+    limits: &Limits,
+    mut storage: S,
+) -> Result<Decoded<S::Buf>, Error> {
     if pack.len() < HEADER_LEN + TRAILER_LEN {
         return Err(Error::Truncated);
     }
@@ -869,7 +940,7 @@ fn decode_core(pack: &[u8], limits: &Limits) -> Result<(Vec<Object>, PackIndex),
         return Err(Error::AbsurdObjectCount);
     }
 
-    let mut entries: Vec<Entry> = Vec::new();
+    let mut entries: Vec<Entry<S::Buf>> = Vec::new();
     let mut pos_map: BTreeMap<u64, usize> = BTreeMap::new();
     let mut oid_map: BTreeMap<[u8; 20], usize> = BTreeMap::new();
     let mut ofs_deps: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
@@ -918,13 +989,13 @@ fn decode_core(pack: &[u8], limits: &Limits) -> Result<(Vec<Object>, PackIndex),
         };
 
         let slice = pack.get(pos..body_end).ok_or(Error::Truncated)?;
-        let (stored, used) = inflate_exact(slice, declared)?;
+        let (stored, used) = inflate_exact(&mut storage, slice, declared)?;
         pos = pos.checked_add(used).ok_or(Error::Truncated)?;
         total = total.checked_add(declared).ok_or(Error::TotalTooLarge)?;
 
         let is_delta = matches!(base, BaseRef::Ofs(_) | BaseRef::Ref(_));
         let (kind, delta) = if is_delta {
-            let dh = parse_delta_header(&stored)?;
+            let dh = parse_delta_header(stored.as_ref())?;
             if dh.result_size > limits.max_object_size as u64 {
                 return Err(Error::ObjectTooLarge);
             }
@@ -949,7 +1020,7 @@ fn decode_core(pack: &[u8], limits: &Limits) -> Result<(Vec<Object>, PackIndex),
             // Full objects are resolved at parse time: index their id
             // so REF deltas can base on them (invariant: presence in
             // oid_map implies the entry is resolved).
-            let oid = object_id(kind, &entries[idx].data);
+            let oid = object_id(kind, entries[idx].data.as_ref());
             oid_map.insert(oid, idx);
         }
         match base {
@@ -976,6 +1047,7 @@ fn decode_core(pack: &[u8], limits: &Limits) -> Result<(Vec<Object>, PackIndex),
         }
     }
     let mut decoder = Decoder {
+        storage,
         entries,
         limits,
         pos_map,
@@ -1691,6 +1763,41 @@ mod tests {
         );
         // The same pack under default limits is fine.
         assert_eq!(decode(&pack).map(|o| o.len()), Ok(2));
+    }
+
+    #[test]
+    fn decode_into_matches_decode_and_refuses_one_byte_less() {
+        let base = b"base content, long enough".to_vec();
+        let result = b"something else entirely".to_vec();
+        let delta = delta_insert(base.len() as u64, &result);
+        let built = build_pack(&[
+            full(3, &base),
+            ObjSpec {
+                base: BaseSpec::Ref(object_id(Kind::Blob, &base)),
+                ..full(7, &delta)
+            },
+            full(3, b""),
+        ]);
+        let pack = built.finish();
+        let (expected, expected_index) = decode_with_index(&pack).unwrap();
+
+        // Stale bytes in the buffer must not reach an object.
+        let needed = base.len() + delta.len() + result.len();
+        let mut output = std::vec![0xA5; needed];
+        let (objects, index) = decode_into(&pack, &Limits::default(), &mut output).unwrap();
+        assert!(index.iter().eq(expected_index.iter()));
+        assert_eq!(objects.len(), expected.len());
+        for (object, expected) in objects.iter().zip(&expected) {
+            assert_eq!(object.kind, expected.kind);
+            assert_eq!(object.data, expected.data);
+            assert_eq!(object.oid(), expected.oid());
+        }
+
+        let short = &mut output[..needed - 1];
+        assert_eq!(
+            decode_into(&pack, &Limits::default(), short).err(),
+            Some(Error::TotalTooLarge)
+        );
     }
 
     // ------------------------------------------------------------------
