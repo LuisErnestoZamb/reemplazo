@@ -106,6 +106,7 @@ fn print(path: &[u8], reply: &mut Reply) -> Result<(), &'static [u8]> {
     if vfs::kind(slot) != Some(vfs::Kind::File) {
         return Err(b"is a directory");
     }
+    vfs::ensure(slot).map_err(|_| &b"cannot read the file"[..])?;
     let mut chunk = [0; 256];
     let mut at = 0;
     while !reply.is_cut() {
@@ -116,5 +117,6 @@ fn print(path: &[u8], reply: &mut Reply) -> Result<(), &'static [u8]> {
         reply.push(&chunk[..len]);
         at += len;
     }
+    super::fs::release_if_unopened(slot);
     Ok(())
 }

@@ -16,6 +16,14 @@ mod memory;
 #[path = "../../kernel/src/userland/vfs.rs"]
 mod vfs;
 
+// The kernel's storage module, as far as the volume needs it: nothing is on a
+// disk in these tests, so a file that is not in memory cannot be loaded.
+mod storage {
+    pub fn load(_slot: usize) -> Result<(), i64> {
+        Err(-11) // EAGAIN
+    }
+}
+
 #[allow(dead_code)]
 mod syscall {
     pub const EINVAL: i64 = -1;

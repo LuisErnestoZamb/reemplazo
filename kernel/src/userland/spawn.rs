@@ -842,13 +842,17 @@ fn spawn_path(
 
     super::access::check(path)?;
     let file_slot = vfs::lookup(path).map_err(|_| ENOENT)?;
+    vfs::ensure(file_slot)?;
     // The scratch is only busy while another spawn uses it.
-    with_elf_buf(|raw| {
+    let started = with_elf_buf(|raw| {
         let bytes_read = vfs::read(file_slot, 0, raw);
         let image = raw.get(..bytes_read).ok_or(EINVAL)?;
         start(image, argv, stack_size, record, parent, stdio)
     })
-    .unwrap_or(Err(EAGAIN))
+    .unwrap_or(Err(EAGAIN));
+    // The program is in its own memory now; the file's bytes are not needed.
+    super::fs::release_if_unopened(file_slot);
+    started
 }
 
 /// How many arguments this process has, and where their strings are: the address
