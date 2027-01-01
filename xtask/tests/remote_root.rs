@@ -3,6 +3,14 @@
 //! `kernel/src/userland/vfs.rs` needs nothing of the kernel but the errnos, so it
 //! runs here as it is. Its volume is one static: this file has one test.
 
+extern crate alloc;
+
+#[allow(dead_code)]
+#[path = "../../kernel/src/userland/file_memory.rs"]
+mod file_memory;
+#[allow(dead_code)]
+#[path = "kernel_memory/mod.rs"]
+mod memory;
 // The kernel uses the rest.
 #[allow(dead_code)]
 #[path = "../../kernel/src/userland/vfs.rs"]
@@ -28,7 +36,7 @@ fn session(path: &str) -> Result<usize, i64> {
 }
 
 fn names(dir: usize) -> Vec<String> {
-    let mut out = [0; vfs::MAX_FILES * vfs::DIRENT_LEN];
+    let mut out = vec![0; vfs::count() * vfs::DIRENT_LEN];
     let len = vfs::readdir(dir, &mut out).unwrap();
     let entry = |entry: &[u8]| String::from_utf8(entry[2..][..entry[1].into()].to_vec()).unwrap();
     out[..len].chunks(vfs::DIRENT_LEN).map(entry).collect()

@@ -34,9 +34,9 @@ use mmpolicy::rollback::{
 };
 
 use super::disk::{
-    DESKTOP_FILE, DRIVERS_TYPE, MIN_SECTORS_PER_CLUSTER, P2_MAX_SECTORS, P3_SECTORS, VERIFY,
-    VERIFY_LEN, VOLUME_ID, VOLUME_LABEL, checked_grub, fits, p2_window, read_sector_at, read_table,
-    with_table, write_grub,
+    DESKTOP_FILE, DRIVERS_TYPE, MIN_SECTORS_PER_CLUSTER, P2_MAX_SECTORS, VERIFY, VERIFY_LEN,
+    VOLUME_ID, VOLUME_LABEL, checked_grub, fits, p2_window, read_sector_at, read_table, with_table,
+    write_grub,
 };
 use super::offline::old_start;
 use super::*;
@@ -81,7 +81,8 @@ pub(crate) struct Parts {
 /// How the partition is divided. It depends only on its limits, because nothing
 /// on the disk says it.
 fn divide(first: u64, last: u64) -> Option<Parts> {
-    let rest = [P3_SECTORS, drivers_sectors(last.checked_sub(first)?)];
+    let room = last.checked_sub(first)?;
+    let rest = [files_sectors(room), drivers_sectors(room)];
     let (system, [files, drivers]) =
         gptwire::place((first, last), ALIGN, (SYSTEM_MIN, P2_MAX_SECTORS), rest)?;
     // The driver takes 32-bit sector numbers.
@@ -91,6 +92,10 @@ fn divide(first: u64, last: u64) -> Option<Parts> {
         files: run(files?)?,
         drivers: run(drivers?)?,
     })
+}
+
+fn files_sectors(room: u64) -> u64 {
+    u64::from(filestore::partition_sectors(room))
 }
 
 fn drivers_sectors(room: u64) -> u64 {
@@ -345,18 +350,20 @@ fn plan(entry: &Entry, payloads: &Payloads) -> Result<Plan, String> {
     .map_err(gpt_error)?
     .ok_or("no hay espacio libre")?;
     // One made by `tools/files-partition.sh` is used as it is.
-    let missing = |kind: Guid, sectors: u64| match of_type(kind).next() {
-        None => Ok(sectors),
-        Some(at) if at.last - at.first + 1 >= sectors => Ok(0),
+    let missing = |kind: Guid, least: u32, new: u64| match of_type(kind).next() {
+        None => Ok(new),
+        Some(at) if at.last - at.first + 1 >= u64::from(least) => Ok(0),
         Some(_) => Err("la particion de archivos o de drivers es demasiado pequena"),
     };
     use driver_wire::store::SMALL_SECTORS;
+    let room = free.1 - free.0;
     let rest = [
-        missing(filestore::PARTITION_TYPE, P3_SECTORS)?,
-        match missing(DRIVERS_TYPE, u64::from(SMALL_SECTORS))? {
-            0 => 0,
-            _ => drivers_sectors(free.1 - free.0),
-        },
+        missing(
+            filestore::PARTITION_TYPE,
+            filestore::MIN_SECTORS,
+            files_sectors(room),
+        )?,
+        missing(DRIVERS_TYPE, SMALL_SECTORS, drivers_sectors(room))?,
     ];
     let (system, [files, drivers]) =
         gptwire::place(free, ALIGN, (SYSTEM_MIN, P2_MAX_SECTORS), rest)
@@ -525,7 +532,8 @@ fn install(
     for (name, at) in rest {
         let first = u32::try_from(at.first).map_err(|_| "the partition is too far")?;
         let empty = match *name {
-            "files" => crate::userland::storage::format(disk, first),
+            "files" => u32::try_from(at.last - at.first + 1)
+                .is_ok_and(|sectors| crate::userland::storage::format(disk, first, sectors)),
             _ => crate::userland::driver_work::format(disk, first),
         };
         if !empty {

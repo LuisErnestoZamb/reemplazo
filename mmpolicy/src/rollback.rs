@@ -8,7 +8,10 @@ use core::fmt::{Result, Write};
 
 /// In the boot sector of the partition with the system, where FAT has nothing.
 /// It is not the wipe marker of a whole disk, and gives no permission to erase.
-pub const MAGIC: &[u8] = b"reemplazo-temporary-v1";
+/// Version 2 divides the partition in another way (the files' piece grows with
+/// it), and nothing else says where the pieces are: with the magic of version 1
+/// the kernel would look for them in the wrong place, and must not.
+pub const MAGIC: &[u8] = b"reemplazo-temporary-v2";
 /// Where it goes, followed by [`magic_sum`].
 pub const MAGIC_AT: usize = 62;
 

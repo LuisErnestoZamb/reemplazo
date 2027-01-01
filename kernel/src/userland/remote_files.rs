@@ -65,15 +65,16 @@ fn find(path: &[u8]) -> Result<usize, &'static [u8]> {
 #[inline(never)]
 fn list(path: &[u8], reply: &mut Reply) -> Result<(), &'static [u8]> {
     let slot = find(path)?;
-    let mut entries = [0; vfs::MAX_FILES * vfs::DIRENT_LEN];
-    let len = vfs::readdir(slot, &mut entries).map_err(|_| &b"not a directory"[..])?;
-    for entry in entries[..len].as_chunks::<{ vfs::DIRENT_LEN }>().0 {
-        let name = &entry[2..];
-        reply.push(&name[..name.len().min(entry[1].into())]);
-        let is_dir = entry[0] == vfs::Kind::Dir as u8;
-        reply.push(if is_dir { b"/\n" } else { b"\n" });
-    }
-    Ok(())
+    vfs::for_each_child(slot, |kind, name| {
+        reply.push(name);
+        reply.push(if kind == vfs::Kind::Dir {
+            b"/\n"
+        } else {
+            b"\n"
+        });
+        !reply.is_cut()
+    })
+    .map_err(|_| &b"not a directory"[..])
 }
 
 #[inline(never)]

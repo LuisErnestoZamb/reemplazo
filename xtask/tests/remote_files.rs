@@ -4,6 +4,14 @@
 //! without its processes: the current one is the SSH service. The volume is one
 //! static: this file has one test.
 
+extern crate alloc;
+
+#[allow(dead_code)]
+#[path = "../../kernel/src/userland/file_memory.rs"]
+mod file_memory;
+#[allow(dead_code)]
+#[path = "kernel_memory/mod.rs"]
+mod memory;
 // The kernel uses the rest.
 #[allow(dead_code)]
 #[path = "../../kernel/src/userland/remote_files.rs"]

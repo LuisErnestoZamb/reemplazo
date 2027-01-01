@@ -7,17 +7,18 @@
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use filestore::{
-    Buffer, Kind, PARTITION_SECTORS, PARTITION_TYPE, Pending, RECORD_BYTES, SECTOR, Store,
+    Buffer, Error, Kind, PARTITION_TYPE, RECORD_BYTES, SECTOR, Slot, Store, Waiting, slots_in,
 };
 
 use mmpolicy::priority::Wake;
 
+use super::syscall::ENOSPC;
 use super::turn::{self, Lock, Operation};
 use super::{fs, sched, vfs};
-use crate::ata;
+use crate::{ata, heap};
 
 struct Part<'a> {
     disk: &'a ata::Disk,
@@ -42,7 +43,7 @@ impl filestore::Disk for Part<'_> {
 
 struct State {
     part: Part<'static>,
-    store: Store,
+    store: Store<'static>,
     buf: Box<Buffer>,
 }
 
@@ -50,12 +51,8 @@ struct State {
 /// programs run while it waits, and may change files meanwhile.
 static FILES: Lock = Lock::new();
 static MOUNTED: AtomicBool = AtomicBool::new(false);
-/// Renamed files not saved yet, one bit per slot; see [`Pending`].
-static RENAMED: AtomicU32 = AtomicU32::new(0);
 /// The slot on its way to the disk.
 static SAVING: AtomicUsize = AtomicUsize::new(usize::MAX);
-
-const _: () = assert!(vfs::MAX_FILES <= u32::BITS as usize);
 
 static mut STATE: Option<State> = None;
 /// See [`disks`].
@@ -109,16 +106,18 @@ pub(super) fn disk() -> Option<&'static ata::Disk> {
     with_state(|state| state.part.disk)
 }
 
-/// Make the partition that starts at `first` an empty store.
-pub(crate) fn format(disk: &ata::Disk, first: u32) -> bool {
-    Store::format(&Part { disk, first })
+/// Make the partition of `sectors` that starts at `first` an empty store.
+/// `false` too when it is too small for one.
+pub(crate) fn format(disk: &ata::Disk, first: u32, sectors: u32) -> bool {
+    slots_in(sectors).is_ok_and(|slots| Store::format(&Part { disk, first }, slots))
 }
 
-/// First sector of the files' partition on `disk`.
-fn find(disk: &ata::Disk) -> Option<u32> {
+/// First sector of the files' partition on `disk`, and how many it has.
+fn find(disk: &ata::Disk) -> Option<(u32, u32)> {
     #[cfg(feature = "temporary-install")]
     if let Some(parts) = crate::install::beside::own_parts(disk) {
-        return Some(parts.files.0);
+        let (first, last) = parts.files;
+        return Some((first, last - first + 1));
     }
     let part = crate::install::read_table(disk, |gpt| {
         let mut parts = gpt.partitions().iter();
@@ -126,9 +125,43 @@ fn find(disk: &ata::Disk) -> Option<u32> {
     })
     .ok()??;
     // The driver takes 32-bit sector numbers, so the end has to fit too.
-    u32::try_from(part.last_lba).ok()?;
-    (part.last_lba - part.first_lba + 1 >= u64::from(PARTITION_SECTORS))
-        .then_some(part.first_lba as u32)
+    let last = u32::try_from(part.last_lba).ok()?;
+    let first = part.first_lba as u32;
+    Some((first, last - first + 1))
+}
+
+/// The files' partition on `disk` and its slots. One that is too small is not
+/// used, and the boot says so.
+fn usable(id: &str, disk: &'static ata::Disk) -> Option<(Part<'static>, usize)> {
+    let (first, sectors) = find(disk)?;
+    match slots_in(sectors) {
+        Ok(slots) => Some((Part { disk, first }, slots)),
+        Err(_) => {
+            serial_println!(
+                "files: the partition on {id} has {sectors} sectors and needs {}, not used",
+                filestore::MIN_SECTORS
+            );
+            None
+        }
+    }
+}
+
+/// The volume in memory and the store's table, both with `slots` slots. `None`
+/// without memory for them: a part of the files would look like all of them.
+fn make_tables(slots: usize) -> Option<&'static mut [Slot]> {
+    let bytes = slots
+        .saturating_mul(size_of::<Slot>())
+        .saturating_add(vfs::volume_bytes(slots));
+    let mut table = Vec::new();
+    if !heap::admits_for_program(bytes)
+        || table.try_reserve_exact(slots).is_err()
+        || !vfs::make_volume(slots)
+    {
+        return None;
+    }
+    table.resize(slots, Slot::default());
+    // As long as the machine runs, like the volume.
+    Some(table.leak())
 }
 
 /// Load the files from the disk that has a place for them. The others are only
@@ -142,21 +175,21 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
     crate::logdisk::replace_handle(disks.iter().map(|(_, disk)| disk));
     let mut found = disks
         .iter()
-        .filter_map(|(id, disk)| find(disk).map(|first| (id, Part { disk, first })));
+        .filter_map(|(id, disk)| usable(id, disk).map(|(part, slots)| (id, part, slots)));
     let first = found.next();
     if found.next().is_some() {
         // Nothing says which one this system started from.
         serial_println!("files: more than one disk has files, using none");
         return;
     }
-    let Some((id, part)) = first else {
+    let Some((id, part, slots)) = first else {
         serial_println!("files: no disk to keep them on, they are temporary");
         return;
     };
     // Made out of a piece of another partition, and never used: its type says
     // that it is for this, and `is_foreign` that it holds nothing of ours.
-    if filestore::is_foreign(&part) {
-        if !Store::format(&part) {
+    if filestore::is_foreign(&part, slots) {
+        if !Store::format(&part, slots) {
             serial_println!("files: {id} did not take an empty store, they are temporary");
             return;
         }
@@ -166,15 +199,44 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
     else {
         return;
     };
+    let Some(table) = make_tables(slots) else {
+        serial_println!("files: no memory for the {slots} files of {id}, they are temporary");
+        return;
+    };
     let mut count = 0;
-    let store = Store::mount(&part, &mut buf, |slot, record| {
+    let mut without_memory = 0;
+    let store = Store::mount(&part, table, &mut buf, |slot, record| {
         let kind = match record.kind {
             Kind::Dir => vfs::Kind::Dir,
             _ => vfs::Kind::File,
         };
-        count += usize::from(vfs::restore(slot, kind, record.path, record.data));
+        match vfs::restore(slot, kind, record.path, record.data) {
+            Ok(()) => count += 1,
+            Err(ENOSPC) => {
+                // It stays on the disk: nothing may take its place.
+                vfs::reserve(slot);
+                without_memory += 1;
+            }
+            Err(_) => {}
+        }
     });
-    for slot in (0..vfs::MAX_FILES).filter(|&slot| store.is_unreadable(slot)) {
+    let store = match store {
+        Ok(store) => store,
+        Err(error) => {
+            let why = match error {
+                Error::OtherVersion => "were saved by another version of reemplazo",
+                Error::TooSmall => "have no place",
+            };
+            serial_println!(
+                "files: those on {id} {why}: they stay there, unread, and new ones are temporary"
+            );
+            return;
+        }
+    };
+    if without_memory > 0 {
+        serial_println!("files: no memory for {without_memory} files of {id}, they stay there");
+    }
+    for slot in (0..slots).filter(|&slot| store.is_unreadable(slot)) {
         // Perhaps it can be read the next time: nothing may take its place.
         vfs::reserve(slot);
     }
@@ -237,7 +299,7 @@ pub(super) fn commit(slot: Option<usize>) -> bool {
         let mut first = slot;
         let mut wanted = slot;
         let mut failed = false;
-        while let Some(next) = pending().next(first.take()) {
+        while let Some(next) = next_to_save(first.take()) {
             if !state.save(next) {
                 failed = true;
                 break;
@@ -253,27 +315,30 @@ pub(super) fn commit(slot: Option<usize>) -> bool {
 }
 
 /// [`commit`] for a file with a new name, even if a program is writing it.
+#[inline(always)] // the row of the stack budget gate goes from its caller to `commit`
 pub(super) fn commit_renamed(slot: usize) -> bool {
-    RENAMED.fetch_or(1 << slot, Relaxed);
+    vfs::set_renamed(slot, true);
     commit(Some(slot))
 }
 
 /// A new file takes `slot`: it does not inherit the mark of the one before.
 pub(super) fn forget_name(slot: usize) {
-    RENAMED.fetch_and(!(1 << slot), Relaxed);
+    vfs::set_renamed(slot, false);
 }
 
-fn pending() -> Pending {
-    let slots = |is: fn(usize) -> bool| {
-        (0..vfs::MAX_FILES).fold(0, |bits, slot| bits | u32::from(is(slot)) << slot)
-    };
-    let used = slots(vfs::is_used);
-    Pending {
-        changed: slots(vfs::is_dirty),
-        used,
-        written: slots(fs::is_being_written),
-        renamed: RENAMED.load(Relaxed) & used,
-    }
+/// The slot to save now, if there is one.
+fn next_to_save(first: Option<usize>) -> Option<usize> {
+    filestore::next_to_save(vfs::count(), first, |slot| {
+        if !vfs::is_dirty(slot) {
+            return Waiting::default();
+        }
+        Waiting {
+            changed: true,
+            used: vfs::is_used(slot),
+            written: fs::is_being_written(slot),
+            renamed: vfs::is_renamed(slot),
+        }
+    })
 }
 
 impl State {
@@ -294,7 +359,8 @@ impl State {
         // `buf` has all of it. What a program changes from here on, while the
         // disk works, marks the slot again.
         vfs::set_dirty(slot, false);
-        let renamed = RENAMED.fetch_and(!(1 << slot), Relaxed) & (1 << slot);
+        let renamed = vfs::is_renamed(slot);
+        vfs::set_renamed(slot, false);
         SAVING.store(slot, Relaxed);
         let saved = self.store.save(
             &self.part,
@@ -307,7 +373,8 @@ impl State {
         SAVING.store(usize::MAX, Relaxed);
         if !saved {
             vfs::set_dirty(slot, true);
-            RENAMED.fetch_or(renamed, Relaxed);
+            // A name that it got meanwhile counts too.
+            vfs::set_renamed(slot, renamed || vfs::is_renamed(slot));
             serial_println!("files: the disk did not take a file");
         }
         saved

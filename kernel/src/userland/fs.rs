@@ -429,6 +429,7 @@ pub(super) fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
         Ok(end) => end,
         Err(errno) => return errno,
     };
+    // All of it or nothing: it fits, so what is missing now is memory.
     let n = vfs::write(file.slot, off, bytes);
     if n != bytes.len() {
         return ENOSPC;
@@ -658,30 +659,22 @@ fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
     if let Err(e) = userptr::validate(out, len as usize) {
         return e;
     }
-    // Bounded staging buffer: at most MAX_FILES directory records, so a
-    // hostile user length cannot inflate kernel work or allocate memory.
-    let mut staged = [0u8; vfs::MAX_FILES * vfs::DIRENT_LEN];
-    let cap = (len as usize).min(staged.len());
-    let listed = if file.is_root() {
-        vfs::readdir_root(&mut staged[..cap])
+    let dst: &mut [u8] = if len == 0 {
+        // Not a slice from an arbitrary (possibly null) pointer: Rust requires
+        // non-null even for empty slices (L9).
+        &mut []
     } else {
-        vfs::readdir(file.slot, &mut staged[..cap])
+        // SAFETY: same single-core, IF=0, one-registered-VMA contract as
+        // `sys_stat`: `validate` proved that all `len` bytes are the caller's.
+        // The listing reads only the kernel's memory, and does not wait.
+        unsafe { core::slice::from_raw_parts_mut(out as *mut u8, len as usize) }
     };
-    let n = match listed {
-        Ok(n) => n,
-        Err(e) => return e,
+    let listed = if file.is_root() {
+        vfs::readdir_root(dst)
+    } else {
+        vfs::readdir(file.slot, dst)
     };
-    if n == 0 {
-        // An empty result must not build a slice from an arbitrary
-        // (possibly null) output pointer: Rust requires non-null even
-        // for empty slices (L9).
-        return 0;
-    }
-    // SAFETY: same single-core, IF=0, one-registered-VMA contract as
-    // `sys_stat`; `n <= cap <= len`, so the destination is in range.
-    let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u8, n) };
-    dst.copy_from_slice(&staged[..n]);
-    n as i64
+    listed.map_or_else(|errno| errno, |n| n as i64)
 }
 
 /// Dispatch one hito-4 syscall number. `None` means "not mine", so the

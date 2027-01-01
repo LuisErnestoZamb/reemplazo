@@ -410,7 +410,7 @@ pub(crate) fn write_files_image(
         filestore::PARTITION_TYPE,
         gptwire::Guid::from_bytes([1; 16]),
         FIRST,
-        FIRST + u64::from(filestore::PARTITION_SECTORS) - 1,
+        FIRST + u64::from(filestore::MIN_SECTORS) - 1,
     );
     gptwire::write(&image, gptwire::Guid::from_bytes([2; 16]), &[part])
         .map_err(|e| format!("GPT: {e:?}"))?;
@@ -419,7 +419,9 @@ pub(crate) fn write_files_image(
 
     let part = FilesPart::open(path)?;
     let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
-    let mut store = filestore::Store::mount(&part, &mut buf, |_, _| {});
+    let mut table = part.table()?;
+    let mut store = filestore::Store::mount(&part, &mut table, &mut buf, |_, _| {})
+        .map_err(|e| format!("the files: {e:?}"))?;
     for (slot, (name, data)) in entries.iter().enumerate() {
         let (kind, data) = match data {
             Some(data) => (filestore::Kind::File, *data),
@@ -442,7 +444,7 @@ pub(crate) fn write_files_image(
 pub(crate) fn debian_image() -> Result<(Vec<u8>, std::ops::Range<usize>), gptwire::Error> {
     const SWAP: u64 = 100_352;
     let end = DISK_IMAGE_BYTES / 512 - 2048;
-    let files = end - u64::from(filestore::PARTITION_SECTORS);
+    let files = end - u64::from(filestore::MIN_SECTORS);
     let linux = |first: u8| {
         gptwire::Guid::from_bytes([
             first, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47,
@@ -597,7 +599,7 @@ pub(crate) fn verify_installed_image(path: &Path, fixtures: bool) -> bool {
     if p2.first_lba != P2_FIRST_LBA {
         return fail(format_args!("p2 is {}..{}", p2.first_lba, p2.last_lba));
     }
-    let files = u64::from(filestore::PARTITION_SECTORS);
+    let files = u64::from(filestore::partition_sectors(DISK_IMAGE_BYTES / 512));
     let drivers = u64::from(driver_wire::store::SMALL_SECTORS);
     // On this small disk p2 takes all it can, up to a whole MiB before p3.
     if p3.first_lba != (last_usable + 1 - files - drivers) / 2048 * 2048
@@ -719,6 +721,7 @@ pub(crate) fn old_start(path: &Path) -> Result<Vec<u8>, String> {
 pub(crate) struct FilesPart {
     path: std::path::PathBuf,
     first: u64,
+    sectors: u32,
 }
 
 impl FilesPart {
@@ -744,7 +747,18 @@ impl FilesPart {
             .map_err(|_| "the partition is too large")?;
         let first = part.first_lba;
         let path = path.into();
-        Ok((Self { path, first }, sectors))
+        let part = Self {
+            path,
+            first,
+            sectors,
+        };
+        Ok((part, sectors))
+    }
+
+    /// Room to mount the files.
+    pub(crate) fn table(&self) -> Result<Vec<filestore::Slot>, String> {
+        let slots = filestore::slots_in(self.sectors).map_err(|e| format!("the files: {e:?}"))?;
+        Ok(vec![filestore::Slot::default(); slots])
     }
 
     fn at(&self, sector: u32) -> std::io::Result<std::fs::File> {
@@ -757,16 +771,18 @@ impl FilesPart {
     }
 
     /// Every file on it.
-    pub(crate) fn files(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
+    pub(crate) fn files(&self) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
         let mut files = std::collections::BTreeMap::new();
         let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
-        filestore::Store::mount(self, &mut buf, |_, record| {
+        let mut table = self.table()?;
+        filestore::Store::mount(self, &mut table, &mut buf, |_, record| {
             files.insert(
                 String::from_utf8_lossy(record.path).into_owned(),
                 record.data.to_vec(),
             );
-        });
-        files
+        })
+        .map_err(|e| format!("the files: {e:?}"))?;
+        Ok(files)
     }
 
     /// What the system keeps of the account, as `driver_wire::record` has it.
@@ -799,11 +815,13 @@ impl FilesPart {
         }
         let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
         let mut slot = None;
-        let mut store = filestore::Store::mount(self, &mut buf, |at, record| {
+        let mut table = self.table()?;
+        let mut store = filestore::Store::mount(self, &mut table, &mut buf, |at, record| {
             if record.path == path.as_bytes() {
                 slot = Some(at);
             }
-        });
+        })
+        .map_err(|e| format!("the files: {e:?}"))?;
         let slot = slot.ok_or_else(|| format!("{path} is not on the disk"))?;
         buf[filestore::SECTOR..].fill(b'?');
         let kind = filestore::Kind::File;

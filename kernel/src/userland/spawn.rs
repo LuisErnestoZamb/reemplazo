@@ -320,12 +320,13 @@ fn reap(child: &Child) -> Option<i64> {
     let stack_base = child.stack_base.swap(0, Ordering::Relaxed);
     if root != 0 {
         match memory::free_user_space(root, image_end, stack_base) {
-            // The lane that opens and closes a program compares this count.
+            // The lane that opens and closes a program compares this count. What
+            // it saved in a file is not memory that it kept.
             Some(released) if child.from_store.load(Ordering::Relaxed) => serial_println!(
                 "apps: pid {pid} gave back {} frames, {} kept, {} free, heap {}",
                 released.freed,
                 released.kept,
-                memory::free_count(),
+                memory::free_count() + super::file_memory::held(),
                 crate::heap::used()
             ),
             Some(released) if released.kept == 0 => {}

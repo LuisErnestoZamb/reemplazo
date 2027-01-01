@@ -21,6 +21,7 @@ pub mod clip;
 pub mod console;
 pub(crate) mod driver_work;
 pub mod elf;
+mod file_memory;
 pub mod fs;
 pub mod gfx_event;
 pub mod gfx_surface;

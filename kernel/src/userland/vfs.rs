@@ -3,7 +3,7 @@
 //! The kernel keeps ownership of `fat` + ATA/AHCI (no IOMMU on the ICH7,
 //! FAT16 writes are non-atomic, and the installer must format before a
 //! process exists). This module is the *user-visible* side of that rule:
-//! a fixed, in-memory FAT-like volume with whole-file slots, so the
+//! an in-memory FAT-like volume with whole-file slots, so the
 //! `Open/Close/Read/Write/Stat/Readdir` ABI has real bytes to move even
 //! on the diskless `smoke-user` boot. `storage` keeps the slots on the disk
 //! of an installed system.
@@ -11,17 +11,22 @@
 //! Everything here is `forbid(unsafe_code)` and uses only atomics:
 //! single-core, `int 0x80` runs with IF=0, and relaxed operations are
 //! sufficient because no other agent observes the volume mid-syscall.
-//! Every bound is a compile-time constant — no heap, no growth by user
-//! request, no `unwrap`/`expect` on disk or user data.
+//! The number of slots is no constant: [`make_volume`] takes that of the disk's
+//! partition, and without one the memory decides. It is set once per boot. The
+//! bytes of a file take memory as they are written (`file_memory`), and a write
+//! without memory for all of it changes nothing. No `unwrap`/`expect` on disk
+//! or user data.
 
 #![forbid(unsafe_code)]
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use fdtable::files;
 use mmpolicy::access;
 use mmpolicy::remote::ROOT;
 
+use super::file_memory::{self, Pages, Table};
 use super::syscall::{EEXIST, EINVAL, ENOENT, ENOTDIR, ENOTEMPTY, EPERM};
 
 /// Longest accepted path, including the leading `/` (ABI cap).
@@ -30,8 +35,6 @@ pub const MAX_PATH: usize = filestore::PATH_CAP;
 pub const MAX_NAME: usize = 56;
 /// Deepest accepted path (components after the leading `/`).
 pub const MAX_DEPTH: usize = 8;
-/// Number of volume slots (files and directories combined).
-pub const MAX_FILES: usize = filestore::SLOTS;
 /// Bytes per slot, bounded below a 64 KiB syscall.
 pub const FILE_CAP: usize = filestore::DATA_CAP;
 /// Wire size of one `Stat` record: `size:u64 LE`, `kind:u8`, `flags:u8`, pad.
@@ -65,10 +68,12 @@ struct Slot {
     kind: AtomicU8,
     path: [AtomicU8; MAX_PATH],
     path_len: AtomicUsize,
-    data: [AtomicU8; FILE_CAP],
+    data: Pages,
     len: AtomicUsize,
     /// Changed since it was last written to the disk; also after it was freed.
     dirty: AtomicBool,
+    /// Has a new name that the disk does not know (`filestore::Waiting`).
+    renamed: AtomicBool,
 }
 
 impl Slot {
@@ -78,9 +83,10 @@ impl Slot {
             kind: AtomicU8::new(Kind::File as u8),
             path: [const { AtomicU8::new(0) }; MAX_PATH],
             path_len: AtomicUsize::new(0),
-            data: [const { AtomicU8::new(0) }; FILE_CAP],
+            data: Pages::new(),
             len: AtomicUsize::new(0),
             dirty: AtomicBool::new(false),
+            renamed: AtomicBool::new(false),
         }
     }
 
@@ -121,12 +127,12 @@ impl Slot {
             return 0;
         }
         let n = out.len().min(len - off);
-        for (i, b) in out[..n].iter_mut().enumerate() {
-            *b = self.data[off + i].load(Ordering::Relaxed);
-        }
+        self.data.read(off, &mut out[..n]);
         n
     }
 
+    /// How much of `src` it took: what fits in a file, or nothing when there is
+    /// no memory for that.
     fn write(&self, off: usize, src: &[u8]) -> usize {
         let old = self.len.load(Ordering::Relaxed).min(FILE_CAP);
         let end = match off.checked_add(src.len()) {
@@ -137,8 +143,8 @@ impl Slot {
             return 0;
         }
         let n = end - off;
-        for (i, b) in src[..n].iter().enumerate() {
-            self.data[off + i].store(*b, Ordering::Relaxed);
+        if !self.data.write(off, &src[..n]) {
+            return 0;
         }
         if end > old {
             self.len.store(end, Ordering::Relaxed);
@@ -148,19 +154,16 @@ impl Slot {
     }
 
     fn truncate(&self) {
+        self.data.cut(0);
         self.len.store(0, Ordering::Relaxed);
         self.touch();
     }
 
-    /// Set the length, zeroing the delta in **both** directions: a grow reads
-    /// as zeros, and a shrink clears the tail so a later grow cannot resurrect
-    /// bytes the file no longer owns.
+    /// Set the length. A grow reads as zeros, and a shrink clears the tail, so a
+    /// later grow cannot resurrect bytes the file no longer owns.
     fn set_len(&self, len: usize) {
-        let old = self.len.load(Ordering::Relaxed).min(FILE_CAP);
         let new = len.min(FILE_CAP);
-        for i in old.min(new)..old.max(new) {
-            self.data[i].store(0, Ordering::Relaxed);
-        }
+        self.data.cut(new);
         self.len.store(new, Ordering::Relaxed);
         self.touch();
     }
@@ -168,9 +171,7 @@ impl Slot {
     /// Remove one unopened slot, a file or an empty directory. Clearing bytes
     /// before `used` keeps a later create from exposing the old contents or path.
     fn clear(&self) {
-        for byte in &self.data {
-            byte.store(0, Ordering::Relaxed);
-        }
+        self.data.cut(0);
         for byte in &self.path {
             byte.store(0, Ordering::Relaxed);
         }
@@ -182,8 +183,38 @@ impl Slot {
     }
 }
 
-static SLOTS: [Slot; MAX_FILES] = [const { Slot::new() }; MAX_FILES];
+static SLOTS: Table<Slot> = Table::new();
 static INIT: AtomicBool = AtomicBool::new(false);
+
+/// Make the volume, with `count` empty slots. Once, before anything uses it:
+/// `false` when there is one already, or no memory for it.
+pub fn make_volume(count: usize) -> bool {
+    let mut made = Vec::new();
+    if SLOTS.get().is_some() || made.try_reserve_exact(count).is_err() {
+        return false;
+    }
+    made.resize_with(count, Slot::new);
+    SLOTS.set(made.leak())
+}
+
+/// What the table of `count` slots takes of the kernel's heap.
+pub const fn volume_bytes(count: usize) -> usize {
+    count.saturating_mul(size_of::<Slot>())
+}
+
+/// Every slot. A machine without a place on the disk for the files gets a volume
+/// by its memory; without memory for that, it has no slots.
+fn slots() -> &'static [Slot] {
+    SLOTS.get().unwrap_or_else(|| {
+        make_volume(file_memory::slots_without_disk());
+        SLOTS.get().unwrap_or_default()
+    })
+}
+
+/// Files and directories that the volume can have together.
+pub fn count() -> usize {
+    slots().len()
+}
 
 /// Validate an absolute volume path. This is the *only* path grammar the
 /// user ABI accepts: one leading `/`, ASCII graphic components, no `.`,
@@ -240,7 +271,7 @@ fn is_ancestor(path: &[u8], child: &[u8]) -> bool {
 }
 
 fn find(path: &[u8]) -> Option<usize> {
-    SLOTS
+    slots()
         .iter()
         .position(|s| s.used.load(Ordering::Relaxed) != 0 && s.path_eq(path))
 }
@@ -250,21 +281,16 @@ fn find(path: &[u8]) -> Option<usize> {
 /// editor's write-back against. No file is ever created by a boot marker
 /// outside the explicit `Open(O_CREAT)` path.
 fn seed(path: &[u8], kind: Kind, data: &[u8]) {
-    for (idx, slot) in SLOTS.iter().enumerate() {
+    for slot in slots() {
         if slot.used.load(Ordering::Relaxed) != 0 {
             continue;
         }
         slot.store_path(path);
         slot.kind.store(kind as u8, Ordering::Relaxed);
         if kind == Kind::File {
-            let n = data.len().min(FILE_CAP);
-            for (i, b) in data[..n].iter().enumerate() {
-                slot.data[i].store(*b, Ordering::Relaxed);
-            }
-            slot.len.store(n, Ordering::Relaxed);
+            slot.write(0, data);
         }
         slot.used.store(1, Ordering::Relaxed);
-        let _ = idx;
         return;
     }
 }
@@ -285,25 +311,27 @@ pub fn init() {
     seed(b"/DOC/README.TXT", Kind::File, b"nested userland file\n");
 }
 
-/// Put back what the disk had in `slot`. Before any program runs.
-pub fn restore(slot: usize, kind: Kind, path: &[u8], data: &[u8]) -> bool {
-    let Some(entry) = SLOTS.get(slot) else {
-        return false;
-    };
+/// Put back what the disk had in `slot`. Before any program runs. `ENOSPC` when
+/// there is no memory for it, `EINVAL` for what no volume of ours has.
+pub fn restore(slot: usize, kind: Kind, path: &[u8], data: &[u8]) -> Result<(), i64> {
+    let entry = slots().get(slot).ok_or(EINVAL)?;
     if validate_path(path).is_err() || data.len() > FILE_CAP {
-        return false;
+        return Err(EINVAL);
+    }
+    if entry.write(0, data) != data.len() {
+        entry.data.cut(0);
+        return Err(files::ENOSPC);
     }
     entry.store_path(path);
     entry.kind.store(kind as u8, Ordering::Relaxed);
-    entry.write(0, data);
     entry.used.store(1, Ordering::Relaxed);
     set_dirty(slot, false);
-    true
+    Ok(())
 }
 
 /// Keep `slot` out of use: no path finds it and no new file takes it.
 pub fn reserve(slot: usize) {
-    if let Some(slot) = SLOTS.get(slot) {
+    if let Some(slot) = slots().get(slot) {
         slot.used.store(1, Ordering::Relaxed);
     }
 }
@@ -329,26 +357,39 @@ pub fn make_remote_root() -> bool {
 }
 
 pub fn is_used(slot: usize) -> bool {
-    SLOTS
+    slots()
         .get(slot)
         .is_some_and(|s| s.used.load(Ordering::Relaxed) != 0)
 }
 
 pub fn is_dirty(slot: usize) -> bool {
-    SLOTS
+    slots()
         .get(slot)
         .is_some_and(|s| s.dirty.load(Ordering::Relaxed))
 }
 
 pub fn set_dirty(slot: usize, dirty: bool) {
-    if let Some(slot) = SLOTS.get(slot) {
+    if let Some(slot) = slots().get(slot) {
         slot.dirty.store(dirty, Ordering::Relaxed);
     }
 }
 
+/// The file in `slot` got a new name, or a new file took the slot.
+pub fn set_renamed(slot: usize, renamed: bool) {
+    if let Some(slot) = slots().get(slot) {
+        slot.renamed.store(renamed, Ordering::Relaxed);
+    }
+}
+
+pub fn is_renamed(slot: usize) -> bool {
+    slots()
+        .get(slot)
+        .is_some_and(|s| s.renamed.load(Ordering::Relaxed))
+}
+
 /// Copy the path of `slot` to `out` and return its length.
 pub fn path(slot: usize, out: &mut [u8; MAX_PATH]) -> usize {
-    let Some(slot) = SLOTS.get(slot) else {
+    let Some(slot) = slots().get(slot) else {
         return 0;
     };
     let (path, len) = slot.load_path();
@@ -399,12 +440,12 @@ fn make(path: &[u8], kind: Kind) -> Result<usize, i64> {
     {
         let parent = &path[..slash];
         let slot = find(parent).ok_or(ENOENT)?;
-        if SLOTS[slot].kind() != Some(Kind::Dir) {
+        if slots()[slot].kind() != Some(Kind::Dir) {
             return Err(EPERM);
         }
     }
-    let used = SLOTS.iter().map(|s| s.used.load(Ordering::Relaxed) != 0);
-    let slot = &SLOTS[files::free_slot(used)?];
+    let used = slots().iter().map(|s| s.used.load(Ordering::Relaxed) != 0);
+    let slot = &slots()[files::free_slot(used)?];
     slot.store_path(path);
     slot.kind.store(kind as u8, Ordering::Relaxed);
     slot.len.store(0, Ordering::Relaxed);
@@ -421,7 +462,7 @@ pub fn check_parent(path: &[u8]) -> Result<(), i64> {
             let prefix = &path[..i];
             if prefix.len() > 1
                 && let Some(slot) = find(prefix)
-                && SLOTS[slot].kind() != Some(Kind::Dir)
+                && slots()[slot].kind() != Some(Kind::Dir)
             {
                 return Err(EPERM);
             }
@@ -432,24 +473,24 @@ pub fn check_parent(path: &[u8]) -> Result<(), i64> {
 }
 
 pub fn read(slot: usize, off: usize, out: &mut [u8]) -> usize {
-    if slot < SLOTS.len() {
-        SLOTS[slot].read(off, out)
+    if slot < slots().len() {
+        slots()[slot].read(off, out)
     } else {
         0
     }
 }
 
 pub fn write(slot: usize, off: usize, src: &[u8]) -> usize {
-    if slot < SLOTS.len() {
-        SLOTS[slot].write(off, src)
+    if slot < slots().len() {
+        slots()[slot].write(off, src)
     } else {
         0
     }
 }
 
 pub fn truncate(slot: usize) {
-    if slot < SLOTS.len() {
-        SLOTS[slot].truncate();
+    if slot < slots().len() {
+        slots()[slot].truncate();
     }
 }
 
@@ -458,7 +499,7 @@ pub fn truncate(slot: usize) {
 /// both directions (see [`Slot::set_len`]), so growth reads as zeros and a
 /// shrink cannot leave a tail for a later grow to expose.
 pub fn set_len(slot: usize, len: usize) -> Result<(), i64> {
-    if slot >= SLOTS.len() {
+    if slot >= slots().len() {
         return Err(EINVAL);
     }
     if kind(slot) != Some(Kind::File) {
@@ -467,7 +508,7 @@ pub fn set_len(slot: usize, len: usize) -> Result<(), i64> {
     if len > FILE_CAP {
         return Err(EINVAL);
     }
-    SLOTS[slot].set_len(len);
+    slots()[slot].set_len(len);
     Ok(())
 }
 
@@ -480,7 +521,7 @@ pub fn unlink(path: &[u8]) -> Result<(), i64> {
     if kind(slot) != Some(Kind::File) {
         return Err(EPERM);
     }
-    SLOTS[slot].clear();
+    slots()[slot].clear();
     Ok(())
 }
 
@@ -514,10 +555,10 @@ pub fn rmdir(path: &[u8]) -> Result<(), i64> {
         let (name, len) = slot.load_path();
         slot.used.load(Ordering::Relaxed) != 0 && access::is_below(path, &name[..len])
     };
-    if SLOTS.iter().any(holds) {
+    if slots().iter().any(holds) {
         return Err(ENOTEMPTY);
     }
-    SLOTS[dir].clear();
+    slots()[dir].clear();
     Ok(())
 }
 
@@ -548,22 +589,22 @@ pub fn rename(old: &[u8], new: &[u8]) -> Result<(), i64> {
         if kind(target) != Some(Kind::File) {
             return Err(EPERM);
         }
-        SLOTS[target].clear();
+        slots()[target].clear();
     }
-    SLOTS[source].store_path(new);
+    slots()[source].store_path(new);
     Ok(())
 }
 
 pub fn size(slot: usize) -> usize {
-    if slot < SLOTS.len() {
-        SLOTS[slot].len.load(Ordering::Relaxed).min(FILE_CAP)
+    if slot < slots().len() {
+        slots()[slot].len.load(Ordering::Relaxed).min(FILE_CAP)
     } else {
         0
     }
 }
 
 pub fn kind(slot: usize) -> Option<Kind> {
-    SLOTS.get(slot).and_then(Slot::kind)
+    slots().get(slot).and_then(Slot::kind)
 }
 
 /// Encode a `Stat` record into `out` (little-endian, fixed [`STAT_LEN`]).
@@ -592,23 +633,32 @@ pub fn encode_stat(slot: usize, temporary: bool, out: &mut [u8]) -> bool {
 /// name (no trailing NUL). Returns the number of bytes written, always a
 /// multiple of `DIRENT_LEN`, or `EINVAL` for a non-directory / bad path.
 pub fn readdir(dir: usize, out: &mut [u8]) -> Result<usize, i64> {
-    if kind(dir) != Some(Kind::Dir) {
-        return Err(EINVAL);
-    }
-    let (prefix, plen) = SLOTS[dir].load_path();
-    list(&prefix[..plen], Some(dir), out)
+    let mut used = 0;
+    for_each_child(dir, records(out, &mut used))?;
+    Ok(used)
 }
 
 /// The volume root has no slot (`/` is not a valid entry path); its children
 /// are the names directly under it.
 pub fn readdir_root(out: &mut [u8]) -> Result<usize, i64> {
-    list(b"/", None, out)
+    let mut used = 0;
+    children(b"/", None, records(out, &mut used));
+    Ok(used)
 }
 
-fn list(prefix: &[u8], skip: Option<usize>, out: &mut [u8]) -> Result<usize, i64> {
-    let cap = (out.len() / DIRENT_LEN).min(MAX_FILES);
-    let mut used = 0usize;
-    for (idx, slot) in SLOTS.iter().enumerate() {
+/// Call `each` with the kind and the name of every direct child of the directory
+/// in `dir`, until it says `false`. `EINVAL` for what is no directory.
+pub fn for_each_child(dir: usize, each: impl FnMut(Kind, &[u8]) -> bool) -> Result<(), i64> {
+    if kind(dir) != Some(Kind::Dir) {
+        return Err(EINVAL);
+    }
+    let (prefix, len) = slots()[dir].load_path();
+    children(&prefix[..len], Some(dir), each);
+    Ok(())
+}
+
+fn children(prefix: &[u8], skip: Option<usize>, mut each: impl FnMut(Kind, &[u8]) -> bool) {
+    for (idx, slot) in slots().iter().enumerate() {
         if Some(idx) == skip || slot.used.load(Ordering::Relaxed) == 0 {
             continue;
         }
@@ -624,20 +674,23 @@ fn list(prefix: &[u8], skip: Option<usize>, out: &mut [u8]) -> Result<usize, i64
         if rest.is_empty() || rest.len() > MAX_NAME || rest.contains(&b'/') {
             continue;
         }
-        if used >= cap {
+        if !each(slot.kind().unwrap_or(Kind::File), rest) {
             break;
         }
-        let rec = &mut out[used * DIRENT_LEN..(used + 1) * DIRENT_LEN];
-        rec[0] = match slot.kind() {
-            Some(Kind::Dir) => Kind::Dir as u8,
-            _ => Kind::File as u8,
-        };
-        rec[1] = rest.len() as u8;
-        for b in &mut rec[2..] {
-            *b = 0;
-        }
-        rec[2..2 + rest.len()].copy_from_slice(rest);
-        used += 1;
     }
-    Ok(used * DIRENT_LEN)
+}
+
+/// Puts one record after another in `out`, as many as fit.
+fn records(out: &mut [u8], used: &mut usize) -> impl FnMut(Kind, &[u8]) -> bool {
+    move |kind, name| {
+        let Some(rec) = out.get_mut(*used..*used + DIRENT_LEN) else {
+            return false;
+        };
+        rec.fill(0);
+        rec[0] = kind as u8;
+        rec[1] = name.len() as u8;
+        rec[2..2 + name.len()].copy_from_slice(name);
+        *used += DIRENT_LEN;
+        true
+    }
 }

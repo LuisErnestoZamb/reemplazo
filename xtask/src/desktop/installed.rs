@@ -157,7 +157,7 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
             }
             let part = FilesPart::open(&target)?;
             has_session(&part, account_mock::credential())?;
-            let files = part.files();
+            let files = part.files()?;
             let mut want: std::collections::BTreeMap<_, _> = case
                 .left
                 .iter()
@@ -372,7 +372,7 @@ fn beside_debian(root: &Path, iso_dir: &Path) -> Result<(), String> {
         if list_choice(&part) != Some(Choice::Sent) {
             return Err(format!("{label}: the disk forgot that the list was sent"));
         }
-        let kept = part.files().remove(NOTES);
+        let kept = part.files()?.remove(NOTES);
         if kept.as_deref() != Some(format!("{notes}\n").as_bytes()) {
             return Err(format!("{label}: the disk has {kept:?}"));
         }

@@ -22,7 +22,6 @@ pub(super) const P2_FIRST_LBA: u64 = 4096;
 pub(super) const P2_MAX_SECTORS: u64 = 4_000_000;
 /// p2 in the hybrid MBR: FAT16, found by sector number.
 const P2_MBR_TYPE: u8 = 0x0E;
-pub(super) const P3_SECTORS: u64 = filestore::PARTITION_SECTORS as u64;
 pub(super) const DRIVERS_TYPE: Guid = Guid::from_bytes(driver_wire::store::PARTITION_TYPE);
 /// Refuse anything smaller than this: GPT's fixed layout needs 34
 /// sectors of bookkeeping at each end, and p2 must reach FAT16's
@@ -299,6 +298,12 @@ pub(super) fn fits(
     Ok(())
 }
 
+/// Sectors of p3, the user's files, on a disk of `total` sectors. Its size says
+/// how many files there can be.
+fn p3_sectors(total: u64) -> u64 {
+    u64::from(filestore::partition_sectors(total))
+}
+
 /// Sectors of p4, the downloaded drivers, on a disk of `total` sectors.
 fn p4_sectors(total: u64) -> u64 {
     use driver_wire::store::{LARGE_DISK_SECTORS, LARGE_SECTORS, SMALL_SECTORS};
@@ -315,7 +320,7 @@ fn p4_sectors(total: u64) -> u64 {
 fn p2_last_lba(total: u64) -> Option<u64> {
     let (_, last_usable) = gptwire::usable_range(total * 512)?;
     let p3 = (last_usable + 1)
-        .checked_sub(P3_SECTORS + p4_sectors(total))?
+        .checked_sub(p3_sectors(total) + p4_sectors(total))?
         .min(P2_FIRST_LBA + P2_MAX_SECTORS)
         / 2048
         * 2048;
@@ -381,7 +386,7 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
             filestore::PARTITION_TYPE,
             P3_UNIQUE_GUID,
             p2_last + 1,
-            p2_last + P3_SECTORS,
+            p2_last + p3_sectors(total),
         )
         .with_name(b"FILES")
         {
@@ -391,8 +396,8 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
         match Partition::new(
             DRIVERS_TYPE,
             P4_UNIQUE_GUID,
-            p2_last + P3_SECTORS + 1,
-            p2_last + P3_SECTORS + p4_sectors(total),
+            p2_last + p3_sectors(total) + 1,
+            p2_last + p3_sectors(total) + p4_sectors(total),
         )
         .with_name(b"DRIVERS")
         {
@@ -456,12 +461,13 @@ pub(super) fn install_payload(target: &ata::Disk, files: &[PayloadFile<'_>], pay
         geo.sectors_per_cluster * 512
     );
 
+    let files_sectors = filestore::partition_sectors(total);
     if !u32::try_from(p2_last + 1)
-        .is_ok_and(|first| crate::userland::storage::format(target, first))
+        .is_ok_and(|first| crate::userland::storage::format(target, first, files_sectors))
     {
         fatal_msg("writing the empty store for the user's files");
     }
-    if !u32::try_from(p2_last + P3_SECTORS + 1)
+    if !u32::try_from(p2_last + p3_sectors(total) + 1)
         .is_ok_and(|first| crate::userland::driver_work::format(target, first))
     {
         fatal_msg("writing the empty table of drivers");

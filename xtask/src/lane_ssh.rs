@@ -1666,10 +1666,12 @@ mod tests {
         let part = crate::disk::FilesPart::open(&path).expect("a files' partition");
         let mut buf = Box::new([0u8; filestore::RECORD_BYTES]);
         let mut found = Vec::new();
-        let store = filestore::Store::mount(&part, &mut buf, |slot, record| {
+        let mut table = part.table().expect("large enough");
+        let store = filestore::Store::mount(&part, &mut table, &mut buf, |slot, record| {
             let data = (record.kind == filestore::Kind::File).then(|| record.data.to_vec());
             found.push((slot, record.path.to_vec(), data));
-        });
+        })
+        .expect("a store of this version");
         std::fs::remove_file(&path).expect("remove the temporary image");
         assert_eq!(store.damaged(), 0);
         let wanted: Vec<_> = SERVER_FILES

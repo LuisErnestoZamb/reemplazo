@@ -3,7 +3,8 @@
 //!
 //! A file has a largest size (`FILE_CAP` of the kernel's `vfs.rs`). A write goes
 //! in whole or not at all, so a program never loses the end of it in silence.
-//! Each file and directory takes a slot of the volume (`MAX_FILES` there).
+//! Each file and directory takes a slot of the volume, which has as many
+//! as the disk's partition has room for.
 
 /// The file cannot hold what the call wanted to write, or the volume one more file;
 /// nothing was written or made. Not `EPERM`, which is what a pipe without a reader
