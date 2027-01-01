@@ -91,6 +91,23 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 ## Workflow
 
 - **Keep moving (operator, 2026-12-27):** never stop idle. Continue with the work already queued. If a step needs a decision from the operator, do not wait: advance another open issue that does not depend on that decision (in its own worktree, sequenced with the Docker/QEMU lanes), and report the open decision in the final message. Ask only for actions that are hard to reverse or outward-facing (pushes, merges into shared branches, deletions).
+- **Autonomous loop (operator, 2027-01-01):** the work runs under `/loop` in
+  dynamic mode, so the session wakes up when a VM lane or a subagent finishes
+  instead of waiting. An agent that has nothing to do until a wakeup says so in
+  one line and schedules the next check; it never asks whether to continue.
+- **Decide, then record.** When a decision is already in this file, an issue or
+  the ledger, act on it. When it is not, take the recommended option, write the
+  choice in the commit message or the issue, and report it in the final message.
+  Ask the operator only for actions that are irreversible or leave the project:
+  deleting branches, changing the VM's state without reporting it, changing
+  `docs/syscall-abi.md` or `ABI_VERSION`, weakening a fail-closed gate, touching
+  the target machine's disk, or publishing outside GitHub.
+- **A failing lane is fixed before it runs again.** If the fix would change a
+  fail-closed guarantee, the lane stays red, the two options go to the issue, and
+  the rest of the queue keeps moving.
+- **Stop only when the queue is empty** or every open issue waits on an
+  operator-only decision. Then say which issue, and what decision, in one line.
+
 - **Standing priority: the std (operator, 2026-12-31).** The std port (issue #78) must be
   finished and kept working: 100% functional in ring 3 on the `smoke-user` lane, with no
   limit left that the operator has not accepted in writing. Work on it continuously and
