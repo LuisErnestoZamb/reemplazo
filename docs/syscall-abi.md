@@ -234,7 +234,8 @@ the table above records.
   descriptor. `read` is non-blocking and returns `0` when no complete line is
   waiting.
 - **13 `fs_write`** puts all the bytes into a regular file or none: a file holds
-  32 KiB, and a write that would end past that is `ENOSPC` and moves nothing.
+  32 KiB, and a write that would end past that, or that there is no memory for, is
+  `ENOSPC` and moves nothing.
   `EPERM` is a descriptor that is not open for writing, or a pipe that nobody
   reads (60).
 - **10 `open`** accepts only the known flag bits (`O_RDONLY`/`O_WRONLY`/`O_RDWR`,
@@ -246,7 +247,9 @@ the table above records.
   (`kernel/src/userland/vfs.rs::validate_path`), and so does one that the
   process may not use (89). A name that is not there, without `O_CREAT`, or a
   parent directory that is not there, is `ENOENT`, which `std` reads as
-  `io::ErrorKind::NotFound`. A new file takes one of the volume's 32 slots, and
+  `io::ErrorKind::NotFound`. A new file takes one of the volume's slots. Their
+  number is not fixed: it comes from the size of the partition that keeps the files
+  (`filestore::slots_in`), or from the memory when no disk keeps them.
   `ENOSPC` means that none is free; a file that is there still opens. No number of
   open files is fixed, for a program or for all of them: the table grows, and `ENOMEM` means that the kernel's heap has no
   memory left for programs. Then no file was made or truncated. The fd is the lowest free
@@ -627,7 +630,8 @@ the table above records.
   person's yes in the desktop's question, which a program asks for with a message
   (`user/app/src/protocol.rs`), and lasts until the program ends.
 - **91 `fs_mkdir` and 92 `fs_rmdir`** take the paths of `open`. A directory takes
-  one of the volume's 32 slots, and `fs_mkdir` is `ENOSPC` when none is free. Its
+  one of the volume's slots, as a file does (10), and `fs_mkdir` is `ENOSPC` when none
+  is free. Its
   parent has to exist (`ENOENT`), except `/APP` and `/APP/<NAME>`, which the kernel
   makes on the way as it does for a file. `fs_rmdir` removes an empty directory:
   `ENOTEMPTY` when anything is below it, `EBUSY` while any process has it open.
