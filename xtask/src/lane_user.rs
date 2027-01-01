@@ -20,7 +20,7 @@ use crate::{TOOLS_IMAGE, sh};
 
 /// The `smoke-user` chain, in emission order: the unchanged plain boot chain
 /// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
-/// shell, FS/editor, surface, window, net, one real HMP key, scheduling).
+/// shell, FS/save, surface, window, net, one real HMP key, scheduling).
 pub(crate) const SMOKE_USER_MARKERS: [&str; 44] = [
     "BOOT_OK",
     "VGA_OK",
@@ -51,10 +51,10 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 44] = [
     "USER_CONSOLE_OK",
     "USER_SHELL_OK",
     // Hito 4: the user process proves the FS syscalls (including the
-    // fail-closed path/fd cases) and the gap-buffer save/byte-exact
+    // fail-closed path/fd cases) and a save with its byte-exact
     // read-back before handing control back to PID0.
     "USER_FS_OK",
-    "USER_EDITOR_OK",
+    "USER_SAVE_OK",
     // UAL-4b: ordinary CPL3 pixel stores are sampled through the surface's
     // physical frames; stale handles/VAs and both memory budgets fail closed.
     "USER_SURFACE_OK",
@@ -69,7 +69,7 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 44] = [
     // intact → replace → clear), all from CPL3.
     "CLIPBOARD_OK",
     // Hito 5: the same CPL3 process resolves the mock's DNS address,
-    // posts to the chat mock over syscalls 16-19 and compares the reply
+    // sends to the TCP mock over syscalls 16-19 and compares the reply
     // before calling exit(0).
     "USER_NET_OK",
     // S3: a second ring-3 process (the same `hello` module) writes a known
@@ -849,9 +849,8 @@ pub(crate) fn demo_qemu(root: &Path) -> bool {
         return false;
     }
     let iso_root = root.join("target/iso-root");
-    // The editor needs a volume to open /NOTES.TXT on: the same FAT16
-    // image the FS milestones use (its installer magic also exercises
-    // the boot proofs that run before the demo branch).
+    // The same FAT16 image the FS milestones use: its installer magic
+    // exercises the boot proofs that run before the demo branch.
     let disk = iso_root.join("disk.img");
     if let Err(e) = write_disk_image(&disk) {
         eprintln!("demo: cannot create the disk image: {e}");
@@ -895,7 +894,7 @@ pub(crate) fn demo_qemu(root: &Path) -> bool {
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut ok = false;
     let mut typed = false;
-    let mut saved_seen = false;
+    let mut answered = false;
     while let Ok(line) = rx.recv_timeout(
         deadline
             .saturating_duration_since(Instant::now())
@@ -905,19 +904,19 @@ pub(crate) fn demo_qemu(root: &Path) -> bool {
         if line.contains("demo mode") || line.contains("USER_RUN_OK") {
             ok = true;
         }
-        // Editor end-to-end: once the user process has finished its
-        // proofs and entered the interactive editor, type "hi" into it
-        // and press Esc (save & exit). The saved-bytes line proves
-        // NR_KEY_READ -> editor -> gap insert -> FS write-back.
-        if ok && !typed && line.contains("USER_EDITOR_OK") {
-            std::thread::sleep(Duration::from_millis(2500));
-            if type_line(root, "hi", Instant::now() + Duration::from_secs(10)) {
-                std::thread::sleep(Duration::from_millis(800));
-                typed = type_escape(root, Instant::now() + Duration::from_secs(10));
-            }
+        // Once the user process serves its prompt, one command: its exact
+        // output line proves the keyboard, `Read` and `Write` from ring 3.
+        // The echo of the typed line has the command before the text.
+        if ok && !typed && line.contains("USER_SHELL_OK") {
+            std::thread::sleep(Duration::from_millis(1500));
+            typed = type_line(
+                root,
+                "echo DEMO_SHELL_OK",
+                Instant::now() + Duration::from_secs(10),
+            );
         }
-        if line.contains("uedit: saved") {
-            saved_seen = true;
+        if typed && line.trim_end() == "DEMO_SHELL_OK" {
+            answered = true;
             break;
         }
         if line.contains("FATAL") || line.contains("EXC:") || line.contains("PANIC") {
@@ -927,30 +926,12 @@ pub(crate) fn demo_qemu(root: &Path) -> bool {
     let _ = child.kill();
     let _ = child.wait();
     rm_container(&container);
-    if !saved_seen {
-        eprintln!("demo: the editor never reported a save (typed={typed})");
+    if !answered {
+        eprintln!("demo: the user shell never answered (typed={typed})");
     }
-    ok && saved_seen
+    ok && answered
 }
 
-/// Press Esc in the guest through the HMP monitor (the editor's
-/// save-and-exit key).
-pub(crate) fn type_escape(root: &Path, deadline: Instant) -> bool {
-    let addr = ("127.0.0.1", monitor_port(root));
-    let mut stream = loop {
-        match TcpStream::connect(addr) {
-            Ok(s) => break s,
-            Err(_e) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => {
-                eprintln!("demo: monitor unreachable for esc: {e}");
-                return false;
-            }
-        }
-    };
-    writeln!(stream, "sendkey esc").is_ok()
-}
 /// Map one ASCII char to QEMU's `QKeyCode` name (`sendkey <key>`):
 /// letters and digits as-is, `spc` space, `minus`/`dot`/`slash`, `:`
 /// as `shift-semicolon`, and `shift-<key>` for uppercase and `_`. Unknown characters fail the
@@ -1018,7 +999,7 @@ mod tests {
         "USER_CONSOLE_OK",
         "USER_SHELL_OK",
         "USER_FS_OK",
-        "USER_EDITOR_OK",
+        "USER_SAVE_OK",
         "USER_SURFACE_OK",
         "USER_WINDOW_OK",
         "USER_GPUI_OK",

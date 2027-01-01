@@ -14,7 +14,6 @@ use crate::lane_common::{
     guest_halt_diagnostic, ignore_marker, monitor_port, monitor_port_n, spawn_line_reader,
     vm_container, wait_for_markers,
 };
-use crate::mocks::write_chat_mock;
 use crate::qemu::{host_qemu, qemu_std_args_ex, qemu_std_args_fw, rm_container, stop_vm};
 use crate::{TOOLS_IMAGE, sh};
 
@@ -449,7 +448,7 @@ const REMOTE_COMMANDS: [(&str, &str, i32); 19] = [
     ("showcase", "showcase ok", 0),
     ("sh", "usage: sh <command>", 2),
     // Keyboard-bound, and writing to disks: refused, never run.
-    ("sh edit", "not runnable over ssh", 2),
+    ("sh tui", "not runnable over ssh", 2),
     ("sh install ide0 yes", "not runnable over ssh", 2),
     ("nonsense", "sshd: unknown command", 127),
 ];
@@ -1164,10 +1163,6 @@ pub(crate) fn run_two_vm_ssh(
         );
         return false;
     }
-    if let Err(e) = write_chat_mock(iso_dir) {
-        eprintln!("xtask: smoke-ssh: cannot write the chat mock: {e}");
-        return false;
-    }
     let container = vm_container(root, "smoke-ssh");
     rm_container(&container); // stale VM from a killed session
     if !sh(root, "docker", &["build", "-t", TOOLS_IMAGE, "tools"]) {
@@ -1214,11 +1209,7 @@ pub(crate) fn run_two_vm_ssh(
     client_args.push(format!("file=/iso/{client_name},if=ide,format=raw"));
 
     let server_cmd = format!("qemu-system-x86_64 {}", join_shell_args(&server_args));
-    let script = format!(
-        "{} {} >/dev/null 2>&1 & exec qemu-system-x86_64 \"$@\"",
-        mock_loop_prefix(),
-        server_cmd
-    );
+    let script = format!("{server_cmd} >/dev/null 2>&1 & exec qemu-system-x86_64 \"$@\"");
 
     let mut docker_args: Vec<String> = vec![
         "run".into(),
@@ -1562,19 +1553,6 @@ pub(crate) fn run_openssh_sh(container: &str, port: &str) -> bool {
     }
     true
 }
-/// The A3/A5 chat mock without the `exec` tail: the two-VM script needs
-/// it in the background beside the server VM (same five connections
-/// per port, same `/iso` response files — VM2 is the only VM that
-/// posts; `:8098` keeps the A4 SSE proof alive on both VMs).
-pub(crate) fn mock_loop_prefix() -> String {
-    "for i in 1 2 3 4 5; do \
-     nc -l -s 127.0.0.1 -p 8099 < /iso/chat-mock-response.txt > /dev/null 2>&1 || true; \
-     done & \
-     for i in 1 2 3 4 5; do \
-     nc -l -s 127.0.0.1 -p 8098 < /iso/chat-mock-sse-response.txt > /dev/null 2>&1 || true; \
-     done &"
-        .to_string()
-}
 /// Join already-space-free QEMU arguments into one `sh -c` word list.
 /// Every argument this harness builds is a path/flag with no spaces
 /// (asserted), so a plain join is exact — no shell quoting ambiguity.
@@ -1685,14 +1663,6 @@ mod tests {
             .map(|(slot, (path, data))| (slot, path.as_bytes().to_vec(), data.map(<[u8]>::to_vec)))
             .collect();
         assert_eq!(found, wanted);
-    }
-
-    /// The script asserted here is the same function `run_two_vm_ssh` invokes.
-    #[test]
-    fn ssh_mock_script_serves_both_chat_ports() {
-        let ssh_script = mock_loop_prefix();
-        assert!(ssh_script.contains("-p 8099"));
-        assert!(ssh_script.contains("-p 8098"));
     }
 
     /// Hostile serial input goes through the lane's own predicate. Every

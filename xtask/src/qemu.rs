@@ -1,4 +1,4 @@
-use super::mocks::{mock_loop, spawn_chat_mock, write_chat_mock, write_payload_mock};
+use super::mocks::{mock_loop, spawn_mock_server, write_net_mock, write_payload_mock};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -176,7 +176,7 @@ pub(crate) type Invocation = (String, Vec<String>, Option<String>, Option<Child>
 /// images live beside `os.iso`, so the container sees them at
 /// `/iso/<name>`. Host QEMU first; otherwise build the toolchain image
 /// and run in Docker. `container` is the fixed name used for
-/// force-cleanup of stale VMs. `mock_child` is the A3 chat mock on the
+/// force-cleanup of stale VMs. `mock_child` is the mock server on the
 /// host backend only (the container backend runs [`mock_loop`] inside
 /// itself) — every caller must kill it, which `stop_vm` does.
 /// Both backends get an HMP monitor on this checkout's [`monitor_port`]:
@@ -204,14 +204,14 @@ pub(crate) fn qemu_invocation_fw(
     ahci_disks: &[&Path],
     hostfwds: &[(&str, u16, u16)],
 ) -> Option<Invocation> {
-    // The A3 mock response and the I2 payload response must exist
+    // The net mock response and the I2 payload response must exist
     // before the VM starts: written after `iso()` wiped the dir (the
     // `disk.img` precedent).
     let iso_dir = iso_path.parent()?;
-    if let Err(e) = write_chat_mock(iso_dir) {
+    if let Err(e) = write_net_mock(iso_dir) {
         eprintln!(
             "xtask: cannot write {}: {e}",
-            iso_dir.join("chat-mock-response.txt").display()
+            iso_dir.join("net-mock-response.txt").display()
         );
         return None;
     }
@@ -243,7 +243,7 @@ pub(crate) fn qemu_invocation_fw(
             args.push("-device".into());
             args.push(format!("ide-hd,drive=ahci{i},bus=sata.{}", i + 1));
         }
-        let mock = spawn_chat_mock(root);
+        let mock = spawn_mock_server(root);
         return Some(("qemu-system-x86_64".into(), args, None, mock));
     }
     if !sh(root, "docker", &["build", "-t", TOOLS_IMAGE, "tools"]) {
@@ -262,9 +262,9 @@ pub(crate) fn qemu_invocation_fw(
         "-p".into(),
         format!("127.0.0.1:{port}:{port}"),
         TOOLS_IMAGE.into(),
-        // A3 chat mock + QEMU as one container command: `sh -c` runs
+        // The mocks + QEMU as one container command: `sh -c` runs
         // the bounded nc loop in the background (it must live in this
-        // container — slirp sends guest→10.0.2.2:8099 to *QEMU's
+        // container — slirp sends guest→10.0.2.2 to *QEMU's
         // host* loopback) and `exec`s QEMU with the args below as
         // "$@" ($0 carries the binary name).
         "sh".into(),
@@ -297,11 +297,8 @@ pub(crate) fn qemu_invocation_fw(
 }
 
 /// [`qemu_invocation`] for the **disk-boot phase** (I1b): no ISO, the
-/// installed `target.img` as the only IDE disk, `-boot order=c`. The A3
-/// chat mock is still started (the installed kernel runs its normal,
-/// fail-closed boot chain, and `apps::ai` halts without the mock) — the
-/// in-container `mock_loop` comes along with the same bind mount; the
-/// host backend's `chat-mock` child serves both ports. Everything else
+/// installed `target.img` as the only IDE disk, `-boot order=c`. The
+/// mocks are started as in every other boot. Everything else
 /// (serial on stdout, one monitor, e1000, USB) matches [`qemu_invocation`].
 pub(crate) fn qemu_invocation_disk(
     root: &Path,
@@ -309,10 +306,10 @@ pub(crate) fn qemu_invocation_disk(
     container: &str,
     disk: &Path,
 ) -> Option<Invocation> {
-    if let Err(e) = write_chat_mock(iso_dir) {
+    if let Err(e) = write_net_mock(iso_dir) {
         eprintln!(
             "xtask: cannot write {}: {e}",
-            iso_dir.join("chat-mock-response.txt").display()
+            iso_dir.join("net-mock-response.txt").display()
         );
         return None;
     }
@@ -329,7 +326,7 @@ pub(crate) fn qemu_invocation_disk(
         let mut args = qemu_disk_args(&monitor);
         args.push("-drive".into());
         args.push(format!("file={},if=ide,format=raw", disk.display()));
-        let mock = spawn_chat_mock(root);
+        let mock = spawn_mock_server(root);
         return Some(("qemu-system-x86_64".into(), args, None, mock));
     }
     if !sh(root, "docker", &["build", "-t", TOOLS_IMAGE, "tools"]) {
@@ -374,7 +371,7 @@ pub(crate) fn stop_vm(child: &mut Child, container: Option<&str>, mock: &mut Opt
     if let Some(name) = container {
         rm_container(name);
     }
-    // The host-backend chat mock (the container backend's mock dies
+    // The host-backend mock server (the container backend's mock dies
     // with its container) — killed on every exit path, no orphans.
     if let Some(mock) = mock {
         let _ = mock.kill();

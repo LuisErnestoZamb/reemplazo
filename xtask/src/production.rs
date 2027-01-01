@@ -5,7 +5,7 @@
 //! 2. Add `"smoke-production" => production::smoke_production(&root),` to the command match.
 //!
 //! This module deliberately does not use `qemu_invocation`: that helper always
-//! creates chat/payload mocks and attaches slirp. The production proof
+//! creates the network mocks and attaches slirp. The production proof
 //! builds a minimal ISO, attaches no disks, starts no mocks, and uses `-nic
 //! none` with an e1000 so the existing shell has its required local NIC without
 //! any outbound network path.
@@ -54,12 +54,9 @@ const FORBIDDEN_OUTPUT: &[&str] = &[
     "dhcp:",
     "tls:",
     "ssh:",
-    "chat:",
     "payload.tar",
     ":8080",
-    ":8097",
-    ":8098",
-    ":8099",
+    ":8081",
     "NET_OK",
     "PING_OK",
     "DHCP_OK",
@@ -71,8 +68,6 @@ const FORBIDDEN_OUTPUT: &[&str] = &[
     "SSHD_",
     "INT_OK",
     "TUI_OK",
-    "EDITOR_OK",
-    "AI_",
     "BROWSER_",
     "ELF_OK",
     "USER_",
@@ -363,7 +358,7 @@ mod tests {
     fn negative_assertions_cover_external_and_test_only_proofs() {
         assert_eq!(prohibited_line("DNS_OK"), Some("DNS_OK"));
         assert_eq!(prohibited_line("dns: github.com"), Some("github.com"));
-        assert_eq!(prohibited_line("AI_CHAT_OK"), Some("AI_"));
+        assert_eq!(prohibited_line("USER_NET_OK"), Some("NET_OK"));
         assert_eq!(prohibited_line("NETINST_OK"), Some("NETINST_OK"));
         assert_eq!(prohibited_line("E1000_OK"), None);
         assert_eq!(prohibited_line("SHELL_OK"), None);

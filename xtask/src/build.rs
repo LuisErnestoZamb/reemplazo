@@ -19,7 +19,6 @@ const RING3_RUSTFLAGS: &str = concat!(
 /// file pins both exclusions against the actual `user/` directory.
 const RING3_GATE_CRATES: &[(&str, Option<&str>)] = &[
     ("shell", Some("user-shell")),
-    ("edit", Some("user-edit")),
     ("logger", Some("user-logger")),
     ("net", Some("user-net")),
     ("desktop", Some("user-desktop")),
@@ -619,8 +618,8 @@ pub(crate) fn build_user(root: &Path) -> bool {
 /// directory. `stage_net_module` copies the returned ELF into the ISO under
 /// the multiboot module name `hello`, the one name the kernel's U1 loader
 /// captures today. This ELF carries the hito-3 console preamble and the
-/// hito-4 FS/editor proofs as well as the network proof, so the existing
-/// `USER_CONSOLE_OK`/`USER_SHELL_OK`/`USER_FS_OK`/`USER_EDITOR_OK` markers
+/// hito-4 FS/save proofs as well as the network proof, so the existing
+/// `USER_CONSOLE_OK`/`USER_SHELL_OK`/`USER_FS_OK`/`USER_SAVE_OK` markers
 /// keep working.
 fn build_user_net(root: &Path) -> Option<PathBuf> {
     let uroot = userland_src(root)?;
@@ -1307,7 +1306,7 @@ fn iso_inner_ex(
     // (no hello module -> no ELF_OK -> original marker chains).
     // Hito 5: the smoke-user ISO runs the network process under the
     // existing `hello` module name (the U1 loader's one capture slot). Its
-    // ELF also carries the hito-3 console and hito-4 FS/editor proofs, so
+    // ELF also carries the hito-3 console and hito-4 FS/save proofs, so
     // every earlier marker group stays in the chain.
     let net_elf = if user_mode {
         match build_user_net(root) {
@@ -1487,7 +1486,7 @@ fn iso_inner_ex(
             }
         } else {
             // The demo boots a *real* user process (hito 7): either the
-            // editor (default) or the persistent log viewer, selected with
+            // shell (default) or the persistent log viewer, selected with
             // REEMPLAZO_DEMO_MODULE=logger. Both crates have their own
             // workspace, so CARGO_TARGET_DIR must point at that crate's
             // target dir — reading the root `target/` here used to stage a
@@ -1496,7 +1495,7 @@ fn iso_inner_ex(
             let (crate_dir, binary) = if use_logger {
                 ("logger", "user-logger")
             } else {
-                ("edit", "user-edit")
+                ("shell", "user-shell")
             };
             let uroot = match super::lane_common::userland_root(root) {
                 Ok(p) => p,
