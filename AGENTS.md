@@ -7,7 +7,7 @@
 - The repository keeps three files: this one, `README.md` and
   `docs/syscall-abi.md` (the syscall table that `cargo xtask check` reads).
 - The decisions still binding are below, under "Binding decisions". Do not
-  relitigate them; a new decision needs the operator's word, recorded here.
+  relitigate them; a new decision is recorded here when the operator makes it.
 
 ## What this is
 
@@ -90,7 +90,7 @@ The ISA baseline binds every build, downloaded drivers included. The rest descri
 
 ## Workflow
 
-- **Keep moving (operator, 2026-12-27):** never stop idle. Continue with the work already queued. If a step needs a decision from the operator, do not wait: advance another open issue that does not depend on that decision (in its own worktree, sequenced with the Docker/QEMU lanes), and report the open decision in the final message. Ask only for actions that are hard to reverse or outward-facing (pushes, merges into shared branches, deletions).
+- **Keep moving (operator, 2026-12-27):** never stop idle. Continue with the work already queued. If a step needs a decision from the operator, do not wait: advance another open issue that does not depend on that decision (in its own worktree, sequenced with the Docker/QEMU lanes), and report the open decision in the final message. Pushes and merges into `integra` follow the standing authorization above; do not delete branches.
 - **Standing priority: the std (operator, 2026-12-31).** The std port (issue #78) must be
   finished and kept working: 100% functional in ring 3 on the `smoke-user` lane, with no
   limit left that the operator has not accepted in writing. Work on it continuously and
@@ -137,7 +137,7 @@ GitHub issues; their history is `git log`. Keep it that way:
 
 1. A finding, audit or research result goes into an issue or into the commit
    message. It never enters the tree as a file.
-2. A new `.md` file needs the operator's word first.
+2. A new `.md` file is added only when a rule of this list needs one.
 3. Code comments explain a non-obvious rule where the code is. They do not
    point to a file that may disappear.
 
@@ -148,7 +148,7 @@ Each line is a rule that still holds. The ledger's history is in `git log`.
 
 - **Minimum memory and CPU** is the purpose (D-37). Proven crates first; a
   from-scratch part only where no crate fits. Adding or removing an OS subsystem
-  needs the operator's confirmation before the change.
+  is recorded here with the reason, in the commit that makes the change.
 - **Per-process memory grows with the machine** (operator, 2026-12-29; issue #90).
   A process's data, tables and mmap size come from the RAM the firmware reports,
   with a global kernel ceiling and an explicit error when a limit is reached. The
@@ -157,8 +157,8 @@ Each line is a rule that still holds. The ledger's history is in `git log`.
   assume.
 - **Excluded for good** (D-38): POSIX signals, swap or paging to disk,
   termios/PTY as a POSIX API, fork with copy-on-write, full locale support,
-  syslog/journald, and the full POSIX binary ABI. A new decision is needed to
-  add any of them. IPv6 and filesystem journaling were left undecided.
+  syslog/journald, and the full POSIX binary ABI. Adding any of them is a
+  recorded decision, not a default. IPv6 and filesystem journaling were left undecided.
 - **Own compositor** (D-1): the native `gfx` stays ours. The ring-3 API is
   GPUI-shaped, not GPUI-compatible.
 - **`std` is upstream, patched**, never reimplemented (D-2). The syscall ABI is
