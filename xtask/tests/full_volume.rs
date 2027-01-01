@@ -65,12 +65,11 @@ fn a_full_volume_is_enospc_and_a_refused_path_is_still_eperm() {
     vfs::create(b"/A.TXT").unwrap();
     assert_eq!(vfs::create(b"/B.TXT"), Err(ENOSPC));
 
-    // The listing is as long as the caller's buffer, in whole records.
+    // All of them are listed, and a full volume has an end too.
     let mut names = vec![0xFF; SLOTS * vfs::DIRENT_LEN];
-    let root = vfs::readdir_root(&mut names).unwrap();
+    let (root, end) = vfs::readdir_root(0, &mut names).unwrap();
     assert!(root / vfs::DIRENT_LEN > 800);
-    assert_eq!(vfs::readdir_root(&mut names[..130]), Ok(128));
-    assert_eq!(vfs::readdir_root(&mut []), Ok(0));
+    assert_eq!(vfs::readdir_root(end, &mut names), Ok((0, end)));
 
     bytes_take_memory_only_while_a_file_has_them();
 }

@@ -628,37 +628,67 @@ pub fn encode_stat(slot: usize, temporary: bool, out: &mut [u8]) -> bool {
     true
 }
 
-/// Fill `out` with the direct children of an existing directory slot.
+/// Fill `out` with the direct children of an existing directory slot, from
+/// `cursor` on: 0 for the first call, and then what the call before returned.
 /// Each record is [`DIRENT_LEN`] bytes: `kind`, `name length`, then the
 /// name (no trailing NUL). Returns the number of bytes written, always a
-/// multiple of `DIRENT_LEN`, or `EINVAL` for a non-directory / bad path.
-pub fn readdir(dir: usize, out: &mut [u8]) -> Result<usize, i64> {
-    let mut used = 0;
-    for_each_child(dir, records(out, &mut used))?;
-    Ok(used)
+/// multiple of `DIRENT_LEN`, and the next cursor. No bytes means that there are
+/// no more entries, and nothing else: `EINVAL` for a buffer without room for
+/// one record, for a cursor past the last slot, and for a non-directory.
+///
+/// The cursor is the slot to go on from. An entry keeps its slot while it is
+/// there, so one that stays is listed exactly once, whatever is made, renamed or
+/// removed between two calls.
+pub fn readdir(dir: usize, cursor: u64, out: &mut [u8]) -> Result<(usize, u64), i64> {
+    let (prefix, len) = directory(dir)?;
+    list(&prefix[..len], Some(dir), cursor, out)
 }
 
 /// The volume root has no slot (`/` is not a valid entry path); its children
 /// are the names directly under it.
-pub fn readdir_root(out: &mut [u8]) -> Result<usize, i64> {
+pub fn readdir_root(cursor: u64, out: &mut [u8]) -> Result<(usize, u64), i64> {
+    list(b"/", None, cursor, out)
+}
+
+fn list(
+    prefix: &[u8],
+    skip: Option<usize>,
+    cursor: u64,
+    out: &mut [u8],
+) -> Result<(usize, u64), i64> {
+    let from = usize::try_from(cursor).map_err(|_| EINVAL)?;
+    if from > slots().len() || out.len() < DIRENT_LEN {
+        return Err(EINVAL);
+    }
     let mut used = 0;
-    children(b"/", None, records(out, &mut used));
-    Ok(used)
+    let next = children(prefix, skip, from, records(out, &mut used));
+    Ok((used, next as u64))
 }
 
 /// Call `each` with the kind and the name of every direct child of the directory
 /// in `dir`, until it says `false`. `EINVAL` for what is no directory.
 pub fn for_each_child(dir: usize, each: impl FnMut(Kind, &[u8]) -> bool) -> Result<(), i64> {
-    if kind(dir) != Some(Kind::Dir) {
-        return Err(EINVAL);
-    }
-    let (prefix, len) = slots()[dir].load_path();
-    children(&prefix[..len], Some(dir), each);
+    let (prefix, len) = directory(dir)?;
+    children(&prefix[..len], Some(dir), 0, each);
     Ok(())
 }
 
-fn children(prefix: &[u8], skip: Option<usize>, mut each: impl FnMut(Kind, &[u8]) -> bool) {
-    for (idx, slot) in slots().iter().enumerate() {
+/// The path of the directory in `dir`, or `EINVAL` for what is no directory.
+fn directory(dir: usize) -> Result<([u8; MAX_PATH], usize), i64> {
+    if kind(dir) != Some(Kind::Dir) {
+        return Err(EINVAL);
+    }
+    Ok(slots()[dir].load_path())
+}
+
+/// Returns the slot whose entry `each` refused, or the number of slots.
+fn children(
+    prefix: &[u8],
+    skip: Option<usize>,
+    from: usize,
+    mut each: impl FnMut(Kind, &[u8]) -> bool,
+) -> usize {
+    for (idx, slot) in slots().iter().enumerate().skip(from) {
         if Some(idx) == skip || slot.used.load(Ordering::Relaxed) == 0 {
             continue;
         }
@@ -675,9 +705,10 @@ fn children(prefix: &[u8], skip: Option<usize>, mut each: impl FnMut(Kind, &[u8]
             continue;
         }
         if !each(slot.kind().unwrap_or(Kind::File), rest) {
-            break;
+            return idx;
         }
     }
+    slots().len()
 }
 
 /// Puts one record after another in `out`, as many as fit.

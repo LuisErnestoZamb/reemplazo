@@ -125,7 +125,7 @@ lists the errno values the handler can actually return.
 | 12 | `fs_read` | `fd: u64, buf: *mut u8, len: u64` | bytes read | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 13 | `fs_write` | `fd: u64, buf: *const u8, len: u64` | bytes written | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM`, `-28` `ENOSPC` |
 | 14 | `stat` | `fd: u64, out: *mut u8, len: u64` | `vfs::STAT_LEN` (16); bit 0 of byte 9 means that the file is not on a disk | `-1` `EINVAL`, `-2` `EFAULT` |
-| 15 | `readdir` | `fd: u64, out: *mut u8, len: u64` | bytes written, `0` for an empty directory | `-1` `EINVAL`, `-2` `EFAULT` |
+| 15 | `readdir` | `fd: u64, out: *mut u8, len: u64, cursor: *mut u64` | bytes written, `0` only when there are no more entries | `-1` `EINVAL`, `-2` `EFAULT` |
 | 16 | `dns_resolve` | `name: *const u8, name_len: u64, out: *mut u8, out_len: u64` | packed IPv4 (`u32` big-endian) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 17 | `sock_connect` | `ip: *const u8, ip_len: u64, port: u64` | opaque socket handle | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-12` `ENOMEM`, `-13` `EPERM` |
 | 18 | `sock_send` | `handle: i64, buf: *const u8, len: u64` | bytes sent (a short count is possible) | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN` |
@@ -255,6 +255,18 @@ the table above records.
   memory left for programs. Then no file was made or truncated. The fd is the lowest free
   place of the one table, so a closed number is given out again at once, also to
   another process; a number is only good for the process that got it.
+- **15 `readdir`** lists a directory of any length in as many calls as it takes, as
+  FreeBSD's `getdirentries` does with `basep`. `*cursor` is `0` for the first call;
+  each call writes as many whole records of 64 bytes as fit in `out` (kind, length
+  of the name, name) and puts in `*cursor` where the next one goes on. The caller
+  repeats until the answer is `0`, which means the end and nothing else, also for an
+  empty directory. The value is opaque: only `0`, or what a call on the same directory
+  returned, is good. The kernel keeps no position in the descriptor, so a listing
+  starts again with `0`. An entry that is there all the time is listed exactly once,
+  whatever is made, renamed or removed between two calls; one made meanwhile may be
+  missing. `EINVAL` is a descriptor that is no directory, a cursor past the end, or an
+  `out` with fewer than 64 bytes (or more than 64 KiB), and `EFAULT` also a `cursor`
+  that the caller cannot write. After an error `*cursor` is as it was.
 - **16 `dns_resolve`** resolves an IPv4 literal locally and only resolves a named
   host that is on the pinned-root whitelist (`github.com`, `api.github.com`);
   anything else is `EPERM`. A named lookup that fails is `EAGAIN`.

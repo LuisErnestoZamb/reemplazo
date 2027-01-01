@@ -37,7 +37,8 @@ fn session(path: &str) -> Result<usize, i64> {
 
 fn names(dir: usize) -> Vec<String> {
     let mut out = vec![0; vfs::count() * vfs::DIRENT_LEN];
-    let len = vfs::readdir(dir, &mut out).unwrap();
+    let (len, end) = vfs::readdir(dir, 0, &mut out).unwrap();
+    assert_eq!(vfs::readdir(dir, end, &mut out[len..]), Ok((0, end)));
     let entry = |entry: &[u8]| String::from_utf8(entry[2..][..entry[1].into()].to_vec()).unwrap();
     out[..len].chunks(vfs::DIRENT_LEN).map(entry).collect()
 }

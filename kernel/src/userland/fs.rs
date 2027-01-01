@@ -56,7 +56,7 @@ pub const NR_READ: u64 = 12;
 pub const NR_WRITE: u64 = 13;
 /// `stat(fd: u64, out: *mut u8, len: u64) -> i64`
 pub const NR_STAT: u64 = 14;
-/// `readdir(fd: u64, out: *mut u8, len: u64) -> i64`
+/// `readdir(fd: u64, out: *mut u8, len: u64, cursor: *mut u64) -> i64`
 pub const NR_READDIR: u64 = 15;
 /// `fs_seek(fd: u64, offset: i64, whence: u64) -> new offset` (D-15: 46).
 pub const NR_SEEK: u64 = 46;
@@ -647,34 +647,38 @@ fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64, new_len: u64) -> i64 {
     }
 }
 
-/// `fd` names a directory that [`sys_open`] let this process open.
+/// `fd` names a directory that [`sys_open`] let this process open. `cursor` is
+/// where to go on and where to put the next one, as `basep` of FreeBSD's
+/// `getdirentries`; it only changes when the call succeeds.
 #[inline(never)]
-fn sys_readdir(fd: u64, out: u64, len: u64) -> i64 {
+fn sys_readdir(fd: u64, out: u64, len: u64, cursor: u64) -> i64 {
     let Some((_, file)) = find_fd(fd) else {
         return EINVAL;
     };
     if len > userptr::MAX_IO_LEN as u64 {
         return EINVAL;
     }
-    if let Err(e) = userptr::validate(out, len as usize) {
+    if let Err(e) = userptr::validate_write(cursor, size_of::<u64>()) {
         return e;
     }
-    let dst: &mut [u8] = if len == 0 {
-        // Not a slice from an arbitrary (possibly null) pointer: Rust requires
-        // non-null even for empty slices (L9).
-        &mut []
-    } else {
-        // SAFETY: same single-core, IF=0, one-registered-VMA contract as
-        // `sys_stat`: `validate` proved that all `len` bytes are the caller's.
-        // The listing reads only the kernel's memory, and does not wait.
-        unsafe { core::slice::from_raw_parts_mut(out as *mut u8, len as usize) }
+    // SAFETY: `validate_write` proved that the 8 bytes are mapped and the
+    // caller's; the load is unaligned, and single-core IF=0 dispatch keeps the
+    // mapping stable. No reference to them is made.
+    let from = unsafe { core::ptr::read_unaligned(cursor as *const u64) };
+    let listed = match userptr::validated_slice_mut(out, len as usize) {
+        Ok(dst) if file.is_root() => vfs::readdir_root(from, dst),
+        Ok(dst) => vfs::readdir(file.slot, from, dst),
+        Err(errno) => Err(errno),
     };
-    let listed = if file.is_root() {
-        vfs::readdir_root(dst)
-    } else {
-        vfs::readdir(file.slot, dst)
-    };
-    listed.map_or_else(|errno| errno, |n| n as i64)
+    match listed {
+        Ok((written, next)) => {
+            // SAFETY: as the load above, and writable. The slice over `out` is
+            // gone, so nothing borrows these bytes even if the two overlap.
+            unsafe { core::ptr::write_unaligned(cursor as *mut u64, next) };
+            written as i64
+        }
+        Err(errno) => errno,
+    }
 }
 
 /// Dispatch one hito-4 syscall number. `None` means "not mine", so the
@@ -695,7 +699,7 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
         NR_READ => sys_read(args[0], args[1], args[2]),
         NR_WRITE => sys_write(args[0], args[1], args[2]),
         NR_STAT => sys_stat(args[0], args[1], args[2]),
-        NR_READDIR => sys_readdir(args[0], args[1], args[2]),
+        NR_READDIR => sys_readdir(args[0], args[1], args[2], args[3]),
         NR_SEEK => sys_seek(args[0], args[1] as i64, args[2]),
         NR_TRUNCATE => sys_truncate(args[0], args[1]),
         NR_FS_UNLINK => sys_unlink(args[0], args[1]),
