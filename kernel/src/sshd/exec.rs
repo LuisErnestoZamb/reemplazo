@@ -1,7 +1,8 @@
 //! The commands an authenticated SSH session may run, through ABI 80.
 //!
-//! `ls` and `cat` are the only ones that open a file (`userland::remote_files`),
-//! and a session has no more of the volume than `/remote`. One that takes a path has
+//! `ls` and `cat` read a file, and `disks` and `logstatus` keep their answer as one
+//! (`userland::remote_files`), all inside `/remote`: a session has no more of the
+//! volume than that folder. One that takes a path has
 //! to ask `userland::access::resolve` for its place first, as the file system calls
 //! do: the current process is still the service here.
 
@@ -26,6 +27,27 @@ fn put(out: &mut [u8], text: &[u8]) -> usize {
     let mut reply = Reply::new(out);
     reply.push(text);
     reply.len()
+}
+
+/// Answer `text` and keep it as the session's file `name` in `/remote`. A file
+/// that cannot be kept is said after the answer.
+fn answer_and_keep(name: &[u8], text: &[u8], out: &mut [u8]) -> (usize, u32) {
+    let mut reply = Reply::new(out);
+    reply.push(text);
+    if let Err(why) = remote_files::save(name, text) {
+        reply.push(b"not kept in /remote: ");
+        reply.push(why);
+        reply.push(b"\n");
+    }
+    (reply.len(), 0)
+}
+
+/// The file in `/remote` that keeps what a state command printed last.
+fn kept_file(cmd: &str) -> Option<&'static [u8]> {
+    match cmd {
+        "disks" => Some(b"/DISKS.TXT"),
+        _ => None,
+    }
 }
 
 /// The diagnostics that take the whole screen or read the keyboard themselves,
@@ -81,7 +103,7 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
             psec,
             pstatus
         );
-        return (put(out, text.as_bytes()), 0);
+        return answer_and_keep(b"/LOGSTATUS.TXT", text.as_bytes(), out);
     }
     if needs_the_devices(rest) && crate::services::beside_desktop() {
         // What somebody types there, a sign-in code too, is not for a command.
@@ -157,6 +179,9 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
         crate::console::begin();
         crate::shell::execute(stack, crate::install::captured(), line);
         let captured = crate::console::end();
+        if let Some(file) = kept_file(cmd) {
+            return answer_and_keep(file, captured, out);
+        }
         // A capture cut at the console's 8 KiB cap is always longer than
         // `out`, so `put` marks both kinds of truncation.
         return (put(out, captured), 0);

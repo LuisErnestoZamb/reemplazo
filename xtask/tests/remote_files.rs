@@ -47,6 +47,10 @@ mod access {
     pub fn check(path: &[u8]) -> Result<(), i64> {
         vfs::validate_path(path)
     }
+
+    pub fn check_new(path: &[u8]) -> Result<(), i64> {
+        check(path)
+    }
 }
 
 /// `EXEC_OUT_CAP` of `kernel/src/sshd/ring3.rs`.
@@ -126,4 +130,14 @@ fn ls_and_cat_read_the_folder_and_nothing_else() {
     assert_eq!((cut.len(), status), (CAP, 0));
     let kept = cut.strip_suffix("\n[output truncated]\n").unwrap();
     assert!(text.starts_with(kept));
+
+    // A state command keeps its answer as a file: the first save creates it, the
+    // next one replaces it, and nothing outside /remote or over a folder is written.
+    assert_eq!(remote_files::save(b"/DISKS.TXT", b"one line\n"), Ok(()));
+    assert_eq!(run("cat /DISKS.TXT"), ("one line\n".into(), 0));
+    assert_eq!(remote_files::save(b"/DISKS.TXT", b"2\n"), Ok(()));
+    assert_eq!(run("cat /DISKS.TXT"), ("2\n".into(), 0));
+    assert_eq!(remote_files::save(b"/D", b"x"), Err(&b"is a directory"[..]));
+    assert!(remote_files::save(b"/../DOC/README.TXT", b"x").is_err());
+    assert_eq!(run("cat /DOC/README.TXT").1, 1);
 }

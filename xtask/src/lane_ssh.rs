@@ -527,7 +527,8 @@ const SERVER_FILES: [(&str, Option<&[u8]>); 5] = [
 /// `kernel/src/userland/remote_files.rs`. A path starts with `/`, which is
 /// `/remote` itself; a relative one names nothing.
 const FILE_COMMANDS: [(&str, &str, &str, i32); 8] = [
-    ("ls", "HELLO.TXT\nSUB/\n", "", 0),
+    // `disks` and `logstatus` ran before this, and keep their answers here.
+    ("ls", "HELLO.TXT\nSUB/\nDISKS.TXT\nLOGSTATUS.TXT\n", "", 0),
     ("ls /SUB", "INSIDE.TXT\n", "", 0),
     ("cat /HELLO.TXT", "hello from /remote\n", "", 0),
     ("cat /SUB/INSIDE.TXT", "inside SUB\n", "", 0),

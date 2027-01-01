@@ -212,12 +212,27 @@ mod tests {
             "vfs::lookup(path)",
         ];
         assert!(steps.map(|step| index_of(find, step, "find")).is_sorted());
-        assert_eq!(files.matches("vfs::lookup(").count(), 1);
+        // `save` is the only writer: it keeps a state command's answer as a file in
+        // /remote. Nothing else in the module writes, removes or renames.
+        assert_eq!(files.matches("vfs::lookup(").count(), 2);
+        let save = index_of(&files, "pub(crate) fn save(", "remote_files.rs");
+        let slot = index_of(&files, "fn find(", "remote_files.rs");
+        let reads_only = format!("{}{}", &files[..save], &files[slot..]);
         for way in [
-            "write(", "create(", "unlink(", "rename(", "mkdir(", "rmdir(",
+            "write(",
+            "create(",
+            "truncate(",
+            "unlink(",
+            "rename(",
+            "mkdir(",
+            "rmdir(",
         ] {
-            assert!(!files.contains(way), "remote_files.rs: {way}");
+            assert!(!reads_only.contains(way), "remote_files.rs: {way}");
         }
+        assert!(
+            files[save..slot].contains("vfs::create(") && files[save..slot].contains("vfs::write(")
+        );
+        assert!(!files[save..slot].contains("unlink(") && !files[save..slot].contains("rename("));
     }
 
     /// The slot of an open directory or of one with files is never given away,

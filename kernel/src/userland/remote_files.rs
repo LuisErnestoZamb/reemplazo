@@ -2,8 +2,9 @@
 //!
 //! They run in the kernel for the SSH service, which is the current process, so a
 //! path goes through `access` as in the file system calls: `/` is the folder of the
-//! session, and nothing outside it has a name. They only read. A command that fails
-//! gives its message alone, which the service sends to the client's stderr.
+//! session, and nothing outside it has a name. They only read, except `save`, which keeps
+//! the answer of a state command as a file in the folder. A command that fails gives
+//! its message alone, which the service sends to the client's stderr.
 
 #![forbid(unsafe_code)]
 
@@ -46,6 +47,28 @@ pub(crate) fn run(command: &[u8], out: &mut [u8]) -> Option<(usize, u32)> {
         }
     };
     Some((reply.len(), status))
+}
+
+/// Keep `text` as the session's file `name`, replacing what it held. For the
+/// remote commands that report the state of the machine; the file is written
+/// only inside `/remote`, which the session check enforces.
+#[inline(never)]
+pub(crate) fn save(name: &[u8], text: &[u8]) -> Result<(), &'static [u8]> {
+    let mut place = access::NO_PLACE;
+    let path = access::resolve(name, &mut place).map_err(|_| &b"not a valid path"[..])?;
+    access::check_new(path).map_err(|_| &b"not allowed"[..])?;
+    let slot = match vfs::lookup(path) {
+        Ok(slot) => slot,
+        Err(_) => vfs::create(path).map_err(|_| &b"no free file"[..])?,
+    };
+    if vfs::kind(slot) != Some(vfs::Kind::File) {
+        return Err(b"is a directory");
+    }
+    vfs::truncate(slot);
+    if vfs::write(slot, 0, text) != text.len() {
+        return Err(b"no room in /remote");
+    }
+    Ok(())
 }
 
 /// The slot of what the session calls `path`, or why there is none.
