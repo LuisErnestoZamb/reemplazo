@@ -915,7 +915,10 @@ pub(crate) fn demo_qemu(root: &Path) -> bool {
                 Instant::now() + Duration::from_secs(10),
             );
         }
-        if typed && line.trim_end() == "DEMO_SHELL_OK" {
+        // The shell writes its prompt without a newline, so its answer comes on
+        // the same serial line after "ushell> ". The typed command itself is the
+        // line that ends with "echo DEMO_SHELL_OK", and it does not count.
+        if typed && ends_with_answer(&line) {
             answered = true;
             break;
         }
@@ -930,6 +933,12 @@ pub(crate) fn demo_qemu(root: &Path) -> bool {
         eprintln!("demo: the user shell never answered (typed={typed})");
     }
     ok && answered
+}
+
+/// Whether a serial line ends with the demo's answer, and is not the typed command.
+fn ends_with_answer(line: &str) -> bool {
+    let line = line.trim_end();
+    line.ends_with("DEMO_SHELL_OK") && !line.contains("echo DEMO_SHELL_OK")
 }
 
 /// Map one ASCII char to QEMU's `QKeyCode` name (`sendkey <key>`):
@@ -988,6 +997,14 @@ pub(crate) fn type_line(root: &Path, line: &str, deadline: Instant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_demo_answer_counts_after_the_prompt_and_the_typed_line_does_not() {
+        assert!(ends_with_answer("DEMO_SHELL_OK"));
+        assert!(ends_with_answer("ushell> DEMO_SHELL_OK\r"));
+        assert!(!ends_with_answer("ushell> echo DEMO_SHELL_OK"));
+        assert!(!ends_with_answer("DEMO_SHELL_OK is typed"));
+    }
     use crate::lane_smoke::BASE_MARKERS;
 
     /// The ring-3 half of [`SMOKE_USER_MARKERS`], after the boot chain.
