@@ -1,5 +1,6 @@
 //! What the programs have open in one table of the kernel: their files
-//! (`kernel/src/userland/fs.rs`) or their sockets (`socktable`), issue #87.
+//! ([`crate::shared`], for `kernel/src/userland/fs.rs`) or their sockets
+//! (`socktable`), issue #87.
 //!
 //! The table has no fixed size, and no program has a part of its own: it gets
 //! more places when all are taken, as long as there is memory. A new entry gets
@@ -119,6 +120,19 @@ impl<T> Handles<T> {
         if let Some(Some(entry)) = self.places.get_mut(index) {
             entry.stage = stage;
         }
+    }
+
+    /// The entry is `pid`'s from now on.
+    pub fn set_owner(&mut self, index: usize, pid: u32) {
+        if let Some(Some(entry)) = self.places.get_mut(index) {
+            entry.pid = pid;
+        }
+    }
+
+    /// Whose the entry in the place `index` is, and its stage.
+    pub fn owner(&self, index: usize) -> Option<(u32, Stage)> {
+        let entry = self.places.get(index)?.as_ref()?;
+        Some((entry.pid, entry.stage))
     }
 
     /// The number that names the entry until it is closed.

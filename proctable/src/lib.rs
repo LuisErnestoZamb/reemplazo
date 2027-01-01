@@ -14,6 +14,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub mod handles;
+pub mod shared;
 pub mod windows;
 
 /// The low bits of a PID, which are always the low bits of the place. Programs

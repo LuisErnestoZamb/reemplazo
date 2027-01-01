@@ -14,9 +14,14 @@
 //! The kernel keeps `fat` + ATA/AHCI in ring 0. User code supplies only
 //! bounded buffers (checked by [`userptr`]) and receives an **opaque**
 //! fd: the caller never sees a slot index, and a stale or foreign fd is
-//! refused with `EINVAL`. All processes share one table of open files, and each
+//! refused with `EINVAL`. All processes share one table of descriptors, and each
 //! entry knows whose it is. It grows while there is memory for programs, so no
 //! number of files is written anywhere (issue #87).
+//!
+//! What a descriptor names is an object with the position, which more than one
+//! process can have ([`proctable::shared`]): `spawn_stdio` (94) gives a child a
+//! descriptor of its own for the parent's open file ([`hold`], [`give`]), and
+//! nobody opens the path again (issue #78).
 //!
 //! Errnos are the ABI's existing set — `EINVAL` for a bad path/fd/flags,
 //! `EFAULT` for a refused user buffer, `EPERM` for a path escape, a path that
@@ -27,7 +32,8 @@
 
 use core::ptr::addr_of_mut;
 
-use proctable::handles::Handles;
+use fdtable::stdio::{FILE_FD_BITS, FILE_FD_TAG, Std};
+use proctable::shared::Shared;
 
 use super::driver_work::is_desktop;
 use super::sched::current_pid;
@@ -81,18 +87,17 @@ pub const O_APPEND: u64 = 0x400;
 const ACCESS_MASK: u64 = O_RDONLY | O_WRONLY | O_RDWR;
 const FLAG_MASK: u64 = ACCESS_MASK | O_CREAT | O_EXCL | O_TRUNC | O_APPEND;
 
-/// Fds are tagged so a random integer (including 0/1/2 from the console
-/// ABI) can never alias a volume descriptor.
-const FD_TAG: u64 = 0x4000_0000;
-// The descriptors of as many files as the kernel's heap could ever hold end
-// before the IPC handles, which are the next tag.
+// Fds are tagged so a random integer (including 0/1/2 from the console
+// ABI) can never alias a volume descriptor. As many as the kernel's heap could
+// ever hold fit below the next tag, which is that of the IPC handles.
 const _: () = assert!(
-    FD_TAG + heap::HEAP_BYTES / Handles::<OpenFile>::BYTES_EACH as u64
-        <= super::ipc::IPC_TAG as u64
+    heap::HEAP_BYTES / Shared::<OpenFile>::BYTES_EACH as u64 <= 1 << FILE_FD_BITS
+        && FILE_FD_TAG + (1 << FILE_FD_BITS) <= super::ipc::IPC_TAG as u64
 );
 
-/// One entry in the kernel-owned open file table. Nothing here is ever exposed
-/// to user memory; the fd is a lookup key, the place in the table.
+/// One open file, with its position, for all the descriptors that name it. Nothing
+/// here is ever exposed to user memory; the fd is a lookup key, the place of the
+/// descriptor in the table.
 #[derive(Clone, Copy)]
 struct OpenFile {
     /// Its slot of the volume, or [`ROOT_SLOT`].
@@ -121,10 +126,10 @@ impl OpenFile {
 }
 
 /// The open files of all processes.
-static mut FILES: Handles<OpenFile> = Handles::new();
+static mut FILES: Shared<OpenFile> = Shared::new();
 
 /// `f` on the table. It must neither wait nor come here again.
-fn with_files<R>(f: impl FnOnce(&mut Handles<OpenFile>) -> R) -> R {
+fn with_files<R>(f: impl FnOnce(&mut Shared<OpenFile>) -> R) -> R {
     // SAFETY: one processor. System calls and the end of a process come here with
     // interrupts off, and the boot path before there are any; no interrupt
     // handler does. `f` neither waits nor calls this function, by the rule
@@ -133,17 +138,23 @@ fn with_files<R>(f: impl FnOnce(&mut Handles<OpenFile>) -> R) -> R {
 }
 
 fn encode_fd(index: usize) -> i64 {
-    (FD_TAG | index as u64) as i64
+    (FILE_FD_TAG | index as u64) as i64
 }
 
-/// The place of an open file of the calling process, and a copy of its entry.
+/// The place that a descriptor names, whoever has it.
+fn decode_fd(fd: u64) -> Option<usize> {
+    usize::try_from(fd.checked_sub(FILE_FD_TAG)?).ok()
+}
+
+/// The place of a descriptor of the calling process, and a copy of its open file.
 fn find_fd(fd: u64) -> Option<(usize, OpenFile)> {
-    let index = usize::try_from(fd.checked_sub(FD_TAG)?).ok()?;
+    let index = decode_fd(fd)?;
     let file = with_files(|files| files.open(index, current_pid()).copied())?;
     Some((index, file))
 }
 
-/// The next `read` or `write` of the open file at `index` starts at `off`.
+/// The next `read` or `write` of the open file at `index` starts at `off`, for
+/// every process that has it.
 fn set_offset(index: usize, off: usize) {
     with_files(|files| {
         if let Some(file) = files.get_mut(index) {
@@ -155,13 +166,13 @@ fn set_offset(index: usize, off: usize) {
 /// Unlink/replace must not recycle storage underneath any live descriptor.
 /// Source rename is different: its slot survives, so source fds stay valid.
 fn slot_is_open(slot: usize) -> bool {
-    with_files(|files| files.iter().any(|(.., file)| file.slot == slot))
+    with_files(|files| files.iter().any(|(_, file)| file.slot == slot))
 }
 
 /// Some program has the slot open for writing.
 pub(super) fn is_being_written(slot: usize) -> bool {
     let writes = |file: &OpenFile| file.slot == slot && file.writable();
-    with_files(|files| files.iter().any(|(.., file)| writes(file)))
+    with_files(|files| files.iter().any(|(_, file)| writes(file)))
 }
 
 /// `EIO` when the change to `slot` did not reach the disk.
@@ -280,12 +291,20 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
 }
 
 #[inline(never)]
-fn sys_close(fd: u64) -> i64 {
+pub(super) fn sys_close(fd: u64) -> i64 {
     let Some((index, file)) = find_fd(fd) else {
         return EINVAL;
     };
+    super::pipe::forget_standard(Std::File(fd));
+    close_at(index, file)
+}
+
+/// Close the descriptor at `index`, which names `file`. With the last one that can
+/// write it, the disk gets what changed.
+#[inline(always)] // the rows of the stack budget gate go from its callers to `commit`
+fn close_at(index: usize, file: OpenFile) -> i64 {
     with_files(|files| {
-        files.take(index);
+        files.close(index);
         files.trim();
     });
     if file.is_root() || is_being_written(file.slot) || storage::is_saved(file.slot) {
@@ -300,7 +319,59 @@ fn sys_close(fd: u64) -> i64 {
     }
 }
 
-fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
+/// May the calling process give `fd` to a child as its input, or as an output?
+/// `EINVAL`: it has no such descriptor. `EPERM`: it is a directory, or not open for
+/// that.
+pub(super) fn check_stream(fd: u64, is_input: bool) -> Result<(), i64> {
+    let (_, file) = find_fd(fd).ok_or(EINVAL)?;
+    let is_file = !file.is_root() && vfs::kind(file.slot) == Some(vfs::Kind::File);
+    let fits = if is_input {
+        file.readable()
+    } else {
+        file.writable()
+    };
+    if is_file && fits { Ok(()) } else { Err(EPERM) }
+}
+
+/// A second descriptor for the open file `fd` of the calling process. It has its
+/// memory and keeps the file, but no process can use it before [`give`]. If that
+/// never comes, [`let_go`] closes it, or the end of the process.
+pub(super) fn hold(fd: u64) -> Result<u64, i64> {
+    let index = decode_fd(fd).ok_or(EINVAL)?;
+    let pid = current_pid();
+    with_files(|files| {
+        files.open(index, pid).ok_or(EINVAL)?;
+        let held = files.hold(index, pid, heap::admits_for_program);
+        held.map(|held| encode_fd(held) as u64).ok_or(ENOMEM)
+    })
+}
+
+/// The descriptor that `parent` [holds](hold) is open, and `child`'s. It cannot
+/// fail for want of memory. `false`: `parent` holds no such one.
+pub(super) fn give(fd: u64, parent: u32, child: u32) -> bool {
+    decode_fd(fd).is_some_and(|index| with_files(|files| files.give(index, parent, child)))
+}
+
+/// Close what the calling process [holds](hold). As in [`sys_close`], the disk may
+/// make it wait: another thread may have closed the file itself meanwhile.
+#[inline(always)] // as `close_at`
+pub(super) fn let_go(fd: u64) {
+    let pid = current_pid();
+    let held = decode_fd(fd).and_then(|index| {
+        let file = with_files(|files| {
+            let held = files.is_held(index, pid);
+            files.get_mut(index).filter(|_| held).copied()
+        })?;
+        Some((index, file))
+    });
+    if let Some((index, file)) = held {
+        // No call of the program is about this file, so nobody gets its errno; the
+        // disk's failure is in the log, and the next commit tries again.
+        let _ = close_at(index, file);
+    }
+}
+
+pub(super) fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     let Some((index, file)) = find_fd(fd) else {
         return EINVAL;
     };
@@ -330,7 +401,7 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     n as i64
 }
 
-fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
+pub(super) fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
     let Some((index, file)) = find_fd(fd) else {
         return EINVAL;
     };
@@ -638,13 +709,13 @@ pub fn dispatch_fs(nr: u64, args: [u64; 6]) -> Option<i64> {
     Some(ret)
 }
 
-/// Close every descriptor of a process that ends. `true`: it had one open that
-/// the disk does not have as it is now.
+/// Close every descriptor of a process that ends; what another process has of the
+/// same file stays. `true`: it had one open that the disk does not have as it is now.
 pub fn release_pid(pid: u32) -> bool {
     access::release_pid(pid);
     let wrote = has_unsaved(pid);
     with_files(|files| {
-        files.take_all(|owner, _| owner == pid, drop);
+        files.close_all(pid);
         files.trim();
     });
     wrote
@@ -653,5 +724,5 @@ pub fn release_pid(pid: u32) -> bool {
 /// Has `pid` a file open that the disk does not have as it is now?
 pub(super) fn has_unsaved(pid: u32) -> bool {
     let unsaved = |owner, file: &OpenFile| owner == pid && vfs::is_dirty(file.slot);
-    with_files(|files| files.iter().any(|(_, owner, _, file)| unsaved(owner, file)))
+    with_files(|files| files.iter().any(|(owner, file)| unsaved(owner, file)))
 }

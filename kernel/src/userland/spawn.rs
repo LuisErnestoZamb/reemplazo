@@ -791,6 +791,9 @@ fn sys_spawn_path(args: [u64; 6], mapped: bool) -> i64 {
         None
     };
     let spawned = spawn_path(path, path_len, argv, argv_len, stdio.as_ref());
+    if let (Err(_), Some(stdio)) = (&spawned, &stdio) {
+        pipe::let_go(stdio);
+    }
     spawned.map_or_else(|errno| errno, i64::from)
 }
 

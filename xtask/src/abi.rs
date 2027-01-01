@@ -1719,10 +1719,13 @@ mod tests {
         let root = repo_root();
         let kernel = read_repo_file(&root, "fdtable/src/stdio.rs");
         assert_eq!(userlib::PIPE_FD_TAG, 0x8000_0000);
+        assert_eq!(userlib::FILE_FD_TAG, 0x4000_0000);
         assert_eq!(userlib::STDIO_MAP_LEN, 24);
         for line in [
             "pub const STDIO_COUNT: usize = 3;",
             "pub const PIPE_FD_TAG: u64 = 0x8000_0000;",
+            "pub const FILE_FD_TAG: u64 = 0x4000_0000;",
+            "pub const FILE_FD_BITS: u32 = 28;",
             "pub const REQUEST_INHERIT: u64 = 0;",
             "pub const REQUEST_NULL: u64 = 1;",
         ] {
@@ -1732,9 +1735,15 @@ mod tests {
             .expect("the userland checkout")
             .join(USERLIB);
         let userlib = std::fs::read_to_string(userlib).expect("userlib");
-        for line in ["Stdio::Inherit => 0,", "Stdio::Null => 1,"] {
+        for line in [
+            "Stdio::Inherit => 0,",
+            "Stdio::Null => 1,",
+            "Stdio::File(fd) if fd >> 28 == FILE_FD_TAG >> 28 => fd,",
+        ] {
             assert!(userlib.contains(line), "userlib: `{line}` changed");
         }
+        let doc = read_repo_file(&root, "docs/syscall-abi.md");
+        assert!(doc.contains("a file descriptor of the caller (`0x4000_0000 | index`)"));
     }
 
     /// `userlib` must expose the three wrappers with the right syscall number

@@ -117,6 +117,10 @@ const INSTALL_CONTEXT: &str = "kernel::userland::sched::install_context";
 const DISPATCH_FS: &str = "kernel::userland::fs::dispatch_fs";
 const SYS_CLOSE: &str = "kernel::userland::fs::sys_close";
 const SYS_RENAME: &str = "kernel::userland::fs::sys_rename";
+const DISPATCH_PIPE: &str = "kernel::userland::pipe::dispatch_pipe";
+const STANDARD_CALL: &str = "kernel::userland::pipe::standard_call";
+const REQUESTED_STDIO: &str = "kernel::userland::pipe::requested_stdio";
+const LET_GO: &str = "kernel::userland::pipe::let_go";
 const COMMIT: &str = "kernel::userland::storage::commit";
 const SAVE: &str = "<kernel::userland::storage::State>::save";
 const FILESTORE_WRITE: &str = "filestore::write::<kernel::userland::storage::Part>";
@@ -344,6 +348,61 @@ const CHAINS: &[ChainSpec] = &[
         tail: &[
             DISPATCH_FS,
             SYS_CLOSE,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    // A file as 0, 1 or 2 (issue #78): closed under that name, and given back by
+    // a spawn that failed, or whose map was refused halfway.
+    ChainSpec {
+        name: "save-standard",
+        entry: Entry::Syscall,
+        tail: &[
+            DISPATCH_PIPE,
+            STANDARD_CALL,
+            SYS_CLOSE,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "save-spawn",
+        entry: Entry::Syscall,
+        tail: &[
+            SPAWN,
+            LET_GO,
+            COMMIT,
+            SAVE,
+            FILESTORE_WRITE,
+            AHCI_WRITE,
+            AHCI_COMMAND,
+            AHCI_PROGRAM,
+            PAUSE_FOR_OTHERS,
+            INTERRUPT_DISPATCH,
+            TICK_STACK,
+        ],
+    },
+    ChainSpec {
+        name: "save-map",
+        entry: Entry::Syscall,
+        tail: &[
+            SPAWN,
+            REQUESTED_STDIO,
+            LET_GO,
             COMMIT,
             SAVE,
             FILESTORE_WRITE,

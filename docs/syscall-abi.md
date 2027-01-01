@@ -198,7 +198,7 @@ lists the errno values the handler can actually return.
 | 91 | `fs_mkdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-17` `EEXIST`, `-20` `ENOTDIR` |
 | 92 | `fs_rmdir` | `path: *const u8, path_len: u64` | `0` | `-1` `EINVAL`, `-2` `EFAULT`, `-5` `EIO`, `-13` `EPERM`, `-14` `ENOENT`, `-16` `EBUSY`, `-20` `ENOTDIR`, `-39` `ENOTEMPTY` |
 | 93 | `thread_detach` | `tid: u32` | `0` | `-1` `EINVAL` |
-| 94 | `spawn_stdio` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64, stdio: *const u8, stdio_len: u64` | pid | those of `spawn_path`, and `-12` `ENOMEM` when a pipe is passed and no memory is left for an owner |
+| 94 | `spawn_stdio` | `path: *const u8, path_len: u64, argv: *const u8, argv_len: u64, stdio: *const u8, stdio_len: u64` | pid | those of `spawn_path`, and `-12` `ENOMEM` when a pipe or a file is passed and no memory is left for an owner |
 
 A `gfx_surface_create` handle is a **positive `i64`**, so ring 3 can tell it
 apart from an errno by sign alone. Layout: tag `0xC000_0000` in bits 30–31,
@@ -642,20 +642,29 @@ the table above records.
   what the child has as its descriptors 0, 1 and 2. `stdio` is three little-endian
   `u64`s, `stdio_len` is 24, and each value is `0` (what the caller has in the same
   place: the console, unless it was started with a map itself), `1` (nothing: reads
-  end at once, writes are thrown away) or a pipe descriptor of the caller, the read
-  end for 0 and the write end for 1 and 2, which may be the same. The child owns
-  those ends and **no other**: it does not inherit as with 22 and 61. The caller
-  keeps its own ends and closes them itself, or the pipe never ends. The map is
+  end at once, writes are thrown away), a pipe descriptor of the caller
+  (`0x8000_0000 | …`), the read end for 0 and the write end for 1 and 2, which may be
+  the same, or a file descriptor of the caller (`0x4000_0000 | index`), open for
+  reading for 0 and for writing for 1 and 2. The child owns
+  those ends and files and **no other**: it does not inherit as with 22 and 61. The
+  caller keeps its own ends and closes them itself, or the pipe never ends. The map is
   checked before anything else, and a refused one makes no process: `EINVAL` for
   another length or value, or a descriptor that is closed, not the caller's or was
-  never made; `EPERM` for the wrong end; `EBUSY` for an end that already has two
-  owners. If another thread closes an end during the call, the child finds that
-  descriptor closed.
-  In the child, 0, 1 and 2 are other names for those ends in 11–13, with the rules
-  of 60; closing 1 leaves 2 open when they share a pipe. The console's `write` (0)
-  and `read` (4) follow the map too, so that a program that prints reaches the pipe:
-  there they take any bytes, may be short, and return `EAGAIN`, and `EPERM` when
-  nobody reads. A closed one is `EINVAL`. An end that came through a map is not
+  never made; `EPERM` for the wrong end, a file that is not open for that, or a
+  directory; `ENOMEM` without memory for one more owner. If another thread closes an
+  end during the call, the child finds that descriptor closed; a file stays open for
+  the child.
+  A file is **shared, not opened again**: caller and child have the same open file,
+  with one position and the flags of its `open`, so what one reads or writes moves the
+  other, and `fs_seek` too. The child needs no right to the path. Each of them closes
+  its own descriptor, in any order; the open file is gone with the last one, and the
+  disk gets the changes with the last one that can write.
+  In the child, 0, 1 and 2 are other names for those ends and files in 11–13, with the
+  rules of 60 for a pipe; closing 1 leaves 2 open when they share one. The console's
+  `write` (0) and `read` (4) follow the map too, so that a program that prints reaches
+  the pipe: there they take any bytes, may be short, and return `EAGAIN`, and `EPERM`
+  when nobody reads. With a file they are 13 and 12: never `EAGAIN`, `0` at its end,
+  and `EPERM` when it cannot hold more. A closed one is `EINVAL`. An end that came through a map is not
   handed on by 22 or 61, only by another map. A process that was not started with a
   map sees no change in any call, so `ABI_VERSION` stays 1.
 - **74–76 clipboard syscalls** (`clip_set`, `clip_get`, `clip_clear`) are the

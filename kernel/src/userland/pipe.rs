@@ -51,8 +51,10 @@
 //! # A map instead of the inheritance (94)
 //!
 //! `spawn_stdio` names what the child has as 0, 1 and 2, and [`give`] makes it
-//! an owner of those ends and of no other. The numbers 0, 1 and 2 are then
-//! names of the pipe for the child ([`fdtable::stdio`]): [`dispatch_pipe`]
+//! an owner of those ends and of no other. A value can also be a file that the
+//! caller has open: the child then shares that open file, with its position
+//! (`fs::hold`). The numbers 0, 1 and 2 are then
+//! names of the pipe or the file for the child ([`fdtable::stdio`]): [`dispatch_pipe`]
 //! takes them in `close`/`read`/`write` (11..=13), and [`console_call`] in the
 //! console's own `write` (0) and `read` (4), so that a program prints into the
 //! pipe without knowing. A process that was not started with a map has the
@@ -264,7 +266,8 @@ pub fn inherit(parent: u32, child: u32) {
     let given = table(parent_slot);
     for (index, pipe) in PIPES.iter(&Frames) {
         for end in [End::Read, End::Write] {
-            let came_by_map = given.is_some_and(|table| table.has(encode_fd(index, end)));
+            let fd = Std::Pipe(encode_fd(index, end));
+            let came_by_map = given.is_some_and(|table| table.has(fd));
             if pipe.owners(end).contains(&Frames, parent_slot) && !came_by_map {
                 pipe.owners(end).add(&Frames, child_slot);
             }
@@ -281,8 +284,12 @@ fn table(slot: u32) -> Option<&'static StdTable> {
 
 /// Read the map of `spawn_stdio` and check it for the calling process, before
 /// anything is made. `EINVAL`: not 24 bytes, or a value that is neither a
-/// request nor an open pipe descriptor of the caller. `EPERM`: the wrong end.
-/// `ENOMEM`: a pipe is in it and no memory is left for an owner of it.
+/// request nor an open pipe or file descriptor of the caller. `EPERM`: the wrong
+/// end, a file that is not open for that, or a directory. `ENOMEM`: no memory is
+/// left for an owner of a pipe in it, or for the child's descriptor of a file.
+///
+/// The files in the answer are held for the child: [`give`] or [`let_go`] comes
+/// next.
 #[inline(never)] // keep it out of the frame of `dispatch_spawn`
 pub fn requested_stdio(map: u64, map_len: u64) -> Result<Stdio, i64> {
     if map_len != STDIO_MAP_LEN as u64 {
@@ -296,12 +303,16 @@ pub fn requested_stdio(map: u64, map_len: u64) -> Result<Stdio, i64> {
     for (place, (std, value)) in stdio.iter_mut().zip(values).enumerate() {
         let mine = own.map_or(Std::Console, |table| table.get(place));
         *std = Std::requested(u64::from_le_bytes(*value), mine).ok_or(EINVAL)?;
-        if let Std::Pipe(fd) = *std {
-            let (_, end) = find(fd).ok_or(EINVAL)?;
-            if end != end_of(place) {
-                return Err(EPERM);
+        match *std {
+            Std::Pipe(fd) => {
+                let (_, end) = find(fd).ok_or(EINVAL)?;
+                if end != end_of(place) {
+                    return Err(EPERM);
+                }
+                pipes = true;
             }
-            pipes = true;
+            Std::File(fd) => super::fs::check_stream(fd, end_of(place) == End::Read)?,
+            Std::Console | Std::Null | Std::Closed => {}
         }
     }
     // An owner needs a block, which the child takes in `give`. Without one, the
@@ -309,7 +320,50 @@ pub fn requested_stdio(map: u64, map_len: u64) -> Result<Stdio, i64> {
     if pipes && memory::available_for_programs() == 0 {
         return Err(ENOMEM);
     }
+    hold_files(stdio)
+}
+
+/// Each file in `asked`, as a descriptor that is held for the child. So the file
+/// stays the one that was asked for while the disk lets others run, and [`give`]
+/// needs no memory. Places with the same file share one descriptor.
+fn hold_files(asked: Stdio) -> Result<Stdio, i64> {
+    let mut stdio = asked;
+    for (place, std) in asked.iter().enumerate() {
+        let Std::File(fd) = *std else {
+            continue;
+        };
+        stdio[place] = match asked[..place].iter().position(|other| other == std) {
+            Some(same) => stdio[same],
+            None => match super::fs::hold(fd) {
+                Ok(held) => Std::File(held),
+                Err(errno) => {
+                    let_go(&stdio[..place]);
+                    return Err(errno);
+                }
+            },
+        };
+    }
     Ok(stdio)
+}
+
+/// Close the files of [`requested_stdio`] that no child got.
+#[inline(never)] // a row of the stack budget gate
+pub fn let_go(stdio: &[Std]) {
+    for (place, std) in stdio.iter().enumerate() {
+        // Once each: the disk may let others run, and they may get its number.
+        if let Std::File(fd) = *std
+            && !stdio[..place].contains(std)
+        {
+            super::fs::let_go(fd);
+        }
+    }
+}
+
+/// The calling process closed this descriptor under its own number.
+pub fn forget_standard(std: Std) {
+    if let Some(table) = table(caller_slot()) {
+        table.forget(std);
+    }
 }
 
 /// The end that a standard descriptor uses.
@@ -317,11 +371,11 @@ fn end_of(place: usize) -> End {
     if place == 0 { End::Read } else { End::Write }
 }
 
-/// Make `child` an owner of the ends in `stdio`, and of nothing else. In the
-/// place of [`inherit`], and like it before the child can run.
+/// Make `child` an owner of the ends and files in `stdio`, and of nothing else. In
+/// the place of [`inherit`], and like it before the child can run.
 ///
 /// The disk may have let others run since [`requested_stdio`]. An end that the
-/// parent lost meanwhile stays closed for the child.
+/// parent lost meanwhile stays closed for the child. A file was held for it.
 pub fn give(parent: u32, child: u32, stdio: &Stdio) {
     let parent_slot = decode_pid(parent).0;
     let child_slot = decode_pid(child).0;
@@ -334,7 +388,8 @@ pub fn give(parent: u32, child: u32, stdio: &Stdio) {
                 let owners = pipe.owners(end);
                 owners.contains(&Frames, child_slot) || owners.add(&Frames, child_slot)
             }),
-            _ => true,
+            Std::File(fd) => table.has(std) || super::fs::give(fd, parent, child),
+            Std::Console | Std::Null | Std::Closed => true,
         };
         table.set(place, if given { std } else { Std::Closed });
     }
@@ -342,6 +397,7 @@ pub fn give(parent: u32, child: u32, stdio: &Stdio) {
 
 /// `close`, `read` or `write` (11..=13) on 0, 1 or 2. `None`: it is the
 /// console, whose calls are others.
+#[inline(never)] // a row of the stack budget gate
 fn standard_call(nr: u64, place: usize, buf: u64, len: u64) -> Option<i64> {
     let table = table(caller_slot())?;
     if nr == super::fs::NR_CLOSE {
@@ -349,7 +405,9 @@ fn standard_call(nr: u64, place: usize, buf: u64, len: u64) -> Option<i64> {
             Closing::Console => None,
             Closing::Stale => Some(EINVAL),
             Closing::Done => Some(0),
-            Closing::Release(fd) => Some(sys_close(fd)),
+            Closing::Release(Std::File(fd)) => Some(super::fs::sys_close(fd)),
+            Closing::Release(Std::Pipe(fd)) => Some(sys_close(fd)),
+            Closing::Release(_) => Some(EINVAL), // the table gives no other
         };
     }
     let reads = nr == super::fs::NR_READ;
@@ -358,6 +416,8 @@ fn standard_call(nr: u64, place: usize, buf: u64, len: u64) -> Option<i64> {
         Std::Closed => EINVAL,
         Std::Pipe(fd) if reads => sys_read(fd, buf, len),
         Std::Pipe(fd) => sys_write(fd, buf, len),
+        Std::File(fd) if reads => super::fs::sys_read(fd, buf, len),
+        Std::File(fd) => super::fs::sys_write(fd, buf, len),
         Std::Null if reads != (end_of(place) == End::Read) => EPERM,
         Std::Null => null_call(reads, buf, len),
     };
@@ -425,9 +485,7 @@ fn sys_close(fd: u64) -> i64 {
     if !decode_fd(fd).is_some_and(|(index, end)| PIPES.close(&Frames, index, end, slot)) {
         return EINVAL;
     }
-    if let Some(table) = table(caller_slot()) {
-        table.forget(fd);
-    }
+    forget_standard(Std::Pipe(fd));
     0
 }
 
