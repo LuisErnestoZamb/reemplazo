@@ -823,7 +823,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     }
 
     if demo {
-        // Hardware demo: the slirp mocks (10.0.2.2:8099) do not exist on
+        // Hardware demo: the slirp mocks (10.0.2.2) do not exist on
         // the real LAN, so skip the network proofs and run the staged
         // userland ELF + the interactive shell directly. Still bring up a
         // static address + netlog so a remote operator can watch the
@@ -912,37 +912,6 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
     // (TUI_OK — between INT_OK and SHELL_OK), then hand a clean text
     // screen to the shell. Serial output is untouched.
     apps::tui::boot_proof();
-
-    // A2 editor: scripted insert/newline/delete/undo/redo proof, frame
-    // read back from 0xb8000 (EDITOR_OK — between TUI_OK and SHELL_OK),
-    // then another clean text screen for the shell.
-    apps::editor::boot_proof();
-
-    // A3 AI chat: one plain-HTTP POST exchange against xtask's mock
-    // (10.0.2.2:8099 via slirp), JSON parsed with aiwire, the reply
-    // rendered in the chat pane and read back from 0xb8000
-    // (AI_CHAT_OK — between EDITOR_OK and SHELL_OK), then another
-    // clean text screen for the shell. Like the TLS/SSH phases it
-    // needs the network stack; without one it is skipped (and the
-    // smoke, which always has a NIC, fails on the missing marker).
-    if let Some(stack) = stack.as_mut() {
-        apps::ai::boot_proof(stack);
-    }
-
-    // A5 editor ↔ AI (the "opencode-like" moment): seed the retained
-    // editor document, quote its cursor line into one mock exchange
-    // (10.0.2.2:8099 via slirp, like A3), apply the sanitized reply at
-    // the cursor, prove the undo/redo round-trip and the rendered frame
-    // read back from 0xb8000 (AI_EDIT_OK — between AI_CHAT_OK
-    // and SHELL_OK), then another clean text screen for the shell. The
-    // retained document stays resident with the completion applied,
-    // which the shell's `edit` / `ai apply` open afterwards. Like the
-    // A3 proof it needs the network stack; without one it is skipped
-    // (and the smoke, which always has a NIC, fails on the missing
-    // marker).
-    if let Some(stack) = stack.as_mut() {
-        apps::editor::ai_edit_boot_proof(stack);
-    }
 
     // D-56 (packet 48): opt-in fetch-and-run canary. Staged URL on the
     // source volume => fetch payload.tar, validate manifest (ABI version),

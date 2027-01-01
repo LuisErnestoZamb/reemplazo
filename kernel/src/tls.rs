@@ -507,16 +507,15 @@ pub(crate) struct Post<'a> {
     pub body: &'a [u8],
 }
 
-/// One event from a **fallible** POST (A4's user-driven chat): the
+/// One event from a **fallible** exchange: the
 /// response head as soon as it parses, then each decoded body chunk in
-/// arrival order. Wire bytes (`content_type`, `Body`) are valid only
+/// arrival order. Wire bytes (the header values, `Body`) are valid only
 /// for the duration of the callback — callers copy what they keep and
 /// never log them raw.
 pub(crate) enum PostEvent<'a> {
-    /// The head parsed: status code and the raw `Content-Type` value.
+    /// The head parsed: the status code and some raw header values.
     Head {
         status: u16,
-        content_type: Option<&'a [u8]>,
         /// The raw `Retry-After` value.
         retry_after: Option<&'a [u8]>,
         /// The raw `Content-Range` value.
@@ -532,22 +531,22 @@ pub(crate) enum PostEvent<'a> {
 pub(crate) enum ReadFlow {
     /// Keep reading.
     Continue,
-    /// The caller has everything it needs (a stream's `[DONE]`): stop
+    /// The caller has everything it needs: stop
     /// reading now and recycle the connection.
     Stop,
 }
 
-/// Request buffer for [`tls_post_soft`]: path + headers + the chat JSON
+/// Request buffer for [`tls_post_soft`]: path + headers + the JSON
 /// body. A static (not a stack local) because this runs on the shell's
-/// stack alongside the TLS session; the bound is generous for a
-/// chat request (a 512-byte message can double under JSON escaping).
+/// stack alongside the TLS session; the bound is generous for
+/// the account service's requests.
 const SOFT_REQ_CAP: usize = 8192;
 static mut SOFT_REQ: [u8; SOFT_REQ_CAP] = [0; SOFT_REQ_CAP];
 
 /// An open session over the stack.
 pub(crate) type Connection<'a> = TlsConnection<'a, Stream<'a>, Aes128GcmSha256>;
 
-/// Fallible [`tls_open`] for **user-driven** work (A4's chat).
+/// Fallible [`tls_open`] for **user-driven** work.
 ///
 /// Why a second entry exists: [`tls_open`] (and
 /// [`tls_fetch`]) are **fail-closed by design** — they `FATAL:` + halt, which is right for every boot proof (a broken TLS chain must stop
@@ -594,17 +593,17 @@ pub(crate) fn open_soft<'a>(
     Ok(tls)
 }
 
-/// Fallible POST for **user-driven** work (A4): identical framing and
+/// Fallible POST for **user-driven** work: identical framing and
 /// validation to [`tls_fetch`], but every failure is an `Err` instead of
 /// `FATAL:` + halt, the status is returned rather than required to be
 /// 200 (the caller renders it), and the decoded body streams into
-/// `on` as it arrives — that is what makes SSE rendering incremental
+/// `on` as it arrives — that is what makes reading incremental
 /// (`ResponseParser::feed` already emits body bytes per transport
 /// read; close-delimited, chunked and `Content-Length` responses all
 /// work).
 ///
 /// `cap` bounds the **total** body; bytes past it are refused, never
-/// truncated. A callback returning [`ReadFlow::Stop`] (SSE `[DONE]`)
+/// truncated. A callback returning [`ReadFlow::Stop`]
 /// ends the read immediately; the connection is then closed with
 /// close_notify best-effort plus an RST, so a user session can open the
 /// next one without a 10-second TIME-WAIT. Returns
@@ -710,10 +709,8 @@ where
                     // A parsed u16 — safe to log (no log-injection
                     // surface, the same line the boot paths print).
                     serial_println!("http: status {s}");
-                    let content_type = http::header_value(parser.head(), b"content-type");
                     match on(PostEvent::Head {
                         status: s,
-                        content_type,
                         retry_after: http::header_value(parser.head(), b"retry-after"),
                         content_range: http::header_value(parser.head(), b"content-range"),
                     }) {

@@ -51,19 +51,9 @@ font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] 
 # advisory history, `ssh-protocol` is a WIP facade; rationale and the
 # adversarial test suite live in the crate's docs.
 ssh-wire = { path = "../ssh-wire" }
-# Editor gap buffer (A2): from-scratch under
-# dependency-policy exceptions (a)+(b) — no maintained no_std rope exists
-# (ropey is std-only, verified in source) and a flat buffer is less
-# memory + trivially forbid(unsafe_code) at our bounds; rationale and the
-# adversarial suite (UTF-8 boundary refusals, gap compaction, line-index
-# oracle, undo/redo) live in the crate's docs.
-editorbuf = { path = "../editorbuf" }
-# Chat API wire types (A3): serde/serde_json
-# request/response/SSE codecs — the reviewed JSON adoptation, official
+# The account service's login reply, parsed with serde/serde_json: official
 # no_std + `alloc` (docs.rs/serde_json), RustSec-clean, `default-features
-# = false` so no std enters ring 0. Rationale and the adversarial suite
-# (exact serialization, truncated/malformed JSON, SSE split torture)
-# live in the crate's docs; review recorded in the A3 commit.
+# = false` so no std enters ring 0.
 aiwire = { path = "../aiwire" }
 # Checks a driver's module and keeps count of what it holds (drivers#15);
 # `driver_host` does the rest.

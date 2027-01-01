@@ -6,25 +6,22 @@ use super::*;
 
 /// Payload URL — plain HTTP on the slirp gateway: xtask's in-container
 /// `nc` responder listens on the *container's* loopback `:8080`
-/// (guest→`10.0.2.2:8080` lands there, exactly like the chat mock on
-/// `:8099`). IP taken from `net::SLIRP_GATEWAY`, never
+/// (guest→`10.0.2.2:8080` lands there). IP taken from `net::SLIRP_GATEWAY`, never
 /// re-typed by hand.
 const PAYLOAD_PORT: u16 = 8080;
 const PAYLOAD_PATH: &str = "/payload.tar";
-/// [`Stack`]'s fifth TCP socket + its local port — the `apps::ai`
-/// exchange owns `tcp5`/49163 and leaves it TimeWait/Closed (what
-/// `connect` accepts, `ai.rs`'s documented observation), so the
-/// payload GET reuses it the same way the `ai` builtin does.
+/// [`Stack`]'s fifth TCP socket + its local port. Every
+/// exchange leaves it TimeWait/Closed, which is what `connect` accepts,
+/// so the next one reuses it.
 const PAYLOAD_HANDLE_LOCAL_PORT: u16 = 49163;
 /// Byte bound on the whole download — the `payload.tar` the builder
 /// emits is kernel + a README; the kernel has grown past 2 MiB with
-/// the AI/TUI milestones (≈2.06 MB at the time of writing), so
+/// the TUI milestone (≈2.06 MB at the time of writing), so
 /// the cap is 4 MiB: still a refusal (never a truncation) for a
 /// hostile or misbehaving server, with headroom for further growth
 /// before this needs revisiting.
 pub(super) const DOWNLOAD_CAP: usize = 4 * 1024 * 1024;
-/// Per-read staging for `ResponseParser::feed` — the `ai.rs`
-/// `SCRATCH` value (feed requires `body_out ≥ input.len()`).
+/// Per-read staging for `ResponseParser::feed` (feed requires `body_out ≥ input.len()`).
 pub(super) const NET_SCRATCH: usize = 1460;
 /// Connect/send/read deadlines: the read gets three [`OP_DEADLINE_MS`]
 /// windows because it moves ~1.7 MB through a 4 KiB socket buffer;
@@ -32,16 +29,15 @@ pub(super) const NET_SCRATCH: usize = 1460;
 const NET_DEADLINE_MS: u64 = OP_DEADLINE_MS * 3;
 
 /// The downloaded `payload.tar` — streamed here by [`download`],
-/// parsed in place by [`parse_tar`]. Single-use static (the `tls.rs`/
-/// `ai.rs` `READ_STORAGE` idiom): written only from `netprove` on the
+/// parsed in place by [`parse_tar`]. Single-use static (the `tls.rs`
+/// `READ_STORAGE` idiom): written only from `netprove` on the
 /// single core; the PIT handler never touches it.
 pub(super) static mut DOWNLOAD: [u8; DOWNLOAD_CAP] = [0; DOWNLOAD_CAP];
 /// The payload HTTP parser (`net::http::ResponseParser` is ~8 KiB —
 /// static, never on the boot stack; `reset()` per response like every
 /// other sequential exchange in the kernel).
 static mut NET_PARSER: ResponseParser = ResponseParser::new();
-/// Per-read staging for `ResponseParser::feed` (see `ai.rs`'s
-/// `STAGING`): `feed` writes into `body_out` from here, then the bytes
+/// Per-read staging for `ResponseParser::feed`: `feed` writes into `body_out` from here, then the bytes
 /// are appended to [`DOWNLOAD`].
 static mut NET_STAGING: [u8; NET_SCRATCH] = [0; NET_SCRATCH];
 /// Serialized GET request.
@@ -171,15 +167,14 @@ fn run_download(
     let handle = stack.tcp5_handle;
 
     // (1) Request (static: `build_get` is small but the exchange
-    // discipline in `ai.rs` keeps requests off the stack too).
+    // discipline keeps requests off the stack too).
     // SAFETY: single-use static (module note), written only here.
     let req = unsafe { &mut *addr_of_mut!(NET_REQ) };
     let req_len = http::build_get(req, host, path).ok_or("GET request does not fit")?;
 
     // (2) Connect — a leftover mid-handshake socket is aborted first;
-    // TimeWait/Closed are what `connect` accepts (`ai.rs`'s documented
-    // smoltcp observation), so the previous `ai` exchange's close is
-    // no obstacle. Bounded retries: the responder is a respawnable
+    // TimeWait/Closed are what `connect` accepts in
+    // smoltcp, so the previous exchange's close is no obstacle. Bounded retries: the responder is a respawnable
     // `nc` loop (rendezvous race), three refusals mean it is down.
     {
         let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
@@ -211,7 +206,7 @@ fn run_download(
     // (4) Read + frame into [`DOWNLOAD`].
     let total = read_payload(stack, handle)?;
 
-    // (5) Clean close: FIN → TimeWait/Closed (the `ai`/`tls` proof).
+    // (5) Clean close: FIN → TimeWait/Closed (the `tls` proof).
     stack.sockets.get_mut::<tcp::Socket>(handle).close();
     let deadline = clock::now_ms() + OP_DEADLINE_MS;
     loop {
@@ -226,8 +221,8 @@ fn run_download(
     }
 }
 
-/// Establish the payload connection with bounded retries — the
-/// `ai::connect` pattern (SYN+RST lands in `Closed`; retry, but three
+/// Establish the payload connection with bounded retries
+/// (SYN+RST lands in `Closed`; retry, but three
 /// refusals mean the responder is down → fail closed).
 fn connect_payload(
     stack: &mut Stack,
@@ -282,7 +277,7 @@ fn read_payload(stack: &mut Stack, handle: SocketHandle) -> Result<usize, &'stat
 
     let mut stored = 0usize;
     let mut head_checked = false;
-    // Input scratch on the stack (1460 B — the `ai.rs` split: `feed`
+    // Input scratch on the stack (1460 B: `feed`
     // takes `input` and `body_out` as distinct buffers).
     let mut scratch = [0u8; NET_SCRATCH];
     let deadline = clock::now_ms() + NET_DEADLINE_MS;

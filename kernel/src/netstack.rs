@@ -556,7 +556,7 @@ pub struct Storage {
     /// TIME-WAIT reason — each sequential connection needs its own.
     pub tcp4_rx: [u8; RX_BUFFER],
     pub tcp4_tx: [u8; 4096],
-    /// Fifth connection (AI chat POST against the mock, milestone A3):
+    /// Fifth connection (the network installer's plain-HTTP payload):
     /// same TIME-WAIT reason — each sequential connection needs its own.
     pub tcp5_rx: [u8; RX_BUFFER],
     pub tcp5_tx: [u8; 4096],
@@ -670,7 +670,7 @@ pub struct Stack {
     pub tcp_handle: SocketHandle,
     pub tcp2_handle: SocketHandle,
     pub tcp4_handle: SocketHandle,
-    /// AI chat POST against the mock (A3).
+    /// The network installer's plain-HTTP payload (`install/mock.rs`).
     pub tcp5_handle: SocketHandle,
     /// Browser fetch (B1): TLS hop, local port 49165.
     pub tcp7_handle: SocketHandle,

@@ -50,9 +50,9 @@ const TITLE: &str = "reemplazo tui";
 const STATUS: &str = "↑/↓ move · Esc quit";
 /// The demo menu: ≥5 selectable items, the first one highlighted.
 const MENU: [&str; 5] = [
-    "new chat",
-    "open editor",
-    "load model config",
+    "programs",
+    "drivers",
+    "disks",
     "network status",
     "about reemplazo",
 ];
