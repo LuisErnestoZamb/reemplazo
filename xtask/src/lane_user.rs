@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::build::iso_inner;
-use crate::disk::write_disk_image;
+use crate::disk::{write_disk_image, write_files_image};
 use crate::lane_common::{
     MarkerAction, SMOKE_USER_TIMEOUT, boot_assert, monitor_port, spawn_line_reader, vm_container,
 };
@@ -188,10 +188,11 @@ pub(crate) fn smoke_user(root: &Path) -> bool {
     if !iso_inner(root, false, true, false, false) {
         return false;
     }
-    // Issue #88: a disk attached, so a file read can really wait for the disk.
-    let disk = root.join("target/iso-root/disk.img");
-    if let Err(e) = write_disk_image(&disk) {
-        eprintln!("smoke-user: cannot create the disk image: {e}");
+    // Issue #88: a disk with the file store's partition, so the store mounts
+    // and a file read can really wait for the disk.
+    let disk = root.join("target/iso-root/disk-store.img");
+    if let Err(e) = write_files_image(&disk, &[]) {
+        eprintln!("smoke-user: cannot create the store disk: {e}");
         return false;
     }
     // Issue #17: after the ordinary ring-3 chain passes, the same lane
