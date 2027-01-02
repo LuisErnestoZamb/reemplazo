@@ -103,8 +103,34 @@ pub(super) fn watch(controllers: Vec<Controller>) {
 }
 
 /// Do what is due, at most once per tick and never for longer than a USB frame.
+///
+/// The parser of [`Watch::described`] takes too much of the small stack of a
+/// system call, so from there the search goes on the timer's: interrupts are
+/// off in a system call, so the timer is not using it.
 #[inline(never)] // it is not on the stack of every key that is read
 pub(super) fn step() {
+    let in_a_call = !crate::power::interrupts_enabled() && !crate::tick_stack::active();
+    if in_a_call && is_searching() {
+        crate::tick_stack::run(step_there);
+    } else {
+        step_here();
+    }
+}
+
+fn is_searching() -> bool {
+    // SAFETY: as in `step_here`; read-only, and the reference ends here.
+    let watch = unsafe { (*core::ptr::addr_of!(WATCH)).as_ref() };
+    watch
+        .and_then(|watch| watch.work.as_ref())
+        .is_some_and(|work| matches!(work.stage, Stage::Searching(..)))
+}
+
+extern "C" fn step_there() {
+    step_here();
+}
+
+#[inline(never)] // apart from `step`, which a system call may be deep in
+fn step_here() {
     // SAFETY: one consumer at a time (see `KBD`), and nothing below comes back
     // here; `addr_of_mut!` avoids a direct reference to the `static mut`.
     let watch = unsafe { (*core::ptr::addr_of_mut!(WATCH)).as_mut() };

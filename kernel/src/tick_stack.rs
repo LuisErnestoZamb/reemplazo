@@ -26,7 +26,8 @@ pub(crate) fn active() -> bool {
     ACTIVE.load(Relaxed)
 }
 
-/// Run `work` there. In an interrupt handler: interrupts are off and stay off.
+/// Run `work` there. In an interrupt handler or a system call: interrupts are off
+/// and stay off.
 pub(crate) fn run(work: extern "C" fn()) {
     if crate::power::interrupts_enabled() || ACTIVE.swap(true, Relaxed) {
         serial_println!("FATAL: the timer's stack is already in use");
