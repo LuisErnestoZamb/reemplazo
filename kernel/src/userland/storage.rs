@@ -64,7 +64,22 @@ struct State {
     /// Slots whose file the volume keeps but memory does not hold: never
     /// saved over, and never removed.
     held: Vec<bool>,
+    /// Loads in progress, one per file: a load takes a chunk at a time, and
+    /// other programs run between chunks (issue #88).
+    loading: Vec<Loading>,
 }
+
+/// One file's load in progress. Kept per file, so two programs that wait for
+/// different files do not start each other over.
+struct Loading {
+    slot: usize,
+    path: Vec<u8>,
+    bytes: Vec<u8>,
+    done: usize,
+}
+
+/// Bytes read per chunk of a load: one disk wait each.
+const LOAD_CHUNK: usize = 4096;
 
 /// One save or load at a time, with everything it does on the disk: other
 /// programs run while it waits, and may change files meanwhile.
@@ -319,6 +334,7 @@ pub(crate) fn mount(disks: Vec<(String, ata::Disk)>) {
             volume,
             mirror,
             held,
+            loading: Vec::new(),
         })
     };
     MOUNTED.store(true, Relaxed);
@@ -422,15 +438,34 @@ fn capture(slot: usize) -> Option<Want> {
 /// Bring the bytes of `slot` back from the disk, for [`vfs::ensure`]. `EAGAIN`
 /// when the disk cannot be used at this moment.
 pub(super) fn load(slot: usize) -> Result<(), i64> {
-    with_state(|state| state.make_resident(slot)).unwrap_or(Err(EAGAIN))
+    loop {
+        if load_chunk(slot)? {
+            return Ok(());
+        }
+    }
+}
+
+/// One chunk of the load of `slot`: `Ok(true)` once the file is in memory,
+/// `Ok(false)` when more chunks are needed. A caller that waits lets the others
+/// run between two chunks (issue #88).
+pub(super) fn load_chunk(slot: usize) -> Result<bool, i64> {
+    with_state(|state| state.load_chunk(slot)).unwrap_or(Err(EAGAIN))
 }
 
 impl State {
-    /// Read the bytes of `slot` from the volume into memory, unless they are
-    /// there already.
+    /// The whole of `slot` in memory, with no pause between chunks: for `save`,
+    /// which runs inside the store's own lock.
     fn make_resident(&mut self, slot: usize) -> Result<(), i64> {
+        while !self.load_chunk(slot)? {}
+        Ok(())
+    }
+
+    /// Read one chunk of the bytes of `slot` from the volume. `Ok(true)` once
+    /// the whole file is in memory. The path is checked at every chunk, so a
+    /// file that changed while the load waited is not filled in.
+    fn load_chunk(&mut self, slot: usize) -> Result<bool, i64> {
         if vfs::is_resident(slot) {
-            return Ok(());
+            return Ok(true);
         }
         let path = self
             .mirror
@@ -438,11 +473,43 @@ impl State {
             .and_then(Option::as_ref)
             .map(|m| m.path.clone())
             .ok_or(EIO)?;
-        let mut bytes = vec![0u8; vfs::size(slot)];
-        match self.volume.read(&path, 0, &mut bytes) {
-            Ok(read) if read == bytes.len() => vfs::fill(slot, &bytes),
-            _ => Err(EIO),
+        let index = match self.loading.iter().position(|l| l.slot == slot) {
+            Some(index) if self.loading[index].path == path => index,
+            Some(index) => {
+                self.loading.swap_remove(index);
+                return Err(EIO);
+            }
+            None => {
+                self.loading.push(Loading {
+                    slot,
+                    path,
+                    bytes: vec![0u8; vfs::size(slot)],
+                    done: 0,
+                });
+                self.loading.len() - 1
+            }
+        };
+        let volume = &self.volume;
+        let loading = &mut self.loading[index];
+        let total = loading.bytes.len();
+        let end = (loading.done + LOAD_CHUNK).min(total);
+        if loading.done < end {
+            let read = volume.read(
+                &loading.path,
+                loading.done as u64,
+                &mut loading.bytes[loading.done..end],
+            );
+            if !matches!(read, Ok(n) if n == end - loading.done) {
+                self.loading.swap_remove(index);
+                return Err(EIO);
+            }
+            loading.done = end;
         }
+        if loading.done < total {
+            return Ok(false);
+        }
+        let whole = self.loading.swap_remove(index);
+        vfs::fill(slot, &whole.bytes).map(|()| true)
     }
 
     #[inline(never)]

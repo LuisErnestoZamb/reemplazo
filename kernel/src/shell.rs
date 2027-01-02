@@ -181,6 +181,10 @@ fn run_inner(stack: &mut Stack, payloads: &Payloads, launch_user: bool) -> ! {
     keyboard::init();
     serial_println!("SHELL_OK"); // machine-checked by `cargo xtask smoke`
     if launch_user {
+        // Issue #88: the files of a disk with the store partition are there for
+        // the programs, as on the desktop. A disk without one changes nothing
+        // (`mount` reports it and keeps the files in memory).
+        crate::userland::storage::mount(ata::inventory(crate::pci::scan()));
         // U1: prove the staged user ELF parses and maps into a user page
         // table. Prints ELF_OK only when the module is present, so the
         // diskless/single-purpose smokes keep their original marker chains.
