@@ -74,6 +74,24 @@ pub(super) struct Desk<'a> {
     pub(super) shown: Shown,
 }
 
+/// What TESTAPP says after copying, cutting or pasting `notes`, which is all its
+/// text but the line feed at the end.
+pub(super) fn clipboard_line(done: &str, notes: &str) -> String {
+    format!("testapp: {done}: {} bytes.", notes.len() + 1)
+}
+
+/// What TESTAPP said in `lines` about the clipboard, refusals too. Its other
+/// processes and threads may speak in between.
+fn clipboard_lines(lines: &[String]) -> Vec<String> {
+    const STARTS: [&str; 5] = ["Copiado", "Cortado", "Pegado", "No ", "El portapapeles"];
+    let about = |line: &&str| {
+        let said = line.strip_prefix("testapp: ");
+        said.is_some_and(|said| STARTS.iter().any(|start| said.starts_with(start)))
+    };
+    let lines = lines.iter().map(|line| line.trim_end());
+    lines.filter(about).map(str::to_string).collect()
+}
+
 impl<'a> Desk<'a> {
     /// Wait for the desktop's window. Touches nothing on the machine.
     pub(super) fn start(bench: Bench<'a>, observer: &'a mut Observer) -> Result<Self, String> {
@@ -210,6 +228,65 @@ impl<'a> Desk<'a> {
             said if said.trim_end() == line => Ok(()),
             said => Err(format!("{key}: {said:?}, not {line:?}")),
         }
+    }
+
+    /// TESTAPP, in the active tab, writes its file with this key, and shows it.
+    pub(super) fn save(&mut self, step: &str, save: Save) -> Result<(), String> {
+        let mark = self.mark();
+        self.key(save.key)?;
+        self.line(mark, save.done)?;
+        self.testapp(step, save.notes, Some(save.done))
+    }
+
+    /// The keys reach TESTAPP, which is in the active tab and shows `notes`, and
+    /// it copies, cuts and pastes that text. It shows the same afterwards.
+    pub(super) fn clipboard(&mut self, step: &str, notes: &str) -> Result<(), String> {
+        self.clipboard_while(step, notes, 1, |_| Ok(()))
+    }
+
+    /// The same `rounds` times, with `meanwhile` during each key. TESTAPP says
+    /// something else about each of the three, so a key that is lost, comes twice
+    /// or changes its place is an error.
+    pub(super) fn clipboard_while(
+        &mut self,
+        step: &str,
+        notes: &str,
+        rounds: usize,
+        mut meanwhile: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        /// For one key, as [`Hmp::key`] waits.
+        const KEY: Duration = Duration::from_millis(300);
+        const KEYS: [(&str, &str); 3] = [
+            ("ctrl-c", "Copiado"),
+            ("ctrl-x", "Cortado"),
+            ("ctrl-v", "Pegado"),
+        ];
+        let mark = self.mark();
+        for (key, _) in std::iter::repeat_n(KEYS, rounds).flatten() {
+            let pressed = Instant::now();
+            self.hmp
+                .command(&format!("sendkey {key}"))
+                .map_err(|e| format!("sendkey {key}: {e}"))?;
+            meanwhile(self)?;
+            std::thread::sleep(KEY.saturating_sub(pressed.elapsed()));
+        }
+        let lines = KEYS.map(|(_, done)| clipboard_line(done, notes));
+        let want = vec![lines.clone(); rounds].concat();
+        let deadline = Instant::now() + KEY_STEP_TIMEOUT;
+        while clipboard_lines(&self.observer.lines[mark..]).len() < want.len()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            self.observer.drain();
+        }
+        // One too many would come now.
+        std::thread::sleep(Duration::from_millis(500));
+        self.observer.drain();
+        let said = clipboard_lines(&self.observer.lines[mark..]);
+        if said != want {
+            return Err(format!("{step}: TESTAPP said {said:?}, not {want:?}"));
+        }
+        self.testapp(step, notes, Some(&lines[2]))
     }
 
     /// The question about the documents is on the screen, and nothing of TESTAPP.
@@ -978,6 +1055,23 @@ fn memory_word(reply: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_doubled_or_swapped_key_shows_in_what_testapp_said() {
+        let copied = clipboard_line("Copiado", NOTES_LINE);
+        let cut = clipboard_line("Cortado", NOTES_LINE);
+        assert_eq!(copied, "testapp: Copiado: 22 bytes.");
+        let said = [
+            "desktop: opened TESTAPP",
+            &format!("{copied}\r"),
+            "testapp: computes 2",
+            &cut,
+            "testapp: No hay nada seleccionado.",
+        ]
+        .map(str::to_string);
+        let wanted = [copied, cut, "testapp: No hay nada seleccionado.".into()];
+        assert_eq!(clipboard_lines(&said), wanted);
+    }
 
     #[test]
     fn the_kernels_line_about_returned_memory_is_read_whole() {

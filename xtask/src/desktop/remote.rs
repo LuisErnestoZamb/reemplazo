@@ -497,12 +497,11 @@ fn beside_the_desktop(
             desk.close_tab(0)?;
             desk.open_digit(TESTAPP)?;
             desk.park()?;
-            desk.observer.type_byte(b'z')?;
-            desk.testapp("during-a-ping", &format!("z{NOTES_LINE}"), Some(""))?;
+            desk.clipboard("during-a-ping", NOTES_LINE)?;
             desk.close_tab(0)?;
             still_waiting(desk.observer, mark)
         },
-        "a tab opened, took a key and closed",
+        "a tab opened, took keys and closed",
     )?;
     desk.open_digit(DRIVERS)?;
     desk.park()?;

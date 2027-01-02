@@ -19,8 +19,10 @@ const SLOW_SAVE: Duration = Duration::from_secs(120);
 /// More than any disk does. Taking the limit away instead would make QEMU stop
 /// the machine until the disk is idle, and the lane would measure that.
 const FAST: &str = "0 1000000000000 1000000000000";
-/// Typed into TESTAPP's file by [`slow_disk`], in three parts, and all saved.
-pub(super) const TYPED: &str = "open-slow-cut-";
+/// What TESTAPP's file must have before [`slow_disk`], whose saves each change
+/// it, and what it has after.
+pub(super) const BEFORE: &str = SHORT_LINE;
+pub(super) const AFTER: &str = NOTES_LINE;
 
 /// With the pointer on the plus and the menu closed: the shell answers, and
 /// `done` has not come since `mark`, so the program was still waiting.
@@ -117,9 +119,7 @@ pub(super) fn waiting_threads(desk: &mut Desk<'_>, notes: &str) -> Result<Return
     let mark = desk.mark();
     desk.key("shift-4")?;
     desk.line(mark, COMPUTED)?;
-    video::keys(&mut desk.hmp, "awake")?;
-    let typed = format!("awake{notes}");
-    desk.testapp("beside-threads", &typed, Some(COMPUTED))?;
+    desk.clipboard("beside-threads", notes)?;
     for wait in [SLEPT, CONNECT] {
         still_waits(desk, "threads", mark, wait)?;
     }
@@ -132,7 +132,7 @@ pub(super) fn waiting_threads(desk: &mut Desk<'_>, notes: &str) -> Result<Return
     desk.key("shift-5")?;
     desk.wait_line(mark, "testapp: ended ", Duration::from_secs(60))?;
     desk.line(mark, ENDED)?;
-    desk.testapp("after-waiters", &typed, Some(ENDED))?;
+    desk.testapp("after-waiters", notes, Some(ENDED))?;
     desk.all_returned(mark, 50)?;
 
     let mark = desk.mark();
@@ -220,9 +220,8 @@ pub(super) fn everybody_computes(
         network_at_rest.as_millis(),
         network.as_millis()
     );
-    video::keys(&mut desk.hmp, "typed")?;
-    let typed = format!("typed{notes}");
-    desk.testapp("typed-all-computing", &typed, Some(&status))?;
+    desk.testapp("connected-all-computing", notes, Some(&status))?;
+    desk.clipboard("keys-all-computing", notes)?;
     // Each of them says so whenever it has done as much work again.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -267,10 +266,10 @@ fn same_memory(step: &str, returned: Returned, before: Returned) -> Result<(), S
 }
 
 /// The disk of an installed system gets slow. DRIVERS is in the first tab and
-/// active, TESTAPP in the second with `notes`. They end the same way, with
-/// [`TYPED`] before `notes`. The answer is what the memory should be whenever
+/// active, TESTAPP in the second with [`BEFORE`] in its file. They end the same
+/// way, with [`AFTER`] in it. The answer is what the memory should be whenever
 /// DRIVERS is alone.
-pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, String> {
+pub(super) fn slow_disk(desk: &mut Desk<'_>) -> Result<Returned, String> {
     let alone = desk.close_tab(1)?;
 
     desk.point_plus()?;
@@ -294,12 +293,12 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
         desk.open_row(TESTAPP)?;
         desk.testapp(step, notes, Some(""))
     };
-    open(desk, "opens-after-cancel", notes)?;
+    open(desk, "opens-after-cancel", BEFORE)?;
     same_memory("after-cancel", desk.close_tab(1)?, alone)?;
 
     // TESTAPP ends a program that is loading, and itself before that one has
     // noticed: it is an orphan when it ends.
-    open(desk, "before-abandoned", notes)?;
+    open(desk, "before-abandoned", BEFORE)?;
     desk.point_plus()?;
     throttle(desk, SLOW_READS)?;
     let mark = desk.mark();
@@ -315,49 +314,39 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
     throttle(desk, FAST)?;
     // The next program loads after the orphan is done with the disk. By the
     // time it closes, every frame must be back: a real leak fails here.
-    open(desk, "opens-after-abandoned", notes)?;
+    open(desk, "opens-after-abandoned", BEFORE)?;
     same_memory("after-abandoned", desk.close_tab(1)?, alone)?;
 
     // Saving.
-    open(desk, "before-slow-save", notes)?;
-    // What is typed after opening the file again goes before the rest.
-    let (third, rest) = TYPED.split_at(5);
-    let (first, second) = rest.split_at(5);
-    video::keys(&mut desk.hmp, first)?;
+    open(desk, "before-slow-save", BEFORE)?;
     desk.point_plus()?;
-    desk.testapp("typed-for-slow-save", &format!("{first}{notes}"), Some(""))?;
     throttle(desk, SLOW_WRITES)?;
     let mark = desk.mark();
-    desk.key("ret")?;
+    desk.key(LONGER.key)?;
     others_go_on(desk, "slow-save", mark, "testapp: saved")?;
-    desk.wait_line(mark, SAVED, SLOW_SAVE)?;
+    desk.wait_line(mark, LONGER.done, SLOW_SAVE)?;
+    desk.testapp("slow-saved", LONGER.notes, Some(LONGER.done))?;
 
     // Its tab is closed in the middle of the next one.
-    video::keys(&mut desk.hmp, second)?;
-    let two = format!("{first}{second}{notes}");
-    desk.testapp("typed-for-cut-save", &two, None)?;
     let mark = desk.mark();
-    desk.key("ret")?;
-    still_waits(desk, "cut-save", mark, "testapp: saved")?;
+    desk.key(SHORTER.key)?;
+    still_waits(desk, "cut-save", mark, "testapp: shortened")?;
     // The tab is gone at once; its program ends when the save under the slow
     // disk is over, so the close line comes late (SLOW_SAVE).
     desk.leave_tab_nearby(1)?;
     desk.wait_line(mark, "desktop: closed TESTAPP", SLOW_SAVE)?;
     let returned = desk.returned(mark)?;
-    still_waits(desk, "cut-save", mark, "testapp: saved")?;
+    still_waits(desk, "cut-save", mark, "testapp: shortened")?;
     same_memory("cut-save", returned, alone)?;
     throttle(desk, FAST)?;
     desk.drivers("after-cut-save")?;
-    open(desk, "read-after-cut-save", &two)?;
+    open(desk, "read-after-cut-save", SHORTER.notes)?;
     same_memory("read-after-cut-save", desk.close_tab(1)?, alone)?;
 
     // Its tab is closed with a file open that is not on the disk yet: whoever
     // closes it does not wait for that, and it gets there.
-    open(desk, "before-left-open", &two)?;
-    video::keys(&mut desk.hmp, third)?;
-    let all = format!("{TYPED}{notes}");
+    open(desk, "before-left-open", SHORTER.notes)?;
     desk.point_plus()?;
-    desk.testapp("typed-for-left-open", &all, Some(""))?;
     let mark = desk.mark();
     desk.key("home")?;
     desk.line(mark, "testapp: left open /APP/TESTAPP/NOTES.TXT")?;
@@ -370,7 +359,7 @@ pub(super) fn slow_disk(desk: &mut Desk<'_>, notes: &str) -> Result<Returned, St
     same_memory("left-open", desk.returned(mark)?, alone)?;
     throttle(desk, FAST)?;
     desk.drivers("after-left-open")?;
-    open(desk, "read-after-left-open", &all)?;
+    open(desk, "read-after-left-open", AFTER)?;
     Ok(alone)
 }
 

@@ -8,8 +8,8 @@
 //! lanes' kernel, tried with a network, and with TESTAPP added, installed on a
 //! disk without the marker (D-62), and three boots of that disk alone: with a
 //! network, with the cable out, and with no network card. In each boot TESTAPP
-//! adds to its file and the machine is then killed; the file must have it all
-//! at the end, also after a save cut in the middle (issue #40). The first boot
+//! changes its file and the machine is then killed; the next one must find what
+//! was saved, also after a save cut in the middle (issue #40). The first boot
 //! also makes the disk slow and the servers silent (issue #65, `stalls`).
 //!
 //! The tabs ask for an account first (issue #35). The lanes' kernel signs in to
@@ -47,10 +47,10 @@ struct Case {
     cable: bool,
     /// What the kernel says when a program needs the network.
     dhcp: Option<&'static str>,
-    /// Typed at the start of TESTAPP's file.
-    types: &'static str,
-    /// Typed before that while the disk is slow, and then the servers silent.
-    stalls: Option<&'static str>,
+    /// How TESTAPP changes its file.
+    saves: Save,
+    /// Then the disk is slow ([`stalls::slow_disk`]), and the servers silent.
+    stalls: bool,
     /// What the kernel says it loaded.
     files: &'static str,
     /// Then a key for TESTAPP, and what it says it did.
@@ -67,8 +67,8 @@ const CASES: [Case; 3] = [
         card: true,
         cable: true,
         dhcp: Some("dhcp: lease 10.0.2.15/24"),
-        types: "one-",
-        stalls: Some(stalls::TYPED),
+        saves: SHORTER,
+        stalls: true,
         files: "files: 0 loaded from ide0, 0 damaged copies",
         // One file takes the name of another.
         command: Some(("up", RENAMED)),
@@ -80,8 +80,8 @@ const CASES: [Case; 3] = [
         card: true,
         cable: false,
         dhcp: Some("dhcp: no answer"),
-        types: "two-",
-        stalls: None,
+        saves: SHORTER,
+        stalls: false,
         files: "files: 8 loaded from ide0, 0 damaged copies",
         command: Some(("down", "testapp: deleted /DOC/README.TXT")),
         left: &[("/DOC", "")],
@@ -92,8 +92,8 @@ const CASES: [Case; 3] = [
         card: false,
         cable: false,
         dhcp: None,
-        types: "three-",
-        stalls: None,
+        saves: LONGER,
+        stalls: false,
         // Nothing is damaged on this disk: the lane writes no bad sector, so the
         // count is zero. A damaged copy is reported by the boot check (I3a1, eeb6739).
         files: "files: 7 loaded from ide0, 0 damaged copies",
@@ -102,6 +102,20 @@ const CASES: [Case; 3] = [
     },
 ];
 const NOTES: &str = "/APP/TESTAPP/NOTES.TXT";
+
+impl Case {
+    /// The first line of TESTAPP's file at the end, when it was `before`.
+    fn notes_after(&self, before: &str) -> Result<&'static str, String> {
+        if before == self.saves.notes || self.stalls && self.saves.notes != stalls::BEFORE {
+            return Err("a save would not change the file: this proves nothing".into());
+        }
+        Ok(if self.stalls {
+            stalls::AFTER
+        } else {
+            self.saves.notes
+        })
+    }
+}
 /// What the kernel puts on a new volume. No program may use them.
 const SEEDS: [(&str, &str); 2] = [
     ("/HELLO.TXT", HELLO_LINE),
@@ -146,12 +160,12 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
         return false;
     }
     println!("smoke-desktop-install: install screen, unmarked disk: passed");
-    let mut notes = format!("{NOTES_LINE}\n");
+    let mut notes = NOTES_LINE;
     for (i, case) in CASES.iter().enumerate() {
-        let before = notes.trim_end().to_string();
-        notes.insert_str(0, case.types);
-        notes.insert_str(0, case.stalls.unwrap_or_default());
-        let result = run(root, &iso_dir, &target, case, &before).and_then(|()| {
+        let before = notes;
+        let result = case.notes_after(before).and_then(|after| {
+            notes = after;
+            run(root, &iso_dir, &target, case, before)?;
             let image = std::fs::read(&target).map_err(|e| e.to_string())?;
             let has = |code: &str| image.windows(code.len()).any(|w| w == code.as_bytes());
             if TYPED.into_iter().any(has) {
@@ -167,7 +181,7 @@ pub(crate) fn smoke_desktop_install(root: &Path) -> bool {
                 .chain(&[("/APP", ""), ("/APP/TESTAPP", ""), ("/remote", "")])
                 .map(|(path, data)| (path.to_string(), data.as_bytes().to_vec()))
                 .collect();
-            want.insert(NOTES.into(), notes.clone().into_bytes());
+            want.insert(NOTES.into(), format!("{notes}\n").into_bytes());
             if files != want {
                 return Err(format!("the files on the disk are {files:?}"));
             }
@@ -305,10 +319,10 @@ fn beside_debian(root: &Path, iso_dir: &Path) -> Result<(), String> {
     let container = vm_container(root, "smoke-desktop-install");
     let cells_at = vga_text_address(root)?;
     let port = monitor_port(root);
-    let mut notes = NOTES_LINE.to_string();
-    for (label, new, types) in [
-        ("debian-first", true, "un-"),
-        ("debian-again", false, "dos-"),
+    let mut notes = NOTES_LINE;
+    for (label, new, save) in [
+        ("debian-first", true, SHORTER),
+        ("debian-again", false, LONGER),
     ] {
         let disks = [small[0].as_path(), small[1].as_path(), debian.as_path()];
         let iso = iso_dir.join("os.iso");
@@ -358,17 +372,12 @@ fn beside_debian(root: &Path, iso_dir: &Path) -> Result<(), String> {
             }
             desk.open_menu("menu")?;
             desk.open_row(TESTAPP)?;
-            desk.testapp("before", &notes, Some(""))?;
-            keys(&mut desk.hmp, types)?;
-            let typed = format!("{types}{notes}");
-            desk.testapp("typed", &typed, Some(""))?;
-            let mark = desk.mark();
-            desk.key("ret")?;
-            desk.line(mark, SAVED)?;
+            desk.testapp("before", notes, Some(""))?;
+            desk.save("saved", save)?;
             desk.observer.check_latency(label)
         };
         boot(root, iso_dir, label, true, invocation, drive).map_err(|e| format!("{label}: {e}"))?;
-        notes.insert_str(0, types);
+        notes = save.notes;
         let part = FilesPart::open(&debian)?;
         has_session(&part, account_mock::credential())?;
         if list_choice(&part) != Some(Choice::Sent) {
@@ -684,13 +693,7 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
         desk.open_row(TESTAPP)?;
         desk.observer.wait_line(case.files, Instant::now())?;
         desk.testapp("notes-before", before, Some(""))?;
-        keys(&mut desk.hmp, case.types)?;
-        let typed = format!("{}{before}", case.types);
-        desk.testapp("typed", &typed, Some(""))?;
-        let mark = desk.mark();
-        desk.key("ret")?;
-        desk.line(mark, SAVED)?;
-        desk.testapp("saved", &typed, Some(SAVED))?;
+        desk.save("saved", case.saves)?;
         if desk.observer.lines.iter().any(|l| l.contains(TEMPORARY)) {
             return Err("TESTAPP calls a file on the disk temporary".into());
         }
@@ -726,16 +729,15 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
         if connected != serves {
             return Err(format!("a server that listens: {serves}, but {answer:?}"));
         }
-        desk.testapp("after-the-network", &typed, Some(&answer))?;
+        desk.testapp("after-the-network", case.saves.notes, Some(&answer))?;
         desk.key("tab")?;
         desk.next_tab();
         desk.drivers("next-tab")?;
-        if let Some(more) = case.stalls {
-            let alone = stalls::slow_disk(&mut desk, &typed)?;
+        if case.stalls {
+            let alone = stalls::slow_disk(&mut desk)?;
             // A QEMU of the host has no server that accepts.
             if let Some(container) = &server {
-                let notes = format!("{more}{typed}");
-                stalls::silent_servers(&mut desk, alone, &notes, || {
+                stalls::silent_servers(&mut desk, alone, stalls::AFTER, || {
                     // `tls_upgrade` opens a connection of its own, to 443.
                     listen(container, "80")?;
                     listen(container, "443")
@@ -745,4 +747,18 @@ fn run(root: &Path, iso_dir: &Path, disk: &Path, case: &Case, before: &str) -> R
         desk.observer.check_latency(case.label)
     };
     boot(root, iso_dir, case.label, case.card, invocation, drive).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_boot_changes_the_file_of_testapp() {
+        let end = CASES
+            .iter()
+            .try_fold(NOTES_LINE, |before, case| case.notes_after(before));
+        assert_eq!(end, Ok(NOTES_LINE));
+        assert!(CASES[1].notes_after(SHORT_LINE).is_err());
+    }
 }

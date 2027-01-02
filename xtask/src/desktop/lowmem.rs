@@ -154,8 +154,7 @@ fn goes_on(desk: &mut Desk<'_>) -> Result<(), String> {
     desk.key("esc")?;
     desk.settings_closed()?;
     desk.testapp("settings-closed", NOTES_LINE, Some(""))?;
-    video::keys(&mut desk.hmp, "x")?;
-    desk.testapp("still-takes-keys", &format!("x{NOTES_LINE}"), Some(""))
+    desk.clipboard("still-takes-keys", NOTES_LINE)
 }
 
 /// TESTAPP is closed: as many frames are free as before it, not one less, and

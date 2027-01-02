@@ -138,15 +138,14 @@ fn switch(desk: &mut Desk<'_>) -> Result<(), String> {
     desk.next_tab();
     desk.look("switch-by-key")?;
     desk.go_to_tab(last / 2)?;
-    video::keys(&mut desk.hmp, "x")?;
+    let mark = desk.mark();
+    desk.key("ctrl-x")?;
+    let cut = drive::clipboard_line("Cortado", NOTES_LINE);
+    desk.line(mark, &cut)?;
     desk.go_to_tab(0)?;
     desk.testapp("others-are-as-they-were", NOTES_LINE, Some(""))?;
     desk.go_to_tab(last / 2)?;
-    desk.testapp(
-        "the-middle-has-its-key",
-        &format!("x{NOTES_LINE}"),
-        Some(""),
-    )
+    desk.testapp("the-middle-has-its-key", "", Some(&cut))
 }
 
 /// The notice for each program that there is no memory for.

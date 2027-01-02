@@ -795,8 +795,32 @@ const DRIVERS: usize = 0;
 const TESTAPP: usize = 1;
 /// The first line of a new file of TESTAPP.
 const NOTES_LINE: &str = "reemplazo user editor";
+/// And of one that TESTAPP made shorter.
+const SHORT_LINE: &str = "reemplazo";
 const SAVED: &str = "testapp: saved /APP/TESTAPP/NOTES.TXT readback=ok";
 const SHORTENED: &str = "testapp: shortened /APP/TESTAPP/NOTES.TXT readback=ok";
+/// A key of TESTAPP that writes its file whole, always with the same text.
+#[derive(Clone, Copy)]
+struct Save {
+    key: &'static str,
+    /// What it writes, without the line feed at the end.
+    notes: &'static str,
+    done: &'static str,
+}
+
+/// Each proves something only when the file had the text of the other: a save that
+/// was lost would leave what is expected.
+const LONGER: Save = Save {
+    key: "ret",
+    notes: NOTES_LINE,
+    done: SAVED,
+};
+/// It also has to cut the file (`O_TRUNC`).
+const SHORTER: Save = Save {
+    key: "left",
+    notes: SHORT_LINE,
+    done: SHORTENED,
+};
 const TEMPORARY: &str = "testapp: files are only in memory";
 const RENAMED: &str = "testapp: renamed /APP/TESTAPP/HELLO.TXT to /DOC/README.TXT";
 const SILENT: &str = "Testapp did not respond and was closed.";
@@ -807,14 +831,6 @@ const MENUS: usize = 300;
 
 /// `server` is the container, where somebody can listen.
 fn interactions(desk: &mut drive::Desk<'_>, server: Option<&str>) -> Result<(), String> {
-    let type_text = |desk: &mut drive::Desk<'_>, text: &str| {
-        text.bytes().try_for_each(|byte| {
-            desk.observer.type_byte(byte)?;
-            std::thread::sleep(Duration::from_millis(100));
-            Ok::<_, String>(())
-        })
-    };
-
     // Nothing starts by itself while nobody touches the machine.
     let line = desk.line(0, "USER_RUN_OK pid=")?;
     let desktop_pid: u32 = line
@@ -864,51 +880,63 @@ fn interactions(desk: &mut drive::Desk<'_>, server: Option<&str>) -> Result<(), 
     desk.testapp("testapp", NOTES_LINE, Some(""))?;
     desk.line(0, "files: no disk to keep them on, they are temporary")?;
 
-    // Keys reach the program; a hidden one keeps what it had.
-    type_text(desk, "-desktop42")?;
-    let typed = format!("-desktop42{NOTES_LINE}");
-    desk.testapp("typed", &typed, Some(""))?;
+    // Keys reach the program, and letters change nothing: the copy is as long
+    // as the text was. A hidden program keeps what it had.
+    desk.observer.type_byte(b'x')?;
+    desk.clipboard("clipboard", NOTES_LINE)?;
+    let mark = desk.mark();
+    desk.key("ctrl-x")?;
+    let cut = drive::clipboard_line("Cortado", NOTES_LINE);
+    desk.line(mark, &cut)?;
+    desk.testapp("cut", "", Some(&cut))?;
     desk.click_tab(DRIVERS)?;
     desk.drivers("switched-to-drivers")?;
     desk.observer.type_byte(b'\t')?;
     desk.next_tab();
-    desk.testapp("kept-while-hidden", &typed, Some(""))?;
+    desk.testapp("kept-while-hidden", "", Some(&cut))?;
     desk.key("tab")?;
     desk.next_tab();
     desk.drivers("next-tab-goes-round")?;
     desk.click_tab(TESTAPP)?;
-    desk.testapp("back-to-testapp", &typed, Some(""))?;
+    desk.testapp("back-to-testapp", "", Some(&cut))?;
     // Esc is the program's, and this one does nothing with it.
     desk.key("esc")?;
     std::thread::sleep(Duration::from_secs(1));
-    desk.testapp("esc-in-testapp", &typed, Some(""))?;
+    desk.testapp("esc-in-testapp", "", Some(&cut))?;
 
-    // Saved: another process reads it.
+    // Saved longer and then shorter: the old end must not stay in the file.
+    // Another process reads it.
     let mark = desk.mark();
     desk.observer.type_byte(b'\n')?;
     desk.line(mark, SAVED)?;
     desk.line(mark, TEMPORARY)?;
-    desk.testapp("saved", &typed, Some(SAVED))?;
-    desk.close_tab(TESTAPP)?;
-    desk.drivers("drivers-after-close")?;
-    desk.open_menu("menu-after-close")?;
-    desk.open_row(TESTAPP)?;
-    desk.testapp("read-again", &typed, Some(""))?;
+    desk.testapp("saved", NOTES_LINE, Some(SAVED))?;
+    desk.save("shorter", SHORTER)?;
+    let reopen = |desk: &mut drive::Desk<'_>, step: &str, notes: &str| {
+        desk.close_tab(TESTAPP)?;
+        desk.drivers(&format!("drivers-before-{step}"))?;
+        desk.open_menu(&format!("menu-before-{step}"))?;
+        desk.open_row(TESTAPP)?;
+        desk.testapp(step, notes, Some(""))
+    };
+    reopen(desk, "read-again", SHORT_LINE)?;
 
-    // Saved longer and then shorter: the old end must not stay in the file.
-    type_text(desk, "zz")?;
+    // What one process copied another pastes, and the file stays as it is.
     let mark = desk.mark();
-    desk.observer.type_byte(b'\n')?;
-    desk.line(mark, SAVED)?;
-    desk.testapp("longer", &format!("zz{typed}"), Some(SAVED))?;
-    let mark = desk.mark();
-    desk.key("left")?;
-    desk.line(mark, SHORTENED)?;
-    desk.testapp("shorter", &typed, Some(SHORTENED))?;
+    desk.key("ctrl-v")?;
+    let pasted = drive::clipboard_line("Pegado", NOTES_LINE);
+    desk.line(mark, &pasted)?;
+    desk.testapp("pasted-from-another", NOTES_LINE, Some(&pasted))?;
+    reopen(desk, "paste-is-not-saved", SHORT_LINE)?;
+
+    // The longer text gets to the next process too.
+    desk.save("longer", LONGER)?;
+    reopen(desk, "longer-again", NOTES_LINE)?;
+    desk.save("shorter-again", SHORTER)?;
     // Closing the tab at the left leaves the active one alone.
     desk.close_tab(DRIVERS)?;
     desk.park()?;
-    desk.testapp("left-tab-closed", &typed, Some(SHORTENED))?;
+    desk.testapp("left-tab-closed", SHORT_LINE, Some(SHORTENED))?;
     desk.close_tab(0)?;
     desk.look("last-tab-closed")?;
 
@@ -934,20 +962,18 @@ fn interactions(desk: &mut drive::Desk<'_>, server: Option<&str>) -> Result<(), 
     }
     desk.look("home-after-rounds")?;
 
-    // Typing while the mouse moves loses and swaps no key.
+    // Keys while the mouse moves: none is lost and none changes its place.
     desk.open_digit(TESTAPP)?;
     desk.park()?;
-    desk.testapp("shortened-file", &typed, Some(""))?;
-    let moving = "mouse 0123456789 moves";
-    for byte in moving.bytes() {
-        desk.observer.type_byte(byte)?;
-        for step in 0..12 {
+    desk.testapp("shortened-file", SHORT_LINE, Some(""))?;
+    desk.clipboard_while("keys-while-moving", SHORT_LINE, 7, |desk| {
+        (0..12).try_for_each(|step| {
             let sign = if step < 6 { -1 } else { 1 };
-            desk.nudge(9 * sign, 7 * sign)?;
-        }
-    }
+            desk.nudge(9 * sign, 7 * sign)
+        })
+    })?;
     desk.park()?;
-    desk.testapp("typed-while-moving", &format!("{moving}{typed}"), Some(""))?;
+    desk.look("parked-after-moving")?;
 
     // The menu above a program, more often than the addresses for new surfaces
     // would last (about 24 times), and it still works.
@@ -964,7 +990,7 @@ fn interactions(desk: &mut drive::Desk<'_>, server: Option<&str>) -> Result<(), 
     desk.look("home-after-crash")?;
     desk.open_digit(TESTAPP)?;
     desk.park()?;
-    desk.testapp("opens-after-crash", &typed, Some(""))?;
+    desk.testapp("opens-after-crash", SHORT_LINE, Some(""))?;
     let returned = crash(desk)?;
     if returned.free != free[TESTAPP] {
         return Err(format!(
@@ -999,7 +1025,7 @@ fn interactions(desk: &mut drive::Desk<'_>, server: Option<&str>) -> Result<(), 
         ));
     }
     desk.look("home-after-memory")?;
-    let returned = stalls::waiting_threads(desk, &typed)?;
+    let returned = stalls::waiting_threads(desk, SHORT_LINE)?;
     if returned.free != free[TESTAPP] {
         return Err(format!(
             "after waiting threads {} frames are free, not {}",
@@ -1007,7 +1033,7 @@ fn interactions(desk: &mut drive::Desk<'_>, server: Option<&str>) -> Result<(), 
         ));
     }
     desk.look("home-after-threads")?;
-    let returned = stalls::everybody_computes(desk, &typed, server)?;
+    let returned = stalls::everybody_computes(desk, SHORT_LINE, server)?;
     if returned.free != free[TESTAPP] {
         return Err(format!(
             "after everybody computed {} frames are free, not {}",
@@ -1015,7 +1041,7 @@ fn interactions(desk: &mut drive::Desk<'_>, server: Option<&str>) -> Result<(), 
         ));
     }
     desk.look("home-after-computing")?;
-    let returned = own_files_only(desk, &typed)?;
+    let returned = own_files_only(desk, SHORT_LINE)?;
     if returned.free != free[TESTAPP] {
         return Err(format!(
             "after the questions {} frames are free, not {}",

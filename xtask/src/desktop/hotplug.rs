@@ -98,7 +98,7 @@ pub(super) fn interactions(desk: &mut Desk<'_>) -> Result<(), String> {
     unplug(desk, "other", &place)?;
 
     // The keyboard of the boot goes while Shift is down, and another one comes
-    // elsewhere. If Shift stayed down, the letters would be capitals.
+    // elsewhere. If Shift stayed down, TESTAPP would do nothing with Left.
     desk.open_digit(TESTAPP)?;
     desk.park()?;
     desk.testapp("usb-testapp", NOTES_LINE, Some(""))?;
@@ -112,18 +112,15 @@ pub(super) fn interactions(desk: &mut Desk<'_>) -> Result<(), String> {
     }
     std::thread::sleep(Duration::from_secs(2));
     let place = plug(desk, KEYBOARD, "keyboard in use")?;
-    for key in ["u", "s", "b", "4", "2"] {
-        desk.key(key)?;
-    }
-    desk.testapp("usb-typed", &format!("usb42{NOTES_LINE}"), Some(""))?;
+    desk.save("usb-left", SHORTER)?;
+    desk.clipboard("usb-keys", SHORT_LINE)?;
     // One keyboard at a time, and the same one comes back.
     let spare = "usb-kbd,bus=usb-bus.0,port=1,id=spare";
     let spare_place = plug(desk, spare, "not used, there is a keyboard already")?;
     unplug(desk, "spare", &spare_place)?;
     unplug(desk, "keyboard", &place)?;
     plug(desk, KEYBOARD, "keyboard in use")?;
-    desk.key("x")?;
-    desk.testapp("usb-again", &format!("usb42x{NOTES_LINE}"), Some(""))?;
+    desk.save("usb-again", LONGER)?;
     let before = desk.close_tab(0)?;
 
     // Again and again, and no memory is lost.
