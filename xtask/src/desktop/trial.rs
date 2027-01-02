@@ -11,6 +11,11 @@
 //! What must not pass for a failed driver is a machine that stopped for another
 //! reason. So the lane looks where the processor is, more than once: inside the
 //! module, with its interrupts off.
+//!
+//! In the end the builds come from the service instead, and each one starts as
+//! soon as it is stored, without a restart ([`Lane::hot`], issue #100).
+
+use std::sync::Arc;
 
 use driver_wire::package::{Context, Purpose};
 use driver_wire::request::PciId;
@@ -21,16 +26,18 @@ use filestore::Disk as _;
 use super::drive::Desk;
 use super::installed::{install, user_bench};
 use super::system;
-use super::video::boot;
+use super::video::{Console, Place, boot};
 use super::*;
-use crate::account_mock::OLD_CREDENTIAL;
+use crate::account_mock::{GOOD, OLD_CREDENTIAL};
 use crate::disk::FilesPart;
 use crate::driver_module::{self, DEVICE};
-use crate::driver_service::{Contents, pack, trusted};
+use crate::driver_service::{Contents, Fault, Offer, Service, pack, trusted};
 use crate::lane_common::monitor_port_n;
 use crate::qemu::{count_instructions, qemu_invocation_disk};
 
 const LANE: &str = "smoke-trial";
+/// A question to the service, a download, its check and the start.
+const DOWNLOAD: Duration = Duration::from_secs(90);
 /// The kernel's first minute, by a clock that may be slower than this one.
 const MINUTE: Duration = Duration::from_secs(240);
 const EDU: PciId = PciId {
@@ -71,7 +78,7 @@ pub(crate) fn smoke_trial(root: &Path) -> bool {
     match result {
         Ok(()) => {
             println!(
-                "{LANE}: PASS — a driver that stops the machine is set aside after two boots, and the one before it runs"
+                "{LANE}: PASS — a driver that stops the machine is set aside after two boots, and the one before it runs; a downloaded one starts without a restart"
             );
             true
         }
@@ -106,7 +113,7 @@ impl Lane<'_> {
         const PROVEN: Build = (1, State::Stored, Trial::Proven, 0);
         self.store(1, &good)?;
         self.boot("trial-first", |lane, desk| {
-            lane.runs(desk, "drivers: edu 1 starts, on trial")?;
+            lane.runs(desk, 1, "on trial")?;
             // It was on the disk before it ran.
             lane.disk_says(&[(1, State::Stored, Trial::Running, 0)])?;
             desk.wait_line(0, "drivers: edu 1 is proven", MINUTE)?;
@@ -116,10 +123,10 @@ impl Lane<'_> {
 
         // The bad one stops the machine, twice.
         self.store(2, &hangs)?;
-        self.hangs("trial-bad", &[])?;
+        self.hangs("trial-bad", 2, &[])?;
         let previous = (1, State::Previous, Trial::Proven, 0);
         self.disk_says(&[previous, (2, State::Stored, Trial::Running, 0)])?;
-        self.hangs("trial-bad-again", &["drivers: edu 2 failed, 1 in a row"])?;
+        self.hangs("trial-bad-again", 2, &["drivers: edu 2 failed, 1 in a row"])?;
         self.disk_says(&[previous, (2, State::Stored, Trial::Running, 1)])?;
 
         // Now the one before it runs, and the bad one does not.
@@ -127,7 +134,7 @@ impl Lane<'_> {
         self.boot("trial-previous", |lane, desk| {
             let last = "drivers: edu 2 failed, 2 in a row: set aside";
             desk.wait_line(0, last, KEY_STEP_TIMEOUT)?;
-            lane.runs(desk, "drivers: edu 1 starts, proven")?;
+            lane.runs(desk, 1, "proven")?;
             lane.never(desk, "drivers: edu 2 starts")?;
             desk.observer.check_latency("trial-previous")
         })?;
@@ -138,7 +145,7 @@ impl Lane<'_> {
         self.boot("trial-early", |lane, desk| {
             let last = "drivers: the last boot ended in its first minute, 1 in a row";
             desk.wait_line(0, last, KEY_STEP_TIMEOUT)?;
-            lane.runs(desk, "drivers: edu 1 starts, proven")
+            lane.runs(desk, 1, "proven")
         })?;
         self.boot("trial-built-in", |lane, desk| {
             let only = "drivers: only built-in ones start, the others are on trial again";
@@ -151,7 +158,7 @@ impl Lane<'_> {
 
         // A clean end proves it too, long before a minute.
         self.boot("trial-clean-end", |lane, desk| {
-            lane.runs(desk, "drivers: edu 1 starts, on trial")?;
+            lane.runs(desk, 1, "on trial")?;
             system::say_yes(desk)?;
             lane.never(desk, "drivers: edu 1 is proven")?;
             desk.wait_line(0, "drivers: a clean end, proven: true", KEY_STEP_TIMEOUT)
@@ -181,7 +188,118 @@ impl Lane<'_> {
             })?;
             self.disk_says(&left)?;
         }
-        self.refuses(2, &hangs)
+        self.refuses(2, &hangs)?;
+        self.hot(good.into(), hangs.into())
+    }
+
+    /// The service gives three builds to a system that has none. Each starts when
+    /// it is stored, in the boot that downloaded it, and the second one takes the
+    /// place of the first. The third hangs, and the next boots know that.
+    fn hot(&self, good: Arc<[u8]>, hangs: Arc<[u8]>) -> Result<(), String> {
+        let (part, _) = self.table()?;
+        if !Table::format(&part) {
+            return Err("cannot empty the drivers' partition".into());
+        }
+        // Too short for a session, which is as none: the person signs in.
+        FilesPart::open(self.disk)?.save_session(b"none")?;
+        let way_back = (2, State::Previous, Trial::Proven, 0);
+
+        let (root, iso_dir) = (self.root, self.iso_dir);
+        let cells_at = vga_text_address(root)?;
+        let container = vm_container(root, LANE);
+        self.machine("trial-hot", true, |observer, monitor_dir, port| {
+            let place = Place {
+                root,
+                container: &container,
+                port,
+                iso_dir,
+                monitor_dir,
+                cells_at,
+            };
+            let mut console = Console::open(place, observer)?;
+            let service = Service::start(console.sign_in_for_drivers(GOOD, 400)?)?;
+            console.list_taken(2)?;
+            drop(console);
+            let bench = user_bench(port, iso_dir, monitor_dir, "trial-hot");
+            let mut desk = Desk::start(bench, observer)?;
+            desk.home()?;
+            let offer = |build, module: &Arc<[u8]>| {
+                service.offer(Offer {
+                    name: "edu",
+                    vendor: DEVICE.0,
+                    device: DEVICE.1,
+                    build,
+                    channel: "experimental",
+                    fault: Fault::None,
+                    module: Some(module.clone()),
+                })
+            };
+
+            offer(1, &good)?;
+            self.starts_hot(&mut desk, 0, 1)?;
+            self.disk_says(&[(1, State::Stored, Trial::Running, 0)])?;
+            desk.wait_line(0, "drivers: edu 1 is proven", MINUTE)?;
+            // It was offered all that time, and downloaded once.
+            let fetched = service.fetched(1)?;
+            if fetched != [0] {
+                return Err(format!("build 1 was asked for from {fetched:?}"));
+            }
+
+            let mark = desk.mark();
+            offer(2, &good)?;
+            self.starts_hot(&mut desk, mark, 2)?;
+            for ended in ["driver edu: stopped", "drivers: the one before edu 2 ended"] {
+                if !desk.has_line(mark, ended) {
+                    return Err(format!("nothing said {ended:?}"));
+                }
+            }
+            self.disk_says(&[
+                (1, State::Previous, Trial::Proven, 0),
+                (2, State::Stored, Trial::Running, 0),
+            ])?;
+            desk.look("beside-the-hot-driver")?;
+            desk.observer.check_latency("trial-hot")?;
+            let begun = "SETUP_CONSOLE_OK";
+            let boots = desk.observer.lines.iter().filter(|l| l.contains(begun));
+            if boots.count() != 1 {
+                return Err("the machine started again".into());
+            }
+            println!("{LANE}: DRIVER_HOT_START_OK");
+
+            desk.wait_line(0, "drivers: edu 2 is proven", MINUTE)?;
+            let mark = desk.mark();
+            offer(3, &hangs)?;
+            desk.wait_line(mark, "drivers: edu 3 is new", DOWNLOAD)?;
+            desk.wait_line(mark, "drivers: edu 3 starts, on trial", KEY_STEP_TIMEOUT)?;
+            stopped_in_the_module(desk.observer, &mut desk.hmp)
+        })?;
+        self.disk_says(&[way_back, (3, State::Stored, Trial::Running, 0)])?;
+        self.hangs("trial-hot-bad", 3, &["drivers: edu 3 failed, 1 in a row"])?;
+        self.disk_says(&[way_back, (3, State::Stored, Trial::Running, 1)])?;
+        // Without a network, so nothing is downloaded again.
+        self.boot("trial-hot-previous", |lane, desk| {
+            let last = "drivers: edu 3 failed, 2 in a row: set aside";
+            desk.wait_line(0, last, KEY_STEP_TIMEOUT)?;
+            lane.runs(desk, 2, "proven")?;
+            lane.never(desk, "drivers: edu 3 starts")
+        })?;
+        self.disk_says(&[
+            (2, State::Stored, Trial::Proven, 0),
+            (3, State::SetAside, Trial::Untried, 2),
+        ])
+    }
+
+    /// The build was downloaded and stored after `mark`, and it does its work.
+    fn starts_hot(&self, desk: &mut Desk<'_>, mark: usize, build: u64) -> Result<(), String> {
+        for said in [
+            format!("drivers: edu {build} is new, and needs no restart"),
+            format!("drivers: edu {build} starts, on trial"),
+            format!("drivers: edu {build} started"),
+            WORKS.into(),
+        ] {
+            desk.wait_line(mark, &said, DOWNLOAD)?;
+        }
+        Ok(())
     }
 
     fn table(&self) -> Result<(FilesPart, Table), String> {
@@ -259,6 +377,7 @@ impl Lane<'_> {
     fn machine(
         &self,
         label: &str,
+        network: bool,
         drive: impl FnOnce(&mut Observer, &str, u16) -> Result<(), String>,
     ) -> Result<(), String> {
         let Lane {
@@ -272,7 +391,7 @@ impl Lane<'_> {
         invocation.1.extend(["-device".into(), "edu".into()]);
         let port = monitor_port_n(root, 2);
         let drive = |observer: &mut Observer, dir: &str| drive(observer, dir, port);
-        boot(root, iso_dir, label, false, invocation, drive)
+        boot(root, iso_dir, label, network, invocation, drive)
             .map_err(|e| format!("{label}: {e}"))?;
         println!("{LANE}: {label}: passed");
         Ok(())
@@ -284,7 +403,7 @@ impl Lane<'_> {
         label: &str,
         steps: impl FnOnce(&Self, &mut Desk<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.machine(label, |observer, monitor_dir, port| {
+        self.machine(label, false, |observer, monitor_dir, port| {
             let bench = user_bench(port, self.iso_dir, monitor_dir, label);
             let mut desk = Desk::start(bench, observer)?;
             desk.home()?;
@@ -293,9 +412,11 @@ impl Lane<'_> {
     }
 
     /// The kernel starts the driver and it does its work, beside the desktop.
-    fn runs(&self, desk: &mut Desk<'_>, starts: &str) -> Result<(), String> {
-        desk.wait_line(0, starts, KEY_STEP_TIMEOUT)?;
-        desk.wait_line(0, "drivers: edu 1 started", KEY_STEP_TIMEOUT)?;
+    fn runs(&self, desk: &mut Desk<'_>, build: u64, how: &str) -> Result<(), String> {
+        let starts = format!("drivers: edu {build} starts, {how}");
+        desk.wait_line(0, &starts, KEY_STEP_TIMEOUT)?;
+        let started = format!("drivers: edu {build} started");
+        desk.wait_line(0, &started, KEY_STEP_TIMEOUT)?;
         desk.wait_line(0, WORKS, KEY_STEP_TIMEOUT)?;
         desk.look("beside-the-driver")
     }
@@ -307,42 +428,48 @@ impl Lane<'_> {
         }
     }
 
-    /// A boot in which build 2 starts, and nothing comes after that.
-    fn hangs(&self, label: &str, before: &[&str]) -> Result<(), String> {
-        self.machine(label, |observer, _, port| {
+    /// A boot in which `build` starts, and nothing comes after that.
+    fn hangs(&self, label: &str, build: u64, before: &[&str]) -> Result<(), String> {
+        self.machine(label, false, |observer, _, port| {
             for line in before {
                 observer.wait_line(line, Instant::now() + BOOT_TIMEOUT)?;
             }
-            let starts = "drivers: edu 2 starts, on trial";
-            observer.wait_line(starts, Instant::now() + BOOT_TIMEOUT)?;
+            let starts = format!("drivers: edu {build} starts, on trial");
+            observer.wait_line(&starts, Instant::now() + BOOT_TIMEOUT)?;
             let mut hmp = Hmp::connect_to(port, Instant::now() + KEY_STEP_TIMEOUT)
                 .map_err(|e| format!("cannot connect HMP monitor: {e}"))?;
-            std::thread::sleep(Duration::from_secs(1));
-            observer.drain();
-            let mark = observer.lines.len();
-            for _ in 0..5 {
-                std::thread::sleep(Duration::from_millis(500));
-                let registers = hmp
-                    .command("info registers")
-                    .map_err(|e| format!("info registers: {e}"))?;
-                let rip = register(&registers, "RIP=").ok_or("no RIP")?;
-                let flags = register(&registers, "RFL=").ok_or("no RFL")?;
-                if !MODULES.contains(&rip) || flags & INTERRUPTS_ON != 0 {
-                    return Err(format!(
-                        "it is not the driver that hangs: RIP={rip:x} RFL={flags:x}"
-                    ));
-                }
-            }
-            observer.drain();
-            if observer.lines.len() != mark {
-                return Err(format!(
-                    "the machine goes on: {:?}",
-                    &observer.lines[mark..]
-                ));
-            }
-            Ok(())
+            stopped_in_the_module(observer, &mut hmp)
         })
     }
+}
+
+/// The processor stays inside a module with its interrupts off, and the system
+/// says nothing more.
+fn stopped_in_the_module(observer: &mut Observer, hmp: &mut Hmp) -> Result<(), String> {
+    std::thread::sleep(Duration::from_secs(1));
+    observer.drain();
+    let mark = observer.lines.len();
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(500));
+        let registers = hmp
+            .command("info registers")
+            .map_err(|e| format!("info registers: {e}"))?;
+        let rip = register(&registers, "RIP=").ok_or("no RIP")?;
+        let flags = register(&registers, "RFL=").ok_or("no RFL")?;
+        if !MODULES.contains(&rip) || flags & INTERRUPTS_ON != 0 {
+            return Err(format!(
+                "it is not the driver that hangs: RIP={rip:x} RFL={flags:x}"
+            ));
+        }
+    }
+    observer.drain();
+    if observer.lines.len() != mark {
+        return Err(format!(
+            "the machine goes on: {:?}",
+            &observer.lines[mark..]
+        ));
+    }
+    Ok(())
 }
 
 fn check(

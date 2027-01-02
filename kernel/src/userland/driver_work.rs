@@ -6,9 +6,10 @@
 //! offered into a partition of its own, and checks it (`driver_wire`). One that
 //! passes every check becomes the stored driver at once, without a question to
 //! the person, and one that does not is refused. A build that the person
-//! declined stays declined until they take that back. What the disk had when the
-//! boot began is started from here too, in the module [`trial`]; what is stored
-//! later starts with the next boot.
+//! declined stays declined until they take that back. The stored drivers are
+//! started from here too, in the module [`trial`]: what the disk had when the
+//! boot began, and what is stored later as soon as it is, without a restart
+//! (issue #100).
 //!
 //! While it uses the network nobody else does (`bigstack::on_big_stack` holds it), for as long
 //! as one request takes: [`FETCH_MS`], in most cases.

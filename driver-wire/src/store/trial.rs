@@ -15,6 +15,13 @@
 //! more than one to blame. Whoever starts them does it in this order: first
 //! [`Table::judge`], once in a boot; then [`Table::plan`]; [`Table::begin`]
 //! before each one; and [`Table::prove`] in the end.
+//!
+//! A build stored while the system runs does not wait for the next boot. It
+//! goes through the same: [`Table::stored_since`] finds it, [`Table::plan`] says
+//! for which devices, and [`queue_new`] puts it after what still waits. So
+//! it too is on the disk as running before any of its code runs.
+
+use alloc::collections::VecDeque;
 
 use super::*;
 
@@ -140,7 +147,26 @@ fn blame(entries: &mut Vec<Entry>, name: &str, build: u64) -> Option<Failed> {
     Some(failed)
 }
 
+/// Put a build that was just stored after those that wait to be started. It
+/// takes the place of an older one of its name, and the devices it is for.
+pub fn queue_new(queue: &mut VecDeque<Start>, new: Start) {
+    for start in queue.iter_mut() {
+        start.devices.retain(|at| !new.devices.contains(at));
+    }
+    queue.retain(|start| start.name != new.name && !start.devices.is_empty());
+    queue.push_back(new);
+}
+
 impl Table {
+    /// The builds that could be started, and are not in `known`.
+    pub fn stored_since(&self, known: &[(String, u64)]) -> Vec<(String, u64)> {
+        let usable = self.entries.iter().filter(|entry| entry.is_usable());
+        usable
+            .filter(|entry| !known.iter().any(|(name, build)| entry.is(name, *build)))
+            .map(|entry| (entry.name.clone(), entry.build))
+            .collect()
+    }
+
     /// Learn from how the last boot ended. Before anything is started, and once
     /// in a boot: what [`Table::begin`] writes in this one would look the same.
     /// After an error nothing may be started, because nobody would know who
@@ -177,9 +203,7 @@ impl Table {
     /// the checks of this boot, and each device for one of them: one made for
     /// its very ids wins over one for its class.
     pub fn plan(&self, fits: &[Fit]) -> Vec<Start> {
-        let usable =
-            |entry: &&Entry| entry.state == State::Stored && !entry.bad && entry.package.is_some();
-        let mut plan: Vec<Start> = (self.entries.iter().filter(usable))
+        let mut plan: Vec<Start> = (self.entries.iter().filter(|entry| entry.is_usable()))
             .map(|entry| Start {
                 name: entry.name.clone(),
                 build: entry.build,
@@ -485,6 +509,113 @@ mod tests {
         assert_eq!(entry(&disk, "a", 1), (State::Stored, Trial::Proven, 0));
         assert_eq!(entry(&disk, "b", 1), (State::Stored, Trial::Untried, 1));
         assert_eq!(entry(&disk, "c", 1), (State::Stored, Trial::Proven, 0));
+    }
+
+    /// What the kernel does with a build that is stored while the system runs.
+    fn arrives(
+        disk: &Ram,
+        table: &mut Table,
+        known: &mut Vec<(String, u64)>,
+        build: u64,
+    ) -> Vec<Start> {
+        let start = table.make_room(disk, 700).unwrap();
+        let package = of("hda", build);
+        table.add(disk, &package, AUDIO, file(start)).unwrap();
+        table.store_checked(disk).unwrap();
+        let new = table.stored_since(known);
+        known.extend(new.iter().cloned());
+        let fits = new.iter().map(|(name, build)| Fit {
+            device: 0,
+            name: name.clone(),
+            build: *build,
+            exact: true,
+        });
+        table.plan(&fits.collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_build_stored_while_the_system_runs_is_new_once() {
+        let disk = with(&[("hda", 7)]);
+        boot(&disk, End::Well);
+        let mut table = mounted(&disk);
+        let mut known = table.stored_since(&[]);
+        assert_eq!(known, [("hda".into(), 7)]);
+        assert!(table.stored_since(&known).is_empty());
+        let plan = arrives(&disk, &mut table, &mut known, 8);
+        assert_eq!(names(&plan), [("hda", 8, false)]);
+        assert!(table.stored_since(&known).is_empty());
+        // One that the checks found damaged is not started.
+        let at = table.entries.iter().position(|e| e.build == 8).unwrap();
+        table.mark(at, None);
+        assert!(table.stored_since(&[]).is_empty());
+    }
+
+    /// It hangs when it starts, without a restart in between: the next boot knows
+    /// which one it was, and the second time the one before it comes back.
+    #[test]
+    fn a_hot_start_that_hangs_is_blamed_in_the_next_boot() {
+        let disk = with(&[("hda", 7)]);
+        boot(&disk, End::Well);
+        let mut table = mounted(&disk);
+        let mut known = table.stored_since(&[]);
+        // The proven one runs, and its first minute is not over.
+        table.begin(&disk, "hda", 7).unwrap();
+        arrives(&disk, &mut table, &mut known, 8);
+        table.begin(&disk, "hda", 8).unwrap();
+        assert_eq!(entry(&disk, "hda", 8), (State::Stored, Trial::Running, 0));
+        let (last, ran) = boot(&disk, End::In("hda", 8));
+        let failed = last.failed.unwrap();
+        assert_eq!((failed.build, failed.failures), (8, 1));
+        assert_eq!((last.unexplained, ran), (0, vec![("hda".into(), 8)]));
+        let (last, ran) = boot(&disk, End::Well);
+        assert!(last.failed.is_some_and(|failed| failed.set_aside));
+        assert_eq!(ran, [("hda".into(), 7)]);
+    }
+
+    /// The one that it replaces is on trial. Without a proven one behind it, it
+    /// stays as the way back, and the new one waits until its trial is over.
+    #[test]
+    fn a_new_build_waits_for_the_trial_that_the_disk_has() {
+        let disk = Ram::new(SECTORS);
+        let mut table = mounted(&disk);
+        let mut known = Vec::new();
+        arrives(&disk, &mut table, &mut known, 7);
+        table.begin(&disk, "hda", 7).unwrap();
+        arrives(&disk, &mut table, &mut known, 8);
+        assert!(table.on_trial());
+        assert_eq!(table.begin(&disk, "hda", 8), Err(Reason::Other));
+        table.prove(&disk).unwrap();
+        assert_eq!(entry(&disk, "hda", 7), (State::Previous, Trial::Proven, 0));
+        table.begin(&disk, "hda", 8).unwrap();
+        // With one, the disk forgets the one on trial, and nothing waits.
+        arrives(&disk, &mut table, &mut known, 9);
+        assert!(!table.on_trial());
+        let left = [("hda", 7, State::Previous), ("hda", 9, State::Stored)];
+        assert_eq!(states(&table), left);
+        table.begin(&disk, "hda", 9).unwrap();
+    }
+
+    #[test]
+    fn a_new_build_takes_the_place_of_what_waits() {
+        let start = |name: &str, build, devices: &[usize]| Start {
+            name: name.into(),
+            build,
+            proven: false,
+            devices: devices.to_vec(),
+        };
+        let mut queue = VecDeque::from([
+            start("hda", 7, &[0, 1]),
+            start("class", 1, &[2, 3]),
+            start("nic", 1, &[4]),
+        ]);
+        queue_new(&mut queue, start("hda", 8, &[0]));
+        queue_new(&mut queue, start("exact", 1, &[3, 4]));
+        let left = [
+            start("class", 1, &[2]),
+            start("hda", 8, &[0]),
+            start("exact", 1, &[3, 4]),
+        ];
+        assert_eq!(queue, left);
     }
 
     #[test]

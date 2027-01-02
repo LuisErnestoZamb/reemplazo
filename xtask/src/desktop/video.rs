@@ -391,8 +391,33 @@ impl<'a> Console<'a> {
     /// Its list follows without a key, so whoever takes that already listens:
     /// the listener returned, for `more` requests.
     pub(super) fn sign_in_on_disk(&mut self, code: &str, more: u32) -> Result<Listener, String> {
+        let Place {
+            root, container, ..
+        } = self.place;
+        self.sign_in_with(code, || account_mock::listen(root, container, 1 + more))
+    }
+
+    /// The same, with a listener that also sends real drivers.
+    pub(super) fn sign_in_for_drivers(
+        &mut self,
+        code: &str,
+        more: u32,
+    ) -> Result<Listener, String> {
+        let Place {
+            root, container, ..
+        } = self.place;
+        self.sign_in_with(code, || {
+            account_mock::listen_any_bytes(root, container, 1 + more)
+        })
+    }
+
+    fn sign_in_with(
+        &mut self,
+        code: &str,
+        listen: impl FnOnce() -> Result<Listener, String>,
+    ) -> Result<Listener, String> {
         self.type_licence(code)?;
-        let mut server = account_mock::listen(self.place.root, self.place.container, 1 + more)?;
+        let mut server = listen()?;
         let mark = self.mark();
         self.keys("\n")?;
         server

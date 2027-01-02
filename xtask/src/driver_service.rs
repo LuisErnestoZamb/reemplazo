@@ -4,8 +4,8 @@
 //!
 //! The packages are written here from the protocol in `driver-wire/src/lib.rs`, apart from the
 //! code that reads them, and signed with a key made for each run. Their module
-//! is no driver: the system stores it, and refuses to start it.
-//! `driver_module` makes real ones, signed with the same key for other lanes.
+//! is no driver, and the system stores it and refuses to start it, unless the
+//! lane brings a real one of `driver_module` (`smoke-trial`).
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -55,14 +55,18 @@ pub(crate) enum Fault {
     Size,
 }
 
-/// A driver called `hda` for one device.
+/// A driver for one device.
 #[derive(Clone, Debug)]
 pub(crate) struct Offer {
+    pub(crate) name: &'static str,
     pub(crate) vendor: u16,
     pub(crate) device: u16,
     pub(crate) build: u64,
     pub(crate) channel: &'static str,
     pub(crate) fault: Fault,
+    /// A real driver. It has every byte, so the service needs
+    /// `account_mock::listen_any_bytes`, and [`Fault::Cut`] does not work there.
+    pub(crate) module: Option<Arc<[u8]>>,
 }
 
 /// Of a package's module: three pieces of the disk, and not a whole sector.
@@ -70,18 +74,21 @@ const MODULE: usize = 100_001;
 
 impl Offer {
     fn path(&self) -> String {
-        format!("/drivers/packages/hda/{}/x86_64/1", self.build)
+        format!("/drivers/packages/{}/{}/x86_64/1", self.name, self.build)
     }
 
     /// The bytes of its package.
     pub(crate) fn package(&self) -> Vec<u8> {
         // `s_server` takes a letter at the start of what it reads for a command
         // of its own, so the module has no letters.
-        let module: Vec<u8> = (0..MODULE)
-            .map(|at| 0x80 | (at as u64 * 31 + at as u64 / 251 + self.build) as u8)
-            .collect();
+        let none = || {
+            (0..MODULE)
+                .map(|at| 0x80 | (at as u64 * 31 + at as u64 / 251 + self.build) as u8)
+                .collect()
+        };
+        let module = self.module.clone().unwrap_or_else(none);
         pack(&Contents {
-            name: "hda",
+            name: self.name,
             build: self.build,
             driver_abi: 1,
             device: (self.vendor, self.device),
@@ -250,8 +257,9 @@ impl Now {
             {
                 None => format!(r#"{{{ids},"status":"preparing"}}"#),
                 Some(offer) => format!(
-                    r#"{{{ids},"status":"available","channel":"{}","driver":{{"name":"hda","build":{},"size":{},"url":"{}"}}}}"#,
+                    r#"{{{ids},"status":"available","channel":"{}","driver":{{"name":"{}","build":{},"size":{},"url":"{}"}}}}"#,
                     offer.channel,
+                    offer.name,
                     offer.build,
                     offer.package().len(),
                     offer.path()
@@ -333,12 +341,12 @@ impl Service {
 
     /// Where the requests for `build` started, in their order.
     pub(crate) fn fetched(&self, build: u64) -> Result<Vec<usize>, String> {
-        let path = format!("/drivers/packages/hda/{build}/");
+        let build = build.to_string();
         self.now(|now| {
             let of_it = now
                 .fetched
                 .iter()
-                .filter(|(asked, _)| asked.starts_with(&path));
+                .filter(|(asked, _)| asked.split('/').nth(4) == Some(&build));
             of_it.map(|&(_, from)| from).collect()
         })
     }
@@ -363,6 +371,8 @@ mod tests {
 
     fn offer(fault: Fault) -> Offer {
         Offer {
+            name: "hda",
+            module: None,
             vendor: HDA.vendor,
             device: HDA.device,
             build: 7,
@@ -471,11 +481,7 @@ mod tests {
         std::fs::write(&pem, read("leaf.pem") + &read("leaf.key")).expect("lane.pem");
         let port = 40_010 + (std::process::id() % 20_000) as u16;
         let pem = pem.display().to_string();
-        let listener =
-            account_mock::serve(Command::new("openssl"), &pem, port, 100).expect("a server");
-        let service = Service::start(listener).expect("the service");
-        service.offer(offer(Fault::Cut)).expect("an offer");
-        let ask = |line: &str, headers: &str| {
+        let ask = |port: u16, line: &str, headers: &str| {
             let mut peer = Command::new("openssl")
                 .args(["s_client", "-quiet", "-verify_return_error"])
                 .args(["-connect", &format!("127.0.0.1:{port}")])
@@ -511,16 +517,37 @@ mod tests {
             let _ = peer.wait();
             heard
         };
+        let listener =
+            account_mock::serve(Command::new("openssl"), &pem, port, 100).expect("a server");
+        let service = Service::start(listener).expect("the service");
+        service.offer(offer(Fault::Cut)).expect("an offer");
         let package = offer(Fault::None).package();
         let get = format!("GET {}", offer(Fault::None).path());
-        let cut = ask(&get, "");
+        let cut = ask(port, &get, "");
         let part = split(&cut).1;
         assert!(part.len() < package.len() && package.starts_with(part));
         assert!(part.len() > 32768, "{}", part.len());
-        let rest = ask(&get, "Range: bytes=32768-\r\n");
+        let rest = ask(port, &get, "Range: bytes=32768-\r\n");
         assert_eq!(split(&rest).1, &package[32768..]);
-        assert_eq!(split(&ask(&get, "")).1, package);
+        assert_eq!(split(&ask(port, &get, "")).1, package);
         assert_eq!(service.fetched(7), Ok(vec![0, 32768, 0]));
+        drop(service);
+
+        // Another server, for a driver full of what would be commands.
+        let port = port + 1;
+        let taken = || std::net::TcpListener::bind(("127.0.0.1", port)).is_err();
+        let listener =
+            account_mock::serve_any_bytes(Command::new("openssl"), &pem, port, 100, taken)
+                .expect("a server");
+        let service = Service::start(listener).expect("the service");
+        for letter in *b"QqPRrKkcSB\n" {
+            let real = Offer {
+                module: Some(vec![letter; 200_000].into()),
+                ..offer(Fault::None)
+            };
+            service.offer(real.clone()).expect("an offer");
+            assert!(split(&ask(port, &get, "")).1 == real.package(), "{letter}");
+        }
         drop(service);
         std::fs::remove_dir_all(&dir).expect("the test's own directory");
     }

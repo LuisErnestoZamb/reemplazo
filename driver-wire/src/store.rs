@@ -27,7 +27,7 @@ use crate::request::PciId;
 
 mod trial;
 use trial::Marks;
-pub use trial::{FIRST_MINUTE_MS, Failed, Fit, LastBoot, Start, Trial};
+pub use trial::{FIRST_MINUTE_MS, Failed, Fit, LastBoot, Start, Trial, queue_new};
 
 /// GPT type of the partition, so that no other one is ever written.
 pub const PARTITION_TYPE: [u8; 16] = [
@@ -103,6 +103,11 @@ pub struct Entry {
 impl Entry {
     pub fn is(&self, name: &str, build: u64) -> bool {
         self.name == name && self.build == build
+    }
+
+    /// The build to use, and it passed the checks of this boot.
+    pub fn is_usable(&self) -> bool {
+        self.state == State::Stored && !self.bad && self.package.is_some()
     }
 
     /// Where its file is, for [`check`].

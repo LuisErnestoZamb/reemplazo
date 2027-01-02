@@ -215,6 +215,8 @@ impl Story<'_> {
     fn offer(&mut self, build: u64, channel: &'static str, fault: Fault) -> Result<usize, String> {
         let mark = self.desk.mark();
         self.service.offer(Offer {
+            name: "hda",
+            module: None,
             vendor: 0x8086,
             device: 0x2668,
             build,
