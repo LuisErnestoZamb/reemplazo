@@ -222,5 +222,14 @@ Each line is a rule that still holds. The ledger's history is in `git log`.
   contador de referencias, como en Unix. No se reabre la ruta en el hijo (issue #78).
 - **Thread-local keys are dynamic (operator, 2026-12-31).** La tabla de claves crece
   con páginas pedidas al hacer falta. No hay un tope fijo de 256 (issue #78).
+- **The std's limits are accepted, with Unix as the reference** (operator, 2027-01-02; issue #78,
+  S4). Where the std meets a choice, decide as Unix does. These limits stand and each one
+  is recorded, not silent: `std::net` without local or remote address, `shutdown` or UDP;
+  `process::id` (panic); a child's environment and working directory unless they are empty
+  or `/`; its own `Stdout` or `Stderr` elsewhere; `sync_all` and `sync_data`; timestamps,
+  locks, links, read-only files, `rename` without replacing a file, and `rename` of a
+  directory; `env::current_exe`; console `stdin` without a line ready; file and path caps
+  (32 KiB a file, 56-byte names, 8 levels). Accepted earlier: 60 s waiting on a pipe, 64 KiB
+  of arguments, 5 rounds of destructors.
 - **Lane exclusivity** is per lane, so two different lanes can run at once. Two
   of the same lane: the second one fails closed (D-43 M4).
