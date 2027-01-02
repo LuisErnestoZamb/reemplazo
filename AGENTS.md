@@ -13,7 +13,7 @@
 
 - From-scratch OS written in **Rust** for **any x86-64 computer** (operator, 2026-12-24, ledger D-60). The 2007 MacBook2,1 (hardware below) is the **reference machine**: the one real computer it is tested on, and the floor for speed and memory.
 - **The image carries the minimum to boot and reach the network** — screen, keyboard, disk and wired network, through generic drivers. Every other driver is requested from a service, downloaded compiled and signed, and loaded without a reboot (the driver protocol: request, package, verification, trial, revocation). Prefer a driver for a device class over one for a model; never assume the MacBook's devices are present. You are establishing structure, build, and test conventions; document them here as they land.
-- Required deliverables, all in Rust in this workspace: kernel + low-level OS services, a command line (shell with **minimal builtins only** — not BusyBox/GNU/FreeBSD parity; grow on demand), **ssh client + server**, and an **installer**: bootable ISO **plus a network installer** (fetch the system over the network with the OS's own stack — sky2, DHCP, DNS, TCP/TLS).
+- Required deliverables, all in Rust in this workspace: kernel + low-level OS services, **ssh client + server**, and an **installer**: bootable ISO **plus a network installer** (fetch the system over the network with the OS's own stack — sky2, DHCP, DNS, TCP/TLS). The tab system is part of the OS from the start and boots without programs. The editor and the user-level command line are not part of the system (operator, 2027-01-02, see "Binding decisions").
 - Dev happens on the **modern Mac (this checkout)**; the 2007 MacBook is the *target*, cross-compiled for.
 
 ## Reference machine — hard constraints
@@ -193,6 +193,11 @@ Each line is a rule that still holds. The ledger's history is in `git log`.
   fail closed without them (D-35, D-41).
 - **Desktop with a tab bar**, not floating windows (D-44). A tab is an ordinary
   program (D-65). The desktop's terminal tab is gone.
+- **No editor and no user-level command line** (operator, 2027-01-02). Their code
+  is removed from the system, and no issue plans them as a deliverable. The
+  kernel's serial shell stays: it is the diagnostic console the lanes type into
+  (`SHELL_OK`, `KEYBOARD_OK`). Persistence checks that used the editor are
+  replaced by another program before its code is removed.
 - **System calls that wait let the others run** (D-66).
 - **The kernel comes first; drivers come from the service** (D-67). Drivers for
   any x86-64 computer, loaded on demand (D-60).
