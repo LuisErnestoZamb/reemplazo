@@ -366,6 +366,38 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Listen on port 443 of `container`, which the machine sees as 10.0.2.2.
 /// Returns once it takes connections, and stops after `count` of them.
 pub(crate) fn listen(root: &Path, container: &str, count: u32) -> Result<Listener, String> {
+    give_certificate(root, container)?;
+    serve(in_container(container), IN_CONTAINER, 443, count)
+}
+
+/// The same, for answers with any byte in them: see [`serve_any_bytes`].
+pub(crate) fn listen_any_bytes(
+    root: &Path,
+    container: &str,
+    count: u32,
+) -> Result<Listener, String> {
+    give_certificate(root, container)?;
+    // It listens on port 443 (hexadecimal), on the container's loopback.
+    let listens = || {
+        Command::new("docker")
+            .args(["exec", container, "grep", "-q"])
+            .args([":01BB 00000000:0000 0A", "/proc/net/tcp"])
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    serve_any_bytes(in_container(container), IN_CONTAINER, 443, count, listens)
+}
+
+/// Where the container has the certificate and its key.
+const IN_CONTAINER: &str = "/tmp/lane.pem";
+
+fn in_container(container: &str) -> Command {
+    let mut command = Command::new("docker");
+    command.args(["exec", "-i", container, "openssl"]);
+    command
+}
+
+fn give_certificate(root: &Path, container: &str) -> Result<(), String> {
     let dir = dir(root);
     let read = |name: &str| {
         std::fs::read_to_string(dir.join(name)).map_err(|e| format!("cannot read {name}: {e}"))
@@ -386,17 +418,51 @@ pub(crate) fn listen(root: &Path, container: &str, count: u32) -> Result<Listene
     if !sent || !copy.wait().is_ok_and(|status| status.success()) {
         return Err("cannot give the container its certificate".into());
     }
-    let mut command = Command::new("docker");
-    command.args(["exec", "-i", container, "openssl"]);
-    serve(command, "/tmp/lane.pem", 443, count)
+    Ok(())
 }
 
 /// `openssl` is the command that runs it, wherever that is.
 pub(crate) fn serve(
+    openssl: Command,
+    pem: &str,
+    port: u16,
+    count: u32,
+) -> Result<Listener, String> {
+    let mut listener = start(openssl, pem, port, count, &[])?;
+    let ready = |seen: &[u8]| seen.windows(6).any(|w| w == b"ACCEPT").then_some(());
+    listener
+        .wait(START_TIMEOUT, ready)
+        .map_err(|e| format!("the account server did not start: {e}"))?;
+    Ok(listener)
+}
+
+/// A server that sends whatever it is given: with `-quiet` openssl takes no
+/// commands from its input, whose letters a real driver has too. It does not
+/// say either when it listens, so `listens` finds that out.
+pub(crate) fn serve_any_bytes(
+    openssl: Command,
+    pem: &str,
+    port: u16,
+    count: u32,
+    listens: impl Fn() -> bool,
+) -> Result<Listener, String> {
+    let listener = start(openssl, pem, port, count, &["-quiet"])?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    while !listens() {
+        if Instant::now() >= deadline {
+            return Err("the account server did not start".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(listener)
+}
+
+fn start(
     mut openssl: Command,
     pem: &str,
     port: u16,
     count: u32,
+    more: &[&str],
 ) -> Result<Listener, String> {
     let mut child = openssl
         .args(["s_server", "-accept", &format!("127.0.0.1:{port}")])
@@ -404,6 +470,7 @@ pub(crate) fn serve(
         .args(["-tls1_3", "-num_tickets", "0"])
         .args(["-ciphersuites", "TLS_AES_128_GCM_SHA256"])
         .args(["-cert", pem, "-key", pem])
+        .args(more)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -420,16 +487,11 @@ pub(crate) fn serve(
             }
         }
     });
-    let mut listener = Listener {
+    Ok(Listener {
         child,
         stdin,
         output,
-    };
-    let ready = |seen: &[u8]| seen.windows(6).any(|w| w == b"ACCEPT").then_some(());
-    listener
-        .wait(START_TIMEOUT, ready)
-        .map_err(|e| format!("the account server did not start: {e}"))?;
-    Ok(listener)
+    })
 }
 
 impl Listener {
