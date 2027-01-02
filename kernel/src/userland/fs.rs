@@ -389,27 +389,36 @@ pub(super) fn let_go(fd: u64) {
     }
 }
 
-/// Issue #88: a disk load of a file takes one chunk per call, and the other
-/// programs run between two chunks, as a system call that waits lets them run
-/// (D-66). `EAGAIN` from the disk is retried a few times, then given back.
-fn ensure_yielding(slot: usize) -> Result<(), i64> {
+/// Bring the bytes of `slot` from the disk, if memory does not have them. It
+/// takes one chunk at a time and the others run between two of them, as in any
+/// system call that waits (issue #88, D-66).
+///
+/// `Ok(true)`: it waited. Another thread of the program may have closed the
+/// descriptor or unmapped the buffer meanwhile, so the caller looks at all its
+/// arguments again (issue #66). `Ok(false)`: nobody else ran.
+fn waited_for_bytes(slot: usize) -> Result<bool, i64> {
     if vfs::is_resident(slot) {
-        return Ok(());
+        return Ok(false);
     }
+    // A program that is ended meanwhile gives its half of the load back first.
+    let _operation = turn::Operation::begin();
     let mut busy = 0u32;
     loop {
+        if turn::dying() {
+            storage::abandon_load(slot);
+            return Err(EAGAIN); // nobody gets it
+        }
         match storage::load_chunk(slot) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {
-                busy = 0;
-                turn::pause_for_others();
+            Ok(true) => {
+                // Nobody would ever drop them if the descriptor is gone.
+                release_if_unopened(slot);
+                return Ok(true);
             }
-            Err(EAGAIN) if busy < BUSY_RETRIES => {
-                busy += 1;
-                turn::pause_for_others();
-            }
+            Ok(false) => busy = 0,
+            Err(EAGAIN) if busy < BUSY_RETRIES => busy += 1,
             Err(e) => return Err(e),
         }
+        turn::pause_for_others();
     }
 }
 
@@ -429,10 +438,9 @@ fn resident(fd: u64, allowed: fn(&OpenFile) -> bool) -> Result<(usize, OpenFile)
         if !allowed(&file) {
             return Err(EPERM);
         }
-        if vfs::is_resident(file.slot) {
+        if !waited_for_bytes(file.slot)? {
             return Ok((index, file));
         }
-        ensure_yielding(file.slot)?;
     }
 }
 

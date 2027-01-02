@@ -345,7 +345,8 @@ pub fn restore_lazy(slot: usize, kind: Kind, path: &[u8], size: usize) -> Result
 }
 
 /// Make the bytes of `slot` ready before a program reads or changes them. A file
-/// the disk has is loaded now. `ENOSPC` without memory for it, `EAGAIN` when the
+/// the disk has is loaded now, and others run while the disk works: what the
+/// caller checked before may not hold any more. `ENOSPC` without memory for it, `EAGAIN` when the
 /// disk cannot be used at this moment.
 pub fn ensure(slot: usize) -> Result<(), i64> {
     let entry = slots().get(slot).ok_or(EINVAL)?;

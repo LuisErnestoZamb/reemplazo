@@ -21,7 +21,7 @@ use crate::{TOOLS_IMAGE, sh};
 /// The `smoke-user` chain, in emission order: the unchanged plain boot chain
 /// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
 /// shell, FS/save, surface, window, net, one real HMP key, scheduling).
-pub(crate) const SMOKE_USER_MARKERS: [&str; 48] = [
+pub(crate) const SMOKE_USER_MARKERS: [&str; 52] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -91,6 +91,15 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 48] = [
     "USER_THREADS_DISK_OK",
     // Issue #78: what that sibling unmaps or closes meanwhile is not used after it.
     "USER_THREADS_STALE_OK",
+    // Issue #66: while a read waits for the disk, a sibling unmaps its buffer,
+    // closes its descriptor, or writes the file anew.
+    "USER_THREADS_WAIT_OK",
+    // Issue #66: two threads map and release memory; no page is in two mappings.
+    "USER_THREADS_MEM_OK",
+    // Issue #66: two threads open, bind and close listeners in one table.
+    "USER_THREADS_SOCK_OK",
+    // Issue #66: one thread sends and another receives on one connection.
+    "USER_THREADS_CONN_OK",
     // UAL-6: an empty-queue bounded wait, then a real HMP `a` key.
     "USER_EVENT_WAITING",
     "USER_EVENT_OK",
@@ -1041,7 +1050,7 @@ mod tests {
     use crate::lane_smoke::BASE_MARKERS;
 
     /// The ring-3 half of [`SMOKE_USER_MARKERS`], after the boot chain.
-    const RING3_TAIL: [&str; 28] = [
+    const RING3_TAIL: [&str; 32] = [
         "ELF_OK",
         "gfx: ring-3 compositor installed",
         "USER_RUN_OK",
@@ -1065,6 +1074,11 @@ mod tests {
         "USER_THREADS_DISK_OK",
         // Issue #78: what that sibling unmaps or closes meanwhile is not used after it.
         "USER_THREADS_STALE_OK",
+        // Issue #66: two threads of one program in one table.
+        "USER_THREADS_WAIT_OK",
+        "USER_THREADS_MEM_OK",
+        "USER_THREADS_SOCK_OK",
+        "USER_THREADS_CONN_OK",
         "USER_EVENT_WAITING",
         "USER_EVENT_OK",
         "USER_RETURN_OK",
