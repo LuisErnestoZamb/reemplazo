@@ -859,6 +859,7 @@ dependencies = [
  "mmpolicy",
  "multiboot2",
  "net",
+ "nic-wire",
  "pc-keyboard",
  "pci",
  "proctable",
@@ -979,6 +980,10 @@ version = "0.1.0"
 dependencies = [
  "httparse",
 ]
+
+[[package]]
+name = "nic-wire"
+version = "0.1.0"
 
 [[package]]
 name = "num-traits"

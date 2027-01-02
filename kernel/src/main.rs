@@ -57,6 +57,7 @@ mod port;
 mod power;
 mod pstate;
 mod rtc;
+mod rtl8139;
 mod screenshot;
 mod second_core;
 mod services;
@@ -91,6 +92,7 @@ mod fb;
 mod klog;
 mod netlog;
 mod netstack;
+mod nic;
 mod optical;
 
 use bootinfo::{BootInfo, FramebufferKind, ModuleKind};
@@ -516,16 +518,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         };
         entropy::mix_secret(raw);
     }
-    // QEMU's e1000 first (byte-identical history: on a machine with
-    // an e1000 the sky2 probe never even runs), then the MacBook's
-    // sky2 — `sky2::init` prints nothing when the device is absent.
-    let nic = crate::e1000::init(scan)
-        .map(netstack::Nic::e1000)
-        .or_else(|| crate::sky2::init(scan, !desktop).map(netstack::Nic::sky2));
-    if let Some(nic) = nic.as_ref() {
-        crate::drivers::nic_is_up(nic.kind());
+    let nic = nic::open(scan, !desktop);
+    if let Some((_, location)) = nic.as_ref() {
+        drivers::nic_is_up(*location);
     }
-    let mut stack = nic.map(|dev| {
+    let mut stack = nic.map(|(dev, _)| {
         // Two draws: smoltcp's random_seed feeds its sPCG32 (TCP ISNs,
         // source ports, DHCP xids) — non-negotiable.
         let seed = (u64::from(crate::entropy::boot_entropy()) << 32)

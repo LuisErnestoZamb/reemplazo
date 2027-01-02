@@ -78,6 +78,9 @@ ide-wire = { path = "../ide-wire" }
 # forbid(unsafe_code), adversarially host-tested (the MMIO `unsafe`
 # glue stays in kernel/src/sky2.rs).
 sky2-wire = { path = "../sky2-wire" }
+# The wired cards of the image (issue #99): Intel's part table, and the
+# RTL8139's ring and transmit status; zero deps, host-tested.
+nic-wire = { path = "../nic-wire" }
 # Atheros AR5418 Wi-Fi chip (168c:0024) — the MacBook2,1's WiFi: register
 # layouts, EEPROM parsing, descriptor/status decode, PHY initvals. From-scratch
 # under dependency-policy exception (a): forbid(unsafe_code), adversarially
