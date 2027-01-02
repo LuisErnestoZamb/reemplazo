@@ -4,6 +4,7 @@
 //! Nothing here waits or touches hardware. The kernel samples its ports, sends
 //! one request at a time and brings the answers, so that no step takes long.
 
+use crate::consumer::{self, Candidate, MAX_CANDIDATES};
 use crate::{
     BootKeyboard, BootMouse, DEVICE_DESCRIPTOR_LEN, DT_CONFIG, DT_DEVICE, DT_INTERFACE,
     DeviceDescriptor, Error, MAX_CONFIG_TOTAL, find_boot_keyboard, find_boot_mouse, parse_device,
@@ -141,6 +142,8 @@ pub struct Identity {
     pub subclass: u8,
     pub protocol: u8,
     pub kind: Kind,
+    /// Interfaces that may be a consumer control: media keys.
+    pub consumers: [Option<Candidate>; MAX_CANDIDATES],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -272,6 +275,7 @@ impl Identify {
             subclass,
             protocol,
             kind,
+            consumers: consumer::candidates(config),
         }))
     }
 }

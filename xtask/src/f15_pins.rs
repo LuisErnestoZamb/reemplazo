@@ -1103,6 +1103,7 @@ mod appletouch_pins {
         for waits in [
             "scan_ports(",
             "claim_trackpad(",
+            "claim_consumer(",
             "geyser_init(",
             "control_write(",
             "control_in(",
