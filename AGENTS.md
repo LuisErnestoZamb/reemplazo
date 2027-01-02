@@ -222,5 +222,9 @@ Each line is a rule that still holds. The ledger's history is in `git log`.
   contador de referencias, como en Unix. No se reabre la ruta en el hijo (issue #78).
 - **Thread-local keys are dynamic (operator, 2026-12-31).** La tabla de claves crece
   con páginas pedidas al hacer falta. No hay un tope fijo de 256 (issue #78).
+- **Downloaded drivers start hot** (operator, 2027-01-02; issues #100, #101): a driver
+  that the service sends and that passes every check starts at once, without a reboot,
+  and stays installed. It is not downloaded again unless the service publishes a newer
+  version. Until this lands, the code starts it at the next boot (`driver_work.rs`).
 - **Lane exclusivity** is per lane, so two different lanes can run at once. Two
   of the same lane: the second one fails closed (D-43 M4).
