@@ -649,7 +649,10 @@ mod driver_info {
                 _reserved1: [0, 0, 0],
             };
 
-            // Write entry as bytes
+            // SAFETY: `entry` is a live, initialized `DriverInfoEntry`, `repr(C,
+            // packed)` of integers and byte arrays, so it has no padding, and its size
+            // is `DRIVER_INFO_ENTRY_SIZE` (asserted above). `u8` has no alignment, and
+            // nothing writes `entry` while `entry_bytes` lives.
             let entry_bytes = unsafe {
                 core::slice::from_raw_parts(
                     &entry as *const DriverInfoEntry as *const u8,

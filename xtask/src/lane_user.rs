@@ -21,7 +21,7 @@ use crate::{TOOLS_IMAGE, sh};
 /// The `smoke-user` chain, in emission order: the unchanged plain boot chain
 /// through `SHELL_OK`, then the ring-3 proofs (ELF load, compositor, console,
 /// shell, FS/save, surface, window, net, one real HMP key, scheduling).
-pub(crate) const SMOKE_USER_MARKERS: [&str; 47] = [
+pub(crate) const SMOKE_USER_MARKERS: [&str; 48] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -89,6 +89,8 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 47] = [
     "USER_THREADS_FILE_OK",
     // Issue #88: a disk load does not stop a sibling thread.
     "USER_THREADS_DISK_OK",
+    // Issue #78: what that sibling unmaps or closes meanwhile is not used after it.
+    "USER_THREADS_STALE_OK",
     // UAL-6: an empty-queue bounded wait, then a real HMP `a` key.
     "USER_EVENT_WAITING",
     "USER_EVENT_OK",
@@ -109,7 +111,7 @@ pub(crate) const SMOKE_USER_MARKERS: [&str; 47] = [
 /// which it starts), then the kernel's exit marker. The consumer is `user/stdpal/examples/std-smoke.rs`, staged
 /// through `user/stdpal/link-harness/run.py --emit` — the ONE link gate
 /// (issue #11) — so a `e_entry=0` husk can never reach this chain.
-pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 37] = [
+pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 41] = [
     "BOOT_OK",
     "VGA_OK",
     "FB_OK",
@@ -144,6 +146,10 @@ pub(crate) const SMOKE_USER_STD_MARKERS: [&str; 37] = [
     "STD_FILE_STDIO_OK",
     "STD_FULL_FILE_OK",
     "STD_FULL_OPEN_OK",
+    "STD_PATHS_OK",
+    "STD_ENV_OK",
+    "STD_CLONE_OK",
+    "STD_STDIN_LONG_OK",
     "STD_ARGS_MANY_OK",
     "STD_LINKED_EXIT_OK",
     "USER_RETURN_OK",
@@ -1035,7 +1041,7 @@ mod tests {
     use crate::lane_smoke::BASE_MARKERS;
 
     /// The ring-3 half of [`SMOKE_USER_MARKERS`], after the boot chain.
-    const RING3_TAIL: [&str; 27] = [
+    const RING3_TAIL: [&str; 28] = [
         "ELF_OK",
         "gfx: ring-3 compositor installed",
         "USER_RUN_OK",
@@ -1057,6 +1063,8 @@ mod tests {
         "USER_THREADS_FILE_OK",
         // Issue #88: a disk load does not stop a sibling thread.
         "USER_THREADS_DISK_OK",
+        // Issue #78: what that sibling unmaps or closes meanwhile is not used after it.
+        "USER_THREADS_STALE_OK",
         "USER_EVENT_WAITING",
         "USER_EVENT_OK",
         "USER_RETURN_OK",
@@ -1101,7 +1109,7 @@ mod tests {
     /// here or the consumer's `println!`s — turns this red.
     #[test]
     fn smoke_user_std_chain_is_pinned_in_emission_order() {
-        let expected: [&str; 37] = [
+        let expected: [&str; 41] = [
             "BOOT_OK",
             "VGA_OK",
             "FB_OK",
@@ -1136,6 +1144,10 @@ mod tests {
             "STD_FILE_STDIO_OK",
             "STD_FULL_FILE_OK",
             "STD_FULL_OPEN_OK",
+            "STD_PATHS_OK",
+            "STD_ENV_OK",
+            "STD_CLONE_OK",
+            "STD_STDIN_LONG_OK",
             "STD_ARGS_MANY_OK",
             "STD_LINKED_EXIT_OK",
             "USER_RETURN_OK",
@@ -1158,7 +1170,7 @@ mod tests {
                 .iter()
                 .all(|marker| marker.starts_with("STD_"))
         );
-        assert_eq!(exit - run, 26);
+        assert_eq!(exit - run, 30);
     }
 
     #[test]

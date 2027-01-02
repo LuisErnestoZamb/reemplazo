@@ -791,20 +791,35 @@ fn sys_spawn_path(args: [u64; 6], mapped: bool) -> i64 {
     } else {
         None
     };
-    let spawned = spawn_path(path, path_len, argv, argv_len, stdio.as_ref());
+    let mut loads = 0;
+    let spawned = loop {
+        match spawn_path(path, path_len, argv, argv_len, stdio.as_ref()) {
+            Ok(Some(pid)) => break Ok(pid),
+            Ok(None) if loads < MAX_LOADS => loads += 1,
+            Ok(None) => break Err(EAGAIN),
+            Err(errno) => break Err(errno),
+        }
+    };
     if let (Err(_), Some(stdio)) = (&spawned, &stdio) {
         pipe::let_go(stdio);
     }
     spawned.map_or_else(|errno| errno, i64::from)
 }
 
+/// How often a spawn loads its program from the disk before it gives up: others
+/// can only put it out of memory again by using the same file meanwhile.
+const MAX_LOADS: u32 = 8;
+
+/// `None`: the program's file was not in memory and is now, and nothing was started.
+/// The disk let others run meanwhile, which may take the free record or unmap the
+/// path and the arguments, so the caller starts over and all of it is read again.
 fn spawn_path(
     path_ptr: u64,
     path_len: u64,
     argv_ptr: u64,
     argv_len: u64,
     stdio: Option<&Stdio>,
-) -> Result<u32, i64> {
+) -> Result<Option<u32>, i64> {
     if path_len == 0 || path_len > vfs::MAX_PATH as u64 {
         return Err(EINVAL);
     }
@@ -825,7 +840,7 @@ fn spawn_path(
         if super::driver_work::is_desktop(parent) {
             sched::set_opening(pid);
         }
-        return Ok(pid);
+        return Ok(Some(pid));
     }
 
     // Boot-module names are also accepted so spawn_path is a superset of spawn.
@@ -837,12 +852,15 @@ fn spawn_path(
         None
     };
     if let Some(raw) = raw_module {
-        return start(raw, argv, stack_size, record, parent, stdio);
+        return start(raw, argv, stack_size, record, parent, stdio).map(Some);
     }
 
     super::access::check(path)?;
     let file_slot = vfs::lookup(path).map_err(|_| ENOENT)?;
-    vfs::ensure(file_slot)?;
+    if !vfs::is_resident(file_slot) {
+        vfs::ensure(file_slot)?;
+        return Ok(None);
+    }
     // The scratch is only busy while another spawn uses it.
     let started = with_elf_buf(|raw| {
         let bytes_read = vfs::read(file_slot, 0, raw);
@@ -852,7 +870,7 @@ fn spawn_path(
     .unwrap_or(Err(EAGAIN));
     // The program is in its own memory now; the file's bytes are not needed.
     super::fs::release_if_unopened(file_slot);
-    started
+    started.map(Some)
 }
 
 /// How many arguments this process has, and where their strings are: the address
