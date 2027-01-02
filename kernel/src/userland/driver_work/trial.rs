@@ -1,9 +1,15 @@
-//! Starts the drivers on the disk, and finds out in the next boot which one
+//! Starts the drivers on the disk, those of earlier boots and those that were
+//! just stored (issue #100), and finds out in the next boot which one
 //! stopped this one (the trial rule in `driver-wire/src/store/trial.rs`). What is decided
 //! and written is in `driver_wire::store`; this does it with the real drivers.
 //!
 //! It only helps at the next boot. A driver that hangs or faults still stops
 //! the machine, and somebody has to turn it off and on.
+//!
+//! One that is stored while the system runs takes the same way as one of an
+//! earlier boot, in `Work::start`: it is on the disk as running before its first
+//! instruction. It waits while another one is on trial, so that there is never
+//! more than one to blame.
 
 use alloc::collections::VecDeque;
 
@@ -25,6 +31,8 @@ static OPEN_SECTORS: AtomicU32 = AtomicU32::new(0);
 pub(super) struct Trials {
     /// What the checks of this boot found.
     pub(super) fits: Vec<Fit>,
+    /// The builds that this boot already found stored, and dealt with.
+    known: Vec<(String, u64)>,
     /// Still to be started, in this order.
     queue: VecDeque<Start>,
     /// The one on trial, and its devices.
@@ -89,19 +97,81 @@ impl Work {
 
     /// On the big stack, after `check_stored`.
     pub(super) fn plan_and_start(&mut self) {
-        let fits = core::mem::take(&mut self.trials.fits);
-        if let Some(place) = self.place.as_ref().filter(|_| !self.trials.only_built_in) {
-            self.trials.queue = place.table.plan(&fits).into();
+        if let Some(place) = &self.place {
+            self.trials.known = place.table.stored_since(&[]);
+            if !self.trials.only_built_in {
+                self.trials.queue = place.table.plan(&self.trials.fits).into();
+            }
         }
         self.start_next();
     }
 
-    /// Prove what has run for a minute, and start the next one.
+    /// Start what was stored since the last look, prove what has run for a
+    /// minute, and start the next one.
     #[inline(never)] // apart from the frame of `go_on`, which waits
     pub(super) fn mind_the_trial(&mut self) {
+        let known = &self.trials.known;
+        let is_new = |place: &Place| !place.table.stored_since(known).is_empty();
+        if self.place.as_ref().is_some_and(is_new) {
+            self.deep(Work::start_new);
+        }
         let due = self.trials.minute_ms;
         if due.is_some_and(|due| due <= clock::now_ms()) {
             self.deep(Work::minute_is_over);
+        }
+    }
+
+    /// What was stored while the system runs starts now, and not with the next
+    /// boot. On the big stack.
+    fn start_new(&mut self) {
+        let Some(place) = &self.place else {
+            return;
+        };
+        let new = place.table.stored_since(&self.trials.known);
+        self.trials.known.extend(new.iter().cloned());
+        if self.trials.only_built_in || self.trials.unknown {
+            for (name, build) in &new {
+                serial_println!("drivers: {name} {build} has to wait for the next boot");
+            }
+            return;
+        }
+        // For every device here, as at the start of a boot, and not only for
+        // those that the service offered it for.
+        for (name, build) in &new {
+            let mut entries = place.table.entries().iter();
+            let Some(entry) = entries.find(|e| e.is_usable() && e.is(name, *build)) else {
+                continue;
+            };
+            for (device, &id) in self.ids.iter().enumerate() {
+                if let Ok(checked) = place.check(entry.file(), id, Purpose::Start)
+                    && entry.is(&checked.name, checked.build)
+                {
+                    self.trials.fits.push(Fit {
+                        device,
+                        name: checked.name,
+                        build: checked.build,
+                        exact: checked.exact,
+                    });
+                }
+            }
+        }
+        for start in place.table.plan(&self.trials.fits) {
+            if new
+                .iter()
+                .any(|(name, b)| (name, *b) == (&start.name, start.build))
+            {
+                let (name, build) = (&start.name, start.build);
+                serial_println!("drivers: {name} {build} is new, and needs no restart");
+                store::queue_new(&mut self.trials.queue, start);
+            }
+        }
+        // The disk may have given up the one on trial for the new build. Then
+        // nothing is to be proven of it any more, and nobody waits for it.
+        if !place.table.on_trial() {
+            self.trials.running = None;
+        }
+        if self.trials.running.is_none() && !self.trials.queue.is_empty() {
+            self.start_next();
         }
     }
 
@@ -189,6 +259,13 @@ impl Work {
         let mut started = Vec::new();
         for &at in &start.devices {
             let device = &self.pci[at];
+            // An older one that runs gives way, and the disk already has the new
+            // one as running: if the old one hangs in its `stop`, the new one is
+            // blamed. That happens once, because in the next boot there is no
+            // old one to stop.
+            if driver_host::unload(device.location) {
+                serial_println!("drivers: the one before {name} {build} ended");
+            }
             match driver_host::load(&package, device) {
                 Ok(()) => started.push(device.location),
                 Err(Refusal::Start(code)) => {
