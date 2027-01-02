@@ -1,15 +1,16 @@
 # Builds the kernel and the network-install payload (issue #20).
 #
-# Every push to integra builds the payload and keeps it as a workflow artifact.
-# A tag `v*` also publishes it as a GitHub release, with the checksums, so the
-# network installer can download `payload.tar` from a fixed URL:
+# A push to main builds the payload and keeps it as a workflow artifact. A tag
+# `v*` publishes it as a GitHub release, with the checksums, but only when the
+# tagged commit is already on main: a release never carries code that is not
+# merged. The network installer downloads `payload.tar` from a fixed URL:
 #   https://github.com/LuisErnestoZamb/reemplazo/releases/download/<tag>/payload.tar
 # The toolchain comes from rust-toolchain.toml, as on the developer's machine.
 name: release
 
 on:
   push:
-    branches: [integra]
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -21,6 +22,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Fetch the userland sources next to the kernel
         # The workspace lists the userland crates by a sibling path (../userland),
@@ -53,12 +56,14 @@ jobs:
             SHA256SUMS
           if-no-files-found: error
 
-      - name: Publish the release for a tag
+      - name: Publish the release for a tag (only if the commit is on main)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::tag $GITHUB_REF_NAME is not on main; no release"; exit 1; }
           gh release create "$GITHUB_REF_NAME" payload.tar SHA256SUMS \
             --title "reemplazo $GITHUB_REF_NAME" \
             --notes "Network-install payload: payload.tar (kernel.elf + README.TXT), built from commit $GITHUB_SHA by this workflow."
