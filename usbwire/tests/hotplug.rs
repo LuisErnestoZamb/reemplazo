@@ -127,6 +127,28 @@ fn keyboards_and_mice_are_told_from_the_rest() {
     assert_eq!(identify(&device(9), &config(8, 6, 0)).unwrap().class, 9);
 }
 
+/// A keyboard of another brand: its media keys are on a second interface.
+#[test]
+fn a_keyboard_that_comes_later_tells_where_its_media_keys_may_be() {
+    let plain = identify(&device(0), &config(3, 1, 1)).unwrap();
+    assert_eq!(plain.consumers, [None; 4]);
+
+    let mut both = config(3, 1, 1);
+    both.extend([9, 4, 1, 0, 1, 3, 0, 0, 0]);
+    both.extend([9, 0x21, 0x11, 0x01, 0, 1, 0x22, 25, 0]);
+    both.extend([7, 5, 0x82, 3, 4, 0, 10]);
+    (both[2], both[4]) = (both.len() as u8, 2);
+    let keyboard = identify(&device(0), &both).unwrap();
+    assert!(matches!(keyboard.kind, Kind::Keyboard(boot) if boot.interface_number == 0));
+    let found: Vec<_> = keyboard.consumers.into_iter().flatten().collect();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].interface_number, found[0].endpoint.address),
+        (1, 0x82)
+    );
+    assert_eq!(found[0].report_descriptor_length, 25);
+}
+
 #[test]
 fn a_long_configuration_is_not_read_and_still_names_the_device() {
     let mut long = config(14, 1, 0);

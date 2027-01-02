@@ -23,8 +23,9 @@
 //!   B): an interface without boot protocol, whose report descriptor says
 //!   where its media keys are ([`usbwire::consumer`]). [`claim_consumer`]
 //!   reads it through that pipe's own arena, once the keyboard works. If
-//!   anything fails there is no such pipe, and the keyboard goes on. Only the
-//!   boot looks for it, not [`hotplug`].
+//!   anything fails there is no such pipe, and the keyboard goes on.
+//!   [`hotplug`] does the same for a keyboard that comes later, without
+//!   waiting.
 //! - **The Apple trackpad is a second, vendor-specific pipe (packet 47).**
 //!   Interface 1 of the `05ac:021a..021c` composite (class 3 / protocol 2,
 //!   the face `atp_table` claims) is Apple's geyser 3/4 raw-sensor protocol,
@@ -2882,18 +2883,14 @@ fn media_key(key: MediaKey) {
     }
 }
 
-/// A key of the consumer control. Eject works; the others have no action yet,
-/// only a line: volume and mute wait for an audio driver (issue #33,
-/// phase E). Brightness from here is not tried on any keyboard; the MacBook's
-/// comes through [`media_key`].
+/// A key of the consumer control: the same actions as [`media_key`]. Those
+/// without one yet, volume and mute, leave a line.
 fn consumer_key(key: MediaKey) {
     match key {
-        MediaKey::Eject => crate::optical::eject(),
-        MediaKey::BrightnessDown
-        | MediaKey::BrightnessUp
-        | MediaKey::Mute
-        | MediaKey::VolumeDown
-        | MediaKey::VolumeUp => serial_println!("usb: consumer {key:?} (no action yet)"),
+        MediaKey::BrightnessDown | MediaKey::BrightnessUp | MediaKey::Eject => media_key(key),
+        MediaKey::Mute | MediaKey::VolumeDown | MediaKey::VolumeUp => {
+            serial_println!("usb: consumer {key:?} (no action yet)");
+        }
     }
 }
 

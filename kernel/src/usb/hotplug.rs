@@ -7,13 +7,16 @@
 //! keyboard and the pointer in use go on meanwhile.
 //!
 //! Every device is identified and told on the serial port. A keyboard or a
-//! pointer is put to use if there is none; for the others no driver exists.
+//! pointer is put to use if there is none; for the others no driver exists. A
+//! keyboard in use is then asked for its consumer control (issue #33), on a
+//! pipe of its own: whatever comes of that, the keyboard goes on.
 //!
 //! Limits: UHCI ports only, so nothing behind a hub, nor on a port that the
-//! firmware gave to EHCI. The MacBook's trackpad and a keyboard's consumer
-//! control are only claimed by the boot, because their set-up waits.
+//! firmware gave to EHCI. The MacBook's trackpad is only claimed by the boot,
+//! because its set-up waits.
 
 use super::*;
+use usbwire::consumer::Search;
 use usbwire::hotplug::{Identify, Identity, Kind, Next, PortEvent, hid_setup};
 
 /// Between two looks at the ports.
@@ -65,6 +68,9 @@ enum Stage {
         at: usize,
         sent: Sent,
     },
+    /// The keyboard of this port is in use. Which of its other interfaces has
+    /// the media keys?
+    Searching(Search, Sent),
 }
 
 /// The transfer descriptors on their way, 0 when nothing was asked yet.
@@ -77,6 +83,8 @@ enum Progress {
     Next(Stage, u64),
     Identified(Identity),
     Ready(Identity),
+    /// An interface said what it is, in so many transfer descriptors.
+    Described(Sent),
 }
 
 /// From now on, look at the ports of these controllers.
@@ -191,7 +199,17 @@ impl Watch {
                 self.work = Some(work);
             }
             Ok(Progress::Identified(identity)) => self.identified(work, identity, now),
-            Ok(Progress::Ready(identity)) => self.put_to_use(work, identity),
+            Ok(Progress::Ready(identity)) => self.put_to_use(work, identity, now),
+            Ok(Progress::Described(sent)) => self.described(work, sent, now),
+            // The port has a keyboard in use, so it is not tried again.
+            Err(why) if matches!(work.stage, Stage::Searching(..)) => {
+                let location = self.controllers[work.controller].location;
+                serial_println!(
+                    "usb: {location} port {}: no consumer control ({why})",
+                    work.port
+                );
+                self.give_back(work.controller, work.pipe);
+            }
             Err(why) => {
                 let controller = &mut self.controllers[work.controller];
                 let again = controller.ports[usize::from(work.port)].failed();
@@ -250,7 +268,7 @@ impl Watch {
         self.work = Some(work);
     }
 
-    fn put_to_use(&mut self, work: Work, identity: Identity) {
+    fn put_to_use(&mut self, work: Work, identity: Identity, now: u64) {
         let what = match identity.kind {
             Kind::Keyboard(_) => "keyboard in use",
             _ => "pointer in use",
@@ -264,11 +282,77 @@ impl Watch {
             // to it now: `poll` calls `step` before it makes one.
             unsafe { *core::ptr::addr_of_mut!(KBD) = Some(pipe) };
             AVAILABLE.store(true, Ordering::Relaxed);
+            let search = Search::new(identity.consumers, DATA_BUF_LEN);
+            self.search(work.controller, work.port, bus, search, now);
         } else {
             // SAFETY: as for `KBD`; `poll_pointer` has returned.
             unsafe { *core::ptr::addr_of_mut!(POINTER) = Some(pipe) };
             POINTER_AVAILABLE.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Ask the keyboard that was just put to use for its consumer control. `bus`:
+    /// its address, the packet size of its endpoint 0, and if it is low speed.
+    fn search(&mut self, index: usize, port: u16, bus: (u8, u8, bool), search: Search, now: u64) {
+        // SAFETY: as in `put_to_use`: no other reference to it exists now.
+        let taken = unsafe { (*core::ptr::addr_of!(CONSUMER)).is_some() };
+        if search.request().is_none() || taken {
+            return;
+        }
+        let controller = &mut self.controllers[index];
+        let Some(mut pipe) = controller.pipes.iter_mut().find_map(Option::take) else {
+            serial_println!("usb: consumer control skipped (no free HID pipe)");
+            return;
+        };
+        pipe.renew(port);
+        (pipe.addr, pipe.maxpkt0, pipe.low_speed) = bus;
+        pipe.role = Role::Consumer;
+        self.work = Some(Work {
+            controller: index,
+            port,
+            pipe,
+            stage: Stage::Searching(search, 0),
+            until: now + 1,
+            deadline: now + 1 + ANSWER_TICKS,
+        });
+    }
+
+    /// Put the consumer control to use, or ask the next interface.
+    #[inline(never)] // the parser is not on the stack of the other stages
+    fn described(&mut self, mut work: Work, sent: Sent, now: u64) {
+        let Stage::Searching(search, asked) = &mut work.stage else {
+            return self.give_back(work.controller, work.pipe);
+        };
+        let mut data = [0; DATA_BUF_LEN];
+        let got = work.pipe.control_in_data(sent, &mut data);
+        match search.answer(&data[..got]) {
+            Some(Ok((keys, endpoint))) => {
+                serial_println!(
+                    "usb: {} port {}: consumer control ep {:#04x} in use",
+                    self.controllers[work.controller].location,
+                    work.port,
+                    endpoint.address
+                );
+                let mut pipe = work.pipe;
+                pipe.endpoint = endpoint;
+                // SAFETY: as in `put_to_use`; `poll_consumer` makes its
+                // reference after `poll`, which called this, has returned.
+                // `search` saw that there is none, and only it starts one.
+                unsafe { *core::ptr::addr_of_mut!(CONSUMER) = Some(Consumer { pipe, keys }) };
+                return;
+            }
+            Some(Err((number, why))) => {
+                serial_println!("usb: iface {number} is no consumer control ({why:?})");
+            }
+            None => {}
+        }
+        if search.request().is_none() {
+            return self.give_back(work.controller, work.pipe);
+        }
+        *asked = 0;
+        work.until = now + 1;
+        work.deadline = work.until + ANSWER_TICKS;
+        self.work = Some(work);
     }
 
     fn tell(&self, work: &Work, identity: &Identity, what: &str) {
@@ -361,7 +445,7 @@ impl Stage {
         match self {
             Stage::Running | Stage::ResetHeld | Stage::ResetReleased => RESET_TICKS,
             Stage::Enabling { .. } => ENABLE_TICKS,
-            Stage::Identifying(..) | Stage::SettingUp { .. } => ANSWER_TICKS,
+            Stage::Identifying(..) | Stage::SettingUp { .. } | Stage::Searching(..) => ANSWER_TICKS,
         }
     }
 }
@@ -467,6 +551,17 @@ impl Work {
                 (*at, *sent) = (*at + 1, 0);
                 self.deadline = now + ANSWER_TICKS;
                 Ok(Progress::Again)
+            }
+            Stage::Searching(search, sent) => {
+                if *sent == 0 {
+                    let (request, length) = search.request().ok_or("nothing left to ask")?;
+                    *sent = self.pipe.ask(&request, length)?;
+                    return Ok(Progress::Again);
+                }
+                match self.pipe.answered(*sent, late)? {
+                    true => Ok(Progress::Described(*sent)),
+                    false => Ok(Progress::Again),
+                }
             }
         }
     }

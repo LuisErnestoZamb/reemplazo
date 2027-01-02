@@ -12,6 +12,7 @@
 //! Sources: HID 1.11 §5.4-5.8 and §6.2.2 (items, report layout), HID Usage
 //! Tables §15 (Consumer page).
 
+use crate::hotplug::setup;
 use crate::special::MediaKey;
 use crate::{
     EndpointDescriptor, Error, HidPointer, MAX_REPORT_DESCRIPTOR_LEN, find_hid_interfaces,
@@ -77,6 +78,54 @@ pub fn candidates(config: &[u8]) -> [Option<Candidate>; MAX_CANDIDATES] {
             });
     }
     found
+}
+
+/// Asks the [`candidates`] in order which one is a consumer control, one
+/// request at a time, for a caller that cannot wait for an answer.
+#[derive(Debug, Clone, Copy)]
+pub struct Search {
+    candidates: [Option<Candidate>; MAX_CANDIDATES],
+}
+
+impl Search {
+    /// Interfaces whose report descriptor has more than `longest` bytes are
+    /// left out.
+    pub fn new(mut candidates: [Option<Candidate>; MAX_CANDIDATES], longest: usize) -> Self {
+        for slot in &mut candidates {
+            *slot = slot.filter(|c| usize::from(c.report_descriptor_length) <= longest);
+        }
+        Search { candidates }
+    }
+
+    /// The next question, and how many bytes to read for it. `None`: there is
+    /// no interface left.
+    pub fn request(&self) -> Option<([u8; 8], usize)> {
+        let candidate = self.candidates.iter().flatten().next()?;
+        let length = candidate.report_descriptor_length;
+        // GET_DESCRIPTOR(report) goes to the interface (HID 1.11 §7.1.1).
+        let interface = u16::from(candidate.interface_number);
+        let request = setup(0x81, 0x06, 0x2200, interface, length);
+        Some((request, usize::from(length)))
+    }
+
+    /// The device's answer to [`Search::request`], as long as it was: the
+    /// consumer control and where its reports come from, or the interface that
+    /// is none and why. `None` when nothing was asked.
+    pub fn answer(
+        &mut self,
+        data: &[u8],
+    ) -> Option<Result<(ConsumerKeys, EndpointDescriptor), (u8, Error)>> {
+        let candidate = self.candidates.iter_mut().find_map(Option::take)?;
+        let keys = if data.len() == usize::from(candidate.report_descriptor_length) {
+            ConsumerKeys::parse(data)
+        } else {
+            Err(Error::Truncated)
+        };
+        Some(
+            keys.map(|keys| (keys, candidate.endpoint))
+                .map_err(|why| (candidate.interface_number, why)),
+        )
+    }
 }
 
 /// One input field with at least one media key.
@@ -542,6 +591,59 @@ mod tests {
         }
         for cut in 0..good.len() {
             assert_eq!(candidates(&good[..cut]), [None; MAX_CANDIDATES]);
+        }
+    }
+
+    fn candidate(interface_number: u8, length: usize) -> Option<Candidate> {
+        Some(Candidate {
+            interface_number,
+            endpoint: EndpointDescriptor {
+                address: 0x80 | interface_number,
+                attributes: 3,
+                max_packet_size: 8,
+                interval: 10,
+            },
+            report_descriptor_length: length as u16,
+        })
+    }
+
+    #[test]
+    fn a_search_asks_each_interface_until_one_has_media_keys() {
+        // Vendor page: valid, and not a consumer control.
+        let vendor = [0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0xC0];
+        let all = [
+            candidate(1, vendor.len()),
+            None,
+            candidate(2, 300), // longer than the caller can read
+            candidate(3, ARRAY.len()),
+        ];
+        let mut search = Search::new(all, 256);
+        let (request, length) = search.request().unwrap();
+        assert_eq!((request, length), ([0x81, 6, 0, 0x22, 1, 0, 8, 0], 8));
+        assert!(matches!(
+            search.answer(&vendor),
+            Some(Err((1, Error::NoMediaKeys)))
+        ));
+        let (request, length) = search.request().unwrap();
+        assert_eq!((request[4], length), (3, ARRAY.len()));
+        let Some(Ok((mut keys, endpoint))) = search.answer(ARRAY) else {
+            panic!("the third interface is a consumer control");
+        };
+        assert_eq!(endpoint.address, 0x83);
+        assert_eq!(step(&mut keys, &[3, 0x6F, 0]), [MediaKey::BrightnessUp]);
+        assert_eq!(search.request(), None);
+        assert!(search.answer(ARRAY).is_none());
+    }
+
+    #[test]
+    fn a_search_refuses_an_answer_of_another_length() {
+        for data in [&EJECT[..EJECT.len() - 1], &[], ARRAY] {
+            let mut search = Search::new([candidate(1, EJECT.len()), None, None, None], 256);
+            assert!(matches!(
+                search.answer(data),
+                Some(Err((1, Error::Truncated)))
+            ));
+            assert_eq!(search.request(), None);
         }
     }
 
