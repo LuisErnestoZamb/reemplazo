@@ -119,6 +119,10 @@ impl OpenFile {
         self.slot == ROOT_SLOT
     }
 
+    fn is_directory(&self) -> bool {
+        self.is_root() || vfs::kind(self.slot) == Some(vfs::Kind::Dir)
+    }
+
     fn readable(&self) -> bool {
         let access = self.flags & ACCESS_MASK;
         access == O_RDONLY || access == O_RDWR
@@ -411,46 +415,54 @@ fn ensure_yielding(slot: usize) -> Result<(), i64> {
 
 const BUSY_RETRIES: u32 = 64;
 
+/// The open file of `fd`, with its bytes in memory. `EINVAL` for a descriptor that
+/// the process does not have, `EPERM` when `allowed` says no.
+///
+/// A load lets the other threads of the process run. They may close the descriptor,
+/// move its position, or unmap the memory that the call is about. So the descriptor
+/// is looked up again after each wait, and the callers look at the caller's memory
+/// and at the position only after this.
+#[inline(always)] // no frame of its own in the chain of `dispatch_fs`
+fn resident(fd: u64, allowed: fn(&OpenFile) -> bool) -> Result<(usize, OpenFile), i64> {
+    loop {
+        let (index, file) = find_fd(fd).ok_or(EINVAL)?;
+        if !allowed(&file) {
+            return Err(EPERM);
+        }
+        if vfs::is_resident(file.slot) {
+            return Ok((index, file));
+        }
+        ensure_yielding(file.slot)?;
+    }
+}
+
 pub(super) fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
-    let Some((index, file)) = find_fd(fd) else {
-        return EINVAL;
+    // A directory has records for `readdir` and no bytes: an answer of 0 would
+    // pass for an empty file.
+    let (index, file) = match resident(fd, |file| file.readable() && !file.is_directory()) {
+        Ok(found) => found,
+        Err(errno) => return errno,
     };
-    if file.is_root() {
-        return EPERM;
-    }
-    if !file.readable() {
-        return EPERM;
-    }
     if len > userptr::MAX_IO_LEN as u64 {
         return EINVAL;
     }
     if len == 0 {
         return 0;
     }
-    if let Err(e) = userptr::validate(buf, len as usize) {
-        return e;
-    }
-    // SAFETY: `userptr::validate` proved `buf..buf+len` lies wholly in one
-    // registered user VMA inside the user window and within 64 KiB. The
-    // CPL3 process cannot run concurrently (single core, IF=0 in the
-    // int 0x80 gate), so the bytes cannot change during this copy. No
-    // reference survives the syscall.
-    if let Err(e) = ensure_yielding(file.slot) {
-        return e;
-    }
-    let dst = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
+    let dst = match userptr::validated_slice_mut(buf, len as usize) {
+        Ok(dst) => dst,
+        Err(errno) => return errno,
+    };
     let n = vfs::read(file.slot, file.off, dst);
     set_offset(index, file.off.saturating_add(n));
     n as i64
 }
 
 pub(super) fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
-    let Some((index, file)) = find_fd(fd) else {
-        return EINVAL;
+    let (index, file) = match resident(fd, OpenFile::writable) {
+        Ok(found) => found,
+        Err(errno) => return errno,
     };
-    if !file.writable() {
-        return EPERM;
-    }
     let off = if file.flags & O_APPEND != 0 {
         vfs::size(file.slot)
     } else {
@@ -468,9 +480,6 @@ pub(super) fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
         Ok(end) => end,
         Err(errno) => return errno,
     };
-    if let Err(e) = ensure_yielding(file.slot) {
-        return e;
-    }
     // All of it or nothing: it fits, so what is missing now is memory.
     let n = vfs::write(file.slot, off, bytes);
     if n != bytes.len() {
@@ -530,20 +539,13 @@ fn sys_seek(fd: u64, offset: i64, whence: u64) -> i64 {
 }
 
 fn sys_truncate(fd: u64, len: u64) -> i64 {
-    let Some((_, file)) = find_fd(fd) else {
-        return EINVAL;
+    // The root is never open for writing.
+    let (_, file) = match resident(fd, OpenFile::writable) {
+        Ok(found) => found,
+        Err(errno) => return errno,
     };
-    if file.is_root() {
-        return EPERM;
-    }
-    if !file.writable() {
-        return EPERM;
-    }
     if len > vfs::FILE_CAP as u64 {
         return EINVAL;
-    }
-    if let Err(e) = ensure_yielding(file.slot) {
-        return e;
     }
     match vfs::set_len(file.slot, len as usize) {
         Ok(()) => 0,

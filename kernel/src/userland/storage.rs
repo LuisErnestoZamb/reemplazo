@@ -518,6 +518,11 @@ impl State {
             vfs::set_dirty(slot, false);
             return true;
         }
+        // What a load that never ended has read is of the file before this change.
+        // The next load must not go on from it, or the file would be part old.
+        if let Some(index) = self.loading.iter().position(|l| l.slot == slot) {
+            self.loading.swap_remove(index);
+        }
         // A renamed file may have left memory: its bytes come back first.
         if self.make_resident(slot).is_err() {
             serial_println!("files: a file to save is not in memory, it stays unsaved");
