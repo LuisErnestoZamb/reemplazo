@@ -22,6 +22,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Fetch the userland sources next to the kernel
+        # The workspace lists the userland crates by a sibling path (../userland),
+        # so cargo reads their manifests even for the kernel alone.
+        run: git clone --depth 1 --branch integra https://github.com/LuisErnestoZamb/userland.git ../userland
+
       - name: Install the pinned toolchain
         run: rustup show active-toolchain
 
