@@ -1,9 +1,10 @@
-# Builds the kernel and the network-install payload (issue #20).
+# Builds the kernel payload and the ISO for people, and publishes both as a
+# GitHub release (issue #20).
 #
-# A push to main builds the payload and keeps it as a workflow artifact. A tag
-# `v*` publishes it as a GitHub release, with the checksums, but only when the
-# tagged commit is already on main: a release never carries code that is not
-# merged. The network installer downloads `payload.tar` from a fixed URL:
+# A push to main builds both and keeps them as workflow artifacts. A tag `v*`
+# publishes them as a release, but only when the tagged commit is already on
+# main: a release never carries code that is not merged. The network installer
+# downloads `payload.tar` from a fixed URL:
 #   https://github.com/LuisErnestoZamb/reemplazo/releases/download/<tag>/payload.tar
 # The toolchain comes from rust-toolchain.toml, as on the developer's machine.
 name: release
@@ -15,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   payload:
@@ -25,7 +26,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Fetch the userland sources next to the kernel
+      - name: Fetch the userland sources next to the kernel checkout
         # The workspace lists the userland crates by a sibling path (../userland),
         # so cargo reads their manifests even for the kernel alone.
         run: git clone --depth 1 --branch integra https://github.com/LuisErnestoZamb/userland.git ../userland
@@ -44,26 +45,76 @@ jobs:
           printf 'reemplazo %s (commit %s)\n' "${GITHUB_REF_NAME}" "${GITHUB_SHA}" > "$staging/README.TXT"
           # README first, kernel second: the installer walks the entries in order.
           tar --format ustar -cf payload.tar -C "$staging" README.TXT kernel.elf
-          sha256sum payload.tar "$staging/kernel.elf" | sed "s#$staging/##" > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum payload.tar "$staging/kernel.elf" | sed "s#$staging/##" > payload-SHA256SUMS
+          cat payload-SHA256SUMS
 
-      - name: Keep the payload as a workflow artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: payload
           path: |
             payload.tar
-            SHA256SUMS
+            payload-SHA256SUMS
           if-no-files-found: error
 
-      - name: Publish the release for a tag (only if the commit is on main)
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
+  iso:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the userland sources next to the kernel checkout
+        run: git clone --depth 1 --branch integra https://github.com/LuisErnestoZamb/userland.git ../userland
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain
+
+      - name: Build the ISO for people
+        # xtask runs GRUB and xorriso inside its own tools image (docker build tools).
+        run: cargo xtask iso-user
+
+      - name: Checksum the ISO
+        run: |
+          set -euo pipefail
+          cp target/reemplazo.iso reemplazo.iso
+          sha256sum reemplazo.iso > iso-SHA256SUMS
+          cat iso-SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iso
+          path: |
+            reemplazo.iso
+            iso-SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    needs: [payload, iso]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Refuse a tag that is not on main
         run: |
           set -euo pipefail
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
             || { echo "::error::tag $GITHUB_REF_NAME is not on main; no release"; exit 1; }
-          gh release create "$GITHUB_REF_NAME" payload.tar SHA256SUMS \
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          cat payload-SHA256SUMS iso-SHA256SUMS > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" payload.tar reemplazo.iso SHA256SUMS \
             --title "reemplazo $GITHUB_REF_NAME" \
-            --notes "Network-install payload: payload.tar (kernel.elf + README.TXT), built from commit $GITHUB_SHA by this workflow."
+            --notes "payload.tar: the kernel and README for the network installer. reemplazo.iso: the ISO for people. Both built from commit $GITHUB_SHA by this workflow."
