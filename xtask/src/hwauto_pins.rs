@@ -534,8 +534,14 @@ mod tests {
             proof.contains("crate::halt()"),
             "the fail-closed halt must remain the default path"
         );
-        assert!(broken.matches("dev.stop()").count() == 2);
+        // One for each driver of `Nic`: e1000, rtl8139 and sky2.
+        assert!(broken.matches("dev.stop()").count() == 3);
         assert!(broken.contains("drivers::nic_is_off()"));
+        // The same for one that does not even start.
+        let nic = code("kernel/src/nic.rs");
+        let refuse = block_after(&nic, "fn refuse(", "nic::refuse");
+        assert!(block_after(refuse, "if proof {", "refuse").contains("crate::halt()"));
+        assert!(code("kernel/src/main.rs").contains("nic::open(scan, !desktop)"));
         let sites: usize = kernel_sources()
             .iter()
             .map(|(_, source)| source.matches("netstack::set_soft_tx(").count())

@@ -1,6 +1,11 @@
-//! Intel 82540EM ("e1000") driver — QEMU's NIC and therefore the
-//! development target for the network stack (the MacBook's sky2 has no
-//! QEMU model; see AGENTS.md).
+//! Driver for Intel's gigabit cards with the 8254x register interface
+//! (issue #99); [`nic_wire::intel`] has the parts and their manuals. The
+//! 82540EM is QEMU's `e1000` and therefore the development target for the
+//! network stack (the MacBook's sky2 has no QEMU model; see AGENTS.md), and the
+//! 82574L is its `e1000e`.
+//!
+//! All of them take the 8254x's legacy descriptors, and their PHY finds the
+//! link by itself. What differs is in [`Part`].
 //!
 //! Every register offset, bit and init value here is verified against
 //! sources, not remembered: Intel *8254x Family SW Developer's Manual*
@@ -14,11 +19,12 @@
 //! descriptor layouts).
 
 use crate::clock;
-use crate::pci::{Scan, read32, write32};
+use crate::pci::{read32, write32};
 use crate::wait::Wait;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 use mmpolicy::cable::{Overdue, Verdict};
+use nic_wire::intel::{self, Part};
 use pci::{CMD_BUS_MASTER, CMD_MEMORY_SPACE, E1000_82540EM, INTEL_VENDOR, mem_bar_address};
 
 // --- Register offsets (Intel 8254x SDM / Linux e1000_regs.h) -----------
@@ -39,18 +45,24 @@ const TDBAH: u32 = 0x03804; // TX Descriptor Base Address High
 const TDLEN: u32 = 0x03808; // TX Descriptor Length (multiple of 128)
 const TDH: u32 = 0x03810; // TX Descriptor Head
 const TDT: u32 = 0x03818; // TX Descriptor Tail
+const TXDCTL: u32 = 0x03828; // TX Descriptor Control
+const MTA: u32 = 0x05200; // Multicast Table Array, 128 dwords
 const EERD: u32 = 0x00014; // EEPROM Read - RW
 const RAL: u32 = 0x05400; // Receive Address Low 0 - RW
 const RAH: u32 = 0x05404; // Receive Address High 0 - RW
 
-// --- CTRL bits (u-boot e1000.h) ---------------------------------------
-const CTRL_SLU: u32 = 0x0000_0040; // Set Link Up (RW)
+// --- CTRL bits (8254x manual, 13.4.1 and 14.3; PCIe manual, 13.3.1) ----
+const CTRL_GIO_MASTER_DISABLE: u32 = 1 << 2; // PCI Express only
+const CTRL_LRST: u32 = 1 << 3; // Link Reset: no auto-negotiation
+const CTRL_ASDE: u32 = 1 << 5; // take the speed the PHY found; not on PCIe
+const CTRL_SLU: u32 = 1 << 6; // Set Link Up (RW)
+const CTRL_ILOS: u32 = 1 << 7; // Invert Loss of Signal
+const CTRL_FRCSPD: u32 = 1 << 11; // Force Speed
+const CTRL_FRCDPLX: u32 = 1 << 12; // Force Duplex
+const CTRL_RST: u32 = 1 << 26; // Global Reset; clears itself
 
-// --- EERD bits (QEMU e1000_regs.h: START=1, DONE=0x10, ADDR<<8) -------
-const EERD_START: u32 = 0x1;
-const EERD_DONE: u32 = 0x10;
-const EERD_ADDR_SHIFT: u32 = 8;
-const EERD_DATA_SHIFT: u32 = 16;
+/// Must be 1 on the PCI Express parts (PCIe manual, table 14-1).
+const TXDCTL_EXPRESS: u32 = 1 << 22;
 
 // --- RAH bits (u-boot e1000.h) ----------------------------------------
 const RAH_AV: u32 = 0x8000_0000; // Address Valid
@@ -79,6 +91,10 @@ const TXD_CMD: u8 = 0x01 | 0x02 | 0x08; // EOP | IFCS | Report Status
 const STATUS_DD: u8 = 0x01;
 /// Link up, in the device status register.
 const STATUS_LU: u32 = 0x02;
+/// This is the second port of a card with two.
+const STATUS_SECOND_PORT: u32 = 1 << 2;
+/// The card still has requests of its own on the bus. PCI Express only.
+const STATUS_GIO_MASTER: u32 = 1 << 19;
 
 /// Descriptors per ring: 16 × 16 B = 256 B (multiple of 128 ✓ and of
 /// the 8-descriptor multiple the hardware requires).
@@ -90,6 +106,10 @@ const BUF_BYTES: usize = 4096;
 const TX_LIMIT_US: u64 = 2_000_000;
 /// An EEPROM read takes microseconds.
 const EEPROM_US: u64 = 10_000;
+/// After a reset the card reads its EEPROM again by itself.
+const RESET_US: u64 = 25_000;
+/// For the requests under way to end before a reset.
+const QUIET_US: u64 = 80_000;
 
 // --- Descriptor layouts (Linux `struct e1000_{tx,rx}_desc`, charmOS) --
 #[repr(C)]
@@ -130,17 +150,12 @@ fn mmio_write32(base: u64, reg: u32, val: u32) {
 }
 
 /// Read one 16-bit EEPROM word through EERD. `None` on poll timeout.
-fn eeprom_read(base: u64, word: u8) -> Option<u16> {
-    mmio_write32(
-        base,
-        EERD,
-        (u32::from(word) << EERD_ADDR_SHIFT) | EERD_START,
-    );
+fn eeprom_read(base: u64, part: Part, word: u8) -> Option<u16> {
+    mmio_write32(base, EERD, part.eerd.start(word));
     let mut wait = Wait::up_to(EEPROM_US);
     while wait.again() {
-        let eerd = mmio_read32(base, EERD);
-        if eerd & EERD_DONE != 0 {
-            return Some((eerd >> EERD_DATA_SHIFT) as u16);
+        if let Some(value) = part.eerd.word(mmio_read32(base, EERD)) {
+            return Some(value);
         }
     }
     None // timeout: EEPROM did not answer
@@ -148,15 +163,34 @@ fn eeprom_read(base: u64, word: u8) -> Option<u16> {
 
 /// MAC from EEPROM words 0..2 (Intel manual: the IA address lives there;
 /// QEMU fills them from the NIC MAC, little-endian per word).
-fn mac_from_eeprom(base: u64) -> Option<[u8; 6]> {
-    let mut mac = [0u8; 6];
-    for word_idx in 0..3u8 {
-        let word = eeprom_read(base, word_idx)?;
-        let slot = usize::from(word_idx) * 2;
-        mac[slot] = word as u8; // low byte = first on the wire
-        mac[slot + 1] = (word >> 8) as u8;
+fn mac_from_eeprom(base: u64, part: Part) -> Option<[u8; 6]> {
+    let mut words = [0u16; 3];
+    for (word, at) in words.iter_mut().zip(0u8..) {
+        *word = eeprom_read(base, part, at)?;
     }
-    Some(mac)
+    let second_port = mmio_read32(base, STATUS) & STATUS_SECOND_PORT != 0;
+    Some(intel::station_address(words, second_port))
+}
+
+/// Put the card in a known state: whatever started this machine may have left
+/// it receiving into memory that is ours now.
+fn reset(base: u64, part: Part) {
+    mmio_write32(base, IMC, 0xFFFF_FFFF);
+    mmio_write32(base, RCTL, 0);
+    mmio_write32(base, TCTL, 0);
+    if part.express {
+        mmio_write32(
+            base,
+            CTRL,
+            mmio_read32(base, CTRL) | CTRL_GIO_MASTER_DISABLE,
+        );
+        let mut quiet = Wait::up_to(QUIET_US);
+        while mmio_read32(base, STATUS) & STATUS_GIO_MASTER != 0 && quiet.again() {}
+    }
+    mmio_write32(base, CTRL, mmio_read32(base, CTRL) | CTRL_RST);
+    // Nothing may touch the card while it starts.
+    let mut settled = Wait::up_to(RESET_US);
+    while settled.again() {}
 }
 
 /// MAC from RAL/RAH (the IA address is loaded there on reset — QEMU's
@@ -175,11 +209,6 @@ fn mac_from_rar(base: u64) -> Option<[u8; 6]> {
         rah as u8,
         (rah >> 8) as u8,
     ])
-}
-
-/// Non-zero, not broadcast, unicast (I/G bit clear).
-fn mac_is_sane(mac: &[u8; 6]) -> bool {
-    *mac != [0; 6] && *mac != [0xFF; 6] && mac[0] & 1 == 0
 }
 
 fn fatal(msg: &str) -> ! {
@@ -212,14 +241,26 @@ pub struct E1000 {
     tx_moved: u64,    // the TSC when that one began to wait
     overdue: Overdue,
     rx_next: usize, // descriptor to poll next
+    kind: &'static str,
 }
 
-/// Probe, enable, read the MAC, bring up the rings, verify with
-/// `E1000_OK`. Returns `None` when the NIC is absent (real hardware has
-/// sky2, not e1000 — the boot must continue there); parks on a broken
-/// device.
-pub fn init(scan: &Scan) -> Option<E1000> {
-    let dev = scan.find(INTEL_VENDOR, E1000_82540EM)?;
+/// The driver's part for this device, if it is one of its cards.
+pub fn part_of(dev: &pci::Device) -> Option<Part> {
+    (dev.vendor_id == INTEL_VENDOR)
+        .then(|| intel::part(dev.device_id))
+        .flatten()
+}
+
+/// A card that answers and looks for a link, without any memory yet.
+pub struct Found {
+    mmio: u64,
+    mac: [u8; 6],
+    part: Part,
+    kind: &'static str,
+}
+
+/// Enable and reset the card, and read its MAC. `Err`: it does not work.
+pub fn probe(dev: &pci::Device, part: Part) -> Result<Found, &'static str> {
     serial_println!("e1000: found at {}", dev.location);
     let loc = dev.location;
 
@@ -227,11 +268,11 @@ pub fn init(scan: &Scan) -> Option<E1000> {
     let bar0 = read32(loc, 0x10);
     let bar1 = read32(loc, 0x14);
     let Some(mmio) = mem_bar_address(bar0, bar1) else {
-        fatal("memory BAR missing or unassigned");
+        return Err("memory BAR missing or unassigned");
     };
     if mmio >= (1u64 << 32) {
         // entry.S identity-maps 4 GiB only — honest constraint, not a guess.
-        fatal("memory BAR is above 4 GiB (outside the identity map)");
+        return Err("memory BAR is above 4 GiB (outside the identity map)");
     }
     serial_println!("e1000: mmio {mmio:#010x}");
 
@@ -244,21 +285,26 @@ pub fn init(scan: &Scan) -> Option<E1000> {
     );
     let cmd_after = read32(loc, 0x04) as u16;
     if cmd_after & want as u16 != want as u16 {
-        fatal("could not enable memory space + bus master");
+        return Err("could not enable memory space + bus master");
     }
+
+    reset(mmio, part);
 
     // Mask every card-side interrupt and drain latched causes: this
     // driver polls, and only IRQ0 (PIT) is unmasked on the PIC anyway.
     mmio_write32(mmio, IMC, 0xFFFF_FFFF);
     let _ = mmio_read32(mmio, ICR);
 
-    // Config: SLU (standard for copper PHYs; QEMU stores it harmlessly).
+    // Config: SLU (standard for copper PHYs; QEMU stores it harmlessly), with
+    // the speed and duplex that the PHY agrees on and not a forced one.
     // We deliberately do NOT assert on CTRL: QEMU ships with SLU already
     // set, so a write-back check there would pass even with broken MMIO.
     // The EEPROM read below is the real write-path proof: EERD only
     // returns DONE+data if our START write actually reached the device.
     let ctrl = mmio_read32(mmio, CTRL);
-    mmio_write32(mmio, CTRL, ctrl | CTRL_SLU);
+    let forced = CTRL_LRST | CTRL_ILOS | CTRL_FRCSPD | CTRL_FRCDPLX | CTRL_GIO_MASTER_DISABLE;
+    let speed = if part.express { 0 } else { CTRL_ASDE };
+    mmio_write32(mmio, CTRL, ctrl & !forced | CTRL_SLU | speed);
     let status = mmio_read32(mmio, STATUS);
     serial_println!(
         "e1000: CTRL {:#010x} (SLU set), STATUS {status:#010x}",
@@ -267,17 +313,15 @@ pub fn init(scan: &Scan) -> Option<E1000> {
 
     // MAC: EEPROM is authoritative (Intel manual); RAL/RAH (loaded on
     // reset by QEMU) cross-checks the decode of both.
-    let mac = match mac_from_eeprom(mmio) {
-        Some(mac) => mac,
-        None => fatal("EEPROM read timed out — EERD write path broken?"),
-    };
+    let mac =
+        mac_from_eeprom(mmio, part).ok_or("EEPROM read timed out — EERD write path broken?")?;
     match mac_from_rar(mmio) {
-        Some(rar) if rar != mac => fatal("EEPROM and RAL/RAH disagree (decode bug?)"),
+        Some(rar) if rar != mac => return Err("EEPROM and RAL/RAH disagree (decode bug?)"),
         Some(_) => serial_println!("e1000: RAL/RAH agrees with EEPROM"),
         None => serial_println!("e1000: RAL/RAH invalid (AV clear) — EEPROM authoritative"),
     }
-    if !mac_is_sane(&mac) {
-        fatal("MAC is zero/broadcast/multicast");
+    if !nic_wire::is_station_address(&mac) {
+        return Err("MAC is zero/broadcast/multicast");
     }
     serial_println!(
         "e1000: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -296,7 +340,44 @@ pub fn init(scan: &Scan) -> Option<E1000> {
     let rah = u32::from_le_bytes([mac[4], mac[5], 0, 0]) | RAH_AV;
     mmio_write32(mmio, RAL, ral);
     mmio_write32(mmio, RAH, rah);
+    // A reset leaves the multicast filter with anything in it.
+    for entry in 0..128 {
+        mmio_write32(mmio, MTA + 4 * entry, 0);
+    }
+    Ok(Found {
+        mmio,
+        mac,
+        part,
+        // Exactly QEMU's card. The proofs and the lab's unsigned download go
+        // by this name, and no other card may pass for it.
+        kind: if dev.device_id == E1000_82540EM {
+            "e1000"
+        } else {
+            part.name
+        },
+    })
+}
 
+impl Found {
+    /// Is there a link? It takes some seconds after [`probe`].
+    pub fn has_link(&self) -> bool {
+        mmio_read32(self.mmio, STATUS) & STATUS_LU != 0
+    }
+
+    /// Give the card its rings and let it work, verified with `E1000_OK`.
+    pub fn start(self) -> E1000 {
+        start(self)
+    }
+}
+
+fn start(
+    Found {
+        mmio,
+        mac,
+        part,
+        kind,
+    }: Found,
+) -> E1000 {
     // --- TX ring -------------------------------------------------------
     let tx_descs = alloc_frame("out of frames (TX ring)").cast::<TxDesc>();
     let mut tx_buffers = [core::ptr::null_mut(); N_DESC];
@@ -329,6 +410,10 @@ pub fn init(scan: &Scan) -> Option<E1000> {
     );
     mmio_write32(mmio, TDH, 0);
     mmio_write32(mmio, TDT, 0);
+    if part.express {
+        let control = mmio_read32(mmio, TXDCTL);
+        mmio_write32(mmio, TXDCTL, control | TXDCTL_EXPRESS);
+    }
     mmio_write32(mmio, TCTL, TCTL_VALUE);
     mmio_write32(mmio, TIPG, TIPG_VALUE);
 
@@ -370,7 +455,7 @@ pub fn init(scan: &Scan) -> Option<E1000> {
     );
     serial_println!("E1000_OK"); // machine-checked by `cargo xtask smoke`
 
-    Some(E1000 {
+    E1000 {
         mmio,
         mac,
         tx_descs,
@@ -382,10 +467,16 @@ pub fn init(scan: &Scan) -> Option<E1000> {
         tx_moved: 0,
         overdue: Overdue::new(),
         rx_next: 0,
-    })
+        kind,
+    }
 }
 
 impl E1000 {
+    /// `e1000` for QEMU's 82540EM only; the part's name for the others.
+    pub fn kind(&self) -> &'static str {
+        self.kind
+    }
+
     /// The station MAC address read at probe time.
     pub fn mac(&self) -> [u8; 6] {
         self.mac

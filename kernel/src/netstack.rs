@@ -19,6 +19,7 @@
 
 use crate::clock;
 use crate::e1000::E1000;
+use crate::rtl8139::Rtl8139;
 use crate::sky2::Sky2;
 use crate::userland::turn;
 use core::ptr::{NonNull, addr_of_mut};
@@ -71,7 +72,8 @@ fn fatal(msg: &str) -> ! {
 /// 1500 B MTU) — also the bound of one e1000 ring slot.
 pub const FRAME: usize = 1514;
 
-/// Which NIC sits behind the stack: QEMU's Intel e1000 or the real
+/// Which NIC sits behind the stack ([`crate::nic`] chooses it): one of Intel's
+/// e1000 family, which QEMU has, a Realtek RTL8139, or the real
 /// MacBook's Marvell 88E8053 (sky2). The stack only ever needs
 /// `mac()`, transmit, receive and (for `netinfo`) link state, so this
 /// enum is the whole abstraction — each arm owns its driver plus the
@@ -80,10 +82,16 @@ pub const FRAME: usize = 1514;
 /// gateway's ARP reply is seen on the wire, because smoltcp's
 /// neighbor cache is private but the driver sees every frame).
 pub enum Nic {
-    /// QEMU's NIC (`kernel/src/e1000.rs`) — the only one CI can test.
+    /// `kernel/src/e1000.rs`; the smoke chain's NIC.
     E1000 {
         dev: E1000,
         /// The stack resolved the gateway and a reply came back on RX.
+        saw_arp_reply: bool,
+    },
+    /// `kernel/src/rtl8139.rs`.
+    Rtl8139 {
+        dev: Rtl8139,
+        /// Same sniff as the e1000 arm.
         saw_arp_reply: bool,
     },
     /// The MacBook's NIC (`kernel/src/sky2.rs`) — silent in QEMU.
@@ -103,6 +111,14 @@ impl Nic {
         }
     }
 
+    /// Wrap an initialized RTL8139.
+    pub fn rtl8139(dev: Rtl8139) -> Self {
+        Nic::Rtl8139 {
+            dev,
+            saw_arp_reply: false,
+        }
+    }
+
     /// Wrap an initialized sky2.
     pub fn sky2(dev: Sky2) -> Self {
         Nic::Sky2 {
@@ -114,7 +130,8 @@ impl Nic {
     /// Driver name for log lines (`FATAL: <kind>: …`, `netinfo`).
     pub fn kind(&self) -> &'static str {
         match self {
-            Nic::E1000 { .. } => "e1000",
+            Nic::E1000 { dev, .. } => dev.kind(),
+            Nic::Rtl8139 { .. } => "rtl8139",
             Nic::Sky2 { .. } => "sky2",
         }
     }
@@ -123,6 +140,7 @@ impl Nic {
     pub fn mac(&self) -> [u8; 6] {
         match self {
             Nic::E1000 { dev, .. } => dev.mac(),
+            Nic::Rtl8139 { dev, .. } => dev.mac(),
             Nic::Sky2 { dev, .. } => dev.mac(),
         }
     }
@@ -131,6 +149,7 @@ impl Nic {
     pub fn send_frame(&mut self, frame: &[u8]) -> Result<(), &'static str> {
         let sent = match self {
             Nic::E1000 { dev, .. } => dev.transmit(frame),
+            Nic::Rtl8139 { dev, .. } => dev.transmit(frame),
             Nic::Sky2 { dev, .. } => dev.transmit(frame),
         };
         // Driver-boundary counters (D-53): the first real sky2 frame had no
@@ -149,6 +168,7 @@ impl Nic {
     pub fn recv_frame(&mut self, buf: &mut [u8]) -> Option<usize> {
         let len = match self {
             Nic::E1000 { dev, .. } => dev.receive(buf),
+            Nic::Rtl8139 { dev, .. } => dev.receive(buf),
             Nic::Sky2 { dev, .. } => dev.receive(buf),
         };
         if len.is_some() {
@@ -160,7 +180,9 @@ impl Nic {
     /// Did the gateway's ARP reply pass through the driver yet?
     pub fn saw_arp_reply(&self) -> bool {
         match self {
-            Nic::E1000 { saw_arp_reply, .. } | Nic::Sky2 { saw_arp_reply, .. } => *saw_arp_reply,
+            Nic::E1000 { saw_arp_reply, .. }
+            | Nic::Rtl8139 { saw_arp_reply, .. }
+            | Nic::Sky2 { saw_arp_reply, .. } => *saw_arp_reply,
         }
     }
 
@@ -185,17 +207,18 @@ impl Nic {
             return; // not addressed to us
         }
         match self {
-            Nic::E1000 { saw_arp_reply, .. } | Nic::Sky2 { saw_arp_reply, .. } => {
-                *saw_arp_reply = true
-            }
+            Nic::E1000 { saw_arp_reply, .. }
+            | Nic::Rtl8139 { saw_arp_reply, .. }
+            | Nic::Sky2 { saw_arp_reply, .. } => *saw_arp_reply = true,
         }
     }
 
-    /// Link state of the active NIC (the sky2 reads its PHY live; the
+    /// Link state of the active NIC (the sky2 and the RTL8139 read it live; the
     /// e1000 driver does not track link).
     pub fn link(&self) -> LinkState {
         match self {
             Nic::E1000 { .. } => LinkState::Unknown,
+            Nic::Rtl8139 { dev, .. } => dev.link(),
             Nic::Sky2 { dev, .. } => dev.link(),
         }
     }
@@ -204,7 +227,7 @@ impl Nic {
     pub fn has_link(&self) -> bool {
         match self {
             _ if NIC_OFF.load(Ordering::Relaxed) => false,
-            Nic::E1000 { .. } => true,
+            Nic::E1000 { .. } | Nic::Rtl8139 { .. } => true,
             Nic::Sky2 { dev, .. } => dev.has_link(),
         }
     }
@@ -216,6 +239,7 @@ impl Nic {
         }
         let ready = match self {
             Nic::E1000 { dev, .. } => dev.can_send(),
+            Nic::Rtl8139 { dev, .. } => dev.can_send(),
             Nic::Sky2 { dev, .. } => dev.can_send(),
         };
         ready.unwrap_or_else(|why| {
@@ -237,6 +261,7 @@ impl Nic {
         }
         match self {
             Nic::E1000 { dev, .. } => dev.stop(),
+            Nic::Rtl8139 { dev, .. } => dev.stop(),
             Nic::Sky2 { dev, .. } => dev.stop(),
         }
         crate::drivers::nic_is_off();
@@ -247,7 +272,7 @@ impl Nic {
     /// (today: the sky2's transmit-wait scratch overflow).
     pub fn rx_dropped(&self) -> Option<u32> {
         match self {
-            Nic::E1000 { .. } => None,
+            Nic::E1000 { .. } | Nic::Rtl8139 { .. } => None,
             Nic::Sky2 { dev, .. } => Some(dev.rx_dropped()),
         }
     }
@@ -257,7 +282,7 @@ impl Nic {
     /// active driver does not track size classes (the e1000).
     pub fn tx_stats_line(&self, out: &mut [u8]) -> Option<usize> {
         match self {
-            Nic::E1000 { .. } => None,
+            Nic::E1000 { .. } | Nic::Rtl8139 { .. } => None,
             Nic::Sky2 { dev, .. } => Some(dev.format_tx_stats(out)),
         }
     }

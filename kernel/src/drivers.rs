@@ -6,18 +6,18 @@ use driver_wire::request::PciId;
 
 use crate::pci::Scan;
 
-/// `vendor << 16 | device` of the network card in use; 0 while there is none.
+/// Where the network card in use is ([`place`]); 0 while there is none.
 static NIC: AtomicU32 = AtomicU32::new(0);
 
-/// Record the network card. Call it only after its driver came up, which both
-/// NIC drivers do by proving the device (sky2 also waits for the link).
-pub(crate) fn nic_is_up(kind: &str) {
-    let id = match kind {
-        "e1000" => 0x8086_100E,
-        "sky2" => 0x11AB_4362,
-        _ => return,
-    };
-    NIC.store(id, Ordering::Relaxed);
+/// A location as a number that is never 0.
+fn place(at: pci::Location) -> u32 {
+    1 << 31 | u32::from(at.bus) << 16 | u32::from(at.device) << 8 | u32::from(at.function)
+}
+
+/// Record the network card. Call it only after its driver came up, which the
+/// NIC drivers do by proving the device.
+pub(crate) fn nic_is_up(at: pci::Location) {
+    NIC.store(place(at), Ordering::Relaxed);
 }
 
 /// The card stopped working: from now on it counts as one without a driver.
@@ -29,8 +29,7 @@ pub(crate) fn nic_is_off() {
 /// kernel or one that was loaded.
 /// The AR5418 is not here: its identity probe is not a working driver (#27).
 pub(crate) fn covers(dev: &pci::Device) -> bool {
-    let id = u32::from(dev.vendor_id) << 16 | u32::from(dev.device_id);
-    id == NIC.load(Ordering::Relaxed) || crate::driver_host::drives(dev.location)
+    place(dev.location) == NIC.load(Ordering::Relaxed) || crate::driver_host::drives(dev.location)
 }
 
 /// True for a device this kernel cannot drive. Bridges and performance

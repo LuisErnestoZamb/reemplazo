@@ -9,6 +9,10 @@
 //!   the lane's own account service (`account_mock`) refuses it, hangs up, asks
 //!   to wait and accepts it, and then takes the list of devices. The code is
 //!   not readable on the screen once it is sent, nor ever on the serial port.
+//!
+//! Then the text screen with other network cards (issue #99): with each that
+//! the image has a driver for, the sign-in and the list go over DHCP and HTTPS;
+//! with one it has none for, the console says so.
 
 use super::drive::{Bench, Desk};
 use super::*;
@@ -27,38 +31,96 @@ struct Case {
     payload: &'static str,
     /// What the kernel must say it got.
     mode: Option<&'static str>,
-    network: bool,
+    card: Card,
     /// The desktop fits, so the tabs must show; otherwise the console.
     desktop: bool,
 }
 
-const CASES: [Case; 4] = [
+/// The machine's network card.
+#[derive(Clone, Copy)]
+enum Card {
+    /// The one of every other lane.
+    Usual,
+    None,
+    /// QEMU's name for one the image can drive, and what its driver says.
+    Driven(&'static str, &'static [&'static str]),
+    /// One that it cannot.
+    Unknown(&'static str),
+}
+
+impl Card {
+    fn works(self) -> bool {
+        matches!(self, Card::Usual | Card::Driven(..))
+    }
+
+    /// Put it in a QEMU command line, in the place of the usual one.
+    fn replace(self, args: &mut [String]) -> Result<(), String> {
+        let (model, connected) = match self {
+            Card::Usual | Card::None => return Ok(()),
+            Card::Driven(model, _) => (model, true),
+            Card::Unknown(model) => (model, false),
+        };
+        let usual = args
+            .iter_mut()
+            .find(|arg| arg.starts_with("e1000,"))
+            .ok_or("QEMU's command line has no e1000")?;
+        // Nothing starts from the network, so the card needs no ROM.
+        *usual = match usual.split_once(',') {
+            Some((_, rest)) if connected => format!("{model},romfile=,{rest}"),
+            _ => format!("{model},romfile="),
+        };
+        Ok(())
+    }
+}
+
+const CASES: [Case; 7] = [
     Case {
         label: "video-16",
         payload: "1024x768x16",
         mode: Some("fb: 1024x768x16 "),
-        network: true,
+        card: Card::Usual,
         desktop: true,
     },
     Case {
         label: "video-24",
         payload: "1024x768x24",
         mode: Some("fb: 1024x768x24 "),
-        network: false,
+        card: Card::None,
         desktop: true,
     },
     Case {
         label: "video-small",
         payload: "640x480x32",
         mode: Some("fb: 640x480x32 "),
-        network: false,
+        card: Card::None,
         desktop: false,
     },
     Case {
         label: "video-text",
         payload: "text",
         mode: None,
-        network: true,
+        card: Card::Usual,
+        desktop: false,
+    },
+    Case {
+        label: "nic-rtl8139",
+        payload: "text",
+        mode: None,
+        card: Card::Driven("rtl8139", &["RTL8139_OK"]),
+        desktop: false,
+    },
+    Case {
+        label: "nic-e1000e",
+        payload: "text",
+        mode: None,
+        card: Card::Driven("e1000e", &["E1000_OK", "net: card 82574"]),
+        desktop: false,
+    },
+    Case {
+        label: "nic-unknown",
+        payload: "text",
+        mode: None,
+        card: Card::Unknown("pcnet"),
         desktop: false,
     },
 ];
@@ -103,7 +165,7 @@ pub(crate) fn videotest(root: &Path) -> bool {
     }
     if passed {
         println!(
-            "videotest: PASS — tabs at 16 and 24 bits (24 without a network card); setup console on a small and on a text screen: code hidden, every answer of the service understood, list sent"
+            "videotest: PASS — tabs at 16 and 24 bits (24 without a network card); setup console on a small and on a text screen: code hidden, every answer of the service understood, list sent; the same over an RTL8139 and an e1000e, and a card without a driver said so"
         );
     }
     passed
@@ -141,14 +203,15 @@ fn without_network(args: Vec<String>) -> Vec<String> {
 
 fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
     let container = vm_container(root, "videotest");
-    let invocation = qemu_invocation(root, &iso_dir.join("os.iso"), &container, &[], &[])
+    let mut invocation = qemu_invocation(root, &iso_dir.join("os.iso"), &container, &[], &[])
         .ok_or("cannot prepare QEMU")?;
+    case.card.replace(&mut invocation.1)?;
     let port = monitor_port(root);
     let observer = boot(
         root,
         iso_dir,
         case.label,
-        case.network,
+        case.card.works(),
         invocation,
         |observer, monitor_dir| {
             if case.desktop {
@@ -186,6 +249,13 @@ fn run(root: &Path, iso_dir: &Path, case: &Case) -> Result<(), String> {
         && !observer.lines.iter().any(|line| line.starts_with(mode))
     {
         return Err(format!("the kernel did not report {mode:?}"));
+    }
+    if let Card::Driven(model, said) = case.card
+        && let Some(missing) = said
+            .iter()
+            .find(|said| !observer.lines.iter().any(|line| line == *said))
+    {
+        return Err(format!("with {model} the kernel did not say {missing:?}"));
     }
     Ok(())
 }
@@ -656,15 +726,35 @@ fn console(mut console: Console<'_>, case: &Case) -> Result<(), String> {
         &[
             "configuracion inicial",
             "Correo:  _",
-            if case.network {
+            if case.card.works() {
                 "Red: tarjeta detectada."
             } else {
                 "Red: ninguna tarjeta compatible."
             },
-            "Dispositivos sin driver: 1",
+            if matches!(case.card, Card::Unknown(_)) {
+                "Dispositivos sin driver: 2"
+            } else {
+                "Dispositivos sin driver: 1"
+            },
             "Video           1234:1111",
         ],
     )?;
+    match case.card {
+        Card::Usual | Card::None => {}
+        Card::Driven(..) => {
+            // Only the card is new: the other boots try every answer.
+            console.sign_in(GOOD)?;
+            console.send_list("\n", Reply::Preparing, "setup: list Accepted")?;
+            return console.list_taken(1);
+        }
+        Card::Unknown(_) => {
+            console.type_licence(GOOD)?;
+            let mark = console.mark();
+            console.keys("\n")?;
+            console.outcome(mark, "setup: sign-in NoCard")?;
+            return console.expect("no network", &["No hay red", HIDDEN]);
+        }
+    }
     console.keys("lane")?;
     console.keys(" ")?;
     let refused = ["Un correo no lleva ese caracter", "Correo:  lane_"];
@@ -690,7 +780,7 @@ fn console(mut console: Console<'_>, case: &Case) -> Result<(), String> {
     console.expect("short code", &["Faltan caracteres"])?;
     console.keys(rest)?;
     console.expect("typed code", &[&format!("Codigo:  {GOOD}_")])?;
-    if case.network {
+    if case.card.works() {
         console.cancel_a_sign_in()?;
         console.every_answer()?;
         console.send_list("\n", Reply::Cut, "setup: list NoAnswer")?;
@@ -825,6 +915,27 @@ mod tests {
             "    multiboot2 /boot/kernel.elf\n    set gfxpayload=text\n    boot\n"
         );
         assert!(with_payload("", "text").is_err());
+    }
+
+    #[test]
+    fn a_card_takes_the_place_of_the_usual_one() {
+        let usual = ["-netdev", "user,id=net0", "-device", "e1000,netdev=net0"];
+        let with = |card: Card| {
+            let mut args = usual.map(String::from).to_vec();
+            card.replace(&mut args).unwrap();
+            args
+        };
+        assert_eq!(with(Card::Usual), usual);
+        assert_eq!(
+            with(Card::Driven("rtl8139", &[]))[3],
+            "rtl8139,romfile=,netdev=net0"
+        );
+        // `boot` takes the network away and the card stays.
+        assert_eq!(
+            without_network(with(Card::Unknown("pcnet"))),
+            ["-device", "pcnet,romfile=", "-nic", "none"]
+        );
+        assert!(Card::Unknown("pcnet").replace(&mut []).is_err());
     }
 
     #[test]
