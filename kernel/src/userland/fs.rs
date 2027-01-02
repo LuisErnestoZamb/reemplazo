@@ -385,99 +385,118 @@ pub(super) fn let_go(fd: u64) {
     }
 }
 
-/// Issue #88: a disk load of a file takes one chunk per call, and the other
-/// programs run between two chunks, as a system call that waits lets them run
-/// (D-66). `EAGAIN` from the disk is retried a few times, then given back.
-fn ensure_yielding(slot: usize) -> Result<(), i64> {
+/// Bring the bytes of `slot` from the disk, if memory does not have them. It
+/// takes one chunk at a time and the others run between two of them, as in any
+/// system call that waits (issue #88, D-66).
+///
+/// `Ok(true)`: it waited. Another thread of the program may have closed the
+/// descriptor or unmapped the buffer meanwhile, so the caller looks at all its
+/// arguments again (issue #66). `Ok(false)`: nobody else ran.
+fn waited_for_bytes(slot: usize) -> Result<bool, i64> {
     if vfs::is_resident(slot) {
-        return Ok(());
+        return Ok(false);
     }
+    // A program that is ended meanwhile gives its half of the load back first.
+    let _operation = turn::Operation::begin();
     let mut busy = 0u32;
     loop {
+        if turn::dying() {
+            storage::abandon_load(slot);
+            return Err(EAGAIN); // nobody gets it
+        }
         match storage::load_chunk(slot) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {
-                busy = 0;
-                turn::pause_for_others();
+            Ok(true) => {
+                // Nobody would ever drop them if the descriptor is gone.
+                release_if_unopened(slot);
+                return Ok(true);
             }
-            Err(EAGAIN) if busy < BUSY_RETRIES => {
-                busy += 1;
-                turn::pause_for_others();
-            }
+            Ok(false) => busy = 0,
+            Err(EAGAIN) if busy < BUSY_RETRIES => busy += 1,
             Err(e) => return Err(e),
         }
+        turn::pause_for_others();
     }
 }
 
 const BUSY_RETRIES: u32 = 64;
 
 pub(super) fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
-    let Some((index, file)) = find_fd(fd) else {
-        return EINVAL;
-    };
-    if file.is_root() {
-        return EPERM;
+    loop {
+        let Some((index, file)) = find_fd(fd) else {
+            return EINVAL;
+        };
+        if file.is_root() || !file.readable() {
+            return EPERM;
+        }
+        if len > userptr::MAX_IO_LEN as u64 {
+            return EINVAL;
+        }
+        if len == 0 {
+            return 0;
+        }
+        if let Err(e) = userptr::validate(buf, len as usize) {
+            return e;
+        }
+        match waited_for_bytes(file.slot) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => return e,
+        }
+        // SAFETY: `userptr::validate` proved `buf..buf+len` lies wholly in one
+        // registered user VMA inside the user window and within 64 KiB, and
+        // nobody else ran since: `waited_for_bytes` did not wait. The CPL3
+        // process cannot run concurrently (single core, IF=0 in the int 0x80
+        // gate), so the bytes cannot change during this copy. No reference
+        // survives the syscall.
+        let dst = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
+        let n = vfs::read(file.slot, file.off, dst);
+        set_offset(index, file.off.saturating_add(n));
+        return n as i64;
     }
-    if !file.readable() {
-        return EPERM;
-    }
-    if len > userptr::MAX_IO_LEN as u64 {
-        return EINVAL;
-    }
-    if len == 0 {
-        return 0;
-    }
-    if let Err(e) = userptr::validate(buf, len as usize) {
-        return e;
-    }
-    // SAFETY: `userptr::validate` proved `buf..buf+len` lies wholly in one
-    // registered user VMA inside the user window and within 64 KiB. The
-    // CPL3 process cannot run concurrently (single core, IF=0 in the
-    // int 0x80 gate), so the bytes cannot change during this copy. No
-    // reference survives the syscall.
-    if let Err(e) = ensure_yielding(file.slot) {
-        return e;
-    }
-    let dst = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
-    let n = vfs::read(file.slot, file.off, dst);
-    set_offset(index, file.off.saturating_add(n));
-    n as i64
 }
 
 pub(super) fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
-    let Some((index, file)) = find_fd(fd) else {
-        return EINVAL;
-    };
-    if !file.writable() {
-        return EPERM;
+    loop {
+        let Some((index, file)) = find_fd(fd) else {
+            return EINVAL;
+        };
+        if !file.writable() {
+            return EPERM;
+        }
+        let off = if file.flags & O_APPEND != 0 {
+            vfs::size(file.slot)
+        } else {
+            file.off
+        };
+        if len > userptr::MAX_IO_LEN as u64 {
+            return EINVAL;
+        }
+        if let Err(e) = userptr::validate_read(buf, len as usize) {
+            return e;
+        }
+        // Fail closed instead of silently truncating a full volume slot.
+        let end = match files::end_of_write(off, len as usize, vfs::FILE_CAP) {
+            Ok(end) => end,
+            Err(errno) => return errno,
+        };
+        match waited_for_bytes(file.slot) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => return e,
+        }
+        // Only now: no slice of the program's memory is alive during a wait.
+        let bytes = match userptr::validated_slice(buf, len as usize) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        // All of it or nothing: it fits, so what is missing now is memory.
+        let n = vfs::write(file.slot, off, bytes);
+        if n != bytes.len() {
+            return ENOSPC;
+        }
+        set_offset(index, end);
+        return n as i64;
     }
-    let off = if file.flags & O_APPEND != 0 {
-        vfs::size(file.slot)
-    } else {
-        file.off
-    };
-    if len > userptr::MAX_IO_LEN as u64 {
-        return EINVAL;
-    }
-    let bytes = match userptr::validated_slice(buf, len as usize) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    // Fail closed instead of silently truncating a full volume slot.
-    let end = match files::end_of_write(off, bytes.len(), vfs::FILE_CAP) {
-        Ok(end) => end,
-        Err(errno) => return errno,
-    };
-    if let Err(e) = ensure_yielding(file.slot) {
-        return e;
-    }
-    // All of it or nothing: it fits, so what is missing now is memory.
-    let n = vfs::write(file.slot, off, bytes);
-    if n != bytes.len() {
-        return ENOSPC;
-    }
-    set_offset(index, end);
-    n as i64
 }
 
 fn sys_stat(fd: u64, out: u64, len: u64) -> i64 {
@@ -530,24 +549,22 @@ fn sys_seek(fd: u64, offset: i64, whence: u64) -> i64 {
 }
 
 fn sys_truncate(fd: u64, len: u64) -> i64 {
-    let Some((_, file)) = find_fd(fd) else {
-        return EINVAL;
-    };
-    if file.is_root() {
-        return EPERM;
-    }
-    if !file.writable() {
-        return EPERM;
-    }
-    if len > vfs::FILE_CAP as u64 {
-        return EINVAL;
-    }
-    if let Err(e) = ensure_yielding(file.slot) {
-        return e;
-    }
-    match vfs::set_len(file.slot, len as usize) {
-        Ok(()) => 0,
-        Err(e) => e,
+    loop {
+        let Some((_, file)) = find_fd(fd) else {
+            return EINVAL;
+        };
+        if file.is_root() || !file.writable() {
+            return EPERM;
+        }
+        if len > vfs::FILE_CAP as u64 {
+            return EINVAL;
+        }
+        match waited_for_bytes(file.slot) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => return e,
+        }
+        return vfs::set_len(file.slot, len as usize).map_or_else(|e| e, |()| 0);
     }
 }
 

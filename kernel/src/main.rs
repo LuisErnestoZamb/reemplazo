@@ -885,6 +885,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi_addr: u64) -> ! {
         // Hito 5: expose the live network stack to user processes via
         // the syscall boundary (opaque handles only).
         crate::userland::net::register(stack);
+        // The ring-3 proofs open listeners too (issue #66).
+        crate::userland::socket::register(stack);
         stack.set_static_ipv4();
         stack.prove_ping(); // NET_OK (ARP sniff) + PING_OK
         stack.wait_lease(); // DHCP_OK — slirp values asserted

@@ -452,7 +452,17 @@ pub(super) fn load_chunk(slot: usize) -> Result<bool, i64> {
     with_state(|state| state.load_chunk(slot)).unwrap_or(Err(EAGAIN))
 }
 
+/// Whoever loaded `slot` was ended in the middle: give back what it had read. If
+/// somebody else waits for the same file, that load starts again.
+pub(super) fn abandon_load(slot: usize) {
+    let _ = with_state(|state| state.forget_load(slot));
+}
+
 impl State {
+    fn forget_load(&mut self, slot: usize) {
+        self.loading.retain(|loading| loading.slot != slot);
+    }
+
     /// The whole of `slot` in memory, with no pause between chunks: for `save`,
     /// which runs inside the store's own lock.
     fn make_resident(&mut self, slot: usize) -> Result<(), i64> {
@@ -465,6 +475,11 @@ impl State {
     /// file that changed while the load waited is not filled in.
     fn load_chunk(&mut self, slot: usize) -> Result<bool, i64> {
         if vfs::is_resident(slot) {
+            // Somebody else brought it, or wrote it anew while this load waited.
+            // What was read of the old one must not be a part of a later load.
+            // Every change of a file comes through here before its bytes may
+            // leave memory again, because `save` does.
+            self.forget_load(slot);
             return Ok(true);
         }
         let path = self
