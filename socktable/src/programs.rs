@@ -394,19 +394,6 @@ impl<S> Programs<S> {
         self.find(handle, pid, |kind| matches!(kind, Kind::Accepted))
     }
 
-    /// The accepted connection of a program that has exactly one.
-    pub fn only_accepted(&self, pid: u32) -> Option<SocketHandle> {
-        let mut mine = self.table.iter().filter(|(_, owner, stage, entry)| {
-            let open = *owner == pid && *stage == Stage::Open;
-            open && matches!(entry.kind, Kind::Accepted)
-        });
-        let (.., entry) = mine.next()?;
-        if mine.next().is_some() {
-            return None;
-        }
-        Some(entry.socket.as_ref()?.handle())
-    }
-
     fn arm<M: Memory>(
         &mut self,
         set: &mut Set<M>,

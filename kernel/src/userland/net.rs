@@ -217,9 +217,16 @@ pub(super) fn enter(waits: bool) -> Option<Option<Operation>> {
     Some(operation)
 }
 
-/// The socket of the only connection that `pid` accepted and has not closed.
-pub(crate) fn only_accepted(pid: u32) -> Option<SocketHandle> {
-    programs(|programs| programs.only_accepted(pid))
+/// The socket of the connection `handle`, which `pid` accepted and has not closed.
+pub(crate) fn accepted(handle: i64, pid: u32) -> Option<SocketHandle> {
+    programs(|programs| programs.socket(programs.find_accepted(handle, pid)?))
+}
+
+/// Reset every connection of `pid` before the machine restarts. The caller has the
+/// stack, and nobody runs afterwards.
+pub(crate) fn hang_up(stack: &mut Stack, pid: u32) {
+    programs(|programs| programs.release(pid));
+    abort_leftovers(stack);
 }
 
 /// The connection that `handle` names, if it is of `pid`.

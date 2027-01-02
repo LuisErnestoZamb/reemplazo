@@ -34,8 +34,8 @@ use crate::{TOOLS_IMAGE, sh};
 ///   `publickey`, execs `echo SSHD_EXEC_OK` and prints `SSHD_OK` /
 ///   `SSHD_EXEC_OK`.
 /// - Then xtask `docker exec`s a **real OpenSSH client** against the same
-///   server: sessions, an unauthorized key, dropped connections, every remote
-///   command, `ls` and `cat` in `/remote`, the screenshot and, last, the reboot. Only a third-party client
+///   server: sessions, two of them at once, an unauthorized key, dropped
+///   connections, every remote command, `ls` and `cat` in `/remote`, the screenshot and, last, the reboot. Only a third-party client
 ///   can expose a bug both of our ends share (the 2026-11-22 finding: Debian's
 ///   OpenSSH got `Permission denied (publickey)` from the real MacBook while
 ///   our own client passed).
@@ -356,7 +356,10 @@ pub(crate) fn run_sessions(container: &str, serial: &Path) -> bool {
         eprintln!("smoke-ssh: FAIL — the sshd went deaf after dropped connections");
         return false;
     }
-    if !run_failure_banner(container, &port) || !run_no_gap(container, &port) {
+    if !run_failure_banner(container, &port)
+        || !run_no_gap(container, &port)
+        || !run_two_at_once(container, &port, serial)
+    {
         return false;
     }
     println!(
@@ -367,11 +370,11 @@ pub(crate) fn run_sessions(container: &str, serial: &Path) -> bool {
 }
 
 /// The port always listens: right after a bare connection, and right after a
-/// session, the first try of a client is served. One that comes while another
-/// is connected waits for its turn.
+/// session, the first try of a client is served. So is one that comes while
+/// another connection says nothing, and before that one ends.
 fn run_no_gap(container: &str, port: &str) -> bool {
     let bare = |script: &str| {
-        let script = format!("timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}; {script}'");
+        let script = format!("timeout 20 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}; {script}'");
         let mut command = Command::new("docker");
         command.args(["exec", container, "sh", "-c", &script]);
         command
@@ -392,16 +395,103 @@ fn run_no_gap(container: &str, port: &str) -> bool {
             return false;
         }
     }
-    let Ok(mut silent) = bare("sleep 3").spawn() else {
+    // Less than the service waits for a banner (10 s).
+    let Ok(mut silent) = bare("sleep 8").spawn() else {
         return false;
     };
     std::thread::sleep(Duration::from_secs(1));
-    let waited = served("beside a silent connection");
+    let beside = served("beside a silent connection");
+    let still_there = matches!(silent.try_wait(), Ok(None));
     let hung_up = silent.wait().is_ok_and(|status| status.success());
-    if waited && hung_up {
-        println!("smoke-ssh: no gap PASS — ten first tries served, and one that had to wait");
+    if !still_there || !hung_up {
+        eprintln!("smoke-ssh: FAIL — a client had to wait for a silent connection to end");
+        return false;
     }
-    waited && hung_up
+    if beside {
+        println!("smoke-ssh: no gap PASS — ten first tries served, and one beside a silent peer");
+    }
+    beside
+}
+
+/// The control socket of the first of two OpenSSH clients, in the container.
+const FIRST_SESSION: &str = "/tmp/first_session";
+/// What the first session says after the second one ended.
+const FIRST_TOKEN: &str = "FIRST_SESSION_OK";
+/// Budget for the first session to sign in. The service waits 10 s for its command.
+const FIRST_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Two sessions of OpenSSH at once (issue #63): the first signs in and stays, the
+/// second runs a command from beginning to end, and then the first runs its own on
+/// the connection that it had all the time.
+fn run_two_at_once(container: &str, port: &str, serial: &Path) -> bool {
+    let accepted = || {
+        let text = std::fs::read_to_string(serial).unwrap_or_default();
+        text.matches("SSHD_ACCEPT_OK").count()
+    };
+    let first = |options: &[&str], command: &[&str]| {
+        let options = [&["-S", FIRST_SESSION], options].concat();
+        docker_ssh(container, port, INTEROP_KEY_CONTAINER, &options, command)
+    };
+    let before = accepted();
+    let mut master = match first(&["-M", "-N"], &[]).spawn() {
+        Ok(master) => master,
+        Err(e) => {
+            eprintln!("smoke-ssh: cannot run the first of two sessions: {e}");
+            return false;
+        }
+    };
+    // It answers once it has signed in.
+    let signed_in = || {
+        let check = first(&["-O", "check"], &[]).output();
+        check.is_ok_and(|out| out.status.success())
+    };
+    let deadline = Instant::now() + FIRST_SESSION_TIMEOUT;
+    let mut result = Err("the first session did not sign in");
+    while Instant::now() < deadline && matches!(master.try_wait(), Ok(None)) {
+        if signed_in() {
+            result = Ok(());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = result.and_then(|()| {
+        let second = docker_ssh_command(container, port, INTEROP_COMMAND).output();
+        let served = second.is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains(INTEROP_TOKEN)
+        });
+        if !served {
+            return Err("the second session was not served beside the first");
+        }
+        if !signed_in() {
+            return Err("the first session ended during the second");
+        }
+        let out = first(&[], &["echo", FIRST_TOKEN]).output();
+        if !out.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(FIRST_TOKEN)) {
+            return Err("the first session could not run its command after the second");
+        }
+        // Without the first connection ssh makes a new one, which proves nothing.
+        if accepted() != before + 2 {
+            return Err("the two sessions were not exactly two connections");
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        // `docker exec` does not pass a kill on, and the container ends it anyway.
+        let _ = first(&["-O", "exit"], &[]).output();
+        let _ = master.kill();
+    }
+    // The service ends the connection after its one command.
+    let _ = master.wait();
+    match result {
+        Ok(()) => {
+            println!("smoke-ssh: two at once PASS — the second session ended before the first");
+            true
+        }
+        Err(why) => {
+            eprintln!("smoke-ssh: FAIL — {why}");
+            false
+        }
+    }
 }
 
 /// Hang up in the middle of a handshake, then require that the next client is
@@ -428,7 +518,7 @@ fn run_failure_banner(container: &str, port: &str) -> bool {
 
 /// The remote commands the sshd must run, besides `screenshot` and
 /// `reboot` (their own probes): command, text its output must hold, exit status.
-const REMOTE_COMMANDS: [(&str, &str, i32); 19] = [
+const REMOTE_COMMANDS: [(&str, &str, i32); 20] = [
     ("echo ring3", "ring3", 0),
     // The last line of the list: the whole text arrived, not 256 bytes of it.
     ("sh help", "run a builtin over ssh", 0),
@@ -438,7 +528,8 @@ const REMOTE_COMMANDS: [(&str, &str, i32); 19] = [
     ("sh netinfo", "netinfo: 10.0.2.15", 0),
     ("ping 10.0.2.2", "ping: reply from 10.0.2.2", 0),
     // Nobody owns this address. It can only end if the clock runs in the call.
-    ("ping 10.0.2.77", "ping: no reply (timeout)", 0),
+    ("sh ping 10.0.2.77", "ping: no reply (timeout)", 1),
+    ("ping nobody", "usage: ping <a.b.c.d>", 2),
     ("resolve github.com", "github.com -> ", 0),
     ("disks", "ide0", 0),
     ("fan", "target ", 0),
@@ -1079,8 +1170,9 @@ pub(crate) fn validate_shot_dump(bytes: &[u8]) -> Result<(usize, usize), String>
     Ok((frame.width, frame.height))
 }
 
-/// Packet 46 increment 5: the remote `reboot`. The exec must reach
-/// `power::reboot` (both serial lines), and `-no-reboot` must end the server
+/// Packet 46 increment 5: the remote `reboot`. The client must end by itself with
+/// status 0, which it only gets if the service closed the session before the machine
+/// went (issue #63). The exec must reach `power::reboot` (both serial lines), and `-no-reboot` must end the server
 /// QEMU process within [`SSH_REBOOT_TIMEOUT`]. It never installs: the command
 /// path in `sshd/exec.rs` only calls `crate::power::reboot`.
 pub(crate) fn run_reboot_probe(
@@ -1089,8 +1181,10 @@ pub(crate) fn run_reboot_probe(
     ssh_port: &str,
     disk: &str,
 ) -> bool {
+    let begun = Instant::now();
     match docker_ssh_command(container, ssh_port, "reboot").output() {
         Ok(output) => {
+            let took = begun.elapsed();
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&output.stderr));
             for line in text.lines() {
@@ -1100,6 +1194,15 @@ pub(crate) fn run_reboot_probe(
                 eprintln!("smoke-ssh: FAIL — OpenSSH got a publickey verdict for reboot");
                 return false;
             }
+            if !output.status.success() || took > SSH_REBOOT_TIMEOUT {
+                eprintln!(
+                    "smoke-ssh: FAIL — `ssh … reboot` ended with {:?} after {took:?}; wanted 0 \
+                     within {SSH_REBOOT_TIMEOUT:?}",
+                    output.status.code()
+                );
+                return false;
+            }
+            println!("smoke-ssh: reboot: the client ended by itself with 0, in {took:?}");
         }
         Err(e) => {
             eprintln!("smoke-ssh: cannot run the reboot ssh: {e}");
@@ -1414,6 +1517,17 @@ pub(crate) fn docker_ssh_command_with_key(
     command: &str,
     key: &str,
 ) -> Command {
+    docker_ssh(container, port, key, &[], &[command])
+}
+
+/// `ssh` in the container with these `options` more, and a command or none.
+fn docker_ssh(
+    container: &str,
+    port: &str,
+    key: &str,
+    options: &[&str],
+    command: &[&str],
+) -> Command {
     let mut cmd = Command::new("docker");
     cmd.args([
         "exec",
@@ -1441,9 +1555,8 @@ pub(crate) fn docker_ssh_command_with_key(
         "PreferredAuthentications=publickey",
         "-o",
         "ConnectTimeout=3",
-        "reemplazo@127.0.0.1",
-        command,
     ]);
+    cmd.args(options).arg("reemplazo@127.0.0.1").args(command);
     cmd
 }
 
@@ -1859,7 +1972,15 @@ mod tests {
         let serving = &main[opened..];
         index_of(serving, "sys::sock_accept(listener)", "main");
         assert!(!serving.contains("sock_close2(listener)"));
-        assert_eq!(serving.matches("sys::sock_close2(conn);").count(), 2);
+        // Without keys at once, and else at the end of the connection's own thread.
+        assert_eq!(serving.matches("sys::sock_close2(conn);").count(), 1);
+        assert!(serving.contains("sessions.start(conn)"));
+        let serve = block_after(&sshd, "fn serve(", "user/sshd");
+        let closed = index_of(serve, "sys::sock_close2(conn);", "serve");
+        assert!(
+            closed < index_of(serve, "restart();", "serve"),
+            "the client hears the end of its session before the machine restarts"
+        );
     }
 
     /// The server's markers are the service's own lines: a kernel that printed

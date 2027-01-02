@@ -197,6 +197,8 @@ pub(crate) const EXEC_OUT_CAP: usize = 4096;
 struct ExecSlot {
     cmd: [u8; ssh_wire::EXEC_COMMAND_MAX],
     cmd_len: usize,
+    /// The handle of the session's connection.
+    conn: i64,
     out: [u8; EXEC_OUT_CAP],
     out_len: usize,
     status: u32,
@@ -212,6 +214,7 @@ unsafe impl Sync for ExecCell {}
 static EXEC: ExecCell = ExecCell(UnsafeCell::new(ExecSlot {
     cmd: [0; ssh_wire::EXEC_COMMAND_MAX],
     cmd_len: 0,
+    conn: 0,
     out: [0; EXEC_OUT_CAP],
     out_len: 0,
     status: 0,
@@ -246,7 +249,7 @@ fn exec_worker() {
             // IF=0 is restored below, before returning to the syscall path.
             unsafe { core::arch::asm!("sti", options(nostack)) };
         }
-        let (len, status) = super::exec::run_command(stack, command, &mut slot.out);
+        let (len, status) = super::exec::run_command(stack, command, slot.conn, &mut slot.out);
         if alone {
             // SAFETY: restores the `int 0x80` gate's IF=0.
             unsafe { core::arch::asm!("cli", options(nostack)) };
@@ -267,6 +270,9 @@ fn exec_worker() {
 /// this only after `USERAUTH_SUCCESS`, and the PID check keeps every other
 /// process out. The service therefore holds this authority, and nothing wider.
 ///
+/// `conn` is the session's connection, as `sock_accept` gave it. Only
+/// `screenshot` uses it, and it says when that is not an open one of the service.
+///
 /// Returns `(status << 32) | bytes written`, or a negative errno:
 ///
 /// - `-13` `EPERM`: not the spawned service, or no network stack
@@ -275,7 +281,7 @@ fn exec_worker() {
 /// - `-2` `EFAULT`: a bad user range; nothing was run
 /// - `-11` `EAGAIN`: the deep-work stack is in use
 #[inline(never)]
-pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64) -> i64 {
+pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64, conn: i64) -> i64 {
     if SERVICE_PID.load(Ordering::Acquire) != sched::current_pid() {
         return EPERM;
     }
@@ -308,6 +314,7 @@ pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64) -> i
         let slot = unsafe { &mut *EXEC.0.get() };
         slot.cmd[..command.len()].copy_from_slice(command);
         slot.cmd_len = command.len();
+        slot.conn = conn;
         slot.out_len = 0;
         slot.status = 0;
     }
@@ -335,7 +342,13 @@ pub(crate) fn sys_sshd_exec(cmd: u64, cmd_len: u64, out: u64, out_len: u64) -> i
 pub(crate) fn dispatch_sshd3(nr: u64, args: [u64; 6]) -> Option<i64> {
     match nr {
         NR_SSHD_KEYS => Some(sys_sshd_keys(args[0], args[1])),
-        NR_SSHD_EXEC => Some(sys_sshd_exec(args[0], args[1], args[2], args[3])),
+        NR_SSHD_EXEC => Some(sys_sshd_exec(
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            args[4] as i64,
+        )),
         _ => None,
     }
 }

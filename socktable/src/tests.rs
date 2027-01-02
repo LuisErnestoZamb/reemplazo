@@ -596,20 +596,27 @@ fn ten_thousand_listeners_leave_no_frame_behind() {
 }
 
 #[test]
-fn the_only_accepted_connection_is_that_of_the_service() {
+fn each_of_two_accepted_connections_is_found_by_its_own_handle() {
     let mut machine = Machine::new(1_000);
     let server = machine.listener(ME, 80);
-    assert_eq!(machine.programs.only_accepted(ME), None);
-    machine.call(OTHER, 80).unwrap();
-    machine.poll();
-    let first = machine.accept(server, ME).unwrap().unwrap();
-    let index = machine.programs.find_accepted(first, ME).unwrap();
-    let socket = machine.programs.socket(index);
-    assert_eq!(machine.programs.only_accepted(ME), socket);
-    assert_eq!(machine.programs.only_accepted(OTHER), None);
-    // Nobody guesses which of two is meant.
-    machine.call(OTHER, 80).unwrap();
-    machine.poll();
-    machine.accept(server, ME).unwrap().unwrap();
-    assert_eq!(machine.programs.only_accepted(ME), None);
+    let mut accept = || {
+        machine.call(OTHER, 80).unwrap();
+        machine.poll();
+        machine.accept(server, ME).unwrap().unwrap()
+    };
+    let (first, second) = (accept(), accept());
+    let socket = |programs: &Programs<_>, handle, pid| {
+        let index = programs.find_accepted(handle, pid)?;
+        programs.socket(index)
+    };
+    let programs = &mut machine.programs;
+    let (one, other) = (socket(programs, first, ME), socket(programs, second, ME));
+    assert!(one.is_some() && other.is_some() && one != other);
+    assert_eq!(socket(programs, first, OTHER), None);
+    // A listener is no connection, and one that was closed is not found again.
+    assert_eq!(socket(programs, server, ME), None);
+    let index = programs.find_accepted(first, ME).unwrap();
+    programs.close(index);
+    assert_eq!(socket(programs, first, ME), None);
+    assert_eq!(socket(programs, second, ME), other);
 }

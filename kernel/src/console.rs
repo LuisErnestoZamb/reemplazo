@@ -10,9 +10,9 @@
 //! appending (the SSH layer reports the truncation).
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use crate::userland::sched;
+use crate::userland::turn;
 
 const CAP: usize = 8 * 1024;
 
@@ -22,13 +22,14 @@ const CAP: usize = 8 * 1024;
 static mut BUF: [u8; CAP] = [0; CAP];
 static LEN: AtomicUsize = AtomicUsize::new(0);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
-/// Whose prints are captured: other programs run while a command waits.
-static OWNER: AtomicU32 = AtomicU32::new(0);
+/// The thread whose prints are captured: the others run while a command waits, also
+/// those of the same program.
+static OWNER: AtomicU64 = AtomicU64::new(0);
 
 /// Start a capture: clears the buffer, arms the sink.
 pub(crate) fn begin() {
     LEN.store(0, Ordering::Relaxed);
-    OWNER.store(sched::current_pid(), Ordering::Relaxed);
+    OWNER.store(turn::this_thread(), Ordering::Relaxed);
     CAPTURING.store(true, Ordering::Relaxed);
 }
 
@@ -47,7 +48,7 @@ pub(crate) fn end() -> &'static [u8] {
 pub(crate) fn push(args: fmt::Arguments<'_>) {
     if !CAPTURING.load(Ordering::Relaxed)
         || crate::tick_stack::active()
-        || OWNER.load(Ordering::Relaxed) != sched::current_pid()
+        || OWNER.load(Ordering::Relaxed) != turn::this_thread()
     {
         return;
     }

@@ -493,9 +493,14 @@ mod tests {
 
         let sshd = crate::f15_pins::tests::code("user/sshd/src/main.rs");
         assert_eq!(sshd.matches("sys::sshd_exec(").count(), 1);
+        // For a command, and for the restart that `channel_phase` noted.
+        assert_eq!(sshd.matches("in_kernel(").count(), 3);
+        assert_eq!(sshd.matches("*wire.restart = true;").count(), 1);
+        assert_eq!(sshd.matches("restart();").count(), 1);
         assert_eq!(sshd.matches("run_command(").count(), 2);
         let phase = block_after(&sshd, "fn channel_phase(", "user/sshd");
         assert!(phase.contains("run_command("));
+        assert!(phase.contains("*wire.restart = true;"));
         // One call, after the loop that ends only on an accepted signature.
         assert_eq!(sshd.matches("channel_phase(").count(), 2);
         let accepted = index_of(&sshd, "AuthOutcome::Accepted => {", "user/sshd");

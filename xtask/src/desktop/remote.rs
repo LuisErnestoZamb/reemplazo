@@ -360,7 +360,7 @@ fn during_a_ping(
     let (status, text) = ping
         .join()
         .map_err(|_| "the thread of the ping panicked".to_string())??;
-    if status != 0 || !text.contains("ping: no reply (timeout)") {
+    if status != 1 || !text.contains("ping: no reply (timeout)") {
         return Err(format!("the ping ended with {status} and said {text:?}"));
     }
     // What the others printed meanwhile is not the command's output.
@@ -562,8 +562,8 @@ fn picture(place: Place<'_>, desk: &Desk<'_>) -> Result<(), String> {
 fn restart(container: &str, observer: &mut Observer) -> Result<(), String> {
     observer.drain();
     let mark = observer.lines.len();
-    // The connection ends with the machine.
-    ssh(container, "reboot")?;
+    // The service closes the connection first, so the client ends well.
+    says(container, "reboot", 0, &[])?;
     for line in SSH_REBOOT_SERIAL {
         observer.wait_after(mark, line, Instant::now() + KEY_STEP_TIMEOUT)?;
     }
