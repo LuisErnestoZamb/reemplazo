@@ -56,12 +56,17 @@ pub(super) fn needs_the_devices(command: &[u8]) -> bool {
     matches!(command.trim_ascii(), b"showcase" | b"kbdtest")
 }
 
-/// Run one command of an **authenticated** session: the output goes to `out`,
-/// and the result is `(output length, exit status)`.
+/// Run one command of the **authenticated** session on the connection `conn`: the
+/// output goes to `out`, and the result is `(output length, exit status)`.
 ///
 /// The caller is ABI 80 (`ring3.rs`), as a [`turn::Operation`]: whatever waits
 /// here lets the other programs run, except what [`needs_the_devices`].
-pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> (usize, u32) {
+pub(super) fn run_command(
+    stack: &mut Stack,
+    command: &[u8],
+    conn: i64,
+    out: &mut [u8],
+) -> (usize, u32) {
     const UNKNOWN: &[u8] =
         b"sshd: unknown command (echo|ls|cat|sh|logstatus|showcase|screenshot|reboot)\n";
     let rest = command.trim_ascii();
@@ -173,14 +178,14 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
             return (put(out, msg.as_bytes()), 2);
         }
         crate::console::begin();
-        crate::shell::execute(stack, crate::install::captured(), line);
+        let status = crate::shell::execute(stack, crate::install::captured(), line);
         let captured = crate::console::end();
         if let Some(file) = kept_file(cmd) {
             return answer_and_keep(file, captured, out);
         }
         // A capture cut at the console's 8 KiB cap is always longer than
         // `out`, so `put` marks both kinds of truncation.
-        return (put(out, captured), 0);
+        return (put(out, captured), status);
     }
     if rest == b"usbdebug" {
         // Why the USB keyboard did not enumerate (controllers tried,
@@ -222,7 +227,7 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
         // one-shot port for the authenticated peer; the 3 MB PPM streams
         // afterwards on :2226, peer-bound and single-transfer, so the image
         // never goes through the exec output. `run_command` is reachable only after `USERAUTH_SUCCESS`.
-        let connection = net::only_accepted(current_pid())
+        let connection = net::accepted(conn, current_pid())
             .map(|socket| stack.sockets.get::<tcp::Socket>(socket));
         let peer = connection.and_then(|socket| socket.remote_endpoint());
         // The operator dials OUR address (the local side of this authenticated
@@ -266,6 +271,9 @@ pub(super) fn run_command(stack: &mut Stack, command: &[u8], out: &mut [u8]) -> 
         serial_println!("sshd: reboot requested over ssh");
         crate::userland::storage::settle();
         turn::alone(|| {
+            // The service closed the connection that asked for this. Nobody would
+            // tell the clients of the others.
+            net::hang_up(stack, current_pid());
             crate::userland::driver_work::trial::clean_end();
             crate::power::reboot()
         });

@@ -344,11 +344,14 @@ fn pstate_command(rest: &str) {
     }
 }
 
-pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
+/// Run one command line. Returns the exit status that a remote command ends with:
+/// not 0 when `ping` got no answer (1) or no address (2).
+pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) -> u32 {
     let line = line.trim();
     if line.is_empty() {
-        return;
+        return 0;
     }
+    let mut status = 0;
     let (cmd, rest) = match line.split_once(' ') {
         Some((cmd, rest)) => (cmd, rest.trim_start()),
         None => (line, ""),
@@ -469,9 +472,14 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
         "ping" => match net::parse_ipv4(rest) {
             Some(octets) => {
                 let ip = Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);
-                stack.ping(ip);
+                if !stack.ping(ip) {
+                    status = 1;
+                }
             }
-            None => serial_println!("usage: ping <a.b.c.d>"),
+            None => {
+                serial_println!("usage: ping <a.b.c.d>");
+                status = 2;
+            }
         },
         "resolve" => {
             if rest.is_empty() {
@@ -514,6 +522,7 @@ pub(crate) fn execute(stack: &mut Stack, payloads: &Payloads, line: &str) {
         }
         other => serial_println!("unknown command: {other} (try `help`)"),
     }
+    status
 }
 
 // ---------------------------------------------------------------------------

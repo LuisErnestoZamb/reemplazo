@@ -184,7 +184,7 @@ lists the errno values the handler can actually return.
 | 77 | `sshd_keys` | `out: *mut u8, len: u64` | `64` (the whole `host_seed ‖ authorized key` block) | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 78 | `driver_info` | `out: *mut u8, len: u64, count_out: *mut u64` | bytes written (multiple of 80), or negative errno; `count_out` receives entry count | `-1` `EINVAL`, `-2` `EFAULT` |
 | 79 | `gfx_framebuffer_size` | — | `(width << 32) | height` | `-14` `ENOENT` |
-| 80 | `sshd_exec` | `cmd: *const u8, cmd_len: u64, out: *mut u8, out_len: u64` | `(status << 32) + bytes written` | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
+| 80 | `sshd_exec` | `cmd: *const u8, cmd_len: u64, out: *mut u8, out_len: u64, conn: i64` | `(status << 32) + bytes written` | `-1` `EINVAL`, `-2` `EFAULT`, `-11` `EAGAIN`, `-13` `EPERM` |
 | 81 | `app_list` | `out: *mut u8, len: u64` | bytes written, `0` when there are no programs | `-1` `EINVAL`, `-2` `EFAULT` |
 | 82 | `driver_work` | `out: *mut u8, len: u64` | bytes written (multiple of 120), `0` when no driver is looked for | `-1` `EINVAL`, `-2` `EFAULT`, `-13` `EPERM` |
 | 83 | `driver_answer` | `location: u64, revision: u64, yes: u64` | `0` | `-1` `EINVAL`, `-11` `EAGAIN`, `-13` `EPERM` |
@@ -769,7 +769,12 @@ the table above records.
   `EINVAL`; both ranges are validated before anything runs. The command runs on
   the 64 KiB deep-work stack with IRQ0 enabled, because several commands wait on
   the PIT clock, and blocks the caller until it ends (`showcase` takes about
-  24 s). Longer output ends in `[output truncated]`. `reboot` does not return.
+  24 s). One command runs at a time: a second call waits for it, and `EAGAIN` says
+  that nothing was run. Longer output ends in `[output truncated]`. `conn` is the
+  session's connection, as `sock_accept` gave it: `screenshot` is for its peer
+  alone, and says so when `conn` is not an open connection of the service; the
+  other commands ignore it. `reboot` resets the service's connections and does not
+  return, so the service closes the one that asked for it first.
 
 ## 5. Errno values
 

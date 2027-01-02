@@ -97,7 +97,7 @@ pub const NR_CLIP_CLEAR: u64 = 76;
 /// kernel/userlib/docs agreement gate sees it.
 pub const NR_SSHD_KEYS: u64 = 77;
 
-/// `sshd_exec(cmd, cmd_len, out, out_len) -> (status << 32) | bytes`: run one
+/// `sshd_exec(cmd, cmd_len, out, out_len, conn) -> (status << 32) | bytes`: run one
 /// remote command for the ring-3 sshd. Handler and policy in
 /// `kernel/src/sshd/ring3.rs`.
 pub const NR_SSHD_EXEC: u64 = 80;
