@@ -405,37 +405,36 @@ pub(crate) fn boot_assert_disk(
     drive_vm(root, label, markers, timeout, false, invocation)
 }
 /// `cargo xtask smoke-netinstall-real` — host-side **preflight** for the
-/// real HTTPS payload source used by `install::netprove_https`.
+/// real HTTPS payload source used by `install::netprove_https`: the latest
+/// release's `payload.tar` (issue #20), which GitHub redirects once to the
+/// release-assets host.
 /// It is deliberately NOT a QEMU smoke: the
 /// kernel entry point is opt-in (the shell/hardware integrator wires
 /// it), so this command only proves the endpoint's *current* shape with
-/// the exact headers the kernel will send — status 200, raw media type,
-/// no redirect — and prints what is still required for the end-to-end
+/// the redirect the kernel will follow — status 200 after one redirect to
+/// the allowed release-assets host — and prints what is still required for the end-to-end
 /// hardware proof. No mocks, no credentials, no disk is touched and no
 /// existing smoke marker is affected.
 pub(crate) fn smoke_netinstall_real(_root: &Path) -> bool {
     // Duplicated on purpose: host crates cannot depend on the kernel.
     const URL: &str =
-        "https://api.github.com/repos/LuisErnestoZamb/reemplazo/contents/payload.tar?ref=main";
+        "https://github.com/LuisErnestoZamb/reemplazo/releases/latest/download/payload.tar";
     println!("smoke-netinstall-real: endpoint {URL}");
     println!(
-        "smoke-netinstall-real: GET with User-Agent + Accept: application/vnd.github.raw, no credentials"
+        "smoke-netinstall-real: GET with User-Agent, following the release redirect, no credentials"
     );
     let output = Command::new("curl")
         .args([
             "-sS",
+            "-L",
             "--max-time",
-            "20",
+            "30",
             "-o",
             "/dev/null",
             "-w",
-            "%{http_code} %{content_type} %{num_redirects}",
-            "-H",
-            "Accept: application/vnd.github.raw",
+            "%{http_code} %{content_type} %{num_redirects} %{url_effective}",
             "-H",
             "User-Agent: reemplazo-netinstall/0.1",
-            "-H",
-            "X-GitHub-Api-Version: 2022-11-28",
             URL,
         ])
         .output();
@@ -456,22 +455,25 @@ pub(crate) fn smoke_netinstall_real(_root: &Path) -> bool {
     let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
     println!("smoke-netinstall-real: status/content-type/redirects = {line}");
     let fields: Vec<&str> = line.split_whitespace().collect();
+    // The signed redirect must end on the release-assets host the kernel allows.
     let ok = fields.first() == Some(&"200")
-        && fields.last() == Some(&"0")
-        && fields.iter().any(|f| f.contains("raw"));
+        && fields.get(2) == Some(&"1")
+        && fields
+            .get(3)
+            .is_some_and(|url| url.starts_with("https://release-assets.githubusercontent.com/"));
     if ok {
         println!(
-            "smoke-netinstall-real: PASS (host preflight only) — kernel TLS/JSON/tar path \
-             still needs the payload published at that path and a real-hardware run"
+            "smoke-netinstall-real: PASS (host preflight only) — the release redirect ends \
+             on the allowed host; the kernel path still needs a real-hardware run"
         );
     } else if fields.first() == Some(&"404") {
         eprintln!(
-            "smoke-netinstall-real: 404 — publish payload.tar at that repo path before \
-             the real installer can fetch it; the mock netprove remains the CI gate"
+            "smoke-netinstall-real: 404 — no release with payload.tar yet: tag v* on main \
+             so the release workflow publishes it; the mock netprove remains the CI gate"
         );
     } else {
         eprintln!(
-            "smoke-netinstall-real: FAIL — expected HTTP 200 with the raw media type and zero redirects"
+            "smoke-netinstall-real: FAIL — expected HTTP 200 after one redirect to release-assets.githubusercontent.com"
         );
     }
     ok

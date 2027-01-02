@@ -114,9 +114,8 @@
 //!   which is validated against a host allowlist before any request.
 //!   Release *assets* redirect to
 //!   `release-assets.githubusercontent.com` (Let's Encrypt → ISRG Root
-//!   X1), so the pinned-root verifier refuses them; the allowlist
-//!   rejects that host up front with a clear error instead of silently
-//!   connecting somewhere we cannot authenticate.
+//!   X1); the kernel follows that redirect on the allowlist, and the
+//!   pinned root verifies the chain (issue #20).
 //!
 //! ## What these milestones deliberately do *not* do (later work)
 //!
@@ -127,8 +126,8 @@
 //!   additive proof), no `/boot/grub/grub.cfg` on p2 (I1b embeds a tiny
 //!   early config in `core.img` instead), no GRUB modules beyond
 //!   the tested boot-critical set, no interactive menu (timeout 0
-//!   semantics: boot the only entry), and no second TLS root (which is
-//!   what release-asset downloads would need).
+//!   semantics: boot the only entry). Release assets need no second TLS
+//!   root: ISRG Root X1 is already pinned in `tls.rs`.
 
 #[cfg(feature = "temporary-install")]
 pub(crate) mod beside;
@@ -196,8 +195,9 @@ const JSON_KEY_CAP: usize = 64;
 const JSON_NAME_CAP: usize = 128;
 const JSON_URL_CAP: usize = 512;
 const JSON_DEPTH_CAP: u8 = 32;
-const HTTPS_REQ_CAP: usize = 1024;
-const HTTPS_LOC_CAP: usize = 512;
+const HTTPS_REQ_CAP: usize = 2048;
+/// A release asset's signed Location is about 900 bytes; 2 KiB keeps room.
+const HTTPS_LOC_CAP: usize = 2048;
 const MAX_HTTPS_HOPS: usize = 3; // first request + at most two redirects
 
 /// Single-use statics for the real-HTTPS path (the `tls.rs`
@@ -238,17 +238,20 @@ struct Endpoint {
     target: String,
 }
 
-/// Hosts we may talk to on the real path. `api.github.com` terminates at
-/// a pinned root (verified live); `github.com` is needed
-/// only to *detect* the release-asset redirect and refuse it by name;
-/// `objects.githubusercontent.com` is allowed for a future host whose
-/// chain the pinned verifier accepts. Never an arbitrary `Location`.
+/// Hosts we may talk to on the real path. `api.github.com` and `github.com`
+/// are reached first; a release asset's signed redirect goes to
+/// `release-assets.githubusercontent.com`, whose chain ends at ISRG Root X1,
+/// the root `tls.rs` pins for every host except the account's. Never an
+/// arbitrary `Location`: a host outside this list is refused before connecting.
 // Opt-in path: the shell/hardware integrator wires this in.
 #[allow(dead_code)]
 fn host_allowed(host: &str) -> bool {
     matches!(
         host,
-        GITHUB_API_HOST | "github.com" | "objects.githubusercontent.com"
+        GITHUB_API_HOST
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
     )
 }
 
@@ -261,13 +264,6 @@ fn host_allowed(host: &str) -> bool {
 fn check_host(host: &str) -> Result<(), String> {
     if host_allowed(host) {
         return Ok(());
-    }
-    if host == "release-assets.githubusercontent.com" {
-        return Err(String::from(
-            "release assets redirect to release-assets.githubusercontent.com, \
-             which is not on the HTTPS allowlist — publish \
-             payload.tar in the repo and use the contents endpoint",
-        ));
     }
     Err(String::from("host is not on the HTTPS allowlist"))
 }
@@ -428,8 +424,12 @@ fn tls_exchange(
                     head = true;
                     status = s; // parsed u16 — safe to log, never raw wire text
                     if let Some(value) = http::header_value(parser.head(), b"location") {
-                        loc_len = loc.len().min(value.len());
-                        loc[..loc_len].copy_from_slice(&value[..loc_len]);
+                        // A cut Location is a different URL: refuse it, never follow it.
+                        if value.len() > loc.len() {
+                            return Err("redirect Location is longer than the buffer");
+                        }
+                        loc_len = value.len();
+                        loc[..loc_len].copy_from_slice(value);
                     }
                 }
                 if status == 200 && progress.body > 0 {
@@ -514,16 +514,6 @@ fn https_get(
         }
         // SAFETY: single-use static, written by this exchange only.
         let raw = unsafe { &HTTPS_LOC[..loc_len] };
-        // The release-asset host is rejected by name *before* URL
-        // joining, even when its signed Location is longer than our
-        // 512-byte cap (and would otherwise look merely malformed).
-        if raw.starts_with(b"https://release-assets.githubusercontent.com/") {
-            return Err(String::from(
-                "release assets redirect to release-assets.githubusercontent.com, \
-                 which is not on the HTTPS allowlist — publish \
-                 payload.tar in the repo and use the contents endpoint",
-            ));
-        }
         let reference = core::str::from_utf8(raw)
             .map_err(|_| String::from("redirect Location is not valid UTF-8"))?;
         let parsed = match Url::parse(reference) {
