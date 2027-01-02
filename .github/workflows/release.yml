@@ -1,0 +1,59 @@
+# Builds the kernel and the network-install payload (issue #20).
+#
+# Every push to integra builds the payload and keeps it as a workflow artifact.
+# A tag `v*` also publishes it as a GitHub release, with the checksums, so the
+# network installer can download `payload.tar` from a fixed URL:
+#   https://github.com/LuisErnestoZamb/reemplazo/releases/download/<tag>/payload.tar
+# The toolchain comes from rust-toolchain.toml, as on the developer's machine.
+name: release
+
+on:
+  push:
+    branches: [integra]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  payload:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain
+
+      - name: Build the kernel
+        run: cargo build -p kernel --release --target x86_64-unknown-none
+
+      - name: Package payload.tar and checksums
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d)"
+          cp target/x86_64-unknown-none/release/kernel "$staging/kernel.elf"
+          printf 'reemplazo %s (commit %s)\n' "${GITHUB_REF_NAME}" "${GITHUB_SHA}" > "$staging/README.TXT"
+          # README first, kernel second: the installer walks the entries in order.
+          tar --format ustar -cf payload.tar -C "$staging" README.TXT kernel.elf
+          sha256sum payload.tar "$staging/kernel.elf" | sed "s#$staging/##" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Keep the payload as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: payload
+          path: |
+            payload.tar
+            SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish the release for a tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" payload.tar SHA256SUMS \
+            --title "reemplazo $GITHUB_REF_NAME" \
+            --notes "Network-install payload: payload.tar (kernel.elf + README.TXT), built from commit $GITHUB_SHA by this workflow."
